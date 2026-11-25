@@ -16204,15 +16204,33 @@ fn validate_local_git_path(local_path: &str) -> Result<std::path::PathBuf, Strin
 }
 
 /// Helper: run an async git command with non-interactive environment guards.
+/// Used for user-initiated `git push` where global SSH/credential config is required.
 async fn git_command(args: &[&str], dir: &std::path::Path) -> Result<std::process::Output, String> {
     tokio::process::Command::new("git")
+        .args(["--no-pager", "-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
+        .env("GIT_PAGER", "cat")
         .output()
         .await
         .map_err(|e| format!("Failed to run git {}: {}", args.first().unwrap_or(&""), e))
+}
+
+/// Helper: run a read-only git command with full config/filter/hook isolation.
+async fn git_command_isolated(
+    args: &[&str],
+    dir: &std::path::Path,
+) -> Result<std::process::Output, String> {
+    let dir_buf = dir.to_path_buf();
+    let owned_args: Vec<std::ffi::OsString> =
+        args.iter().map(|a| std::ffi::OsString::from(*a)).collect();
+    tokio::task::spawn_blocking(move || {
+        crate::coding_git::run_isolated_git_output(&dir_buf, &owned_args)
+    })
+    .await
+    .map_err(|e| format!("Git command task failed: {}", e))?
 }
 
 /// Check if the local working directory has unpushed commits for the connected GitHub repo.
@@ -16237,14 +16255,23 @@ pub async fn github_check_local_sync(
     let owner = github.owner().to_string();
     let repo = github.repo().to_string();
 
-    // Validate and canonicalize the local path
+    // Validate and canonicalize the local path and ensure worktree containment
     let canonical = match validate_local_git_path(&local_path) {
         Ok(p) => p,
         Err(_) => return Ok(serde_json::json!({"is_local_repo": false})),
     };
+    let check_dir = canonical.clone();
+    let valid_root = tokio::task::spawn_blocking(move || {
+        crate::coding_git::validate_git_context_root(&check_dir, false)
+    })
+    .await
+    .map_err(|e| format!("Git validation task failed: {}", e))?;
+    if valid_root.is_err() {
+        return Ok(serde_json::json!({"is_local_repo": false}));
+    }
 
     // Check if local repo's remote matches this GitHub repo
-    let remote_out = git_command(&["remote", "-v"], &canonical).await?;
+    let remote_out = git_command_isolated(&["remote", "-v"], &canonical).await?;
     if !remote_out.status.success() {
         return Ok(serde_json::json!({"is_local_repo": false}));
     }
@@ -16259,7 +16286,7 @@ pub async fn github_check_local_sync(
     }
 
     // Get local HEAD
-    let head_out = git_command(&["rev-parse", "HEAD"], &canonical).await?;
+    let head_out = git_command_isolated(&["rev-parse", "HEAD"], &canonical).await?;
     let local_head = if head_out.status.success() {
         String::from_utf8_lossy(&head_out.stdout).trim().to_string()
     } else {
@@ -16306,7 +16333,7 @@ pub async fn github_check_local_sync(
     };
 
     // Count unpushed commits
-    let count_out = git_command(
+    let count_out = git_command_isolated(
         &["rev-list", &format!("{}..HEAD", remote_head), "--count"],
         &canonical,
     )
@@ -16337,8 +16364,14 @@ pub async fn github_push_local(
     state: State<'_, ProviderState>,
     local_path: String,
 ) -> Result<serde_json::Value, String> {
-    // Validate the local path
+    // Validate the local path and ensure worktree containment
     let canonical = validate_local_git_path(&local_path)?;
+    let check_dir = canonical.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::coding_git::validate_git_context_root(&check_dir, false)
+    })
+    .await
+    .map_err(|e| format!("Git validation task failed: {}", e))??;
 
     // Verify the repo remote matches the connected GitHub repo
     {
@@ -16354,7 +16387,7 @@ pub async fn github_push_local(
             let owner = github.owner().to_string();
             let repo = github.repo().to_string();
 
-            let remote_out = git_command(&["remote", "-v"], &canonical).await?;
+            let remote_out = git_command_isolated(&["remote", "-v"], &canonical).await?;
             let remote_output = String::from_utf8_lossy(&remote_out.stdout).to_string();
             let matches = remote_output
                 .lines()

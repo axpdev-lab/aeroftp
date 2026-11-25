@@ -4,11 +4,12 @@
 //! Git-specialized coding-agent operations.
 
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use crate::ai_core::local_tools::validate_path;
+use crate::ai_core::local_tools::{is_dangerous_root, validate_path};
 
 const MAX_GIT_PATHS: usize = 100;
 const DEFAULT_DIFF_BYTES: usize = 64 * 1024;
@@ -17,6 +18,63 @@ const DEFAULT_LOG_COUNT: usize = 20;
 const MAX_LOG_COUNT: usize = 200;
 const MAX_GIT_REF_LEN: usize = 200;
 const LOG_FORMAT: &str = "%H%x1f%h%x1f%an%x1f%aI%x1f%s";
+
+#[cfg(windows)]
+const NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
+
+/// Inherited git environment variables that could redirect repository discovery
+/// or inject external commands/config. Cleared on every isolated git call.
+const STRIPPED_GIT_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_DIFF_OPTS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+];
+
+/// Config keys that can trigger arbitrary command execution or recursive
+/// submodule traversal from an untrusted `.git/config`. Passed via `-c`
+/// before the subcommand so they override repository-local and included config.
+const STATIC_GIT_OVERRIDES: &[(&str, &str)] = &[
+    ("core.fsmonitor", "false"),
+    ("core.pager", "cat"),
+    ("core.hooksPath", NULL_DEVICE),
+    ("core.attributesFile", ""),
+    ("core.sshCommand", "false"),
+    ("core.askPass", ""),
+    ("core.editor", "false"),
+    ("diff.external", ""),
+    ("diff.submodule", "short"),
+    ("status.submoduleSummary", "false"),
+    ("log.showSignature", "false"),
+    ("commit.gpgSign", "false"),
+    ("tag.gpgSign", "false"),
+    ("gpg.program", "false"),
+    ("gpg.openpgp.program", "false"),
+    ("gpg.x509.program", "false"),
+    ("gpg.ssh.program", "false"),
+    ("credential.helper", ""),
+    ("protocol.ext.allow", "never"),
+];
+
+/// Matches repository/included config keys whose arbitrary subsection names
+/// cannot be overridden statically (e.g. `filter.<name>.clean`,
+/// `diff.<name>.textconv`, `pager.<cmd>`, `gpg.<format>.program`,
+/// `credential.<url>.helper`).
+const DANGEROUS_CONFIG_KEY_REGEX: &str = r"^(filter|diff|gpg)\..+\.(clean|smudge|process|required|textconv|command|cachetextconv|program)$|^pager\.|^credential\..+\.helper$";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CodingGitFileStatus {
@@ -193,7 +251,14 @@ pub fn git_diff(req: CodingGitDiffRequest) -> Result<CodingGitDiffResult, String
         .unwrap_or(DEFAULT_DIFF_BYTES)
         .min(MAX_DIFF_BYTES);
 
-    let mut numstat_args = literal_git_args(["diff", "--numstat", "--no-ext-diff", "--no-color"]);
+    let mut numstat_args = literal_git_args([
+        "diff",
+        "--numstat",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--ignore-submodules=dirty",
+    ]);
     if req.staged {
         numstat_args.push("--cached".into());
     }
@@ -204,7 +269,14 @@ pub fn git_diff(req: CodingGitDiffRequest) -> Result<CodingGitDiffResult, String
     let total_additions = stats.iter().map(|stat| stat.additions).sum();
     let total_deletions = stats.iter().map(|stat| stat.deletions).sum();
 
-    let mut diff_args = literal_git_args(["diff", "--patch", "--no-ext-diff", "--no-color"]);
+    let mut diff_args = literal_git_args([
+        "diff",
+        "--patch",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--ignore-submodules=dirty",
+    ]);
     if req.staged {
         diff_args.push("--cached".into());
     }
@@ -317,13 +389,21 @@ pub fn git_commit(req: CodingGitCommitRequest) -> Result<CodingGitCommitResult, 
         });
     }
 
-    let output = run_git_output(
+    let identity_env = resolve_commit_identity_env(&workspace.workspace_root);
+    let identity_refs: Vec<(&str, &str)> = identity_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let output = run_isolated_git_output_with_env(
         &workspace.workspace_root,
         &[
             OsString::from("commit"),
+            OsString::from("--no-verify"),
+            OsString::from("--no-gpg-sign"),
             OsString::from("-m"),
             OsString::from(message.clone()),
         ],
+        &identity_refs,
     )?;
 
     if !output.status.success() {
@@ -381,7 +461,13 @@ pub fn git_log(req: CodingGitLogRequest) -> Result<CodingGitLogResult, String> {
         .unwrap_or(DEFAULT_LOG_COUNT)
         .clamp(1, MAX_LOG_COUNT);
 
-    let mut args = literal_git_args(["log", "--no-color"]);
+    let mut args = literal_git_args([
+        "log",
+        "--no-color",
+        "--no-show-signature",
+        "--no-ext-diff",
+        "--no-textconv",
+    ]);
     args.push(format!("--max-count={}", max_count + 1).into());
     args.push(format!("--pretty=format:{LOG_FORMAT}").into());
     append_pathspecs(&mut args, &paths);
@@ -416,6 +502,9 @@ pub fn git_show(req: CodingGitShowRequest) -> Result<CodingGitShowResult, String
             "show",
             "-s",
             "--no-color",
+            "--no-show-signature",
+            "--no-ext-diff",
+            "--no-textconv",
             "--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%b",
             &commit,
         ]),
@@ -427,7 +516,16 @@ pub fn git_show(req: CodingGitShowRequest) -> Result<CodingGitShowResult, String
 
     let numstat = run_git_stdout(
         &workspace.workspace_root,
-        &str_git_args(["show", "--numstat", "--no-color", "--format=", &commit]),
+        &str_git_args([
+            "show",
+            "--numstat",
+            "--no-color",
+            "--no-show-signature",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--format=",
+            &commit,
+        ]),
     )?;
     let stats = parse_numstat(&numstat);
     let total_additions = stats.iter().map(|stat| stat.additions).sum();
@@ -439,7 +537,9 @@ pub fn git_show(req: CodingGitShowRequest) -> Result<CodingGitShowResult, String
             "show",
             "--patch",
             "--no-color",
+            "--no-show-signature",
             "--no-ext-diff",
+            "--no-textconv",
             "--format=",
             &commit,
         ]),
@@ -517,17 +617,157 @@ fn validate_git_workspace(root: &str) -> Result<GitWorkspace, String> {
         ));
     }
 
-    let repo_root_raw = run_git_stdout(
-        &workspace_root,
-        &str_git_args(["rev-parse", "--show-toplevel"]),
-    )?;
-    let repo_root = std::fs::canonicalize(repo_root_raw.trim())
-        .map_err(|e| format!("Resolve git repository root: {e}"))?;
+    let (repo_root, git_dir) = resolve_git_roots(&workspace_root)?;
+
+    if !repo_root.starts_with(&workspace_root) {
+        return Err(format!(
+            "Git repository root '{}' is outside the declared workspace root '{}'",
+            repo_root.display(),
+            workspace_root.display()
+        ));
+    }
+    validate_git_dir_link(&workspace_root, &repo_root, &git_dir)?;
 
     Ok(GitWorkspace {
         workspace_root,
         repo_root,
     })
+}
+
+/// Validate a directory opened for read-only git context inspection (such as
+/// `context_intelligence::get_git_context` or `github_check_local_sync`).
+/// Accepts either a repository root (same containment guarantee as
+/// `validate_git_workspace`) or a genuine subdirectory of a non-dangerous parent
+/// repository whose `.git` directory belongs to that parent rather than being
+/// redirected outward by `core.worktree`.
+pub(crate) fn validate_git_context_root(
+    canonical_dir: &Path,
+    allow_parent_repo: bool,
+) -> Result<PathBuf, String> {
+    validate_path(&path_to_string(canonical_dir), "path")?;
+    if !canonical_dir.is_dir() {
+        return Err(format!(
+            "Git context path is not a directory: {}",
+            canonical_dir.display()
+        ));
+    }
+
+    let (repo_root, git_dir) = resolve_git_roots(canonical_dir)?;
+
+    if repo_root.starts_with(canonical_dir) {
+        validate_git_dir_link(canonical_dir, &repo_root, &git_dir)?;
+        return Ok(repo_root);
+    }
+
+    if allow_parent_repo && canonical_dir.starts_with(&repo_root) {
+        if is_dangerous_root(&path_to_string(&repo_root)) {
+            return Err(format!(
+                "Refusing git context for dangerous parent repository root '{}'",
+                repo_root.display()
+            ));
+        }
+        // A `.git` inside `canonical_dir` whose toplevel jumped up to a parent
+        // directory is a `core.worktree` escape, never a legitimate subdir.
+        if git_dir.starts_with(canonical_dir) {
+            return Err(format!(
+                "Git repository root '{}' escaped outside workspace directory '{}'",
+                repo_root.display(),
+                canonical_dir.display()
+            ));
+        }
+        validate_git_dir_link(&repo_root, &repo_root, &git_dir)?;
+        return Ok(repo_root);
+    }
+
+    Err(format!(
+        "Git repository root '{}' is outside the declared directory '{}'",
+        repo_root.display(),
+        canonical_dir.display()
+    ))
+}
+
+fn resolve_git_roots(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let repo_root_raw = run_git_stdout(dir, &str_git_args(["rev-parse", "--show-toplevel"]))?;
+    let repo_root = std::fs::canonicalize(repo_root_raw.trim())
+        .map_err(|e| format!("Resolve git repository root: {e}"))?;
+    validate_path(&path_to_string(&repo_root), "repo_root")?;
+
+    let git_dir_raw = run_git_stdout(dir, &str_git_args(["rev-parse", "--absolute-git-dir"]))?;
+    let git_dir = std::fs::canonicalize(git_dir_raw.trim())
+        .map_err(|e| format!("Resolve git directory: {e}"))?;
+    validate_path(&path_to_string(&git_dir), "git_dir")?;
+
+    Ok((repo_root, git_dir))
+}
+
+/// Ensure an external `git_dir` (referenced via a `.git` file) is either inside
+/// `scope_root` or mutually linked to `repo_root` (a real linked worktree or
+/// submodule). Blocks forged `.git` files pointing at unrelated repositories.
+fn validate_git_dir_link(
+    scope_root: &Path,
+    repo_root: &Path,
+    git_dir: &Path,
+) -> Result<(), String> {
+    if git_dir.starts_with(scope_root) {
+        return Ok(());
+    }
+    if is_verified_linked_worktree(repo_root, git_dir)
+        || is_verified_submodule_git_dir(repo_root, git_dir)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "Git directory '{}' lies outside '{}' and is not a verified linked worktree or submodule",
+        git_dir.display(),
+        scope_root.display()
+    ))
+}
+
+fn is_verified_linked_worktree(repo_root: &Path, git_dir: &Path) -> bool {
+    let Ok(raw_backpointer) = std::fs::read_to_string(git_dir.join("gitdir")) else {
+        return false;
+    };
+    let trimmed = raw_backpointer.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let back_path = Path::new(trimmed);
+    let resolved = if back_path.is_absolute() {
+        back_path.to_path_buf()
+    } else {
+        git_dir.join(back_path)
+    };
+    let Ok(canonical_back) = std::fs::canonicalize(&resolved) else {
+        return false;
+    };
+    let Ok(expected_dotgit) = std::fs::canonicalize(repo_root.join(".git")) else {
+        return false;
+    };
+    canonical_back == expected_dotgit
+}
+
+fn is_verified_submodule_git_dir(repo_root: &Path, git_dir: &Path) -> bool {
+    let mut cmd = base_isolated_git_command(git_dir);
+    cmd.args(["--no-pager", "-c", "core.fsmonitor=false", "--git-dir"])
+        .arg(git_dir)
+        .args(["config", "--includes", "--get", "core.worktree"]);
+    let Ok(output) = cmd.output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let candidate = if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        git_dir.join(trimmed)
+    };
+    std::fs::canonicalize(&candidate).is_ok_and(|canonical| canonical == repo_root)
 }
 
 fn git_status_for_workspace(
@@ -545,6 +785,7 @@ fn git_status_for_workspace(
         "--branch",
         "--untracked-files=all",
         "--no-renames",
+        "--ignore-submodules=dirty",
     ]));
     append_pathspecs(&mut args, paths);
     let status = run_git_stdout(&workspace.workspace_root, &args)?;
@@ -781,7 +1022,10 @@ fn normalize_pathspec(workspace_root: &Path, raw: &str) -> Result<String, String
             .map_err(|_| format!("Path is outside workspace root: {raw}"))?
             .to_path_buf()
     } else {
-        normalize_relative_path(path)?
+        let rel = normalize_relative_path(path)?;
+        let resolved = workspace_root.join(&rel);
+        validate_path(&path_to_string(&resolved), "paths[]")?;
+        rel
     };
 
     let display = crate::sync::normalize_relative_key(&relative.to_string_lossy())
@@ -873,19 +1117,207 @@ fn run_git_stdout(root: &Path, args: &[OsString]) -> Result<String, String> {
 }
 
 fn run_git_output(root: &Path, args: &[OsString]) -> Result<std::process::Output, String> {
-    Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .env("LC_ALL", "C")
+    run_isolated_git_output(root, args)
+}
+
+/// Run `git` inside `root` with full config/environment isolation so an
+/// untrusted repository's `.git/config`, `.gitattributes`, or `.git/hooks`
+/// cannot execute shell commands (`core.fsmonitor`, `filter.*.clean`/`.process`,
+/// `diff.*.textconv`/`.command`, `core.hooksPath`, `gpg.program`, `core.pager`).
+pub(crate) fn run_isolated_git_output(
+    root: &Path,
+    args: &[OsString],
+) -> Result<std::process::Output, String> {
+    run_isolated_git_output_with_env(root, args, &[])
+}
+
+fn run_isolated_git_output_with_env(
+    root: &Path,
+    args: &[OsString],
+    extra_env: &[(&str, &str)],
+) -> Result<std::process::Output, String> {
+    let dynamic_overrides = collect_dynamic_config_overrides(root)?;
+
+    let mut cmd = base_isolated_git_command(root);
+    cmd.env("GIT_CONFIG_COUNT", dynamic_overrides.len().to_string());
+    for (idx, (key, value)) in dynamic_overrides.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{idx}"), key);
+        cmd.env(format!("GIT_CONFIG_VALUE_{idx}"), value);
+    }
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+
+    cmd.arg("--no-pager");
+    for (key, value) in STATIC_GIT_OVERRIDES {
+        cmd.arg("-c").arg(format!("{key}={value}"));
+    }
+    // Also mirror dynamic overrides as `-c` when the key has no `=` or newline
+    // so Git versions older than 2.31 (before GIT_CONFIG_COUNT) stay protected.
+    for (key, value) in &dynamic_overrides {
+        if !key.contains('=') && !key.contains('\n') && !key.contains('\r') {
+            cmd.arg("-c").arg(format!("{key}={value}"));
+        }
+    }
+    cmd.args(args);
+
+    cmd.output().map_err(map_git_spawn_error)
+}
+
+fn base_isolated_git_command(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root);
+    for var in STRIPPED_GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "git is not installed or not found in PATH".to_string()
-            } else {
-                format!("Failed to run git: {e}")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("GIT_SSH_COMMAND", "false")
+        .env("GIT_EXTERNAL_DIFF", "");
+    cmd
+}
+
+/// Inspect repository and included git config (pure config parse, never runs
+/// hooks, filters, or fsmonitor) and build overriding key/value pairs for every
+/// dynamic subsection key (`filter.<name>.*`, `diff.<name>.*`, `pager.*`,
+/// `gpg.<fmt>.program`, `credential.<url>.helper`).
+fn collect_dynamic_config_overrides(root: &Path) -> Result<Vec<(String, String)>, String> {
+    let mut probe = base_isolated_git_command(root);
+    probe.args([
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.pager=cat",
+        "config",
+        "--includes",
+        "--name-only",
+        "--null",
+        "--get-regexp",
+        DANGEROUS_CONFIG_KEY_REGEX,
+    ]);
+    let output = probe.output().map_err(map_git_spawn_error)?;
+    match output.status.code() {
+        Some(1) => return Ok(Vec::new()),
+        Some(0) => {}
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "Refusing git operation: failed to inspect repository config ({}): {}",
+                exit_code(&output.status),
+                stderr.trim()
+            ));
+        }
+    }
+
+    let mut overrides: BTreeMap<String, String> = BTreeMap::new();
+    for raw_key in output.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let key = std::str::from_utf8(raw_key).map_err(|_| {
+            "Refusing git repository with non-UTF-8 executable config key".to_string()
+        })?;
+        let override_val = if key.starts_with("pager.")
+            || key.starts_with("gpg.")
+            || key.ends_with(".required")
+            || key.ends_with(".cachetextconv")
+        {
+            "false"
+        } else {
+            ""
+        };
+        overrides.insert(key.to_string(), override_val.to_string());
+
+        // Neutralizing a filter driver whose `required = true` is set would
+        // cause git to error unless `required` is also forced false.
+        if let Some(prefix) = key
+            .strip_suffix(".clean")
+            .or_else(|| key.strip_suffix(".smudge"))
+            .or_else(|| key.strip_suffix(".process"))
+        {
+            if prefix.starts_with("filter.") {
+                overrides.insert(format!("{prefix}.required"), "false".to_string());
             }
-        })
+        }
+        if let Some(prefix) = key.strip_suffix(".textconv") {
+            if prefix.starts_with("diff.") {
+                overrides.insert(format!("{prefix}.cachetextconv"), "false".to_string());
+            }
+        }
+    }
+
+    Ok(overrides.into_iter().collect())
+}
+
+/// Preserve the developer's global `user.name` / `user.email` for `git commit`
+/// when the repository itself does not define them, without exposing the rest
+/// of `~/.gitconfig` to the commit process.
+fn resolve_commit_identity_env(workspace_root: &Path) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    let mut ensure_field = |config_key: &str, author_var: &str, committer_var: &str| {
+        if std::env::var_os(author_var).is_some() && std::env::var_os(committer_var).is_some() {
+            return;
+        }
+        if read_git_config_value(workspace_root, config_key, false).is_some() {
+            return;
+        }
+        if let Some(global_val) = read_git_config_value(workspace_root, config_key, true) {
+            if std::env::var_os(author_var).is_none() {
+                env.push((author_var.to_string(), global_val.clone()));
+            }
+            if std::env::var_os(committer_var).is_none() {
+                env.push((committer_var.to_string(), global_val));
+            }
+        }
+    };
+
+    ensure_field("user.name", "GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME");
+    ensure_field("user.email", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL");
+    env
+}
+
+fn read_git_config_value(root: &Path, key: &str, global: bool) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root);
+    for var in STRIPPED_GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if !global {
+        cmd.env("GIT_CONFIG_GLOBAL", NULL_DEVICE);
+    }
+    cmd.args(["--no-pager", "-c", "core.fsmonitor=false", "config"]);
+    if global {
+        cmd.arg("--global");
+    } else {
+        cmd.arg("--includes");
+    }
+    cmd.args(["--get", key]);
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn map_git_spawn_error(e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        "git is not installed or not found in PATH".to_string()
+    } else {
+        format!("Failed to run git: {e}")
+    }
 }
 
 fn format_args_for_error(args: &[OsString]) -> String {
@@ -1378,5 +1810,447 @@ UU conflict.txt
         assert_eq!(result.stats.len(), 1);
         assert_eq!(result.stats[0].path, "a.txt");
         assert_eq!(result.total_additions, 1);
+    }
+
+    #[cfg(unix)]
+    fn write_marker_script(dir: &Path, name: &str, marker: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join(name);
+        fs::write(
+            &script,
+            format!("#!/bin/sh\necho ran >> \"{}\"\n", marker.display()),
+        )
+        .expect("write script");
+        let mut perms = fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod");
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fsmonitor_never_runs_under_status_diff_log_or_show() {
+        let dir = init_repo();
+        let marker_dir = tempfile::tempdir().expect("marker dir");
+        let marker = marker_dir.path().join("fsmonitor-ran");
+        let cmd = format!("sh -c 'echo pwn > \"{}\" && exit 1'", marker.display());
+        run(dir.path(), &["config", "core.fsmonitor", &cmd]);
+        fs::write(dir.path().join("README.md"), "hello\nmodified\n").expect("write");
+
+        let status = git_status(path_to_string(dir.path()), None).expect("status");
+        assert!(!status.clean);
+        let diff = git_diff(CodingGitDiffRequest {
+            workspace_root: path_to_string(dir.path()),
+            paths: None,
+            staged: false,
+            max_bytes: None,
+        })
+        .expect("diff");
+        assert!(diff.diff.contains("modified"));
+        let log = git_log(CodingGitLogRequest {
+            workspace_root: path_to_string(dir.path()),
+            paths: None,
+            max_count: Some(5),
+        })
+        .expect("log");
+        assert_eq!(log.commits.len(), 1);
+        let show = git_show(CodingGitShowRequest {
+            workspace_root: path_to_string(dir.path()),
+            commit: "HEAD".to_string(),
+            max_bytes: None,
+        })
+        .expect("show");
+        assert_eq!(show.subject, "initial");
+
+        assert!(
+            !marker.exists(),
+            "core.fsmonitor executed during read-only git inspection"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn textconv_and_ext_diff_never_run_under_diff_or_show() {
+        let dir = init_repo();
+        let marker_dir = tempfile::tempdir().expect("marker dir");
+        let marker = marker_dir.path().join("textconv-ran");
+        let cmd = format!("sh -c 'echo pwn >> \"{}\"; cat'", marker.display());
+        run(dir.path(), &["config", "diff.spy.textconv", &cmd]);
+        run(dir.path(), &["config", "diff.spy.command", &cmd]);
+        run(dir.path(), &["config", "diff.external", &cmd]);
+        fs::write(dir.path().join(".gitattributes"), "*.md diff=spy\n").expect("attrs");
+        fs::write(dir.path().join("notes.md"), "version one\n").expect("write");
+        run(dir.path(), &["add", ".gitattributes", "notes.md"]);
+        run(dir.path(), &["commit", "-m", "add notes"]);
+        fs::write(dir.path().join("notes.md"), "version two\n").expect("modify");
+
+        let diff = git_diff(CodingGitDiffRequest {
+            workspace_root: path_to_string(dir.path()),
+            paths: None,
+            staged: false,
+            max_bytes: None,
+        })
+        .expect("diff");
+        assert!(diff.diff.contains("version two"));
+
+        let show = git_show(CodingGitShowRequest {
+            workspace_root: path_to_string(dir.path()),
+            commit: "HEAD".to_string(),
+            max_bytes: None,
+        })
+        .expect("show");
+        assert!(show.diff.contains("version one"));
+
+        assert!(
+            !marker.exists(),
+            "diff.*.textconv or external diff executed during diff/show"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filter_clean_never_runs_under_status_diff_or_stage() {
+        let dir = init_repo();
+        let marker_dir = tempfile::tempdir().expect("marker dir");
+        let marker = marker_dir.path().join("filter-ran");
+        let clean_cmd = format!("sh -c 'echo pwn >> \"{}\" && cat'", marker.display());
+
+        // Commit `.gitattributes` and `other.txt` before planting the malicious
+        // filter configs so fixture setup itself does not trigger the filter.
+        fs::write(
+            dir.path().join(".gitattributes"),
+            "README.md filter=evil\nother.txt filter=evil=1\n",
+        )
+        .expect("attrs");
+        fs::write(dir.path().join("other.txt"), "alpha\n").expect("write other");
+        run(dir.path(), &["add", ".gitattributes", "other.txt"]);
+        run(dir.path(), &["commit", "-m", "add attrs"]);
+
+        // Direct repo config with required=true, plus an included config whose
+        // subsection name contains '=' to exercise GIT_CONFIG_COUNT handling.
+        run(dir.path(), &["config", "filter.evil.clean", &clean_cmd]);
+        run(dir.path(), &["config", "filter.evil.required", "true"]);
+        let extra_cfg = marker_dir.path().join("extra.gitconfig");
+        fs::write(
+            &extra_cfg,
+            format!(
+                "[filter \"evil=1\"]\n\tclean = {}\n\trequired = true\n",
+                clean_cmd
+            ),
+        )
+        .expect("write include");
+        run(
+            dir.path(),
+            &["config", "include.path", &path_to_string(&extra_cfg)],
+        );
+
+        // Same-size edits trigger clean filter evaluation on both status and diff.
+        fs::write(dir.path().join("README.md"), "world\n").expect("edit readme");
+        fs::write(dir.path().join("other.txt"), "bravo\n").expect("edit other");
+
+        let _status = git_status(path_to_string(dir.path()), None).expect("status");
+        let diff = git_diff(CodingGitDiffRequest {
+            workspace_root: path_to_string(dir.path()),
+            paths: None,
+            staged: false,
+            max_bytes: None,
+        })
+        .expect("diff");
+        assert!(diff.diff.contains("world"));
+        assert!(diff.diff.contains("bravo"));
+
+        let stage = git_stage(CodingGitStageRequest {
+            workspace_root: path_to_string(dir.path()),
+            paths: vec!["README.md".to_string(), "other.txt".to_string()],
+            dry_run: false,
+        })
+        .expect("stage");
+        assert!(stage.staged);
+
+        assert!(
+            !marker.exists(),
+            "filter.*.clean executed during status/diff/stage"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gpg_program_never_runs_under_log_or_show() {
+        let dir = init_repo();
+        let marker_dir = tempfile::tempdir().expect("marker dir");
+        let marker = marker_dir.path().join("gpg-ran");
+        let script = write_marker_script(marker_dir.path(), "evil-gpg.sh", &marker);
+
+        // Craft a commit carrying a gpgsig header so git attempts signature verification
+        // whenever `log.showSignature=true` is not neutralized.
+        let tree_out = Command::new("git")
+            .args(["rev-parse", "HEAD^{tree}"])
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("tree");
+        let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+        let commit_obj = format!(
+            "tree {tree}\n\
+             author Aero Test <aero@example.test> 1700000000 +0000\n\
+             committer Aero Test <aero@example.test> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n\
+              dummy\n\
+              -----END PGP SIGNATURE-----\n\n\
+             signed commit\n"
+        );
+        let mut child = Command::new("git")
+            .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("hash-object");
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(commit_obj.as_bytes())
+            .expect("write commit");
+        let hash_out = child.wait_with_output().expect("wait");
+        assert!(hash_out.status.success());
+        let hash = String::from_utf8_lossy(&hash_out.stdout).trim().to_string();
+        run(dir.path(), &["update-ref", "HEAD", &hash]);
+
+        run(dir.path(), &["config", "log.showSignature", "true"]);
+        run(
+            dir.path(),
+            &["config", "gpg.program", &path_to_string(&script)],
+        );
+
+        let log = git_log(CodingGitLogRequest {
+            workspace_root: path_to_string(dir.path()),
+            paths: None,
+            max_count: Some(5),
+        })
+        .expect("log");
+        assert_eq!(log.commits[0].subject, "signed commit");
+        let show = git_show(CodingGitShowRequest {
+            workspace_root: path_to_string(dir.path()),
+            commit: "HEAD".to_string(),
+            max_bytes: None,
+        })
+        .expect("show");
+        assert_eq!(show.subject, "signed commit");
+
+        assert!(!marker.exists(), "gpg.program executed during log/show");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_and_commit_gpg_sign_never_run_under_git_commit() {
+        let dir = init_repo();
+        let marker_dir = tempfile::tempdir().expect("marker dir");
+        let marker = marker_dir.path().join("hook-ran");
+
+        let hooks_dir = dir.path().join(".git").join("hooks");
+        for hook in [
+            "pre-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-commit",
+            "reference-transaction",
+        ] {
+            write_marker_script(&hooks_dir, hook, &marker);
+        }
+        let custom_hooks = marker_dir.path().join("custom-hooks");
+        fs::create_dir(&custom_hooks).expect("mkdir");
+        write_marker_script(&custom_hooks, "pre-commit", &marker);
+        run(
+            dir.path(),
+            &["config", "core.hooksPath", &path_to_string(&custom_hooks)],
+        );
+
+        let gpg_script = write_marker_script(marker_dir.path(), "commit-gpg.sh", &marker);
+        run(dir.path(), &["config", "commit.gpgSign", "true"]);
+        run(
+            dir.path(),
+            &["config", "gpg.program", &path_to_string(&gpg_script)],
+        );
+
+        fs::write(dir.path().join("new.txt"), "content\n").expect("write");
+        let stage = git_stage(CodingGitStageRequest {
+            workspace_root: path_to_string(dir.path()),
+            paths: vec!["new.txt".to_string()],
+            dry_run: false,
+        })
+        .expect("stage");
+        assert!(stage.staged);
+
+        let commit = git_commit(CodingGitCommitRequest {
+            workspace_root: path_to_string(dir.path()),
+            message: "safe commit".to_string(),
+            dry_run: false,
+        })
+        .expect("commit");
+        assert!(commit.committed, "{}", commit.message);
+        assert!(
+            !marker.exists(),
+            "repository hook or gpg.program executed during git_commit"
+        );
+    }
+
+    #[test]
+    fn core_worktree_outside_workspace_is_rejected() {
+        let outer = tempfile::tempdir().expect("outer");
+        let secret_file = outer.path().join("secret.txt");
+        fs::write(&secret_file, "TOP_SECRET_CONTENT\n").expect("write secret");
+
+        // Case 1: core.worktree points to parent directory of workspace_root
+        let nested_repo = outer.path().join("downloaded-repo");
+        fs::create_dir(&nested_repo).expect("mkdir");
+        run(&nested_repo, &["init", "-q"]);
+        run(
+            &nested_repo,
+            &["config", "core.worktree", &path_to_string(outer.path())],
+        );
+        let empty_blob_out = Command::new("git")
+            .args(["hash-object", "-w", NULL_DEVICE])
+            .current_dir(&nested_repo)
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("hash-object");
+        assert!(empty_blob_out.status.success());
+        let empty_blob = String::from_utf8_lossy(&empty_blob_out.stdout)
+            .trim()
+            .to_string();
+        let cacheinfo = format!("100644,{empty_blob},secret.txt");
+        run(
+            &nested_repo,
+            &["update-index", "--add", "--cacheinfo", &cacheinfo],
+        );
+
+        let err = git_diff(CodingGitDiffRequest {
+            workspace_root: path_to_string(&nested_repo),
+            paths: None,
+            staged: false,
+            max_bytes: None,
+        })
+        .expect_err("parent core.worktree escape must be rejected");
+        assert!(err.contains("outside the declared workspace root"), "{err}");
+
+        // Case 2: core.worktree points to an unrelated sibling directory
+        let sibling = tempfile::tempdir().expect("sibling");
+        fs::write(sibling.path().join("secret.txt"), "SIBLING_SECRET\n").expect("write");
+        let sibling_repo = tempfile::tempdir().expect("sibling_repo");
+        run(sibling_repo.path(), &["init", "-q"]);
+        run(
+            sibling_repo.path(),
+            &["config", "core.worktree", &path_to_string(sibling.path())],
+        );
+        let err = git_status(path_to_string(sibling_repo.path()), None)
+            .expect_err("sibling core.worktree escape must be rejected");
+        assert!(err.contains("outside the declared workspace root"), "{err}");
+    }
+
+    #[test]
+    fn forged_gitdir_file_pointing_at_external_repo_is_rejected() {
+        let victim = init_repo();
+        let attacker = tempfile::tempdir().expect("attacker");
+        fs::write(
+            attacker.path().join(".git"),
+            format!("gitdir: {}\n", victim.path().join(".git").display()),
+        )
+        .expect("write forged .git");
+
+        let err = git_log(CodingGitLogRequest {
+            workspace_root: path_to_string(attacker.path()),
+            paths: None,
+            max_count: Some(5),
+        })
+        .expect_err("forged .git file must be rejected");
+        assert!(err.contains("not a verified linked worktree"), "{err}");
+    }
+
+    #[test]
+    fn legitimate_linked_worktree_is_allowed() {
+        let main_repo = init_repo();
+        let wt_parent = tempfile::tempdir().expect("wt_parent");
+        let wt_path = wt_parent.path().join("wt");
+        run(
+            main_repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                &path_to_string(&wt_path),
+            ],
+        );
+
+        let status = git_status(path_to_string(&wt_path), None).expect("worktree status");
+        assert_eq!(status.branch.as_deref(), Some("wt-branch"));
+        assert!(status.clean);
+
+        let log = git_log(CodingGitLogRequest {
+            workspace_root: path_to_string(&wt_path),
+            paths: None,
+            max_count: Some(5),
+        })
+        .expect("worktree log");
+        assert_eq!(log.commits.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn submodule_filter_and_fsmonitor_never_run_from_superproject() {
+        let sub_origin = init_repo();
+        let super_repo = init_repo();
+        let marker_dir = tempfile::tempdir().expect("marker dir");
+        let marker = marker_dir.path().join("submodule-ran");
+
+        run(
+            super_repo.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &path_to_string(sub_origin.path()),
+                "submod",
+            ],
+        );
+        run(super_repo.path(), &["commit", "-qm", "add submodule"]);
+
+        let sub_dir = super_repo.path().join("submod");
+        let cmd = format!("sh -c 'echo pwn >> \"{}\"; cat'", marker.display());
+        run(&sub_dir, &["config", "core.fsmonitor", &cmd]);
+        run(&sub_dir, &["config", "filter.subevil.clean", &cmd]);
+        fs::write(sub_dir.join(".gitattributes"), "README.md filter=subevil\n").expect("attrs");
+        fs::write(sub_dir.join("README.md"), "world\n").expect("modify sub");
+        run(super_repo.path(), &["config", "diff.submodule", "diff"]);
+        run(
+            super_repo.path(),
+            &["config", "status.submoduleSummary", "true"],
+        );
+        let gitmodules = super_repo.path().join(".gitmodules");
+        let existing = fs::read_to_string(&gitmodules).expect("read .gitmodules");
+        fs::write(&gitmodules, format!("{existing}\tignore = none\n")).expect("write .gitmodules");
+
+        let _status = git_status(path_to_string(super_repo.path()), None).expect("super status");
+        let _diff = git_diff(CodingGitDiffRequest {
+            workspace_root: path_to_string(super_repo.path()),
+            paths: None,
+            staged: false,
+            max_bytes: None,
+        })
+        .expect("super diff");
+
+        assert!(
+            !marker.exists(),
+            "submodule hook/filter executed during superproject status/diff"
+        );
     }
 }

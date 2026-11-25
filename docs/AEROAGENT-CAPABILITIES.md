@@ -142,6 +142,8 @@ for the closed public action contract.
 
 `coding_diagnostics` requires a backend approval grant because compiler and linter runs can execute workspace build scripts, proc-macros and configuration code. Its GUI classification is medium, like curated checks and verification; a diagnostic run is not a read-only safety guarantee.
 
+`coding_git_*` and automatic git context inspection execute `git` with config and environment isolation (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `--no-pager`, `--no-ext-diff`, `--no-textconv`, `--no-show-signature`, `--ignore-submodules=dirty`, disabled `core.fsmonitor`, `core.hooksPath`, `gpg.program`, and neutralized dynamic `filter.*`/`diff.*` drivers), and enforce that the resolved git worktree stays within the declared workspace root.
+
 ### Archives and recovery
 
 | Tool | GUI approval level |

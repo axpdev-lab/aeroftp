@@ -287,6 +287,50 @@ function checkCurve25519LockGuard() {
   }
 }
 
+function checkGitConfigIsolation() {
+  const codingGitFile = 'src-tauri/src/coding_git.rs';
+  const contextIntelFile = 'src-tauri/src/context_intelligence.rs';
+  const providerCmdsFile = 'src-tauri/src/provider_commands.rs';
+
+  const codingGit = read(codingGitFile);
+  const contextIntel = read(contextIntelFile);
+  const providerCmds = read(providerCmdsFile);
+
+  const requiredCodingGitTokens = [
+    '.env("GIT_CONFIG_NOSYSTEM", "1")',
+    '.env("GIT_CONFIG_GLOBAL", NULL_DEVICE)',
+    '("core.fsmonitor", "false")',
+    '("core.hooksPath", NULL_DEVICE)',
+    '("log.showSignature", "false")',
+    '"--no-textconv"',
+    '"--no-ext-diff"',
+    '"--no-show-signature"',
+    '"--ignore-submodules=dirty"',
+    'if !repo_root.starts_with(&workspace_root)',
+    'collect_dynamic_config_overrides',
+  ];
+
+  for (const token of requiredCodingGitTokens) {
+    assert(
+      codingGit.includes(token),
+      `git config isolation regression: missing token in ${codingGitFile}: ${token}`
+    );
+  }
+
+  assert(
+    contextIntel.includes('crate::coding_git::validate_git_context_root(') &&
+      contextIntel.includes('crate::coding_git::run_isolated_git_output(') &&
+      !contextIntel.includes('std::process::Command::new("git")'),
+    `git config isolation regression: ${contextIntelFile} must use shared isolated git helpers`
+  );
+
+  assert(
+    providerCmds.includes('crate::coding_git::run_isolated_git_output(') &&
+      providerCmds.includes('crate::coding_git::validate_git_context_root('),
+    `git config isolation regression: ${providerCmdsFile} must isolate read-only git inspection`
+  );
+}
+
 function run() {
   const checks = [
     ['curve25519-dalek lock guard (RUSTSEC-2026-0620)', checkCurve25519LockGuard],
@@ -295,6 +339,7 @@ function run() {
     ['OAuth/settings leak guard', checkOauthSettingsLeakGuard],
     ['Settings vault migration', checkSettingsVaultMigration],
     ['Plugin sandbox constraints', checkPluginSandboxConstraints],
+    ['Git config isolation', checkGitConfigIsolation],
   ];
 
   console.log('=== Security Regression Suite (MVP) ===');

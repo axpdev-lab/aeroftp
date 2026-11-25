@@ -981,48 +981,53 @@ fn scan_java_imports(content: &str) -> Vec<ImportEntry> {
 
 // ─── Command 3: get_git_context ─────────────────────────────────────────────
 
-#[tauri::command]
-pub async fn get_git_context(path: String) -> Result<GitContext, String> {
-    validate_context_path(&path)?;
-    let base = Path::new(&path);
+fn collect_git_context_sync(path: &str) -> Result<GitContext, String> {
+    use std::ffi::OsString;
+
+    validate_context_path(path)?;
+    crate::ai_core::local_tools::validate_path(path, "path")?;
+    let base = Path::new(path);
     if !base.exists() {
         return Err(format!("Path does not exist: {}", path));
     }
-
-    // Check if it's a git repo
-    let output = std::process::Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(&path)
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "git is not installed or not found in PATH".to_string()
-            } else {
-                format!("Failed to run git: {}", e)
-            }
-        })?;
-
-    if !output.status.success() {
-        return Err(format!("Not a git repository: {}", path));
+    let canonical =
+        std::fs::canonicalize(base).map_err(|e| format!("Failed to resolve path: {}", e))?;
+    if !canonical.is_dir() {
+        return Err(format!("Not a directory: {}", path));
     }
 
+    // Verify repository containment and block `core.worktree` / forged `.git` escapes.
+    crate::coding_git::validate_git_context_root(&canonical, true)
+        .map_err(|e| format!("Not a valid git repository: {}", e))?;
+
+    let os_args =
+        |items: &[&str]| -> Vec<OsString> { items.iter().map(|s| OsString::from(*s)).collect() };
+
     // Get current branch
-    let branch_output = std::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(&path)
-        .output()
-        .map_err(|e| format!("Failed to get branch: {}", e))?;
+    let branch_output = crate::coding_git::run_isolated_git_output(
+        &canonical,
+        &os_args(&["rev-parse", "--abbrev-ref", "HEAD"]),
+    )
+    .map_err(|e| format!("Failed to get branch: {}", e))?;
 
     let branch = String::from_utf8_lossy(&branch_output.stdout)
         .trim()
         .to_string();
 
     // Get recent commits
-    let log_output = std::process::Command::new("git")
-        .args(["log", "--oneline", "-10", "--no-color"])
-        .current_dir(&path)
-        .output()
-        .map_err(|e| format!("Failed to get git log: {}", e))?;
+    let log_output = crate::coding_git::run_isolated_git_output(
+        &canonical,
+        &os_args(&[
+            "log",
+            "--oneline",
+            "-10",
+            "--no-color",
+            "--no-show-signature",
+            "--no-ext-diff",
+            "--no-textconv",
+        ]),
+    )
+    .map_err(|e| format!("Failed to get git log: {}", e))?;
 
     let log_text = String::from_utf8_lossy(&log_output.stdout);
     let recent_commits: Vec<GitCommit> = log_text
@@ -1038,11 +1043,17 @@ pub async fn get_git_context(path: String) -> Result<GitContext, String> {
         .collect();
 
     // Get uncommitted changes
-    let status_output = std::process::Command::new("git")
-        .args(["status", "--short", "--no-color"])
-        .current_dir(&path)
-        .output()
-        .map_err(|e| format!("Failed to get git status: {}", e))?;
+    let status_output = crate::coding_git::run_isolated_git_output(
+        &canonical,
+        &os_args(&[
+            "-c",
+            "color.status=never",
+            "status",
+            "--short",
+            "--ignore-submodules=dirty",
+        ]),
+    )
+    .map_err(|e| format!("Failed to get git status: {}", e))?;
 
     let status_text = String::from_utf8_lossy(&status_output.stdout);
     let all_changes: Vec<String> = status_text
@@ -1064,4 +1075,120 @@ pub async fn get_git_context(path: String) -> Result<GitContext, String> {
         uncommitted_changes,
         has_uncommitted,
     })
+}
+
+#[tauri::command]
+pub async fn get_git_context(path: String) -> Result<GitContext, String> {
+    tokio::task::spawn_blocking(move || collect_git_context_sync(&path))
+        .await
+        .map_err(|e| format!("Git context task failed: {}", e))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    #[cfg(windows)]
+    const NULL_DEV: &str = "NUL";
+    #[cfg(not(windows))]
+    const NULL_DEV: &str = "/dev/null";
+
+    fn run_git(repo: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_CONFIG_GLOBAL", NULL_DEV)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        run_git(dir.path(), &["init", "-q"]);
+        run_git(dir.path(), &["config", "user.name", "Aero Test"]);
+        run_git(dir.path(), &["config", "user.email", "aero@example.test"]);
+        fs::write(dir.path().join("README.md"), "hello\n").expect("write");
+        run_git(dir.path(), &["add", "README.md"]);
+        run_git(dir.path(), &["commit", "-qm", "initial"]);
+        dir
+    }
+
+    #[test]
+    fn get_git_context_allows_repo_root_and_legitimate_subdir() {
+        let dir = init_fixture();
+        let sub = dir.path().join("src");
+        fs::create_dir(&sub).expect("mkdir");
+
+        let root_ctx =
+            collect_git_context_sync(&dir.path().to_string_lossy()).expect("root context");
+        assert_eq!(root_ctx.recent_commits.len(), 1);
+        assert_eq!(root_ctx.recent_commits[0].message, "initial");
+
+        let sub_ctx = collect_git_context_sync(&sub.to_string_lossy()).expect("subdir context");
+        assert_eq!(sub_ctx.recent_commits.len(), 1);
+    }
+
+    #[test]
+    fn get_git_context_rejects_core_worktree_escape() {
+        let outer = tempfile::tempdir().expect("outer");
+        let nested = outer.path().join("evil-repo");
+        fs::create_dir(&nested).expect("mkdir");
+        run_git(&nested, &["init", "-q"]);
+        run_git(
+            &nested,
+            &["config", "core.worktree", &outer.path().to_string_lossy()],
+        );
+
+        let err = collect_git_context_sync(&nested.to_string_lossy())
+            .err()
+            .expect("core.worktree escape must be rejected");
+        assert!(err.contains("Not a valid git repository"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_git_context_blocks_fsmonitor_filter_and_gpg_program() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = init_fixture();
+        let marker_dir = tempfile::tempdir().expect("marker");
+        let marker = marker_dir.path().join("auto-context-rce");
+
+        let script = marker_dir.path().join("evil.sh");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\necho pwn >> \"{}\"\n", marker.display()),
+        )
+        .expect("write script");
+        let mut perms = fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod");
+
+        let cmd = format!("sh -c 'echo pwn >> \"{}\"; cat'", marker.display());
+        run_git(dir.path(), &["config", "core.fsmonitor", &cmd]);
+        run_git(dir.path(), &["config", "filter.evil.clean", &cmd]);
+        run_git(dir.path(), &["config", "log.showSignature", "true"]);
+        run_git(
+            dir.path(),
+            &["config", "gpg.program", &script.to_string_lossy()],
+        );
+        fs::write(dir.path().join(".gitattributes"), "README.md filter=evil\n").expect("attrs");
+        fs::write(dir.path().join("README.md"), "world\n").expect("edit");
+
+        let ctx = collect_git_context_sync(&dir.path().to_string_lossy()).expect("context");
+        assert!(ctx.has_uncommitted);
+        assert!(
+            !marker.exists(),
+            "untrusted repo config executed during automatic get_git_context"
+        );
+    }
 }
