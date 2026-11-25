@@ -2114,10 +2114,11 @@ UU conflict.txt
             &["config", "core.worktree", &path_to_string(outer.path())],
         );
         let empty_blob_out = Command::new("git")
-            .args(["hash-object", "-w", NULL_DEVICE])
+            .args(["hash-object", "-w", "--stdin"])
             .current_dir(&nested_repo)
             .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(std::process::Stdio::null())
             .output()
             .expect("hash-object");
         assert!(empty_blob_out.status.success());
@@ -2157,9 +2158,10 @@ UU conflict.txt
     fn forged_gitdir_file_pointing_at_external_repo_is_rejected() {
         let victim = init_repo();
         let attacker = tempfile::tempdir().expect("attacker");
+        let victim_git_dir = path_to_string(&victim.path().join(".git")).replace('\\', "/");
         fs::write(
             attacker.path().join(".git"),
-            format!("gitdir: {}\n", victim.path().join(".git").display()),
+            format!("gitdir: {victim_git_dir}\n"),
         )
         .expect("write forged .git");
 
