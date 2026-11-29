@@ -1033,6 +1033,9 @@ impl DropboxProvider {
                         .collect();
                     match (exact.len(), other) {
                         (1, _) if !unstated => exact.remove(0),
+                        // None states the level asked, and one states none:
+                        // that one may be it, so no other link is blamed.
+                        (0, _) if unstated => return Err(dropbox_unstated_access()),
                         (0, Some(level)) => return Err(dropbox_other_access(&level)),
                         (0, None) if listed == 0 => {
                             return Err(ProviderError::Other(
@@ -3910,6 +3913,17 @@ mod tests {
         assert_eq!(made.url, "https://www.dropbox.com/scl/fi/own");
         assert_eq!(made.expires_at.as_deref(), Some("2026-12-01T00:00:00Z"));
         assert!(called(&calls, "/sharing/modify_shared_link_settings").is_empty());
+        // An edit link beside one of unstated level: the other may be the
+        // view link asked for, so the error is the unstated one, and
+        // nothing is changed or revoked.
+        let (mut p, calls) = dropbox_sharing("editor", None, None, None).await;
+        let err = p
+            .create_share_link("/a.txt", ShareLinkOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not say whether"), "{err}");
+        assert!(called(&calls, "/sharing/modify_shared_link_settings").is_empty());
+        assert!(called(&calls, "/sharing/revoke_shared_link").is_empty());
         // Existing edit links are not handed out for a view link.
         let (mut p, calls) = dropbox_sharing("editor", Some("editor"), None, None).await;
         let err = p

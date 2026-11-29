@@ -531,8 +531,15 @@ fn server_message(body: &str, base_url: &str, sent: &[String]) -> String {
     };
     // A `\` left in a JSON message once its entities are decoded
     // (`&#92;u002f`) can still spell a sent value in an escape no matcher
-    // reads, as `json_reply_without_sent_values` holds.
-    if from_json && sent.iter().any(|value| !value.is_empty()) && decoded.contains('\\') {
+    // reads, as `json_reply_without_sent_values` holds. A saved URL's query
+    // is a secret too (an anonymous profile's `?token=`), cut out below in
+    // its raw and decoded spellings only.
+    let query_secret = url::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.query().map(|query| !query.is_empty()))
+        .unwrap_or(false);
+    let any_secret = sent.iter().any(|value| !value.is_empty()) || query_secret;
+    if from_json && any_secret && decoded.contains('\\') {
         return format!(
             "a reply of {} bytes, withheld: its message holds an escape",
             body.len()
@@ -8850,6 +8857,28 @@ mod tests {
     /// its characters percent-encoded and the rest raw (`ab%2Fcd+secret` for
     /// `ab/cd+secret`). The reason around the echo is still shown when the
     /// echo can be cut out; a message that keeps a `\` is withheld whole.
+    /// An anonymous profile sends no secret of its own, but the saved URL's
+    /// query can hold one (`?token=`): a JSON message that still holds an
+    /// escape once decoded (`&#92;u002d`) is withheld, as with a sent value;
+    /// one without an escape is still read.
+    #[test]
+    fn a_saved_query_echoed_through_a_json_escape_is_withheld() {
+        let base = "https://dav.example.com/remote.php/dav/files/u/?token=abc-def-ghi-123";
+        let shown = server_message(
+            // `&#92;` is a `\`: decoded, the message spells `abc\u002d...`,
+            // which no matcher reads (a plain `\u002d` the JSON read decodes).
+            r#"{"message":"bad token abc&#92;u002ddef-ghi-123"}"#,
+            base,
+            &[],
+        );
+        for spelling in ["abc-def-ghi-123", r"abc\u002ddef-ghi-123", "def-ghi-123"] {
+            assert!(!shown.contains(spelling), "{shown}");
+        }
+        assert!(shown.contains("withheld"), "{shown}");
+        let plain = server_message(r#"{"message":"Quota exceeded"}"#, base, &[]);
+        assert_eq!(plain, "Quota exceeded");
+    }
+
     /// A message element inside a JSON body is JSON text: an escape in it
     /// (`\u002f` for `/`) can spell a sent value no matcher reads, so it is
     /// withheld, as a JSON `"message"` holding one is. The same element in

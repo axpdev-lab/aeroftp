@@ -2610,7 +2610,7 @@ impl B2Provider {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| ProviderError::Other(format!("{NO_EXACT_LINK}: {e}")))?;
-        let probe = probe_client
+        let mut probe = probe_client
             .get(&presigned)
             .header(reqwest::header::RANGE, "bytes=0-0")
             .send()
@@ -2630,15 +2630,23 @@ impl B2Provider {
                 .and_then(|range| range.to_str().ok())
                 == Some("bytes */0");
         // A first byte is the object: the whole of it (a server that ignores
-        // the range) or the range asked for. Another 2xx (a `204`, a `206`
-        // of other bytes) shows no download.
-        let first_byte = status == reqwest::StatusCode::OK
-            || (status == reqwest::StatusCode::PARTIAL_CONTENT
-                && probe
-                    .headers()
-                    .get(reqwest::header::CONTENT_RANGE)
-                    .and_then(|range| range.to_str().ok())
-                    .is_some_and(|range| range.starts_with("bytes 0-0/")));
+        // the range, read no further) or the range asked for, delivered: a
+        // `206` whose headers promise the byte and whose body breaks off is
+        // no download. Another 2xx (a `204`, a `206` of other bytes) shows
+        // none either.
+        let first_byte = if status == reqwest::StatusCode::OK {
+            true
+        } else if status == reqwest::StatusCode::PARTIAL_CONTENT
+            && probe
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|range| range.to_str().ok())
+                .is_some_and(|range| range.starts_with("bytes 0-0/"))
+        {
+            matches!(probe.chunk().await, Ok(Some(byte)) if !byte.is_empty())
+        } else {
+            false
+        };
         if first_byte || empty_object {
             // A link that expired while the probe was answered opens nothing.
             if chrono::Utc::now() >= signed_at + chrono::Duration::seconds(valid as i64) {
@@ -7106,6 +7114,16 @@ mod tests {
                 }),
             )
             .route(
+                "/test-bucket/d/cut.pdf",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        [(axum::http::header::CONTENT_RANGE, "bytes 0-0/9")],
+                        "",
+                    )
+                }),
+            )
+            .route(
                 "/test-bucket/d/whole.pdf",
                 axum::routing::get(|| async { (axum::http::StatusCode::OK, "whole") }),
             )
@@ -7174,7 +7192,7 @@ mod tests {
         assert!(odd.is_err(), "{odd:?}");
         // A bodyless 2xx, or a range other than the first byte, shows no
         // download; the whole object (a range ignored) does.
-        for path in ["/d/nobody.pdf", "/d/elsewise.pdf"] {
+        for path in ["/d/nobody.pdf", "/d/elsewise.pdf", "/d/cut.pdf"] {
             let shown = provider
                 .create_share_link(path, ShareLinkOptions::default())
                 .await;

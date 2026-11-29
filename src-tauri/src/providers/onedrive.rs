@@ -2612,8 +2612,11 @@ impl StorageProvider for OneDriveProvider {
         // A permission the item had before is a link Graph gave back: its
         // password, if it has one, is the old one, and Graph shows no
         // password, so the one sent is not confirmed.
-        let reused =
-            matches!((&result.id, &before), (Some(id), Some(before)) if before.contains(id));
+        // Graph answers `201 Created` for a link it made and `200 OK` for one
+        // the item had: a link another client made after the item's links
+        // were read is not in `before`, and still answers 200.
+        let reused = status != reqwest::StatusCode::CREATED
+            || matches!((&result.id, &before), (Some(id), Some(before)) if before.contains(id));
         let missing = if options.password.is_some() && result.has_password == Some(false) {
             Some("the password")
         } else if options.password.is_some() && reused {
@@ -3758,6 +3761,7 @@ mod tests {
                     let body = axum::body::to_bytes(req.into_body(), 1 << 16).await.unwrap();
                     let sent: serde_json::Value =
                         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                    // Graph's 201 for a link it made, 200 for one the item has.
                     let link = |id: &str, extra: serde_json::Value| {
                         let mut answer = serde_json::json!({
                             "id": id, "link": {"webUrl": format!("https://1drv.ms/u/{id}")}
@@ -3765,7 +3769,12 @@ mod tests {
                         for (key, value) in extra.as_object().unwrap() {
                             answer[key] = value.clone();
                         }
-                        axum::Json(answer).into_response()
+                        let status = if id.starts_with("NEW") {
+                            axum::http::StatusCode::CREATED
+                        } else {
+                            axum::http::StatusCode::OK
+                        };
+                        (status, axum::Json(answer)).into_response()
                     };
                     match (method.as_str(), path.as_str()) {
                         ("GET", "/v1.0/me/drive/root:/a.txt") => axum::Json(serde_json::json!({
@@ -3794,6 +3803,11 @@ mod tests {
                                     link("OLD", serde_json::json!({"hasPassword": false}))
                                 }
                                 Some("unstated-pw") => link("NEW2", serde_json::json!({})),
+                                // A link another client made after the
+                                // item's links were read: not in them, 200.
+                                Some("raced-without-pw") => {
+                                    link("RACED", serde_json::json!({"hasPassword": false}))
+                                }
                                 // The link the item had, protected by its
                                 // old password.
                                 Some("old-with-pw") => {
@@ -3869,6 +3883,19 @@ mod tests {
         assert!(
             err.contains("known to carry") && err.contains("left in place"),
             "{err}"
+        );
+        // A link Graph answers with 200 is not this call's, though the
+        // links read before do not hold it: it stays.
+        let err = provider
+            .create_share_link("/a.txt", with("raced-without-pw"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("left in place"), "{err}");
+        assert_eq!(
+            deleted.lock().unwrap().len(),
+            1,
+            "another client's link stays"
         );
         // Without an id nothing says the link is new: it is not removed.
         let err = provider

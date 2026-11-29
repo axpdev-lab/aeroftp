@@ -236,15 +236,32 @@ async fn box_share_error(
 /// body: an answer about a file's shared link can carry the link's URL,
 /// which opens the file while the link lives.
 async fn box_link_status_error(response: reqwest::Response, context_prefix: &str) -> ProviderError {
+    // Box's documented client error codes: a code is shown only when it is
+    // one of them. Its shape says nothing of what it holds, and a refusal
+    // could carry a lowercase secret in that field.
+    const KNOWN: &[&str] = &[
+        "access_denied",
+        "access_denied_insufficient_permissions",
+        "access_denied_item_locked",
+        "access_from_location_blocked",
+        "bad_request",
+        "conflict",
+        "forbidden",
+        "insufficient_scope",
+        "item_name_invalid",
+        "method_not_allowed",
+        "not_found",
+        "precondition_failed",
+        "rate_limit_exceeded",
+        "unauthorized",
+    ];
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     let code = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
-        .and_then(|reply| reply.get("code")?.as_str().map(str::to_string))
-        .filter(|code| {
-            !code.is_empty()
-                && code.len() <= 64
-                && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        .and_then(|reply| {
+            let code = reply.get("code")?.as_str()?;
+            KNOWN.iter().find(|known| **known == code).copied()
         });
     let shown = match code {
         Some(code) => format!("{context_prefix} {status} ({code})"),
@@ -2955,6 +2972,14 @@ impl StorageProvider for BoxProvider {
         // limited to the company or to collaborators, and Box shows only
         // whether a link has a password, never which one.
         let edit_asked = options.permissions.as_deref() == Some("edit");
+        // Without the file's etag the PUT would go out unguarded, and could
+        // open a link another client sets meanwhile: Box types the etag as
+        // optional, and such a file gets no link from here.
+        if before.etag.is_none() {
+            return Err(ProviderError::Other(
+                "Box shows no etag for the file, so a shared link is not made: another client's link set meanwhile could be opened by it; make the link in Box".to_string(),
+            ));
+        }
         if let Some(existing) = &before.shared_link {
             let refused = if existing.effective_access.as_deref() != Some("open") {
                 Some("is not open to anyone with the link, and AeroFTP does not widen it")
@@ -3050,7 +3075,9 @@ impl StorageProvider for BoxProvider {
             Some("the expiry")
         } else if edit && role != Some("can_edit") {
             Some("edit access")
-        } else if !edit && role == Some("can_edit") {
+        } else if !edit && !matches!(role, Some("can_download") | Some("can_preview")) {
+            // Unstated or unknown, the role does not say recipients cannot
+            // edit.
             Some("view-only access")
         } else {
             None
@@ -4127,6 +4154,19 @@ mod tests {
         BoxProvider,
         std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     ) {
+        box_sharing_over_etag(before, serde_json::json!("2"), status, link).await
+    }
+
+    /// `box_sharing_over` with the file's etag as read (`null`: none).
+    async fn box_sharing_over_etag(
+        before: serde_json::Value,
+        etag: serde_json::Value,
+        status: u16,
+        link: serde_json::Value,
+    ) -> (
+        BoxProvider,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
         use std::sync::{Arc, Mutex};
         let puts: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
         let seen = Arc::clone(&puts);
@@ -4138,6 +4178,7 @@ mod tests {
                 let seen = Arc::clone(&seen);
                 let link = link.clone();
                 let before = before.clone();
+                let etag = etag.clone();
                 async move {
                     use axum::response::IntoResponse;
                     match (method.as_str(), uri.path()) {
@@ -4147,7 +4188,7 @@ mod tests {
                         }))
                         .into_response(),
                         ("GET", "/files/77") => {
-                            axum::Json(serde_json::json!({"shared_link": before, "etag": "2"}))
+                            axum::Json(serde_json::json!({"shared_link": before, "etag": etag}))
                                 .into_response()
                         }
                         ("PUT", "/files/77") => {
@@ -4247,7 +4288,7 @@ mod tests {
         let (mut p, _) = box_sharing(
             200,
             serde_json::json!({"url": "https://app.box.com/s/y", "is_password_enabled": true,
-                "unshared_at": within}),
+                "unshared_at": within, "effective_permission": "can_download"}),
         )
         .await;
         let both = ShareLinkOptions {
@@ -4319,6 +4360,34 @@ mod tests {
         assert!(matches!(err, ProviderError::PermissionDenied(_)), "{err:?}");
         assert!(err.to_string().contains("access_denied"), "{err}");
         assert!(!err.to_string().contains("livelinkkey99"), "{err}");
+        // A code Box does not document is not shown, whatever its shape.
+        let app = axum::Router::new().fallback(axum::routing::any(
+            |method: axum::http::Method, uri: axum::http::Uri| async move {
+                use axum::response::IntoResponse;
+                match (method.as_str(), uri.path()) {
+                    ("GET", "/folders/0/items") => axum::Json(serde_json::json!({
+                        "entries": [{"type": "file", "id": "77", "name": "a.txt"}],
+                        "offset": 0, "limit": 1000, "total_count": 1
+                    }))
+                    .into_response(),
+                    _ => (
+                        axum::http::StatusCode::FORBIDDEN,
+                        axum::Json(
+                            serde_json::json!({"type": "error", "code": "livelinkkeysecret"}),
+                        ),
+                    )
+                        .into_response(),
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut p = fixture_connected();
+        p.api_base_override = Some(format!("http://{addr}"));
+        let err = p.remove_share_link("/a.txt").await.unwrap_err();
+        assert!(matches!(err, ProviderError::PermissionDenied(_)), "{err:?}");
+        assert!(!err.to_string().contains("livelinkkeysecret"), "{err}");
     }
 
     /// What Box states of the link decides: an expiry already past opens
@@ -4398,6 +4467,39 @@ mod tests {
         let sent = puts.lock().unwrap().clone();
         assert_eq!(sent.len(), 1, "no removal: {sent:?}");
         assert_eq!(sent[0]["if_match"], "2", "{sent:?}");
+
+        // No etag for the file: no PUT goes out unguarded.
+        let (mut p, puts) = box_sharing_over_etag(
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            200,
+            serde_json::json!({"url": "https://app.box.com/s/x", "effective_permission": "can_download"}),
+        )
+        .await;
+        let err = p
+            .create_share_link("/a.txt", ShareLinkOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no etag"), "{err}");
+        assert!(puts.lock().unwrap().is_empty(), "nothing written");
+        // A view link whose role Box leaves out, or names otherwise, is not
+        // confirmed; a stated download or preview role is.
+        for (role, handed_out) in [
+            (serde_json::Value::Null, false),
+            (serde_json::json!("can_teleport"), false),
+            (serde_json::json!("can_download"), true),
+            (serde_json::json!("can_preview"), true),
+        ] {
+            let (mut p, _) = box_sharing(
+                200,
+                serde_json::json!({"url": "https://app.box.com/s/x", "effective_permission": role}),
+            )
+            .await;
+            let made = p
+                .create_share_link("/a.txt", ShareLinkOptions::default())
+                .await;
+            assert_eq!(made.is_ok(), handed_out, "{role}: {made:?}");
+        }
 
         // What the existing link shows decides before anything is written:
         // a link limited to the company is not widened to open, an edit
@@ -4479,7 +4581,8 @@ mod tests {
                             // No link before the create PUT; `current`
                             // when read again after it.
                             ("GET", "/files/77") if seen.lock().unwrap().is_empty() => {
-                                axum::Json(serde_json::json!({"shared_link": null})).into_response()
+                                axum::Json(serde_json::json!({"shared_link": null, "etag": "1"}))
+                                    .into_response()
                             }
                             ("GET", "/files/77") => axum::Json(serde_json::json!({
                                 "shared_link": {"url": current}, "etag": etag
