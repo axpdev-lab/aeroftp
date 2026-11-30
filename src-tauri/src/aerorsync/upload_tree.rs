@@ -67,7 +67,7 @@ use crate::aerorsync::transport::RawRemoteShellTransport;
 use crate::aerorsync::tree_driver::{flist_entry_cmp, tree_entry_local_path, TreeListLimits};
 use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, SessionRole};
 use crate::aerorsync::xattr_fs::{
-    read_user_xattrs, read_user_xattrs_checked, read_user_xattr_value,
+    is_xattr_not_supported, read_user_xattrs_checked, read_user_xattr_value,
 };
 use tokio::io::AsyncReadExt as _;
 
@@ -503,6 +503,37 @@ fn xattr_sets_equal(a: &[XattrPair], b: &[XattrPair]) -> bool {
     })
 }
 
+/// Session hash of an attribute set, mirroring `xattr_lookup_hash`
+/// (xattrs.c:373-389): the count, then per attribute the name (with its
+/// length) and the datum - the digest for over-threshold values, the
+/// bytes for inline ones. Only a bucket candidate still goes through
+/// [`xattr_sets_equal`], exactly like rsync's hashtable lookup
+/// (xattrs.c:395-412), so the lookup is not quadratic in the number of
+/// distinct sets.
+fn xattr_set_key(pairs: &[XattrPair]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut h = DefaultHasher::new();
+    pairs.len().hash(&mut h);
+    for p in pairs {
+        p.name.len().hash(&mut h);
+        p.datum.len().hash(&mut h);
+        p.name.as_bytes().hash(&mut h);
+        match &p.datum {
+            XattrDatum::Inline(v) => {
+                if p.datum.is_out_of_band() {
+                    xattr_value_digest(v).hash(&mut h);
+                } else {
+                    v.hash(&mut h);
+                }
+            }
+            XattrDatum::Deferred { digest, .. } => digest.hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
 /// With `-X` negotiated, build the wire xattr blob of every entry
 /// ourselves, in send order, like `send_xattr` + `rsync_xal_store`
 /// (xattrs.c:495-543, :453-...): inline values ride in the literal
@@ -511,9 +542,13 @@ fn xattr_sets_equal(a: &[XattrPair], b: &[XattrPair]) -> bool {
 /// back-reference `Reference(ndx)` (wire `varint(ndx+1)`). This is the
 /// single source of truth: an entry that already carries a blob is
 /// refused fail-closed, and a failed on-disk read of the sets is a
-/// typed error, never "no attributes". The name-sorted sets stay in
-/// `out.xattrs` and answer later OOB requests; only the value is
-/// re-read at send time, like rsync.
+/// typed error, never "no attributes" (deliberately stricter than
+/// rsync, which skips the file with `io_error |= IOERR_GENERAL`,
+/// flist.c:1639-1642, and exits 23; the skip is a later piece).
+/// ENOTSUP/EOPNOTSUPP from the read means "no xattr support on this
+/// filesystem", i.e. an empty set (xattrs.c:160-161), not an error.
+/// The name-sorted sets stay in `out.xattrs` and answer later OOB
+/// requests; only the value is re-read at send time, like rsync.
 fn prepare_source(
     source: &TreeUploadSource,
     preserve_xattrs: bool,
@@ -525,8 +560,10 @@ fn prepare_source(
     let mut out = source.clone();
     let mut sets: Vec<Option<Vec<XattrPair>>> = vec![None; out.entries.len()];
     // rsync_xal_l grows in send order: initial segment, then each extra
-    // segment in DFS order.
-    let mut table: Vec<Vec<XattrPair>> = Vec::new();
+    // segment in DFS order. Hash buckets over set keys, like rsync's
+    // rsync_xal_h (xattrs.c:395-412).
+    let mut table: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut stored: Vec<Vec<XattrPair>> = Vec::new();
     for ei in segments.iter().flat_map(|s| s.wire.iter().copied()) {
         if out.entries[ei].xattrs.is_some() {
             return Err(TreeUploadError::PrecomputedXattrBlob { entry: ei }.into());
@@ -535,9 +572,10 @@ fn prepare_source(
             Some(sets0) => sets0.get(ei).and_then(|s| s.clone()).unwrap_or_default(),
             None => {
                 let local = tree_entry_local_path(&source.root, &source.entries[ei].path)?;
-                match read_user_xattrs(&local) {
-                    Some(p) => p,
-                    None => {
+                match (source.read_xattrs)(&local) {
+                    Ok(p) => p,
+                    Err(e) if is_xattr_not_supported(&e) => Vec::new(),
+                    Err(_) => {
                         return Err(TreeUploadError::XattrReadFailed { path: local }.into());
                     }
                 }
@@ -545,11 +583,19 @@ fn prepare_source(
         };
         // rsync_xal_get sorts by name then numbers backwards (xattrs.c:296-299)
         pairs.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-        match table.iter().position(|set| xattr_sets_equal(set, &pairs)) {
+        let key = xattr_set_key(&pairs);
+        let reference = table
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|&ndx| xattr_sets_equal(&stored[ndx], &pairs));
+        match reference {
             Some(ndx) => out.entries[ei].xattrs = Some(XattrWireEntry::Reference(ndx as u32)),
             None => {
                 out.entries[ei].xattrs = Some(XattrWireEntry::Literal(pairs.clone()));
-                table.push(pairs.clone());
+                table.entry(key).or_default().push(stored.len());
+                stored.push(pairs.clone());
             }
         }
         sets[ei] = Some(pairs);
