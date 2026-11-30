@@ -4010,8 +4010,7 @@ mod b3_3_upload_replay {
         opts: &FileListDecodeOptions,
         codec: &mut FileListCodecState,
     ) -> (Vec<FileListEntry>, usize) {
-        let mut dec =
-            FileListStreamDecoder::new(opts.clone(), codec.clone(), DEFAULT_MAX_TREE_ENTRIES);
+        let mut dec = FileListStreamDecoder::new(*opts, codec.clone(), DEFAULT_MAX_TREE_ENTRIES);
         dec.feed(&app[pos..]);
         let mut entries = Vec::new();
         while !dec.is_finished() {

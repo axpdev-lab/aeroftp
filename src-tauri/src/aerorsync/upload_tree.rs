@@ -305,11 +305,8 @@ pub(super) fn build_segments(
     // Direct children grouped by parent path once, in caller order
     // (avoids an O(n^2) rescan per directory).
     let mut children: HashMap<&[u8], Vec<usize>> = HashMap::new();
-    for i in 0..entries.len() {
-        children
-            .entry(parent_path(&entries[i].path))
-            .or_default()
-            .push(i);
+    for (i, e) in entries.iter().enumerate() {
+        children.entry(parent_path(&e.path)).or_default().push(i);
     }
     let children_of = |d: usize| -> Vec<usize> {
         children
