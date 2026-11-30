@@ -3865,8 +3865,8 @@ mod b3_3_upload_replay {
     use crate::aerorsync::events::CollectingSink;
     use crate::aerorsync::native_driver::AerorsyncDriver;
     use crate::aerorsync::real_wire::{
-        decode_item_flags, decode_sum_head, encode_item_flags, encode_ndx, encode_sum_head,
-        encode_server_preamble, MuxDemuxer, MuxHeader, MuxTag, ServerPreamble, SumHead, NDX_DEL_STATS,
+        decode_item_flags, decode_sum_head, encode_item_flags, encode_ndx, encode_server_preamble,
+        encode_sum_head, MuxDemuxer, MuxHeader, MuxTag, ServerPreamble, SumHead, NDX_DEL_STATS,
         NDX_DONE,
     };
     use crate::aerorsync::remote_command::RemoteCommandSpec;
@@ -3909,7 +3909,11 @@ mod b3_3_upload_replay {
     /// One event of a generator (or sender) request stream.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum GenEv {
-        Req { ndx: i32, iflags: u16, sum_count: i32 },
+        Req {
+            ndx: i32,
+            iflags: u16,
+            sum_count: i32,
+        },
         Done,
     }
 
@@ -4006,7 +4010,8 @@ mod b3_3_upload_replay {
         opts: &FileListDecodeOptions,
         codec: &mut FileListCodecState,
     ) -> (Vec<FileListEntry>, usize) {
-        let mut dec = FileListStreamDecoder::new(opts.clone(), codec.clone(), DEFAULT_MAX_TREE_ENTRIES);
+        let mut dec =
+            FileListStreamDecoder::new(opts.clone(), codec.clone(), DEFAULT_MAX_TREE_ENTRIES);
         dec.feed(&app[pos..]);
         let mut entries = Vec::new();
         while !dec.is_finished() {
@@ -4113,10 +4118,7 @@ mod b3_3_upload_replay {
     }
 
     fn flatten_entries(p: &ParsedUp) -> Vec<FileListEntry> {
-        p.segments
-            .iter()
-            .flat_map(|(_, es)| es.clone())
-            .collect()
+        p.segments.iter().flat_map(|(_, es)| es.clone()).collect()
     }
 
     /// sorted ndx -> index into the flattened entry list.
@@ -4153,7 +4155,9 @@ mod b3_3_upload_replay {
                         return Err(AerorsyncError::transport_clean_eof("mock feeder finished"))
                     }
                     Err(_) => {
-                        return Err(AerorsyncError::transport("STATIC MOCK STALL: no more inbound"))
+                        return Err(AerorsyncError::transport(
+                            "STATIC MOCK STALL: no more inbound",
+                        ))
                     }
                 }
             }
@@ -4211,7 +4215,10 @@ mod b3_3_upload_replay {
     #[async_trait]
     impl RawRemoteShellTransport for StaticTransport {
         type RawStream = StaticStream;
-        async fn open_raw_stream(&self, _r: RemoteExecRequest) -> Result<Self::RawStream, AerorsyncError> {
+        async fn open_raw_stream(
+            &self,
+            _r: RemoteExecRequest,
+        ) -> Result<Self::RawStream, AerorsyncError> {
             let rx = self.rx.lock().unwrap().take().expect("open once");
             Ok(StaticStream {
                 rx,
@@ -4285,7 +4292,11 @@ mod b3_3_upload_replay {
 
     /// Build the source root (tempdir with the capture's file contents)
     /// and the TreeUploadSource for `run`.
-    fn build_source(run: &str, parsed: &ParsedUp, flat: &[FileListEntry]) -> (tempfile::TempDir, TreeUploadSource) {
+    fn build_source(
+        run: &str,
+        parsed: &ParsedUp,
+        flat: &[FileListEntry],
+    ) -> (tempfile::TempDir, TreeUploadSource) {
         let dir = tempfile::tempdir().unwrap();
         let map = ndx_index(parsed, flat);
         for (ndx, _iflags, literal) in &parsed.answers {
@@ -4314,21 +4325,33 @@ mod b3_3_upload_replay {
     /// mutation tests); `extra_frames` are extra mux frames after it.
     async fn drive_upload_capture(
         run: &'static str,
-        gen_app: Vec<u8>,
-        extra_frames: Vec<Vec<u8>>,
+        frames: Vec<Vec<u8>>,
     ) -> (Result<TreeUploadOutcome, AerorsyncError>, SharedOutbound) {
         let (opts, inc) = options_from_capture(run);
         let parsed = parse_upload_sender(run);
         let flat = flatten_entries(&parsed);
         let (_dir, source) = build_source(run, &parsed, &flat);
+        drive_with_source(run, source, inc, opts, frames).await
+    }
+
+    /// Drive the upload tree with an explicit source. `frames` is the
+    /// inbound after the preamble, in order, as raw mux frames: a mutation
+    /// test can split the generator stream into two MSG_DATA frames and
+    /// interleave a raw frame (e.g. MSG_REDO) between them.
+    async fn drive_with_source(
+        run: &'static str,
+        source: TreeUploadSource,
+        inc: bool,
+        opts: FileListDecodeOptions,
+        frames: Vec<Vec<u8>>,
+    ) -> (Result<TreeUploadOutcome, AerorsyncError>, SharedOutbound) {
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let outbound: SharedOutbound = Arc::new(Mutex::new(Vec::new()));
         let feeder_outbound = outbound.clone();
         let pre = preamble_bytes(run);
         tokio::spawn(async move {
             let _ = tx.send(pre).await;
-            let _ = tx.send(mux_frame(&gen_app)).await;
-            for f in extra_frames {
+            for f in frames {
                 let _ = tx.send(f).await;
             }
             drop(tx);
@@ -4388,10 +4411,13 @@ mod b3_3_upload_replay {
             s + 5,
             "{run}: the capture's generator stream must carry S+5 NDX_DONE"
         );
-        let (res, outbound) = drive_upload_capture(run, gen_app, Vec::new()).await;
+        let (res, outbound) = drive_upload_capture(run, vec![mux_frame(&gen_app)]).await;
         let outcome = res.unwrap_or_else(|e| {
             let raw = outbound.lock().unwrap().clone();
-            panic!("{run}: drive_upload_tree failed: {e:?}; outbound {} bytes", raw.len())
+            panic!(
+                "{run}: drive_upload_tree failed: {e:?}; outbound {} bytes",
+                raw.len()
+            )
         });
         let raw = outbound.lock().unwrap().clone();
         let app = outbound_app(&raw);
@@ -4408,7 +4434,11 @@ mod b3_3_upload_replay {
             "{run}: outbound app stream must equal capture_in.bin's sender stream byte for byte"
         );
         assert_eq!(outcome.segments_sent, s, "{run}: extra segments");
-        assert_eq!(outcome.items_answered, gen_reqs.len(), "{run}: items answered");
+        assert_eq!(
+            outcome.items_answered,
+            gen_reqs.len(),
+            "{run}: items answered"
+        );
         assert_eq!(
             outcome.ndx_done_sent,
             (s + 4) as i32,
@@ -4535,10 +4565,13 @@ mod b3_3_upload_replay {
 
     /// Mutation harness: feed a mutated generator stream, expect a typed
     /// error (never a panic) whose detail contains `expect`.
-    async fn expect_upload_err(run: &'static str, gen_app: Vec<u8>, extra_frames: Vec<Vec<u8>>, expect: &str) {
-        let (res, outbound) = drive_upload_capture(run, gen_app, extra_frames).await;
+    async fn expect_upload_err(run: &'static str, frames: Vec<Vec<u8>>, expect: &str) {
+        let (res, outbound) = drive_upload_capture(run, frames).await;
         match res {
-            Ok(o) => panic!("{run}: mutation must fail, got Ok({o:?}); outbound bytes {}", outbound.lock().unwrap().len()),
+            Ok(o) => panic!(
+                "{run}: mutation must fail, got Ok({o:?}); outbound bytes {}",
+                outbound.lock().unwrap().len()
+            ),
             Err(e) => {
                 let text = format!("{e:?}");
                 assert!(
@@ -4556,19 +4589,25 @@ mod b3_3_upload_replay {
     #[tokio::test]
     async fn b3_3_1_mutation_ndx_out_of_range_fails_typed() {
         let mut ev = p9_up_inc_events();
-        if let Some(GenEv::Req { ndx, .. }) = ev.iter_mut().find(|e| matches!(e, GenEv::Req { .. })) {
+        if let Some(GenEv::Req { ndx, .. }) = ev.iter_mut().find(|e| matches!(e, GenEv::Req { .. }))
+        {
             *ndx = 999;
         }
-        expect_upload_err("p9-up-inc", encode_gen_events(&ev), Vec::new(), "ndx 999").await;
+        expect_upload_err(
+            "p9-up-inc",
+            vec![mux_frame(&encode_gen_events(&ev))],
+            "ndx 999",
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn b3_3_1_mutation_flist_marker_from_generator_fails_typed() {
-        let mut ev = p9_up_inc_events();
+        let ev = p9_up_inc_events();
         let mut st = NdxState::default();
-        let mut head = encode_ndx(NDX_FLIST_OFFSET - 0, &mut st);
+        let mut head = encode_ndx(NDX_FLIST_OFFSET, &mut st);
         head.extend_from_slice(&encode_gen_events(&ev));
-        expect_upload_err("p9-up-inc", head, Vec::new(), "file-list marker").await;
+        expect_upload_err("p9-up-inc", vec![mux_frame(&head)], "file-list marker").await;
     }
 
     #[tokio::test]
@@ -4580,7 +4619,12 @@ mod b3_3_upload_replay {
                 break;
             }
         }
-        expect_upload_err("p9-up-inc", encode_gen_events(&ev), Vec::new(), "unsupported iflags").await;
+        expect_upload_err(
+            "p9-up-inc",
+            vec![mux_frame(&encode_gen_events(&ev))],
+            "unsupported iflags",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -4588,9 +4632,7 @@ mod b3_3_upload_replay {
         let mut ev = p9_up_inc_events();
         for e in ev.iter_mut() {
             if let GenEv::Req {
-                iflags,
-                sum_count,
-                ..
+                iflags, sum_count, ..
             } = e
             {
                 if *iflags & 0x8000 != 0 {
@@ -4599,7 +4641,12 @@ mod b3_3_upload_replay {
                 }
             }
         }
-        expect_upload_err("p9-up-inc", encode_gen_events(&ev), Vec::new(), "delta is not supported").await;
+        expect_upload_err(
+            "p9-up-inc",
+            vec![mux_frame(&encode_gen_events(&ev))],
+            "delta is not supported",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -4613,13 +4660,27 @@ mod b3_3_upload_replay {
             .collect();
         cut.push(GenEv::Done);
         cut.push(GenEv::Done);
-        expect_upload_err("p9-up-inc", encode_gen_events(&cut), Vec::new(), "NDX_DONE count mismatch").await;
+        expect_upload_err(
+            "p9-up-inc",
+            vec![mux_frame(&encode_gen_events(&cut))],
+            "NDX_DONE count mismatch",
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn b3_3_1_mutation_msg_redo_fails_typed() {
         let ev = p9_up_inc_events();
-        let app = encode_gen_events(&ev);
+        // Split the generator stream after the first TRANSFER request: the
+        // redo frame must arrive while the driver is still reading, not
+        // after all S+5 dones (which would end the loop with Ok).
+        let split_at = ev
+            .iter()
+            .position(|e| matches!(e, GenEv::Req { iflags, .. } if iflags & 0x8000 != 0))
+            .expect("a TRANSFER request")
+            + 1;
+        let first = encode_gen_events(&ev[..split_at]);
+        let rest = encode_gen_events(&ev[split_at..]);
         // a MSG_REDO mux frame (tag 9, receiver.c:958) carrying ndx 3
         let redo = {
             let header = MuxHeader {
@@ -4630,7 +4691,12 @@ mod b3_3_upload_replay {
             f.extend_from_slice(&3i32.to_le_bytes());
             f
         };
-        expect_upload_err("p9-up-inc", app, vec![redo], "MSG_REDO").await;
+        expect_upload_err(
+            "p9-up-inc",
+            vec![mux_frame(&first), redo, mux_frame(&rest)],
+            "MSG_REDO",
+        )
+        .await;
     }
 
     /// p10-up carries -X: its generator requests have ITEM_REPORT_XATTR,
@@ -4638,6 +4704,152 @@ mod b3_3_upload_replay {
     #[tokio::test]
     async fn b3_3_1_p10_up_xattr_oob_refused_typed() {
         let gen_app = up_generator_app("p10-up");
-        expect_upload_err("p10-up", gen_app, Vec::new(), "out-of-band xattr").await;
+        expect_upload_err("p10-up", vec![mux_frame(&gen_app)], "out-of-band xattr").await;
+    }
+
+    /// Bytes left on the generator stream after the last NDX_DONE: the
+    /// whole generator flow must be consumed, so trailing junk is a typed
+    /// error, not a silent ignore.
+    #[tokio::test]
+    async fn b3_3_1_mutation_trailing_bytes_fail_typed() {
+        let mut app = encode_gen_events(&p9_up_inc_events());
+        app.extend_from_slice(&[0x01, 0x02, 0x03]); // junk after the last done
+        expect_upload_err("p9-up-inc", vec![mux_frame(&app)], "trailing bytes").await;
+    }
+
+    /// Extract the literal token lengths of one TRANSFER answer (ndx) from
+    /// our outbound app stream.
+    fn literal_token_lens(raw: &[u8], run: &str, want_ndx: i32) -> Vec<usize> {
+        let app = outbound_app(raw);
+        let (opts, inc) = options_from_capture(run);
+        let mut codec = FileListCodecState::new();
+        let (_, mut pos) = decode_segment_at(&app, 0, &opts, &mut codec);
+        if !inc {
+            let (compat, _) = server_compat(run);
+            let id0 = compat & CF_ID0_NAMES != 0;
+            if opts.preserve_uid || opts.preserve_acls {
+                let (_, c) = decode_id_list(&app[pos..], id0).unwrap();
+                pos += c;
+            }
+            if opts.preserve_gid || opts.preserve_acls {
+                let (_, c) = decode_id_list(&app[pos..], id0).unwrap();
+                pos += c;
+            }
+        }
+        let mut st = NdxState::default();
+        while pos < app.len() {
+            let (ndx, c) = decode_ndx(&app[pos..], &mut st).unwrap();
+            pos += c;
+            if ndx == NDX_DONE || ndx == NDX_FLIST_EOF || ndx == NDX_DEL_STATS {
+                continue;
+            }
+            if ndx <= NDX_FLIST_OFFSET {
+                let (_, consumed) = decode_segment_at(&app, pos, &opts, &mut codec);
+                pos = consumed;
+                continue;
+            }
+            let (iflags, c2) = decode_item_flags(&app[pos..]).unwrap();
+            pos += c2;
+            if iflags & 0x0100 != 0 {
+                loop {
+                    let (skip, c3) = decode_varint(&app[pos..]).unwrap();
+                    pos += c3;
+                    if skip == 0 {
+                        break;
+                    }
+                    let (ln, c4) = decode_varint(&app[pos..]).unwrap();
+                    pos += c4 + ln as usize;
+                }
+            }
+            if iflags & 0x8000 != 0 {
+                let (head, c3) = decode_sum_head(&app[pos..]).unwrap();
+                pos += c3 + head.count as usize * (4 + head.checksum_length as usize);
+                let mut lens = Vec::new();
+                loop {
+                    let tag = i32::from_le_bytes(app[pos..pos + 4].try_into().unwrap());
+                    pos += 4;
+                    if tag == 0 {
+                        break;
+                    }
+                    assert!(tag > 0, "unexpected match token in a literal-only piece");
+                    lens.push(tag as usize);
+                    pos += tag as usize;
+                }
+                pos += 16; // whole-file checksum
+                if ndx == want_ndx {
+                    return lens;
+                }
+            }
+        }
+        panic!("no TRANSFER answer for ndx {want_ndx} in the outbound");
+    }
+
+    /// CHUNK_SIZE chunking (token.c:306-318, rsync.h:157): a 70 000-byte
+    /// file must go out as literal tokens 32768, 32768, 4464, then the end
+    /// token 0 and the checksum -- never as one whole-file token.
+    #[tokio::test]
+    async fn b3_3_1_literal_chunks_at_32k() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        let big = vec![b'x'; 70_000];
+        std::fs::write(dir.path().join("d/big.bin"), &big).unwrap();
+        let mut top = regular_entry(
+            DIR_MODE,
+            MTIME,
+            XMIT_TOP_DIR | XMIT_USER_NAME_FOLLOWS | XMIT_GROUP_NAME_FOLLOWS,
+        );
+        top.path = b"d".to_vec();
+        top.uid = Some(1002);
+        top.uid_name = Some("axpdev".to_string());
+        top.gid = Some(1002);
+        top.gid_name = Some("axpdev".to_string());
+        let mut file = regular_entry(FILE_MODE, MTIME, 0);
+        file.path = b"d/big.bin".to_vec();
+        file.size = 70_000;
+        let source = TreeUploadSource {
+            root: dir.path().to_path_buf(),
+            entries: vec![top, file],
+            uid_names: IdNameList::default(),
+            gid_names: IdNameList::default(),
+        };
+        // generator stream: gap dir ndx 2 (0x6000), file ndx 3 (TRANSFER,
+        // empty sum_head), then S+5 = 6 dones (S = 1 extra segment)
+        let events = vec![
+            GenEv::Req {
+                ndx: 2,
+                iflags: 0x6000,
+                sum_count: 0,
+            },
+            GenEv::Req {
+                ndx: 3,
+                iflags: 0xa000,
+                sum_count: 0,
+            },
+            GenEv::Done,
+            GenEv::Done,
+            GenEv::Done,
+            GenEv::Done,
+            GenEv::Done,
+            GenEv::Done,
+        ];
+        let (opts, _inc) = options_from_capture("p9-up-inc");
+        let (res, outbound) = drive_with_source(
+            "p9-up-inc",
+            source,
+            true,
+            opts,
+            vec![mux_frame(&encode_gen_events(&events))],
+        )
+        .await;
+        let outcome = res.expect("the synthetic 70k upload must succeed");
+        assert_eq!(outcome.items_answered, 2);
+        assert_eq!(outcome.ndx_done_sent, 5); // S+4 with S=1
+        let raw = outbound.lock().unwrap().clone();
+        let lens = literal_token_lens(&raw, "p9-up-inc", 3);
+        assert_eq!(
+            lens,
+            vec![32_768, 32_768, 4_464],
+            "CHUNK_SIZE literal tokens"
+        );
     }
 }

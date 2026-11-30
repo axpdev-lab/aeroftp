@@ -50,18 +50,19 @@ use std::path::PathBuf;
 
 use crate::aerorsync::events::EventSink;
 use crate::aerorsync::native_driver::{
-    map_realwire_error, AerorsyncDriver, AerorsyncSessionPhase, LiteralCompression,
-    NextDataFrame, ITEM_REPORT_XATTR,
+    map_realwire_error, AerorsyncDriver, AerorsyncSessionPhase, LiteralCompression, NextDataFrame,
+    ITEM_REPORT_XATTR,
 };
 use crate::aerorsync::real_wire::{
     decode_item_flags, decode_ndx, decode_sum_head, encode_file_list_entry,
-    encode_file_list_terminator, encode_id_list, encode_item_flags, encode_ndx,
-    encode_sum_head, is_directory_mode, is_regular_mode, FileListCodecState, FileListEntry,
-    IdNameList, RealWireError, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
+    encode_file_list_terminator, encode_id_list, encode_item_flags, encode_ndx, encode_sum_head,
+    is_directory_mode, is_regular_mode, FileListCodecState, FileListEntry, IdNameList,
+    RealWireError, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
 };
-use crate::aerorsync::tree_driver::{flist_entry_cmp, tree_entry_local_path, TreeListLimits};
 use crate::aerorsync::transport::RawRemoteShellTransport;
+use crate::aerorsync::tree_driver::{flist_entry_cmp, tree_entry_local_path, TreeListLimits};
 use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, SessionRole};
+use tokio::io::AsyncReadExt as _;
 
 /// `CF_INC_RECURSE` (compat flags bit 0): the peer negotiated incremental
 /// recursion, so the list arrives segment by segment and the first entry
@@ -88,6 +89,11 @@ const SUPPORTED_IFLAGS: u16 = ITEM_TRANSFER | ITEM_IS_NEW | ITEM_LOCAL_CHANGE;
 /// `TERMINAL_GENERATOR`); sender.c:246/:254 echo per phase boundary and
 /// sender.c:460 writes the final one.
 const SENDER_DONE_EXTRA: i32 = 4;
+
+/// `CHUNK_SIZE` (rsync.h:157): literal data goes out in tokens of at
+/// most 32 KiB (`simple_send_token`, token.c:306-318), so a big file is
+/// several `int32 len + bytes` records, not one.
+const LITERAL_CHUNK: usize = 32 * 1024;
 
 /// Caller-supplied upload source: the local root plus the entries in
 /// scan (wire) order, paths relative to `root`.
@@ -150,6 +156,9 @@ pub enum TreeUploadError {
     CompressionUnsupported,
     /// ITEM_TRANSFER requested for a non-regular entry.
     NonRegularTransfer { ndx: i32, mode: u32 },
+    /// Bytes left unread on the generator stream after the last NDX_DONE:
+    /// the whole generator flow must be consumed.
+    TrailingBytes { len: usize },
 }
 
 impl fmt::Display for TreeUploadError {
@@ -160,7 +169,10 @@ impl fmt::Display for TreeUploadError {
             }
             TreeUploadError::EmptySource => write!(f, "upload tree: empty source"),
             TreeUploadError::TopEntryNotDir => {
-                write!(f, "upload tree: incremental session needs a top dir as first entry")
+                write!(
+                    f,
+                    "upload tree: incremental session needs a top dir as first entry"
+                )
             }
             TreeUploadError::NdxOutOfRange { ndx } => {
                 write!(f, "generator requested ndx {ndx} outside the sorted list")
@@ -172,13 +184,22 @@ impl fmt::Display for TreeUploadError {
                 write!(f, "unsupported iflags {iflags:#06x} for ndx {ndx}")
             }
             TreeUploadError::DeltaNotSupported { ndx, count } => {
-                write!(f, "sum_head count {count} for ndx {ndx}: delta is not supported in B3.3-1")
+                write!(
+                    f,
+                    "sum_head count {count} for ndx {ndx}: delta is not supported in B3.3-1"
+                )
             }
             TreeUploadError::WrongDoneCount { expected, got } => {
-                write!(f, "NDX_DONE count mismatch: expected {expected} generator dones, read {got}")
+                write!(
+                    f,
+                    "NDX_DONE count mismatch: expected {expected} generator dones, read {got}"
+                )
             }
             TreeUploadError::RedoRequested { ndx } => {
-                write!(f, "MSG_REDO for flist ndx {ndx}: redo phase not supported in B3.3-1")
+                write!(
+                    f,
+                    "MSG_REDO for flist ndx {ndx}: redo phase not supported in B3.3-1"
+                )
             }
             TreeUploadError::XattrOobRequested { ndx } => {
                 write!(f, "out-of-band xattr request for ndx {ndx}: B3.3-2")
@@ -187,7 +208,16 @@ impl fmt::Display for TreeUploadError {
                 write!(f, "compressed session: B3.3-1 is literal only")
             }
             TreeUploadError::NonRegularTransfer { ndx, mode } => {
-                write!(f, "ITEM_TRANSFER for non-regular ndx {ndx} (mode {mode:#o})")
+                write!(
+                    f,
+                    "ITEM_TRANSFER for non-regular ndx {ndx} (mode {mode:#o})"
+                )
+            }
+            TreeUploadError::TrailingBytes { len } => {
+                write!(
+                    f,
+                    "{len} trailing bytes on the generator stream after the last NDX_DONE"
+                )
             }
         }
     }
@@ -198,10 +228,9 @@ impl std::error::Error for TreeUploadError {}
 impl From<TreeUploadError> for AerorsyncError {
     fn from(err: TreeUploadError) -> Self {
         match err {
-            TreeUploadError::RedoRequested { .. } => AerorsyncError::new(
-                AerorsyncErrorKind::UnexpectedMessage,
-                err.to_string(),
-            ),
+            TreeUploadError::RedoRequested { .. } => {
+                AerorsyncError::new(AerorsyncErrorKind::UnexpectedMessage, err.to_string())
+            }
             other => AerorsyncError::new(AerorsyncErrorKind::InvalidFrame, other.to_string()),
         }
     }
@@ -282,12 +311,20 @@ fn build_segments(
         .enumerate()
         .map(|(pos, &idx)| (idx, pos as i32))
         .collect();
-    // Direct children of dir `d` (files and subdirs), in caller order.
+    // Direct children grouped by parent path once, in caller order
+    // (avoids an O(n^2) rescan per directory).
+    let mut children: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    for i in 0..entries.len() {
+        children
+            .entry(parent_path(&entries[i].path))
+            .or_default()
+            .push(i);
+    }
     let children_of = |d: usize| -> Vec<usize> {
-        let dp = entries[d].path.as_slice();
-        (0..entries.len())
-            .filter(|&i| parent_path(&entries[i].path) == dp)
-            .collect()
+        children
+            .get(entries[d].path.as_slice())
+            .cloned()
+            .unwrap_or_default()
     };
     // Direct subdirs of `d`, sorted (the dir tree's child order).
     let subdirs_of = |d: usize| -> Vec<usize> {
@@ -307,9 +344,9 @@ fn build_segments(
         by_ndx.extend(seg.sorted.iter().map(|(n, &i)| (*n, i)));
         segments.push(seg);
         let mut next_start = 1 + 1 + 1; // used + gap
-        // Depth-first over the dir tree (flist.c:2164-2184
-        // DIR_FIRST_CHILD/DIR_NEXT_SIBLING/DIR_PARENT): measured on
-        // p9-up-inc the announcements go dir_ndx 0,1,2,4,3.
+                                        // Depth-first over the dir tree (flist.c:2164-2184
+                                        // DIR_FIRST_CHILD/DIR_NEXT_SIBLING/DIR_PARENT): measured on
+                                        // p9-up-inc the announcements go dir_ndx 0,1,2,4,3.
         let mut stack: Vec<usize> = vec![0];
         while let Some(d) = stack.pop() {
             for &s in subdirs_of(d).iter().rev() {
@@ -428,24 +465,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         Err(o) => return Err(map_realwire_error(o, "tree upload ndx")),
                     }
                 }
-                match self.next_data_frame_redo_aware(sink).await? {
-                    NextDataFrame::Data(b) => buffered.extend_from_slice(&b),
-                    NextDataFrame::Redo { flist_index } => {
-                        return Err(TreeUploadError::RedoRequested { ndx: flist_index }.into())
-                    }
-                    NextDataFrame::Closed => {
-                        return Err(TreeUploadError::WrongDoneCount {
-                            expected: want_gen_dones,
-                            got: dones_read,
-                        }
-                        .into())
-                    }
-                }
+                self.fill_frame(&mut buffered, sink, want_gen_dones, dones_read)
+                    .await?;
             };
             if ndx == NDX_DONE {
-                // Echo per phase boundary (sender.c:246/:254); the (S+5)-th
-                // generator done ends the loop and its echo is the final
-                // write (sender.c:460): S+4 out in total.
+                // The sender owes S+4 dones in total (sender.c:246/:254
+                // phase echoes plus the final write at sender.c:460): echo
+                // each as it is read until S+4 are out; the (S+5)-th
+                // generator done ends the loop without an echo.
                 dones_read += 1;
                 if dones_sent < s + SENDER_DONE_EXTRA {
                     let b = encode_ndx(NDX_DONE, &mut self.outbound_ndx_state);
@@ -461,31 +488,13 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 // an upload; segment markers are sender->generator only.
                 return Err(TreeUploadError::FlistMarkerFromGenerator { ndx }.into());
             }
-            let iflags = loop {
-                self.check_cancel("tree upload iflags")?;
-                if buffered.len() >= 2 {
-                    match decode_item_flags(&buffered) {
-                        Ok((f, c)) => {
-                            buffered.drain(..c);
-                            break f;
-                        }
-                        Err(e) => return Err(map_realwire_error(e, "tree upload iflags")),
-                    }
-                }
-                match self.next_data_frame_redo_aware(sink).await? {
-                    NextDataFrame::Data(b) => buffered.extend_from_slice(&b),
-                    NextDataFrame::Redo { flist_index } => {
-                        return Err(TreeUploadError::RedoRequested { ndx: flist_index }.into())
-                    }
-                    NextDataFrame::Closed => {
-                        return Err(TreeUploadError::WrongDoneCount {
-                            expected: want_gen_dones,
-                            got: dones_read,
-                        }
-                        .into())
-                    }
-                }
+            self.fill_until(&mut buffered, 2, sink, want_gen_dones, dones_read)
+                .await?;
+            let (iflags, c2) = match decode_item_flags(&buffered) {
+                Ok((f, c)) => (f, c),
+                Err(e) => return Err(map_realwire_error(e, "tree upload iflags")),
             };
+            buffered.drain(..c2);
             if iflags & ITEM_REPORT_XATTR != 0 {
                 return Err(TreeUploadError::XattrOobRequested { ndx }.into());
             }
@@ -508,51 +517,17 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     .into());
                 }
                 // sum_head from the generator; B3.3-1 answers literal only.
-                let head = loop {
-                    self.check_cancel("tree upload sum_head")?;
-                    if buffered.len() >= 16 {
-                        match decode_sum_head(&buffered) {
-                            Ok((h, c)) => {
-                                buffered.drain(..c);
-                                break h;
-                            }
-                            Err(e) => return Err(map_realwire_error(e, "tree upload sum_head")),
-                        }
-                    }
-                    match self.next_data_frame_redo_aware(sink).await? {
-                        NextDataFrame::Data(b) => buffered.extend_from_slice(&b),
-                        NextDataFrame::Redo { flist_index } => {
-                            return Err(TreeUploadError::RedoRequested { ndx: flist_index }.into())
-                        }
-                        NextDataFrame::Closed => {
-                            return Err(TreeUploadError::WrongDoneCount {
-                                expected: want_gen_dones,
-                                got: dones_read,
-                            }
-                            .into())
-                        }
-                    }
+                self.fill_until(&mut buffered, 16, sink, want_gen_dones, dones_read)
+                    .await?;
+                let (head, c3) = match decode_sum_head(&buffered) {
+                    Ok((h, c)) => (h, c),
+                    Err(e) => return Err(map_realwire_error(e, "tree upload sum_head")),
                 };
+                buffered.drain(..c3);
                 let blocks = head.count as usize * (4 + head.checksum_length as usize);
-                loop {
-                    if buffered.len() >= blocks {
-                        buffered.drain(..blocks);
-                        break;
-                    }
-                    match self.next_data_frame_redo_aware(sink).await? {
-                        NextDataFrame::Data(b) => buffered.extend_from_slice(&b),
-                        NextDataFrame::Redo { flist_index } => {
-                            return Err(TreeUploadError::RedoRequested { ndx: flist_index }.into())
-                        }
-                        NextDataFrame::Closed => {
-                            return Err(TreeUploadError::WrongDoneCount {
-                                expected: want_gen_dones,
-                                got: dones_read,
-                            }
-                            .into())
-                        }
-                    }
-                }
+                self.fill_until(&mut buffered, blocks, sink, want_gen_dones, dones_read)
+                    .await?;
+                buffered.drain(..blocks);
                 if head.count > 0 {
                     return Err(TreeUploadError::DeltaNotSupported {
                         ndx,
@@ -560,27 +535,54 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     }
                     .into());
                 }
+                // sum_head echo (sender.c:410), then the literal token
+                // stream (match.c:359): int32 len + bytes per chunk of at
+                // most CHUNK_SIZE (simple_send_token, token.c:306-318),
+                // end token 0, whole-file checksum (:408). The file is
+                // streamed chunk by chunk, never held whole in memory.
+                payload.extend_from_slice(&encode_sum_head(&head));
+                self.write_data_frame(&payload).await?;
                 let local = tree_entry_local_path(&source.root, &entry.path)?;
-                let data = tokio::fs::read(&local).await.map_err(|e| {
+                let mut file = tokio::fs::File::open(&local).await.map_err(|e| {
                     AerorsyncError::transport(format!(
-                        "tree upload: cannot read {}: {e}",
+                        "tree upload: cannot open {}: {e}",
                         local.display()
                     ))
                 })?;
-                let checksum = self.file_checksum_kind()?.digest(&data);
-                // sum_head echo (sender.c:410), then the literal token
-                // stream: int32 len + bytes, end token 0, whole-file
-                // checksum (match.c:359/:408).
-                payload.extend_from_slice(&encode_sum_head(&head));
-                if !data.is_empty() {
-                    payload.extend_from_slice(&(data.len() as i32).to_le_bytes());
-                    payload.extend_from_slice(&data);
+                let mut hasher = self.file_checksum_kind()?.streaming_hasher();
+                let mut chunk = vec![0u8; LITERAL_CHUNK];
+                loop {
+                    let n = file.read(&mut chunk).await.map_err(|e| {
+                        AerorsyncError::transport(format!(
+                            "tree upload: cannot read {}: {e}",
+                            local.display()
+                        ))
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&chunk[..n]);
+                    let mut tok = Vec::with_capacity(4 + n);
+                    tok.extend_from_slice(&(n as i32).to_le_bytes());
+                    tok.extend_from_slice(&chunk[..n]);
+                    self.write_data_frame(&tok).await?;
                 }
-                payload.extend_from_slice(&0i32.to_le_bytes());
-                payload.extend_from_slice(&checksum);
+                let mut tail = 0i32.to_le_bytes().to_vec();
+                tail.extend_from_slice(&hasher.finish());
+                self.write_data_frame(&tail).await?;
+                items += 1;
+                continue 'xfer;
             }
             self.write_data_frame(&payload).await?;
             items += 1;
+        }
+        // The whole generator flow must be consumed: nothing may be left
+        // unread after the last NDX_DONE.
+        if !buffered.is_empty() {
+            return Err(TreeUploadError::TrailingBytes {
+                len: buffered.len(),
+            }
+            .into());
         }
         self.phase = AerorsyncSessionPhase::DeltaSent;
         Ok(TreeUploadOutcome {
@@ -588,5 +590,48 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             items_answered: items,
             ndx_done_sent: dones_sent,
         })
+    }
+
+    /// Pull one more mux frame into `buffered`, mapping the two non-data
+    /// outcomes the same way at every call site: MSG_REDO surfaces as the
+    /// typed redo error, a clean EOF as the wrong-done-count error.
+    async fn fill_frame(
+        &mut self,
+        buffered: &mut Vec<u8>,
+        sink: &mut dyn EventSink,
+        want_gen_dones: i32,
+        dones_read: i32,
+    ) -> Result<(), AerorsyncError> {
+        self.check_cancel("tree upload fill")?;
+        match self.next_data_frame_redo_aware(sink).await? {
+            NextDataFrame::Data(b) => {
+                buffered.extend_from_slice(&b);
+                Ok(())
+            }
+            NextDataFrame::Redo { flist_index } => {
+                Err(TreeUploadError::RedoRequested { ndx: flist_index }.into())
+            }
+            NextDataFrame::Closed => Err(TreeUploadError::WrongDoneCount {
+                expected: want_gen_dones,
+                got: dones_read,
+            }
+            .into()),
+        }
+    }
+
+    /// Fill `buffered` until at least `need` app bytes are available.
+    async fn fill_until(
+        &mut self,
+        buffered: &mut Vec<u8>,
+        need: usize,
+        sink: &mut dyn EventSink,
+        want_gen_dones: i32,
+        dones_read: i32,
+    ) -> Result<(), AerorsyncError> {
+        while buffered.len() < need {
+            self.fill_frame(buffered, sink, want_gen_dones, dones_read)
+                .await?;
+        }
+        Ok(())
     }
 }

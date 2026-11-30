@@ -194,7 +194,7 @@ impl FileChecksumKind {
         }
     }
 
-    fn streaming_hasher(self) -> FileChecksumHasher {
+    pub(crate) fn streaming_hasher(self) -> FileChecksumHasher {
         use md5::Digest;
         match self {
             Self::Xxh128 => FileChecksumHasher::Xxh128(Xxh3Default::new()),
@@ -207,7 +207,7 @@ impl FileChecksumKind {
     }
 }
 
-enum FileChecksumHasher {
+pub(crate) enum FileChecksumHasher {
     Xxh128(Xxh3Default),
     Xxh3(Xxh3Default),
     Xxh64(Xxh64),
@@ -217,7 +217,7 @@ enum FileChecksumHasher {
 }
 
 impl FileChecksumHasher {
-    fn update(&mut self, data: &[u8]) {
+    pub(crate) fn update(&mut self, data: &[u8]) {
         use md5::Digest;
         match self {
             Self::Xxh128(hasher) | Self::Xxh3(hasher) => hasher.update(data),
@@ -228,7 +228,7 @@ impl FileChecksumHasher {
         }
     }
 
-    fn finish(self) -> Vec<u8> {
+    pub(crate) fn finish(self) -> Vec<u8> {
         use md5::Digest;
         match self {
             Self::Xxh128(hasher) => xxh128_wire_bytes(hasher.digest128()),
@@ -2549,7 +2549,15 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 .stream
                 .as_mut()
                 .ok_or_else(|| AerorsyncError::transport("stream not open"))?;
-            let chunk = stream.read_bytes(RAW_READ_CHUNK).await?;
+            // A transport reports EOF either as an empty chunk or as a
+            // clean-EOF error (russh_session_transport.rs:812/818); both
+            // are the same Closed. A transport must not be able to change
+            // the classification by picking one spelling over the other.
+            let chunk = match stream.read_bytes(RAW_READ_CHUNK).await {
+                Ok(c) => c,
+                Err(e) if e.is_clean_transport_eof() => return Ok(NextDataFrame::Closed),
+                Err(e) => return Err(e),
+            };
             if chunk.is_empty() {
                 return Ok(NextDataFrame::Closed);
             }
