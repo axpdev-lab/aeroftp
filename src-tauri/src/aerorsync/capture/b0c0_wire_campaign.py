@@ -215,6 +215,7 @@ RUNS = [
     ("p9-up-noinc", 9, "p9", "up", "r", ["-a", NOINC], []),
     ("p9-dl-noinc", 9, "p9", "dl", "r", ["-a", NOINC], []),
     ("p9z-dl-inc", 9, "p9", "dl", "r", ["-az"], []),
+    ("p9z-up-inc", 9, "p9", "up", "r", ["-az"], []),
     ("p9big-up-inc", 9, "p9big", "up", "w", ["-a"], ["--max-entries", "4", "--max-items", "3"]),
     ("p9big-dl-inc", 9, "p9big", "dl", "w", ["-a"], ["--max-entries", "4", "--max-items", "3"]),
     ("p10-up", 10, "p10", "up", "xm", ["-aX"], []),
