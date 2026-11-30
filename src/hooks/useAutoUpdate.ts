@@ -79,6 +79,20 @@ export const useAutoUpdate = ({ activityLog, disabled = false }: UseAutoUpdatePr
         return; // Early return prevents setting updateAvailable which shows the banner
       }
 
+      // Microsoft Store (MSIX) installs are updated by the Store. The backend
+      // never offers a download for them, so only report the state on a manual check.
+      if (info.install_format === 'msix') {
+        if (manual) {
+          const newer = !!info.latest_version && info.latest_version !== info.current_version;
+          const body = newer
+            ? `Version ${info.latest_version} is out. The Microsoft Store installs it automatically, or open the Store to update now.`
+            : `You're running the latest version (${info.current_version})`;
+          await sendSystemNotification(newer ? 'Updates managed by Microsoft Store' : 'No Update Available', body);
+          activityLogRef.current.log('INFO', `[Manual] ${body}`, newer ? 'pending' : 'success');
+        }
+        return;
+      }
+
       setUpdateAvailable(info);
 
       if (info.has_update) {

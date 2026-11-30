@@ -178,6 +178,7 @@ pub mod peer;
 pub mod peer_commands;
 pub mod peer_identity;
 pub mod portable;
+pub mod windows_packaging;
 
 /// Every command that saves a remote folder the user wrote refuses a `..`
 /// under the login folder before it writes: the settings, the pair list and
@@ -3461,7 +3462,8 @@ fn command_succeeds(program: &str, args: &[&std::ffi::OsStr]) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// Detect how the app was installed (deb, appimage, snap, flatpak, rpm, exe, dmg)
+/// Detect how the app was installed (deb, appimage, snap, flatpak, rpm, exe, msi,
+/// portable, msix, dmg)
 fn detect_install_format() -> String {
     let os = std::env::consts::OS;
 
@@ -34634,6 +34636,36 @@ mod arch_install_format_tests {
             "AeroFTP_4.1.3_amd64.deb",
             "pacman"
         ));
+    }
+
+    /// A Store (MSIX) install is updated by the Microsoft Store. The in-app
+    /// updater must never pick the MSI, NSIS or portable asset for it: that
+    /// would install a second, unpackaged copy beside the packaged one.
+    #[test]
+    fn msix_is_notify_only_and_selects_no_windows_asset() {
+        let format = crate::windows_packaging::MSIX_INSTALL_FORMAT;
+        assert!(!update_download_supported(format));
+        let mut assets = Vec::new();
+        for name in [
+            "AeroFTP_4.1.3_x64_en-US.msi",
+            "AeroFTP_4.1.3_x64-setup.exe",
+            "AeroFTP-4.1.3-portable-windows-x64.zip",
+        ] {
+            for suffix in ["", ".sigstore.json"] {
+                let file = format!("{name}{suffix}");
+                assets.push(GitHubAsset {
+                    browser_download_url: format!("https://example.invalid/{file}"),
+                    name: file,
+                });
+            }
+        }
+        let release = GitHubRelease {
+            tag_name: "4.1.3".to_string(),
+            assets,
+        };
+        assert!(select_release_asset(&release, format).is_none());
+        // Discriminating guard: the same fixture resolves for the MSI build.
+        assert!(select_release_asset(&release, "msi").is_some());
     }
 
     /// `snap` and `flatpak` already degrade to notify-only. `pacman` joins them,

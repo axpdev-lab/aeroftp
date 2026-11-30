@@ -133,6 +133,12 @@ pub(crate) fn portable_root_status() -> PortableRootStatus<'static> {
     if let Some(cached) = PORTABLE_ROOT.get() {
         return status_from_cached(cached);
     }
+    // An MSIX install is never portable. Its install folder under WindowsApps
+    // is read-only, so the marker probe below cannot take its batch lock there
+    // and would report `Pending` forever, leaving the app without data dirs.
+    if crate::windows_packaging::is_packaged() {
+        return status_from_cached(PORTABLE_ROOT.get_or_init(|| None));
+    }
     let exe_dir = || {
         std::env::current_exe()
             .ok()
@@ -1619,6 +1625,9 @@ const REGISTRY_UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion
 /// Windows-only install-format detection. Order: marker → registry → path.
 #[cfg(windows)]
 pub fn detect_windows_install_format() -> String {
+    if crate::windows_packaging::is_packaged() {
+        return crate::windows_packaging::MSIX_INSTALL_FORMAT.to_string();
+    }
     match portable_root_status() {
         PortableRootStatus::Portable(_) => return "portable".to_string(),
         PortableRootStatus::Pending => {
