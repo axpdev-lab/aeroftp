@@ -57,7 +57,7 @@ use crate::aerorsync::real_wire::{
     decode_item_flags, decode_ndx, decode_sum_head, encode_file_list_entry,
     encode_file_list_terminator, encode_id_list, encode_item_flags, encode_ndx,
     encode_sum_head, is_directory_mode, is_regular_mode, FileListCodecState, FileListEntry,
-    IdNameList, RealWireError, NDX_DEL_STATS, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
+    IdNameList, RealWireError, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
 };
 use crate::aerorsync::tree_driver::{flist_entry_cmp, tree_entry_local_path, TreeListLimits};
 use crate::aerorsync::transport::RawRemoteShellTransport;
@@ -345,9 +345,248 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         limits: TreeListLimits,
         sink: &mut dyn EventSink,
     ) -> Result<TreeUploadOutcome, AerorsyncError> {
-        let _ = (source, inc_recurse, limits, sink);
-        Err(AerorsyncError::unsupported_version(
-            "B3.3-1 stub: drive_upload_tree not implemented yet",
-        ))
+        // B3.3-1 is raw only; a -z session needs the session encoder of a
+        // later piece (the p9z-up-inc capture is Falena's).
+        if !matches!(self.literal_compression(), LiteralCompression::None) {
+            return Err(TreeUploadError::CompressionUnsupported.into());
+        }
+        self.session_role = Some(SessionRole::Sender);
+        let (segments, by_ndx, extra) = build_segments(&source.entries, inc_recurse, limits)?;
+        let s = extra as i32;
+
+        // --- file list, segment by segment ---
+        self.phase = AerorsyncSessionPhase::FileListSending;
+        let csum_len = self.negotiated_file_checksum_len()?;
+        let opts = self.build_flist_options(csum_len);
+        let mut codec = FileListCodecState::new();
+        let id0_names = self.compat_flags & CF_ID0_NAMES != 0;
+
+        let first = &segments[0];
+        let mut payload = Vec::new();
+        for &ei in &first.wire {
+            payload.extend_from_slice(&encode_file_list_entry(
+                &source.entries[ei],
+                &opts,
+                &mut codec,
+            ));
+        }
+        payload.extend_from_slice(&encode_file_list_terminator(&opts, 0));
+        self.write_data_frame(&payload).await?;
+
+        if inc_recurse {
+            // One segment per dir, DFS over the sorted dir tree, each
+            // announced with NDX_FLIST_OFFSET - dir_ndx (flist.c:2117),
+            // then NDX_FLIST_EOF (flist.c:2172).
+            for seg in &segments[1..] {
+                let mut p = encode_ndx(
+                    NDX_FLIST_OFFSET - seg.dir_ndx.unwrap_or(0),
+                    &mut self.outbound_ndx_state,
+                );
+                for &ei in &seg.wire {
+                    p.extend_from_slice(&encode_file_list_entry(
+                        &source.entries[ei],
+                        &opts,
+                        &mut codec,
+                    ));
+                }
+                p.extend_from_slice(&encode_file_list_terminator(&opts, 0));
+                self.write_data_frame(&p).await?;
+            }
+            let eof = encode_ndx(NDX_FLIST_EOF, &mut self.outbound_ndx_state);
+            self.write_data_frame(&eof).await?;
+        } else {
+            // Non-incremental: one list, then the id-name lists
+            // (flist.c:2513-2514, uidlist.c:407-413).
+            if opts.preserve_uid || opts.preserve_acls {
+                let b = encode_id_list(&source.uid_names, id0_names);
+                self.write_data_frame(&b).await?;
+            }
+            if opts.preserve_gid || opts.preserve_acls {
+                let b = encode_id_list(&source.gid_names, id0_names);
+                self.write_data_frame(&b).await?;
+            }
+        }
+        self.phase = AerorsyncSessionPhase::FileListSent;
+
+        // --- transfer loop (sender.c:197 send_files) ---
+        self.phase = AerorsyncSessionPhase::DeltaSending;
+        let want_gen_dones = s + 5; // the generator sends S+5; we answer S+4
+        let mut buffered: Vec<u8> = Vec::new();
+        let mut dones_read = 0i32;
+        let mut dones_sent = 0i32;
+        let mut items = 0usize;
+        'xfer: loop {
+            let ndx = loop {
+                self.check_cancel("tree upload ndx")?;
+                if !buffered.is_empty() {
+                    match decode_ndx(&buffered, &mut self.inbound_ndx_state) {
+                        Ok((n, c)) => {
+                            buffered.drain(..c);
+                            break n;
+                        }
+                        Err(RealWireError::NdxTruncated { .. }) => {}
+                        Err(o) => return Err(map_realwire_error(o, "tree upload ndx")),
+                    }
+                }
+                match self.next_data_frame_redo_aware(sink).await? {
+                    NextDataFrame::Data(b) => buffered.extend_from_slice(&b),
+                    NextDataFrame::Redo { flist_index } => {
+                        return Err(TreeUploadError::RedoRequested { ndx: flist_index }.into())
+                    }
+                    NextDataFrame::Closed => {
+                        return Err(TreeUploadError::WrongDoneCount {
+                            expected: want_gen_dones,
+                            got: dones_read,
+                        }
+                        .into())
+                    }
+                }
+            };
+            if ndx == NDX_DONE {
+                // Echo per phase boundary (sender.c:246/:254); the (S+5)-th
+                // generator done ends the loop and its echo is the final
+                // write (sender.c:460): S+4 out in total.
+                dones_read += 1;
+                if dones_sent < s + SENDER_DONE_EXTRA {
+                    let b = encode_ndx(NDX_DONE, &mut self.outbound_ndx_state);
+                    self.write_data_frame(&b).await?;
+                    dones_sent += 1;
+                } else {
+                    break 'xfer;
+                }
+                continue;
+            }
+            if ndx < 0 {
+                // Only items and NDX_DONE belong on the generator stream of
+                // an upload; segment markers are sender->generator only.
+                return Err(TreeUploadError::FlistMarkerFromGenerator { ndx }.into());
+            }
+            let iflags = loop {
+                self.check_cancel("tree upload iflags")?;
+                if buffered.len() >= 2 {
+                    match decode_item_flags(&buffered) {
+                        Ok((f, c)) => {
+                            buffered.drain(..c);
+                            break f;
+                        }
+                        Err(e) => return Err(map_realwire_error(e, "tree upload iflags")),
+                    }
+                }
+                match self.next_data_frame_redo_aware(sink).await? {
+                    NextDataFrame::Data(b) => buffered.extend_from_slice(&b),
+                    NextDataFrame::Redo { flist_index } => {
+                        return Err(TreeUploadError::RedoRequested { ndx: flist_index }.into())
+                    }
+                    NextDataFrame::Closed => {
+                        return Err(TreeUploadError::WrongDoneCount {
+                            expected: want_gen_dones,
+                            got: dones_read,
+                        }
+                        .into())
+                    }
+                }
+            };
+            if iflags & ITEM_REPORT_XATTR != 0 {
+                return Err(TreeUploadError::XattrOobRequested { ndx }.into());
+            }
+            if iflags & !SUPPORTED_IFLAGS != 0 {
+                return Err(TreeUploadError::UnsupportedIflags { ndx, iflags }.into());
+            }
+            let Some(&ei) = by_ndx.get(&ndx) else {
+                return Err(TreeUploadError::NdxOutOfRange { ndx }.into());
+            };
+            let entry = &source.entries[ei];
+            // Echo of ndx + iflags (write_ndx_and_attrs, sender.c:178-196).
+            let mut payload = encode_ndx(ndx, &mut self.outbound_ndx_state);
+            payload.extend_from_slice(&encode_item_flags(iflags));
+            if iflags & ITEM_TRANSFER != 0 {
+                if !is_regular_mode(entry.mode) {
+                    return Err(TreeUploadError::NonRegularTransfer {
+                        ndx,
+                        mode: entry.mode,
+                    }
+                    .into());
+                }
+                // sum_head from the generator; B3.3-1 answers literal only.
+                let head = loop {
+                    self.check_cancel("tree upload sum_head")?;
+                    if buffered.len() >= 16 {
+                        match decode_sum_head(&buffered) {
+                            Ok((h, c)) => {
+                                buffered.drain(..c);
+                                break h;
+                            }
+                            Err(e) => return Err(map_realwire_error(e, "tree upload sum_head")),
+                        }
+                    }
+                    match self.next_data_frame_redo_aware(sink).await? {
+                        NextDataFrame::Data(b) => buffered.extend_from_slice(&b),
+                        NextDataFrame::Redo { flist_index } => {
+                            return Err(TreeUploadError::RedoRequested { ndx: flist_index }.into())
+                        }
+                        NextDataFrame::Closed => {
+                            return Err(TreeUploadError::WrongDoneCount {
+                                expected: want_gen_dones,
+                                got: dones_read,
+                            }
+                            .into())
+                        }
+                    }
+                };
+                let blocks = head.count as usize * (4 + head.checksum_length as usize);
+                loop {
+                    if buffered.len() >= blocks {
+                        buffered.drain(..blocks);
+                        break;
+                    }
+                    match self.next_data_frame_redo_aware(sink).await? {
+                        NextDataFrame::Data(b) => buffered.extend_from_slice(&b),
+                        NextDataFrame::Redo { flist_index } => {
+                            return Err(TreeUploadError::RedoRequested { ndx: flist_index }.into())
+                        }
+                        NextDataFrame::Closed => {
+                            return Err(TreeUploadError::WrongDoneCount {
+                                expected: want_gen_dones,
+                                got: dones_read,
+                            }
+                            .into())
+                        }
+                    }
+                }
+                if head.count > 0 {
+                    return Err(TreeUploadError::DeltaNotSupported {
+                        ndx,
+                        count: head.count,
+                    }
+                    .into());
+                }
+                let local = tree_entry_local_path(&source.root, &entry.path)?;
+                let data = tokio::fs::read(&local).await.map_err(|e| {
+                    AerorsyncError::transport(format!(
+                        "tree upload: cannot read {}: {e}",
+                        local.display()
+                    ))
+                })?;
+                let checksum = self.file_checksum_kind()?.digest(&data);
+                // sum_head echo (sender.c:410), then the literal token
+                // stream: int32 len + bytes, end token 0, whole-file
+                // checksum (match.c:359/:408).
+                payload.extend_from_slice(&encode_sum_head(&head));
+                if !data.is_empty() {
+                    payload.extend_from_slice(&(data.len() as i32).to_le_bytes());
+                    payload.extend_from_slice(&data);
+                }
+                payload.extend_from_slice(&0i32.to_le_bytes());
+                payload.extend_from_slice(&checksum);
+            }
+            self.write_data_frame(&payload).await?;
+            items += 1;
+        }
+        self.phase = AerorsyncSessionPhase::DeltaSent;
+        Ok(TreeUploadOutcome {
+            segments_sent: extra,
+            items_answered: items,
+            ndx_done_sent: dones_sent,
+        })
     }
 }
