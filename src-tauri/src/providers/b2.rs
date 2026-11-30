@@ -7061,6 +7061,29 @@ mod tests {
         );
     }
 
+    /// An empty chunk is no first byte: the probe reads past it to a real
+    /// byte, a clean end or a break. A local HTTP/1.1 server cannot send an
+    /// empty chunk before the end (a zero-length chunk ends the body), so
+    /// the body is built here as a stream.
+    #[tokio::test]
+    async fn an_empty_chunk_is_no_first_byte() {
+        let body = |chunks: Vec<Result<bytes::Bytes, std::io::Error>>| {
+            reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(
+                futures_util::stream::iter(chunks),
+            )))
+        };
+        let empty = || Ok(bytes::Bytes::new());
+        let mut data = body(vec![empty(), empty(), Ok(bytes::Bytes::from_static(b"x"))]);
+        assert_eq!(
+            first_body_bytes(&mut data).await.unwrap(),
+            Some(bytes::Bytes::from_static(b"x"))
+        );
+        let mut ends = body(vec![empty(), empty()]);
+        assert_eq!(first_body_bytes(&mut ends).await.unwrap(), None);
+        let mut breaks = body(vec![empty(), Err(std::io::Error::other("cut"))]);
+        assert!(first_body_bytes(&mut breaks).await.is_err());
+    }
+
     /// The probe of a signed link takes the endpoint's own answer: a
     /// redirect is not followed (the signed query would go on to another
     /// place, and its 200 would vouch for a file the endpoint did not
