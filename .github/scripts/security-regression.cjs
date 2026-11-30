@@ -240,8 +240,52 @@ function checkPluginSandboxConstraints() {
   }
 }
 
+// RUSTSEC-2026-0620 is ignored by ID in src-tauri/.cargo/audit.toml for the two
+// copies that have no patched release (4.1.3, and 5.0.0-rc.0 in the standalone
+// peer-l0 lock). An ID ignore would also hide a 5.x copy below 5.1.0 coming back,
+// so the lockfiles are checked by version here.
+function lockedVersions(content, crate) {
+  const versions = [];
+  const re = /\[\[package\]\]\r?\nname = "([^"]+)"\r?\nversion = "([^"]+)"/g;
+  let match;
+  while ((match = re.exec(content)) !== null) {
+    if (match[1] === crate) {
+      versions.push(match[2]);
+    }
+  }
+  return versions;
+}
+
+function isPatchedCurve25519(version) {
+  const m = /^(\d+)\.(\d+)\.(\d+)(-.+)?$/.exec(version);
+  if (!m || m[4]) {
+    return false;
+  }
+  const [major, minor] = [Number(m[1]), Number(m[2])];
+  return major > 5 || (major === 5 && minor >= 1);
+}
+
+function checkCurve25519LockGuard() {
+  const locks = [
+    { file: 'src-tauri/Cargo.lock', documented: ['4.1.3'] },
+    { file: 'src-tauri/peer-l0/Cargo.lock', documented: ['4.1.3', '5.0.0-rc.0'] },
+  ];
+
+  for (const { file, documented } of locks) {
+    const versions = lockedVersions(read(file), 'curve25519-dalek');
+    assert(versions.length > 0, `curve25519-dalek lock guard: no curve25519-dalek entry parsed in ${file}`);
+    for (const version of versions) {
+      assert(
+        documented.includes(version) || isPatchedCurve25519(version),
+        `curve25519-dalek lock guard: ${file} locks ${version}, affected by RUSTSEC-2026-0620 (patched in >= 5.1.0) and not one of the copies documented in src-tauri/.cargo/audit.toml (${documented.join(', ')})`
+      );
+    }
+  }
+}
+
 function run() {
   const checks = [
+    ['curve25519-dalek lock guard (RUSTSEC-2026-0620)', checkCurve25519LockGuard],
     ['Shell denylist', checkShellDenylist],
     ['Host-key fail-closed', checkHostKeyFailClosed],
     ['OAuth/settings leak guard', checkOauthSettingsLeakGuard],
