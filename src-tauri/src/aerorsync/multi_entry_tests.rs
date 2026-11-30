@@ -4865,21 +4865,18 @@ mod b3_3_upload_replay {
     /// terminating 0 (EOF inside recv_xattr_request).
     #[tokio::test]
     async fn b3_3_2_mutation_xattr_request_unterminated_fails_typed() {
-        let ev = parse_gen_events(&up_generator_app("p10-up"));
-        let idx = ev
-            .iter()
-            .position(|e| matches!(e, GenEv::Req { xattr_req, .. } if !xattr_req.is_empty()))
-            .expect("p10-up: f3 carries an OOB request");
-        let (ndx, iflags) = match &ev[idx] {
-            GenEv::Req { ndx, iflags, .. } => (*ndx, *iflags),
-            GenEv::Done => unreachable!(),
-        };
-        let mut app = encode_gen_events(&ev[..idx]);
-        let mut st = NdxState::default();
-        app.extend_from_slice(&encode_ndx(ndx, &mut st));
-        app.extend_from_slice(&encode_item_flags(iflags));
-        app.extend_from_slice(&encode_varint(1)); // request, no terminator; then EOF
-        expect_upload_err("p10-up", vec![mux_frame(&app)], "terminating 0").await;
+        // Cut the real generator stream right after f3's OOB request
+        // byte (skip=1) and before its terminating 0, then EOF: the
+        // request never ends. The request is the only `01 00` that
+        // follows an 0xa100 iflags in p10-up's generator stream.
+        let gen_app = up_generator_app("p10-up");
+        let iflags_0xa100 = encode_item_flags(0xa100);
+        let pos = gen_app
+            .windows(iflags_0xa100.len() + 2)
+            .position(|w| w.starts_with(&iflags_0xa100) && w[iflags_0xa100.len()] == 1 && w[iflags_0xa100.len() + 1] == 0)
+            .expect("p10-up: f3's OOB request 01 00 after iflags 0xa100");
+        let cut = &gen_app[..pos + iflags_0xa100.len() + 1]; // keep skip=1, drop the 0
+        expect_upload_err("p10-up", vec![mux_frame(cut)], "terminating 0").await;
     }
 
     /// B3.3-2 synthetic: a failed re-read writes length 0 for the
@@ -5253,8 +5250,8 @@ mod b3_3_upload_replay {
             blobs[0]
         );
         assert!(
-            matches!(&blobs[1], Some(XattrWireEntry::Reference(0))),
-            "b must back-reference set 0, got {:?}",
+            matches!(&blobs[1], Some(XattrWireEntry::Reference(1))),
+            "b must back-reference set 1 (set 0 is the top dir's empty set), got {:?}",
             blobs[1]
         );
         assert!(
@@ -5454,6 +5451,8 @@ mod b3_3_upload_replay {
     #[tokio::test]
     async fn b3_3_2_enotsup_means_empty_set_not_error() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d/f"), b"x\n").unwrap();
         let mut top = regular_entry(
             DIR_MODE,
             MTIME,

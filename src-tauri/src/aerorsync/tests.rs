@@ -2870,7 +2870,7 @@ fn production_unsafe_surface_matches_the_documented_count() {
         ("acl_fs.rs", 5),
         ("delta_transport_impl.rs", 3),
         ("streaming_writer.rs", 3),
-        ("xattr_fs.rs", 10),
+        ("xattr_fs.rs", 12),
     ];
 
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/aerorsync");
