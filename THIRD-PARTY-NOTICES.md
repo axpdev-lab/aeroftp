@@ -68,7 +68,7 @@ source version and its SHA-256.
 | anstyle-parse | 1.0.0 | MIT OR Apache-2.0 | [Link](https://github.com/rust-cli/anstyle.git) |
 | anstyle-query | 1.1.5 | MIT OR Apache-2.0 | [Link](https://github.com/rust-cli/anstyle.git) |
 | anstyle-wincon | 3.0.11 | MIT OR Apache-2.0 | [Link](https://github.com/rust-cli/anstyle.git) |
-| anyhow | 1.0.104 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/anyhow) |
+| anyhow | 1.0.105 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/anyhow) |
 | arboard | 3.7.0 | MIT OR Apache-2.0 | [Link](https://github.com/1Password/arboard) |
 | arc-swap | 1.9.2 | MIT OR Apache-2.0 | [Link](https://github.com/vorner/arc-swap) |
 | argon2 | 0.5.3 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/password-hashes/tree/master/argon2) |
@@ -169,8 +169,8 @@ source version and its SHA-256.
 | cipher | 0.4.4 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/traits) |
 | cipher | 0.5.2 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/traits) |
 | clang-sys | 1.9.1 | Apache-2.0 | [Link](https://github.com/KyleMayes/clang-sys) |
-| clap | 4.6.9 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
-| clap_builder | 4.6.7 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
+| clap | 4.6.10 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
+| clap_builder | 4.6.10 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
 | clap_complete | 4.6.12 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
 | clap_derive | 4.6.9 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
 | clap_lex | 1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
@@ -415,7 +415,7 @@ source version and its SHA-256.
 | httparse | 1.10.1 | MIT OR Apache-2.0 | [Link](https://github.com/seanmonstar/httparse) |
 | httpdate | 1.0.3 | MIT OR Apache-2.0 | [Link](https://github.com/pyfisch/httpdate) |
 | hybrid-array | 0.4.15 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/hybrid-array) |
-| hyper | 1.12.0 | MIT | [Link](https://github.com/hyperium/hyper) |
+| hyper | 1.13.0 | MIT | [Link](https://github.com/hyperium/hyper) |
 | hyper-rustls | 0.27.9 | Apache-2.0 OR ISC OR MIT | [Link](https://github.com/rustls/hyper-rustls) |
 | hyper-tls | 0.6.0 | MIT/Apache-2.0 | [Link](https://github.com/hyperium/hyper-tls) |
 | hyper-util | 0.1.21 | MIT | [Link](https://github.com/hyperium/hyper-util) |
@@ -990,14 +990,14 @@ source version and its SHA-256.
 | tokio-websockets | 0.13.3 | MIT | [Link](https://github.com/Gelbpunkt/tokio-websockets/) |
 | toml | 0.8.2 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml | 0.9.12+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
-| toml | 1.2.1+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
+| toml | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_datetime | 0.6.3 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_datetime | 0.7.5+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_edit | 0.19.15 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_edit | 0.20.2 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_edit | 0.25.13+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
-| toml_parser | 1.1.5+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
+| toml_parser | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_writer | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | totp-rs | 5.7.2 | MIT | [Link](https://github.com/constantoine/totp-rs) |
 | tough | 0.22.0 | MIT OR Apache-2.0 | [Link](https://github.com/awslabs/tough) |
@@ -2991,7 +2991,7 @@ limitations under the License.
 - `allocator-api2@0.2.21` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
 - `ambient-authority@0.0.2` (cargo, file: `LICENSE-MIT`)
-- `anyhow@1.0.104` (cargo, file: `LICENSE-MIT`)
+- `anyhow@1.0.105` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
 - `async-channel@2.5.0` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
@@ -5262,7 +5262,7 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 **Used by component(s):**
 - `allocator-api2@0.2.21` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
-- `anyhow@1.0.104` (cargo, file: `LICENSE-APACHE`)
+- `anyhow@1.0.105` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
 - `async-trait@0.1.92` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
@@ -6667,8 +6667,8 @@ Apache License
 - `anstyle-parse@1.0.0` (cargo, file: `LICENSE-MIT`)
 - `anstyle-query@1.1.5` (cargo, file: `LICENSE-MIT`)
 - `anstyle-wincon@3.0.11` (cargo, file: `LICENSE-MIT`)
-- `clap@4.6.9` (cargo, file: `LICENSE-MIT`)
-- `clap_builder@4.6.7` (cargo, file: `LICENSE-MIT`)
+- `clap@4.6.10` (cargo, file: `LICENSE-MIT`)
+- `clap_builder@4.6.10` (cargo, file: `LICENSE-MIT`)
   - Copyright (c) 2015 The Rust Project Developers (src/parser/matches/arg_matches.rs)
 - `clap_complete@4.6.12` (cargo, file: `LICENSE-MIT`)
 - `clap_derive@4.6.9` (cargo, file: `LICENSE-MIT`)
@@ -6682,14 +6682,14 @@ Apache License
 - `serde_spanned@1.1.3` (cargo, file: `LICENSE-MIT`)
 - `toml@0.8.2` (cargo, file: `LICENSE-MIT`)
 - `toml@0.9.12+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
-- `toml@1.2.1+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
+- `toml@1.2.3+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
   - Copyright 2017 Serde Developers (src/map.rs)
 - `toml_datetime@0.7.5+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
 - `toml_datetime@1.1.3+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
 - `toml_edit@0.19.15` (cargo, file: `LICENSE-MIT`)
 - `toml_edit@0.20.2` (cargo, file: `LICENSE-MIT`)
 - `toml_edit@0.25.13+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
-- `toml_parser@1.1.5+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
+- `toml_parser@1.1.7+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
 - `toml_writer@1.2.0+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
 
 ```text
@@ -12914,14 +12914,14 @@ Apache License
 ### Notice Entry 118
 
 **Used by component(s):**
-- `clap@4.6.9` (cargo, file: `LICENSE-APACHE`)
-- `clap_builder@4.6.7` (cargo, file: `LICENSE-APACHE`)
+- `clap@4.6.10` (cargo, file: `LICENSE-APACHE`)
+- `clap_builder@4.6.10` (cargo, file: `LICENSE-APACHE`)
 - `clap_complete@4.6.12` (cargo, file: `LICENSE-APACHE`)
 - `clap_derive@4.6.9` (cargo, file: `LICENSE-APACHE`)
 - `serde_spanned@1.1.3` (cargo, file: `LICENSE-APACHE`)
-- `toml@1.2.1+spec-1.1.0` (cargo, file: `LICENSE-APACHE`)
+- `toml@1.2.3+spec-1.1.0` (cargo, file: `LICENSE-APACHE`)
 - `toml_datetime@1.1.3+spec-1.1.0` (cargo, file: `LICENSE-APACHE`)
-- `toml_parser@1.1.5+spec-1.1.0` (cargo, file: `LICENSE-APACHE`)
+- `toml_parser@1.1.7+spec-1.1.0` (cargo, file: `LICENSE-APACHE`)
 - `toml_writer@1.2.0+spec-1.1.0` (cargo, file: `LICENSE-APACHE`)
 
 ```text
@@ -22855,7 +22855,7 @@ THE SOFTWARE.
 ### Notice Entry 280
 
 **Used by component(s):**
-- `hyper@1.12.0` (cargo, file: `LICENSE`)
+- `hyper@1.13.0` (cargo, file: `LICENSE`)
 - `unicase@2.9.0` (cargo, file: `LICENSE-MIT`)
 
 ```text
