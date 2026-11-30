@@ -2632,15 +2632,15 @@ impl B2Provider {
         // A first byte is the object, delivered: the whole of it (a server
         // that ignores the range, read no further than its first bytes) or
         // the range asked for. Headers that promise a body which breaks off
-        // are no download, so the byte itself must arrive; a `200` that ends
-        // cleanly with a stated length of zero is the empty object. Another
-        // 2xx (a `204`, a `206` of other bytes) shows none either.
+        // are no download, so the byte itself must arrive, and the break is
+        // the error; a `200` that ends cleanly with a stated length of zero
+        // is the empty object. Another 2xx (a `204`, a `206` of other bytes)
+        // shows none either.
         let first_byte = if status == reqwest::StatusCode::OK {
             let stated_empty = probe.content_length() == Some(0);
-            match first_body_bytes(&mut probe).await {
-                Ok(Some(_)) => true,
-                Ok(None) => stated_empty,
-                Err(_) => false,
+            match first_body_bytes(&mut probe, NO_EXACT_LINK).await? {
+                Some(_) => true,
+                None => stated_empty,
             }
         } else if status == reqwest::StatusCode::PARTIAL_CONTENT
             && probe
@@ -2649,7 +2649,7 @@ impl B2Provider {
                 .and_then(|range| range.to_str().ok())
                 .is_some_and(|range| range.starts_with("bytes 0-0/"))
         {
-            matches!(first_body_bytes(&mut probe).await, Ok(Some(_)))
+            first_body_bytes(&mut probe, NO_EXACT_LINK).await?.is_some()
         } else {
             false
         };
@@ -4708,14 +4708,24 @@ fn map_b2_status(status: reqwest::StatusCode, body: &str, op: &str) -> ProviderE
 }
 
 /// The first bytes of a body, past any empty chunk: `None` when the body
-/// ends cleanly before a byte, an error when it breaks off.
+/// ends cleanly before a byte. A body that breaks off is an error after
+/// `context`: `Timeout` when the read timed out, the endpoint's slowness and
+/// not a link that does not open, otherwise `ConnectionFailed`.
 async fn first_body_bytes(
     response: &mut reqwest::Response,
-) -> Result<Option<bytes::Bytes>, reqwest::Error> {
+    context: &str,
+) -> Result<Option<bytes::Bytes>, ProviderError> {
     loop {
-        match response.chunk().await? {
-            Some(chunk) if chunk.is_empty() => continue,
-            other => return Ok(other),
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.is_empty() => continue,
+            Ok(other) => return Ok(other),
+            Err(e) => {
+                return Err(super::http_send_error(e, |_| {
+                    ProviderError::ConnectionFailed(format!(
+                        "{context}: the S3-compatible endpoint's answer broke off before its first byte"
+                    ))
+                }))
+            }
         }
     }
 }
@@ -7062,9 +7072,10 @@ mod tests {
     }
 
     /// An empty chunk is no first byte: the probe reads past it to a real
-    /// byte, a clean end or a break. A local HTTP/1.1 server cannot send an
-    /// empty chunk before the end (a zero-length chunk ends the body), so
-    /// the body is built here as a stream.
+    /// byte, a clean end or a break, and a break that timed out is a
+    /// timeout. A local HTTP/1.1 server cannot send an empty chunk before the
+    /// end (a zero-length chunk ends the body), so the body is built here as
+    /// a stream.
     #[tokio::test]
     async fn an_empty_chunk_is_no_first_byte() {
         let body = |chunks: Vec<Result<bytes::Bytes, std::io::Error>>| {
@@ -7075,13 +7086,24 @@ mod tests {
         let empty = || Ok(bytes::Bytes::new());
         let mut data = body(vec![empty(), empty(), Ok(bytes::Bytes::from_static(b"x"))]);
         assert_eq!(
-            first_body_bytes(&mut data).await.unwrap(),
+            first_body_bytes(&mut data, "probe").await.unwrap(),
             Some(bytes::Bytes::from_static(b"x"))
         );
         let mut ends = body(vec![empty(), empty()]);
-        assert_eq!(first_body_bytes(&mut ends).await.unwrap(), None);
+        assert_eq!(first_body_bytes(&mut ends, "probe").await.unwrap(), None);
         let mut breaks = body(vec![empty(), Err(std::io::Error::other("cut"))]);
-        assert!(first_body_bytes(&mut breaks).await.is_err());
+        assert!(matches!(
+            first_body_bytes(&mut breaks, "probe").await,
+            Err(ProviderError::ConnectionFailed(_))
+        ));
+        let mut slow = body(vec![
+            empty(),
+            Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        ]);
+        assert!(matches!(
+            first_body_bytes(&mut slow, "probe").await,
+            Err(ProviderError::Timeout)
+        ));
     }
 
     /// The probe of a signed link takes the endpoint's own answer: a
@@ -7258,14 +7280,12 @@ mod tests {
             .create_share_link("/d/odd.pdf", ShareLinkOptions::default())
             .await;
         assert!(odd.is_err(), "{odd:?}");
-        // A bodyless 2xx, a range other than the first byte, or a body that
-        // breaks off before its first byte shows no download; the whole
-        // object (a range ignored) does.
+        // A bodyless 2xx or a range other than the first byte shows no
+        // download; the whole object (a range ignored) does.
         for path in [
             "/d/nobody.pdf",
             "/d/elsewise.pdf",
             "/d/cut.pdf",
-            "/d/broken.pdf",
             "/d/unsized.pdf",
         ] {
             let shown = provider
@@ -7276,6 +7296,15 @@ mod tests {
                 "{path}: {shown:?}"
             );
         }
+        // A body that breaks off before its first byte is the connection's
+        // failure, not an answer of the endpoint.
+        let broken = provider
+            .create_share_link("/d/broken.pdf", ShareLinkOptions::default())
+            .await;
+        assert!(
+            matches!(broken, Err(ProviderError::ConnectionFailed(_))),
+            "{broken:?}"
+        );
         provider
             .create_share_link("/d/zero.pdf", ShareLinkOptions::default())
             .await

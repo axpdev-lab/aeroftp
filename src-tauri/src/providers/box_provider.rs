@@ -4272,8 +4272,8 @@ mod tests {
         assert_eq!(made.url, "https://app.box.com/s/y");
         assert_eq!(made.expires_at.as_deref(), Some(within.as_str()));
         // Box's own refusal is the error, not a generic one. Box repeats the
-        // refused password, here with JSON's optional `\/`: it is not in
-        // the error, and a reply holding a short one is not shown.
+        // refused password, here with JSON's optional `\/`: the error shows
+        // Box's code and the refused parameter's name, never its text.
         let (mut p, _) = box_sharing(
             403,
             serde_json::Value::String(
