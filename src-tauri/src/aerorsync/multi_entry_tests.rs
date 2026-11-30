@@ -3852,3 +3852,792 @@ mod b3_2_reactive {
         served
     }
 }
+
+// ---------------------------------------------------------------------------
+// B3.3-1 upload replay (verdict NAS 3388): the sender side of an upload.
+// The mock feeds the capture's generator stream (capture_out.bin, the
+// server side) and the driver's outbound app stream must equal the
+// capture's sender stream (capture_in.bin) byte for byte.
+// ---------------------------------------------------------------------------
+
+mod b3_3_upload_replay {
+    use super::*;
+    use crate::aerorsync::events::CollectingSink;
+    use crate::aerorsync::native_driver::AerorsyncDriver;
+    use crate::aerorsync::real_wire::{
+        decode_item_flags, decode_sum_head, encode_item_flags, encode_ndx, encode_sum_head,
+        encode_server_preamble, MuxDemuxer, MuxHeader, MuxTag, ServerPreamble, SumHead, NDX_DEL_STATS,
+        NDX_DONE,
+    };
+    use crate::aerorsync::remote_command::RemoteCommandSpec;
+    use crate::aerorsync::transport::{
+        BidirectionalByteStream, CancelHandle, RawByteStream, RawRemoteShellTransport,
+        RemoteCommandOutput, RemoteExecRequest, RemoteShellTransport, TransportProbe,
+    };
+    use crate::aerorsync::tree_driver::{
+        flist_entry_cmp, tree_entry_local_path, TreeListLimits, DEFAULT_MAX_TREE_ENTRIES,
+    };
+    use crate::aerorsync::types::{AerorsyncError, SessionRole};
+    use crate::aerorsync::upload_tree::{TreeUploadOutcome, TreeUploadSource};
+    use async_trait::async_trait;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    const CF_INC_RECURSE: i64 = 1;
+    const CF_ID0_NAMES: i64 = 256;
+    const STALL: Duration = Duration::from_secs(10);
+
+    /// The generator's (server->client) app stream of an upload capture:
+    /// capture_out.bin after the server preamble, checksum seed included.
+    fn up_generator_app(run: &str) -> Vec<u8> {
+        let raw = capture_bytes(run, "capture_out.bin");
+        let (compat, clen) = server_compat(run);
+        let mut at = 4 + clen;
+        if compat & CF_VARINT_FLIST_FLAGS != 0 {
+            let n_lists = if capture_compressed(run) { 2 } else { 1 };
+            for _ in 0..n_lists {
+                at += 1 + raw[at] as usize;
+            }
+        }
+        at += 4; // checksum seed, sent by the server after its lists
+        reassemble_msg_data(&raw[at..])
+            .expect("generator stream demultiplexes")
+            .app_stream
+    }
+
+    /// One event of a generator (or sender) request stream.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum GenEv {
+        Req { ndx: i32, iflags: u16, sum_count: i32 },
+        Done,
+    }
+
+    fn parse_gen_events(app: &[u8]) -> Vec<GenEv> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        let mut st = NdxState::default();
+        while pos < app.len() {
+            let Ok((ndx, c)) = decode_ndx(&app[pos..], &mut st) else {
+                break;
+            };
+            pos += c;
+            if ndx == NDX_DONE {
+                out.push(GenEv::Done);
+                continue;
+            }
+            let Ok((iflags, c2)) = decode_item_flags(&app[pos..]) else {
+                break;
+            };
+            pos += c2;
+            if iflags & 0x0100 != 0 {
+                while let Ok((skip, c3)) = decode_varint(&app[pos..]) {
+                    pos += c3;
+                    if skip == 0 {
+                        break;
+                    }
+                }
+            }
+            let mut sum_count = 0;
+            if iflags & 0x8000 != 0 {
+                match decode_sum_head(&app[pos..]) {
+                    Ok((h, c3)) => {
+                        pos += c3 + h.count as usize * (4 + h.checksum_length as usize);
+                        sum_count = h.count;
+                    }
+                    Err(_) => break,
+                }
+            }
+            out.push(GenEv::Req {
+                ndx,
+                iflags,
+                sum_count,
+            });
+        }
+        out
+    }
+
+    /// Re-encode generator events to app bytes (for the mutation tests).
+    fn encode_gen_events(events: &[GenEv]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut st = NdxState::default();
+        for e in events {
+            match e {
+                GenEv::Done => out.extend_from_slice(&encode_ndx(NDX_DONE, &mut st)),
+                GenEv::Req {
+                    ndx,
+                    iflags,
+                    sum_count,
+                } => {
+                    out.extend_from_slice(&encode_ndx(*ndx, &mut st));
+                    out.extend_from_slice(&encode_item_flags(*iflags));
+                    if *iflags & 0x8000 != 0 {
+                        let head = SumHead {
+                            count: *sum_count,
+                            block_length: 0,
+                            checksum_length: 0,
+                            remainder_length: 0,
+                        };
+                        out.extend_from_slice(&encode_sum_head(&head));
+                        for _ in 0..*sum_count {
+                            out.extend_from_slice(&[0u8; 4 + 16]);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The parsed sender stream of an upload capture.
+    struct ParsedUp {
+        /// (ndx_start, entries in wire order) per segment, arrival order.
+        segments: Vec<(i32, Vec<FileListEntry>)>,
+        /// Item answers in stream order: (ndx, iflags, literal bytes).
+        answers: Vec<(i32, u16, Vec<u8>)>,
+        sender_dones: usize,
+        uid_names: Option<IdNameList>,
+        gid_names: Option<IdNameList>,
+    }
+
+    fn decode_segment_at(
+        app: &[u8],
+        pos: usize,
+        opts: &FileListDecodeOptions,
+        codec: &mut FileListCodecState,
+    ) -> (Vec<FileListEntry>, usize) {
+        let mut dec = FileListStreamDecoder::new(opts.clone(), codec.clone(), DEFAULT_MAX_TREE_ENTRIES);
+        dec.feed(&app[pos..]);
+        let mut entries = Vec::new();
+        while !dec.is_finished() {
+            match dec.next_outcome() {
+                Ok(Some(FileListDecodeOutcome::Entry(e))) => entries.push(e),
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("capture list truncated"),
+                Err(e) => panic!("capture list decode: {e}"),
+            }
+        }
+        let consumed = (app.len() - pos) - dec.buffered();
+        *codec = dec.into_parts().0;
+        (entries, pos + consumed)
+    }
+
+    fn parse_upload_sender(run: &str) -> ParsedUp {
+        let app = sender_app_stream(run);
+        let (opts, inc) = options_from_capture(run);
+        let (compat, _) = server_compat(run);
+        let mut ndx_state = NdxState::default();
+        let mut codec = FileListCodecState::new();
+        let mut pos = 0usize;
+        let ndx_start0 = if inc { 1 } else { 0 };
+        let (entries, consumed) = decode_segment_at(&app, 0, &opts, &mut codec);
+        let mut next_start = ndx_start0 + entries.len() as i32 + 1;
+        let mut segments = vec![(ndx_start0, entries)];
+        pos = consumed;
+        let mut uid_names = None;
+        let mut gid_names = None;
+        if !inc {
+            let id0 = compat & CF_ID0_NAMES != 0;
+            if opts.preserve_uid || opts.preserve_acls {
+                let (l, c) = decode_id_list(&app[pos..], id0).expect("uid list");
+                uid_names = Some(l);
+                pos += c;
+            }
+            if opts.preserve_gid || opts.preserve_acls {
+                let (l, c) = decode_id_list(&app[pos..], id0).expect("gid list");
+                gid_names = Some(l);
+                pos += c;
+            }
+        }
+        let mut answers = Vec::new();
+        let mut sender_dones = 0usize;
+        while pos < app.len() {
+            let (ndx, c) = decode_ndx(&app[pos..], &mut ndx_state).expect("sender ndx");
+            pos += c;
+            if ndx == NDX_DONE {
+                sender_dones += 1;
+                continue;
+            }
+            if ndx == NDX_FLIST_EOF || ndx == NDX_DEL_STATS {
+                continue;
+            }
+            if ndx <= NDX_FLIST_OFFSET {
+                let (entries, consumed) = decode_segment_at(&app, pos, &opts, &mut codec);
+                segments.push((next_start, entries));
+                next_start += segments.last().unwrap().1.len() as i32 + 1;
+                pos = consumed;
+                continue;
+            }
+            let (iflags, c2) = decode_item_flags(&app[pos..]).expect("answer iflags");
+            pos += c2;
+            if iflags & 0x0100 != 0 {
+                loop {
+                    let (skip, c3) = decode_varint(&app[pos..]).expect("oob skip");
+                    pos += c3;
+                    if skip == 0 {
+                        break;
+                    }
+                    let (ln, c4) = decode_varint(&app[pos..]).expect("oob len");
+                    pos += c4 + ln as usize;
+                }
+            }
+            if iflags & 0x8000 != 0 {
+                let (head, c3) = decode_sum_head(&app[pos..]).expect("answer sum_head");
+                pos += c3 + head.count as usize * (4 + head.checksum_length as usize);
+                let mut literal = Vec::new();
+                loop {
+                    assert!(pos + 4 <= app.len(), "raw token truncated");
+                    let tag = i32::from_le_bytes(app[pos..pos + 4].try_into().unwrap());
+                    pos += 4;
+                    if tag == 0 {
+                        break;
+                    }
+                    if tag > 0 {
+                        literal.extend_from_slice(&app[pos..pos + tag as usize]);
+                        pos += tag as usize;
+                    }
+                }
+                pos += 16; // whole-file checksum (xxh128)
+                answers.push((ndx, iflags, literal));
+            } else {
+                answers.push((ndx, iflags, Vec::new()));
+            }
+        }
+        ParsedUp {
+            segments,
+            answers,
+            sender_dones,
+            uid_names,
+            gid_names,
+        }
+    }
+
+    fn flatten_entries(p: &ParsedUp) -> Vec<FileListEntry> {
+        p.segments
+            .iter()
+            .flat_map(|(_, es)| es.clone())
+            .collect()
+    }
+
+    /// sorted ndx -> index into the flattened entry list.
+    fn ndx_index(p: &ParsedUp, flat: &[FileListEntry]) -> HashMap<i32, usize> {
+        let _ = flat;
+        let mut map = HashMap::new();
+        let mut base = 0usize;
+        for (start, es) in &p.segments {
+            let mut order: Vec<usize> = (0..es.len()).collect();
+            order.sort_by(|&a, &b| flist_entry_cmp(&es[a], &es[b]));
+            for (pos, &i) in order.iter().enumerate() {
+                map.insert(start + pos as i32, base + i);
+            }
+            base += es.len();
+        }
+        map
+    }
+
+    type SharedOutbound = Arc<Mutex<Vec<u8>>>;
+
+    struct StaticStream {
+        rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        pending: VecDeque<u8>,
+        outbound: SharedOutbound,
+    }
+
+    #[async_trait]
+    impl RawByteStream for StaticStream {
+        async fn read_bytes(&mut self, max: usize) -> Result<Vec<u8>, AerorsyncError> {
+            if self.pending.is_empty() {
+                match tokio::time::timeout(STALL, self.rx.recv()).await {
+                    Ok(Some(bytes)) => self.pending.extend(bytes),
+                    Ok(None) => {
+                        return Err(AerorsyncError::transport_clean_eof("mock feeder finished"))
+                    }
+                    Err(_) => {
+                        return Err(AerorsyncError::transport("STATIC MOCK STALL: no more inbound"))
+                    }
+                }
+            }
+            let take = max.min(self.pending.len());
+            Ok(self.pending.drain(..take).collect())
+        }
+        async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), AerorsyncError> {
+            self.outbound
+                .lock()
+                .map_err(|_| AerorsyncError::transport("outbound mutex poisoned"))?
+                .extend_from_slice(bytes);
+            Ok(())
+        }
+        async fn shutdown(&mut self) -> Result<(), AerorsyncError> {
+            Ok(())
+        }
+    }
+
+    struct DummyStream;
+    #[async_trait]
+    impl BidirectionalByteStream for DummyStream {
+        async fn write_frame(&mut self, _frame: &[u8]) -> Result<(), AerorsyncError> {
+            Err(AerorsyncError::transport("dummy stream: unused"))
+        }
+        async fn read_frame(&mut self) -> Result<Vec<u8>, AerorsyncError> {
+            Err(AerorsyncError::transport("dummy stream: unused"))
+        }
+        async fn shutdown(&mut self) -> Result<(), AerorsyncError> {
+            Ok(())
+        }
+    }
+
+    struct StaticTransport {
+        rx: Arc<Mutex<Option<tokio::sync::mpsc::Receiver<Vec<u8>>>>>,
+        outbound: SharedOutbound,
+    }
+
+    #[async_trait]
+    impl RemoteShellTransport for StaticTransport {
+        type Stream = DummyStream;
+        async fn probe(&self) -> Result<TransportProbe, AerorsyncError> {
+            Err(AerorsyncError::transport("probe unused"))
+        }
+        async fn exec(&self, _r: RemoteExecRequest) -> Result<RemoteCommandOutput, AerorsyncError> {
+            Err(AerorsyncError::transport("exec unused"))
+        }
+        async fn open_stream(&self, _r: RemoteExecRequest) -> Result<Self::Stream, AerorsyncError> {
+            Err(AerorsyncError::transport("open_stream unused"))
+        }
+        async fn cancel(&self) -> Result<(), AerorsyncError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl RawRemoteShellTransport for StaticTransport {
+        type RawStream = StaticStream;
+        async fn open_raw_stream(&self, _r: RemoteExecRequest) -> Result<Self::RawStream, AerorsyncError> {
+            let rx = self.rx.lock().unwrap().take().expect("open once");
+            Ok(StaticStream {
+                rx,
+                pending: VecDeque::new(),
+                outbound: self.outbound.clone(),
+            })
+        }
+    }
+
+    fn mux_frame(payload: &[u8]) -> Vec<u8> {
+        let header = MuxHeader {
+            tag: MuxTag::Data,
+            length: payload.len() as u32,
+        };
+        let mut out = Vec::with_capacity(4 + payload.len());
+        out.extend_from_slice(&header.encode());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn preamble_bytes(run: &str) -> Vec<u8> {
+        let (compat, _) = server_compat(run);
+        encode_server_preamble(&ServerPreamble {
+            protocol_version: 31,
+            compat_flags: compat as i32,
+            checksum_algos: "xxh128".to_string(),
+            compression_algos: if capture_compressed(run) {
+                "zstd".to_string()
+            } else {
+                "none".to_string()
+            },
+            checksum_seed: 0,
+            consumed: 0,
+        })
+    }
+
+    /// Offset where the mux-framed app stream starts in a client-side raw
+    /// outbound (after the 4-byte version and the negotiated strings).
+    fn app_stream_offset(raw: &[u8]) -> Option<usize> {
+        let mut at = 4usize;
+        while at + 4 <= raw.len() {
+            let hdr = u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+            let len = (hdr & 0x00FF_FFFF) as usize;
+            let tag = (hdr >> 24) as u8;
+            if tag >= 7 && at + 4 + len <= raw.len() {
+                return Some(at);
+            }
+            at += 1 + raw[at] as usize;
+        }
+        None
+    }
+
+    /// The demultiplexed MSG_DATA app stream of our raw outbound.
+    fn outbound_app(raw: &[u8]) -> Vec<u8> {
+        let Some(at) = app_stream_offset(raw) else {
+            return Vec::new();
+        };
+        let mut app = Vec::new();
+        for frame in MuxDemuxer::new(&raw[at..]) {
+            match frame {
+                Ok((header, payload)) => {
+                    if header.tag == MuxTag::Data {
+                        app.extend_from_slice(payload);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        app
+    }
+
+    /// Build the source root (tempdir with the capture's file contents)
+    /// and the TreeUploadSource for `run`.
+    fn build_source(run: &str, parsed: &ParsedUp, flat: &[FileListEntry]) -> (tempfile::TempDir, TreeUploadSource) {
+        let dir = tempfile::tempdir().unwrap();
+        let map = ndx_index(parsed, flat);
+        for (ndx, _iflags, literal) in &parsed.answers {
+            let Some(&ei) = map.get(ndx) else { continue };
+            let e = &flat[ei];
+            if !is_regular_mode(e.mode) {
+                continue;
+            }
+            let local = tree_entry_local_path(dir.path(), &e.path).unwrap();
+            if let Some(parent) = local.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&local, literal).unwrap();
+        }
+        let source = TreeUploadSource {
+            root: dir.path().to_path_buf(),
+            entries: flat.to_vec(),
+            uid_names: parsed.uid_names.clone().unwrap_or_default(),
+            gid_names: parsed.gid_names.clone().unwrap_or_default(),
+        };
+        (dir, source)
+    }
+
+    /// Drive a full upload replay of `run` against the static mock.
+    /// `gen_app` is the generator stream to feed (mutated in the
+    /// mutation tests); `extra_frames` are extra mux frames after it.
+    async fn drive_upload_capture(
+        run: &'static str,
+        gen_app: Vec<u8>,
+        extra_frames: Vec<Vec<u8>>,
+    ) -> (Result<TreeUploadOutcome, AerorsyncError>, SharedOutbound) {
+        let (opts, inc) = options_from_capture(run);
+        let parsed = parse_upload_sender(run);
+        let flat = flatten_entries(&parsed);
+        let (_dir, source) = build_source(run, &parsed, &flat);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let outbound: SharedOutbound = Arc::new(Mutex::new(Vec::new()));
+        let feeder_outbound = outbound.clone();
+        let pre = preamble_bytes(run);
+        tokio::spawn(async move {
+            let _ = tx.send(pre).await;
+            let _ = tx.send(mux_frame(&gen_app)).await;
+            for f in extra_frames {
+                let _ = tx.send(f).await;
+            }
+            drop(tx);
+            drop(feeder_outbound);
+        });
+        let transport = StaticTransport {
+            rx: Arc::new(Mutex::new(Some(rx))),
+            outbound: outbound.clone(),
+        };
+        let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
+        d.session_role = Some(SessionRole::Sender);
+        d.open_raw_stream_internal(&RemoteCommandSpec::capture_upload("/remote/target"))
+            .await
+            .unwrap();
+        d.perform_preamble_exchange(31, "xxh128", "none")
+            .await
+            .unwrap();
+        d.file_list_checksum_enabled = opts.always_checksum;
+        d.effective_metadata.preserve_owner = opts.preserve_uid;
+        d.effective_metadata.preserve_group = opts.preserve_gid;
+        d.effective_metadata.preserve_acls = opts.preserve_acls;
+        d.effective_metadata.preserve_xattrs = opts.preserve_xattrs;
+        d.effective_metadata.preserve_links = opts.preserve_links;
+        d.effective_metadata.preserve_devices = opts.preserve_devices;
+        d.negotiated_xattrs = opts.preserve_xattrs;
+        let mut sink = CollectingSink::default();
+        let res = d
+            .drive_upload_tree(&source, inc, TreeListLimits::default(), &mut sink)
+            .await;
+        (res, outbound)
+    }
+
+    /// Full replay: byte-for-byte outbound plus the terminal counts.
+    async fn replay_run(run: &'static str) -> TreeUploadOutcome {
+        let gen_app = up_generator_app(run);
+        let gen_events = parse_gen_events(&gen_app);
+        let gen_reqs: Vec<(i32, u16)> = gen_events
+            .iter()
+            .filter_map(|e| match e {
+                GenEv::Req { ndx, iflags, .. } => Some((*ndx, *iflags)),
+                GenEv::Done => None,
+            })
+            .collect();
+        let gen_dones = gen_events
+            .iter()
+            .filter(|e| matches!(e, GenEv::Done))
+            .count();
+        let parsed = parse_upload_sender(run);
+        let s = parsed.segments.len() - 1;
+        assert_eq!(
+            parsed.sender_dones,
+            s + 4,
+            "{run}: the capture's sender stream must carry S+4 NDX_DONE"
+        );
+        assert_eq!(
+            gen_dones,
+            s + 5,
+            "{run}: the capture's generator stream must carry S+5 NDX_DONE"
+        );
+        let (res, outbound) = drive_upload_capture(run, gen_app, Vec::new()).await;
+        let outcome = res.unwrap_or_else(|e| {
+            let raw = outbound.lock().unwrap().clone();
+            panic!("{run}: drive_upload_tree failed: {e:?}; outbound {} bytes", raw.len())
+        });
+        let raw = outbound.lock().unwrap().clone();
+        let app = outbound_app(&raw);
+        let want = sender_app_stream(run);
+        assert_eq!(
+            app.len(),
+            want.len(),
+            "{run}: outbound app stream length {} != capture {}",
+            app.len(),
+            want.len()
+        );
+        assert_eq!(
+            app, want,
+            "{run}: outbound app stream must equal capture_in.bin's sender stream byte for byte"
+        );
+        assert_eq!(outcome.segments_sent, s, "{run}: extra segments");
+        assert_eq!(outcome.items_answered, gen_reqs.len(), "{run}: items answered");
+        assert_eq!(
+            outcome.ndx_done_sent,
+            (s + 4) as i32,
+            "{run}: sender NDX_DONE must be S+4"
+        );
+        // The echoed item sequence (ndx, iflags) equals the generator's
+        // request sequence, in order: the sorted-ndx mapping is what makes
+        // ndx 5 deliver r/d2, not the wire-position r/d3.
+        let mut echoes = Vec::new();
+        {
+            let mut pos = 0usize;
+            let mut st = NdxState::default();
+            // skip the file-list part: everything up to NDX_FLIST_EOF (inc)
+            // or up to the first item ndx >= 0 after the id lists (noinc)
+            let (opts, inc) = options_from_capture(run);
+            let mut codec = FileListCodecState::new();
+            let (_, consumed) = decode_segment_at(&app, 0, &opts, &mut codec);
+            pos = consumed;
+            if !inc {
+                let (compat, _) = server_compat(run);
+                let id0 = compat & CF_ID0_NAMES != 0;
+                if opts.preserve_uid || opts.preserve_acls {
+                    let (_, c) = decode_id_list(&app[pos..], id0).unwrap();
+                    pos += c;
+                }
+                if opts.preserve_gid || opts.preserve_acls {
+                    let (_, c) = decode_id_list(&app[pos..], id0).unwrap();
+                    pos += c;
+                }
+            }
+            while pos < app.len() {
+                let (ndx, c) = decode_ndx(&app[pos..], &mut st).unwrap();
+                pos += c;
+                if ndx == NDX_DONE {
+                    continue;
+                }
+                if ndx == NDX_FLIST_EOF || ndx == NDX_DEL_STATS || ndx <= NDX_FLIST_OFFSET {
+                    if ndx <= NDX_FLIST_OFFSET {
+                        let (_, consumed) = decode_segment_at(&app, pos, &opts, &mut codec);
+                        pos = consumed;
+                    }
+                    continue;
+                }
+                let (iflags, c2) = decode_item_flags(&app[pos..]).unwrap();
+                pos += c2;
+                if iflags & 0x0100 != 0 {
+                    loop {
+                        let (skip, c3) = decode_varint(&app[pos..]).unwrap();
+                        pos += c3;
+                        if skip == 0 {
+                            break;
+                        }
+                        let (ln, c4) = decode_varint(&app[pos..]).unwrap();
+                        pos += c4 + ln as usize;
+                    }
+                }
+                if iflags & 0x8000 != 0 {
+                    let (head, c3) = decode_sum_head(&app[pos..]).unwrap();
+                    pos += c3 + head.count as usize * (4 + head.checksum_length as usize);
+                    loop {
+                        let tag = i32::from_le_bytes(app[pos..pos + 4].try_into().unwrap());
+                        pos += 4;
+                        if tag == 0 {
+                            break;
+                        }
+                        if tag > 0 {
+                            pos += tag as usize;
+                        }
+                    }
+                    pos += 16;
+                }
+                echoes.push((ndx, iflags));
+            }
+        }
+        assert_eq!(
+            echoes, gen_reqs,
+            "{run}: the echoed (ndx, iflags) sequence must equal the generator's requests"
+        );
+        outcome
+    }
+
+    #[tokio::test]
+    async fn b3_3_1_replay_p1_up() {
+        replay_run("p1-up").await;
+    }
+
+    #[tokio::test]
+    async fn b3_3_1_replay_p9_up_inc() {
+        replay_run("p9-up-inc").await;
+    }
+
+    #[tokio::test]
+    async fn b3_3_1_replay_p9_up_noinc() {
+        replay_run("p9-up-noinc").await;
+    }
+
+    #[tokio::test]
+    async fn b3_3_1_replay_p9big_up_inc() {
+        replay_run("p9big-up-inc").await;
+    }
+
+    /// The d2/d3 witness: in p9-up-inc the wire order inside segment 'r'
+    /// is top.txt, d1, d3, d2, but the sorted ndx 5 must be r/d2 (the
+    /// generator requests ndx 5 for r/d2's data placement) and ndx 6
+    /// r/d3.
+    #[test]
+    fn b3_3_1_wire_vs_sorted_ndx_witness() {
+        let parsed = parse_upload_sender("p9-up-inc");
+        let flat = flatten_entries(&parsed);
+        let map = ndx_index(&parsed, &flat);
+        assert_eq!(flat[map[&5]].path, b"r/d2", "sorted ndx 5 must be r/d2");
+        assert_eq!(flat[map[&6]].path, b"r/d3", "sorted ndx 6 must be r/d3");
+        // and the generator really requests 5 before 6 for those files
+        let gen = parse_gen_events(&up_generator_app("p9-up-inc"));
+        let reqs: Vec<i32> = gen
+            .iter()
+            .filter_map(|e| match e {
+                GenEv::Req { ndx, iflags, .. } if iflags & 0x8000 != 0 => Some(*ndx),
+                _ => None,
+            })
+            .collect();
+        assert!(reqs.contains(&5) && reqs.contains(&6));
+    }
+
+    /// Mutation harness: feed a mutated generator stream, expect a typed
+    /// error (never a panic) whose detail contains `expect`.
+    async fn expect_upload_err(run: &'static str, gen_app: Vec<u8>, extra_frames: Vec<Vec<u8>>, expect: &str) {
+        let (res, outbound) = drive_upload_capture(run, gen_app, extra_frames).await;
+        match res {
+            Ok(o) => panic!("{run}: mutation must fail, got Ok({o:?}); outbound bytes {}", outbound.lock().unwrap().len()),
+            Err(e) => {
+                let text = format!("{e:?}");
+                assert!(
+                    text.contains(expect),
+                    "{run}: error must mention {expect:?}, got {text}"
+                );
+            }
+        }
+    }
+
+    fn p9_up_inc_events() -> Vec<GenEv> {
+        parse_gen_events(&up_generator_app("p9-up-inc"))
+    }
+
+    #[tokio::test]
+    async fn b3_3_1_mutation_ndx_out_of_range_fails_typed() {
+        let mut ev = p9_up_inc_events();
+        if let Some(GenEv::Req { ndx, .. }) = ev.iter_mut().find(|e| matches!(e, GenEv::Req { .. })) {
+            *ndx = 999;
+        }
+        expect_upload_err("p9-up-inc", encode_gen_events(&ev), Vec::new(), "ndx 999").await;
+    }
+
+    #[tokio::test]
+    async fn b3_3_1_mutation_flist_marker_from_generator_fails_typed() {
+        let mut ev = p9_up_inc_events();
+        let mut st = NdxState::default();
+        let mut head = encode_ndx(NDX_FLIST_OFFSET - 0, &mut st);
+        head.extend_from_slice(&encode_gen_events(&ev));
+        expect_upload_err("p9-up-inc", head, Vec::new(), "file-list marker").await;
+    }
+
+    #[tokio::test]
+    async fn b3_3_1_mutation_unsupported_iflags_fail_typed() {
+        let mut ev = p9_up_inc_events();
+        for e in ev.iter_mut() {
+            if let GenEv::Req { iflags, .. } = e {
+                *iflags |= 0x0002; // ITEM_REPORT_CHANGE: not in B3.3-1's set
+                break;
+            }
+        }
+        expect_upload_err("p9-up-inc", encode_gen_events(&ev), Vec::new(), "unsupported iflags").await;
+    }
+
+    #[tokio::test]
+    async fn b3_3_1_mutation_sum_head_count_nonzero_fails_typed() {
+        let mut ev = p9_up_inc_events();
+        for e in ev.iter_mut() {
+            if let GenEv::Req {
+                iflags,
+                sum_count,
+                ..
+            } = e
+            {
+                if *iflags & 0x8000 != 0 {
+                    *sum_count = 1;
+                    break;
+                }
+            }
+        }
+        expect_upload_err("p9-up-inc", encode_gen_events(&ev), Vec::new(), "delta is not supported").await;
+    }
+
+    #[tokio::test]
+    async fn b3_3_1_mutation_wrong_done_count_fails_typed() {
+        let ev = p9_up_inc_events();
+        // keep the requests, then only two NDX_DONE and EOF
+        let mut cut: Vec<GenEv> = ev
+            .iter()
+            .filter(|e| !matches!(e, GenEv::Done))
+            .copied()
+            .collect();
+        cut.push(GenEv::Done);
+        cut.push(GenEv::Done);
+        expect_upload_err("p9-up-inc", encode_gen_events(&cut), Vec::new(), "NDX_DONE count mismatch").await;
+    }
+
+    #[tokio::test]
+    async fn b3_3_1_mutation_msg_redo_fails_typed() {
+        let ev = p9_up_inc_events();
+        let app = encode_gen_events(&ev);
+        // a MSG_REDO mux frame (tag 9, receiver.c:958) carrying ndx 3
+        let redo = {
+            let header = MuxHeader {
+                tag: MuxTag::Redo,
+                length: 4,
+            };
+            let mut f = header.encode().to_vec();
+            f.extend_from_slice(&3i32.to_le_bytes());
+            f
+        };
+        expect_upload_err("p9-up-inc", app, vec![redo], "MSG_REDO").await;
+    }
+
+    /// p10-up carries -X: its generator requests have ITEM_REPORT_XATTR,
+    /// which B3.3-1 must refuse fail-closed (B3.3-2 owns the OOB xattrs).
+    #[tokio::test]
+    async fn b3_3_1_p10_up_xattr_oob_refused_typed() {
+        let gen_app = up_generator_app("p10-up");
+        expect_upload_err("p10-up", gen_app, Vec::new(), "out-of-band xattr").await;
+    }
+}

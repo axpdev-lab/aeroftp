@@ -59,7 +59,7 @@ use crate::aerorsync::engine_adapter::{
     apply_delta_streaming, BaselineSource, BlockStrongAlgo, DeltaEngineAdapter, DeltaPlanProducer,
     EngineDeltaOp, EngineSignatureBlock, RollingDeltaPlanProducer,
 };
-use crate::aerorsync::events::EventSink;
+use crate::aerorsync::events::{AerorsyncEvent, EventSink};
 use crate::aerorsync::real_wire::{
     compress_zstd_literal_stream, decode_delta_stream, decode_file_list_entry, decode_item_flags,
     decode_ndx, decode_server_hello, decode_server_preamble, decode_server_preamble_with,
@@ -280,6 +280,16 @@ const CF_CHKSUM_SEED_FIX: i32 = 1 << 5;
 /// preamble + file list in one go for small transfers, small enough not
 /// to bloat the scratch buffer for idle-ish channels.
 const RAW_READ_CHUNK: usize = 8192;
+
+/// One outcome of [`AerorsyncDriver::next_data_frame_redo_aware`]: either
+/// the next MSG_DATA payload, a surfaced `MSG_REDO` (tag 9,
+/// receiver.c:958), or a clean end of the inbound stream.
+#[derive(Debug)]
+pub(super) enum NextDataFrame {
+    Data(Vec<u8>),
+    Redo { flist_index: u32 },
+    Closed,
+}
 
 /// What the driver learned about the rsync behind an endpoint, keyed by
 /// `(host, port, user)` and read from the preamble of each session.
@@ -2494,6 +2504,54 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 return Err(AerorsyncError::transport(
                     "next_data_frame: remote closed mid file list",
                 ));
+            }
+            self.mux_reader.feed(&chunk);
+        }
+    }
+
+    /// Like [`Self::next_data_frame`], but a `MSG_REDO` OOB frame is
+    /// surfaced to the caller instead of being routed to the bridge, and
+    /// a clean EOF maps to [`NextDataFrame::Closed`] instead of an error.
+    /// The B3.3-1 tree-upload loop needs both: a redo request must close
+    /// the session with a typed error naming the ndx (receiver.c:958),
+    /// and an early EOF on the generator's NDX_DONE stream is a wrong
+    /// done count, not a transport failure.
+    pub(super) async fn next_data_frame_redo_aware(
+        &mut self,
+        bridge: &mut dyn EventSink,
+    ) -> Result<NextDataFrame, AerorsyncError> {
+        loop {
+            if let Some(res) = self.mux_reader.poll_frame() {
+                let poll = res.map_err(|e| map_realwire_error(e, "mux frame"))?;
+                match poll {
+                    MuxPoll::Data(bytes) => {
+                        self.received_raw_bytes += bytes.len() as u64;
+                        return Ok(NextDataFrame::Data(bytes));
+                    }
+                    MuxPoll::Oob(event) => {
+                        if let AerorsyncEvent::Redo { flist_index } = &event {
+                            return Ok(NextDataFrame::Redo {
+                                flist_index: *flist_index,
+                            });
+                        }
+                        bridge.handle(event);
+                        continue;
+                    }
+                    MuxPoll::Terminal(event) => {
+                        let event_for_bridge = event.clone();
+                        bridge.handle(event_for_bridge);
+                        return Err(AerorsyncError::from_oob_event(&event));
+                    }
+                }
+            }
+            self.check_cancel("next_data_frame_redo_aware")?;
+            let stream = self
+                .stream
+                .as_mut()
+                .ok_or_else(|| AerorsyncError::transport("stream not open"))?;
+            let chunk = stream.read_bytes(RAW_READ_CHUNK).await?;
+            if chunk.is_empty() {
+                return Ok(NextDataFrame::Closed);
             }
             self.mux_reader.feed(&chunk);
         }

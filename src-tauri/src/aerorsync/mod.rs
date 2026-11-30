@@ -51,6 +51,7 @@ pub mod tests;
 pub mod transport;
 pub mod tree_driver;
 pub mod types;
+pub mod upload_tree;
 pub mod xattr_fs;
 
 pub const CURRENT_PROTOCOL_VERSION: u32 = 31;
