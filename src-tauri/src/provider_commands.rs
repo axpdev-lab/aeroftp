@@ -10276,6 +10276,7 @@ pub async fn provider_create_share_link(
     expires_in_secs: Option<u64>,
     password: Option<String>,
     permissions: Option<String>,
+    is_dir: bool,
     expected_gui_target: Option<u64>,
 ) -> Result<ShareLinkResult, String> {
     let _target = state.pin_gui_target(expected_gui_target).await?;
@@ -10289,6 +10290,11 @@ pub async fn provider_create_share_link(
             "{} does not support native share links",
             provider.provider_type()
         ));
+    }
+    if let Some(refusal) =
+        crate::providers::folder_share_link_refusal(provider.provider_type(), &path, is_dir)
+    {
+        return Err(format!("Failed to create share link: {refusal}"));
     }
 
     let options = ShareLinkOptions {

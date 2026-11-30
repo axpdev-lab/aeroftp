@@ -2927,6 +2927,29 @@ pub enum ProviderListExecutorKind {
     HttpClonePool,
 }
 
+/// Why a share link is refused for a folder row, or `None` when the provider
+/// can share one. An object store signs a link for one object: its folders
+/// are key prefixes, so a link made for the folder row `reports` would sign
+/// the object `reports`, a file the user did not choose, whenever one exists
+/// beside the folder. The file list hides the item for the same providers
+/// (`sharesFoldersByLink` in `src/types.ts`); this refusal does not depend on
+/// that.
+pub fn folder_share_link_refusal(
+    provider_type: ProviderType,
+    path: &str,
+    is_dir: bool,
+) -> Option<String> {
+    let signs_one_object = matches!(
+        provider_type,
+        ProviderType::S3 | ProviderType::Backblaze | ProviderType::Azure
+    );
+    (is_dir && signs_one_object).then(|| {
+        format!(
+            "{path}: a {provider_type} share link opens one file, and a folder there is a name prefix, so no link is made"
+        )
+    })
+}
+
 /// Options for creating a share link - provider-specific fields are optional.
 /// An option the provider does not declare in `share_link_capabilities` is
 /// refused by [`ShareLinkOptions::checked`] before the provider sees it: a
@@ -7048,6 +7071,47 @@ mod tests {
             available_permissions: vec!["view".into(), "edit".into()],
             ..Default::default()
         }
+    }
+
+    /// A folder row of an object store gets no share link: the link would
+    /// sign the object of the same name. The refusal is the command's own,
+    /// whatever the file list offers, and the file list hides the item for
+    /// the same providers.
+    #[test]
+    fn a_folder_row_gets_no_link_where_a_link_opens_one_file() {
+        for provider in [
+            ProviderType::S3,
+            ProviderType::Backblaze,
+            ProviderType::Azure,
+        ] {
+            let refusal = folder_share_link_refusal(provider, "/reports", true)
+                .unwrap_or_else(|| panic!("{provider:?}: a folder row was not refused"));
+            assert!(refusal.starts_with("/reports: "), "{refusal}");
+            assert_eq!(folder_share_link_refusal(provider, "/reports", false), None);
+        }
+        for provider in [
+            ProviderType::Dropbox,
+            ProviderType::GoogleDrive,
+            ProviderType::OneDrive,
+            ProviderType::Box,
+            ProviderType::Mega,
+        ] {
+            assert_eq!(folder_share_link_refusal(provider, "/reports", true), None);
+        }
+        let command = include_str!("../provider_commands.rs");
+        let body = &command[command
+            .find("pub async fn provider_create_share_link(")
+            .expect("the share-link command")..];
+        let body = &body[..body.find("\n}\n").expect("the end of the command")];
+        assert!(
+            body.contains("is_dir: bool,") && body.contains("folder_share_link_refusal("),
+            "provider_create_share_link must refuse a folder row itself"
+        );
+        assert!(
+            include_str!("../../../src/types.ts")
+                .contains(r#"!["s3", "backblaze", "azure"].includes(type)"#),
+            "sharesFoldersByLink in src/types.ts must name the providers folder_share_link_refusal refuses"
+        );
     }
 
     /// An option the provider does not declare is refused before it is
