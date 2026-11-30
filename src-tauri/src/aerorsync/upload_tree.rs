@@ -59,8 +59,9 @@ use crate::aerorsync::native_driver::{
 use crate::aerorsync::real_wire::{
     decode_item_flags, decode_ndx, decode_sum_head, decode_varint, encode_file_list_entry,
     encode_file_list_terminator, encode_id_list, encode_item_flags, encode_ndx, encode_sum_head,
-    encode_varint, is_directory_mode, is_regular_mode, FileListCodecState, FileListDecodeOptions,
-    FileListEntry, IdNameList, RealWireError, XattrPair, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
+    encode_varint, is_directory_mode, is_regular_mode, xattr_value_digest, FileListCodecState,
+    FileListDecodeOptions, FileListEntry, IdNameList, RealWireError, XattrDatum, XattrPair,
+    XattrWireEntry, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
 };
 use crate::aerorsync::transport::RawRemoteShellTransport;
 use crate::aerorsync::tree_driver::{flist_entry_cmp, tree_entry_local_path, TreeListLimits};
@@ -204,6 +205,15 @@ pub enum TreeUploadError {
     XattrRequestNotAbbreviated { ndx: i32, num: i64 },
     /// The generator stream ended before the request's terminating 0.
     XattrRequestUnterminated { ndx: i32 },
+    /// The caller passed an entry whose wire xattr blob is already set
+    /// in a -X session: with -X the driver builds blobs itself
+    /// (fail-closed, one source of truth).
+    PrecomputedXattrBlob { entry: usize },
+    /// Reading an entry's attribute set from disk failed; never silently
+    /// treated as "no attributes".
+    XattrReadFailed { path: PathBuf },
+    /// A record length does not fit the varint wire type.
+    XattrVarintOverflow { ndx: i32, value: i64 },
     /// The session negotiated a compression algo; B3.3-1 is raw only.
     CompressionUnsupported,
     /// ITEM_TRANSFER requested for a non-regular entry.
@@ -267,6 +277,18 @@ impl fmt::Display for TreeUploadError {
                     f,
                     "xattr request for ndx {ndx} ended before the terminating 0"
                 )
+            }
+            TreeUploadError::PrecomputedXattrBlob { entry } => {
+                write!(
+                    f,
+                    "entry {entry} already carries a precomputed wire xattr blob: with -X the driver builds it from the attribute sets"
+                )
+            }
+            TreeUploadError::XattrReadFailed { path } => {
+                write!(f, "xattr read failed for {}", path.display())
+            }
+            TreeUploadError::XattrVarintOverflow { ndx, value } => {
+                write!(f, "xattr record for ndx {ndx} does not fit a varint ({value})")
             }
             TreeUploadError::CompressionUnsupported => {
                 write!(f, "compressed session: B3.3-1 is literal only")
@@ -439,25 +461,99 @@ pub(super) fn build_segments(
     Ok((segments, by_ndx, extra))
 }
 
-/// The entry's attribute set, sorted by name with the wire `num` equal
-/// to the 1-based position in that order (`rsync_xal_get` sorts by name
-/// then numbers backwards, xattrs.c:296-299; `strcmp` on NUL-free names
-/// is a byte compare). From the source's explicit sets when given,
-/// otherwise read from the local filesystem under `root`.
-fn entry_xattr_pairs(
-    source: &TreeUploadSource,
-    ei: usize,
-) -> Result<Vec<XattrPair>, AerorsyncError> {
-    let mut pairs = match &source.xattrs {
-        Some(sets) => sets.get(ei).and_then(|s| s.clone()).unwrap_or_default(),
-        None => {
-            let entry = &source.entries[ei];
-            let local = tree_entry_local_path(&source.root, &entry.path)?;
-            read_user_xattrs(&local).unwrap_or_default()
+/// `find_matching_xattr` (xattrs.c:395-447): same count, then per
+/// attribute (both lists name-sorted) same name_len, datum_len and name
+/// bytes, and finally the datum: the digest for over-threshold values
+/// (`memcmp` of the `xattr_sum_len` bytes at datum+1), the bytes
+/// themselves for inline ones.
+fn xattr_sets_equal(a: &[XattrPair], b: &[XattrPair]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| {
+        if x.name.len() != y.name.len()
+            || x.datum.len() != y.datum.len()
+            || x.name.as_bytes() != y.name.as_bytes()
+        {
+            return false;
         }
-    };
-    pairs.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-    Ok(pairs)
+        match (&x.datum, &y.datum) {
+            (XattrDatum::Inline(va), XattrDatum::Inline(vb)) => {
+                if x.datum.is_out_of_band() {
+                    xattr_value_digest(va) == xattr_value_digest(vb)
+                } else {
+                    va == vb
+                }
+            }
+            _ => false,
+        }
+    })
+}
+
+/// With `-X` negotiated, build the wire xattr blob of every entry
+/// ourselves, in send order, like `send_xattr` + `rsync_xal_store`
+/// (xattrs.c:495-543, :453-...): inline values ride in the literal
+/// blob, over-threshold ones are replaced by their digest
+/// (`encode_xattr_blob`), and a set equal to one already sent becomes a
+/// back-reference `Reference(ndx)` (wire `varint(ndx+1)`). This is the
+/// single source of truth: an entry that already carries a blob is
+/// refused fail-closed, and a failed on-disk read of the sets is a
+/// typed error, never "no attributes". The name-sorted sets stay in
+/// `out.xattrs` and answer later OOB requests; only the value is
+/// re-read at send time, like rsync.
+fn prepare_source(
+    source: &TreeUploadSource,
+    preserve_xattrs: bool,
+    segments: &[UploadSegment],
+) -> Result<TreeUploadSource, AerorsyncError> {
+    if !preserve_xattrs {
+        return Ok(source.clone());
+    }
+    let mut out = source.clone();
+    let mut sets: Vec<Option<Vec<XattrPair>>> = vec![None; out.entries.len()];
+    // rsync_xal_l grows in send order: initial segment, then each extra
+    // segment in DFS order.
+    let mut table: Vec<Vec<XattrPair>> = Vec::new();
+    for ei in segments.iter().flat_map(|s| s.wire.iter().copied()) {
+        if out.entries[ei].xattrs.is_some() {
+            return Err(TreeUploadError::PrecomputedXattrBlob { entry: ei }.into());
+        }
+        let mut pairs = match &source.xattrs {
+            Some(sets0) => sets0.get(ei).and_then(|s| s.clone()).unwrap_or_default(),
+            None => {
+                let local = tree_entry_local_path(&source.root, &source.entries[ei].path)?;
+                match read_user_xattrs(&local) {
+                    Some(p) => p,
+                    None => {
+                        return Err(TreeUploadError::XattrReadFailed { path: local }.into());
+                    }
+                }
+            }
+        };
+        // rsync_xal_get sorts by name then numbers backwards (xattrs.c:296-299)
+        pairs.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+        match table.iter().position(|set| xattr_sets_equal(set, &pairs)) {
+            Some(ndx) => out.entries[ei].xattrs = Some(XattrWireEntry::Reference(ndx as u32)),
+            None => {
+                out.entries[ei].xattrs = Some(XattrWireEntry::Literal(pairs.clone()));
+                table.push(pairs.clone());
+            }
+        }
+        sets[ei] = Some(pairs);
+    }
+    out.xattrs = Some(sets);
+    Ok(out)
+}
+
+/// The entry's attribute set as prepared by [`prepare_source`]: already
+/// name-sorted, the wire `num` being the 1-based position in that order.
+fn entry_xattr_pairs(source: &TreeUploadSource, ei: usize) -> Vec<XattrPair> {
+    source
+        .xattrs
+        .as_ref()
+        .and_then(|sets| sets.get(ei))
+        .and_then(|s| s.clone())
+        .unwrap_or_default()
 }
 
 impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
@@ -486,6 +582,9 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         self.phase = AerorsyncSessionPhase::FileListSending;
         let csum_len = self.negotiated_file_checksum_len()?;
         let opts = self.build_flist_options(csum_len);
+        // B3.3-2: with -X negotiated the wire xattr blobs are built here,
+        // in send order, from the attribute sets (single source of truth).
+        let source = &prepare_source(source, opts.preserve_xattrs, &segments)?;
         let mut codec = FileListCodecState::new();
         let id0_names = self.compat_flags & CF_ID0_NAMES != 0;
 
@@ -647,24 +746,36 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 && !(want_xattr_optim && iflags & (ITEM_XNAME_FOLLOWS | ITEM_LOCAL_CHANGE) != 0);
             let mut xattr_section: Vec<u8> = Vec::new();
             if report_xattr {
-                let pairs = entry_xattr_pairs(source, ei)?;
+                let pairs = entry_xattr_pairs(source, ei);
                 let requested = self
                     .read_xattr_request(&mut buffered, sink, ndx, &pairs)
                     .await?;
-                // send_xattr_request (xattrs.c:623-672): one record per
-                // requested over-threshold attribute, then the
-                // terminating byte 0. The value is re-read at send time
+                // send_xattr_request (xattrs.c:633-651): answers in num
+                // order, once per requested attribute, whatever the
+                // request order. The value is re-read at send time
                 // (xattrs.c:655-664); a failed re-read writes length 0
                 // and the session goes on.
                 let mut prior = 0i64;
                 for &num in &requested {
                     let pair = &pairs[(num - 1) as usize];
-                    xattr_section.extend_from_slice(&encode_varint((num - prior) as i32));
+                    let skip = i32::try_from(num - prior).map_err(|_| {
+                        TreeUploadError::XattrVarintOverflow {
+                            ndx,
+                            value: num - prior,
+                        }
+                    })?;
+                    xattr_section.extend_from_slice(&encode_varint(skip));
                     prior = num;
                     let local = tree_entry_local_path(&source.root, &entry.path)?;
                     match (source.reread_xattr)(&local, &pair.name) {
                         Some(v) => {
-                            xattr_section.extend_from_slice(&encode_varint(v.len() as i32));
+                            let len = i32::try_from(v.len()).map_err(|_| {
+                                TreeUploadError::XattrVarintOverflow {
+                                    ndx,
+                                    value: v.len() as i64,
+                                }
+                            })?;
+                            xattr_section.extend_from_slice(&encode_varint(len));
                             xattr_section.extend_from_slice(&v);
                         }
                         None => xattr_section.extend_from_slice(&encode_varint(0)),
@@ -807,10 +918,12 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// `recv_xattr_request` on the sender (xattrs.c:681-756): read
     /// relative varints until the terminating 0, each accumulating onto
     /// an absolute 1-based `num` into the entry's name-sorted attribute
-    /// list. A `num` with no matching attribute, or one whose value
-    /// rides inline, is a protocol error in rsync (xattrs.c:727-737);
-    /// here both are typed errors, and so is a stream that ends before
-    /// the 0. Never a panic.
+    /// list. The result is sorted and deduplicated (the answer goes out
+    /// in num order, once per attribute, xattrs.c:633-651). A `num`
+    /// with no matching attribute, or one whose value rides inline, is
+    /// a protocol error in rsync (xattrs.c:727-737); here both are
+    /// typed errors, and so is a stream that ends before the 0.
+    /// Never a panic.
     async fn read_xattr_request(
         &mut self,
         buffered: &mut Vec<u8>,
@@ -847,13 +960,20 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 break;
             }
             num += rel;
+            requested.push(num);
+        }
+        // The request may arrive in any order (negative steps allowed,
+        // xattrs.c:701-706) and may repeat a num; the answer is sent in
+        // num order, once per attribute (xattrs.c:633-651).
+        requested.sort_unstable();
+        requested.dedup();
+        for &num in &requested {
             if num < 1 || num as usize > pairs.len() {
                 return Err(TreeUploadError::XattrRequestNumNotFound { ndx, num }.into());
             }
             if !pairs[(num - 1) as usize].datum.is_out_of_band() {
                 return Err(TreeUploadError::XattrRequestNotAbbreviated { ndx, num }.into());
             }
-            requested.push(num);
         }
         Ok(requested)
     }
