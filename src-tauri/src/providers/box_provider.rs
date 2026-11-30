@@ -3003,8 +3003,17 @@ impl StorageProvider for BoxProvider {
             .await
             .map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;
         if !resp.status().is_success() {
+            // The refusal can repeat the password sent, and the URL of the
+            // link the file already has, which opens the file while it lives.
             let password = options.password.as_deref().unwrap_or_default();
-            return Err(box_share_error(resp, "Box share link failed:", &[password]).await);
+            let existing = before
+                .shared_link
+                .as_ref()
+                .map(|link| link.url.as_str())
+                .unwrap_or_default();
+            return Err(
+                box_share_error(resp, "Box share link failed:", &[password, existing]).await,
+            );
         }
 
         let item: BoxItemWithLink = resp
@@ -4359,6 +4368,35 @@ mod tests {
     /// link recipients can edit is no view link. A link the file had before
     /// is left to its recipients when it comes back without what was asked:
     /// the create PUT updated it, under the etag read first.
+    /// A refused create on a file that already has a link does not show
+    /// that link's URL, which Box can repeat in its reply and which opens
+    /// the file; the rest of the reply is still shown.
+    #[tokio::test]
+    async fn a_refused_box_link_does_not_show_the_existing_link() {
+        let existing = "https://app.box.com/s/existinglivelink";
+        let (mut p, _puts) = box_sharing_over(
+            serde_json::json!({
+                "url": existing,
+                "effective_access": "open",
+                "effective_permission": "can_download",
+                "is_password_enabled": false
+            }),
+            403,
+            serde_json::Value::String(format!(
+                r#"{{"type":"error","code":"access_denied_insufficient_permissions","message":"no change to {existing}"}}"#
+            )),
+        )
+        .await;
+        let err = p
+            .create_share_link("/a.txt", ShareLinkOptions::default())
+            .await
+            .unwrap_err();
+        let shown = err.to_string();
+        assert!(!shown.contains("existinglivelink"), "{shown}");
+        assert!(matches!(err, ProviderError::PermissionDenied(_)), "{err:?}");
+        assert!(shown.contains("403"), "{shown}");
+    }
+
     #[tokio::test]
     async fn a_box_link_is_handed_out_only_as_box_states_it() {
         let expiring = ShareLinkOptions {
@@ -4516,7 +4554,7 @@ mod tests {
     /// removal would take that away. Without one in the answer nothing is
     /// removed and the error says to revoke it in Box.
     #[tokio::test]
-    async fn a_box_cleanup_without_an_etag_removes_only_its_own_link() {
+    async fn a_box_cleanup_removes_only_under_the_create_answers_etag() {
         use std::sync::{Arc, Mutex};
         // (etag of the create answer, link the file shows when read again,
         // its etag then, the etag a removal goes under)

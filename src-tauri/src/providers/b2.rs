@@ -2637,8 +2637,8 @@ impl B2Provider {
         // 2xx (a `204`, a `206` of other bytes) shows none either.
         let first_byte = if status == reqwest::StatusCode::OK {
             let stated_empty = probe.content_length() == Some(0);
-            match probe.chunk().await {
-                Ok(Some(byte)) => !byte.is_empty(),
+            match first_body_bytes(&mut probe).await {
+                Ok(Some(_)) => true,
                 Ok(None) => stated_empty,
                 Err(_) => false,
             }
@@ -2649,7 +2649,7 @@ impl B2Provider {
                 .and_then(|range| range.to_str().ok())
                 .is_some_and(|range| range.starts_with("bytes 0-0/"))
         {
-            matches!(probe.chunk().await, Ok(Some(byte)) if !byte.is_empty())
+            matches!(first_body_bytes(&mut probe).await, Ok(Some(_)))
         } else {
             false
         };
@@ -4704,6 +4704,19 @@ fn map_b2_status(status: reqwest::StatusCode, body: &str, op: &str) -> ProviderE
         416 => ProviderError::InvalidConfig(format!("{}: range not satisfiable", op)),
         503 => ProviderError::ServerError(format!("{}: service unavailable", op)),
         _ => ProviderError::ServerError(format!("{} ({}): {}", op, status, msg)),
+    }
+}
+
+/// The first bytes of a body, past any empty chunk: `None` when the body
+/// ends cleanly before a byte, an error when it breaks off.
+async fn first_body_bytes(
+    response: &mut reqwest::Response,
+) -> Result<Option<bytes::Bytes>, reqwest::Error> {
+    loop {
+        match response.chunk().await? {
+            Some(chunk) if chunk.is_empty() => continue,
+            other => return Ok(other),
+        }
     }
 }
 
@@ -7142,6 +7155,20 @@ mod tests {
                 }),
             )
             .route(
+                "/test-bucket/d/zero.pdf",
+                axum::routing::get(|| async { (axum::http::StatusCode::OK, "") }),
+            )
+            .route(
+                "/test-bucket/d/unsized.pdf",
+                axum::routing::get(|| async {
+                    // A body that ends cleanly without a byte and without a
+                    // stated length: nothing says the object is empty.
+                    axum::body::Body::from_stream(futures_util::stream::empty::<
+                        Result<&'static str, std::io::Error>,
+                    >())
+                }),
+            )
+            .route(
                 "/test-bucket/d/whole.pdf",
                 axum::routing::get(|| async { (axum::http::StatusCode::OK, "whole") }),
             )
@@ -7216,6 +7243,7 @@ mod tests {
             "/d/elsewise.pdf",
             "/d/cut.pdf",
             "/d/broken.pdf",
+            "/d/unsized.pdf",
         ] {
             let shown = provider
                 .create_share_link(path, ShareLinkOptions::default())
@@ -7225,6 +7253,10 @@ mod tests {
                 "{path}: {shown:?}"
             );
         }
+        provider
+            .create_share_link("/d/zero.pdf", ShareLinkOptions::default())
+            .await
+            .expect("a 200 of a stated length of zero is the empty object");
         provider
             .create_share_link("/d/whole.pdf", ShareLinkOptions::default())
             .await

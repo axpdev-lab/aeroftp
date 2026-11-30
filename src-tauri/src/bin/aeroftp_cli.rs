@@ -41401,6 +41401,34 @@ fn parse_expires(s: &str) -> Option<u64> {
     }
 }
 
+#[cfg(test)]
+mod parse_expires_tests {
+    use super::parse_expires;
+
+    /// An expiry in hours or days that does not fit in the seconds counter is
+    /// refused, not wrapped to a short one: the largest value that fits is
+    /// kept exactly, and the next one is no expiry at all.
+    #[test]
+    fn an_expiry_too_long_to_count_in_seconds_is_refused() {
+        let max_hours = u64::MAX / 3600;
+        let max_days = u64::MAX / 86400;
+        assert_eq!(
+            parse_expires(&format!("{max_hours}h")),
+            Some(max_hours * 3600)
+        );
+        assert_eq!(parse_expires(&format!("{}h", max_hours + 1)), None);
+        assert_eq!(
+            parse_expires(&format!("{max_days}d")),
+            Some(max_days * 86400)
+        );
+        assert_eq!(parse_expires(&format!("{}d", max_days + 1)), None);
+        assert_eq!(parse_expires("24h"), Some(86_400));
+        assert_eq!(parse_expires("7d"), Some(604_800));
+        assert_eq!(parse_expires("3600"), Some(3600));
+        assert_eq!(parse_expires("soon"), None);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_link(
     url: &str,
