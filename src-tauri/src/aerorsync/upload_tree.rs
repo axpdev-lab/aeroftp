@@ -84,9 +84,10 @@ const ITEM_LOCAL_CHANGE: u16 = 1 << 14;
 /// is half of the `want_xattr_optim` suppression mask
 /// (sender.c:192/:280).
 const ITEM_XNAME_FOLLOWS: u16 = 1 << 12;
-/// The only iflags bits B3.3-1 understands. Any other bit (the REPORT_*
-/// set, BASIS_TYPE/XNAME followers) is refused fail-closed.
-const SUPPORTED_IFLAGS: u16 = ITEM_TRANSFER | ITEM_IS_NEW | ITEM_LOCAL_CHANGE;
+/// The only iflags bits B3.3-2 understands. Any other bit (the rest of
+/// the REPORT_* set, BASIS_TYPE/XNAME followers) is refused fail-closed.
+const SUPPORTED_IFLAGS: u16 =
+    ITEM_TRANSFER | ITEM_IS_NEW | ITEM_LOCAL_CHANGE | ITEM_REPORT_XATTR;
 
 /// `CF_AVOID_XATTR_OPTIM` (compat.c:121): set when the peer's `-e`
 /// options carry `x` (p10-up's `-e.iLsfxCIvu` does). `want_xattr_optim`
@@ -194,9 +195,15 @@ pub enum TreeUploadError {
     /// MSG_REDO arrived: the redo phase is a later piece
     /// (receiver.c:958, io.c:1513).
     RedoRequested { ndx: u32 },
-    /// ITEM_REPORT_XATTR with an out-of-band request: B3.3-2
-    /// (xattrs.c:623-672, p10-up).
-    XattrOobRequested { ndx: i32 },
+    /// The generator's out-of-band xattr request names a `num` that does
+    /// not exist in the entry's attribute list (xattrs.c:727-731).
+    XattrRequestNumNotFound { ndx: i32, num: i64 },
+    /// The request names an attribute whose value rides inline
+    /// (datum_len <= MAX_FULL_DATUM), not abbreviated: a protocol error
+    /// in rsync (xattrs.c:733-737).
+    XattrRequestNotAbbreviated { ndx: i32, num: i64 },
+    /// The generator stream ended before the request's terminating 0.
+    XattrRequestUnterminated { ndx: i32 },
     /// The session negotiated a compression algo; B3.3-1 is raw only.
     CompressionUnsupported,
     /// ITEM_TRANSFER requested for a non-regular entry.
@@ -246,8 +253,20 @@ impl fmt::Display for TreeUploadError {
                     "MSG_REDO for flist ndx {ndx}: redo phase not supported in B3.3-1"
                 )
             }
-            TreeUploadError::XattrOobRequested { ndx } => {
-                write!(f, "out-of-band xattr request for ndx {ndx}: B3.3-2")
+            TreeUploadError::XattrRequestNumNotFound { ndx, num } => {
+                write!(f, "xattr request for ndx {ndx} names unknown attribute #{num}")
+            }
+            TreeUploadError::XattrRequestNotAbbreviated { ndx, num } => {
+                write!(
+                    f,
+                    "xattr request for ndx {ndx} names inline attribute #{num}"
+                )
+            }
+            TreeUploadError::XattrRequestUnterminated { ndx } => {
+                write!(
+                    f,
+                    "xattr request for ndx {ndx} ended before the terminating 0"
+                )
             }
             TreeUploadError::CompressionUnsupported => {
                 write!(f, "compressed session: B3.3-1 is literal only")
@@ -420,6 +439,27 @@ pub(super) fn build_segments(
     Ok((segments, by_ndx, extra))
 }
 
+/// The entry's attribute set, sorted by name with the wire `num` equal
+/// to the 1-based position in that order (`rsync_xal_get` sorts by name
+/// then numbers backwards, xattrs.c:296-299; `strcmp` on NUL-free names
+/// is a byte compare). From the source's explicit sets when given,
+/// otherwise read from the local filesystem under `root`.
+fn entry_xattr_pairs(
+    source: &TreeUploadSource,
+    ei: usize,
+) -> Result<Vec<XattrPair>, AerorsyncError> {
+    let mut pairs = match &source.xattrs {
+        Some(sets) => sets.get(ei).and_then(|s| s.clone()).unwrap_or_default(),
+        None => {
+            let entry = &source.entries[ei];
+            let local = tree_entry_local_path(&source.root, &entry.path)?;
+            read_user_xattrs(&local).unwrap_or_default()
+        }
+    };
+    pairs.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    Ok(pairs)
+}
+
 impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// Drive a tree upload, literal only (B3.3-1): send the file list in
     /// segments (or as one list without incremental recursion), then
@@ -588,9 +628,6 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 )
                 .await?;
             }
-            if iflags & ITEM_REPORT_XATTR != 0 {
-                return Err(TreeUploadError::XattrOobRequested { ndx }.into());
-            }
             if iflags & !SUPPORTED_IFLAGS != 0 {
                 return Err(TreeUploadError::UnsupportedIflags { ndx, iflags }.into());
             }
@@ -598,9 +635,48 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 return Err(TreeUploadError::NdxOutOfRange { ndx }.into());
             };
             let entry = &source.entries[ei];
-            // Echo of ndx + iflags (write_ndx_and_attrs, sender.c:178-196).
+            // sender.c:279-281 (request) and sender.c:180-194 (answer):
+            // the out-of-band exchange happens only when the session
+            // negotiates -X and want_xattr_optim does not suppress it
+            // (compat.c:746: protocol >= 31 and no CF_AVOID_XATTR_OPTIM;
+            // the XNAME_FOLLOWS|LOCAL_CHANGE mask, sender.c:192/:280).
+            let want_xattr_optim =
+                self.protocol_version() >= 31 && self.compat_flags & CF_AVOID_XATTR_OPTIM == 0;
+            let report_xattr = iflags & ITEM_REPORT_XATTR != 0
+                && self.negotiated_xattrs
+                && !(want_xattr_optim && iflags & (ITEM_XNAME_FOLLOWS | ITEM_LOCAL_CHANGE) != 0);
+            let mut xattr_section: Vec<u8> = Vec::new();
+            if report_xattr {
+                let pairs = entry_xattr_pairs(source, ei)?;
+                let requested = self
+                    .read_xattr_request(&mut buffered, sink, ndx, &pairs)
+                    .await?;
+                // send_xattr_request (xattrs.c:623-672): one record per
+                // requested over-threshold attribute, then the
+                // terminating byte 0. The value is re-read at send time
+                // (xattrs.c:655-664); a failed re-read writes length 0
+                // and the session goes on.
+                let mut prior = 0i64;
+                for &num in &requested {
+                    let pair = &pairs[(num - 1) as usize];
+                    xattr_section.extend_from_slice(&encode_varint((num - prior) as i32));
+                    prior = num;
+                    let local = tree_entry_local_path(&source.root, &entry.path)?;
+                    match (source.reread_xattr)(&local, &pair.name) {
+                        Some(v) => {
+                            xattr_section.extend_from_slice(&encode_varint(v.len() as i32));
+                            xattr_section.extend_from_slice(&v);
+                        }
+                        None => xattr_section.extend_from_slice(&encode_varint(0)),
+                    }
+                }
+                xattr_section.push(0);
+            }
+            // Echo of ndx + iflags (write_ndx_and_attrs, sender.c:178-196),
+            // with the out-of-band xattr section right after the iflags.
             let mut payload = encode_ndx(ndx, &mut self.outbound_ndx_state);
             payload.extend_from_slice(&encode_item_flags(iflags));
+            payload.extend_from_slice(&xattr_section);
             if iflags & ITEM_TRANSFER != 0 {
                 if !is_regular_mode(entry.mode) {
                     return Err(TreeUploadError::NonRegularTransfer {
@@ -726,6 +802,60 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             }
         }
         Ok(())
+    }
+
+    /// `recv_xattr_request` on the sender (xattrs.c:681-756): read
+    /// relative varints until the terminating 0, each accumulating onto
+    /// an absolute 1-based `num` into the entry's name-sorted attribute
+    /// list. A `num` with no matching attribute, or one whose value
+    /// rides inline, is a protocol error in rsync (xattrs.c:727-737);
+    /// here both are typed errors, and so is a stream that ends before
+    /// the 0. Never a panic.
+    async fn read_xattr_request(
+        &mut self,
+        buffered: &mut Vec<u8>,
+        sink: &mut dyn EventSink,
+        ndx: i32,
+        pairs: &[XattrPair],
+    ) -> Result<Vec<i64>, AerorsyncError> {
+        let mut requested = Vec::new();
+        let mut num = 0i64;
+        loop {
+            let rel = loop {
+                self.check_cancel("xattr request")?;
+                if !buffered.is_empty() {
+                    match decode_varint(&buffered[..]) {
+                        Ok((v, c)) => {
+                            buffered.drain(..c);
+                            break v;
+                        }
+                        Err(RealWireError::TruncatedBuffer { .. }) => {}
+                        Err(o) => return Err(map_realwire_error(o, "xattr request")),
+                    }
+                }
+                match self.next_data_frame_redo_aware(sink).await? {
+                    NextDataFrame::Data(b) => buffered.extend_from_slice(&b),
+                    NextDataFrame::Redo { flist_index } => {
+                        return Err(TreeUploadError::RedoRequested { ndx: flist_index }.into())
+                    }
+                    NextDataFrame::Closed => {
+                        return Err(TreeUploadError::XattrRequestUnterminated { ndx }.into())
+                    }
+                }
+            };
+            if rel == 0 {
+                break;
+            }
+            num += rel;
+            if num < 1 || num as usize > pairs.len() {
+                return Err(TreeUploadError::XattrRequestNumNotFound { ndx, num }.into());
+            }
+            if !pairs[(num - 1) as usize].datum.is_out_of_band() {
+                return Err(TreeUploadError::XattrRequestNotAbbreviated { ndx, num }.into());
+            }
+            requested.push(num);
+        }
+        Ok(requested)
     }
 
     /// Pull one more mux frame into `buffered`, mapping the two non-data
