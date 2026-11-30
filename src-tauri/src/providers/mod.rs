@@ -7103,10 +7103,21 @@ mod tests {
             .find("pub async fn provider_create_share_link(")
             .expect("the share-link command")..];
         let body = &body[..body.find("\n}\n").expect("the end of the command")];
-        assert!(
-            body.contains("is_dir: bool,") && body.contains("folder_share_link_refusal("),
-            "provider_create_share_link must refuse a folder row itself"
-        );
+        // The refusal is a live call on the row's own type, made before the
+        // provider is asked for a link.
+        let call = "folder_share_link_refusal(provider.provider_type(), &path, is_dir)";
+        let refused_at = body
+            .lines()
+            .position(|line| {
+                line.trim_start()
+                    .starts_with(&format!("crate::providers::{call}"))
+            })
+            .expect("provider_create_share_link must refuse a folder row itself");
+        let created_at = body
+            .lines()
+            .position(|line| line.contains(".create_share_link(&path"))
+            .expect("the provider call");
+        assert!(body.contains("is_dir: bool,") && refused_at < created_at);
         assert!(
             include_str!("../../../src/types.ts")
                 .contains(r#"!["s3", "backblaze", "azure"].includes(type)"#),

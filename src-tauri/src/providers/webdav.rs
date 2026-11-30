@@ -9157,6 +9157,9 @@ mod tests {
             r#"{"message":"Refused pa\"ss\\wo\/rd42 for this plan"}"#,
             r#"{"message":"Refused pa\"ss\\wo\u002frd42 for this plan"}"#,
             r#"{"message":"<message>pa\"ss\\wo\u002frd42</message>"}"#,
+            // No message element: the whole short body is the reason, and it
+            // is JSON text all the same.
+            r#"{"error":"Refused pa\"ss\\wo\u002frd42"}"#,
         ] {
             let reason = server_reason(body, base, &sent).expect("a reason");
             for spelling in ["rd42", r"\u002f", r#"\""#] {
