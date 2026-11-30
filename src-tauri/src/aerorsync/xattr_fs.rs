@@ -176,8 +176,7 @@ fn read_user_xattr_value_unix(path: &Path, name: &str) -> Option<Vec<u8>> {
 
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let c_name = CString::new(name.as_bytes()).ok()?;
-    let vlen =
-        unsafe { sys::lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+    let vlen = unsafe { sys::lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
     if vlen < 0 {
         return None;
     }

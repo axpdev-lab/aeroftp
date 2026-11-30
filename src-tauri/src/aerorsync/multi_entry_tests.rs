@@ -4890,7 +4890,11 @@ mod b3_3_upload_replay {
         let local = dir.path().join("d/f");
         std::fs::write(&local, b"data\n").unwrap();
         let long = vec![b'L'; 80];
-        match apply_xattrs(&local, &[XattrPair::inline("user.long", long.clone())], false) {
+        match apply_xattrs(
+            &local,
+            &[XattrPair::inline("user.long", long.clone())],
+            false,
+        ) {
             XattrApplyOutcome::Applied { .. } => {}
             other => panic!("set user.long: {other:?}"),
         }

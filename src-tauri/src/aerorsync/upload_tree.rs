@@ -66,7 +66,7 @@ use crate::aerorsync::real_wire::{
 use crate::aerorsync::transport::RawRemoteShellTransport;
 use crate::aerorsync::tree_driver::{flist_entry_cmp, tree_entry_local_path, TreeListLimits};
 use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, SessionRole};
-use crate::aerorsync::xattr_fs::{read_user_xattrs, read_user_xattr_value};
+use crate::aerorsync::xattr_fs::{read_user_xattr_value, read_user_xattrs};
 use tokio::io::AsyncReadExt as _;
 
 /// `CF_ID0_NAMES` (compat flags bit 8): id-name lists carry a name for
@@ -87,8 +87,7 @@ const ITEM_LOCAL_CHANGE: u16 = 1 << 14;
 const ITEM_XNAME_FOLLOWS: u16 = 1 << 12;
 /// The only iflags bits B3.3-2 understands. Any other bit (the rest of
 /// the REPORT_* set, BASIS_TYPE/XNAME followers) is refused fail-closed.
-const SUPPORTED_IFLAGS: u16 =
-    ITEM_TRANSFER | ITEM_IS_NEW | ITEM_LOCAL_CHANGE | ITEM_REPORT_XATTR;
+const SUPPORTED_IFLAGS: u16 = ITEM_TRANSFER | ITEM_IS_NEW | ITEM_LOCAL_CHANGE | ITEM_REPORT_XATTR;
 
 /// `CF_AVOID_XATTR_OPTIM` (compat.c:121): set when the peer's `-e`
 /// options carry `x` (p10-up's `-e.iLsfxCIvu` does). `want_xattr_optim`
@@ -264,7 +263,10 @@ impl fmt::Display for TreeUploadError {
                 )
             }
             TreeUploadError::XattrRequestNumNotFound { ndx, num } => {
-                write!(f, "xattr request for ndx {ndx} names unknown attribute #{num}")
+                write!(
+                    f,
+                    "xattr request for ndx {ndx} names unknown attribute #{num}"
+                )
             }
             TreeUploadError::XattrRequestNotAbbreviated { ndx, num } => {
                 write!(
@@ -288,7 +290,10 @@ impl fmt::Display for TreeUploadError {
                 write!(f, "xattr read failed for {}", path.display())
             }
             TreeUploadError::XattrVarintOverflow { ndx, value } => {
-                write!(f, "xattr record for ndx {ndx} does not fit a varint ({value})")
+                write!(
+                    f,
+                    "xattr record for ndx {ndx} does not fit a varint ({value})"
+                )
             }
             TreeUploadError::CompressionUnsupported => {
                 write!(f, "compressed session: B3.3-1 is literal only")
