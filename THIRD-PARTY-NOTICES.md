@@ -31,8 +31,8 @@ source version and its SHA-256.
 ## Summary of Components
 
 - **Rust (Cargo) Production Crates:** 1165
-- **Node.js / Web (npm) Production Packages:** 131
-- **Total Listed Components:** 1296
+- **Node.js / Web (npm) Production Packages:** 132
+- **Total Listed Components:** 1297
 
 ---
 
@@ -1233,6 +1233,7 @@ source version and its SHA-256.
 | @types/unist | 2.0.11 | MIT | n/a |
 | @types/unist | 3.0.3 | MIT | n/a |
 | @ungap/structured-clone | 1.3.1 | ISC | n/a |
+| @vscode/diff | 0.0.2-145 | MIT | n/a |
 | @xterm/addon-fit | 0.11.0 | MIT | n/a |
 | @xterm/addon-web-links | 0.12.0 | MIT | n/a |
 | @xterm/xterm | 5.5.0 | MIT | n/a |
@@ -1249,7 +1250,7 @@ source version and its SHA-256.
 | decode-named-character-reference | 1.3.0 | MIT | n/a |
 | dequal | 2.0.3 | MIT | n/a |
 | devlop | 1.1.0 | MIT | n/a |
-| dompurify | 3.4.18 | (MPL-2.0 OR Apache-2.0) | n/a |
+| dompurify | 3.5.0 | (MPL-2.0 OR Apache-2.0) | n/a |
 | escape-string-regexp | 5.0.0 | MIT | n/a |
 | estree-util-is-identifier-name | 3.0.0 | MIT | n/a |
 | extend | 3.0.2 | MIT | n/a |
@@ -1311,7 +1312,7 @@ source version and its SHA-256.
 | micromark-util-subtokenize | 2.1.0 | MIT | n/a |
 | micromark-util-symbol | 2.0.1 | MIT | n/a |
 | micromark-util-types | 2.0.2 | MIT | n/a |
-| monaco-editor | 0.57.0 | MIT | n/a |
+| monaco-editor | 0.58.0 | MIT | n/a |
 | ms | 2.1.3 | MIT | n/a |
 | parse-entities | 4.0.2 | MIT | n/a |
 | prismjs | 1.30.0 | MIT | n/a |
@@ -1832,6 +1833,7 @@ Creator: Person: Daniel Thompson-Yvetot
 <a id="notice-@types/react"></a>
 <a id="notice-@types/trusted-types"></a>
 <a id="notice-@types/unist"></a>
+<a id="notice-@vscode/diff"></a>
 <a id="notice-windows"></a>
 <a id="notice-windows-collections"></a>
 <a id="notice-windows-core"></a>
@@ -1870,6 +1872,8 @@ Creator: Person: Daniel Thompson-Yvetot
 - `@types/trusted-types@2.0.7` (npm, file: `LICENSE`)
 - `@types/unist@2.0.11` (npm, file: `LICENSE`)
 - `@types/unist@3.0.3` (npm, file: `LICENSE`)
+- `@vscode/diff@0.0.2-145` (npm, file: `LICENSE`)
+  - Copyright (c) Microsoft Corporation. All rights reserved. (dist/api.js)
 - `windows@0.58.0` (cargo, file: `license-mit`)
 - `windows@0.61.3` (cargo, file: `license-mit`)
 - `windows@0.62.2` (cargo, file: `license-mit`)
@@ -12627,7 +12631,7 @@ DEALINGS IN THE SOFTWARE.
 - `crypto-primes@0.7.2` (cargo, file: `LICENSE-APACHE`)
   - Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. (src/hazmat/libm.rs)
 - `ctutils@0.4.8` (cargo, file: `LICENSE-APACHE`)
-- `dompurify@3.4.18` (npm, file: `LICENSE`)
+- `dompurify@3.5.0` (npm, file: `LICENSE`)
   - Copyright (c) 2014-present, Facebook, Inc. -- license (MIT): https://github.com/babel/babel/blob/main/packages/babel-helpers/LICENSE (dist/purify.cjs.js)
 - `embed_plist@1.2.2` (cargo, file: `LICENSE-APACHE`)
 - `encode_unicode@1.0.0` (cargo, file: `LICENSE-APACHE`)
@@ -15397,7 +15401,7 @@ DEALINGS IN THE SOFTWARE.
   - No copyright notice is shipped in the package
 - `cssparser-macros@0.6.1` (cargo, file: `LICENSE`)
   - No copyright notice is shipped in the package
-- `dompurify@3.4.18` (npm, file: `LICENSE-MPL`)
+- `dompurify@3.5.0` (npm, file: `LICENSE-MPL`)
   - Copyright (c) 2014-present, Facebook, Inc. -- license (MIT): https://github.com/babel/babel/blob/main/packages/babel-helpers/LICENSE (dist/purify.cjs.js)
 - `slog@2.8.2` (cargo, file: `LICENSE-MPL2`)
 - `slog-scope@4.4.1` (cargo, file: `LICENSE-MPL2`)
@@ -30338,12 +30342,13 @@ Please refer to the LICENSE-APACHE file for more details on the Apache License 2
 ### Notice Entry 397
 
 **Used by component(s):**
-- `monaco-editor@0.57.0` (npm, file: `LICENSE`)
+- `monaco-editor@0.58.0` (npm, file: `LICENSE`)
   - Copyright (C) David Owens II, owensd.io. All rights reserved. (esm/vs/languages/definitions/swift/swift.js)
   - Copyright (c) 2007-2018 Einar Lielmanis, Liam Newman, and contributors. (esm/external/vscode-css-languageservice/lib/esm/beautify/beautify-css.js)
   - Copyright (c) 2011-2024, Christopher Jeffrey. (MIT Licensed) (esm/vs/base/common/marked/marked.js)
   - Copyright (c) 2013, Nick Fitzgerald (esm/external/vscode-json-languageservice/lib/esm/utils/glob.js)
-  - Copyright (c) Microsoft Corporation. All rights reserved. (dev/vs/assets/ts.worker-C2JmUdEW.js)
+  - Copyright (c) 2014-present, Facebook, Inc. -- license (MIT): https://github.com/babel/babel/blob/main/packages/babel-helpers/LICENSE (esm/vs/base/browser/dompurify/dompurify.js)
+  - Copyright (c) Microsoft Corporation. All rights reserved. (dev/vs/assets/ts.worker-DxbAI51J.js)
   - Copyright Joyent, Inc. and other Node contributors. (esm/vs/base/common/path.js)
 
 ```text
@@ -30373,7 +30378,7 @@ SOFTWARE.
 ### Notice Entry 398
 
 **Used by component(s):**
-- `monaco-editor@0.57.0` (npm, file: `ThirdPartyNotices.txt`)
+- `monaco-editor@0.58.0` (npm, file: `ThirdPartyNotices.txt`)
 
 ```text
 THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
