@@ -282,15 +282,18 @@ fn make_segment(
     }
 }
 
-/// Split the caller's scan-order entry list into segments and build the
-/// sorted-ndx lookup. Returns the segments in send order, the
+/// What `build_segments` returns: the segments in send order, the
 /// `ndx -> entry index` map (gaps included: a segment's gap ndx maps to
 /// its parent dir), and S, the number of extra segments.
+pub(super) type SegmentsPlan = (Vec<UploadSegment>, HashMap<i32, usize>, usize);
+
+/// Split the caller's scan-order entry list into segments and build the
+/// sorted-ndx lookup.
 pub(super) fn build_segments(
     entries: &[FileListEntry],
     inc_recurse: bool,
     limits: TreeListLimits,
-) -> Result<(Vec<UploadSegment>, HashMap<i32, usize>, usize), TreeUploadError> {
+) -> Result<SegmentsPlan, TreeUploadError> {
     if entries.is_empty() {
         return Err(TreeUploadError::EmptySource);
     }
