@@ -3880,7 +3880,7 @@ mod b3_3_upload_replay {
     use crate::aerorsync::types::{AerorsyncError, SessionRole};
     use crate::aerorsync::upload_tree::{build_segments, TreeUploadOutcome, TreeUploadSource};
     use crate::aerorsync::xattr_fs::{
-        apply_xattrs, read_user_xattr_value, XattrApplyOutcome,
+        apply_xattrs, read_user_xattr_value, read_user_xattrs, XattrApplyOutcome,
     };
     use async_trait::async_trait;
     use std::collections::{HashMap, VecDeque};
@@ -4352,12 +4352,31 @@ mod b3_3_upload_replay {
                 }
             }
         }
+        let (opts, _inc) = options_from_capture(run);
+        let mut entries = flat.to_vec();
+        let mut xattrs = None;
+        if opts.preserve_xattrs {
+            // B3.3-2 single source of truth: the entries carry NO wire
+            // blob, the driver rebuilds it (inline/digest/back-reference)
+            // from the on-disk attribute sets.
+            for e in entries.iter_mut() {
+                e.xattrs = None;
+            }
+            let mut sets = Vec::with_capacity(entries.len());
+            for e in &entries {
+                let local = tree_entry_local_path(dir.path(), &e.path).unwrap();
+                let pairs = read_user_xattrs(&local)
+                    .unwrap_or_else(|| panic!("{run}: read xattrs of {:?}", e.path));
+                sets.push(Some(pairs));
+            }
+            xattrs = Some(sets);
+        }
         let source = TreeUploadSource {
             root: dir.path().to_path_buf(),
-            entries: flat.to_vec(),
+            entries,
             uid_names: parsed.uid_names.clone().unwrap_or_default(),
             gid_names: parsed.gid_names.clone().unwrap_or_default(),
-            xattrs: None,
+            xattrs,
             reread_xattr: read_user_xattr_value,
         };
         (dir, source)
@@ -5123,5 +5142,328 @@ mod b3_3_upload_replay {
             vec![32_768, 32_768, 4_464],
             "CHUNK_SIZE literal tokens"
         );
+    }
+
+    /// Decode the outbound flist of a synthetic -X upload and return the
+    /// xattr blob of each entry of the dir segment (send order).
+    fn outbound_dir_xattr_blobs(raw: &[u8], run: &str) -> Vec<Option<XattrWireEntry>> {
+        let app = outbound_app(raw);
+        let (opts, _inc) = options_from_capture(run);
+        let mut codec = FileListCodecState::new();
+        let (_first, mut pos) = decode_segment_at(&app, 0, &opts, &mut codec);
+        let mut st = NdxState::default();
+        let (ndx, c) = decode_ndx(&app[pos..], &mut st).unwrap();
+        assert!(ndx <= NDX_FLIST_OFFSET, "expected a segment announcement");
+        pos += c;
+        let (seg, _c2) = decode_segment_at(&app, pos, &opts, &mut codec);
+        seg.iter().map(|e| e.xattrs.clone()).collect()
+    }
+
+    fn synthetic_source(
+        dir: &tempfile::TempDir,
+        names: &[&str],
+        sets: Vec<Option<Vec<XattrPair>>>,
+    ) -> TreeUploadSource {
+        let mut top = regular_entry(
+            DIR_MODE,
+            MTIME,
+            XMIT_TOP_DIR | XMIT_USER_NAME_FOLLOWS | XMIT_GROUP_NAME_FOLLOWS,
+        );
+        top.path = b"d".to_vec();
+        let mut entries = vec![top];
+        for n in names {
+            let mut e = regular_entry(FILE_MODE, MTIME, 0);
+            e.path = format!("d/{n}").into_bytes();
+            e.size = 2;
+            entries.push(e);
+        }
+        TreeUploadSource {
+            root: dir.path().to_path_buf(),
+            entries,
+            uid_names: IdNameList::default(),
+            gid_names: IdNameList::default(),
+            xattrs: Some(sets),
+            reread_xattr: read_user_xattr_value,
+        }
+    }
+
+    fn simple_gen_events(n_files: usize) -> Vec<GenEv> {
+        let mut ev = vec![GenEv::Req {
+            ndx: 2,
+            iflags: 0x6000,
+            sum_count: 0,
+            xattr_req: Vec::new(),
+        }];
+        for i in 0..n_files {
+            ev.push(GenEv::Req {
+                ndx: 3 + i as i32,
+                iflags: 0xa000,
+                sum_count: 0,
+                xattr_req: Vec::new(),
+            });
+        }
+        for _ in 0..6 {
+            ev.push(GenEv::Done);
+        }
+        ev
+    }
+
+    /// B3.3-2 (NAS 3484 point 1): the driver builds the wire blobs
+    /// itself. Two files with the same set: the second gets the
+    /// back-reference; a third whose value differs by one byte stays
+    /// literal (find_matching_xattr, xattrs.c:395-447).
+    #[tokio::test]
+    async fn b3_3_2_same_set_gets_reference_third_differs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        for n in ["a", "b", "c"] {
+            std::fs::write(dir.path().join("d").join(n), b"x\n").unwrap();
+        }
+        let set_ab = vec![XattrPair::inline("user.k", b"v1".to_vec())];
+        let set_c = vec![XattrPair::inline("user.k", b"v2".to_vec())];
+        let source = synthetic_source(
+            &dir,
+            &["a", "b", "c"],
+            vec![None, Some(set_ab.clone()), Some(set_ab), Some(set_c)],
+        );
+        let (opts, inc) = options_from_capture("p10-up");
+        let (res, outbound) = drive_with_source(
+            "p10-up",
+            source,
+            inc,
+            opts,
+            vec![mux_frame(&encode_gen_events(&simple_gen_events(3)))],
+        )
+        .await;
+        res.expect("synthetic upload must succeed");
+        let raw = outbound.lock().unwrap().clone();
+        let blobs = outbound_dir_xattr_blobs(&raw, "p10-up");
+        assert!(
+            matches!(&blobs[0], Some(XattrWireEntry::Literal(p)) if p.len() == 1 && p[0].name == "user.k"),
+            "a carries the literal set, got {:?}",
+            blobs[0]
+        );
+        assert!(
+            matches!(&blobs[1], Some(XattrWireEntry::Reference(0))),
+            "b must back-reference set 0, got {:?}",
+            blobs[1]
+        );
+        assert!(
+            matches!(&blobs[2], Some(XattrWireEntry::Literal(p)) if p.len() == 1 && p[0].datum.bytes() == Some(b"v2".as_slice())),
+            "c stays literal (one byte differs), got {:?}",
+            blobs[2]
+        );
+    }
+
+    /// B3.3-2 (NAS 3484 point 1): same attribute name but a different
+    /// datum_len is a different set (xattrs.c:425-426): no back-reference.
+    #[tokio::test]
+    async fn b3_3_2_same_name_different_len_no_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        for n in ["a", "b"] {
+            std::fs::write(dir.path().join("d").join(n), b"x\n").unwrap();
+        }
+        let source = synthetic_source(
+            &dir,
+            &["a", "b"],
+            vec![
+                None,
+                Some(vec![XattrPair::inline("user.k", b"a".to_vec())]),
+                Some(vec![XattrPair::inline("user.k", b"ab".to_vec())]),
+            ],
+        );
+        let (opts, inc) = options_from_capture("p10-up");
+        let (res, outbound) = drive_with_source(
+            "p10-up",
+            source,
+            inc,
+            opts,
+            vec![mux_frame(&encode_gen_events(&simple_gen_events(2)))],
+        )
+        .await;
+        res.expect("synthetic upload must succeed");
+        let raw = outbound.lock().unwrap().clone();
+        let blobs = outbound_dir_xattr_blobs(&raw, "p10-up");
+        assert!(
+            matches!(&blobs[0], Some(XattrWireEntry::Literal(_))),
+            "a literal, got {:?}",
+            blobs[0]
+        );
+        assert!(
+            matches!(&blobs[1], Some(XattrWireEntry::Literal(p)) if p[0].datum.len() == 2),
+            "b must stay literal (datum_len differs), got {:?}",
+            blobs[1]
+        );
+    }
+
+    /// B3.3-2 (NAS 3484 point 2): send_xattr_request answers in num
+    /// order, once per attribute, whatever the request order (negative
+    /// steps allowed, xattrs.c:701-706). Request [2, 1, 2] must produce
+    /// exactly records num 1 and num 2, in this order.
+    #[tokio::test]
+    async fn b3_3_2_request_answered_sorted_and_deduped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        let local = dir.path().join("d/f");
+        std::fs::write(&local, b"data\n").unwrap();
+        match apply_xattrs(
+            &local,
+            &[
+                XattrPair::inline("user.al", vec![b'L'; 80]),
+                XattrPair::inline("user.bl", vec![b'M'; 80]),
+            ],
+            false,
+        ) {
+            XattrApplyOutcome::Applied { .. } => {}
+            other => panic!("set xattrs: {other:?}"),
+        }
+        // name-sorted: user.al = num 1, user.bl = num 2
+        let source = synthetic_source(
+            &dir,
+            &["f"],
+            vec![
+                None,
+                Some(vec![
+                    XattrPair::inline("user.al", vec![b'L'; 80]),
+                    XattrPair::inline("user.bl", vec![b'M'; 80]),
+                ]),
+            ],
+        );
+        let mut ev = simple_gen_events(1);
+        if let GenEv::Req {
+            ndx,
+            iflags,
+            xattr_req,
+            ..
+        } = &mut ev[1]
+        {
+            assert_eq!(*ndx, 3);
+            *iflags = 0xa100;
+            *xattr_req = vec![2, 1, 2];
+        }
+        let (opts, inc) = options_from_capture("p10-up");
+        let (res, outbound) = drive_with_source(
+            "p10-up",
+            source,
+            inc,
+            opts,
+            vec![mux_frame(&encode_gen_events(&ev))],
+        )
+        .await;
+        res.expect("the upload must succeed");
+        let raw = outbound.lock().unwrap().clone();
+        let app = outbound_app(&raw);
+        let mut codec = FileListCodecState::new();
+        let (_, mut pos) = decode_segment_at(&app, 0, &opts, &mut codec);
+        let mut st = NdxState::default();
+        while pos < app.len() {
+            let (ndx, c) = decode_ndx(&app[pos..], &mut st).unwrap();
+            pos += c;
+            if ndx == NDX_DONE || ndx == NDX_FLIST_EOF || ndx == NDX_DEL_STATS {
+                continue;
+            }
+            if ndx <= NDX_FLIST_OFFSET {
+                let (_, consumed) = decode_segment_at(&app, pos, &opts, &mut codec);
+                pos = consumed;
+                continue;
+            }
+            let (iflags, c2) = decode_item_flags(&app[pos..]).unwrap();
+            pos += c2;
+            if ndx == 3 && iflags & 0x0100 != 0 {
+                let mut records = Vec::new();
+                loop {
+                    let (skip, c3) = decode_varint(&app[pos..]).unwrap();
+                    pos += c3;
+                    if skip == 0 {
+                        break;
+                    }
+                    let (len, c4) = decode_varint(&app[pos..]).unwrap();
+                    pos += c4 + len as usize;
+                    records.push((skip, len));
+                }
+                assert_eq!(
+                    records,
+                    vec![(1, 80), (1, 80)],
+                    "answer must be num 1 then num 2, once each"
+                );
+                return;
+            }
+            if iflags & 0x8000 != 0 {
+                let (head, c3) = decode_sum_head(&app[pos..]).unwrap();
+                pos += c3 + head.count as usize * (4 + head.checksum_length as usize);
+                loop {
+                    let tag = i32::from_le_bytes(app[pos..pos + 4].try_into().unwrap());
+                    pos += 4;
+                    if tag == 0 {
+                        break;
+                    }
+                    if tag > 0 {
+                        pos += tag as usize;
+                    }
+                }
+                pos += 16;
+            }
+        }
+        panic!("no OOB section for ndx 3 in the outbound");
+    }
+
+    /// B3.3-2 (NAS 3484 point 1): an entry that already carries a wire
+    /// blob in a -X session is refused fail-closed: one source of truth.
+    #[tokio::test]
+    async fn b3_3_2_precomputed_blob_in_x_session_fails_typed() {
+        let parsed = parse_upload_sender("p10-up");
+        let flat = flatten_entries(&parsed); // entries carry the capture's blobs
+        let dir = tempfile::tempdir().unwrap();
+        let source = TreeUploadSource {
+            root: dir.path().to_path_buf(),
+            entries: flat,
+            uid_names: IdNameList::default(),
+            gid_names: IdNameList::default(),
+            xattrs: None,
+            reread_xattr: read_user_xattr_value,
+        };
+        let (opts, inc) = options_from_capture("p10-up");
+        let gen_app = up_generator_app("p10-up");
+        let (res, _out) =
+            drive_with_source("p10-up", source, inc, opts, vec![mux_frame(&gen_app)]).await;
+        match res {
+            Err(e) => assert!(
+                format!("{e:?}").contains("precomputed"),
+                "error must mention the precomputed blob, got {e:?}"
+            ),
+            Ok(o) => panic!("must fail typed, got Ok({o:?})"),
+        }
+    }
+
+    /// B3.3-2 (NAS 3484 point 1): a failed on-disk read of the
+    /// attribute sets is a typed error, never "no attributes".
+    #[tokio::test]
+    async fn b3_3_2_xattr_read_failure_fails_typed() {
+        let parsed = parse_upload_sender("p10-up");
+        let mut flat = flatten_entries(&parsed);
+        for e in flat.iter_mut() {
+            e.xattrs = None;
+        }
+        let dir = tempfile::tempdir().unwrap(); // empty: xm/ does not exist
+        let source = TreeUploadSource {
+            root: dir.path().to_path_buf(),
+            entries: flat,
+            uid_names: IdNameList::default(),
+            gid_names: IdNameList::default(),
+            xattrs: None,
+            reread_xattr: read_user_xattr_value,
+        };
+        let (opts, inc) = options_from_capture("p10-up");
+        let gen_app = up_generator_app("p10-up");
+        let (res, _out) =
+            drive_with_source("p10-up", source, inc, opts, vec![mux_frame(&gen_app)]).await;
+        match res {
+            Err(e) => assert!(
+                format!("{e:?}").contains("xattr read failed"),
+                "error must mention the failed read, got {e:?}"
+            ),
+            Ok(o) => panic!("must fail typed, got Ok({o:?})"),
+        }
     }
 }
