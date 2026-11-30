@@ -228,7 +228,7 @@ source version and its SHA-256.
 | ctrlc | 3.5.3 | MIT/Apache-2.0 | [Link](https://github.com/Detegr/rust-ctrlc.git) |
 | ctutils | 0.4.8 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/utils) |
 | curve25519-dalek | 4.1.3 | BSD-3-Clause | [Link](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek) |
-| curve25519-dalek | 5.0.0 | BSD-3-Clause | [Link](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek) |
+| curve25519-dalek | 5.1.0 | BSD-3-Clause | [Link](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek) |
 | curve25519-dalek-derive | 0.1.1 | MIT/Apache-2.0 | [Link](https://github.com/dalek-cryptography/curve25519-dalek) |
 | cx448 | 0.1.1 | BSD-3-Clause | [Link](https://github.com/dignifiedquire/cx448) |
 | darling | 0.20.11 | MIT | [Link](https://github.com/TedDriggs/darling) |
@@ -16155,7 +16155,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### Notice Entry 161
 
 **Used by component(s):**
-- `curve25519-dalek@5.0.0` (cargo, file: `LICENSE`)
+- `curve25519-dalek@5.1.0` (cargo, file: `LICENSE`)
   - Copyright (c) 2012 The Go Authors. All rights reserved. (ACKNOWLEDGEMENTS.md)
   - Copyright (c) 2016-2018 Henry de Valence (src/backend/serial/u64.rs)
   - Copyright (c) 2016-2018 Isis Lovecruft, Henry de Valence (src/backend/serial/fiat_u32.rs)
@@ -16172,6 +16172,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```text
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
