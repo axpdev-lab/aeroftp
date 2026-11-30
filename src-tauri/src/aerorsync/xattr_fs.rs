@@ -153,6 +153,50 @@ pub fn read_user_xattrs(path: &Path) -> Option<Vec<XattrPair>> {
     }
 }
 
+/// Re-read a single attribute's value, without following symlinks: the
+/// `get_xattr_data` re-read that `send_xattr_request` performs at send
+/// time (xattrs.c:655-664), where a failure becomes a zero length on
+/// the wire rather than an error. `None` means the re-read failed.
+pub fn read_user_xattr_value(path: &Path, name: &str) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        read_user_xattr_value_unix(path, name)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, name);
+        None
+    }
+}
+
+#[cfg(unix)]
+fn read_user_xattr_value_unix(path: &Path, name: &str) -> Option<Vec<u8>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let c_name = CString::new(name.as_bytes()).ok()?;
+    let vlen =
+        unsafe { sys::lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+    if vlen < 0 {
+        return None;
+    }
+    let mut value = vec![0u8; vlen as usize];
+    let got = unsafe {
+        sys::lgetxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            value.as_mut_ptr() as *mut libc::c_void,
+            value.len(),
+        )
+    };
+    if got < 0 {
+        return None;
+    }
+    value.truncate(got as usize);
+    Some(value)
+}
+
 /// Thin libc wrappers: Linux and macOS disagree on xattr signatures.
 /// Linux: listxattr(3), getxattr(4), setxattr(5, flags), removexattr(2).
 /// macOS: listxattr(4, options), getxattr/setxattr(6, position+options),

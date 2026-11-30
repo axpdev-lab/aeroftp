@@ -33,9 +33,12 @@
 //!   (S = extra segments; measured on every b0c0 capture,
 //!   `decode_rsync_wire.py` TERMINAL_SENDER_UPLOAD; sender.c:246/:254
 //!   echoes, :460 the final write).
-//! - `MSG_REDO` (receiver.c:958) and out-of-band xattr requests
-//!   (xattrs.c:623, p10-up) close the session with a typed error; the
-//!   real redo phase and B3.3-2 are later pieces.
+//! - `MSG_REDO` (receiver.c:958) closes the session with a typed error;
+//!   the real redo phase is a later piece. Out-of-band xattr requests
+//!   (B3.3-2, p10-up) are answered: `recv_xattr_request` reads the
+//!   relative varints (xattrs.c:681-756) and `send_xattr_request`
+//!   (xattrs.c:623-672) writes one record per requested over-threshold
+//!   attribute in the ndx+iflags echo, re-reading the value at send time.
 //!
 //! Source reference: rsync v3.2.7 (`~/aeroftp-worktrees/.rsync-src/v3.2.7`),
 //! cited as `file.c:line`. Compression (`-z`) is out of scope here: a
@@ -46,7 +49,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::aerorsync::events::EventSink;
 use crate::aerorsync::native_driver::{
@@ -54,29 +57,44 @@ use crate::aerorsync::native_driver::{
     ITEM_REPORT_XATTR,
 };
 use crate::aerorsync::real_wire::{
-    decode_item_flags, decode_ndx, decode_sum_head, encode_file_list_entry,
+    decode_item_flags, decode_ndx, decode_sum_head, decode_varint, encode_file_list_entry,
     encode_file_list_terminator, encode_id_list, encode_item_flags, encode_ndx, encode_sum_head,
-    is_directory_mode, is_regular_mode, FileListCodecState, FileListDecodeOptions, FileListEntry,
-    IdNameList, RealWireError, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
+    encode_varint, is_directory_mode, is_regular_mode, FileListCodecState, FileListDecodeOptions,
+    FileListEntry, IdNameList, RealWireError, XattrPair, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
 };
 use crate::aerorsync::transport::RawRemoteShellTransport;
 use crate::aerorsync::tree_driver::{flist_entry_cmp, tree_entry_local_path, TreeListLimits};
 use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, SessionRole};
+use crate::aerorsync::xattr_fs::{read_user_xattrs, read_user_xattr_value};
 use tokio::io::AsyncReadExt as _;
 
 /// `CF_ID0_NAMES` (compat flags bit 8): id-name lists carry a name for
 /// id 0 after the terminating zero.
 const CF_ID0_NAMES: i32 = 1 << 8;
 
-/// `ITEM_TRANSFER` (rsync.h): the generator wants the file's data.
-const ITEM_TRANSFER: u16 = 0x8000;
-/// `ITEM_IS_NEW` / `ITEM_LOCAL_CHANGE`: directory item requests carry
-/// both (0x6000), file requests carry IS_NEW (0xa000 with TRANSFER).
-const ITEM_IS_NEW: u16 = 0x4000;
-const ITEM_LOCAL_CHANGE: u16 = 0x2000;
+/// `ITEM_TRANSFER` (rsync.h:228): the generator wants the file's data.
+const ITEM_TRANSFER: u16 = 1 << 15;
+/// `ITEM_IS_NEW` / `ITEM_LOCAL_CHANGE` (rsync.h:226-227): directory item
+/// requests carry both (0x6000), file requests carry IS_NEW (0xa000 with
+/// TRANSFER).
+const ITEM_IS_NEW: u16 = 1 << 13;
+const ITEM_LOCAL_CHANGE: u16 = 1 << 14;
+/// `ITEM_XNAME_FOLLOWS` (rsync.h:225): a follower the sender would have
+/// to echo before any xattr section; it stays refused in B3.3-2, and it
+/// is half of the `want_xattr_optim` suppression mask
+/// (sender.c:192/:280).
+const ITEM_XNAME_FOLLOWS: u16 = 1 << 12;
 /// The only iflags bits B3.3-1 understands. Any other bit (the REPORT_*
 /// set, BASIS_TYPE/XNAME followers) is refused fail-closed.
 const SUPPORTED_IFLAGS: u16 = ITEM_TRANSFER | ITEM_IS_NEW | ITEM_LOCAL_CHANGE;
+
+/// `CF_AVOID_XATTR_OPTIM` (compat.c:121): set when the peer's `-e`
+/// options carry `x` (p10-up's `-e.iLsfxCIvu` does). `want_xattr_optim`
+/// is `protocol_version >= 31 && !CF_AVOID_XATTR_OPTIM` (compat.c:746),
+/// and when it is set every `ITEM_REPORT_XATTR` request gets a real
+/// out-of-band answer instead of being suppressed
+/// (sender.c:192/:280, `ITEM_XNAME_FOLLOWS|ITEM_LOCAL_CHANGE` only).
+const CF_AVOID_XATTR_OPTIM: i32 = 1 << 4;
 
 /// Terminal NDX_DONE the sender owes on top of the S segment dones:
 /// S + 4 in upload (S + 5 on the generator side), measured on all 35
@@ -111,6 +129,31 @@ pub struct TreeUploadSource {
     pub uid_names: IdNameList,
     /// Gid name list, same rule.
     pub gid_names: IdNameList,
+    /// Per-entry xattr sets for a `-X` session, parallel to `entries`:
+    /// each set sorted by name, the attribute's wire `num` being its
+    /// 1-based position in that order (`rsync_xal_get` sorts by name
+    /// then numbers backwards, xattrs.c:296-299). A `None` slot is an
+    /// entry with no attributes; when the whole vector is `None` the
+    /// sets are read from the local filesystem under `root`
+    /// (`xattr_fs::read_user_xattrs`).
+    pub xattrs: Option<Vec<Option<Vec<XattrPair>>>>,
+    /// Re-read one attribute's value at send time, like rsync's
+    /// `get_xattr_data` re-read in `send_xattr_request` (xattrs.c:655-664):
+    /// `None` means the re-read failed and the wire carries length 0.
+    pub reread_xattr: fn(&Path, &str) -> Option<Vec<u8>>,
+}
+
+impl Default for TreeUploadSource {
+    fn default() -> Self {
+        Self {
+            root: PathBuf::new(),
+            entries: Vec::new(),
+            uid_names: IdNameList::default(),
+            gid_names: IdNameList::default(),
+            xattrs: None,
+            reread_xattr: read_user_xattr_value,
+        }
+    }
 }
 
 /// The outcome of [`AerorsyncDriver::drive_upload_tree`].

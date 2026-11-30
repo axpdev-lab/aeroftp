@@ -3879,6 +3879,9 @@ mod b3_3_upload_replay {
     };
     use crate::aerorsync::types::{AerorsyncError, SessionRole};
     use crate::aerorsync::upload_tree::{build_segments, TreeUploadOutcome, TreeUploadSource};
+    use crate::aerorsync::xattr_fs::{
+        apply_xattrs, read_user_xattr_value, XattrApplyOutcome,
+    };
     use async_trait::async_trait;
     use std::collections::{HashMap, VecDeque};
     use std::sync::{Arc, Mutex};
@@ -3906,13 +3909,17 @@ mod b3_3_upload_replay {
             .app_stream
     }
 
-    /// One event of a generator (or sender) request stream.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    /// One event of a generator (or sender) request stream. `xattr_req`
+    /// is the out-of-band xattr request that follows iflags when
+    /// `ITEM_REPORT_XATTR` (0x0100) is set: the absolute 1-based `num`s
+    /// the generator asks for (recv_xattr_request, xattrs.c:681-756).
+    #[derive(Debug, Clone, PartialEq, Eq)]
     enum GenEv {
         Req {
             ndx: i32,
             iflags: u16,
             sum_count: i32,
+            xattr_req: Vec<i64>,
         },
         Done,
     }
@@ -3934,12 +3941,16 @@ mod b3_3_upload_replay {
                 break;
             };
             pos += c2;
+            let mut xattr_req = Vec::new();
             if iflags & 0x0100 != 0 {
+                let mut num = 0i64;
                 while let Ok((skip, c3)) = decode_varint(&app[pos..]) {
                     pos += c3;
                     if skip == 0 {
                         break;
                     }
+                    num += skip;
+                    xattr_req.push(num);
                 }
             }
             let mut sum_count = 0;
@@ -3956,6 +3967,7 @@ mod b3_3_upload_replay {
                 ndx,
                 iflags,
                 sum_count,
+                xattr_req,
             });
         }
         out
@@ -3972,9 +3984,18 @@ mod b3_3_upload_replay {
                     ndx,
                     iflags,
                     sum_count,
+                    xattr_req,
                 } => {
                     out.extend_from_slice(&encode_ndx(*ndx, &mut st));
                     out.extend_from_slice(&encode_item_flags(*iflags));
+                    if *iflags & 0x0100 != 0 {
+                        let mut prior = 0i64;
+                        for num in xattr_req {
+                            out.extend_from_slice(&encode_varint((*num - prior) as i32));
+                            prior = *num;
+                        }
+                        out.extend_from_slice(&encode_varint(0));
+                    }
                     if *iflags & 0x8000 != 0 {
                         let head = SumHead {
                             count: *sum_count,
@@ -4309,11 +4330,35 @@ mod b3_3_upload_replay {
             }
             std::fs::write(&local, literal).unwrap();
         }
+        if run == "p10-up" {
+            // The capture's tree_p10 sets these on the source files
+            // (b0c0_wire_campaign.py:160): f1/f2 share user.color and
+            // user.tag, f3 carries the 80-byte user.long.
+            let shared = [
+                XattrPair::inline("user.color", b"blue".to_vec()),
+                XattrPair::inline("user.tag", b"x".to_vec()),
+            ];
+            let long = [XattrPair::inline("user.long", vec![b'L'; 80])];
+            let per_file: [(&[u8], &[XattrPair]); 3] = [
+                (b"xm/d1/f1", &shared),
+                (b"xm/d1/f2", &shared),
+                (b"xm/d2/f3", &long),
+            ];
+            for (path, pairs) in per_file {
+                let local = tree_entry_local_path(dir.path(), path).unwrap();
+                match apply_xattrs(&local, pairs, false) {
+                    XattrApplyOutcome::Applied { .. } => {}
+                    other => panic!("{run}: set xattrs on {path:?}: {other:?}"),
+                }
+            }
+        }
         let source = TreeUploadSource {
             root: dir.path().to_path_buf(),
             entries: flat.to_vec(),
             uid_names: parsed.uid_names.clone().unwrap_or_default(),
             gid_names: parsed.gid_names.clone().unwrap_or_default(),
+            xattrs: None,
+            reread_xattr: read_user_xattr_value,
         };
         (dir, source)
     }
@@ -4696,7 +4741,7 @@ mod b3_3_upload_replay {
         let mut cut: Vec<GenEv> = ev
             .iter()
             .filter(|e| !matches!(e, GenEv::Done))
-            .copied()
+            .cloned()
             .collect();
         cut.push(GenEv::Done);
         cut.push(GenEv::Done);
@@ -4739,12 +4784,195 @@ mod b3_3_upload_replay {
         .await;
     }
 
-    /// p10-up carries -X: its generator requests have ITEM_REPORT_XATTR,
-    /// which B3.3-1 must refuse fail-closed (B3.3-2 owns the OOB xattrs).
+    /// B3.3-2: p10-up (-X) replays byte for byte, out-of-band xattr
+    /// answers included. The sender stream carries the user.long
+    /// record in the ndx 9 echo (skip=1, len=80, 80 bytes, then 0) and
+    /// a bare terminator in the f1/f2 echoes.
     #[tokio::test]
-    async fn b3_3_1_p10_up_xattr_oob_refused_typed() {
-        let gen_app = up_generator_app("p10-up");
-        expect_upload_err("p10-up", vec![mux_frame(&gen_app)], "out-of-band xattr").await;
+    async fn b3_3_2_replay_p10_up() {
+        replay_run("p10-up").await;
+    }
+
+    /// Mutation: the OOB request names a num that does not exist in the
+    /// entry's attribute list (xattrs.c:727-731). p10-up's f3 has one
+    /// attribute (num 1); asking for num 5 must fail typed.
+    #[tokio::test]
+    async fn b3_3_2_mutation_xattr_num_not_found_fails_typed() {
+        let mut ev = parse_gen_events(&up_generator_app("p10-up"));
+        for e in ev.iter_mut() {
+            if let GenEv::Req { xattr_req, .. } = e {
+                if !xattr_req.is_empty() {
+                    *xattr_req = vec![5];
+                    break;
+                }
+            }
+        }
+        expect_upload_err(
+            "p10-up",
+            vec![mux_frame(&encode_gen_events(&ev))],
+            "unknown attribute #5",
+        )
+        .await;
+    }
+
+    /// Mutation: the request names an attribute whose value rides
+    /// inline, not abbreviated (xattrs.c:733-737). f1's user.color is
+    /// 4 bytes, so num 1 is inline.
+    #[tokio::test]
+    async fn b3_3_2_mutation_xattr_inline_request_fails_typed() {
+        let mut ev = parse_gen_events(&up_generator_app("p10-up"));
+        for e in ev.iter_mut() {
+            if let GenEv::Req {
+                iflags, xattr_req, ..
+            } = e
+            {
+                if *iflags & 0x0100 != 0 && xattr_req.is_empty() {
+                    *xattr_req = vec![1];
+                    break;
+                }
+            }
+        }
+        expect_upload_err(
+            "p10-up",
+            vec![mux_frame(&encode_gen_events(&ev))],
+            "inline attribute #1",
+        )
+        .await;
+    }
+
+    /// Mutation: the generator stream ends before the request's
+    /// terminating 0 (EOF inside recv_xattr_request).
+    #[tokio::test]
+    async fn b3_3_2_mutation_xattr_request_unterminated_fails_typed() {
+        let ev = parse_gen_events(&up_generator_app("p10-up"));
+        let idx = ev
+            .iter()
+            .position(|e| matches!(e, GenEv::Req { xattr_req, .. } if !xattr_req.is_empty()))
+            .expect("p10-up: f3 carries an OOB request");
+        let (ndx, iflags) = match &ev[idx] {
+            GenEv::Req { ndx, iflags, .. } => (*ndx, *iflags),
+            GenEv::Done => unreachable!(),
+        };
+        let mut app = encode_gen_events(&ev[..idx]);
+        let mut st = NdxState::default();
+        app.extend_from_slice(&encode_ndx(ndx, &mut st));
+        app.extend_from_slice(&encode_item_flags(iflags));
+        app.extend_from_slice(&encode_varint(1)); // request, no terminator; then EOF
+        expect_upload_err("p10-up", vec![mux_frame(&app)], "terminating 0").await;
+    }
+
+    /// B3.3-2 synthetic: a failed re-read writes length 0 for the
+    /// requested attribute and the session continues
+    /// (send_xattr_request, xattrs.c:659-664).
+    #[tokio::test]
+    async fn b3_3_2_reread_failure_sends_zero_len_and_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        let local = dir.path().join("d/f");
+        std::fs::write(&local, b"data\n").unwrap();
+        let long = vec![b'L'; 80];
+        match apply_xattrs(&local, &[XattrPair::inline("user.long", long.clone())], false) {
+            XattrApplyOutcome::Applied { .. } => {}
+            other => panic!("set user.long: {other:?}"),
+        }
+        let mut top = regular_entry(
+            DIR_MODE,
+            MTIME,
+            XMIT_TOP_DIR | XMIT_USER_NAME_FOLLOWS | XMIT_GROUP_NAME_FOLLOWS,
+        );
+        top.path = b"d".to_vec();
+        let mut file = regular_entry(FILE_MODE, MTIME, 0);
+        file.path = b"d/f".to_vec();
+        file.size = 5;
+        let source = TreeUploadSource {
+            root: dir.path().to_path_buf(),
+            entries: vec![top, file],
+            uid_names: IdNameList::default(),
+            gid_names: IdNameList::default(),
+            xattrs: Some(vec![None, Some(vec![XattrPair::inline("user.long", long)])]),
+            reread_xattr: |_, _| None,
+        };
+        // generator stream: gap dir ndx 2 (0x6000), file ndx 3
+        // (REPORT_XATTR|IS_NEW|TRANSFER, request num 1), then S+5 = 6
+        // dones (S = 1 extra segment)
+        let events = vec![
+            GenEv::Req {
+                ndx: 2,
+                iflags: 0x6000,
+                sum_count: 0,
+                xattr_req: Vec::new(),
+            },
+            GenEv::Req {
+                ndx: 3,
+                iflags: 0xa100,
+                sum_count: 0,
+                xattr_req: vec![1],
+            },
+            GenEv::Done,
+            GenEv::Done,
+            GenEv::Done,
+            GenEv::Done,
+            GenEv::Done,
+            GenEv::Done,
+        ];
+        let (opts, inc) = options_from_capture("p10-up");
+        assert!(inc);
+        let (res, outbound) = drive_with_source(
+            "p10-up",
+            source,
+            true,
+            opts,
+            vec![mux_frame(&encode_gen_events(&events))],
+        )
+        .await;
+        let outcome = res.expect("a failed re-read must not end the session");
+        assert_eq!(outcome.items_answered, 2);
+        // the echo of ndx 3 carries skip=1, len=0, then the terminator 0
+        let raw = outbound.lock().unwrap().clone();
+        let app = outbound_app(&raw);
+        let mut codec = FileListCodecState::new();
+        let (_, mut pos) = decode_segment_at(&app, 0, &opts, &mut codec);
+        let mut st = NdxState::default();
+        while pos < app.len() {
+            let (ndx, c) = decode_ndx(&app[pos..], &mut st).unwrap();
+            pos += c;
+            if ndx == NDX_DONE || ndx == NDX_FLIST_EOF || ndx == NDX_DEL_STATS {
+                continue;
+            }
+            if ndx <= NDX_FLIST_OFFSET {
+                let (_, consumed) = decode_segment_at(&app, pos, &opts, &mut codec);
+                pos = consumed;
+                continue;
+            }
+            let (iflags, c2) = decode_item_flags(&app[pos..]).unwrap();
+            pos += c2;
+            if iflags & 0x0100 != 0 {
+                let (skip, c3) = decode_varint(&app[pos..]).unwrap();
+                pos += c3;
+                assert_eq!(skip, 1, "one record for num 1");
+                let (len, c4) = decode_varint(&app[pos..]).unwrap();
+                pos += c4;
+                assert_eq!(len, 0, "failed re-read must carry length 0");
+                assert_eq!(app[pos], 0, "terminator after the record");
+                pos += 1;
+                assert_eq!(ndx, 3, "the OOB section belongs to the file item");
+            }
+            if iflags & 0x8000 != 0 {
+                let (head, c3) = decode_sum_head(&app[pos..]).unwrap();
+                pos += c3 + head.count as usize * (4 + head.checksum_length as usize);
+                loop {
+                    let tag = i32::from_le_bytes(app[pos..pos + 4].try_into().unwrap());
+                    pos += 4;
+                    if tag == 0 {
+                        break;
+                    }
+                    if tag > 0 {
+                        pos += tag as usize;
+                    }
+                }
+                pos += 16; // whole-file checksum
+            }
+        }
     }
 
     /// Bytes left on the generator stream after the last NDX_DONE: the
@@ -4851,6 +5079,8 @@ mod b3_3_upload_replay {
             entries: vec![top, file],
             uid_names: IdNameList::default(),
             gid_names: IdNameList::default(),
+            xattrs: None,
+            reread_xattr: read_user_xattr_value,
         };
         // generator stream: gap dir ndx 2 (0x6000), file ndx 3 (TRANSFER,
         // empty sum_head), then S+5 = 6 dones (S = 1 extra segment)
@@ -4859,11 +5089,13 @@ mod b3_3_upload_replay {
                 ndx: 2,
                 iflags: 0x6000,
                 sum_count: 0,
+                xattr_req: Vec::new(),
             },
             GenEv::Req {
                 ndx: 3,
                 iflags: 0xa000,
                 sum_count: 0,
+                xattr_req: Vec::new(),
             },
             GenEv::Done,
             GenEv::Done,
