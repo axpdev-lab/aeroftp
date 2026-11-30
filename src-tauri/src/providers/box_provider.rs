@@ -783,41 +783,6 @@ impl BoxProvider {
             .map_http_err(|e| ProviderError::ParseError(e.to_string()))
     }
 
-    /// The etag to remove the link `url` of file `file_id` by: `known`, or
-    /// else the one Box shows now, while the file still has that link. `None`
-    /// when Box gives none, or the file's link is another by now: a removal
-    /// with no precondition could take away a link another client set.
-    async fn etag_while_linked(
-        &self,
-        file_id: &str,
-        url: &str,
-        known: Option<String>,
-    ) -> Option<String> {
-        if known.is_some() {
-            return known;
-        }
-        let token = self.get_token().await.ok()?;
-        let resp = self
-            .client
-            .get(format!(
-                "{}/files/{}?fields=shared_link,etag",
-                self.api_base(),
-                file_id
-            ))
-            .header(AUTHORIZATION, Self::bearer_header(&token).ok()?)
-            .send()
-            .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let item: BoxItemWithLink = resp.json().await.ok()?;
-        if item.shared_link.as_ref().map(|link| link.url.as_str()) != Some(url) {
-            return None;
-        }
-        item.etag
-    }
-
     /// Get authorization header value
     fn bearer_header(token: &secrecy::SecretString) -> Result<HeaderValue, ProviderError> {
         use secrecy::ExposeSecret;
@@ -3088,14 +3053,13 @@ impl StorageProvider for BoxProvider {
                     "The file's existing Box shared link came back without {missing}; it was left in place for its recipients, and its settings may have changed, so check it in Box"
                 )));
             }
-            // Removed only while the file is as Box last showed it with this
-            // link (`If-Match`): another client's link set in between is not
-            // taken away. Box declares the etag optional; without one the
-            // link is left, and the error says so.
-            let removed = match self
-                .etag_while_linked(&file_id, &link.url, item.etag.clone())
-                .await
-            {
+            // Removed only while the file is as the create answer showed it
+            // (`If-Match` on that answer's etag): a change another client
+            // made in between, even to this same link's settings, is not
+            // taken away. Box declares the etag optional; an etag read later
+            // would already cover such a change, so without one in the
+            // answer the link is left, and the error says so.
+            let removed = match item.etag.clone() {
                 Some(etag) => match self.unshare_file(&file_id, Some(&etag)).await {
                     Ok(()) => "it was removed again",
                     Err(_) => "removing it failed too, so revoke it in Box",
@@ -4545,20 +4509,22 @@ mod tests {
         }
     }
 
-    /// Box declares the etag optional. A create answer without one is not
-    /// cleaned up with a removal that has no precondition, which would take
-    /// away a link another client set meanwhile: the file is read again, and
-    /// the link removed under that etag only while it is still this one; if
-    /// the file's link is another by then, or Box gives no etag at all,
-    /// nothing is removed and the error says to revoke it in Box.
+    /// Box declares the etag optional. A link made without what was asked
+    /// is removed only under the etag of the create answer itself: an etag
+    /// read later would already cover a change another client made in
+    /// between (even to this same link's password or access), and the
+    /// removal would take that away. Without one in the answer nothing is
+    /// removed and the error says to revoke it in Box.
     #[tokio::test]
     async fn a_box_cleanup_without_an_etag_removes_only_its_own_link() {
         use std::sync::{Arc, Mutex};
-        // (link the file shows when read again, its etag)
-        for (current, etag, removed_under) in [
-            ("https://app.box.com/s/x", Some("5"), Some("5")),
-            ("https://app.box.com/s/other", Some("6"), None),
-            ("https://app.box.com/s/x", None, None),
+        // (etag of the create answer, link the file shows when read again,
+        // its etag then, the etag a removal goes under)
+        for (created, current, etag, removed_under) in [
+            (Some("4"), "https://app.box.com/s/x", Some("5"), Some("4")),
+            (None, "https://app.box.com/s/x", Some("5"), None),
+            (None, "https://app.box.com/s/other", Some("6"), None),
+            (None, "https://app.box.com/s/x", None, None),
         ] {
             // Each PUT body, with its `If-Match`.
             type Puts = Arc<Mutex<Vec<(serde_json::Value, Option<String>)>>>;
@@ -4599,11 +4565,11 @@ mod tests {
                                     return axum::Json(serde_json::json!({"shared_link": null}))
                                         .into_response();
                                 }
-                                // A link without the password asked for, and
-                                // no etag.
+                                // A link without the password asked for,
+                                // under the etag `created`.
                                 axum::Json(serde_json::json!({
                                     "shared_link": {"url": "https://app.box.com/s/x"},
-                                    "etag": null
+                                    "etag": created
                                 }))
                                 .into_response()
                             }

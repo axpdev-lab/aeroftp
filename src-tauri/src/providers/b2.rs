@@ -2629,13 +2629,19 @@ impl B2Provider {
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|range| range.to_str().ok())
                 == Some("bytes */0");
-        // A first byte is the object: the whole of it (a server that ignores
-        // the range, read no further) or the range asked for, delivered: a
-        // `206` whose headers promise the byte and whose body breaks off is
-        // no download. Another 2xx (a `204`, a `206` of other bytes) shows
-        // none either.
+        // A first byte is the object, delivered: the whole of it (a server
+        // that ignores the range, read no further than its first bytes) or
+        // the range asked for. Headers that promise a body which breaks off
+        // are no download, so the byte itself must arrive; a `200` that ends
+        // cleanly with a stated length of zero is the empty object. Another
+        // 2xx (a `204`, a `206` of other bytes) shows none either.
         let first_byte = if status == reqwest::StatusCode::OK {
-            true
+            let stated_empty = probe.content_length() == Some(0);
+            match probe.chunk().await {
+                Ok(Some(byte)) => !byte.is_empty(),
+                Ok(None) => stated_empty,
+                Err(_) => false,
+            }
         } else if status == reqwest::StatusCode::PARTIAL_CONTENT
             && probe
                 .headers()
@@ -7124,6 +7130,18 @@ mod tests {
                 }),
             )
             .route(
+                "/test-bucket/d/broken.pdf",
+                axum::routing::get(|| async {
+                    // The headers go out, then the body breaks off before
+                    // its first byte.
+                    let cut = futures_util::stream::once(async {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        Err::<&'static str, _>(std::io::Error::other("connection cut"))
+                    });
+                    axum::body::Body::from_stream(cut)
+                }),
+            )
+            .route(
                 "/test-bucket/d/whole.pdf",
                 axum::routing::get(|| async { (axum::http::StatusCode::OK, "whole") }),
             )
@@ -7190,9 +7208,15 @@ mod tests {
             .create_share_link("/d/odd.pdf", ShareLinkOptions::default())
             .await;
         assert!(odd.is_err(), "{odd:?}");
-        // A bodyless 2xx, or a range other than the first byte, shows no
-        // download; the whole object (a range ignored) does.
-        for path in ["/d/nobody.pdf", "/d/elsewise.pdf", "/d/cut.pdf"] {
+        // A bodyless 2xx, a range other than the first byte, or a body that
+        // breaks off before its first byte shows no download; the whole
+        // object (a range ignored) does.
+        for path in [
+            "/d/nobody.pdf",
+            "/d/elsewise.pdf",
+            "/d/cut.pdf",
+            "/d/broken.pdf",
+        ] {
             let shown = provider
                 .create_share_link(path, ShareLinkOptions::default())
                 .await;
