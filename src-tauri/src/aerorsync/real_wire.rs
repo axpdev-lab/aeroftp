@@ -7345,6 +7345,35 @@ mod tests {
         assert_eq!(state.last_run_end(), 42);
     }
 
+    /// Codex L2 review 3524, finding 3: the stock sender closes a run at
+    /// 65536 blocks (`token.c:384`, `token >= run_start + 65536`), so a
+    /// TOKENRUN record with extra 65535 is valid and carries 65536
+    /// blocks. A `u16` run length saturated it to 65535 and silently
+    /// dropped the last block of every full run.
+    #[test]
+    fn decode_delta_op_full_run_of_65536_blocks_keeps_every_block() {
+        for wire in [
+            // TOKENRUN_REL, rel 0, extra 65535
+            vec![0xC0u8, 0xFF, 0xFF],
+            // TOKENRUN_LONG, index 0, extra 65535
+            vec![0x21u8, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF],
+        ] {
+            let mut state = DeltaStreamState::new();
+            let (outcome, consumed) = decode_delta_op(&wire, &mut state).unwrap();
+            assert_eq!(consumed, wire.len());
+            let DeltaOpOutcome::Op(DeltaOp::CopyRun {
+                start_token_index,
+                run_length,
+            }) = outcome
+            else {
+                panic!("expected a CopyRun, got {outcome:?}");
+            };
+            assert_eq!(start_token_index, 0);
+            assert_eq!(u64::from(run_length), 65_536, "wire {wire:02X?}");
+            assert_eq!(state.last_run_end(), 65_535);
+        }
+    }
+
     #[test]
     fn decode_delta_op_empty_buffer_truncates_at_tag() {
         let mut state = DeltaStreamState::new();
