@@ -172,7 +172,7 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 portable-pty = "0.9"
 reqwest = { version = "0.13", features = ["json", "stream", "multipart"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
-notify = { version = "8", default-features = true }                          # Filesystem watcher (v8 required by debouncer-full 0.6)
+notify = { version = "8", default-features = true }                          # Filesystem watcher (v9 required by debouncer-full 0.6)
 notify-debouncer-full = "0.6"                                               # Debouncer with rename tracking, event dedup, quiet-period batching
 tauri-plugin-single-instance = "2.4.2"
 tauri-plugin-autostart = "2"                                               # Launch on system startup
