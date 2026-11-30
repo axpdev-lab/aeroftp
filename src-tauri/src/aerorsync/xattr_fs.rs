@@ -137,20 +137,40 @@ pub fn sanitize_xattrs_for_apply(
     Ok(out)
 }
 
-/// Read `user.*` xattrs from `path` (X.3). Returns `None` on non-Unix or
-/// when the path has no readable user attributes. Soft errors (e.g. the
-/// source filesystem has no xattr support) also yield `None` so a
-/// transfer of content still proceeds.
-pub fn read_user_xattrs(path: &Path) -> Option<Vec<XattrPair>> {
+/// True when the error means "no xattr support on this filesystem":
+/// ENOTSUP (EOPNOTSUPP is the same value on Linux, a distinct one on
+/// macOS). rsync maps it to "no attributes" (`get_xattr_names` returns
+/// 0 on ENOTSUP, xattrs.c:160-161; `get_xattr_data` returns NULL,
+/// xattrs.c:196-197).
+pub fn is_xattr_not_supported(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(e) if e == libc::ENOTSUP || e == libc::EOPNOTSUPP)
+}
+
+/// Read `user.*` xattrs from `path`, distinguishing the error cases:
+/// ENOTSUP/EOPNOTSUPP ("filesystem without xattr support") is
+/// `Ok(vec![])`, exactly like rsync (xattrs.c:160-161); any other error
+/// is returned so the caller can decide (an upload closes the session
+/// fail-closed instead of silently reporting "no attributes").
+pub fn read_user_xattrs_checked(path: &Path) -> std::io::Result<Vec<XattrPair>> {
     #[cfg(unix)]
     {
-        read_user_xattrs_unix(path)
+        read_user_xattrs_unix_checked(path)
     }
     #[cfg(not(unix))]
     {
         let _ = path;
-        None
+        Ok(Vec::new())
     }
+}
+
+/// Read `user.*` xattrs from `path` (X.3). Returns `None` on non-Unix or
+/// when the path has no readable user attributes. Soft errors (e.g. the
+/// source filesystem has no xattr support) also yield `None` so a
+/// transfer of content still proceeds. Thin wrapper over
+/// [`read_user_xattrs_checked`] for callers that do not care about the
+/// distinction.
+pub fn read_user_xattrs(path: &Path) -> Option<Vec<XattrPair>> {
+    read_user_xattrs_checked(path).ok()
 }
 
 /// Re-read a single attribute's value, without following symlinks: the
@@ -300,18 +320,26 @@ mod sys {
 }
 
 #[cfg(unix)]
-fn read_user_xattrs_unix(path: &Path) -> Option<Vec<XattrPair>> {
+#[cfg(unix)]
+fn read_user_xattrs_unix_checked(path: &Path) -> std::io::Result<Vec<XattrPair>> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     // Size probe first (listxattr with size 0 returns needed length).
     let needed = unsafe { sys::llistxattr(c_path.as_ptr(), std::ptr::null_mut(), 0) };
     if needed < 0 {
-        return None;
+        let e = std::io::Error::last_os_error();
+        // xattrs.c:160-161: ENOTSUP means the filesystem has no xattr
+        // support, i.e. no attributes, not an error.
+        if is_xattr_not_supported(&e) {
+            return Ok(Vec::new());
+        }
+        return Err(e);
     }
     if needed == 0 {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     }
     let mut buf = vec![0u8; needed as usize];
     let written = unsafe {
@@ -322,7 +350,7 @@ fn read_user_xattrs_unix(path: &Path) -> Option<Vec<XattrPair>> {
         )
     };
     if written < 0 {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
     buf.truncate(written as usize);
 
@@ -340,7 +368,11 @@ fn read_user_xattrs_unix(path: &Path) -> Option<Vec<XattrPair>> {
         let vlen =
             unsafe { sys::lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
         if vlen < 0 {
-            continue;
+            let e = std::io::Error::last_os_error();
+            if is_xattr_not_supported(&e) {
+                continue;
+            }
+            return Err(e);
         }
         let mut value = vec![0u8; vlen as usize];
         let got = unsafe {
@@ -352,12 +384,16 @@ fn read_user_xattrs_unix(path: &Path) -> Option<Vec<XattrPair>> {
             )
         };
         if got < 0 {
-            continue;
+            let e = std::io::Error::last_os_error();
+            if is_xattr_not_supported(&e) {
+                continue;
+            }
+            return Err(e);
         }
         value.truncate(got as usize);
         pairs.push(XattrPair::inline(name_str, value));
     }
-    Some(pairs)
+    Ok(pairs)
 }
 
 /// Apply sanitized xattrs to `path` (X.4). On ENOTSUP (X.5), returns

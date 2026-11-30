@@ -3880,7 +3880,8 @@ mod b3_3_upload_replay {
     use crate::aerorsync::types::{AerorsyncError, SessionRole};
     use crate::aerorsync::upload_tree::{build_segments, TreeUploadOutcome, TreeUploadSource};
     use crate::aerorsync::xattr_fs::{
-        apply_xattrs, read_user_xattr_value, read_user_xattrs, XattrApplyOutcome,
+        apply_xattrs, read_user_xattr_value, read_user_xattrs, read_user_xattrs_checked,
+        XattrApplyOutcome,
     };
     use async_trait::async_trait;
     use std::collections::{HashMap, VecDeque};
@@ -4378,6 +4379,7 @@ mod b3_3_upload_replay {
             gid_names: parsed.gid_names.clone().unwrap_or_default(),
             xattrs,
             reread_xattr: read_user_xattr_value,
+            read_xattrs: read_user_xattrs_checked,
         };
         (dir, source)
     }
@@ -5104,6 +5106,7 @@ mod b3_3_upload_replay {
             gid_names: IdNameList::default(),
             xattrs: None,
             reread_xattr: read_user_xattr_value,
+            read_xattrs: read_user_xattrs_checked,
         };
         // generator stream: gap dir ndx 2 (0x6000), file ndx 3 (TRANSFER,
         // empty sum_head), then S+5 = 6 dones (S = 1 extra segment)
@@ -5188,6 +5191,7 @@ mod b3_3_upload_replay {
             gid_names: IdNameList::default(),
             xattrs: Some(sets),
             reread_xattr: read_user_xattr_value,
+            read_xattrs: read_user_xattrs_checked,
         }
     }
 
@@ -5426,6 +5430,7 @@ mod b3_3_upload_replay {
             gid_names: IdNameList::default(),
             xattrs: None,
             reread_xattr: read_user_xattr_value,
+            read_xattrs: read_user_xattrs_checked,
         };
         let (opts, inc) = options_from_capture("p10-up");
         let gen_app = up_generator_app("p10-up");
@@ -5437,6 +5442,134 @@ mod b3_3_upload_replay {
                 "error must mention the precomputed blob, got {e:?}"
             ),
             Ok(o) => panic!("must fail typed, got Ok({o:?})"),
+        }
+    }
+
+    /// B3.3-2 (NAS 3496 point 1): ENOTSUP ("filesystem without xattr
+    /// support", xattrs.c:160-161) means an empty set, not an error:
+    /// the upload succeeds and the wire carries the empty blob (the
+    /// file back-references the top dir's empty set). The read is
+    /// injected via the `read_xattrs` hook; the root is empty on disk.
+    #[tokio::test]
+    async fn b3_3_2_enotsup_means_empty_set_not_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut top = regular_entry(
+            DIR_MODE,
+            MTIME,
+            XMIT_TOP_DIR | XMIT_USER_NAME_FOLLOWS | XMIT_GROUP_NAME_FOLLOWS,
+        );
+        top.path = b"d".to_vec();
+        let mut file = regular_entry(FILE_MODE, MTIME, 0);
+        file.path = b"d/f".to_vec();
+        file.size = 2;
+        let source = TreeUploadSource {
+            root: dir.path().to_path_buf(),
+            entries: vec![top, file],
+            uid_names: IdNameList::default(),
+            gid_names: IdNameList::default(),
+            xattrs: None,
+            reread_xattr: read_user_xattr_value,
+            read_xattrs: |_| Err(std::io::Error::from_raw_os_error(libc::ENOTSUP)),
+        };
+        let (opts, inc) = options_from_capture("p10-up");
+        let (res, outbound) = drive_with_source(
+            "p10-up",
+            source,
+            inc,
+            opts,
+            vec![mux_frame(&encode_gen_events(&simple_gen_events(1)))],
+        )
+        .await;
+        res.expect("ENOTSUP must not fail the upload");
+        let raw = outbound.lock().unwrap().clone();
+        let blobs = outbound_dir_xattr_blobs(&raw, "p10-up");
+        assert!(
+            matches!(&blobs[0], Some(XattrWireEntry::Reference(0))),
+            "the file's empty set back-references the top dir's, got {:?}",
+            blobs[0]
+        );
+    }
+
+    /// B3.3-2 (NAS 3496 point 1): any other read error stays fail-closed.
+    #[tokio::test]
+    async fn b3_3_2_other_read_error_fails_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut top = regular_entry(
+            DIR_MODE,
+            MTIME,
+            XMIT_TOP_DIR | XMIT_USER_NAME_FOLLOWS | XMIT_GROUP_NAME_FOLLOWS,
+        );
+        top.path = b"d".to_vec();
+        let mut file = regular_entry(FILE_MODE, MTIME, 0);
+        file.path = b"d/f".to_vec();
+        file.size = 2;
+        let source = TreeUploadSource {
+            root: dir.path().to_path_buf(),
+            entries: vec![top, file],
+            uid_names: IdNameList::default(),
+            gid_names: IdNameList::default(),
+            xattrs: None,
+            reread_xattr: read_user_xattr_value,
+            read_xattrs: |_| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        };
+        let (opts, inc) = options_from_capture("p10-up");
+        let (res, _out) = drive_with_source(
+            "p10-up",
+            source,
+            inc,
+            opts,
+            vec![mux_frame(&encode_gen_events(&simple_gen_events(1)))],
+        )
+        .await;
+        match res {
+            Err(e) => assert!(
+                format!("{e:?}").contains("xattr read failed"),
+                "error must mention the failed read, got {e:?}"
+            ),
+            Ok(o) => panic!("must fail typed, got Ok({o:?})"),
+        }
+    }
+
+    /// B3.3-2 (NAS 3496 point 2): many distinct sets that share the hash
+    /// key shape (same name, same length, different bytes) must all stay
+    /// literal: the equality check decides inside the bucket, never the
+    /// key alone.
+    #[tokio::test]
+    async fn b3_3_2_many_distinct_sets_no_false_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        let n = 50;
+        let mut names = Vec::new();
+        let mut sets = vec![None];
+        for i in 0..n {
+            let name = format!("f{i:02}");
+            std::fs::write(dir.path().join("d").join(&name), b"x\n").unwrap();
+            names.push(name);
+            sets.push(Some(vec![XattrPair::inline(
+                "user.k",
+                format!("v{i:02}").into_bytes(),
+            )]));
+        }
+        let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        let source = synthetic_source(&dir, &refs, sets);
+        let (opts, inc) = options_from_capture("p10-up");
+        let (res, outbound) = drive_with_source(
+            "p10-up",
+            source,
+            inc,
+            opts,
+            vec![mux_frame(&encode_gen_events(&simple_gen_events(n)))],
+        )
+        .await;
+        res.expect("synthetic upload must succeed");
+        let raw = outbound.lock().unwrap().clone();
+        let blobs = outbound_dir_xattr_blobs(&raw, "p10-up");
+        assert_eq!(blobs.len(), n);
+        for (i, b) in blobs.iter().enumerate() {
+            assert!(
+                matches!(b, Some(XattrWireEntry::Literal(p)) if p.len() == 1 && p[0].datum.bytes() == Some(format!("v{i:02}").as_bytes())),
+                "file {i} must stay literal, got {b:?}"
+            );
         }
     }
 
@@ -5457,6 +5590,7 @@ mod b3_3_upload_replay {
             gid_names: IdNameList::default(),
             xattrs: None,
             reread_xattr: read_user_xattr_value,
+            read_xattrs: read_user_xattrs_checked,
         };
         let (opts, inc) = options_from_capture("p10-up");
         let gen_app = up_generator_app("p10-up");

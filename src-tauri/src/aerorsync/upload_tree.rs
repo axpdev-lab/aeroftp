@@ -66,7 +66,9 @@ use crate::aerorsync::real_wire::{
 use crate::aerorsync::transport::RawRemoteShellTransport;
 use crate::aerorsync::tree_driver::{flist_entry_cmp, tree_entry_local_path, TreeListLimits};
 use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, SessionRole};
-use crate::aerorsync::xattr_fs::{read_user_xattr_value, read_user_xattrs};
+use crate::aerorsync::xattr_fs::{
+    read_user_xattrs, read_user_xattrs_checked, read_user_xattr_value,
+};
 use tokio::io::AsyncReadExt as _;
 
 /// `CF_ID0_NAMES` (compat flags bit 8): id-name lists carry a name for
@@ -142,6 +144,11 @@ pub struct TreeUploadSource {
     /// `get_xattr_data` re-read in `send_xattr_request` (xattrs.c:655-664):
     /// `None` means the re-read failed and the wire carries length 0.
     pub reread_xattr: fn(&Path, &str) -> Option<Vec<u8>>,
+    /// Read an entry's attribute set from disk when `xattrs` is `None`.
+    /// ENOTSUP/EOPNOTSUPP ("no xattr support on this filesystem",
+    /// xattrs.c:160-161) means an empty set; any other error is
+    /// fail-closed (`TreeUploadError::XattrReadFailed`).
+    pub read_xattrs: fn(&Path) -> std::io::Result<Vec<XattrPair>>,
 }
 
 impl Default for TreeUploadSource {
@@ -153,6 +160,7 @@ impl Default for TreeUploadSource {
             gid_names: IdNameList::default(),
             xattrs: None,
             reread_xattr: read_user_xattr_value,
+            read_xattrs: read_user_xattrs_checked,
         }
     }
 }
