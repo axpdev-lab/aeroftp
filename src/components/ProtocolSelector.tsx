@@ -967,6 +967,21 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
         // Preset endpoints are disabled in Advanced until unlocked
         const endpointDisabled = hasPresetEndpoint && !presetUnlocked['endpoint'];
 
+        // Path-Style URLs belongs inside the Advanced menu on every preset,
+        // not just the fixed-endpoint ones: on presets whose endpoint the user
+        // must type per account/branch (Neon, Backblaze B2 S3-compat, Oracle,
+        // Storj, MinIO, and the generic S3 tile) the checkbox used to sit bare
+        // in the main form, with no Advanced menu at all. The endpoint itself
+        // stays in the main form there: it is required, and a required field
+        // hidden under Advanced reads as a form with nothing left to fill.
+        const pathStyleOutsideAdvanced = (showEndpoint || hasAccountIdTemplate) && !endpointInAdvanced;
+        const hasS3AdvancedSection = endpointInAdvanced || pathStyleOutsideAdvanced;
+        // Region and endpoint share one row only when the endpoint is managed
+        // under Advanced; when both are main-form fields they stack full width
+        // so a long region label (Neon: "EU Central 1 (Frankfurt)") is not
+        // truncated by a half-width select.
+        const regionEndpointSideBySide = showEndpoint && !endpointInAdvanced;
+
         // Endpoint placeholder: use template pattern when available
         const endpointPlaceholder = (endpointField?.placeholder && presetText(endpointField.placeholder))
             || (providerConfig?.defaults?.endpointTemplate ? t('protocol.endpointTemplateExample', { template: providerConfig.defaults.endpointTemplate.replace(/\{(\w+)\}/g, '<$1>') }) : null)
@@ -1239,7 +1254,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
 
                 {/* Region field */}
                 {regionField && (
-                    <div className={showEndpoint ? "grid grid-cols-2 gap-3" : ""}>
+                    <div className={regionEndpointSideBySide ? "space-y-3" : (showEndpoint ? "grid grid-cols-2 gap-3" : "")}>
                         <div>
                             <label className="block text-sm font-medium mb-1.5">
                                 {regionField.label || t('protocol.region')}
@@ -1342,16 +1357,6 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                     </div>
                 )}
 
-                {/* Path style: only visible when endpoint is NOT preset */}
-                {(showEndpoint || hasAccountIdTemplate) && !endpointInAdvanced && (
-                    <Checkbox
-                        checked={options.pathStyle ?? providerConfig?.defaults?.pathStyle ?? false}
-                        onChange={(v) => onChange({ ...options, pathStyle: v })}
-                        disabled={disabled}
-                        label={<span className="text-sm">{t('protocol.pathStyle')}</span>}
-                    />
-                )}
-
                 {/* Cleartext endpoint consent. Shown only when the endpoint actually
                     needs it (plain HTTP, not on this machine), and NOT tucked into
                     Advanced even when the endpoint field is: a connection refused for
@@ -1365,8 +1370,11 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                     />
                 )}
 
-                {/* Advanced Options: endpoint + pathStyle for preset S3 providers */}
-                {endpointInAdvanced && (
+                {/* Advanced Options: unlock-gated endpoint for fixed-endpoint
+                    presets, plus Path-Style URLs for every preset that shows an
+                    endpoint row (it used to sit bare in the main form on the
+                    presets whose endpoint the user must type). */}
+                {hasS3AdvancedSection && (
                     <div className="pt-1">
                         <button
                             type="button"
@@ -1379,6 +1387,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                         </button>
                         {showS3Advanced && (
                             <div className="mt-2 space-y-2">
+                                {endpointInAdvanced && (
                                 <div>
                                     <label className="block text-xs font-medium mb-1 text-gray-500">
                                         {endpointField?.label || t('protocol.s3Endpoint')}
@@ -1395,6 +1404,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                         <p className="text-xs text-gray-500 mt-1">{presetText(endpointField.helpText)}</p>
                                     )}
                                 </div>
+                                )}
                                 <Checkbox
                                     checked={options.pathStyle ?? providerConfig?.defaults?.pathStyle ?? false}
                                     onChange={(v) => onChange({ ...options, pathStyle: v })}
