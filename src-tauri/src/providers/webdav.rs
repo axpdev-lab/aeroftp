@@ -8059,15 +8059,22 @@ fn upload_failure_error(status: StatusCode, reason: Option<&str>) -> ProviderErr
 /// Free.", LifetimeCloud; "the per-file quota is 50 MB"). Narrow on
 /// purpose: any other 403 keeps its mapping, and on a 413 it wins over the
 /// storage-full words, because a per-file quota is not a full account.
-/// "per-file" counts only as a size limit named as such, and not when the
-/// reason says there is none: a per-file ACL is a permission, and "no
-/// per-file limit applies" leaves the account limit as the reason.
+/// "per-file" counts only as a size limit named as such, and not where that
+/// phrase is itself denied ("no per-file limit applies"): a per-file ACL is
+/// a permission, and "no per-file limit applies" leaves the account limit
+/// as the reason.
 fn reason_says_file_too_large(reason: &str) -> bool {
     let lower = reason.to_lowercase();
+    // Each named phrase counts unless that occurrence is itself denied
+    // ("no per-file limit applies"); a "no per-file ..." elsewhere in the
+    // reason does not cancel a per-file quota stated before it.
     let per_file_size_limit = ["per-file quota", "per-file limit", "per-file size"]
         .iter()
-        .any(|phrase| lower.contains(phrase))
-        && !lower.contains("no per-file");
+        .any(|phrase| {
+            lower
+                .match_indices(phrase)
+                .any(|(at, _)| !lower[..at].ends_with("no "))
+        });
     lower.contains("too large") || lower.contains("file size limit") || per_file_size_limit
 }
 
@@ -11154,6 +11161,26 @@ exit 1
                 Some("Storage limit reached; no per-file limit applies")
             ),
             ProviderError::QuotaExceeded(_)
+        ));
+    }
+
+    #[test]
+    fn a_denial_elsewhere_does_not_cancel_a_stated_per_file_quota() {
+        let reason = "Per-file quota of 50 MB exceeded; no per-file override is available.";
+        // Shared by the PUT mapping and the Nextcloud chunk/assemble 403 checks.
+        assert!(reason_says_file_too_large(reason));
+        for status in [StatusCode::FORBIDDEN, StatusCode::PAYLOAD_TOO_LARGE] {
+            assert!(
+                matches!(
+                    upload_failure_error(status, Some(reason)),
+                    ProviderError::FileTooLarge(_)
+                ),
+                "{status}"
+            );
+        }
+        // Control: a denied phrase still does not count.
+        assert!(!reason_says_file_too_large(
+            "Storage limit reached; no per-file limit applies"
         ));
     }
 
