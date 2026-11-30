@@ -3878,7 +3878,7 @@ mod b3_3_upload_replay {
         flist_entry_cmp, tree_entry_local_path, TreeListLimits, DEFAULT_MAX_TREE_ENTRIES,
     };
     use crate::aerorsync::types::{AerorsyncError, SessionRole};
-    use crate::aerorsync::upload_tree::{TreeUploadOutcome, TreeUploadSource};
+    use crate::aerorsync::upload_tree::{build_segments, TreeUploadOutcome, TreeUploadSource};
     use async_trait::async_trait;
     use std::collections::{HashMap, VecDeque};
     use std::sync::{Arc, Mutex};
@@ -4539,28 +4539,69 @@ mod b3_3_upload_replay {
     }
 
     /// The d2/d3 witness: in p9-up-inc the wire order inside segment 'r'
-    /// is top.txt, d1, d3, d2, but the sorted ndx 5 must be r/d2 (the
-    /// generator requests ndx 5 for r/d2's data placement) and ndx 6
-    /// r/d3.
+    /// is top.txt, d1, d3, d2, but the sorted ndx 5 must be r/d2 and ndx 6
+    /// r/d3. The segment announcements must carry the dir_flist insertion
+    /// order 0,1,2,4,3: the segment of r/d2 inserts r/d2/sub as dir_ndx 4
+    /// before r/d3 (3) is visited.
     #[test]
     fn b3_3_1_wire_vs_sorted_ndx_witness() {
         let parsed = parse_upload_sender("p9-up-inc");
         let flat = flatten_entries(&parsed);
-        let map = ndx_index(&parsed, &flat);
-        assert_eq!(flat[map[&5]].path, b"r/d2", "sorted ndx 5 must be r/d2");
-        assert_eq!(flat[map[&6]].path, b"r/d3", "sorted ndx 6 must be r/d3");
-        // and the generator's TRANSFER requests hit exactly the file ndx
-        // (measured on p9-up-inc: 3, 8, 9, 11, 14; the dir/gap ndx 2, 5,
-        // 6, 7, 10, 13, 15 are requested without ITEM_TRANSFER)
-        let gen = parse_gen_events(&up_generator_app("p9-up-inc"));
-        let reqs: Vec<i32> = gen
+        let (segments, by_ndx, extra) =
+            build_segments(&flat, true, TreeListLimits::default()).unwrap();
+        assert_eq!(flat[by_ndx[&5]].path, b"r/d2", "sorted ndx 5 must be r/d2");
+        assert_eq!(flat[by_ndx[&6]].path, b"r/d3", "sorted ndx 6 must be r/d3");
+        assert_eq!(extra, 5, "S = 5 extra segments");
+        let announcements: Vec<i32> = segments[1..]
             .iter()
-            .filter_map(|e| match e {
-                GenEv::Req { ndx, iflags, .. } if iflags & 0x8000 != 0 => Some(*ndx),
-                _ => None,
-            })
+            .map(|s| s.dir_ndx.expect("segment announcement"))
             .collect();
-        assert_eq!(reqs, vec![3, 8, 9, 11, 14]);
+        assert_eq!(announcements, vec![0, 1, 2, 4, 3]);
+    }
+
+    /// dir_ndx is the dir_flist insertion position, not the rank in a
+    /// global sort of all directories (flist.c:1763-1790 appends each
+    /// segment's sorted subdirs at the tail). A synthetic tree shaped like
+    /// p9 (a subdir of d2 plus a sibling d3 scanned after d2) must
+    /// announce 0,1,2,4,3, not the global ranks 0,1,2,3,4.
+    #[test]
+    fn b3_3_1_dir_ndx_is_insertion_order_not_global_rank() {
+        fn entry(path: &[u8], mode: u32) -> FileListEntry {
+            FileListEntry {
+                flags: 0,
+                path: path.to_vec(),
+                size: if is_directory_mode(mode) { 4096 } else { 1 },
+                mtime: 0,
+                mtime_nsec: None,
+                mode,
+                uid: None,
+                uid_name: None,
+                gid: None,
+                gid_name: None,
+                checksum: Vec::new(),
+                symlink_target: None,
+                rdev: None,
+                xattrs: None,
+                acls: None,
+            }
+        }
+        // wire (scan) order: r's children are d1, d3, d2; then d2's child
+        let entries = vec![
+            entry(b"r", 0o040775),
+            entry(b"r/d1", 0o040775),
+            entry(b"r/d3", 0o040775),
+            entry(b"r/d2", 0o040775),
+            entry(b"r/d2/sub", 0o040775),
+            entry(b"r/d2/f3", 0o100644),
+        ];
+        let (segments, _by_ndx, extra) =
+            build_segments(&entries, true, TreeListLimits::default()).unwrap();
+        assert_eq!(extra, 5, "S = 5 extra segments");
+        let announcements: Vec<i32> = segments[1..]
+            .iter()
+            .map(|s| s.dir_ndx.expect("segment announcement"))
+            .collect();
+        assert_eq!(announcements, vec![0, 1, 2, 4, 3]);
     }
 
     /// Mutation harness: feed a mutated generator stream, expect a typed

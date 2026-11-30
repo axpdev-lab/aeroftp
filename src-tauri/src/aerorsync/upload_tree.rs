@@ -56,8 +56,8 @@ use crate::aerorsync::native_driver::{
 use crate::aerorsync::real_wire::{
     decode_item_flags, decode_ndx, decode_sum_head, encode_file_list_entry,
     encode_file_list_terminator, encode_id_list, encode_item_flags, encode_ndx, encode_sum_head,
-    is_directory_mode, is_regular_mode, FileListCodecState, FileListEntry, IdNameList,
-    RealWireError, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
+    is_directory_mode, is_regular_mode, FileListCodecState, FileListDecodeOptions, FileListEntry,
+    IdNameList, RealWireError, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
 };
 use crate::aerorsync::transport::RawRemoteShellTransport;
 use crate::aerorsync::tree_driver::{flist_entry_cmp, tree_entry_local_path, TreeListLimits};
@@ -84,6 +84,13 @@ const SUPPORTED_IFLAGS: u16 = ITEM_TRANSFER | ITEM_IS_NEW | ITEM_LOCAL_CHANGE;
 /// `TERMINAL_GENERATOR`); sender.c:246/:254 echo per phase boundary and
 /// sender.c:460 writes the final one.
 const SENDER_DONE_EXTRA: i32 = 4;
+
+/// `MIN_FILECNT_LOOKAHEAD` (rsync.h:150): with incremental recursion the
+/// sender keeps sending extra file-list segments while
+/// `file_total - file_old_total < MIN_FILECNT_LOOKAHEAD`
+/// (send_extra_file_list, flist.c:2104), called at the top of every
+/// send_files iteration and after each item (sender.c:225/:261).
+const MIN_FILECNT_LOOKAHEAD: i64 = 1000;
 
 /// `CHUNK_SIZE` (rsync.h:157): literal data goes out in tokens of at
 /// most 32 KiB (`simple_send_token`, token.c:306-318), so a big file is
@@ -232,16 +239,16 @@ impl From<TreeUploadError> for AerorsyncError {
 }
 
 /// One outgoing file-list segment.
-struct UploadSegment {
+pub(super) struct UploadSegment {
     /// Wire ndx of the segment's first entry.
-    ndx_start: i32,
-    /// Sorted `dir_flist` index the announcement marker carries
+    pub(super) ndx_start: i32,
+    /// `dir_flist` insertion index the announcement marker carries
     /// (`NDX_FLIST_OFFSET - dir_ndx`); `None` for the initial list.
-    dir_ndx: Option<i32>,
+    pub(super) dir_ndx: Option<i32>,
     /// Entry indices in wire (scan) order.
-    wire: Vec<usize>,
+    pub(super) wire: Vec<usize>,
     /// `(sorted ndx, entry index)` pairs.
-    sorted: Vec<(i32, usize)>,
+    pub(super) sorted: Vec<(i32, usize)>,
 }
 
 /// The parent path of a relative entry path (`r/d1/f1` -> `r/d1`).
@@ -279,7 +286,7 @@ fn make_segment(
 /// sorted-ndx lookup. Returns the segments in send order, the
 /// `ndx -> entry index` map (gaps included: a segment's gap ndx maps to
 /// its parent dir), and S, the number of extra segments.
-fn build_segments(
+pub(super) fn build_segments(
     entries: &[FileListEntry],
     inc_recurse: bool,
     limits: TreeListLimits,
@@ -295,17 +302,6 @@ fn build_segments(
     if inc_recurse && !is_directory_mode(entries[0].mode) {
         return Err(TreeUploadError::TopEntryNotDir);
     }
-    // dir_flist->sorted: every directory, sorted with the same comparator
-    // (flist.c:3403 flist_sort_and_clean over the dir list).
-    let mut dirs: Vec<usize> = (0..entries.len())
-        .filter(|&i| is_directory_mode(entries[i].mode))
-        .collect();
-    dirs.sort_by(|&a, &b| flist_entry_cmp(&entries[a], &entries[b]));
-    let dir_pos: HashMap<usize, i32> = dirs
-        .iter()
-        .enumerate()
-        .map(|(pos, &idx)| (idx, pos as i32))
-        .collect();
     // Direct children grouped by parent path once, in caller order
     // (avoids an O(n^2) rescan per directory).
     let mut children: HashMap<&[u8], Vec<usize>> = HashMap::new();
@@ -321,16 +317,19 @@ fn build_segments(
             .cloned()
             .unwrap_or_default()
     };
-    // Direct subdirs of `d` in wire (scan) order. The incremental walk
-    // visits children in scan order, not sorted order: measured on
-    // p9-up-inc the announcements go dir_ndx 0,1,2,4,3 because the wire
-    // order inside `r` is top.txt, d1, d3, d2 (the announcement carries
-    // the *sorted* dir_ndx, but the visit order is the scan order).
+    // Direct subdirs of `d`, sorted with the same comparator. rsync's
+    // add_dirs_to_tree (flist.c:1763-1790) appends each segment's sorted
+    // subdirs at the tail of dir_flist (called for the initial list at
+    // flist.c:2536 and for every received segment after its sort at
+    // flist.c:2157), so a directory's dir_ndx is its *insertion* position
+    // in dir_flist, not its rank in a global sort of all directories.
     let subdirs_of = |d: usize| -> Vec<usize> {
-        children_of(d)
+        let mut v: Vec<usize> = children_of(d)
             .into_iter()
             .filter(|&i| is_directory_mode(entries[i].mode))
-            .collect()
+            .collect();
+        v.sort_by(|&a, &b| flist_entry_cmp(&entries[a], &entries[b]));
+        v
     };
 
     let mut segments: Vec<UploadSegment> = Vec::new();
@@ -341,15 +340,27 @@ fn build_segments(
         by_ndx.extend(seg.sorted.iter().map(|(n, i)| (*n, *i)));
         segments.push(seg);
         let mut next_start = 1 + 1 + 1; // used + gap
-                                        // Depth-first over the dir tree (flist.c:2164-2184
-                                        // DIR_FIRST_CHILD/DIR_NEXT_SIBLING/DIR_PARENT): measured on
-                                        // p9-up-inc the announcements go dir_ndx 0,1,2,4,3.
+                                        // dir_flist insertion numbering: the top dir is 0; when a dir's
+                                        // segment is built, its sorted subdirs take the next free numbers,
+                                        // appended in tail order (flist.c:1763-1790, :2157, :2536).
+        let mut dir_ndx_of: HashMap<usize, i32> = HashMap::new();
+        dir_ndx_of.insert(0, 0);
+        let mut next_dir_ndx: i32 = 1;
+        // Pre-order DFS over the sorted children (flist.c:2164-2184,
+        // DIR_FIRST_CHILD/DIR_NEXT_SIBLING). Measured on p9-up-inc the
+        // announcements go dir_ndx 0,1,2,4,3: the segment of r/d2 adds
+        // r/d2/sub as dir_ndx 4 before r/d3's 3 is visited.
         let mut stack: Vec<usize> = vec![0];
         while let Some(d) = stack.pop() {
-            for &s in subdirs_of(d).iter().rev() {
+            let subs = subdirs_of(d);
+            for &s in &subs {
+                dir_ndx_of.insert(s, next_dir_ndx);
+                next_dir_ndx += 1;
+            }
+            for &s in subs.iter().rev() {
                 stack.push(s);
             }
-            let seg = make_segment(next_start, Some(dir_pos[&d]), children_of(d), entries);
+            let seg = make_segment(next_start, Some(dir_ndx_of[&d]), children_of(d), entries);
             // The gap ndx is the item ndx of the segment's directory.
             by_ndx.insert(seg.ndx_start - 1, d);
             by_ndx.extend(seg.sorted.iter().map(|(n, i)| (*n, *i)));
@@ -388,7 +399,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let (segments, by_ndx, extra) = build_segments(&source.entries, inc_recurse, limits)?;
         let s = extra as i32;
 
-        // --- file list, segment by segment ---
+        // --- file list: the initial segment goes out immediately ---
         self.phase = AerorsyncSessionPhase::FileListSending;
         let csum_len = self.negotiated_file_checksum_len()?;
         let opts = self.build_flist_options(csum_len);
@@ -407,28 +418,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         payload.extend_from_slice(&encode_file_list_terminator(&opts, 0));
         self.write_data_frame(&payload).await?;
 
-        if inc_recurse {
-            // One segment per dir, DFS over the sorted dir tree, each
-            // announced with NDX_FLIST_OFFSET - dir_ndx (flist.c:2117),
-            // then NDX_FLIST_EOF (flist.c:2172).
-            for seg in &segments[1..] {
-                let mut p = encode_ndx(
-                    NDX_FLIST_OFFSET - seg.dir_ndx.unwrap_or(0),
-                    &mut self.outbound_ndx_state,
-                );
-                for &ei in &seg.wire {
-                    p.extend_from_slice(&encode_file_list_entry(
-                        &source.entries[ei],
-                        &opts,
-                        &mut codec,
-                    ));
-                }
-                p.extend_from_slice(&encode_file_list_terminator(&opts, 0));
-                self.write_data_frame(&p).await?;
-            }
-            let eof = encode_ndx(NDX_FLIST_EOF, &mut self.outbound_ndx_state);
-            self.write_data_frame(&eof).await?;
-        } else {
+        if !inc_recurse {
             // Non-incremental: one list, then the id-name lists
             // (flist.c:2513-2514, uidlist.c:407-413).
             if opts.preserve_uid || opts.preserve_acls {
@@ -440,7 +430,31 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 self.write_data_frame(&b).await?;
             }
         }
-        self.phase = AerorsyncSessionPhase::FileListSent;
+
+        // Lookahead state for incremental recursion: extra segments are
+        // sent while file_total - file_old_total < MIN_FILECNT_LOOKAHEAD
+        // (send_extra_file_list, flist.c:2104), where file_old_total tracks
+        // the entries up to the segment the last read item belonged to
+        // (flist_for_ndx, rsync.c:395-400). Called at the top of every
+        // send_files iteration and after each read item (sender.c:225/:261).
+        let mut next_seg = 1usize;
+        let mut file_total = segments[0].wire.len() as i64;
+        let mut file_old_total = file_total;
+        let mut eof_sent = false;
+        let mut first_done = true;
+        let mut cum = Vec::with_capacity(segments.len());
+        let mut acc = 0i64;
+        for seg in &segments {
+            acc += seg.wire.len() as i64;
+            cum.push(acc);
+        }
+        let mut ndx_seg: HashMap<i32, usize> = HashMap::new();
+        for (i, seg) in segments.iter().enumerate() {
+            ndx_seg.insert(seg.ndx_start - 1, i); // the gap belongs to this segment
+            for k in 0..seg.wire.len() as i32 {
+                ndx_seg.insert(seg.ndx_start + k, i);
+            }
+        }
 
         // --- transfer loop (sender.c:197 send_files) ---
         self.phase = AerorsyncSessionPhase::DeltaSending;
@@ -450,6 +464,20 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let mut dones_sent = 0i32;
         let mut items = 0usize;
         'xfer: loop {
+            if inc_recurse {
+                self.send_pending_segments(
+                    source,
+                    &segments,
+                    &opts,
+                    &mut codec,
+                    &mut next_seg,
+                    &mut file_total,
+                    file_old_total,
+                    &mut eof_sent,
+                    MIN_FILECNT_LOOKAHEAD,
+                )
+                .await?;
+            }
             let ndx = loop {
                 self.check_cancel("tree upload ndx")?;
                 if !buffered.is_empty() {
@@ -470,6 +498,11 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 // phase echoes plus the final write at sender.c:460): echo
                 // each as it is read until S+4 are out; the (S+5)-th
                 // generator done ends the loop without an echo.
+                if first_done {
+                    // sender.c:241: the initial list leaves file_old_total
+                    first_done = false;
+                    file_old_total = file_old_total.saturating_sub(segments[0].wire.len() as i64);
+                }
                 dones_read += 1;
                 if dones_sent < s + SENDER_DONE_EXTRA {
                     let b = encode_ndx(NDX_DONE, &mut self.outbound_ndx_state);
@@ -492,6 +525,26 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 Err(e) => return Err(map_realwire_error(e, "tree upload iflags")),
             };
             buffered.drain(..c2);
+            if inc_recurse {
+                // flist_for_ndx (rsync.c:395-400): the item's segment
+                // advances file_old_total, then sender.c:261 may send more
+                // extra file-list segments before the item is answered.
+                if let Some(&si) = ndx_seg.get(&ndx) {
+                    file_old_total = cum[si];
+                }
+                self.send_pending_segments(
+                    source,
+                    &segments,
+                    &opts,
+                    &mut codec,
+                    &mut next_seg,
+                    &mut file_total,
+                    file_old_total,
+                    &mut eof_sent,
+                    MIN_FILECNT_LOOKAHEAD,
+                )
+                .await?;
+            }
             if iflags & ITEM_REPORT_XATTR != 0 {
                 return Err(TreeUploadError::XattrOobRequested { ndx }.into());
             }
@@ -587,6 +640,49 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             items_answered: items,
             ndx_done_sent: dones_sent,
         })
+    }
+
+    /// `send_extra_file_list` (flist.c:2089-2184): send pending dir
+    /// segments while `file_total - file_old_total < at_least`
+    /// (flist.c:2104), each announced with `NDX_FLIST_OFFSET - dir_ndx`
+    /// (flist.c:2117); when the dir walk is exhausted, write
+    /// `NDX_FLIST_EOF` (flist.c:2172).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_pending_segments(
+        &mut self,
+        source: &TreeUploadSource,
+        segments: &[UploadSegment],
+        opts: &FileListDecodeOptions,
+        codec: &mut FileListCodecState,
+        next_seg: &mut usize,
+        file_total: &mut i64,
+        file_old_total: i64,
+        eof_sent: &mut bool,
+        at_least: i64,
+    ) -> Result<(), AerorsyncError> {
+        while *file_total - file_old_total < at_least {
+            let Some(seg) = segments.get(*next_seg) else {
+                break;
+            };
+            let mut p = encode_ndx(
+                NDX_FLIST_OFFSET - seg.dir_ndx.unwrap_or(0),
+                &mut self.outbound_ndx_state,
+            );
+            for &ei in &seg.wire {
+                p.extend_from_slice(&encode_file_list_entry(&source.entries[ei], opts, codec));
+            }
+            p.extend_from_slice(&encode_file_list_terminator(opts, 0));
+            self.write_data_frame(&p).await?;
+            *file_total += seg.wire.len() as i64;
+            *next_seg += 1;
+            if *next_seg == segments.len() && !*eof_sent {
+                let eof = encode_ndx(NDX_FLIST_EOF, &mut self.outbound_ndx_state);
+                self.write_data_frame(&eof).await?;
+                *eof_sent = true;
+                self.phase = AerorsyncSessionPhase::FileListSent;
+            }
+        }
+        Ok(())
     }
 
     /// Pull one more mux frame into `buffered`, mapping the two non-data
