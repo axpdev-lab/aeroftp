@@ -265,21 +265,25 @@ function isPatchedCurve25519(version) {
   return major > 5 || (major === 5 && minor >= 1);
 }
 
-function checkCurve25519LockGuard() {
-  const locks = [
-    { file: 'src-tauri/Cargo.lock', documented: ['4.1.3'] },
-    { file: 'src-tauri/peer-l0/Cargo.lock', documented: ['4.1.3', '5.0.0-rc.0'] },
-  ];
+const CURVE25519_LOCKS = [
+  { file: 'src-tauri/Cargo.lock', documented: ['4.1.3'] },
+  { file: 'src-tauri/peer-l0/Cargo.lock', documented: ['4.1.3', '5.0.0-rc.0'] },
+];
 
-  for (const { file, documented } of locks) {
-    const versions = lockedVersions(read(file), 'curve25519-dalek');
-    assert(versions.length > 0, `curve25519-dalek lock guard: no curve25519-dalek entry parsed in ${file}`);
-    for (const version of versions) {
-      assert(
-        documented.includes(version) || isPatchedCurve25519(version),
-        `curve25519-dalek lock guard: ${file} locks ${version}, affected by RUSTSEC-2026-0620 (patched in >= 5.1.0) and not one of the copies documented in src-tauri/.cargo/audit.toml (${documented.join(', ')})`
-      );
-    }
+function checkCurve25519Lock(file, content, documented) {
+  const versions = lockedVersions(content, 'curve25519-dalek');
+  assert(versions.length > 0, `curve25519-dalek lock guard: no curve25519-dalek entry parsed in ${file}`);
+  for (const version of versions) {
+    assert(
+      documented.includes(version) || isPatchedCurve25519(version),
+      `curve25519-dalek lock guard: ${file} locks ${version}, affected by RUSTSEC-2026-0620 (patched in >= 5.1.0) and not one of the copies documented in src-tauri/.cargo/audit.toml (${documented.join(', ')})`
+    );
+  }
+}
+
+function checkCurve25519LockGuard() {
+  for (const { file, documented } of CURVE25519_LOCKS) {
+    checkCurve25519Lock(file, read(file), documented);
   }
 }
 
@@ -301,10 +305,14 @@ function run() {
   console.log('All security regression checks passed.');
 }
 
-try {
-  run();
-} catch (err) {
-  console.error('✖ Security regression failed');
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
+module.exports = { CURVE25519_LOCKS, checkCurve25519Lock };
+
+if (require.main === module) {
+  try {
+    run();
+  } catch (err) {
+    console.error('✖ Security regression failed');
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
 }

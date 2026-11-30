@@ -16,7 +16,7 @@
     "test:unit:watch": "vitest",
     "smoke": "node scripts/smoke.mjs",
     "typecheck": "tsc --noEmit",
-    "security:regression": "node .github/scripts/security-regression.cjs",
+    "security:regression": "node .github/scripts/security-regression.cjs && node --test .github/scripts/test-security-regression.mjs",
     "security:report": "node scripts/security-report.cjs",
     "ci:pre-push": "bash .github/scripts/pre-push-gate.sh",
     "i18n:validate": "npx tsx scripts/i18n-validate.ts",
