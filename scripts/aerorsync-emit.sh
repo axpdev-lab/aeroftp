@@ -228,12 +228,18 @@ rm -rf "$OUT"
 mkdir -p "$OUT/src/aerorsync"
 
 # 1. The module keeps its place inside the crate. Only the feature gate goes:
-#    here the crate IS the feature.
+#    here the crate IS the feature. The gate sits between two blank lines in
+#    the source, so the blank line that follows it goes too, or the emitted
+#    file carries a doubled blank line and rustfmt refuses it. awk because the
+#    job runs on BSD sed and Git Bash too.
 for f in "$SRC"/*.rs; do
-    sed -e '/^#!\[cfg(feature = "aerorsync")\]$/d' \
-        -e 's/#\[cfg(feature = "aerorsync")\]//g' \
+    awk '
+        /^#!\[cfg\(feature = "aerorsync"\)\]$/ { after_gate = 1; next }
+        after_gate && /^$/ { after_gate = 0; next }
+        { after_gate = 0; print }
+    ' "$f" | sed -e 's/#\[cfg(feature = "aerorsync")\]//g' \
         -e 's/cfg(all(test, feature = "aerorsync"))/cfg(test)/g' \
-        "$f" > "$OUT/src/aerorsync/$(basename "$f")"
+        > "$OUT/src/aerorsync/$(basename "$f")"
 done
 
 # The neutral SSH client policy is shared with the application, not imported
