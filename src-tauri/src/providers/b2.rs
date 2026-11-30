@@ -7200,6 +7200,21 @@ mod tests {
                 }),
             )
             .route(
+                "/test-bucket/d/broken-range.pdf",
+                axum::routing::get(|| async {
+                    // The same break under a 206 of the first byte.
+                    let cut = futures_util::stream::once(async {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        Err::<&'static str, _>(std::io::Error::other("connection cut"))
+                    });
+                    (
+                        axum::http::StatusCode::PARTIAL_CONTENT,
+                        [(axum::http::header::CONTENT_RANGE, "bytes 0-0/9")],
+                        axum::body::Body::from_stream(cut),
+                    )
+                }),
+            )
+            .route(
                 "/test-bucket/d/zero.pdf",
                 axum::routing::get(|| async { (axum::http::StatusCode::OK, "") }),
             )
@@ -7297,14 +7312,16 @@ mod tests {
             );
         }
         // A body that breaks off before its first byte is the connection's
-        // failure, not an answer of the endpoint.
-        let broken = provider
-            .create_share_link("/d/broken.pdf", ShareLinkOptions::default())
-            .await;
-        assert!(
-            matches!(broken, Err(ProviderError::ConnectionFailed(_))),
-            "{broken:?}"
-        );
+        // failure, not an answer of the endpoint, under a 200 or a 206.
+        for path in ["/d/broken.pdf", "/d/broken-range.pdf"] {
+            let broken = provider
+                .create_share_link(path, ShareLinkOptions::default())
+                .await;
+            assert!(
+                matches!(broken, Err(ProviderError::ConnectionFailed(_))),
+                "{path}: {broken:?}"
+            );
+        }
         provider
             .create_share_link("/d/zero.pdf", ShareLinkOptions::default())
             .await
