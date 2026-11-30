@@ -341,7 +341,7 @@ fn build_segments(
     if inc_recurse {
         // Initial segment: only the top dir, ndx_start 1.
         let seg = make_segment(1, None, vec![0], entries);
-        by_ndx.extend(seg.sorted.iter().map(|(n, &i)| (*n, i)));
+        by_ndx.extend(seg.sorted.iter().map(|(n, i)| (*n, *i)));
         segments.push(seg);
         let mut next_start = 1 + 1 + 1; // used + gap
                                         // Depth-first over the dir tree (flist.c:2164-2184
@@ -355,14 +355,14 @@ fn build_segments(
             let seg = make_segment(next_start, Some(dir_pos[&d]), children_of(d), entries);
             // The gap ndx is the item ndx of the segment's directory.
             by_ndx.insert(seg.ndx_start - 1, d);
-            by_ndx.extend(seg.sorted.iter().map(|(n, &i)| (*n, i)));
+            by_ndx.extend(seg.sorted.iter().map(|(n, i)| (*n, *i)));
             next_start += seg.wire.len() as i32 + 1;
             segments.push(seg);
         }
     } else {
         let wire: Vec<usize> = (0..entries.len()).collect();
         let seg = make_segment(0, None, wire, entries);
-        by_ndx.extend(seg.sorted.iter().map(|(n, &i)| (*n, i)));
+        by_ndx.extend(seg.sorted.iter().map(|(n, i)| (*n, *i)));
         segments.push(seg);
     }
     let extra = segments.len() - 1;

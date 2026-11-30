@@ -4033,12 +4033,11 @@ mod b3_3_upload_replay {
         let (compat, _) = server_compat(run);
         let mut ndx_state = NdxState::default();
         let mut codec = FileListCodecState::new();
-        let mut pos = 0usize;
         let ndx_start0 = if inc { 1 } else { 0 };
         let (entries, consumed) = decode_segment_at(&app, 0, &opts, &mut codec);
         let mut next_start = ndx_start0 + entries.len() as i32 + 1;
         let mut segments = vec![(ndx_start0, entries)];
-        pos = consumed;
+        let mut pos = consumed;
         let mut uid_names = None;
         let mut gid_names = None;
         if !inc {
@@ -4449,14 +4448,13 @@ mod b3_3_upload_replay {
         // ndx 5 deliver r/d2, not the wire-position r/d3.
         let mut echoes = Vec::new();
         {
-            let mut pos = 0usize;
             let mut st = NdxState::default();
             // skip the file-list part: everything up to NDX_FLIST_EOF (inc)
             // or up to the first item ndx >= 0 after the id lists (noinc)
             let (opts, inc) = options_from_capture(run);
             let mut codec = FileListCodecState::new();
             let (_, consumed) = decode_segment_at(&app, 0, &opts, &mut codec);
-            pos = consumed;
+            let mut pos = consumed;
             if !inc {
                 let (compat, _) = server_compat(run);
                 let id0 = compat & CF_ID0_NAMES != 0;
