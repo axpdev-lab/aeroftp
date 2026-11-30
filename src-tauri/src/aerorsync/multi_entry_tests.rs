@@ -4292,7 +4292,7 @@ mod b3_3_upload_replay {
     /// Build the source root (tempdir with the capture's file contents)
     /// and the TreeUploadSource for `run`.
     fn build_source(
-        run: &str,
+        _run: &str,
         parsed: &ParsedUp,
         flat: &[FileListEntry],
     ) -> (tempfile::TempDir, TreeUploadSource) {
@@ -4549,7 +4549,9 @@ mod b3_3_upload_replay {
         let map = ndx_index(&parsed, &flat);
         assert_eq!(flat[map[&5]].path, b"r/d2", "sorted ndx 5 must be r/d2");
         assert_eq!(flat[map[&6]].path, b"r/d3", "sorted ndx 6 must be r/d3");
-        // and the generator really requests 5 before 6 for those files
+        // and the generator's TRANSFER requests hit exactly the file ndx
+        // (measured on p9-up-inc: 3, 8, 9, 11, 14; the dir/gap ndx 2, 5,
+        // 6, 7, 10, 13, 15 are requested without ITEM_TRANSFER)
         let gen = parse_gen_events(&up_generator_app("p9-up-inc"));
         let reqs: Vec<i32> = gen
             .iter()
@@ -4558,7 +4560,7 @@ mod b3_3_upload_replay {
                 _ => None,
             })
             .collect();
-        assert!(reqs.contains(&5) && reqs.contains(&6));
+        assert_eq!(reqs, vec![3, 8, 9, 11, 14]);
     }
 
     /// Mutation harness: feed a mutated generator stream, expect a typed

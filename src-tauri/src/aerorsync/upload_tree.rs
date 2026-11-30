@@ -64,11 +64,6 @@ use crate::aerorsync::tree_driver::{flist_entry_cmp, tree_entry_local_path, Tree
 use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, SessionRole};
 use tokio::io::AsyncReadExt as _;
 
-/// `CF_INC_RECURSE` (compat flags bit 0): the peer negotiated incremental
-/// recursion, so the list arrives segment by segment and the first entry
-/// of the initial segment is ndx 1 (a segment boundary always leaves a
-/// gap).
-const CF_INC_RECURSE: i32 = 1;
 /// `CF_ID0_NAMES` (compat flags bit 8): id-name lists carry a name for
 /// id 0 after the terminating zero.
 const CF_ID0_NAMES: i32 = 1 << 8;
@@ -326,14 +321,16 @@ fn build_segments(
             .cloned()
             .unwrap_or_default()
     };
-    // Direct subdirs of `d`, sorted (the dir tree's child order).
+    // Direct subdirs of `d` in wire (scan) order. The incremental walk
+    // visits children in scan order, not sorted order: measured on
+    // p9-up-inc the announcements go dir_ndx 0,1,2,4,3 because the wire
+    // order inside `r` is top.txt, d1, d3, d2 (the announcement carries
+    // the *sorted* dir_ndx, but the visit order is the scan order).
     let subdirs_of = |d: usize| -> Vec<usize> {
-        let mut v: Vec<usize> = children_of(d)
+        children_of(d)
             .into_iter()
             .filter(|&i| is_directory_mode(entries[i].mode))
-            .collect();
-        v.sort_by(|&a, &b| flist_entry_cmp(&entries[a], &entries[b]));
-        v
+            .collect()
     };
 
     let mut segments: Vec<UploadSegment> = Vec::new();
