@@ -5573,6 +5573,74 @@ mod b3_3_upload_replay {
         }
     }
 
+    /// B3.3-2 (NAS 3499): ENODATA on one name skips only that name
+    /// (the set is a snapshot taken between llistxattr and lgetxattr);
+    /// ENOTSUP/EOPNOTSUPP also skip; anything else fails the read.
+    #[test]
+    fn b3_3_2_enodata_skips_only_that_name() {
+        use crate::aerorsync::xattr_fs::{xattr_name_read_error_action, XattrNameReadAction};
+        let act = |raw: i32| xattr_name_read_error_action(&std::io::Error::from_raw_os_error(raw));
+        assert_eq!(act(libc::ENODATA), XattrNameReadAction::Skip);
+        assert_eq!(act(libc::ENOTSUP), XattrNameReadAction::Skip);
+        assert_eq!(act(libc::EOPNOTSUPP), XattrNameReadAction::Skip);
+        assert_eq!(act(libc::EIO), XattrNameReadAction::Fail);
+        assert_eq!(act(libc::EACCES), XattrNameReadAction::Fail);
+    }
+
+    /// B3.3-2 (NAS 3499): an injected read that lost one name (ENODATA
+    /// case) delivers the snapshot with the remaining attributes and the
+    /// session goes on; the wire blob carries exactly those.
+    #[tokio::test]
+    async fn b3_3_2_vanished_name_dropped_others_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d/f"), b"x\n").unwrap();
+        // the listing saw user.a and user.b, but user.b vanished before
+        // its lgetxattr (ENODATA): the snapshot keeps only user.a
+        let surviving = XattrPair::inline("user.a", b"1".to_vec());
+        let mut top = regular_entry(
+            DIR_MODE,
+            MTIME,
+            XMIT_TOP_DIR | XMIT_USER_NAME_FOLLOWS | XMIT_GROUP_NAME_FOLLOWS,
+        );
+        top.path = b"d".to_vec();
+        let mut file = regular_entry(FILE_MODE, MTIME, 0);
+        file.path = b"d/f".to_vec();
+        file.size = 2;
+        let source = TreeUploadSource {
+            root: dir.path().to_path_buf(),
+            entries: vec![top, file],
+            uid_names: IdNameList::default(),
+            gid_names: IdNameList::default(),
+            xattrs: None,
+            reread_xattr: read_user_xattr_value,
+            read_xattrs: move |p| {
+                if p.ends_with("d/f") {
+                    Ok(vec![surviving.clone()])
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+        };
+        let (opts, inc) = options_from_capture("p10-up");
+        let (res, outbound) = drive_with_source(
+            "p10-up",
+            source,
+            inc,
+            opts,
+            vec![mux_frame(&encode_gen_events(&simple_gen_events(1)))],
+        )
+        .await;
+        res.expect("a vanished name must not fail the session");
+        let raw = outbound.lock().unwrap().clone();
+        let blobs = outbound_dir_xattr_blobs(&raw, "p10-up");
+        assert!(
+            matches!(&blobs[0], Some(XattrWireEntry::Literal(p)) if p.len() == 1 && p[0].name == "user.a"),
+            "the blob carries only the surviving attribute, got {:?}",
+            blobs[0]
+        );
+    }
+
     /// B3.3-2 (NAS 3484 point 1): a failed on-disk read of the
     /// attribute sets is a typed error, never "no attributes".
     #[tokio::test]

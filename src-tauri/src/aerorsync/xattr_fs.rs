@@ -146,6 +146,26 @@ pub fn is_xattr_not_supported(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(e) if e == libc::ENOTSUP || e == libc::EOPNOTSUPP)
 }
 
+/// What to do when reading ONE name's value fails inside
+/// [`read_user_xattrs_checked`]. ENODATA means the attribute vanished
+/// between `llistxattr` and `lgetxattr` - the set is a snapshot, so only
+/// this name is skipped; ENOTSUP/EOPNOTSUPP means no xattr support, also
+/// a skip. Any other error fails the whole read (fail-closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XattrNameReadAction {
+    Skip,
+    Fail,
+}
+
+pub fn xattr_name_read_error_action(err: &std::io::Error) -> XattrNameReadAction {
+    match err.raw_os_error() {
+        Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP => {
+            XattrNameReadAction::Skip
+        }
+        _ => XattrNameReadAction::Fail,
+    }
+}
+
 /// Read `user.*` xattrs from `path`, distinguishing the error cases:
 /// ENOTSUP/EOPNOTSUPP ("filesystem without xattr support") is
 /// `Ok(vec![])`, exactly like rsync (xattrs.c:160-161); any other error
@@ -369,7 +389,9 @@ fn read_user_xattrs_unix_checked(path: &Path) -> std::io::Result<Vec<XattrPair>>
             unsafe { sys::lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
         if vlen < 0 {
             let e = std::io::Error::last_os_error();
-            if is_xattr_not_supported(&e) {
+            // ENODATA (vanished since llistxattr) and ENOTSUP skip only
+            // this name; anything else fails the whole set.
+            if xattr_name_read_error_action(&e) == XattrNameReadAction::Skip {
                 continue;
             }
             return Err(e);
@@ -385,7 +407,7 @@ fn read_user_xattrs_unix_checked(path: &Path) -> std::io::Result<Vec<XattrPair>>
         };
         if got < 0 {
             let e = std::io::Error::last_os_error();
-            if is_xattr_not_supported(&e) {
+            if xattr_name_read_error_action(&e) == XattrNameReadAction::Skip {
                 continue;
             }
             return Err(e);
