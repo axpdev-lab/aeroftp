@@ -162,8 +162,39 @@ pub fn xattr_name_read_error_action(err: &std::io::Error) -> XattrNameReadAction
         Some(e) if e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP => {
             XattrNameReadAction::Skip
         }
+        // macOS spells the vanished attribute ENOATTR (93), not ENODATA.
+        #[cfg(target_os = "macos")]
+        Some(e) if e == libc::ENOATTR => XattrNameReadAction::Skip,
         _ => XattrNameReadAction::Fail,
     }
+}
+
+/// One `lgetxattr` value read: size probe, then the read itself (the
+/// `get_xattr_data` pair, xattrs.c:190-... ). Both calls live only here
+/// so the module's production unsafe surface is counted once.
+#[cfg(unix)]
+fn lgetxattr_value(
+    c_path: &std::ffi::CString,
+    c_name: &std::ffi::CString,
+) -> std::io::Result<Vec<u8>> {
+    let vlen = unsafe { sys::lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+    if vlen < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut value = vec![0u8; vlen as usize];
+    let got = unsafe {
+        sys::lgetxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            value.as_mut_ptr() as *mut libc::c_void,
+            value.len(),
+        )
+    };
+    if got < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    value.truncate(got as usize);
+    Ok(value)
 }
 
 /// Read `user.*` xattrs from `path`, distinguishing the error cases:
@@ -216,24 +247,7 @@ fn read_user_xattr_value_unix(path: &Path, name: &str) -> Option<Vec<u8>> {
 
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let c_name = CString::new(name.as_bytes()).ok()?;
-    let vlen = unsafe { sys::lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
-    if vlen < 0 {
-        return None;
-    }
-    let mut value = vec![0u8; vlen as usize];
-    let got = unsafe {
-        sys::lgetxattr(
-            c_path.as_ptr(),
-            c_name.as_ptr(),
-            value.as_mut_ptr() as *mut libc::c_void,
-            value.len(),
-        )
-    };
-    if got < 0 {
-        return None;
-    }
-    value.truncate(got as usize);
-    Some(value)
+    lgetxattr_value(&c_path, &c_name).ok()
 }
 
 /// Thin libc wrappers: Linux and macOS disagree on xattr signatures.
@@ -385,35 +399,13 @@ fn read_user_xattrs_unix_checked(path: &Path) -> std::io::Result<Vec<XattrPair>>
         let Ok(c_name) = CString::new(name) else {
             continue;
         };
-        let vlen =
-            unsafe { sys::lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
-        if vlen < 0 {
-            let e = std::io::Error::last_os_error();
-            // ENODATA (vanished since llistxattr) and ENOTSUP skip only
-            // this name; anything else fails the whole set.
-            if xattr_name_read_error_action(&e) == XattrNameReadAction::Skip {
-                continue;
-            }
-            return Err(e);
+        // ENODATA (vanished since llistxattr) and ENOTSUP skip only
+        // this name; anything else fails the whole set.
+        match lgetxattr_value(&c_path, &c_name) {
+            Ok(value) => pairs.push(XattrPair::inline(name_str, value)),
+            Err(e) if xattr_name_read_error_action(&e) == XattrNameReadAction::Skip => continue,
+            Err(e) => return Err(e),
         }
-        let mut value = vec![0u8; vlen as usize];
-        let got = unsafe {
-            sys::lgetxattr(
-                c_path.as_ptr(),
-                c_name.as_ptr(),
-                value.as_mut_ptr() as *mut libc::c_void,
-                value.len(),
-            )
-        };
-        if got < 0 {
-            let e = std::io::Error::last_os_error();
-            if xattr_name_read_error_action(&e) == XattrNameReadAction::Skip {
-                continue;
-            }
-            return Err(e);
-        }
-        value.truncate(got as usize);
-        pairs.push(XattrPair::inline(name_str, value));
     }
     Ok(pairs)
 }

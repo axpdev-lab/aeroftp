@@ -4873,7 +4873,11 @@ mod b3_3_upload_replay {
         let iflags_0xa100 = encode_item_flags(0xa100);
         let pos = gen_app
             .windows(iflags_0xa100.len() + 2)
-            .position(|w| w.starts_with(&iflags_0xa100) && w[iflags_0xa100.len()] == 1 && w[iflags_0xa100.len() + 1] == 0)
+            .position(|w| {
+                w.starts_with(&iflags_0xa100)
+                    && w[iflags_0xa100.len()] == 1
+                    && w[iflags_0xa100.len() + 1] == 0
+            })
             .expect("p10-up: f3's OOB request 01 00 after iflags 0xa100");
         let cut = &gen_app[..pos + iflags_0xa100.len() + 1]; // keep skip=1, drop the 0
         expect_upload_err("p10-up", vec![mux_frame(cut)], "terminating 0").await;
@@ -5583,6 +5587,9 @@ mod b3_3_upload_replay {
         assert_eq!(act(libc::ENODATA), XattrNameReadAction::Skip);
         assert_eq!(act(libc::ENOTSUP), XattrNameReadAction::Skip);
         assert_eq!(act(libc::EOPNOTSUPP), XattrNameReadAction::Skip);
+        // macOS spells the vanished attribute ENOATTR (93), not ENODATA
+        #[cfg(target_os = "macos")]
+        assert_eq!(act(libc::ENOATTR), XattrNameReadAction::Skip);
         assert_eq!(act(libc::EIO), XattrNameReadAction::Fail);
         assert_eq!(act(libc::EACCES), XattrNameReadAction::Fail);
     }
