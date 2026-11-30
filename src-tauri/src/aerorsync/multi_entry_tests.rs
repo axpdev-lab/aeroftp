@@ -4313,7 +4313,7 @@ mod b3_3_upload_replay {
     /// Build the source root (tempdir with the capture's file contents)
     /// and the TreeUploadSource for `run`.
     fn build_source(
-        _run: &str,
+        run: &str,
         parsed: &ParsedUp,
         flat: &[FileListEntry],
     ) -> (tempfile::TempDir, TreeUploadSource) {
@@ -4916,6 +4916,7 @@ mod b3_3_upload_replay {
             gid_names: IdNameList::default(),
             xattrs: Some(vec![None, Some(vec![XattrPair::inline("user.long", long)])]),
             reread_xattr: |_, _| None,
+            read_xattrs: read_user_xattrs_checked,
         };
         // generator stream: gap dir ndx 2 (0x6000), file ndx 3
         // (REPORT_XATTR|IS_NEW|TRANSFER, request num 1), then S+5 = 6
@@ -5597,7 +5598,6 @@ mod b3_3_upload_replay {
         std::fs::write(dir.path().join("d/f"), b"x\n").unwrap();
         // the listing saw user.a and user.b, but user.b vanished before
         // its lgetxattr (ENODATA): the snapshot keeps only user.a
-        let surviving = XattrPair::inline("user.a", b"1".to_vec());
         let mut top = regular_entry(
             DIR_MODE,
             MTIME,
@@ -5612,15 +5612,12 @@ mod b3_3_upload_replay {
             entries: vec![top, file],
             uid_names: IdNameList::default(),
             gid_names: IdNameList::default(),
-            xattrs: None,
+            xattrs: Some(vec![
+                None,
+                Some(vec![XattrPair::inline("user.a", b"1".to_vec())]),
+            ]),
             reread_xattr: read_user_xattr_value,
-            read_xattrs: move |p| {
-                if p.ends_with("d/f") {
-                    Ok(vec![surviving.clone()])
-                } else {
-                    Ok(Vec::new())
-                }
-            },
+            read_xattrs: read_user_xattrs_checked,
         };
         let (opts, inc) = options_from_capture("p10-up");
         let (res, outbound) = drive_with_source(
