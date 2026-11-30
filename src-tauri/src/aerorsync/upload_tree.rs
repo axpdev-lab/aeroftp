@@ -67,7 +67,7 @@ use crate::aerorsync::transport::RawRemoteShellTransport;
 use crate::aerorsync::tree_driver::{flist_entry_cmp, tree_entry_local_path, TreeListLimits};
 use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, SessionRole};
 use crate::aerorsync::xattr_fs::{
-    is_xattr_not_supported, read_user_xattrs_checked, read_user_xattr_value,
+    is_xattr_not_supported, read_user_xattr_value, read_user_xattrs_checked,
 };
 use tokio::io::AsyncReadExt as _;
 
