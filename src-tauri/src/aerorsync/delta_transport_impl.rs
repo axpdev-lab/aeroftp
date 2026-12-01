@@ -2579,6 +2579,17 @@ mod tests {
             // unrelated error; the typed malformed error is the pin.
             Err(TransferError::Native { error, committed }) => {
                 assert!(!committed, "the refusal happens before any commit");
+                assert_eq!(
+                    error.kind,
+                    crate::aerorsync::types::AerorsyncErrorKind::InvalidFrame,
+                    "a malformed token is a protocol violation, not a remote refusal"
+                );
+                // A broken token stream is not something the classic
+                // path should paper over: the error reaches the user.
+                assert_eq!(
+                    crate::aerorsync::fallback_policy::classify_fallback(error, *committed),
+                    crate::aerorsync::fallback_policy::FallbackVerdict::HardError
+                );
                 assert!(
                     error.detail.contains("malformed") && !error.detail.contains("SENTINEL"),
                     "the error must name the malformed token, before the next frame: {}",

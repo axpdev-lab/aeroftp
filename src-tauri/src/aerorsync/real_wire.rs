@@ -4412,6 +4412,19 @@ impl ZstdSessionDecoder {
     }
 }
 
+/// One-shot form of [`ZstdSessionDecoder::decompress_boundaries`]: a fresh
+/// session context for this call, one output `Vec` per input payload.
+///
+/// It is the zstd twin of [`decompress_deflate_literal_stream_boundaries`].
+/// It only fits payloads that start a zstd session: the download driver
+/// keeps one [`ZstdSessionDecoder`] for the whole session instead, because
+/// stock rsync compresses every file of a session into a single frame.
+pub fn decompress_zstd_literal_stream_boundaries(
+    payloads: &[&[u8]],
+) -> Result<Vec<Vec<u8>>, RealWireError> {
+    ZstdSessionDecoder::new().decompress_boundaries(payloads)
+}
+
 fn decompress_zstd_literal_stream_boundaries_ctx(
     ctx: &mut zstd::zstd_safe::DCtx<'_>,
     payloads: &[&[u8]],

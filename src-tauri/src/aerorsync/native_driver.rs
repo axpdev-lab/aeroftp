@@ -5139,6 +5139,40 @@ mod tests {
         )
     }
 
+    /// Inbound of a single-file download whose sender answers the
+    /// requested index with `iflags = 0`: the file is named, never sent.
+    /// The answer is followed by what a real sender writes next (the
+    /// phase markers and the summary), so a driver that mistook it for a
+    /// transfer would find bytes to read instead of a dry transport.
+    fn download_inbound_answered_without_item_transfer() -> Vec<u8> {
+        use crate::aerorsync::real_wire::{encode_item_flags, encode_ndx, NdxState};
+
+        let opts = FileListDecodeOptions {
+            protocol: 31,
+            xfer_flags_as_varint: true,
+            always_checksum: true,
+            csum_len: 16,
+            preserve_uid: true,
+            preserve_gid: true,
+            previous_name: None,
+            preserve_acls: false,
+            preserve_xattrs: false,
+        };
+        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let term_bytes = encode_file_list_terminator(&opts);
+
+        let mut answer = encode_ndx(A2_2_FIRST_FILE_NDX, &mut NdxState::new());
+        answer.extend_from_slice(&encode_item_flags(0x0000));
+        answer.extend_from_slice(&[0x00; PRE_SUMMARY_NDX_DONE_COUNT_DOWNLOAD]);
+        answer.extend_from_slice(&build_summary_frame_bytes(31));
+
+        let mut inbound = canonical_server_preamble_bytes();
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &answer));
+        inbound
+    }
+
     fn make_sig_block(rolling: u32, strong_first_byte: u8, s2length: usize) -> SumBlock {
         SumBlock {
             rolling,
@@ -9783,6 +9817,11 @@ mod tests {
             "the local baseline must never be passed off as the remote file"
         );
         assert!(!d.committed());
+        assert_eq!(
+            crate::aerorsync::fallback_policy::classify_fallback(&err, d.committed()),
+            crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback,
+            "a refusal before any byte is committed leaves the classic path open"
+        );
     }
 
     /// The stock sender that cannot open the requested file writes
@@ -9839,6 +9878,57 @@ mod tests {
         );
         assert!(d.reconstructed().is_none());
         assert!(!d.committed());
+        assert_eq!(
+            crate::aerorsync::fallback_policy::classify_fallback(&err, d.committed()),
+            crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback,
+            "a refusal before any byte is committed leaves the classic path open"
+        );
+    }
+
+    /// A sender that names the file but leaves `ITEM_TRANSFER` clear is
+    /// reporting on it, not sending it (`sender.c::send_files`). On a
+    /// single-file download that is a refusal: nothing may be installed.
+    #[tokio::test]
+    async fn driver_download_delta_rejects_an_answer_without_item_transfer() {
+        let inbound = download_inbound_answered_without_item_transfer();
+        let transport = mock_transport_with_raw_inbound(inbound);
+        let adapter = MockSigAdapter::with_fixed_signatures(
+            4,
+            vec![
+                make_engine_sig(0, 0xA0, 0x01, 4),
+                make_engine_sig(1, 0xA1, 0x02, 4),
+            ],
+        );
+        let destination_data: Vec<u8> = b"BLK1BLK2".to_vec();
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+
+        let err = d
+            .drive_download_through_delta(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &destination_data,
+                &adapter,
+                &mut sink,
+            )
+            .await
+            .expect_err("an answer without ITEM_TRANSFER must fail the download");
+
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError);
+        assert!(
+            err.detail
+                .contains("index 1 answered without ITEM_TRANSFER, iflags 0x0000"),
+            "{err:?}"
+        );
+        assert!(
+            d.reconstructed().is_none(),
+            "the local baseline must never be passed off as the remote file"
+        );
+        assert!(!d.committed());
+        assert_eq!(
+            crate::aerorsync::fallback_policy::classify_fallback(&err, d.committed()),
+            crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback,
+            "a refusal before any byte is committed leaves the classic path open"
+        );
     }
 
     #[tokio::test]
@@ -11851,6 +11941,124 @@ mod tests {
         assert_send_parity(&source, head, blocks).await;
     }
 
+    /// The bulk sender takes its counts from the plan: a plan that matches
+    /// a shorter last block must count that block at its own length, as
+    /// rsync's sender does, not at `block_size`.
+    #[tokio::test]
+    async fn driver_upload_delta_counts_a_partial_last_block_at_its_length() {
+        // Destination "BLK1" + "B2" (block 4, last block 2); the source
+        // puts three fresh bytes in front of it.
+        let head = SumHead {
+            count: 2,
+            block_length: 4,
+            checksum_length: 2,
+            remainder_length: 2,
+        };
+        let blocks = vec![make_sig_block(0xA0, 0x01, 2), make_sig_block(0xA1, 0x02, 2)];
+        let source = b"NEWBLK1B2";
+        let adapter = MockSigAdapter::with_fixed_signatures(4, Vec::new()).with_upload_plan(vec![
+            EngineDeltaOp::Literal(b"NEW".to_vec()),
+            EngineDeltaOp::CopyBlock(0),
+            EngineDeltaOp::CopyBlock(1),
+        ]);
+        let transport =
+            mock_transport_with_raw_inbound(build_streaming_parity_inbound(head, blocks));
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+        d.drive_upload_through_delta(
+            RemoteCommandSpec::capture_upload("/remote/target.bin"),
+            sample_file_list_entry("target.bin"),
+            source,
+            &adapter,
+            &mut sink,
+        )
+        .await
+        .expect("bulk upload must complete");
+
+        let stats = d.session_stats();
+        assert_eq!(stats.copy_blocks, 2);
+        assert_eq!(stats.literal_bytes, 3);
+        assert_eq!(
+            stats.matched_bytes,
+            4 + 2,
+            "the matched last block counts at its own length, not at block_size"
+        );
+        assert_eq!(
+            stats.matched_bytes + stats.literal_bytes,
+            source.len() as u64
+        );
+    }
+
+    /// The streaming sender plans with the rolling producer, which only
+    /// confirms full `block_size` windows: an unchanged shorter last block
+    /// goes out as a literal. The counts must say exactly that, and still
+    /// add up to the source.
+    #[tokio::test]
+    async fn driver_upload_streaming_counts_an_unmatched_short_last_block_as_literal() {
+        use crate::aerorsync::delta_engine::compute_signatures;
+        use crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge;
+        const BLOCK_LEN: usize = 1024;
+        const LAST_LEN: usize = 512;
+        const PREFIX_LEN: usize = 300;
+
+        let destination: Vec<u8> = (0..(BLOCK_LEN + LAST_LEN) as u32)
+            .map(|i| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8)
+            .collect();
+        let table = compute_signatures(&destination, BLOCK_LEN);
+        assert_eq!(table.signatures.len(), 2);
+        let head = SumHead {
+            count: 2,
+            block_length: BLOCK_LEN as i32,
+            checksum_length: 16,
+            remainder_length: LAST_LEN as i32,
+        };
+        // Strong sums as the receiver of `canonical_server_preamble_bytes`
+        // sends them: md5 with the session seed, legacy seed order (compat
+        // 0x87 has no CF_CHKSUM_SEED_FIX). With any other digest no rolling
+        // hit confirms and the whole source is one literal.
+        let strong = BlockStrongAlgo::Md5 {
+            seed: 0xDEAD_BEEF,
+            proper_seed_order: false,
+        };
+        let blocks = table
+            .signatures
+            .iter()
+            .zip(destination.chunks(BLOCK_LEN))
+            .map(|(sig, block)| SumBlock {
+                rolling: sig.rolling,
+                strong: strong.digest(block)[..16].to_vec(),
+            })
+            .collect();
+        let mut source: Vec<u8> = (0..PREFIX_LEN as u32)
+            .map(|i| (i.wrapping_mul(0xDEAD_BEEF) >> 24) as u8)
+            .collect();
+        source.extend_from_slice(&destination);
+
+        let transport =
+            mock_transport_with_raw_inbound(build_streaming_parity_inbound(head, blocks));
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+        d.drive_upload_through_delta_streaming(
+            RemoteCommandSpec::capture_upload("/remote/target.bin"),
+            sample_file_list_entry("target.bin"),
+            std::io::Cursor::new(source.clone()),
+            source.len() as u64,
+            &CurrentDeltaSyncBridge::new(),
+            &mut sink,
+        )
+        .await
+        .expect("streaming upload must complete");
+
+        let stats = d.session_stats();
+        assert_eq!(stats.copy_blocks, 1, "only the full block is matched");
+        assert_eq!(stats.literal_bytes, (PREFIX_LEN + LAST_LEN) as u64);
+        assert_eq!(stats.matched_bytes, BLOCK_LEN as u64);
+        assert_eq!(
+            stats.matched_bytes + stats.literal_bytes,
+            source.len() as u64
+        );
+    }
+
     /// Source long enough to span multiple reads: incremental emission may
     /// introduce protocol-equivalent literal/codec/mux boundaries, so the
     /// invariant is reconstructed plaintext + whole-file trailer, not byte
@@ -12702,6 +12910,61 @@ mod tests {
         assert!(
             on_writer.is_empty(),
             "no baseline byte may reach the writer: {on_writer:?}"
+        );
+        assert!(!d.committed());
+        assert_eq!(
+            crate::aerorsync::fallback_policy::classify_fallback(&err, d.committed()),
+            crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback,
+            "a refusal before any byte is committed leaves the classic path open"
+        );
+    }
+
+    #[tokio::test]
+    async fn driver_download_streaming_rejects_an_answer_without_item_transfer() {
+        use crate::aerorsync::engine_adapter::MemoryBaseline;
+
+        let inbound = download_inbound_answered_without_item_transfer();
+        let transport = mock_transport_with_raw_inbound(inbound);
+        let adapter = MockSigAdapter::with_fixed_signatures(
+            4,
+            vec![
+                make_engine_sig(0, 0xA0, 0x01, 4),
+                make_engine_sig(1, 0xA1, 0x02, 4),
+            ],
+        );
+        let mut baseline = MemoryBaseline::new(b"BLK1BLK2".to_vec());
+        let (mut writer, captured) = MockAsyncWriter::new();
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+
+        let err = d
+            .drive_download_through_delta_streaming(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &mut baseline,
+                &mut writer,
+                &adapter,
+                &mut sink,
+            )
+            .await
+            .expect_err("an answer without ITEM_TRANSFER must fail the download");
+
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError);
+        assert!(
+            err.detail
+                .contains("index 1 answered without ITEM_TRANSFER, iflags 0x0000"),
+            "{err:?}"
+        );
+        let on_writer = captured.lock().expect("captured lock").clone();
+        assert!(
+            on_writer.is_empty(),
+            "no baseline byte may reach the writer: {on_writer:?}"
+        );
+        assert!(d.reconstructed().is_none());
+        assert!(!d.committed());
+        assert_eq!(
+            crate::aerorsync::fallback_policy::classify_fallback(&err, d.committed()),
+            crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback,
+            "a refusal before any byte is committed leaves the classic path open"
         );
     }
 
