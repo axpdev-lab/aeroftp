@@ -2656,9 +2656,12 @@ impl StorageProvider for OneDriveProvider {
             || (deadline.is_some() && expiration.is_none());
         if unstated && !reused {
             if let Some(id) = &result.id {
+                // Both settings from the one permission read: a password the
+                // answer stated is not paired with an expiry only the
+                // permission states, and a permission that contradicts the
+                // answer is the one taken.
                 if let Ok(stated) = self.link_permission_settings(&item_id, id).await {
-                    has_password = has_password.or(stated.0);
-                    expiration = expiration.or(stated.1);
+                    (has_password, expiration) = stated;
                 }
             }
         }
@@ -3858,6 +3861,14 @@ mod tests {
                             let id = reading.rsplit('/').next().unwrap_or_default();
                             axum::Json(match id {
                                 "NEW2" => serde_json::json!({"id": id, "hasPassword": true}),
+                                // Contradicts the answer's password.
+                                "NEW8" => serde_json::json!({
+                                    "id": id,
+                                    "hasPassword": false,
+                                    "expirationDateTime": (chrono::Utc::now()
+                                        + chrono::Duration::minutes(59))
+                                    .to_rfc3339()
+                                }),
                                 "NEW5" => serde_json::json!({
                                     "id": id,
                                     "expirationDateTime": (chrono::Utc::now()
@@ -3884,6 +3895,9 @@ mod tests {
                                 }
                                 // Stated only when the permission is read.
                                 Some("unstated-pw") => link("NEW2", serde_json::json!({})),
+                                // The answer states the password, the
+                                // permission read back says none.
+                                Some("contra-pw") => link("NEW8", serde_json::json!({"hasPassword": true})),
                                 // Stated neither in the answer nor read back.
                                 Some("never-stated-pw") => link("NEW6", serde_json::json!({})),
                                 // A link another client made after the
@@ -4108,6 +4122,29 @@ mod tests {
             );
         }
         assert_eq!(deleted.lock().unwrap().len(), 4);
+
+        // The permission read back is one snapshot: its "no password"
+        // stands against the answer's password, and the new link goes.
+        let err = provider
+            .create_share_link(
+                "/a.txt",
+                ShareLinkOptions {
+                    password: Some("contra-pw".into()),
+                    expires_in_secs: Some(3600),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("without the password") && err.contains("removed again"),
+            "{err}"
+        );
+        assert_eq!(
+            deleted.lock().unwrap().last().map(String::as_str),
+            Some("/v1.0/me/drive/items/A/permissions/NEW8")
+        );
     }
 
     /// A cached shortcut read again and found pointing at another target, or
