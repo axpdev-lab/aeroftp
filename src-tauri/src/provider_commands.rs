@@ -5490,8 +5490,11 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
     // handle is not available. A `hard_error` (host-key mismatch, permission
     // denied) surfaces as a transfer error without the silent classic
     // fallback: security failures must not be masked. Same contract as
-    // `sync::perform_download` in the sync_tree path.
+    // `sync::perform_download` in the sync_tree path. A fallback after the
+    // native session started may owe the classic download the remote xattrs
+    // and ACL (`fallback_metadata`), applied once the classic file exists.
     let mut delta_fallback_reason: Option<String> = None;
+    let mut delta_owed_metadata = None;
     {
         if crate::delta_sync_rsync::gui_delta_enabled() && use_delta.unwrap_or(true) {
             let local_path_buf = std::path::PathBuf::from(&local_path);
@@ -5603,6 +5606,7 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
                 }
                 // Silent fallback: result.fallback_reason populated but we continue
                 // with the classic provider path below.
+                delta_owed_metadata = result.fallback_metadata.clone();
                 delta_fallback_reason = result.fallback_reason;
             }
         }
@@ -5897,6 +5901,38 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
                 }
             }
             crate::preserve_remote_mtime(&local_path, modified.as_deref());
+            match crate::delta_sync_rsync::restore_owed_metadata(
+                delta_owed_metadata.as_ref(),
+                std::path::Path::new(&local_path),
+            ) {
+                Ok(warnings) => {
+                    for warning in warnings {
+                        warn!("{}: {}", filename, warning);
+                    }
+                }
+                Err(message) => {
+                    let error = crate::sync::IpcError::of(
+                        &crate::providers::ProviderError::TransferFailed(message),
+                    );
+                    crate::provider_commands::emit_runner_error_event(
+                        "provider_download_file",
+                        &app,
+                        crate::TransferEvent {
+                            event_type: "error".to_string(),
+                            transfer_id: transfer_id.clone(),
+                            filename: filename.clone(),
+                            direction: "download".to_string(),
+                            message: None,
+                            progress: None,
+                            path: None,
+                            delta_stats: None,
+                            fallback_reason: None,
+                        },
+                        &error,
+                    );
+                    return Err(error);
+                }
+            }
             let actual_size = tokio::fs::metadata(&local_path)
                 .await
                 .map(|m| m.len())

@@ -63,17 +63,17 @@ use crate::aerorsync::events::EventSink;
 use crate::aerorsync::real_wire::{
     compress_zstd_literal_stream, decode_file_list_entry, decode_item_flags, decode_ndx,
     decode_server_hello, decode_server_preamble, decode_server_preamble_with, decode_sum_block,
-    decode_sum_head, decode_summary_frame, decode_varint, encode_client_negotiated_strings,
-    encode_client_preamble, encode_delta_op, encode_delta_stream, encode_file_list_entry,
-    encode_file_list_terminator, encode_item_flags, encode_ndx, encode_protocol_version,
-    encode_sum_block, encode_sum_head, encode_summary_frame, encode_xattr_datum_section,
-    is_symlink_mode, resolve_xattr_datum_section, ClientPreamble, DeflateLiteralDecoder,
-    DeflateLiteralStreamEncoder, DeltaOp, DeltaStreamDecoder, DeltaStreamGrammar,
-    DeltaStreamReport, DeltaStreamState, FileListCodecState, FileListDecodeOptions,
-    FileListDecodeOutcome, FileListEntry, MuxHeader, MuxPoll, MuxStreamReader, MuxTag, NdxState,
-    PreambleCompression, RealWireError, SumBlock, SumHead, SummaryFrame, XattrWireEntry,
-    ZstdLiteralStreamEncoder, ZstdSessionDecoder, CF_VARINT_FLIST_FLAGS, DEFLATE_SYNC_FLUSH_TAIL,
-    MAX_DELTA_LITERAL_LEN, NDX_DONE, NDX_FLIST_EOF, TOKEN_END_FLAG,
+    decode_sum_head, decode_summary_frame, decode_varint, delta_end_marker,
+    encode_client_negotiated_strings, encode_client_preamble, encode_delta_op_in,
+    encode_delta_stream_in, encode_file_list_entry, encode_file_list_terminator, encode_item_flags,
+    encode_ndx, encode_protocol_version, encode_sum_block, encode_sum_head, encode_summary_frame,
+    encode_xattr_datum_section, is_symlink_mode, resolve_xattr_datum_section, ClientPreamble,
+    DeflateLiteralDecoder, DeflateLiteralStreamEncoder, DeltaOp, DeltaStreamDecoder,
+    DeltaStreamGrammar, DeltaStreamReport, DeltaStreamState, FileListCodecState,
+    FileListDecodeOptions, FileListDecodeOutcome, FileListEntry, MuxHeader, MuxPoll,
+    MuxStreamReader, MuxTag, NdxState, PreambleCompression, RealWireError, SumBlock, SumHead,
+    SummaryFrame, XattrWireEntry, ZstdLiteralStreamEncoder, ZstdSessionDecoder,
+    CF_VARINT_FLIST_FLAGS, DEFLATE_SYNC_FLUSH_TAIL, MAX_DELTA_LITERAL_LEN, NDX_DONE, NDX_FLIST_EOF,
 };
 use crate::aerorsync::remote_command::{
     always_checksum_from_args, metadata_flags_from_args, preamble_compression_from_args,
@@ -3587,7 +3587,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             ops: wire_ops,
             file_checksum,
         };
-        let delta_bytes = encode_delta_stream(&report);
+        // With `none` the stock receiver reads raw int32 tokens
+        // (`simple_recv_token`): DEFLATED_DATA records would be misread as
+        // literal lengths.
+        let delta_bytes = encode_delta_stream_in(self.delta_stream_grammar(), &report);
 
         // B.2 Step 4: the sender MUST echo back `write_ndx + write_shortint(iflags) +
         // write_sum_head` before the delta tokens, mirroring
@@ -3644,6 +3647,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         &mut self,
         ops: impl IntoIterator<Item = EngineDeltaOp>,
         encoder: &mut StreamingLiteralEncoder,
+        grammar: DeltaStreamGrammar,
         wire_state: &mut DeltaStreamState,
         payload: &mut Vec<u8>,
     ) -> Result<(), AerorsyncError> {
@@ -3665,7 +3669,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         let wire_op = DeltaOp::Literal {
                             compressed_payload: chunk.to_vec(),
                         };
-                        payload.extend_from_slice(&encode_delta_op(&wire_op, wire_state));
+                        payload
+                            .extend_from_slice(&encode_delta_op_in(grammar, &wire_op, wire_state));
                         #[cfg(test)]
                         {
                             self.capture_streaming_wire_op(&wire_op);
@@ -3679,7 +3684,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         start_token_index: idx as i32,
                         run_length: 1,
                     };
-                    payload.extend_from_slice(&encode_delta_op(&wire_op, wire_state));
+                    payload.extend_from_slice(&encode_delta_op_in(grammar, &wire_op, wire_state));
                     #[cfg(test)]
                     {
                         self.capture_streaming_wire_op(&wire_op);
@@ -3777,6 +3782,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             .unwrap_or(0);
         let mut file_hasher = self.file_checksum_kind()?.streaming_hasher();
         let mut encoder = StreamingLiteralEncoder::new(self.literal_compression())?;
+        let grammar = self.delta_stream_grammar();
         let mut wire_state = DeltaStreamState::new();
         let mut producer = (block_size != 0).then(|| {
             RollingDeltaPlanProducer::with_strong_algo(
@@ -3860,7 +3866,13 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             } else {
                 slab_ops.push(EngineDeltaOp::Literal(buf[..n].to_vec()));
             }
-            self.append_streaming_delta_ops(slab_ops, &mut encoder, &mut wire_state, &mut payload)?;
+            self.append_streaming_delta_ops(
+                slab_ops,
+                &mut encoder,
+                grammar,
+                &mut wire_state,
+                &mut payload,
+            )?;
 
             // This write before the next source read is the causal #658
             // invariant: every generation becomes unreachable before another
@@ -3889,6 +3901,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 self.append_streaming_delta_ops(
                     tail_ops,
                     &mut encoder,
+                    grammar,
                     &mut wire_state,
                     &mut payload,
                 )?;
@@ -3905,7 +3918,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             .copy_blocks
             .saturating_mul(block_size as u64);
         let file_checksum = file_hasher.finish();
-        payload.push(TOKEN_END_FLAG);
+        payload.extend_from_slice(delta_end_marker(grammar));
         payload.extend_from_slice(&file_checksum);
         self.write_slab_with_progress(&payload, sent_source_bytes, source_len, source_len)
             .await?;
@@ -4086,17 +4099,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             ));
         }
 
-        // The token grammar follows the negotiated compression: with
-        // `none` the stock sender writes raw int32 tokens
-        // (`simple_send_token`); every compressor, including the ones this
-        // client cannot decode, uses the compressed grammar, so an
-        // unsupported one still fails on its first literal with a named
-        // error instead of a misparse.
+        // The token grammar follows the negotiated compression
+        // (`delta_stream_grammar`).
         let compression = self.literal_compression();
-        let grammar = match compression {
-            LiteralCompression::None => DeltaStreamGrammar::Raw,
-            _ => DeltaStreamGrammar::Compressed,
-        };
+        let grammar = self.delta_stream_grammar();
         let mut decoder = DeltaStreamDecoder::new(grammar, file_checksum_len, sum_head_count);
         decoder.feed(seed);
         let mut literals = DeltaReceiveDecoder::new(compression);
@@ -4457,6 +4463,19 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             // entirely (pre-3.2 servers that answer with an empty list):
             // literals ride raw.
             _ => LiteralCompression::None,
+        }
+    }
+
+    /// The delta-token grammar of this session, in both directions: with
+    /// `none` the stock peer writes and reads raw int32 tokens
+    /// (`simple_send_token` / `simple_recv_token`); every compressor,
+    /// including the ones this client cannot use, takes the compressed
+    /// grammar, so an unsupported one still fails on its first literal
+    /// with a named error instead of a misparse.
+    pub(super) fn delta_stream_grammar(&self) -> DeltaStreamGrammar {
+        match self.literal_compression() {
+            LiteralCompression::None => DeltaStreamGrammar::Raw,
+            _ => DeltaStreamGrammar::Compressed,
         }
     }
 
@@ -5026,8 +5045,9 @@ mod tests {
         MockRemoteShellTransport, MockTransportConfig, OpenRawStreamBehavior,
     };
     use crate::aerorsync::real_wire::{
-        decode_client_preamble, decode_delta_stream, encode_client_preamble,
-        encode_server_preamble, reassemble_msg_data, ClientPreamble, ServerPreamble,
+        decode_client_preamble, decode_delta_stream_in, encode_client_preamble,
+        encode_delta_stream, encode_server_preamble, reassemble_msg_data, ClientPreamble,
+        ServerPreamble,
     };
 
     /// Mock adapter used by A2.2/A2.3 tests. Returns a configurable
@@ -5692,14 +5712,19 @@ mod tests {
     fn decode_upload_file_and_trailer_checksums(
         outbound: &[u8],
         checksum_len: usize,
+        grammar: DeltaStreamGrammar,
     ) -> (Vec<u8>, Vec<u8>) {
-        let (entry, report) = decode_upload_entry_and_delta_report(outbound, checksum_len);
+        let (entry, report) = decode_upload_entry_and_delta_report(outbound, checksum_len, grammar);
         (entry.checksum, report.file_checksum)
     }
 
+    /// Decode what an upload wrote: the file-list entry, then the delta
+    /// stream in `grammar`, which the session's negotiated compression
+    /// fixes (`none` is the raw grammar).
     fn decode_upload_entry_and_delta_report(
         outbound: &[u8],
         checksum_len: usize,
+        grammar: DeltaStreamGrammar,
     ) -> (FileListEntry, DeltaStreamReport) {
         let client = decode_client_preamble(outbound).expect("decode outbound client preamble");
         let app = reassemble_msg_data(&outbound[client.consumed..])
@@ -5741,8 +5766,9 @@ mod tests {
         cursor += consumed;
         let (head, consumed) = decode_sum_head(&app[cursor..]).expect("decode echoed sum head");
         cursor += consumed;
-        let (report, _) = decode_delta_stream(&app[cursor..], checksum_len, Some(head.count))
-            .expect("decode outbound delta stream");
+        let (report, _) =
+            decode_delta_stream_in(grammar, &app[cursor..], checksum_len, Some(head.count))
+                .expect("decode outbound delta stream");
         (entry, report)
     }
 
@@ -9546,8 +9572,11 @@ mod tests {
                 let bytes = guard.as_ref().expect("bulk raw stream").lock().unwrap();
                 bytes.clone()
             };
-            let (bulk_flist, bulk_trailer) =
-                decode_upload_file_and_trailer_checksums(&bulk_bytes, expected.len());
+            let (bulk_flist, bulk_trailer) = decode_upload_file_and_trailer_checksums(
+                &bulk_bytes,
+                expected.len(),
+                DeltaStreamGrammar::Raw,
+            );
             assert_eq!(bulk_flist, expected, "bulk {algorithm} file-list digest");
             assert_eq!(bulk_trailer, expected, "bulk {algorithm} trailer");
 
@@ -9572,8 +9601,11 @@ mod tests {
                 let bytes = guard.as_ref().expect("stream raw stream").lock().unwrap();
                 bytes.clone()
             };
-            let (stream_flist, stream_trailer) =
-                decode_upload_file_and_trailer_checksums(&stream_bytes, expected.len());
+            let (stream_flist, stream_trailer) = decode_upload_file_and_trailer_checksums(
+                &stream_bytes,
+                expected.len(),
+                DeltaStreamGrammar::Raw,
+            );
             assert_eq!(
                 stream_flist, expected,
                 "streaming {algorithm} file-list digest"
@@ -9683,6 +9715,132 @@ mod tests {
             recovered, payload,
             "concatenated chunk decompression must recover the original literal"
         );
+    }
+
+    /// When `none` wins, the stock receiver reads raw int32 tokens
+    /// (`simple_recv_token`, `token.c:290-302`). Before the fix both upload
+    /// paths framed literals as DEFLATED_DATA records and ended with
+    /// END_FLAG, which that receiver misreads as literal lengths. The bulk
+    /// path carries copies in both orders around a literal longer than one
+    /// raw chunk; the streaming path a whole-file literal longer than one
+    /// raw chunk. Both must decode with the raw grammar, byte for byte.
+    #[tokio::test]
+    async fn driver_upload_writes_the_raw_grammar_when_none_wins() {
+        use crate::aerorsync::engine_adapter::EngineDeltaOp as Op;
+
+        let profile = PreambleProfile {
+            checksum_algos: "md5".to_string(),
+            compression_algos: "none".to_string(),
+        };
+        let literal: Vec<u8> = (0..40_000u32)
+            .map(|i| (i.wrapping_mul(31) >> 3) as u8)
+            .collect();
+        let source = b"source bytes whose md5 is the trailer".to_vec();
+
+        // Bulk path, canned plan: copy, literal, copy.
+        let head = SumHead {
+            count: 2,
+            block_length: 1024,
+            checksum_length: 2,
+            remainder_length: 0,
+        };
+        let blocks = vec![
+            make_sig_block(0x1111_1111, 0xAA, 2),
+            make_sig_block(0x2222_2222, 0xBB, 2),
+        ];
+        let sig_payload = build_sig_phase_payload(1, 0x8002, &head, &blocks);
+        let mut inbound = canonical_server_preamble_bytes();
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &sig_payload));
+        let transport = mock_transport_with_raw_inbound(inbound);
+        let outbound = transport.last_raw_outbound.clone();
+        let adapter = MockSigAdapter::default().with_upload_plan(vec![
+            Op::CopyBlock(1),
+            Op::Literal(literal.clone()),
+            Op::CopyBlock(0),
+        ]);
+        let mut d = make_driver(transport).with_preamble_profile(profile.clone());
+        let _ = d
+            .drive_upload(
+                RemoteCommandSpec::capture_upload("/remote/target.bin"),
+                sample_file_list_entry("target.bin"),
+                &source,
+                &adapter,
+                &mut CollectingSink::default(),
+            )
+            .await;
+        assert_eq!(d.negotiated_compression_algo(), Some("none"));
+        let bytes = {
+            let guard = outbound.lock().unwrap();
+            let bytes = guard.as_ref().expect("bulk raw stream").lock().unwrap();
+            bytes.clone()
+        };
+        let (_, report) = decode_upload_entry_and_delta_report(&bytes, 16, DeltaStreamGrammar::Raw);
+        let mut copies = Vec::new();
+        let mut literal_bytes = Vec::new();
+        for op in &report.ops {
+            match op {
+                DeltaOp::CopyRun {
+                    start_token_index,
+                    run_length,
+                } => {
+                    assert!(literal_bytes.is_empty() || literal_bytes.len() == literal.len());
+                    copies.push((*start_token_index, *run_length));
+                }
+                DeltaOp::Literal { compressed_payload } => {
+                    assert_eq!(copies.len(), 1, "the literal sits between the two copies");
+                    literal_bytes.extend_from_slice(compressed_payload);
+                }
+            }
+        }
+        assert_eq!(copies, vec![(1, 1), (0, 1)]);
+        assert_eq!(literal_bytes, literal, "raw literal bytes, uncompressed");
+        assert_eq!(report.file_checksum, FileChecksumKind::Md5.digest(&source));
+
+        // Streaming path, whole-file literal (no baseline).
+        let empty = SumHead {
+            count: 0,
+            block_length: 0,
+            checksum_length: 0,
+            remainder_length: 0,
+        };
+        let mut inbound = canonical_server_preamble_bytes();
+        inbound.extend_from_slice(&mux_frame(
+            MuxTag::Data,
+            &build_sig_phase_payload(1, 0x8002, &empty, &[]),
+        ));
+        let transport = mock_transport_with_raw_inbound(inbound);
+        let outbound = transport.last_raw_outbound.clone();
+        let mut d = make_driver(transport).with_preamble_profile(profile);
+        d.drive_upload_through_delta_streaming(
+            RemoteCommandSpec::capture_upload("/remote/target.bin"),
+            sample_file_list_entry("target.bin"),
+            std::io::Cursor::new(literal.clone()),
+            literal.len() as u64,
+            &CurrentDeltaSyncBridge::new(),
+            &mut CollectingSink::default(),
+        )
+        .await
+        .expect("streaming upload with none");
+        let bytes = {
+            let guard = outbound.lock().unwrap();
+            let bytes = guard
+                .as_ref()
+                .expect("streaming raw stream")
+                .lock()
+                .unwrap();
+            bytes.clone()
+        };
+        let (_, report) = decode_upload_entry_and_delta_report(&bytes, 16, DeltaStreamGrammar::Raw);
+        let streamed: Vec<u8> = report
+            .ops
+            .iter()
+            .flat_map(|op| match op {
+                DeltaOp::Literal { compressed_payload } => compressed_payload.clone(),
+                DeltaOp::CopyRun { .. } => panic!("no baseline, no copy: {op:?}"),
+            })
+            .collect();
+        assert_eq!(streamed, literal, "streaming raw literal bytes");
+        assert_eq!(report.file_checksum, FileChecksumKind::Md5.digest(&literal));
     }
 
     #[tokio::test]
@@ -12067,7 +12225,8 @@ mod tests {
                 .clone();
             bytes
         };
-        let (_, report) = decode_upload_entry_and_delta_report(&outbound, 16);
+        let (_, report) =
+            decode_upload_entry_and_delta_report(&outbound, 16, DeltaStreamGrammar::Compressed);
         assert!(
             report
                 .ops
@@ -12168,7 +12327,8 @@ mod tests {
                 .clone();
             bytes
         };
-        let (_, report) = decode_upload_entry_and_delta_report(&outbound, 16);
+        let (_, report) =
+            decode_upload_entry_and_delta_report(&outbound, 16, DeltaStreamGrammar::Compressed);
         let compressed: Vec<&[u8]> = report
             .ops
             .iter()

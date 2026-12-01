@@ -33,7 +33,7 @@ use crate::rsync_over_ssh::{RsyncCapability, RsyncError, RsyncStats};
 use regex::Regex;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 #[cfg(test)]
 use tokio::sync::Mutex as TokioMutex;
@@ -129,6 +129,10 @@ pub struct DeltaSyncResult {
     /// transparently retry via the classic-SFTP path. Mutually exclusive with
     /// `fallback_reason`.
     pub hard_error: Option<String>,
+    /// With `fallback_reason` on a download: the metadata the classic
+    /// download that takes over owes the file it writes. The caller applies
+    /// it with [`restore_owed_metadata`] once that file exists.
+    pub fallback_metadata: Option<Arc<dyn crate::delta_transport::ClassicFallbackMetadata>>,
 }
 
 /// Verdict returned by the preventive eligibility gate.
@@ -154,6 +158,7 @@ impl DeltaSyncResult {
             stats: Some(stats),
             fallback_reason: None,
             hard_error: None,
+            fallback_metadata: None,
         }
     }
 
@@ -163,6 +168,7 @@ impl DeltaSyncResult {
             stats: None,
             fallback_reason: Some(reason.into()),
             hard_error: None,
+            fallback_metadata: None,
         }
     }
 
@@ -172,7 +178,52 @@ impl DeltaSyncResult {
             stats: None,
             fallback_reason: None,
             hard_error: Some(reason.into()),
+            fallback_metadata: None,
         }
+    }
+}
+
+/// Hand a classic fallback the metadata the failed delta download owes the
+/// file it writes ([`crate::delta_transport::ClassicFallbackMetadata`]).
+///
+/// Only a fallback carries it: a used delta landed the metadata itself, and a
+/// hard error runs no classic download. When the metadata is not known and
+/// the session must not lose it (`fail_on_metadata_loss`), the classic
+/// download could only lose it, so the fallback becomes a hard error before
+/// anything is written.
+fn attach_owed_metadata(
+    result: DeltaSyncResult,
+    owed: Option<Arc<dyn crate::delta_transport::ClassicFallbackMetadata>>,
+) -> DeltaSyncResult {
+    let Some(owed) = owed else {
+        return result;
+    };
+    let Some(reason) = result.fallback_reason.as_deref() else {
+        return result;
+    };
+    if owed.is_incomplete() && owed.fail_on_metadata_loss() {
+        return DeltaSyncResult::hard_error(format!(
+            "{reason}; a classic download cannot keep the remote extended attributes or ACL, and losing them is refused"
+        ));
+    }
+    DeltaSyncResult {
+        fallback_metadata: Some(owed),
+        ..result
+    }
+}
+
+/// Apply, to the file a classic download just wrote at `local_path`, the
+/// metadata a delta download that fell back owed it
+/// ([`DeltaSyncResult::fallback_metadata`]). Nothing owed is a no-op. `Ok`
+/// carries the warnings of a soft loss; `Err` a refusal, which the caller
+/// reports as a failed transfer, as the native commit would have.
+pub fn restore_owed_metadata(
+    owed: Option<&Arc<dyn crate::delta_transport::ClassicFallbackMetadata>>,
+    local_path: &Path,
+) -> Result<Vec<String>, String> {
+    match owed {
+        Some(owed) => owed.restore_onto(local_path),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -426,6 +477,7 @@ pub async fn transfer_with_delta(
         )));
     }
 
+    let mut owed_metadata = None;
     // Step 3: run the transfer through the trait. The optional progress sink
     // is moved into whichever direction runs (mutually exclusive); transports
     // that cannot report progress ignore it via the trait default.
@@ -436,13 +488,15 @@ pub async fn transfer_with_delta(
                 .await
         }
         SyncDirection::Download => {
-            transport
-                .download_with_progress(remote_path, local_path, progress)
-                .await
+            let (outcome, owed) = transport
+                .download_observed(remote_path, local_path, progress)
+                .await;
+            owed_metadata = owed;
+            outcome
         }
     };
 
-    match outcome {
+    let result = match outcome {
         Ok(stats) => {
             tracing::info!(
                 "delta sync {:?} ok: transport={}, remote_version={}, sent={}B, received={}B, speedup={:.2}x, duration={}ms",
@@ -488,7 +542,8 @@ pub async fn transfer_with_delta(
                 e
             ))))
         }
-    }
+    };
+    result.map(|result| attach_owed_metadata(result, owed_metadata))
 }
 
 /// Post-downcast delta lifecycle, decoupled from [`try_delta_transfer`] so
@@ -966,12 +1021,12 @@ pub async fn try_delta_transfer_with_batch(
     local_path: &Path,
     remote_path: &str,
 ) -> DeltaSyncResult {
-    let outcome = match direction {
-        SyncDirection::Upload => batch.upload(local_path, remote_path).await,
-        SyncDirection::Download => batch.download(remote_path, local_path).await,
+    let (outcome, owed_metadata) = match direction {
+        SyncDirection::Upload => (batch.upload(local_path, remote_path).await, None),
+        SyncDirection::Download => batch.download_observed(remote_path, local_path).await,
     };
 
-    match outcome {
+    let result = match outcome {
         Ok(stats) => {
             tracing::info!(
                 "delta batch {:?} ok: sent={}B, received={}B, speedup={:.2}x, duration={}ms",
@@ -991,7 +1046,8 @@ pub async fn try_delta_transfer_with_batch(
             tracing::warn!("delta batch {:?} failed: {e}", direction);
             DeltaSyncResult::fallback(sanitize_rsync_message(&format!("batch delta failed: {e}")))
         }
-    }
+    };
+    attach_owed_metadata(result, owed_metadata)
 }
 
 /// Clear the probe cache. Called on disconnect or explicit user action.
@@ -1008,6 +1064,65 @@ pub async fn invalidate_session_cache(session_key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct Owed {
+        incomplete: bool,
+        strict: bool,
+    }
+
+    impl crate::delta_transport::ClassicFallbackMetadata for Owed {
+        fn is_incomplete(&self) -> bool {
+            self.incomplete
+        }
+        fn fail_on_metadata_loss(&self) -> bool {
+            self.strict
+        }
+        fn restore_onto(&self, path: &Path) -> Result<Vec<String>, String> {
+            Ok(vec![format!("restored {}", path.display())])
+        }
+    }
+
+    fn owed(
+        incomplete: bool,
+        strict: bool,
+    ) -> Arc<dyn crate::delta_transport::ClassicFallbackMetadata> {
+        Arc::new(Owed { incomplete, strict })
+    }
+
+    /// Codex L2 3528: only a fallback carries the metadata a classic download
+    /// owes; a known record rides along, an unknown one under
+    /// `fail_on_metadata_loss` refuses the classic download before it writes.
+    #[test]
+    fn owed_metadata_rides_only_on_a_fallback() {
+        let carried =
+            attach_owed_metadata(DeltaSyncResult::fallback("drop"), Some(owed(false, true)));
+        assert!(carried.fallback_metadata.is_some());
+        assert_eq!(carried.fallback_reason.as_deref(), Some("drop"));
+        let lenient =
+            attach_owed_metadata(DeltaSyncResult::fallback("drop"), Some(owed(true, false)));
+        assert!(lenient.fallback_metadata.is_some() && lenient.hard_error.is_none());
+        let refused =
+            attach_owed_metadata(DeltaSyncResult::fallback("drop"), Some(owed(true, true)));
+        assert!(refused.fallback_reason.is_none() && refused.fallback_metadata.is_none());
+        assert!(refused
+            .hard_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("drop;")));
+        let hard =
+            attach_owed_metadata(DeltaSyncResult::hard_error("pin"), Some(owed(false, false)));
+        assert!(hard.fallback_metadata.is_none());
+        assert_eq!(hard.hard_error.as_deref(), Some("pin"));
+        let untouched = attach_owed_metadata(DeltaSyncResult::fallback("drop"), None);
+        assert!(untouched.fallback_metadata.is_none());
+
+        let path = Path::new("/nowhere/file.bin");
+        assert_eq!(restore_owed_metadata(None, path), Ok(Vec::new()));
+        assert_eq!(
+            restore_owed_metadata(carried.fallback_metadata.as_ref(), path),
+            Ok(vec!["restored /nowhere/file.bin".to_string()])
+        );
+    }
 
     /// A batch login's outcome, and a probe's answer, as the test transports
     /// give them.

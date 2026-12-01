@@ -36779,7 +36779,9 @@ async fn cmd_get(
     // `None` on non-delta-eligible providers; `hard_error` aborts with
     // exit 4; `used_delta=true` short-circuits to a successful
     // delta-aware print; `fallback_reason` falls through to the classic
-    // download path.
+    // download path. A fallback after the native session started may owe
+    // the classic download the remote xattrs and ACL (`fallback_metadata`).
+    let mut owed_metadata = None;
     if delta {
         let attempt = delta_until_interrupted(
             &cancelled,
@@ -36847,6 +36849,7 @@ async fn cmd_get(
                 let _ = provider.disconnect().await;
                 return 0;
             }
+            owed_metadata = result.fallback_metadata.clone();
             if !cli.quiet {
                 if let Some(reason) = result.fallback_reason.as_deref() {
                     eprintln!("delta unavailable, falling back to classic download: {reason}");
@@ -36921,6 +36924,26 @@ async fn cmd_get(
                 local_path,
                 read_time.as_deref().or(remote_modified.as_deref()),
             );
+            match ftp_client_gui_lib::delta_sync_rsync::restore_owed_metadata(
+                owed_metadata.as_ref(),
+                Path::new(local_path),
+            ) {
+                Ok(warnings) => {
+                    if !cli.quiet {
+                        for warning in warnings {
+                            eprintln!("Warning: {warning}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Some(pb) = pb {
+                        pb.finish_and_clear();
+                    }
+                    print_error(format, &format!("Download failed: {e}"), 4);
+                    let _ = provider.disconnect().await;
+                    return 4;
+                }
+            }
             let elapsed = start.elapsed();
             let file_size = std::fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
             session_transfer_add(file_size);
@@ -60506,6 +60529,13 @@ async fn cmd_sync(
     // goes straight to the classic path below.
     #[cfg(feature = "aerorsync")]
     let mut leftover_download_jobs: Vec<(String, String, String, u64)> = download_jobs;
+    // A delta download that fell back after its session started may owe the
+    // classic stream the remote xattrs and ACL; applied once the file lands.
+    #[cfg(feature = "aerorsync")]
+    let mut owed_by_relative: HashMap<
+        String,
+        std::sync::Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata>,
+    > = HashMap::new();
     #[cfg(feature = "aerorsync")]
     if use_aerorsync_batch && !error_correction_enabled && !leftover_download_jobs.is_empty() {
         use ftp_client_gui_lib::delta_sync_rsync::{
@@ -60610,6 +60640,9 @@ async fn cmd_sync(
                             // Soft fallback (TooSmall, NoopBatch, a transport
                             // that opted out): re-queue for the classic stream
                             // below so the user still gets the file.
+                            if let Some(owed) = res.fallback_metadata.clone() {
+                                owed_by_relative.insert(rel.clone(), owed);
+                            }
                             pending.push((rel, local_path_s, remote_path, size));
                         }
                     }
@@ -60678,6 +60711,9 @@ async fn cmd_sync(
         .iter()
         .map(|(relative, local_path, _, _)| (local_path.clone(), relative.clone()))
         .collect();
+    // Relative paths the classic stream below wrote.
+    #[cfg(feature = "aerorsync")]
+    let mut classic_landed: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // PD-CLI-CONV-D: converge the sync download transfer phase on the SAME
     // shared provider executor + orchestrator `aeroftp get -r` uses
@@ -60726,6 +60762,8 @@ async fn cmd_sync(
                     downloaded += outcome.downloaded;
                     for (local_path, state) in outcome.landed {
                         if let Some(relative) = relative_of_local.get(&local_path) {
+                            #[cfg(feature = "aerorsync")]
+                            classic_landed.insert(relative.clone());
                             landed.insert(relative.clone(), state);
                         }
                     }
@@ -60807,11 +60845,47 @@ async fn cmd_sync(
             match result {
                 Ok((path, state)) => {
                     downloaded += 1;
+                    #[cfg(feature = "aerorsync")]
+                    classic_landed.insert(path.clone());
                     if let Some(state) = state {
                         landed.insert(path, state);
                     }
                 }
                 Err(err) => errors.push(err),
+            }
+        }
+    }
+
+    // The metadata a fallen-back delta download owed the file the classic
+    // stream just wrote. A refusal fails that file, as the native commit
+    // would have: it is not counted as downloaded and the sync baseline
+    // does not record it, so the next run transfers it again.
+    #[cfg(feature = "aerorsync")]
+    for (relative, owed) in &owed_by_relative {
+        if !classic_landed.contains(relative) {
+            continue;
+        }
+        let Some(local_path) = relative_of_local
+            .iter()
+            .find_map(|(local, rel)| (rel == relative).then_some(local))
+        else {
+            continue;
+        };
+        match ftp_client_gui_lib::delta_sync_rsync::restore_owed_metadata(
+            Some(owed),
+            Path::new(local_path),
+        ) {
+            Ok(warnings) => {
+                if !quiet {
+                    for warning in warnings {
+                        eprintln!("Warning: {warning}");
+                    }
+                }
+            }
+            Err(e) => {
+                landed.remove(relative);
+                downloaded = downloaded.saturating_sub(1);
+                errors.push(format!("download {relative}: {e}"));
             }
         }
     }

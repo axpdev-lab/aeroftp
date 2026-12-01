@@ -4695,6 +4695,80 @@ pub fn encode_delta_stream(report: &DeltaStreamReport) -> Vec<u8> {
     out
 }
 
+/// Encode one delta op in `grammar`.
+///
+/// `Compressed` is [`encode_delta_op`]. `Raw` is the uncompressed
+/// `simple_send_token` shape (`token.c:305-320`) a stock receiver reads
+/// whenever no compressor was negotiated: a literal goes out as int32 LE
+/// lengths of at most [`RAW_LITERAL_CHUNK`] bytes, each followed by those
+/// bytes, and every copied block as its own int32 `-(index + 1)`. An empty
+/// literal writes nothing, as `simple_send_token` does for `n == 0`.
+///
+/// Panics on a raw copy whose block index does not fit an int32 token, a
+/// caller programming error like the out-of-range literal of
+/// [`encode_delta_op`].
+pub(crate) fn encode_delta_op_in(
+    grammar: DeltaStreamGrammar,
+    op: &DeltaOp,
+    state: &mut DeltaStreamState,
+) -> Vec<u8> {
+    match grammar {
+        DeltaStreamGrammar::Compressed => encode_delta_op(op, state),
+        DeltaStreamGrammar::Raw => match op {
+            DeltaOp::Literal { compressed_payload } => {
+                let chunks = compressed_payload.len().div_ceil(RAW_LITERAL_CHUNK);
+                let mut out = Vec::with_capacity(compressed_payload.len() + 4 * chunks);
+                for chunk in compressed_payload.chunks(RAW_LITERAL_CHUNK) {
+                    out.extend_from_slice(&(chunk.len() as i32).to_le_bytes());
+                    out.extend_from_slice(chunk);
+                }
+                out
+            }
+            DeltaOp::CopyRun {
+                start_token_index,
+                run_length,
+            } => {
+                let blocks = (*run_length).max(1);
+                let mut out = Vec::with_capacity(4 * blocks as usize);
+                for offset in 0..blocks {
+                    let index = i64::from(*start_token_index) + i64::from(offset);
+                    let token = i32::try_from(-(index + 1)).unwrap_or_else(|_| {
+                        panic!("raw copy of block {index} does not fit an int32 token")
+                    });
+                    out.extend_from_slice(&token.to_le_bytes());
+                }
+                out
+            }
+        },
+    }
+}
+
+/// The record that ends a file's tokens in `grammar`: `END_FLAG` in the
+/// compressed grammar, an int32 `0` in the raw one (`send_token(f, -1, ..)`
+/// writes `-(-1 + 1)`).
+pub(crate) fn delta_end_marker(grammar: DeltaStreamGrammar) -> &'static [u8] {
+    match grammar {
+        DeltaStreamGrammar::Compressed => &[TOKEN_END_FLAG],
+        DeltaStreamGrammar::Raw => &[0, 0, 0, 0],
+    }
+}
+
+/// [`encode_delta_stream`] in `grammar`: every op, the end marker, then
+/// the raw `file_checksum` bytes.
+pub(crate) fn encode_delta_stream_in(
+    grammar: DeltaStreamGrammar,
+    report: &DeltaStreamReport,
+) -> Vec<u8> {
+    let mut state = DeltaStreamState::new();
+    let mut out = Vec::with_capacity(report.ops.len() * 4 + 4 + report.file_checksum.len());
+    for op in &report.ops {
+        out.extend_from_slice(&encode_delta_op_in(grammar, op, &mut state));
+    }
+    out.extend_from_slice(delta_end_marker(grammar));
+    out.extend_from_slice(&report.file_checksum);
+    out
+}
+
 /// Which delta-token grammar a session's download stream uses.
 ///
 /// `Compressed` is the `TOKEN_*` / `DEFLATED_DATA` tag framing emitted
@@ -4703,9 +4777,9 @@ pub fn encode_delta_stream(report: &DeltaStreamReport) -> Vec<u8> {
 /// `simple_send_token` shape: int32 LE tokens where `0` ends the file
 /// data, `> 0` is a literal of that many raw bytes and `< 0` a
 /// single-block match `-(tag + 1)` (measured on the b0c0 no-`-z`
-/// captures). The tree driver picks between them from the negotiated
-/// compression; the single-file paths always see `Compressed` because
-/// the negotiated compressor list never lands on `none` in practice.
+/// captures). Every path picks between them from the negotiated
+/// compression, in both directions: `none` is `Raw`, every compressor
+/// (supported or not) is `Compressed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeltaStreamGrammar {
     Compressed,
@@ -4982,8 +5056,22 @@ pub fn decode_delta_stream(
     checksum_len: usize,
     sum_head_count: Option<i32>,
 ) -> Result<(DeltaStreamReport, usize), RealWireError> {
-    let mut decoder =
-        DeltaStreamDecoder::new(DeltaStreamGrammar::Compressed, checksum_len, sum_head_count);
+    decode_delta_stream_in(
+        DeltaStreamGrammar::Compressed,
+        buf,
+        checksum_len,
+        sum_head_count,
+    )
+}
+
+/// [`decode_delta_stream`] in `grammar`.
+pub(crate) fn decode_delta_stream_in(
+    grammar: DeltaStreamGrammar,
+    buf: &[u8],
+    checksum_len: usize,
+    sum_head_count: Option<i32>,
+) -> Result<(DeltaStreamReport, usize), RealWireError> {
+    let mut decoder = DeltaStreamDecoder::new(grammar, checksum_len, sum_head_count);
     decoder.feed(buf);
     let mut ops: Vec<DeltaOp> = Vec::new();
     while let Some(op) = decoder.next_op()? {
@@ -11078,6 +11166,112 @@ mod tests {
         assert_eq!(bytes, vec![TOKEN_REL | 6]);
         assert_eq!(state.last_run_end(), 6);
         // Third: same relative op decoded should match symmetric position.
+    }
+
+    /// The raw grammar `simple_send_token` writes when no compressor was
+    /// negotiated (`token.c:305-320`): int32 LE literal lengths of at most
+    /// CHUNK_SIZE each followed by the bytes, one `-(index + 1)` per copied
+    /// block, and an int32 `0` before the trailer. Pinned byte for byte on
+    /// a small stream, then round-tripped through the raw decoder with a
+    /// literal that spans three chunks and a two-block run.
+    #[test]
+    fn raw_grammar_encoder_matches_simple_send_token() {
+        let report = DeltaStreamReport {
+            ops: vec![
+                DeltaOp::Literal {
+                    compressed_payload: b"abc".to_vec(),
+                },
+                DeltaOp::CopyRun {
+                    start_token_index: 0,
+                    run_length: 1,
+                },
+            ],
+            file_checksum: vec![0xEE; 2],
+        };
+        let wire = encode_delta_stream_in(DeltaStreamGrammar::Raw, &report);
+        let mut expected = 3i32.to_le_bytes().to_vec();
+        expected.extend_from_slice(b"abc");
+        expected.extend_from_slice(&(-1i32).to_le_bytes());
+        expected.extend_from_slice(&0i32.to_le_bytes());
+        expected.extend_from_slice(&[0xEE, 0xEE]);
+        assert_eq!(wire, expected);
+
+        let literal: Vec<u8> = (0..(2 * RAW_LITERAL_CHUNK + 7))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let report = DeltaStreamReport {
+            ops: vec![
+                DeltaOp::CopyRun {
+                    start_token_index: 4,
+                    run_length: 2,
+                },
+                DeltaOp::Literal {
+                    compressed_payload: literal.clone(),
+                },
+                DeltaOp::Literal {
+                    compressed_payload: Vec::new(),
+                },
+                DeltaOp::CopyRun {
+                    start_token_index: 0,
+                    run_length: 1,
+                },
+            ],
+            file_checksum: vec![0x11; 16],
+        };
+        let wire = encode_delta_stream_in(DeltaStreamGrammar::Raw, &report);
+        // Three literal records: two full chunks and the 7-byte rest.
+        assert_eq!(
+            wire.len(),
+            3 * 4 + literal.len() + 3 * 4 + 4 + 16,
+            "length records, literal, three copy tokens, end, trailer"
+        );
+        let (decoded, consumed) =
+            decode_delta_stream_in(DeltaStreamGrammar::Raw, &wire, 16, Some(6))
+                .expect("raw decode");
+        assert_eq!(consumed, wire.len());
+        assert_eq!(decoded.file_checksum, vec![0x11; 16]);
+        let mut copies = Vec::new();
+        let mut bytes = Vec::new();
+        let mut records = 0;
+        for op in &decoded.ops {
+            match op {
+                DeltaOp::CopyRun {
+                    start_token_index,
+                    run_length,
+                } => copies.push((*start_token_index, *run_length)),
+                DeltaOp::Literal { compressed_payload } => {
+                    assert!(compressed_payload.len() <= RAW_LITERAL_CHUNK);
+                    records += 1;
+                    bytes.extend_from_slice(compressed_payload);
+                }
+            }
+        }
+        assert_eq!(copies, vec![(4, 1), (5, 1), (0, 1)]);
+        assert_eq!(records, 3);
+        assert_eq!(bytes, literal);
+
+        // The compressed grammar is unchanged through the same entry
+        // point (with a literal it can carry in one record).
+        let report = DeltaStreamReport {
+            ops: vec![
+                DeltaOp::CopyRun {
+                    start_token_index: 4,
+                    run_length: 2,
+                },
+                DeltaOp::Literal {
+                    compressed_payload: vec![0x5A; 40],
+                },
+                DeltaOp::CopyRun {
+                    start_token_index: 0,
+                    run_length: 1,
+                },
+            ],
+            file_checksum: vec![0x11; 16],
+        };
+        assert_eq!(
+            encode_delta_stream_in(DeltaStreamGrammar::Compressed, &report),
+            encode_delta_stream(&report)
+        );
     }
 
     #[test]

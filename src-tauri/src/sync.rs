@@ -2742,6 +2742,11 @@ pub(crate) async fn perform_download(
     }
 
     authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
+    // A delta download that fell back after its session started may owe the
+    // classic download the remote xattrs and ACL. The single-shot attempt's
+    // record replaces the batch's unless it knows less (both describe the
+    // same remote file).
+    let mut owed_metadata = None;
     // P3-T01 W4.2: same batch-first routing as perform_upload, direction=Download.
     if matches!(transfer.requested_policy, DeltaPolicy::Delta) {
         if let Some(batch) = delta_batch.as_deref_mut() {
@@ -2782,6 +2787,7 @@ pub(crate) async fn perform_download(
                     error: format!("delta batch hard rejection: {msg}"),
                 };
             }
+            owed_metadata = result.fallback_metadata.clone();
             if let Some(reason) = result.fallback_reason {
                 tracing::info!(
                     "sync.delta: batch fallback to single-shot/classic (direction=Download, remote={remote_path}, reason={reason})",
@@ -2832,6 +2838,15 @@ pub(crate) async fn perform_download(
                 };
             }
             Some(result) => {
+                if let Some(owed) = result.fallback_metadata.clone() {
+                    let knows_less = owed.is_incomplete()
+                        && owed_metadata
+                            .as_ref()
+                            .is_some_and(|earlier| !earlier.is_incomplete());
+                    if !knows_less {
+                        owed_metadata = Some(owed);
+                    }
+                }
                 if let Some(reason) = result.fallback_reason {
                     tracing::info!(
                         "sync.delta: fallback to classic (direction=Download, remote={}, reason={})",
@@ -2852,6 +2867,14 @@ pub(crate) async fn perform_download(
                     .await
                     {
                         Ok(()) => {
+                            authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
+                            if let Err(error) = restore_sync_owed_metadata(
+                                owed_metadata.as_ref(),
+                                &local_path,
+                                &remote_path,
+                            ) {
+                                return FileOutcome::Failed { error };
+                            }
                             let ec_status = verify_repair_sync_ec_after_download(
                                 provider.as_mut(),
                                 transfer.rel,
@@ -2892,6 +2915,12 @@ pub(crate) async fn perform_download(
     .await
     {
         Ok(()) => {
+            authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
+            if let Err(error) =
+                restore_sync_owed_metadata(owed_metadata.as_ref(), &local_path, &remote_path)
+            {
+                return FileOutcome::Failed { error };
+            }
             let ec_status = verify_repair_sync_ec_after_download(
                 provider.as_mut(),
                 transfer.rel,
@@ -2913,6 +2942,23 @@ pub(crate) async fn perform_download(
             error: operation_failure("download", &e),
         },
     }
+}
+
+/// Apply, to the file a classic sync download just wrote, the metadata a
+/// delta download that fell back owed it
+/// ([`crate::delta_sync_rsync::restore_owed_metadata`]). A soft loss is
+/// logged; a refusal fails the file, as the native commit would have.
+fn restore_sync_owed_metadata(
+    owed: Option<&std::sync::Arc<dyn crate::delta_transport::ClassicFallbackMetadata>>,
+    local_path: &str,
+    remote_path: &str,
+) -> Result<(), String> {
+    let warnings = crate::delta_sync_rsync::restore_owed_metadata(owed, Path::new(local_path))
+        .map_err(|e| operation_failure("download", &e))?;
+    for warning in warnings {
+        tracing::warn!("sync.delta: {warning} (remote={remote_path})");
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
