@@ -70044,6 +70044,19 @@ fn watch_event_paths(event: &notify::Event, root: &std::path::Path) -> Vec<std::
         .collect()
 }
 
+/// The debouncer settings of `sync --watch`. notify-debouncer-full 0.8
+/// drops every access kind by default, and `watch_event_paths` forwards a
+/// close after a write: the backend keeps that one next to the core kinds.
+fn watch_debouncer_config(timeout: std::time::Duration) -> notify_debouncer_full::Config {
+    notify_debouncer_full::Config::default()
+        .with_timeout(timeout)
+        .with_notify_config(
+            notify::Config::default().with_event_kinds(
+                notify::EventKindMask::CORE | notify::EventKindMask::ACCESS_CLOSE,
+            ),
+        )
+}
+
 /// Start a filesystem watcher and return a boxed handle (dropped to stop).
 /// Filtered, debounced paths are sent on `tx`.
 fn start_watch_watcher(
@@ -70071,8 +70084,7 @@ fn start_watch_watcher(
                 config,
             )
             .map_err(|e| format!("Failed to create poll watcher: {}", e))?;
-            // PollWatcher with notify 8 doesn't need explicit watch call for config,
-            // but we do need to add the path:
+            // The poll watcher is created without a path: add the root.
             let mut w = watcher;
             notify::Watcher::watch(&mut w, watch_path, notify::RecursiveMode::Recursive)
                 .map_err(|e| format!("Failed to watch path: {}", e))?;
@@ -70080,11 +70092,15 @@ fn start_watch_watcher(
         }
         _ => {
             // native or auto: use debounced watcher
-            use notify_debouncer_full::new_debouncer;
+            use notify_debouncer_full::{new_debouncer_opt, RecommendedCache};
 
             let (dtx, drx) = std::sync::mpsc::channel();
-            let mut debouncer = new_debouncer(debounce_dur, None, dtx)
-                .map_err(|e| format!("Failed to create watcher: {}", e))?;
+            let mut debouncer = new_debouncer_opt::<_, notify::RecommendedWatcher, _>(
+                watch_debouncer_config(debounce_dur),
+                dtx,
+                RecommendedCache::new(),
+            )
+            .map_err(|e| format!("Failed to create watcher: {}", e))?;
             debouncer
                 .watch(watch_path, notify::RecursiveMode::Recursive)
                 .map_err(|e| format!("Failed to watch path: {}", e))?;
@@ -106808,6 +106824,27 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("a user's file must be forwarded");
         assert!(seen.iter().any(|p| p.ends_with("b.txt")), "{seen:?}");
+    }
+
+    /// notify-debouncer-full 0.8 drops every access kind unless asked. A file
+    /// opened for writing and closed with nothing written raises only an open
+    /// and a close after a write on inotify, as a memory-mapped write does:
+    /// the real watcher must still forward it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_close_after_a_write_reaches_the_debounced_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let file = root.join("mapped.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _watcher = start_watch_watcher(&root, "native", 100, tx).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(std::fs::OpenOptions::new().write(true).open(&file).unwrap());
+        let seen = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a close after a write must be forwarded");
+        assert!(seen.iter().any(|p| p.ends_with("mapped.bin")), "{seen:?}");
     }
 
     /// m5 (same verification): an event that asks for a rescan (an inotify
