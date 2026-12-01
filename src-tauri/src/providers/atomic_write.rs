@@ -46,15 +46,26 @@ fn record_of_part(temp: &Path) -> Option<PathBuf> {
 }
 
 /// True for a private folder a download fills before it publishes its files
-/// (Proton CLI: one per bulk and one per single file). It sits in the
-/// destination folder for the length of the transfer, and a crash can leave
-/// it behind: scans and watchers must never take it for content. Destination
-/// filename probes use the same protection for their owned private folder.
+/// (Proton CLI: one per bulk and one per single file; a classic download
+/// that owes a failed delta download its remote metadata,
+/// `delta_sync_rsync::ClassicFallbackStage`). It sits in the destination
+/// folder for the length of the transfer, and a crash can leave it behind:
+/// scans and watchers must never take it for content. Destination filename
+/// probes use the same protection for their owned private folder.
 pub fn is_download_staging_dir_name(name: &str) -> bool {
     name.starts_with(".aeroftp-proton-bulk-")
         || name.starts_with(".aeroftp-mega-bulk-")
         || name.starts_with(".aeroftp-proton-dl-")
         || name.starts_with(".aeroftp-name-probe-")
+        || name.starts_with(".aeroftp-fallback-dl-")
+}
+
+/// [`is_download_staging_dir_name`] for an entry name as a directory listing
+/// gives it. The prefixes are ASCII, so the lossy form of a name that is not
+/// UTF-8 decides the same way. Every walk that plans transfers or compares
+/// local trees skips such an entry below its root, with what it holds.
+pub fn is_download_staging_name(name: &std::ffi::OsStr) -> bool {
+    is_download_staging_dir_name(&name.to_string_lossy())
 }
 
 /// True for local download sidecars that filesystem watchers must hide.
@@ -2223,6 +2234,37 @@ impl Drop for ResumableFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every stage prefix is known from a directory listing's name, a name
+    /// that is not UTF-8 included; a name that only resembles one is not.
+    #[test]
+    fn a_stage_folder_name_is_known_from_any_listing() {
+        use std::ffi::OsStr;
+        for name in [
+            ".aeroftp-fallback-dl-Ab12",
+            ".aeroftp-proton-bulk-Ab12",
+            ".aeroftp-mega-bulk-Ab12",
+            ".aeroftp-proton-dl-Ab12",
+            ".aeroftp-name-probe-Ab12",
+        ] {
+            assert!(is_download_staging_name(OsStr::new(name)), "{name}");
+        }
+        for name in [
+            "file.bin",
+            "aeroftp-fallback-dl-Ab12",
+            ".aeroftp-fallback",
+            "a.aeroftp-fallback-dl-",
+        ] {
+            assert!(!is_download_staging_name(OsStr::new(name)), "{name}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(is_download_staging_name(OsStr::from_bytes(
+                b".aeroftp-fallback-dl-\xff"
+            )));
+        }
+    }
 
     #[test]
     fn resume_source_is_stable_across_auth_refresh_and_separates_namespaces() {

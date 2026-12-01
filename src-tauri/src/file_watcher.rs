@@ -221,12 +221,20 @@ pub fn should_exclude_path(path: &Path) -> bool {
     }
 
     // Check path components for VCS directories and download staging
+    if path.parent().is_some_and(|parent| {
+        parent.components().any(|component| {
+            crate::providers::atomic_write::is_download_staging_name(component.as_os_str())
+        })
+    }) || path
+        .file_name()
+        .is_some_and(crate::providers::atomic_write::is_download_staging_name)
+        && path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+    {
+        return true;
+    }
     for component in path.components() {
         if let Some(s) = component.as_os_str().to_str() {
             if s == ".git" || s == ".svn" || s == ".hg" || s == ".bzr" {
-                return true;
-            }
-            if crate::providers::atomic_write::is_download_staging_dir_name(s) {
                 return true;
             }
             // A vault artifact folder (repack staging, extraction and strip
