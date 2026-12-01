@@ -42,12 +42,12 @@ use crate::aerorsync::native_driver::{
     ITEM_REPORT_XATTR,
 };
 use crate::aerorsync::real_wire::{
-    decode_id_list, decode_ndx, decode_varint, encode_item_flags, encode_ndx, encode_varint,
-    is_device_mode, is_directory_mode, is_regular_mode, is_special_mode, is_symlink_mode,
-    resolve_xattr_datum_section, DeltaStreamDecoder, DeltaStreamGrammar, FileListCodecState,
-    FileListDecodeOutcome, FileListEntry, FileListStreamDecoder, IdNameList, RealWireError,
-    SumHead, XattrPair, MAX_FILE_LIST_ENTRY_BYTES, NDX_DEL_STATS, NDX_DONE, NDX_FLIST_EOF,
-    NDX_FLIST_OFFSET,
+    decode_id_list, decode_ndx, decode_varint, encode_item_flags, encode_ndx,
+    encode_xattr_request_section, is_device_mode, is_directory_mode, is_regular_mode,
+    is_special_mode, is_symlink_mode, resolve_xattr_datum_section, DeltaStreamDecoder,
+    DeltaStreamGrammar, FileListCodecState, FileListDecodeOutcome, FileListEntry,
+    FileListStreamDecoder, IdNameList, RealWireError, SumHead, XattrPair,
+    MAX_FILE_LIST_ENTRY_BYTES, NDX_DEL_STATS, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
 };
 use crate::aerorsync::session_state::{ResolvedMetadata, SessionTables};
 use crate::aerorsync::transport::RawRemoteShellTransport;
@@ -700,26 +700,6 @@ const TREE_PHASE_NDX_DONE_COUNT: usize = 4;
 /// Extra NDX_DONE echoes the sender owes on top of the dir_flist dones
 /// (sender.c:234-258): S + 3 in download, then stats, then one final one.
 const TREE_SENDER_ECHO_EXTRA: i32 = 3;
-
-/// Generator-side xattr request section (`xattrs.c::send_xattr_request`):
-/// one skip varint per over-threshold attribute (the distance from the
-/// previous one, starting from a notional -1, so the first record is
-/// always 1), then a single `varint(0)`. Sent between the iflags and the
-/// sum_head when the iflags carry `ITEM_REPORT_XATTR`; a set of small-only
-/// attributes still emits the bare terminator.
-fn encode_xattr_request_section(pairs: &[XattrPair]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut previous: isize = -1;
-    for (index, pair) in pairs.iter().enumerate() {
-        if !pair.datum.is_out_of_band() {
-            continue;
-        }
-        out.extend_from_slice(&encode_varint((index as isize - previous) as i32));
-        previous = index as isize;
-    }
-    out.extend_from_slice(&encode_varint(0));
-    out
-}
 
 fn ingest_segment(
     seg: &DirSegment,

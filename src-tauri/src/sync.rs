@@ -2854,10 +2854,15 @@ pub(crate) async fn perform_download(
                         reason
                     );
                     authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
+                    let stage = match open_sync_stage(owed_metadata.as_ref(), &local_path) {
+                        Ok(stage) => stage,
+                        Err(error) => return FileOutcome::Failed { error },
+                    };
+                    let write_path = stage_write_path(stage.as_ref(), &local_path);
                     return match sync_download_transfer(
                         provider.as_mut(),
                         &remote_path,
-                        &local_path,
+                        &write_path,
                         transfer.total,
                         download_segments,
                         transfer.local_access,
@@ -2868,12 +2873,12 @@ pub(crate) async fn perform_download(
                     {
                         Ok(()) => {
                             authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
-                            if let Err(error) = restore_sync_owed_metadata(
-                                owed_metadata.as_ref(),
-                                &local_path,
-                                &remote_path,
-                            ) {
-                                return FileOutcome::Failed { error };
+                            if let Some(stage) = stage {
+                                if let Err(error) =
+                                    commit_sync_stage(provider.as_mut(), stage, &remote_path).await
+                                {
+                                    return FileOutcome::Failed { error };
+                                }
                             }
                             let ec_status = verify_repair_sync_ec_after_download(
                                 provider.as_mut(),
@@ -2902,10 +2907,15 @@ pub(crate) async fn perform_download(
         }
     }
 
+    let stage = match open_sync_stage(owed_metadata.as_ref(), &local_path) {
+        Ok(stage) => stage,
+        Err(error) => return FileOutcome::Failed { error },
+    };
+    let write_path = stage_write_path(stage.as_ref(), &local_path);
     match sync_download_transfer(
         provider.as_mut(),
         &remote_path,
-        &local_path,
+        &write_path,
         transfer.total,
         download_segments,
         transfer.local_access,
@@ -2916,10 +2926,11 @@ pub(crate) async fn perform_download(
     {
         Ok(()) => {
             authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
-            if let Err(error) =
-                restore_sync_owed_metadata(owed_metadata.as_ref(), &local_path, &remote_path)
-            {
-                return FileOutcome::Failed { error };
+            if let Some(stage) = stage {
+                if let Err(error) = commit_sync_stage(provider.as_mut(), stage, &remote_path).await
+                {
+                    return FileOutcome::Failed { error };
+                }
             }
             let ec_status = verify_repair_sync_ec_after_download(
                 provider.as_mut(),
@@ -2944,16 +2955,41 @@ pub(crate) async fn perform_download(
     }
 }
 
-/// Apply, to the file a classic sync download just wrote, the metadata a
-/// delta download that fell back owed it
-/// ([`crate::delta_sync_rsync::restore_owed_metadata`]). A soft loss is
-/// logged; a refusal fails the file, as the native commit would have.
-fn restore_sync_owed_metadata(
+/// The stage a classic sync download writes when a fallen-back delta
+/// download owes the file its remote metadata
+/// ([`crate::delta_sync_rsync::ClassicFallbackStage`]); `Ok(None)` when
+/// nothing is owed and the download writes `local_path` directly.
+fn open_sync_stage(
     owed: Option<&std::sync::Arc<dyn crate::delta_transport::ClassicFallbackMetadata>>,
     local_path: &str,
+) -> Result<Option<crate::delta_sync_rsync::ClassicFallbackStage>, String> {
+    crate::delta_sync_rsync::ClassicFallbackStage::open(owed, Path::new(local_path))
+        .map_err(|e| operation_failure("download", &e))
+}
+
+/// Where the classic download writes: the stage, or the target itself.
+fn stage_write_path(
+    stage: Option<&crate::delta_sync_rsync::ClassicFallbackStage>,
+    local_path: &str,
+) -> String {
+    stage.map_or_else(
+        || local_path.to_string(),
+        |stage| stage.path().to_string_lossy().into_owned(),
+    )
+}
+
+/// Restore the owed metadata on the staged download, against the remote
+/// file as it is after the download, then publish it over the local file.
+/// A soft loss is logged; a refusal fails the file and keeps the old local
+/// file, as the native commit would have.
+async fn commit_sync_stage(
+    provider: &mut dyn StorageProvider,
+    stage: crate::delta_sync_rsync::ClassicFallbackStage,
     remote_path: &str,
 ) -> Result<(), String> {
-    let warnings = crate::delta_sync_rsync::restore_owed_metadata(owed, Path::new(local_path))
+    let remote_now = crate::delta_sync_rsync::remote_file_version(provider, remote_path).await;
+    let warnings = stage
+        .commit(remote_now)
         .map_err(|e| operation_failure("download", &e))?;
     for warning in warnings {
         tracing::warn!("sync.delta: {warning} (remote={remote_path})");

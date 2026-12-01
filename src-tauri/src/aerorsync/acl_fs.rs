@@ -504,17 +504,19 @@ fn forced_enotsup() -> bool {
     FORCE_ENOTSUP.with(Cell::get)
 }
 
+/// Run `f` with every [`apply_access_acl_fd`] on this thread answering as a
+/// destination without POSIX ACL support (ENOTSUP).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn with_forced_enotsup<T>(f: impl FnOnce() -> T) -> T {
+    FORCE_ENOTSUP.with(|flag| flag.set(true));
+    let result = f();
+    FORCE_ENOTSUP.with(|flag| flag.set(false));
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(target_os = "linux")]
-    fn with_forced_enotsup<T>(f: impl FnOnce() -> T) -> T {
-        FORCE_ENOTSUP.with(|flag| flag.set(true));
-        let result = f();
-        FORCE_ENOTSUP.with(|flag| flag.set(false));
-        result
-    }
 
     fn named_user(id: u32, access: u8) -> AclNamedEntry {
         AclNamedEntry {

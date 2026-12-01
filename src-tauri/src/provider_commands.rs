@@ -5612,6 +5612,46 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
         }
     }
 
+    // A fallen-back delta download that owes the file its remote metadata
+    // writes through a private stage next to the target: the metadata is
+    // restored on the staged file and only then is it published, so a
+    // refusal keeps the old file (Codex L2 3532). Everything below writes
+    // `local_path`, which is the stage while one is open; `published_path`
+    // is the file the user asked for.
+    let published_path = local_path.clone();
+    let fallback_stage = match crate::delta_sync_rsync::ClassicFallbackStage::open(
+        delta_owed_metadata.as_ref(),
+        std::path::Path::new(&local_path),
+    ) {
+        Ok(stage) => stage,
+        Err(message) => {
+            let error = crate::sync::IpcError::of(
+                &crate::providers::ProviderError::TransferFailed(message),
+            );
+            crate::provider_commands::emit_runner_error_event(
+                "provider_download_file",
+                &app,
+                crate::TransferEvent {
+                    event_type: "error".to_string(),
+                    transfer_id: transfer_id.clone(),
+                    filename: filename.clone(),
+                    direction: "download".to_string(),
+                    message: None,
+                    progress: None,
+                    path: None,
+                    delta_stats: None,
+                    fallback_reason: None,
+                },
+                &error,
+            );
+            return Err(error);
+        }
+    };
+    let local_path = match &fallback_stage {
+        Some(stage) => stage.path().to_string_lossy().into_owned(),
+        None => local_path,
+    };
+
     // Resume-aware download: if provider supports resume and a partial .aerotmp exists,
     // use resume_download to continue from where we left off. This avoids re-downloading
     // data on S3/Azure (pay-per-GB) and all other HTTP-based providers. Only a
@@ -5776,7 +5816,9 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
     // graph engine. The segmented engine and a resume offset keep their
     // legacy code: they are not the plain leaf. The shaped runner handles
     // both the single-`DownloadFile` core and the multipart fan-out shape.
-    if segmented_result.is_none() && partial_offset == 0 {
+    // A staged fallback stays here too: its commit needs this session after
+    // the bytes land, which the leaf does not hand back.
+    if segmented_result.is_none() && partial_offset == 0 && fallback_stage.is_none() {
         let provider_arc = Arc::clone(&state.provider);
         // Acquire the operation guard BEFORE releasing the mutex: this
         // closes the window where `provider_disconnect` could `.take()`
@@ -5901,10 +5943,18 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
                 }
             }
             crate::preserve_remote_mtime(&local_path, modified.as_deref());
-            match crate::delta_sync_rsync::restore_owed_metadata(
-                delta_owed_metadata.as_ref(),
-                std::path::Path::new(&local_path),
-            ) {
+            let committed = match fallback_stage {
+                Some(stage) => {
+                    let remote_now = crate::delta_sync_rsync::remote_file_version(
+                        provider.as_mut(),
+                        &remote_path,
+                    )
+                    .await;
+                    stage.commit(remote_now)
+                }
+                None => Ok(Vec::new()),
+            };
+            match committed {
                 Ok(warnings) => {
                     for warning in warnings {
                         warn!("{}: {}", filename, warning);
@@ -5933,7 +5983,7 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
                     return Err(error);
                 }
             }
-            let actual_size = tokio::fs::metadata(&local_path)
+            let actual_size = tokio::fs::metadata(&published_path)
                 .await
                 .map(|m| m.len())
                 .unwrap_or(file_size);

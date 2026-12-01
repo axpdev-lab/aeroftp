@@ -11419,6 +11419,18 @@ struct TransferOnError {
 }
 
 impl TransferOnError {
+    /// A failure of the file itself, decided locally (a stage that could not
+    /// open, metadata the file refused): the connection stays usable.
+    #[cfg(feature = "aerorsync")]
+    fn about_the_file(message: String) -> Self {
+        Self {
+            message,
+            session_lost: false,
+            retry_safe: false,
+            untouched: false,
+        }
+    }
+
     fn skipped(message: String) -> Self {
         Self {
             message,
@@ -11547,6 +11559,52 @@ async fn download_transfer_on(
     result
         .map(|()| landed)
         .map_err(|err| TransferOnError::from_provider(provider, err, &[&remote_path, &local_path]))
+}
+
+/// [`download_transfer_on`] for a file that owes the remote metadata a
+/// delta download would have kept (xattrs, ACL). The classic download
+/// writes a private stage next to `local_path`; the commit sets the metadata
+/// on that file against the remote file as it is after the download, and
+/// only then renames it over `local_path`. A refusal discards the stage and
+/// keeps the old local file. `Ok` carries the published file's sync state
+/// and the warnings of a soft loss.
+#[cfg(feature = "aerorsync")]
+#[allow(clippy::too_many_arguments)]
+async fn download_staged_on(
+    provider: &mut dyn StorageProvider,
+    owed: &std::sync::Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata>,
+    remote_path: String,
+    local_path: String,
+    remote_modified: Option<String>,
+    cli: &Cli,
+    aggregate: Option<Arc<AtomicU64>>,
+    overall_pb: Option<ProgressBar>,
+    max_transfer_limit: Option<u64>,
+) -> Result<(Option<(u64, String)>, Vec<String>), TransferOnError> {
+    let stage = ftp_client_gui_lib::delta_sync_rsync::ClassicFallbackStage::open_owed(
+        owed,
+        Path::new(&local_path),
+    )
+    .map_err(TransferOnError::about_the_file)?;
+    // The stage folder is named from ASCII and sits next to `local_path`.
+    let staged = stage.path().to_string_lossy().into_owned();
+    download_transfer_on(
+        provider,
+        remote_path.clone(),
+        staged,
+        remote_modified,
+        cli,
+        aggregate,
+        overall_pb,
+        max_transfer_limit,
+    )
+    .await?;
+    let remote_now =
+        ftp_client_gui_lib::delta_sync_rsync::remote_file_version(provider, &remote_path).await;
+    let warnings = stage
+        .commit(remote_now)
+        .map_err(TransferOnError::about_the_file)?;
+    Ok((sync_local_state(&local_path), warnings))
 }
 
 /// One upload on a connection the caller holds: it neither opens nor closes
@@ -36860,6 +36918,32 @@ async fn cmd_get(
         }
     }
 
+    // A classic download that owes remote metadata writes into a private
+    // stage next to the target. The commit below sets the metadata on the
+    // staged file and only then renames it over the target, so a refusal
+    // leaves the old target as it was. For this file the stage takes the
+    // place of `--inplace`, and an interrupted stage is removed, not resumed.
+    let stage = match ftp_client_gui_lib::delta_sync_rsync::ClassicFallbackStage::open(
+        owed_metadata.as_ref(),
+        Path::new(local_path),
+    ) {
+        Ok(stage) => stage,
+        Err(e) => {
+            if let Some(pb) = pb {
+                pb.finish_and_clear();
+            }
+            print_error(format, &format!("Download failed: {e}"), 4);
+            let _ = provider.disconnect().await;
+            return 4;
+        }
+    };
+    // The stage folder is named from ASCII and sits next to `local_path`,
+    // so its path is UTF-8 whenever `local_path` is.
+    let staged_path = stage
+        .as_ref()
+        .map(|stage| stage.path().to_string_lossy().into_owned());
+    let write_path: &str = staged_path.as_deref().unwrap_or(local_path);
+
     // DAG-ENGINE: route the plain classic single-file download through the
     // graph engine. `--partial` keeps the legacy `download_with_resume`
     // (its resume branch is not the plain leaf). Both stop on Ctrl-C and
@@ -36870,7 +36954,7 @@ async fn cmd_get(
             provider,
             ftp_client_gui_lib::transfer_dag::TransferDirection::Download,
             remote,
-            local_path,
+            write_path,
             progress_cb,
             cli,
             Some(url),
@@ -36883,7 +36967,7 @@ async fn cmd_get(
             download_with_resume(
                 &mut *provider,
                 remote,
-                local_path,
+                write_path,
                 (total_size > 0).then_some(total_size),
                 cli,
                 progress_cb,
@@ -36903,8 +36987,9 @@ async fn cmd_get(
         // `ResumableFile` (SFTP on one stream, S3, WebDAV, Azure, the HTTP
         // resumable download) it stays, with or without `--partial`, and the
         // next download resumes from it. Only `--inplace` wrote the
-        // destination itself, if it got that far.
-        if cli.inplace && !cli.partial {
+        // destination itself, if it got that far. A staged download wrote
+        // only its stage, which goes with it.
+        if cli.inplace && !cli.partial && stage.is_none() {
             return interrupted_inplace_exit(
                 &mut *provider,
                 format,
@@ -36921,13 +37006,21 @@ async fn cmd_get(
         Ok(()) => {
             let read_time = provider.take_download_time(false);
             ftp_client_gui_lib::preserve_remote_mtime(
-                local_path,
+                write_path,
                 read_time.as_deref().or(remote_modified.as_deref()),
             );
-            match ftp_client_gui_lib::delta_sync_rsync::restore_owed_metadata(
-                owed_metadata.as_ref(),
-                Path::new(local_path),
-            ) {
+            let committed = match stage {
+                Some(stage) => {
+                    let remote_now = ftp_client_gui_lib::delta_sync_rsync::remote_file_version(
+                        &mut *provider,
+                        remote,
+                    )
+                    .await;
+                    stage.commit(remote_now)
+                }
+                None => Ok(Vec::new()),
+            };
+            match committed {
                 Ok(warnings) => {
                     if !cli.quiet {
                         for warning in warnings {
@@ -36995,7 +37088,8 @@ async fn cmd_get(
             // failure) and never touches the final path, so removing it here would
             // destroy a pre-existing file the download never wrote. Match the batch
             // download guard: clean up only when --inplace and --partial is off.
-            if cli.inplace && !cli.partial {
+            // A staged download never wrote the target.
+            if cli.inplace && !cli.partial && stage.is_none() {
                 remove_inplace_leftover(local_path, before);
             }
             print_error(
@@ -60522,15 +60616,19 @@ async fn cmd_sync(
     // it: `sync --delta --direction download` therefore moved whole files
     // while `get --delta` on the very same file moved only the changed bytes.
     //
-    // Eligibility is narrower than on the upload side: reconstructing a file
-    // from a delta needs a local base, so only jobs whose relative path is
-    // already in `local_map` can win anything. A file absent locally would
-    // travel in full anyway, plus the cost of exchanging a signature, so it
-    // goes straight to the classic path below.
+    // Eligibility depends on the transport. One that keeps remote metadata
+    // (xattrs, ACL) takes every download, a file absent locally included:
+    // the native download carries that metadata, a classic one cannot.
+    // Otherwise only a local base can win anything: reconstructing a file
+    // from a delta needs one, and a file absent locally would travel in full
+    // anyway, plus the cost of exchanging a signature, so it goes straight
+    // to the classic path below.
     #[cfg(feature = "aerorsync")]
     let mut leftover_download_jobs: Vec<(String, String, String, u64)> = download_jobs;
-    // A delta download that fell back after its session started may owe the
-    // classic stream the remote xattrs and ACL; applied once the file lands.
+    // A delta download that fell back, or a file the delta path could not
+    // run for, may owe the classic download the remote xattrs and ACL. Such
+    // a file is downloaded into a stage and published only once that
+    // metadata is set (`download_staged_on`).
     #[cfg(feature = "aerorsync")]
     let mut owed_by_relative: HashMap<
         String,
@@ -60539,11 +60637,14 @@ async fn cmd_sync(
     #[cfg(feature = "aerorsync")]
     if use_aerorsync_batch && !error_correction_enabled && !leftover_download_jobs.is_empty() {
         use ftp_client_gui_lib::delta_sync_rsync::{
-            open_delta_batch, try_delta_transfer_with_batch, SyncDirection as DeltaDir,
+            download_metadata_policy, open_delta_batch, owed_without_delta,
+            try_delta_transfer_with_batch, with_download_policy, SyncDirection as DeltaDir,
         };
+        let policy = download_metadata_policy(provider.as_mut());
+        let needs_base = policy.is_none();
         let eligible = leftover_download_jobs
             .iter()
-            .filter(|(rel, _, _, _)| local_map.contains_key(rel.as_str()))
+            .filter(|(rel, _, _, _)| !needs_base || local_map.contains_key(rel.as_str()))
             .count();
         if eligible > 0 {
             let opened = match preflight_batch.take() {
@@ -60604,18 +60705,21 @@ async fn cmd_sync(
                             pending.extend(queued);
                             break;
                         }
-                        if !local_map.contains_key(rel.as_str()) {
+                        if needs_base && !local_map.contains_key(rel.as_str()) {
                             pending.push((rel, local_path_s, remote_path, size));
                             continue;
                         }
                         let local_path = Path::new(&local_path_s);
-                        let res = try_delta_transfer_with_batch(
-                            batch.as_mut(),
-                            DeltaDir::Download,
-                            local_path,
-                            &remote_path,
-                        )
-                        .await;
+                        let res = with_download_policy(
+                            try_delta_transfer_with_batch(
+                                batch.as_mut(),
+                                DeltaDir::Download,
+                                local_path,
+                                &remote_path,
+                            )
+                            .await,
+                            policy.as_ref(),
+                        );
                         if res.used_delta {
                             downloaded += 1;
                             if let Some(state) = sync_local_state(&local_path_s) {
@@ -60637,9 +60741,10 @@ async fn cmd_sync(
                                 login_refused = Some(hard.clone());
                             }
                         } else {
-                            // Soft fallback (TooSmall, NoopBatch, a transport
-                            // that opted out): re-queue for the classic stream
-                            // below so the user still gets the file.
+                            // Soft fallback (NoopBatch, a transport that opted
+                            // out, a recoverable failure): re-queue for the
+                            // classic stream below so the user still gets the
+                            // file, with the metadata it is owed.
                             if let Some(owed) = res.fallback_metadata.clone() {
                                 owed_by_relative.insert(rel.clone(), owed);
                             }
@@ -60682,6 +60787,24 @@ async fn cmd_sync(
                              download for this batch"
                         );
                     }
+                    // The classic download owes each file the transport's
+                    // policy, with every value unknown; refused outright
+                    // when that loss is not allowed.
+                    if policy.is_some() {
+                        let mut kept = Vec::with_capacity(leftover_download_jobs.len());
+                        for (rel, local_path_s, remote_path, size) in leftover_download_jobs {
+                            match owed_without_delta("no delta batch", policy.as_ref()) {
+                                Ok(owed) => {
+                                    if let Some(owed) = owed {
+                                        owed_by_relative.insert(rel.clone(), owed);
+                                    }
+                                    kept.push((rel, local_path_s, remote_path, size));
+                                }
+                                Err(refusal) => errors.push(format!("download {rel}: {refusal}")),
+                            }
+                        }
+                        leftover_download_jobs = kept;
+                    }
                 }
             }
         } else if !quiet {
@@ -60705,15 +60828,32 @@ async fn cmd_sync(
         )
         .await;
     }
+    // The files that owe remote metadata leave the classic stream: each goes
+    // through its own stage below, published only with that metadata set.
     #[cfg(feature = "aerorsync")]
-    let download_jobs = leftover_download_jobs;
+    let mut owed_download_jobs: Vec<(
+        String,
+        String,
+        String,
+        std::sync::Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata>,
+    )> = Vec::new();
+    #[cfg(feature = "aerorsync")]
+    let download_jobs: Vec<(String, String, String, u64)> = leftover_download_jobs
+        .into_iter()
+        .filter_map(|(relative, local_path, remote_path, size)| {
+            match owed_by_relative.remove(&relative) {
+                Some(owed) => {
+                    owed_download_jobs.push((relative, local_path, remote_path, owed));
+                    None
+                }
+                None => Some((relative, local_path, remote_path, size)),
+            }
+        })
+        .collect();
     let relative_of_local: HashMap<String, String> = download_jobs
         .iter()
         .map(|(relative, local_path, _, _)| (local_path.clone(), relative.clone()))
         .collect();
-    // Relative paths the classic stream below wrote.
-    #[cfg(feature = "aerorsync")]
-    let mut classic_landed: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // PD-CLI-CONV-D: converge the sync download transfer phase on the SAME
     // shared provider executor + orchestrator `aeroftp get -r` uses
@@ -60762,8 +60902,6 @@ async fn cmd_sync(
                     downloaded += outcome.downloaded;
                     for (local_path, state) in outcome.landed {
                         if let Some(relative) = relative_of_local.get(&local_path) {
-                            #[cfg(feature = "aerorsync")]
-                            classic_landed.insert(relative.clone());
                             landed.insert(relative.clone(), state);
                         }
                     }
@@ -60845,8 +60983,6 @@ async fn cmd_sync(
             match result {
                 Ok((path, state)) => {
                     downloaded += 1;
-                    #[cfg(feature = "aerorsync")]
-                    classic_landed.insert(path.clone());
                     if let Some(state) = state {
                         landed.insert(path, state);
                     }
@@ -60856,36 +60992,81 @@ async fn cmd_sync(
         }
     }
 
-    // The metadata a fallen-back delta download owed the file the classic
-    // stream just wrote. A refusal fails that file, as the native commit
-    // would have: it is not counted as downloaded and the sync baseline
-    // does not record it, so the next run transfers it again.
+    // The files that owe remote metadata, each through its own stage: the
+    // metadata is set on the staged file before it replaces the local one,
+    // so a refusal fails the file and keeps the old local file, as the
+    // native commit would have. Only a published file counts as downloaded
+    // and enters the sync baseline.
     #[cfg(feature = "aerorsync")]
-    for (relative, owed) in &owed_by_relative {
-        if !classic_landed.contains(relative) {
-            continue;
-        }
-        let Some(local_path) = relative_of_local
-            .iter()
-            .find_map(|(local, rel)| (rel == relative).then_some(local))
-        else {
-            continue;
-        };
-        match ftp_client_gui_lib::delta_sync_rsync::restore_owed_metadata(
-            Some(owed),
-            Path::new(local_path),
-        ) {
-            Ok(warnings) => {
-                if !quiet {
-                    for warning in warnings {
-                        eprintln!("Warning: {warning}");
+    if !owed_download_jobs.is_empty() {
+        let staged_results = run_on_worker_connections(
+            None,
+            effective_parallel_workers(cli),
+            owed_download_jobs,
+            &cancelled,
+            resolve_max_transfer(cli),
+            || connect_transfer_worker(url, cli, format),
+            |conn, (path, local_path, remote_path, owed)| {
+                let cancelled = cancelled.clone();
+                let aggregate = aggregate.clone();
+                let overall_pb = overall_pb.clone();
+                let remote_modified = remote_map
+                    .get(path.as_str())
+                    .and_then(|(_, modified)| *modified)
+                    .map(|modified| modified.to_string());
+                async move {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return WorkerJobDone::without_transfer(
+                            conn.ok(),
+                            format!("download {}: cancelled", path),
+                        );
+                    }
+                    let mut conn = match conn {
+                        Ok(conn) => conn,
+                        Err(err) => {
+                            return WorkerJobDone::without_transfer(
+                                None,
+                                format!("download {}: {}", path, err),
+                            )
+                        }
+                    };
+                    let outcome = download_staged_on(
+                        &mut *conn,
+                        &owed,
+                        remote_path,
+                        local_path,
+                        remote_modified,
+                        cli,
+                        Some(aggregate),
+                        overall_pb,
+                        resolve_max_transfer(cli),
+                    )
+                    .await;
+                    let display_path = path.clone();
+                    WorkerJobDone::from_transfer(
+                        conn,
+                        outcome,
+                        |published| (path, published),
+                        |err| format!("download {}: {}", display_path, err),
+                    )
+                }
+            },
+        )
+        .await;
+        for result in staged_results {
+            match result {
+                Ok((path, (state, warnings))) => {
+                    downloaded += 1;
+                    if let Some(state) = state {
+                        landed.insert(path, state);
+                    }
+                    if !quiet {
+                        for warning in warnings {
+                            eprintln!("Warning: {warning}");
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                landed.remove(relative);
-                downloaded = downloaded.saturating_sub(1);
-                errors.push(format!("download {relative}: {e}"));
+                Err(err) => errors.push(err),
             }
         }
     }

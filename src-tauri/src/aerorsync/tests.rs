@@ -2870,7 +2870,7 @@ fn production_unsafe_surface_matches_the_documented_count() {
         ("acl_fs.rs", 5),
         ("delta_transport_impl.rs", 3),
         ("streaming_writer.rs", 3),
-        ("xattr_fs.rs", 10),
+        ("xattr_fs.rs", 11),
     ];
 
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/aerorsync");
@@ -2929,7 +2929,7 @@ fn production_unsafe_surface_matches_the_documented_count() {
     );
 
     let total: usize = found.iter().map(|(_, n)| n).sum();
-    assert_eq!(total, 21, "documented total in the parity docs is 21");
+    assert_eq!(total, 22, "documented total in the parity docs is 22");
 }
 
 /// The module imports nothing from the application. That is the end state

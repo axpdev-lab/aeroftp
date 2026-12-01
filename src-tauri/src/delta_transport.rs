@@ -49,28 +49,48 @@ use std::path::Path;
 /// pinned by `delta_transport::tests::aerorsync_delta_progress_sink_is_the_crate_progress_sink`.
 pub type DeltaProgressSink = Box<dyn FnMut(u64, u64) + Send>;
 
+/// The version of a remote file: its size and modification time in
+/// seconds. [`ClassicFallbackMetadata::restore_onto`] compares the version
+/// the delta session saw with the one the classic download read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteFileVersion {
+    pub size: u64,
+    pub mtime: i64,
+}
+
 /// Metadata a classic download owes the file it writes after a delta
 /// download gave up before commit.
 ///
 /// A native delta download lands the remote extended attributes and access
 /// ACL on its temporary file before the rename; the classic download that
 /// takes over writes a fresh file without them. The transport hands this
-/// back with its failure ([`DeltaTransport::download_observed`]) and the
-/// caller applies it once the classic download has produced the file, so
-/// the result does not depend on which path finished the transfer.
+/// back with its failure ([`DeltaTransport::download_observed`]), or before
+/// any session when the delta path could not start
+/// ([`DeltaTransport::download_metadata_policy`]). The caller stages the
+/// classic download privately, restores the metadata on the staged file,
+/// and only then publishes it over the target
+/// (`delta_sync_rsync::ClassicFallbackStage`), so the result does not depend
+/// on which path finished the transfer and a refusal keeps the old target.
 pub trait ClassicFallbackMetadata: Send + Sync + std::fmt::Debug {
     /// Whether some metadata the session was asked to keep is not known
     /// (the native session gave up before it learned it, for example
-    /// before the remote file entry arrived).
+    /// before the remote file entry or a long xattr value arrived).
     fn is_incomplete(&self) -> bool;
 
     /// Whether losing metadata must fail the transfer instead of warning.
     fn fail_on_metadata_loss(&self) -> bool;
 
-    /// Apply the remote metadata to `path`, the file the classic download
-    /// produced. `Ok` carries the warnings of a soft loss; `Err` a refusal,
-    /// or a loss under `fail_on_metadata_loss`.
-    fn restore_onto(&self, path: &Path) -> Result<Vec<String>, String>;
+    /// Apply the remote metadata to `staged`, the file the classic download
+    /// produced and has not published yet. `remote_now` is the remote file
+    /// as read after the classic download (`None` when it could not be
+    /// read); metadata of another version is not applied. `Ok` carries the
+    /// warnings of a soft loss; `Err` a refusal, or a loss under
+    /// `fail_on_metadata_loss`, and then `staged` must not be published.
+    fn restore_onto(
+        &self,
+        staged: &Path,
+        remote_now: Option<RemoteFileVersion>,
+    ) -> Result<Vec<String>, String>;
 }
 
 /// What [`DeltaTransport::download_observed`] returns: the outcome, plus on
@@ -125,6 +145,14 @@ pub trait DeltaTransport: Send + Sync {
     ) -> Result<RsyncStats, RsyncError> {
         let _ = progress;
         self.download(remote_path, local_path).await
+    }
+
+    /// What a classic download owes when this transport was asked to keep
+    /// remote metadata but no session learned it (a failed probe, a batch
+    /// that could not open): the policy, with every value unknown. `None`
+    /// when the transport keeps no metadata, which is the default.
+    fn download_metadata_policy(&self) -> Option<std::sync::Arc<dyn ClassicFallbackMetadata>> {
+        None
     }
 
     /// [`download_with_progress`](Self::download_with_progress), plus on
