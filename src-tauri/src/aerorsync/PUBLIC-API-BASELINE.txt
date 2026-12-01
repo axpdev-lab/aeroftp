@@ -958,7 +958,6 @@ pub struct aerorsync::aerorsync::mock::MockTransportConfig
 pub aerorsync::aerorsync::mock::MockTransportConfig::endpoint: core::option::Option<(alloc::string::String, u16, alloc::string::String)>
 pub aerorsync::aerorsync::mock::MockTransportConfig::exec_output: aerorsync::aerorsync::transport::RemoteCommandOutput
 pub aerorsync::aerorsync::mock::MockTransportConfig::probe: aerorsync::aerorsync::transport::TransportProbe
-pub aerorsync::aerorsync::mock::MockTransportConfig::raw_exhausted_detail: core::option::Option<alloc::string::String>
 pub aerorsync::aerorsync::mock::MockTransportConfig::raw_open_script: alloc::vec::Vec<aerorsync::aerorsync::mock::OpenRawStreamBehavior>
 pub aerorsync::aerorsync::mock::MockTransportConfig::raw_stream_behavior: core::option::Option<aerorsync::aerorsync::mock::OpenRawStreamBehavior>
 pub aerorsync::aerorsync::mock::MockTransportConfig::read_exhausted: aerorsync::aerorsync::mock::ReadExhaustedBehavior
@@ -968,7 +967,6 @@ pub fn aerorsync::aerorsync::mock::MockTransportConfig::healthy_download() -> Se
 pub fn aerorsync::aerorsync::mock::MockTransportConfig::healthy_upload() -> Self
 pub fn aerorsync::aerorsync::mock::MockTransportConfig::stream_open_fails() -> Self
 pub fn aerorsync::aerorsync::mock::MockTransportConfig::with_endpoint(self, &str, u16, &str) -> Self
-pub fn aerorsync::aerorsync::mock::MockTransportConfig::with_raw_exhausted_detail(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn aerorsync::aerorsync::mock::MockTransportConfig::with_raw_inbound(self, alloc::vec::Vec<u8>) -> Self
 pub fn aerorsync::aerorsync::mock::MockTransportConfig::with_raw_open_script(self, alloc::vec::Vec<aerorsync::aerorsync::mock::OpenRawStreamBehavior>) -> Self
 impl core::clone::Clone for aerorsync::aerorsync::mock::MockTransportConfig
@@ -1137,7 +1135,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire
 impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::AclWireEntry
 pub enum aerorsync::aerorsync::real_wire::DeltaOp
 pub aerorsync::aerorsync::real_wire::DeltaOp::CopyRun
-pub aerorsync::aerorsync::real_wire::DeltaOp::CopyRun::run_length: u16
+pub aerorsync::aerorsync::real_wire::DeltaOp::CopyRun::run_length: u32
 pub aerorsync::aerorsync::real_wire::DeltaOp::CopyRun::start_token_index: i32
 pub aerorsync::aerorsync::real_wire::DeltaOp::Literal
 pub aerorsync::aerorsync::real_wire::DeltaOp::Literal::compressed_payload: alloc::vec::Vec<u8>
