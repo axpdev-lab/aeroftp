@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
 const read = (path: string) => readFileSync(path, 'utf8');
+const fsExists = (path: string) => existsSync(path);
+const parseXml = (xml: string) => new JSDOM(xml, { contentType: 'text/xml' }).window.document;
 const catalog = JSON.parse(read('src-tauri/installer/association-registry.json')) as {
   owned: { extension: string; progid: string; mime: string; aliases: string[] }[];
   archives: string[];
@@ -59,18 +61,22 @@ describe('Windows installer / Settings registration contract', () => {
       { contentType: 'text/xml' },
     ).window.document;
     const assocs = Array.from(doc.getElementsByTagNameNS('*', 'FileTypeAssociation'));
-    const files = assocs.flatMap(a => Array.from(a.getElementsByTagNameNS('*', 'FileType')).map(f => f.getAttribute('Extension')!));
+    // uap:FileType carries the extension as text, ContentType is the MIME
+    const files = assocs.flatMap(a => Array.from(a.getElementsByTagNameNS('*', 'FileType')).map(f => f.textContent!.trim()));
     const expected = [...catalog.owned.map(o => '.' + o.extension), ...catalog.archives.map(e => '.' + e)];
     expect([...files].sort()).toEqual([...expected].sort());
     for (const o of catalog.owned) {
-      const assoc = assocs.find(a => a.getAttribute('Name') === o.progid);
+      const assoc = assocs.find(a => a.getAttribute('Name') === o.progid.toLowerCase());
       expect(assoc, `MSIX association for ${o.progid}`).toBeTruthy();
+      expect(assoc!.getAttribute('Name')).toBe(assoc!.getAttribute('Name')!.toLowerCase());
       const fileType = assoc!.getElementsByTagNameNS('*', 'FileType')[0];
-      expect(fileType.getAttribute('MimeType')).toBe(o.mime);
+      expect(fileType.getAttribute('ContentType')).toBe(o.mime);
       const logo = assoc!.getElementsByTagNameNS('*', 'Logo')[0].textContent!;
-      expect(logo.replace(/\\/g, '/')).toBe(`Assets/mimetypes/${o.mime}-256.png`);
+      const png = `src-tauri/msix/${logo.replace(/\\/g, '/')}`;
+      expect(logo.replace(/\\/g, '/')).toBe(`Assets/mimetypes/${o.mime.replace(/\//g, '-')}-256.png`);
+      expect(fsExists(png), `logo asset exists: ${png}`).toBe(true);
     }
-    const archive = assocs.find(a => a.getAttribute('Name') === 'AeroFTP.Archive')!;
+    const archive = assocs.find(a => a.getAttribute('Name') === 'aeroftp.archive')!;
     expect(archive.getElementsByTagNameNS('*', 'FileType')).toHaveLength(catalog.archives.length);
     for (const assoc of assocs) {
       const parent = assoc.parentNode as Element;
@@ -78,7 +84,22 @@ describe('Windows installer / Settings registration contract', () => {
       expect(parent.getAttribute('Category')).toBe('windows.fileTypeAssociation');
     }
     // the manifest template pulls the generated fragment in at pack time
-    expect(read('src-tauri/msix/AppxManifest.xml.in')).toContain('{{ASSOCIATIONS}}');
+    const template = read('src-tauri/msix/AppxManifest.xml.in');
+    expect(template).toContain('{{ASSOCIATIONS}}');
+    // one alias extension per CLI target, each with its own Executable
+    const tdoc = parseXml(template);
+    const exts = Array.from(tdoc.getElementsByTagNameNS('*', 'Extension')).filter(e => e.getAttribute('Category') === 'windows.appExecutionAlias');
+    expect(exts.map(e => e.getAttribute('Executable')).sort()).toEqual(['aeroftp-cli.exe', 'aftp.exe'].sort());
+    for (const e of exts) {
+      expect(e.getAttribute('EntryPoint')).toBe('Windows.FullTrustApplication');
+      const aliases = Array.from(e.getElementsByTagNameNS('*', 'ExecutionAlias')).map(a => a.getAttribute('Alias'));
+      expect(aliases).toEqual([e.getAttribute('Executable')]);
+    }
+    // startup task in the documented desktop form, no Arguments before uap11
+    const task = tdoc.getElementsByTagNameNS('http://schemas.microsoft.com/appx/manifest/desktop/windows10', 'StartupTask')[0];
+    expect(task.getAttribute('TaskId')).toBe('AeroFTPStartup');
+    expect(task.getAttribute('Enabled')).toBe('false');
+    expect(task.getAttribute('Arguments')).toBeNull();
   });
   it('covers every bundled AeroFTP type and never sets an extension default', () => {
     const config = JSON.parse(read('src-tauri/tauri.conf.json'));

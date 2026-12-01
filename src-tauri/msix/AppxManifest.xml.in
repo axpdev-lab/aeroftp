@@ -15,8 +15,7 @@
   xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
-  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
-  IgnorableNamespaces="uap uap3 rescap desktop desktop4">
+  IgnorableNamespaces="uap uap3 rescap desktop">
   <Identity Name="AxpdevLab.AeroFTP" Publisher="CN=101E0981-0CA4-49D3-9879-EA38A732E602" Version="{{VERSION}}" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>AeroFTP</DisplayName>
@@ -49,15 +48,29 @@
       </uap:VisualElements>
       <Extensions>
 {{ASSOCIATIONS}}
-        <uap3:Extension Category="windows.appExecutionAlias">
+        <!-- One extension per alias target: uap3:Extension carries the
+             Executable inside the package and EntryPoint FullTrust. The alias
+             lands in %LOCALAPPDATA%\Microsoft\WindowsApps\ and is stable across
+             Store updates. Phase 4 proves the version output of aeroftp-cli
+             and aftp from a new terminal. -->
+        <uap3:Extension Category="windows.appExecutionAlias" Executable="aeroftp-cli.exe" EntryPoint="Windows.FullTrustApplication">
           <uap3:AppExecutionAlias>
             <desktop:ExecutionAlias Alias="aeroftp-cli.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+        <uap3:Extension Category="windows.appExecutionAlias" Executable="aftp.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap3:AppExecutionAlias>
             <desktop:ExecutionAlias Alias="aftp.exe" />
           </uap3:AppExecutionAlias>
         </uap3:Extension>
-        <desktop4:Extension Category="windows.startupTask" Executable="AeroFTP.exe">
-          <desktop4:StartupTask TaskId="AeroFTPStartup" Enabled="false" Arguments="--autostart" />
-        </desktop4:Extension>
+        <!-- Documented desktop form. The schema has no Arguments attribute
+             before uap11 (Windows 11 22H2+); MinVersion is 17763, so the
+             StartupTask launches AeroFTP.exe with no arguments and lane 1A
+             owns the minimized-at-startup detection in Rust. TaskId must match
+             the StartupTask::GetAsync("AeroFTPStartup") call in 1A. -->
+        <desktop:Extension Category="windows.startupTask" Executable="AeroFTP.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="AeroFTPStartup" Enabled="false" />
+        </desktop:Extension>
       </Extensions>
     </Application>
   </Applications>
