@@ -160,6 +160,16 @@ fn parse_bookmark_url(url: &str) -> Result<MappedProfile, String> {
         .ok_or_else(|| "malformed bookmark URL (no scheme)".to_string())?;
     let (protocol, default_port) =
         map_scheme(scheme).ok_or_else(|| format!("unsupported lftp scheme: {}", scheme))?;
+    // lftp gives an SFTP or FISH port to ssh as written (`-p`), which reads
+    // it as ssh does (`+2222`, a service name); its own clients take digits.
+    let read_port = |port: &str| {
+        if protocol == "sftp" {
+            crate::ssh_config_import::ssh_command_line_port(port)
+        } else {
+            bookmark_port(port)
+        }
+        .ok_or_else(|| BAD_BOOKMARK_PORT.to_string())
+    };
 
     // Split optional userinfo from `host[:port]/path`. lftp uses the last '@'
     // before the first '/' as the userinfo delimiter so a password containing
@@ -201,10 +211,7 @@ fn parse_bookmark_url(url: &str) -> Result<MappedProfile, String> {
             Some((h6, after)) => {
                 match after.strip_prefix(':') {
                     // `]:2222:2223` is no port: refused, never the default.
-                    Some(p) => (
-                        format!("[{}]", url_decode(h6)),
-                        Some(bookmark_port(p).ok_or_else(|| BAD_BOOKMARK_PORT.to_string())?),
-                    ),
+                    Some(p) => (format!("[{}]", url_decode(h6)), Some(read_port(p)?)),
                     None if after.is_empty() => (format!("[{}]", url_decode(h6)), None),
                     // `[evil]h`: the host goes on past the bracket, and the
                     // host check below refuses it.
@@ -224,10 +231,7 @@ fn parse_bookmark_url(url: &str) -> Result<MappedProfile, String> {
         (host, None)
     } else {
         match hostport.split_once(':') {
-            Some((h, p)) => {
-                let port = bookmark_port(p).ok_or_else(|| BAD_BOOKMARK_PORT.to_string())?;
-                (url_decode(h), Some(port))
-            }
+            Some((h, p)) => (url_decode(h), Some(read_port(p)?)),
             None => (url_decode(hostport), None),
         }
     };
@@ -294,10 +298,16 @@ fn parse_bookmark_url(url: &str) -> Result<MappedProfile, String> {
 /// offers; a destination ssh reaches in a way AeroFTP does not (a jump
 /// host, a `ProxyCommand`) or that is known only when ssh runs is the skip
 /// reason. Other protocols pass as they are.
-fn through_ssh(mut mapped: MappedProfile) -> Result<(MappedProfile, Option<String>), String> {
+fn through_ssh(
+    mut mapped: MappedProfile,
+    ssh: &std::cell::OnceCell<crate::ssh_config_import::SshDestinations>,
+) -> Result<(MappedProfile, Option<String>), String> {
     if mapped.protocol != "sftp" {
         return Ok((mapped, None));
     }
+    // The ssh configs are read once for the import, at its first SFTP or
+    // FISH bookmark.
+    let ssh = ssh.get_or_init(crate::ssh_config_import::SshDestinations::load);
     let alias = mapped
         .host
         .strip_prefix('[')
@@ -305,7 +315,7 @@ fn through_ssh(mut mapped: MappedProfile) -> Result<(MappedProfile, Option<Strin
         .unwrap_or(&mapped.host);
     let user = (!mapped.username.is_empty()).then_some(mapped.username.as_str());
     let named = mapped.port_named.then_some(mapped.port);
-    let dest = crate::ssh_config_import::ssh_destination(alias, user, named).map_err(|reason| {
+    let dest = ssh.resolve(alias, user, named).map_err(|reason| {
         format!("lftp opens it through ssh, which reads the account's ssh config, and {reason}")
     })?;
     let key_file = dest
@@ -431,6 +441,7 @@ pub fn import_lftp(path: &Path) -> Result<LftpImportResult, String> {
     let total_remotes = entries.len().min(MAX_BOOKMARKS);
     let mut servers = Vec::new();
     let mut skipped = Vec::new();
+    let ssh = std::cell::OnceCell::new();
 
     for (name, url) in entries.into_iter().take(MAX_BOOKMARKS) {
         // Record the scheme (best-effort) for the skipped "kind" field.
@@ -448,7 +459,7 @@ pub fn import_lftp(path: &Path) -> Result<LftpImportResult, String> {
             continue;
         }
 
-        match parse_bookmark_url(&url).and_then(through_ssh) {
+        match parse_bookmark_url(&url).and_then(|mapped| through_ssh(mapped, &ssh)) {
             Ok((mapped, key_file)) => {
                 let id = format!(
                     "lftp-{}-{}",
@@ -640,6 +651,15 @@ pub fn export_lftp(
             );
             continue;
         };
+        // A port past 65535 names no service: the bookmark would never
+        // open, and AeroFTP's import refuses it.
+        if server.port > 65535 {
+            outcome.skip(
+                &server.name,
+                "its port is past 65535, which names no service, so it has no lftp bookmark",
+            );
+            continue;
+        }
         if proto == "ftps" || proto == "ftp" {
             scheme =
                 match crate::bridge_shared::ftp_tls_mode_for_export(proto, server.options.as_ref())
@@ -1532,7 +1552,9 @@ mystery gopher://old.example.com/0/
             "sftp://u@h.example:22x/srv",
             "sftp://u@h.example:0/srv",
             "sftp://u@h.example:70000/srv",
-            "sftp://u@h.example:+22/srv",
+            // FTP and WebDAV ports are digits; ssh reads `+22` for SFTP.
+            "ftp://u@h.example:+21/srv",
+            "https://u@h.example:+443/dav",
         ] {
             assert_eq!(
                 parse_bookmark_url(url).err().as_deref(),
@@ -1656,5 +1678,65 @@ mystery gopher://old.example.com/0/
             body.contains("\nc sftp://u@nas.example.com:2222\n"),
             "{body}"
         );
+    }
+
+    /// lftp gives ssh an SFTP port as written, and ssh reads `+2222` and a
+    /// service name; FTP keeps digits. A port past 65535 is not exported.
+    #[test]
+    fn an_sftp_bookmark_port_is_read_as_ssh_reads_it() {
+        assert_eq!(
+            parse_bookmark_url("sftp://u@nas/srv").map(|m| m.port_named),
+            Ok(false)
+        );
+        let m = parse_bookmark_url("sftp://u@nas:+2222/srv").unwrap();
+        assert_eq!((m.port, m.port_named), (2222, true));
+        assert_eq!(
+            parse_bookmark_url("fish://u@nas:02222/srv").map(|m| m.port),
+            Ok(2222)
+        );
+        for url in [
+            "ftp://u@nas:+21/srv",
+            "sftp://u@nas:0/srv",
+            "sftp://u@nas:65536/srv",
+        ] {
+            assert_eq!(
+                parse_bookmark_url(url).err().as_deref(),
+                Some(BAD_BOOKMARK_PORT),
+                "{url}"
+            );
+        }
+        let servers: Vec<LftpExportServer> = vec![serde_json::from_value(serde_json::json!({
+            "id": "a", "name": "a", "host": "nas.example.com",
+            "port": 65536, "username": "u", "protocol": "sftp"
+        }))
+        .unwrap()];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks");
+        let outcome = export_lftp(&servers, &HashMap::new(), &path).unwrap();
+        assert_eq!(outcome.exported, 0);
+        assert!(outcome.skipped[0]
+            .reason
+            .starts_with("its port is past 65535"));
+    }
+
+    /// The ssh configs are read once for an import, at its first SFTP or
+    /// FISH bookmark, and not at all for one without.
+    #[test]
+    fn an_import_reads_the_ssh_configs_once() {
+        let loads = || crate::ssh_config_import::test_ssh_config::LOADS.with(|n| n.get());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks");
+        std::fs::write(
+            &path,
+            "a ftp://nas/srv\nb sftp://u@nas/srv\nc fish://u@nas/srv\nd sftp://u@lab/srv\n",
+        )
+        .unwrap();
+        let before = loads();
+        assert_eq!(import_lftp(&path).unwrap().servers.len(), 4);
+        assert_eq!(loads() - before, 1);
+        std::fs::write(&path, "a ftp://nas/srv\nb https://dav.example.com/dav\n").unwrap();
+        let before = loads();
+        import_lftp(&path).unwrap();
+        assert_eq!(loads(), before);
     }
 }

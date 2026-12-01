@@ -605,11 +605,12 @@ fn duplicacy_storage_for(
             if path.trim_matches('/').is_empty() {
                 return Err("its start folder is the root (`/`), which a Duplicacy sftp storage cannot name; set the folder that holds the storage and export again".to_string());
             }
-            // Duplicacy's storage regex stops at a line break: the rest of
-            // the folder would be dropped, and another folder opened. No
-            // control character has a written form in this URL.
-            if path.chars().any(char::is_control) {
-                return Err("its start folder holds a control character, which a Duplicacy storage URL cannot carry (a line break ends it, and another folder would open); rename the folder and export again".to_string());
+            // Duplicacy's storage regex (`(/(.+))?`, Go's `.` stopping only
+            // at `\n`) ends the folder at a line feed: the rest would be
+            // dropped, and another folder opened. Any other character, a tab
+            // too, reaches the SFTP connection as written.
+            if path.contains('\n') {
+                return Err("its start folder holds a line feed, which ends a Duplicacy storage URL (the rest of the folder would be dropped, and another folder would open); rename the folder and export again".to_string());
             }
             // Duplicacy reads `host/rel` from the home and `host//abs` as
             // absolute: an absolute start folder keeps its leading slash.
@@ -1197,11 +1198,7 @@ mod tests {
         for (folder, why) in [
             ("/", "its start folder is the root"),
             ("//", "its start folder is the root"),
-            (
-                "/srv/backup\nother",
-                "its start folder holds a control character",
-            ),
-            ("srv\tx", "its start folder holds a control character"),
+            ("/srv/backup\nother", "its start folder holds a line feed"),
         ] {
             let reason = duplicacy_storage_for(&at(Some(folder)), Some("p")).unwrap_err();
             assert!(reason.starts_with(why), "{folder:?}: {reason}");
@@ -1211,6 +1208,12 @@ mod tests {
                 duplicacy_storage_for(&at(Some(folder)), Some("p")).is_ok(),
                 "{folder}"
             );
+        }
+        // A tab, a carriage return: Duplicacy's `.` reads them, and the
+        // folder reaches SFTP whole.
+        for folder in ["srv\tx", "/srv/a\rb"] {
+            let (url, _) = duplicacy_storage_for(&at(Some(folder)), Some("p")).unwrap();
+            assert!(url.ends_with(folder), "{folder:?}: {url:?}");
         }
         for host in ["::1", "[2001:db8::1]", "fe80::1%eth0"] {
             let reason = storage(host, 22, "u").unwrap_err();

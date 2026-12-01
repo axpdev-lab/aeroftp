@@ -185,9 +185,15 @@ fn go_url_refuses_host_escape(raw_host: &str) -> bool {
 /// with `-` is an option to `ssh` (`-oProxyCommand=...` runs a command).
 fn restic_ssh_host(host: &str) -> Result<crate::bridge_shared::UrlAuthorityHost, String> {
     let host = crate::bridge_shared::url_authority_host(host)?;
-    if matches!(&host, crate::bridge_shared::UrlAuthorityHost::Name(name) if name.starts_with('-'))
-    {
-        return Err("its host holds a leading '-', which restic gives ssh as its first argument, so ssh would read it as an option; correct the profile and export again".into());
+    if let crate::bridge_shared::UrlAuthorityHost::Name(name) = &host {
+        if name.starts_with('-') {
+            return Err("its host holds a leading '-', which restic gives ssh as its first argument, so ssh would read it as an option; correct the profile and export again".into());
+        }
+        // ssh refuses such a host name on its command line ("hostname
+        // contains invalid characters"), so restic never connects.
+        if !crate::ssh_config_import::ssh_takes_host(name) {
+            return Err("its host holds a character ssh refuses in a host name on its command line (a space, a control character, or one of ' ` \" $ \\ ; & < > | ( ) { } ,), so restic could not connect; correct the profile and export again".into());
+        }
     }
     Ok(host)
 }
@@ -272,8 +278,6 @@ fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, Option<u32>,
 }
 
 pub fn parse_restic_repo(url: &str) -> Option<ResticRepoTarget> {
-    let url = url.trim();
-
     // ---- S3 (and S3-compatible endpoints) ----
     if let Some(r) = url.strip_prefix("s3:") {
         // `s3:https://endpoint/bucket` and `s3:http://...` both legal.
@@ -337,9 +341,28 @@ pub fn parse_restic_repo(url: &str) -> Option<ResticRepoTarget> {
     None
 }
 
+/// `url` without the password of a `scheme://user:password@host` form (a
+/// `rest:` server's, which restic reads): the user stays, so the result
+/// still names the account.
+fn restic_url_without_password(url: &str) -> String {
+    let Some(at) = url.find("://").map(|i| i + 3) else {
+        return url.to_string();
+    };
+    let end = url[at..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| at + i);
+    let authority = &url[at..end];
+    match authority.rsplit_once('@') {
+        Some((userinfo, host)) if userinfo.contains(':') => {
+            let user = userinfo.split(':').next().unwrap_or_default();
+            format!("{}{user}@{host}{}", &url[..at], &url[end..])
+        }
+        _ => url.to_string(),
+    }
+}
+
 /// Classify a non-bridgeable URL for a precise skipped-reason message.
 fn skip_reason_for(url: &str) -> String {
-    let url = url.trim();
     if url.strip_prefix("rclone:").is_some() {
         return "rclone: backend defined in rclone.conf, import via `aeroftp import rclone`"
             .to_string();
@@ -356,7 +379,7 @@ fn skip_reason_for(url: &str) -> String {
     // An SFTP repository reaches here only when restic would refuse it or
     // read it differently: the reason names the rules, never the host.
     if url.starts_with("sftp:") {
-        return "sftp: repository restic refuses or reads differently from the SFTP connection (a host starting with '-' or holding an escaped ASCII character, a folder starting with '~', no ':' before the folder in the short form, no path in the URL form, or a control character)".to_string();
+        return "sftp: repository restic refuses or reads differently from the SFTP connection (a host starting with '-' or holding an escaped ASCII character, a `%` not followed by two hex digits, a folder starting with '~', no ':' before the folder in the short form, no path in the URL form, or a control character)".to_string();
     }
     "local path / unsupported backend not bridgeable / local path".to_string()
 }
@@ -415,12 +438,15 @@ pub fn import_restic_repo_url(
     url: &str,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ResticImportResult, String> {
-    let url = url.trim();
-    if url.is_empty() {
+    // restic reads `--repo` and `RESTIC_REPOSITORY` as written: a space
+    // around the repository is part of it (a folder ending in a space).
+    if url.trim().is_empty() {
         return Err("empty Restic repository URL".to_string());
     }
 
-    let source_path = url.to_string();
+    // The repository as the result reports it, without a password its URL
+    // may hold: the result is shown and logged.
+    let source_path = restic_url_without_password(url);
 
     let Some((protocol, provider_id, mut host, mut port, initial_path)) = parse_restic_repo(url)
     else {
@@ -471,7 +497,7 @@ pub fn import_restic_repo_url(
             .strip_prefix('[')
             .and_then(|h| h.strip_suffix(']'))
             .unwrap_or(&host);
-        match crate::ssh_config_import::ssh_destination(
+        match crate::ssh_config_import::SshDestinations::load().resolve(
             alias,
             (!user.is_empty()).then_some(user.as_str()),
             url_port,
@@ -524,7 +550,7 @@ pub fn import_restic_repo_url(
         });
         tracing::info!(
             "[restic import] '{}' backend creds absent from env: restic creds are runtime env, re-enter",
-            url
+            restic_url_without_password(url)
         );
         Some(false)
     } else {
@@ -535,7 +561,7 @@ pub fn import_restic_repo_url(
     // options.repo_kind = "restic" (Policy v1: only the marker, no logic).
     let mut opts = crate::bridge_shared::json_map(&[
         ("repo_kind", Some("restic".to_string())),
-        ("repo_url", Some(url.to_string())),
+        ("repo_url", Some(restic_url_without_password(url))),
     ]);
     if let Some(key) = key_file {
         // The key file ssh offers for this host, by path: no key bytes.
@@ -584,11 +610,12 @@ pub fn import_restic_repo_url(
 pub fn import_restic_from_env(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ResticImportResult, String> {
-    if let Some(url) = env("RESTIC_REPOSITORY").filter(|v| !v.trim().is_empty()) {
-        return import_restic_repo_url(url.trim(), env);
+    // restic takes either as written, when it is not empty.
+    if let Some(url) = env("RESTIC_REPOSITORY").filter(|v| !v.is_empty()) {
+        return import_restic_repo_url(&url, env);
     }
-    if let Some(file) = env("RESTIC_REPOSITORY_FILE").filter(|v| !v.trim().is_empty()) {
-        return import_restic(Path::new(file.trim()));
+    if let Some(file) = env("RESTIC_REPOSITORY_FILE").filter(|v| !v.is_empty()) {
+        return import_restic(Path::new(&file));
     }
     Err(
         "no Restic repository: set RESTIC_REPOSITORY, RESTIC_REPOSITORY_FILE, or pass --repo"
@@ -597,16 +624,16 @@ pub fn import_restic_from_env(
 }
 
 /// Common contract entrypoint: interpret `path` as a `RESTIC_REPOSITORY_FILE`
-/// (read the first non-empty line as the repo URL) and resolve credentials
-/// from the real process environment.
+/// (its whole content, the white space around it trimmed, as restic reads
+/// it: `strings.TrimSpace`) and resolve credentials from the real process
+/// environment.
 pub fn import_restic(path: &Path) -> Result<ResticImportResult, String> {
     let content =
         std::fs::read_to_string(path).map_err(|e| format!("read RESTIC_REPOSITORY_FILE: {e}"))?;
-    let url = content
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .ok_or_else(|| "RESTIC_REPOSITORY_FILE is empty".to_string())?;
+    let url = content.trim();
+    if url.is_empty() {
+        return Err("RESTIC_REPOSITORY_FILE is empty".to_string());
+    }
 
     let real_env = |k: &str| std::env::var(k).ok();
     let mut result = import_restic_repo_url(url, &real_env)?;
@@ -722,6 +749,14 @@ fn restic_repo_for(p: &ResticExportServer, secret: &str) -> Result<ResticEnv, St
                 return Err("its folder holds a '..' after a folder name, which restic removes with that name before it connects while the server follows the name (a link can lead elsewhere), so the two could open different folders; write the folder without '..' and export again".into());
             }
             let host = restic_ssh_host(&p.host)?;
+            // restic gives ssh the user as `-l` and the port as `-p`, which
+            // ssh refuses outside its rules: the file would never connect.
+            if !p.username.is_empty() && !crate::ssh_config_import::ssh_takes_user(&p.username) {
+                return Err("its user name holds what ssh refuses in one given on its command line (a leading `-`, a `-` after a space, a `\\` at the end, a control character, or one of ' ` \" ; & < > | ( ) { }), so restic could not connect; correct the profile and export again".into());
+            }
+            if p.port > 65535 {
+                return Err("its port is past 65535, which ssh does not connect to; correct the profile and export again".into());
+            }
             let short_form = p.port == 0
                 && matches!(host, crate::bridge_shared::UrlAuthorityHost::Name(_))
                 && !p.username.contains(':')
@@ -1636,5 +1671,100 @@ mod tests {
             .unwrap()
             .get("private_key_path")
             .is_none());
+    }
+
+    /// The result is shown and logged: a password a repository URL holds
+    /// (a `rest:` server's) is in no part of it, skipped or imported.
+    #[test]
+    fn a_password_in_the_repository_url_is_in_no_part_of_the_result() {
+        let env = |_: &str| -> Option<String> { None };
+        for url in [
+            "sftp://u:synthpw77@nas.example.com:2222//srv/restic",
+            "rest:https://u:synthpw77@restic.example.com/repo",
+            "sftp://u:synthpw77@hop//srv/restic",
+        ] {
+            let r = crate::ssh_config_import::test_ssh_config::with(
+                "Host hop\n  ProxyJump bastion.example\n",
+                || import_restic_repo_url(url, &env).unwrap(),
+            );
+            let all = serde_json::to_string(&r).unwrap();
+            assert!(!all.contains("synthpw77"), "{all}");
+            assert!(r.source_path.contains("u@"), "{}", r.source_path);
+        }
+        assert_eq!(
+            restic_url_without_password("rest:https://u:p@h.example:8000/r?x#y"),
+            "rest:https://u@h.example:8000/r?x#y"
+        );
+        assert_eq!(
+            restic_url_without_password("sftp:u@h.example:/srv"),
+            "sftp:u@h.example:/srv"
+        );
+    }
+
+    /// restic reads `--repo` and `RESTIC_REPOSITORY` as written, and the
+    /// repository file's whole content with the space around it trimmed.
+    #[test]
+    fn the_repository_is_read_with_the_spaces_restic_keeps() {
+        let env = |_: &str| -> Option<String> { None };
+        let r = import_restic_repo_url("sftp:u@nas.example.com:/srv/repo ", &env).unwrap();
+        assert_eq!(r.servers[0].initial_path.as_deref(), Some("/srv/repo "));
+        let from_env = |k: &str| match k {
+            "RESTIC_REPOSITORY" => Some("sftp:u@nas.example.com:/srv/repo ".to_string()),
+            _ => None,
+        };
+        let r = import_restic_from_env(&from_env).unwrap();
+        assert_eq!(r.servers[0].initial_path.as_deref(), Some("/srv/repo "));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("repo");
+        std::fs::write(&file, "  sftp:u@nas.example.com:/srv/repo \n").unwrap();
+        let r = import_restic(&file).unwrap();
+        assert_eq!(r.servers[0].initial_path.as_deref(), Some("/srv/repo"));
+        // restic trims the whole file, not its first line: a second line
+        // is part of the repository it opens.
+        std::fs::write(&file, "sftp:u@nas.example.com:/srv/repo\n# c\n").unwrap();
+        let r = import_restic(&file).unwrap();
+        assert_eq!(r.servers[0].initial_path.as_deref(), Some("/srv/repo\n# c"));
+    }
+
+    /// restic gives ssh the host, `-l` and `-p` on its command line: what
+    /// ssh refuses there is never exported, nor imported.
+    #[test]
+    fn what_ssh_refuses_on_its_command_line_is_not_a_repository() {
+        let repo = |host: &str, port: u32, user: &str| {
+            restic_repo_for(
+                &ResticExportServer {
+                    id: String::new(),
+                    name: "r".into(),
+                    host: host.into(),
+                    port,
+                    username: user.into(),
+                    protocol: Some("sftp".into()),
+                    options: None,
+                    provider_id: None,
+                    initial_path: Some("/srv/restic".into()),
+                },
+                "",
+            )
+            .map(|env| env.0)
+        };
+        for (host, port, user, why) in [
+            ("nas,backup", 22, "u", "its host holds"),
+            ("nas", 22, "-backup", "its user name holds"),
+            ("nas", 0, "a -b", "its user name holds"),
+            ("nas", 65536, "u", "its port is past 65535"),
+        ] {
+            let reason = repo(host, port, user).unwrap_err();
+            assert!(reason.starts_with(why), "{host} {port} {user}: {reason}");
+        }
+        assert!(repo("nas", 65535, "u").is_ok());
+        let env = |_: &str| -> Option<String> { None };
+        for url in [
+            "sftp://u@nas.example.com:0//srv",
+            "sftp://-backup@nas.example.com//srv",
+            "sftp:u@nas%2Cbackup:/srv",
+        ] {
+            let r = import_restic_repo_url(url, &env).unwrap();
+            assert!(r.servers.is_empty(), "{url}");
+        }
     }
 }
