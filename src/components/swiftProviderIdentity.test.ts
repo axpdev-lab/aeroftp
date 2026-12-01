@@ -2,11 +2,11 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, it, expect } from 'vitest';
-import { BLOMP_AUTH_URL, isBlompAuthUrl, swiftOptionsForAuthUrl } from './swiftAuthUrl';
+import { BLOMP_AUTH_URL, isBlompAuthUrl, swiftOptionsForAuthUrl, swiftServerOrPresetDefault } from './swiftAuthUrl';
 
 /** Source read through Vite's raw glob, the same way the other source-scanning
  *  pins do, so the test needs no node type definitions. */
-const SOURCES = import.meta.glob(['./ProtocolSelector.tsx', './ConnectionScreen.tsx'], {
+const SOURCES = import.meta.glob(['./ProtocolSelector.tsx', './ConnectionScreen.tsx', '../App.tsx'], {
     query: '?raw',
     import: 'default',
     eager: true,
@@ -103,5 +103,33 @@ describe('swift auth URL identity', () => {
             /protocol === 'swift'\s*\n?\s*\?\s*\(isBlompAuthUrl\(connectionParams\.server\) \? 'blomp' : undefined\)/g,
         );
         expect(guarded?.length, 'both save paths must key the id on the auth URL').toBe(2);
+    });
+});
+
+describe('swift endpoint fallback safety', () => {
+    it('only the Blomp preset receives the Blomp default auth URL', () => {
+        expect(swiftServerOrPresetDefault('', 'blomp')).toBe(BLOMP_AUTH_URL);
+        expect(swiftServerOrPresetDefault(undefined, 'blomp')).toBe(BLOMP_AUTH_URL);
+    });
+
+    it('a generic Swift profile with an empty endpoint stays empty, never Blomp', () => {
+        const generic = swiftServerOrPresetDefault('', undefined);
+        expect(generic).toBe('');
+        expect(generic).not.toBe(BLOMP_AUTH_URL);
+        expect(swiftServerOrPresetDefault(null, null)).toBe('');
+    });
+
+    it('an explicit private auth URL is preserved unchanged', () => {
+        expect(swiftServerOrPresetDefault('https://keystone.internal.example/v2.0', undefined))
+            .toBe('https://keystone.internal.example/v2.0');
+    });
+
+    it('App.tsx routes the default through the helper and guards the saved-connect path', () => {
+        const app = source('App.tsx');
+        expect(app).toContain('swiftServerOrPresetDefault(params.server, params.providerId)');
+        expect(app).not.toContain("params.server || 'https://authenticate.blomp.com'");
+        // The saved-server connect path (onSavedServerConnect) refuses an empty
+        // Swift endpoint before any session teardown or provider_connect call.
+        expect(app).toMatch(/protocol === 'swift' && !normalizedParams\.server/);
     });
 });

@@ -22,6 +22,14 @@ describe('profile icon key', () => {
         expect(hasPresetLogoRestriction('webdav', 'nextcloud', '')).toBe(true);
     });
 
+    it('branded native providers saved without a providerId keep the restriction via the protocol fallback (#270)', () => {
+        // Google Drive / Filen tiles omit providerId; the protocol fallback
+        // must still restrict their picker, unlike the generic glyphs.
+        expect(hasPresetLogoRestriction('googledrive', null, '')).toBe(true);
+        expect(hasPresetLogoRestriction('filen', undefined, '')).toBe(true);
+        expect(resolveProfileIconKey('googledrive', null, '')).toBe('googledrive');
+    });
+
     it('generic s3/webdav/swift profiles do not restrict the picker to custom icons', () => {
         // Regression: the protocol keys in PROVIDER_LOGOS must not flip
         // customIconsOnly for profiles without a preset id, or the Shipped

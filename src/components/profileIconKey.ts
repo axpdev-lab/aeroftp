@@ -20,11 +20,15 @@ export const resolveProfileIconKey = (
         : (selectedProviderId || protocol || '');
 
 /**
- * #270 restricts the icon picker to the custom-icons library only for a real
- * preset provider, so a preset cannot be assigned a different provider's logo.
- * The protocol keys in PROVIDER_LOGOS are display glyphs for generic profiles,
- * not presets: a generic s3/webdav/swift profile keeps the Shipped catalog tab.
+ * #270 restricts the icon picker to the custom-icons library for a real preset
+ * provider, so a preset cannot be assigned a different provider's logo. The
+ * fallback to the bare protocol stays for branded native providers (Google
+ * Drive, Filen, ... saved without a providerId), but the generic protocol keys
+ * in PROVIDER_LOGOS (s3/webdav/swift) are display glyphs, not presets: those
+ * profiles keep the Shipped catalog tab.
  */
+const GENERIC_PROTOCOL_GLYPHS = new Set(['s3', 'webdav', 'swift']);
+
 export const hasPresetLogoRestriction = (
     protocol: string | undefined,
     selectedProviderId: string | null | undefined,
@@ -32,6 +36,6 @@ export const hasPresetLogoRestriction = (
 ): boolean => {
     const presetKey = protocol === 'swift'
         ? (isBlompAuthUrl(server ?? undefined) ? 'blomp' : '')
-        : (selectedProviderId || '');
-    return !!presetKey && !!PROVIDER_LOGOS[presetKey];
+        : (selectedProviderId || protocol || '');
+    return !!presetKey && !GENERIC_PROTOCOL_GLYPHS.has(presetKey) && !!PROVIDER_LOGOS[presetKey];
 };
