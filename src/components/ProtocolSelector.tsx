@@ -468,7 +468,7 @@ const PROTOCOLS_FALLBACK: ProtocolFallbackInfo[] = withConnectionDefaults<Omit<P
     { type: 'onedrive', name: 'OneDrive', icon: <OneDriveLogo size={18} />, badge: 'OAuth', isOAuth: true, isCloudStorage: true },
     { type: 'dropbox', name: 'Dropbox', icon: <DropboxLogo size={18} />, badge: 'OAuth', isOAuth: true, isCloudStorage: true },
     { type: 'mega', name: 'MEGA', icon: <MegaLogo size={18} />, badge: 'E2E 128-bit', color: 'text-red-600', isCloudStorage: true },
-    { type: 'proton', name: 'Proton Drive', icon: <ProtonDriveLogo size={18} />, badge: 'API / CLI', color: 'text-slate-500', isCloudStorage: true },
+    { type: 'proton', name: 'Proton Drive', icon: <ProtonDriveLogo size={18} />, badge: 'E2E 256-bit', color: 'text-slate-500', isCloudStorage: true },
     { type: 'box', name: 'Box', icon: <BoxLogo size={18} />, badge: 'OAuth', isOAuth: true, isCloudStorage: true },
     { type: 'zohoworkdrive', name: 'Zoho WorkDrive', icon: <ZohoWorkDriveLogo size={18} />, badge: 'OAuth', isOAuth: true, isCloudStorage: true },
     { type: 'filen', name: 'Filen', icon: <FilenLogo size={18} />, badge: 'E2E 256-bit', color: 'text-emerald-600', isCloudStorage: true },
@@ -966,6 +966,11 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
             && (hasPresetEndpoint || hasUserEndpointField);
         // Preset endpoints are disabled in Advanced until unlocked
         const endpointDisabled = hasPresetEndpoint && !presetUnlocked['endpoint'];
+        // The Edit + Unlock gate guards only a preset endpoint managed under
+        // Advanced: on presets whose endpoint the user types in the main form
+        // (`endpointInAdvanced` false) Path-Style URLs stays editable without
+        // the unlock.
+        const advancedLocked = endpointInAdvanced && endpointDisabled && !s3AdvancedUnlocked;
 
         // Path-Style URLs belongs inside the Advanced menu on every preset,
         // not just the fixed-endpoint ones: on presets whose endpoint the user
@@ -1396,8 +1401,8 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                         type="text"
                                         value={options.endpoint || providerConfig?.defaults?.endpoint || ''}
                                         onChange={(e) => onChange({ ...options, endpoint: e.target.value })}
-                                        disabled={disabled || (endpointDisabled && !s3AdvancedUnlocked)}
-                                        className={`w-full px-3 py-2 border rounded-lg text-sm ${(endpointDisabled && !s3AdvancedUnlocked) ? 'bg-gray-100 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-400 dark:text-gray-500 cursor-not-allowed' : 'bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600'}`}
+                                        disabled={disabled || advancedLocked}
+                                        className={`w-full px-3 py-2 border rounded-lg text-sm ${advancedLocked ? 'bg-gray-100 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-400 dark:text-gray-500 cursor-not-allowed' : 'bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600'}`}
                                         placeholder={endpointPlaceholder}
                                     />
                                     {!isEditing && endpointField?.helpText && (
@@ -1408,10 +1413,10 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                 <Checkbox
                                     checked={options.pathStyle ?? providerConfig?.defaults?.pathStyle ?? false}
                                     onChange={(v) => onChange({ ...options, pathStyle: v })}
-                                    disabled={disabled || (endpointDisabled && !s3AdvancedUnlocked)}
+                                    disabled={disabled || advancedLocked}
                                     label={<span className="text-sm">{t('protocol.pathStyle')}</span>}
                                 />
-                                {endpointDisabled && !s3AdvancedUnlocked && (
+                                {advancedLocked && (
                                     <button
                                         type="button"
                                         onClick={() => setShowS3AdvancedWarning(true)}

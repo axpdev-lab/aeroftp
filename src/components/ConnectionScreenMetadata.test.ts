@@ -846,6 +846,15 @@ describe('the S3 Advanced menu holds Path-Style URLs on every preset that shows 
             // No unlock-gated endpoint override inside Advanced: the endpoint is
             // already editable in the main form, so exactly one endpoint label.
             expect(countLabel(label), `${provider.id}: no endpoint copy inside Advanced`).toBe(1);
+            // And Path-Style URLs is not locked behind Edit + Unlock here:
+            // the gate only guards an endpoint managed under Advanced.
+            const pathStyleBox = [...container.querySelectorAll('label')]
+                .find(element => element.textContent?.trim() === 'protocol.pathStyle')
+                ?.querySelector('[role="checkbox"]');
+            expect(pathStyleBox?.getAttribute('aria-disabled'), `${provider.id}: Path-Style enabled without Edit`).toBe('false');
+            const editButtons = [...container.querySelectorAll('button')]
+                .filter(element => element.textContent?.trim() === 'common.edit');
+            expect(editButtons, `${provider.id}: no Edit gate on a main-form endpoint`).toHaveLength(0);
         },
     );
 

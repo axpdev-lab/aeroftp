@@ -29,9 +29,9 @@ const accountTemplate = (scheme: string) => `${scheme}://{account}`;
 export const URL_SCHEME_SUGGESTIONS: UrlSchemeSuggestion[] = [
     { scheme: 'sftp', label: 'SFTP server', template: serverTemplate('sftp'), aliases: ['ssh'] },
     { scheme: 'ftp', label: 'FTP server', template: serverTemplate('ftp') },
-    { scheme: 'ftps', label: 'FTPS server', template: serverTemplate('ftps') },
+    { scheme: 'ftps', label: 'FTPS server', template: serverTemplate('ftps'), aliases: ['ftpes'] },
     { scheme: 'scp', label: 'SCP', template: serverTemplate('scp') },
-    { scheme: 'webdav', label: 'WebDAV', template: 'webdav://{user}@{host}/dav' },
+    { scheme: 'webdav', label: 'WebDAV', template: 'webdav://{user}@{host}/dav', aliases: ['http', 'https'] },
     { scheme: 'webdavs', label: 'WebDAVs', template: 'webdavs://{user}@{host}/dav' },
     { scheme: 's3', label: 'S3 bucket', template: 's3://{accessKey}@{bucket}?region={region}' },
     { scheme: 'mega', label: 'MEGA', template: accountTemplate('mega') },
@@ -70,13 +70,15 @@ export interface PlaceholderRange {
     name: string;
 }
 
-/** The `{name}` parts of a template, in order, as offsets into it. */
+/** The `{name}` parts of a template, in order, as offsets into it. The
+ *  braces are part of the range: typing over a selected placeholder replaces
+ *  the whole `{name}`, so no `{` or `}` is left behind. */
 export function placeholderRanges(template: string): PlaceholderRange[] {
     const ranges: PlaceholderRange[] = [];
     const re = /\{([^{}]+)\}/g;
     let match: RegExpExecArray | null;
     while ((match = re.exec(template)) !== null) {
-        ranges.push({ start: match.index + 1, end: match.index + 1 + match[1].length, name: match[1] });
+        ranges.push({ start: match.index, end: match.index + match[0].length, name: match[1] });
     }
     return ranges;
 }
@@ -96,9 +98,18 @@ export function suggestionForValue(value: string): UrlSchemeSuggestion | null {
     ) ?? null;
 }
 
-/** Whether the URL carries an inline `user:password@` credential. */
+/** Whether the URL carries an inline `user:password@` credential. Only the
+ *  authority (before the first `/`, `?` or `#`) is read: a `:` in the path,
+ *  query or fragment is not a password separator. */
 export function hasInlinePassword(value: string): boolean {
-    return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/@:\s]+:[^@\s]*@/i.test(value.trim());
+    const match = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/.exec(value.trim());
+    if (!match) return false;
+    const authority = match[1];
+    const at = authority.lastIndexOf('@');
+    if (at <= 0) return false;
+    const userinfo = authority.slice(0, at);
+    const colon = userinfo.indexOf(':');
+    return colon > 0 && colon < userinfo.length - 1;
 }
 
 /**
@@ -111,8 +122,20 @@ export function suggestProfileName(value: string): string {
     const scheme = match[1].toLowerCase();
     const authority = match[2];
     const at = authority.lastIndexOf('@');
-    const user = at >= 0 ? authority.slice(0, at) : '';
-    const host = (at >= 0 ? authority.slice(at + 1) : authority).split(':')[0];
+    const userinfo = at >= 0 ? authority.slice(0, at) : '';
+    const hostPort = at >= 0 ? authority.slice(at + 1) : authority;
+    // The userinfo is `user:password`: only the user names the profile, the
+    // password never does. An IPv6 host keeps its brackets: its colons are
+    // part of the address, not a port separator.
+    const colon = userinfo.indexOf(':');
+    const user = colon >= 0 ? userinfo.slice(0, colon) : userinfo;
+    let host = hostPort;
+    if (host.startsWith('[')) {
+        const end = host.indexOf(']');
+        if (end >= 0) host = host.slice(0, end + 1);
+    } else {
+        host = host.split(':')[0];
+    }
     if (scheme === 's3') return host || user;
     if (user && host) return `${user}@${host}`;
     return host || user;

@@ -59,26 +59,28 @@ describe('filterSuggestions', () => {
 describe('placeholderRanges / applyTemplate / nextPlaceholder', () => {
     const template = 'sftp://{user}@{host}/{path}';
 
-    it('finds every placeholder as an offset range', () => {
+    it('finds every placeholder as an offset range, braces included', () => {
         expect(placeholderRanges(template)).toEqual([
-            { start: 8, end: 12, name: 'user' },
-            { start: 15, end: 19, name: 'host' },
-            { start: 22, end: 26, name: 'path' },
+            { start: 7, end: 13, name: 'user' },
+            { start: 14, end: 20, name: 'host' },
+            { start: 21, end: 27, name: 'path' },
         ]);
-        expect(placeholderRanges('gdrive://{account}')[0]).toEqual({ start: 10, end: 17, name: 'account' });
+        expect(placeholderRanges('gdrive://{account}')[0]).toEqual({ start: 9, end: 18, name: 'account' });
         expect(placeholderRanges('plain://host')).toEqual([]);
+        // An emptied placeholder `{}` is not a range: it cannot trap Tab.
+        expect(placeholderRanges('sftp://{}@host')).toEqual([]);
     });
 
-    it('Tab on a fresh field inserts the template and selects the first placeholder', () => {
+    it('Tab on a fresh field inserts the template and selects the first placeholder with its braces', () => {
         const applied = applyTemplate(template);
         expect(applied.value).toBe(template);
-        expect(applied.selection).toEqual({ start: 8, end: 12, name: 'user' });
+        expect(applied.selection).toEqual({ start: 7, end: 13, name: 'user' });
     });
 
     it('Tab jumps to the next placeholder and then past the last one', () => {
-        expect(nextPlaceholder(template, 8)?.name).toBe('host');
-        expect(nextPlaceholder(template, 15)?.name).toBe('path');
-        expect(nextPlaceholder(template, 22)).toBeNull();
+        expect(nextPlaceholder(template, 7)?.name).toBe('host');
+        expect(nextPlaceholder(template, 14)?.name).toBe('path');
+        expect(nextPlaceholder(template, 21)).toBeNull();
         expect(nextPlaceholder(template, 0)?.name).toBe('user');
     });
 });
@@ -100,6 +102,18 @@ describe('hasInlinePassword', () => {
         expect(hasInlinePassword('sftp://bob@host')).toBe(false);
         expect(hasInlinePassword('not a url')).toBe(false);
     });
+
+    it('reads only the authority: a colon in path, query or fragment is not a password', () => {
+        expect(hasInlinePassword('sftp://host:2222/path@x')).toBe(false);
+        expect(hasInlinePassword('sftp://host/reports@2024')).toBe(false);
+        expect(hasInlinePassword('sftp://host/?next=/a:b@c')).toBe(false);
+        expect(hasInlinePassword('sftp://host/#frag:ment@x')).toBe(false);
+        expect(hasInlinePassword('sftp://bob:secret@host:2222/')).toBe(true);
+        // An empty user or password is not an inline credential.
+        expect(hasInlinePassword('sftp://bob:@host')).toBe(false);
+        expect(hasInlinePassword('sftp://:pw@host')).toBe(false);
+        expect(hasInlinePassword('sftp://@host')).toBe(false);
+    });
 });
 
 describe('suggestProfileName', () => {
@@ -110,6 +124,21 @@ describe('suggestProfileName', () => {
         expect(suggestProfileName('proton://work')).toBe('work');
         expect(suggestProfileName('')).toBe('');
     });
+
+    it('never copies the inline password into the profile name', () => {
+        const named = suggestProfileName('sftp://bob:SuperSecret@example.com/reports');
+        expect(named).toBe('bob@example.com');
+        expect(named).not.toContain('SuperSecret');
+        const s3 = suggestProfileName('s3://AKIAIOSFODNN7:SecretKey@my-bucket?region=eu-1');
+        expect(s3).toBe('my-bucket');
+        expect(s3).not.toContain('SecretKey');
+    });
+
+    it('keeps an IPv6 host whole instead of truncating it at the first colon', () => {
+        expect(suggestProfileName('sftp://bob@[2001:db8::1]:2222/reports')).toBe('bob@[2001:db8::1]');
+        expect(suggestProfileName('sftp://[2001:db8::1]:2222/')).toBe('[2001:db8::1]');
+        expect(suggestProfileName('sftp://bob:pw@[2001:db8::1]/')).toBe('bob@[2001:db8::1]');
+    });
 });
 
 describe('suggestionForValue', () => {
@@ -118,5 +147,12 @@ describe('suggestionForValue', () => {
         expect(suggestionForValue('sftp://h')?.signIn).toBeUndefined();
         expect(suggestionForValue('gdrive://')?.signIn).toBe(true);
         expect(suggestionForValue('nope')).toBeNull();
+    });
+
+    it('resolves the backend-only aliases ftpes, http and https too', () => {
+        expect(suggestionForValue('ftpes://nas.lan')?.scheme).toBe('ftps');
+        expect(suggestionForValue('ftpes://nas.lan')?.signIn).toBeUndefined();
+        expect(suggestionForValue('https://dav.example.com')?.scheme).toBe('webdav');
+        expect(suggestionForValue('http://dav.example.com')?.scheme).toBe('webdav');
     });
 });

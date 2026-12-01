@@ -42,6 +42,15 @@ const typeInto = (el: HTMLInputElement, value: string) => act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
     el.dispatchEvent(new Event('input', { bubbles: true }));
 });
+// Typing over the current selection, the way the browser replaces it.
+const typeOver = (el: HTMLInputElement, text: string) => act(async () => {
+    const start = el.selectionStart ?? el.value.length;
+    const end = el.selectionEnd ?? el.value.length;
+    const next = el.value.slice(0, start) + text + el.value.slice(end);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, next);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.setSelectionRange(start + text.length, start + text.length);
+});
 const key = (el: Element, k: string, opts: { shiftKey?: boolean } = {}) => {
     let event: KeyboardEvent | null = null;
     act(() => {
@@ -54,31 +63,48 @@ const key = (el: Element, k: string, opts: { shiftKey?: boolean } = {}) => {
 const flush = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
 
 describe('ConnectUrlModal', () => {
-    it('Tab completes the typed fragment into a template and selects the first placeholder', async () => {
+    it('Tab completes the typed fragment into a template and selects the first placeholder with its braces', async () => {
         await render(() => {});
         const el = input();
         await typeInto(el, 'sft');
         await key(el, 'Tab');
         await flush();
         expect(el.value).toBe('sftp://{user}@{host}/{path}');
-        expect(el.selectionStart).toBe(8);
-        expect(el.selectionEnd).toBe(12);
-        expect(el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)).toBe('user');
+        expect(el.selectionStart).toBe(7);
+        expect(el.selectionEnd).toBe(13);
+        expect(el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)).toBe('{user}');
     });
 
-    it('Tab jumps through the placeholders user -> host -> path', async () => {
+    it('Tab jumps through the placeholders {user} -> {host} -> {path}', async () => {
         await render(() => {});
         const el = input();
         await typeInto(el, 'sft');
         await key(el, 'Tab');
         await flush();
         await key(el, 'Tab');
-        expect(el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)).toBe('host');
+        expect(el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)).toBe('{host}');
         await key(el, 'Tab');
-        expect(el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)).toBe('path');
-        // Past the last placeholder the caret moves to the end.
-        await key(el, 'Tab');
+        expect(el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)).toBe('{path}');
+        // Past the last placeholder the caret moves to the end once...
+        const tabEnd = key(el, 'Tab');
+        expect(tabEnd.defaultPrevented).toBe(true);
         expect(el.selectionStart).toBe(el.value.length);
+        // ...and the next Tab leaves the field instead of trapping focus.
+        const tabOut = key(el, 'Tab');
+        expect(tabOut.defaultPrevented).toBe(false);
+    });
+
+    it('typing over a selected placeholder replaces the braces too', async () => {
+        await render(() => {});
+        const el = input();
+        await typeInto(el, 'sft');
+        await key(el, 'Tab');
+        await flush();
+        await typeOver(el, 'bob');
+        expect(el.value).toBe('sftp://bob@{host}/{path}');
+        expect(el.value).not.toContain('{user}');
+        await key(el, 'Tab');
+        expect(el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)).toBe('{host}');
     });
 
     it('Enter submits the URL to open_launch_url and closes on success', async () => {
@@ -119,7 +145,7 @@ describe('ConnectUrlModal', () => {
         await flush();
         const tab2 = key(el, 'Tab');
         expect(tab2.defaultPrevented).toBe(true);
-        expect(el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)).toBe('host');
+        expect(el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)).toBe('{host}');
     });
 
     it('Escape closes the modal', async () => {
@@ -203,5 +229,75 @@ describe('ConnectUrlModal', () => {
         expect(invoke).not.toHaveBeenCalledWith('open_launch_url', expect.anything());
         expect(onClose).not.toHaveBeenCalled();
         expect(host.textContent).toContain('STORE_NOT_READY');
+    });
+
+    it('switching from a direct scheme with a password to a sign-in scheme drops the password', async () => {
+        const onClose = vi.fn();
+        invoke.mockResolvedValue(undefined);
+        await render(onClose);
+        const el = input();
+        await typeInto(el, 'sftp://bob@example.com/reports');
+        const pw = host.querySelector('input[type="password"]') as HTMLInputElement;
+        await typeInto(pw, 'hunter2');
+        // Changing the URL to an OAuth scheme hides the field and clears it.
+        await typeInto(el, 'gdrive://work');
+        await flush();
+        expect(host.querySelector('input[type="password"]')).toBeNull();
+        await key(el, 'Enter');
+        await flush();
+        expect(invoke).toHaveBeenCalledWith('open_launch_url', { url: 'gdrive://work', password: null });
+        expect(onClose).toHaveBeenCalled();
+    });
+
+    it('saves an ftpes:// alias URL through the parsed request protocol', async () => {
+        const onClose = vi.fn();
+        invoke.mockImplementation(async (cmd: string) => cmd === 'parse_launch_url'
+            ? { kind: 'remoteUrl', protocol: 'ftp', server: 'nas.lan', username: 'bob', port: 21, options: { tlsMode: 'explicit' } }
+            : undefined);
+        saveLaunchUrlProfile.mockResolvedValue({ id: 'srv_1' });
+        await render(onClose);
+        const el = input();
+        await typeInto(el, 'ftpes://bob@nas.lan/pub');
+        const checkbox = host.querySelector('#connect-url-save') as HTMLInputElement;
+        expect(checkbox.disabled).toBe(false);
+        await act(async () => { checkbox.click(); });
+        await key(el, 'Enter');
+        await flush();
+        expect(invoke).toHaveBeenCalledWith('parse_launch_url', { url: 'ftpes://bob@nas.lan/pub', password: null });
+        expect(saveLaunchUrlProfile).toHaveBeenCalledWith(
+            expect.objectContaining({ protocol: 'ftp', server: 'nas.lan' }), 'bob@nas.lan', undefined,
+        );
+        expect(invoke).toHaveBeenCalledWith('open_launch_url', { url: 'ftpes://bob@nas.lan/pub', password: null });
+        expect(onClose).toHaveBeenCalled();
+    });
+
+    it('Enter on the Profile Name field submits too', async () => {
+        const onClose = vi.fn();
+        invoke.mockImplementation(async (cmd: string) => cmd === 'parse_launch_url'
+            ? { kind: 'remoteUrl', protocol: 'sftp', server: 'example.com', username: 'bob', port: 22 }
+            : undefined);
+        saveLaunchUrlProfile.mockResolvedValue({ id: 'srv_1' });
+        await render(onClose);
+        const el = input();
+        await typeInto(el, 'sftp://bob@example.com/reports');
+        const checkbox = host.querySelector('#connect-url-save') as HTMLInputElement;
+        await act(async () => { checkbox.click(); });
+        const nameInput = [...host.querySelectorAll('input[type="text"]')].find((i) => (i as HTMLInputElement).placeholder === 'connectUrl.profileName') as HTMLInputElement;
+        expect(nameInput.value).toBe('bob@example.com');
+        await key(nameInput, 'Enter');
+        await flush();
+        expect(invoke).toHaveBeenCalledWith('open_launch_url', { url: 'sftp://bob@example.com/reports', password: null });
+        expect(onClose).toHaveBeenCalled();
+    });
+
+    it('suggests a profile name without the inline password', async () => {
+        await render(() => {});
+        const el = input();
+        await typeInto(el, 'sftp://bob:SuperSecret@example.com/reports');
+        const checkbox = host.querySelector('#connect-url-save') as HTMLInputElement;
+        await act(async () => { checkbox.click(); });
+        const nameInput = [...host.querySelectorAll('input[type="text"]')].find((i) => (i as HTMLInputElement).placeholder === 'connectUrl.profileName') as HTMLInputElement;
+        expect(nameInput.value).toBe('bob@example.com');
+        expect(nameInput.value).not.toContain('SuperSecret');
     });
 });

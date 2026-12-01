@@ -84,6 +84,20 @@ describe('saveLaunchUrlProfile', () => {
         expect(rollbackList).toEqual([]);
     });
 
+    it('an inline URL password goes to the vault only, never into the profile record', async () => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        storeProfiles.mockImplementation(async (profiles) => profiles);
+        invoke.mockResolvedValue(undefined);
+        const withInline = { ...baseRequest, password: 'inline-secret' } as OpenRequest;
+        const profile = await saveLaunchUrlProfile(withInline, '', undefined);
+        const cred = invoke.mock.calls.find((c) => c[0] === 'store_credential');
+        expect(cred).toBeDefined();
+        expect(cred![1]).toEqual({ account: `server_${profile.id}`, password: 'inline-secret' });
+        expect(profile.hasStoredCredential).toBe(true);
+        // The profile record itself never carries the secret.
+        expect(JSON.stringify(profile)).not.toContain('inline-secret');
+    });
+
     it('fails closed when the vault read refuses (locked or account switched)', async () => {
         readForWrite.mockRejectedValue(new Error('STORE_NOT_READY'));
         await expect(saveLaunchUrlProfile(baseRequest, '', 'hunter2')).rejects.toThrow('STORE_NOT_READY');

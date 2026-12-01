@@ -454,7 +454,12 @@ pub fn launch_url_request(raw: &str, password: Option<&str>) -> Result<OpenReque
     let mut request = parse_remote_url(raw)
         .ok_or_else(|| "The URL cannot be opened as a connection".to_string())?;
     let inline = target.url_secret.as_deref().filter(|s| !s.is_empty());
-    let masked = password.filter(|p| !p.is_empty());
+    // A sign-in (OAuth/account) URL opens through a saved, authorized profile
+    // and never takes a password: the dialog's masked field is dropped here,
+    // so no secret travels with such a link.
+    let masked = password
+        .filter(|p| !p.is_empty())
+        .filter(|_| !request.sign_in);
     match (inline, masked) {
         (Some(_), Some(_)) => {
             return Err(
@@ -1674,5 +1679,24 @@ mod tests {
         // An empty masked password changes nothing.
         let req = launch_url_request("sftp://bob:inlinepw@example.com/", Some("")).unwrap();
         assert_eq!(req.password.as_deref(), Some("inlinepw"));
+    }
+
+    #[test]
+    fn launch_url_request_drops_the_masked_password_on_a_sign_in_url() {
+        // A sign-in (OAuth/account) link never carries the dialog's masked
+        // password: it opens through a saved, authorized profile.
+        let req = launch_url_request("googledrive://work", Some("hunter2")).unwrap();
+        assert!(req.sign_in);
+        assert_eq!(req.password, None);
+        assert!(!req.path.contains("hunter2"));
+
+        let req = launch_url_request("drive://work/Photos", Some("hunter2")).unwrap();
+        assert!(req.sign_in);
+        assert_eq!(req.password, None);
+
+        // A direct scheme still takes the masked password.
+        let req = launch_url_request("sftp://bob@example.com/", Some("hunter2")).unwrap();
+        assert!(!req.sign_in);
+        assert_eq!(req.password.as_deref(), Some("hunter2"));
     }
 }

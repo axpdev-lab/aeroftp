@@ -87,15 +87,22 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
         setSubmitting(true);
         setError(null);
         try {
-            const masked = password || null;
+            // The masked field is sent only for a direct scheme: a sign-in
+            // (OAuth/account) URL opens through a saved profile and never
+            // carries a password.
+            const masked = showPassword && password ? password : null;
             // Save first and fail closed: if the vault is locked or the
-            // account changed, nothing is connected or stored.
-            if (saveToServers && suggestion && !signIn) {
+            // account changed, nothing is connected or stored. Any backend
+            // scheme saves, also one reachable only through an alias
+            // (`ftpes://`), so the parsed request's protocol decides.
+            if (saveToServers && !signIn) {
                 const request = await invoke<OpenRequest>('parse_launch_url', { url, password: masked });
-                await saveLaunchUrlProfile(request, profileName, password || undefined);
-                // Saved once: a retry after a failed connect must not write a
-                // duplicate profile.
-                setSaveToServers(false);
+                if (request.protocol) {
+                    await saveLaunchUrlProfile(request, profileName, password || undefined);
+                    // Saved once: a retry after a failed connect must not write a
+                    // duplicate profile.
+                    setSaveToServers(false);
+                }
             }
             await invoke('open_launch_url', { url, password: masked });
             close();
@@ -121,10 +128,16 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
             // so keyboard users can always reach the other fields.
             if (e.shiftKey) return;
             if (placeholderRanges(value).length > 0) {
-                e.preventDefault();
                 const next = nextPlaceholder(value, input.selectionStart ?? value.length);
-                const at = next ?? { start: value.length, end: value.length, name: '' };
-                input.setSelectionRange(at.start, at.end);
+                if (next) {
+                    e.preventDefault();
+                    input.setSelectionRange(next.start, next.end);
+                } else if ((input.selectionStart ?? value.length) < value.length) {
+                    // Past the last placeholder: one jump to the end of the
+                    // URL, then Tab leaves the field on the next press.
+                    e.preventDefault();
+                    input.setSelectionRange(value.length, value.length);
+                }
             } else if (!schemeOfValue(value) && listVisible && suggestions.length > 0) {
                 e.preventDefault();
                 applySuggestion(suggestions[Math.min(active, suggestions.length - 1)]);
@@ -179,11 +192,19 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                             spellCheck={false}
                             placeholder={t('connectUrl.placeholder')}
                             onChange={(e) => {
-                                setValue(e.target.value);
+                                const next = e.target.value;
+                                setValue(next);
                                 setError(null);
                                 setActive(0);
                                 setListVisible(true);
-                                if (!nameEdited) setProfileName(suggestProfileName(e.target.value));
+                                // Switching to a sign-in scheme drops the masked
+                                // password and the save flag: an OAuth link
+                                // opens through a saved profile, never with one.
+                                if (suggestionForValue(next)?.signIn === true) {
+                                    setPassword('');
+                                    setSaveToServers(false);
+                                }
+                                if (!nameEdited) setProfileName(suggestProfileName(next));
                             }}
                             onKeyDown={onKeyDown}
                             onFocus={() => setListVisible(true)}
@@ -221,7 +242,7 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                             type="password"
                             autoComplete="new-password"
                             value={password}
-                            placeholder={t('connectUrl.password')}
+                            placeholder={saveToServers ? t('connectUrl.password') : t('common.password')}
                             onChange={(e) => setPassword(e.target.value)}
                             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void submit(); } }}
                             className="w-full px-3 py-2 border rounded-lg text-sm bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500"
@@ -250,6 +271,7 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                             value={profileName}
                             placeholder={t('connectUrl.profileName')}
                             onChange={(e) => { setNameEdited(true); setProfileName(e.target.value); }}
+                            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void submit(); } }}
                             className="w-full px-3 py-2 border rounded-lg text-sm bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500"
                         />
                     )}

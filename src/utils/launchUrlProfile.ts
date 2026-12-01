@@ -155,7 +155,13 @@ const endpointHostPort = (endpoint: string | undefined): { host: string; port?: 
   try {
     const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`);
     if (!url.hostname) return null;
-    return { host: url.hostname.toLowerCase(), port: url.port ? Number(url.port) : undefined };
+    // An endpoint that spells no port dials the scheme's own one: 80 for
+    // `http:`, 443 for `https:` (the scheme an endpoint without one gets),
+    // not the connection protocol's default.
+    const port = url.port
+      ? Number(url.port)
+      : url.protocol === 'http:' ? 80 : url.protocol === 'https:' ? 443 : undefined;
+    return { host: url.hostname.toLowerCase(), port };
   } catch {
     return null;
   }
