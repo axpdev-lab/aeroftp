@@ -346,6 +346,11 @@ windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_Security",
+    # MSIX StartupTask (store_startup_task.rs): WinRT StartupTask::GetAsync /
+    # RequestEnableAsync / Disable / State, and GetTickCount64 for the
+    # packaged launch detection in lib.rs.
+    "ApplicationModel",
+    "Win32_System_SystemInformation",
     # Vault file hardening (windows_acl.rs): SetNamedSecurityInfoW +
     # SetEntriesInAclW build the DACL from the process token's user SID.
     # Replaces the old `icacls %USERNAME%` shell-out, which could lock a

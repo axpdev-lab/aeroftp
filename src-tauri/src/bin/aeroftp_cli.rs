@@ -7080,6 +7080,22 @@ fn record_update_check_at(
     }
 }
 
+/// The update notice wording depends on the install source: a Store (MSIX)
+/// build is updated from the Microsoft Store, every other build from GitHub.
+/// Pure so the choice is unit-testable off Windows; the caller passes the live
+/// `is_packaged()` answer.
+fn update_notice_message(packaged: bool, current: &str, latest: &str) -> String {
+    if packaged {
+        format!(
+            "Update available: v{current} -> v{latest} (update AeroFTP from the Microsoft Store)"
+        )
+    } else {
+        format!(
+            "Update available: v{current} -> v{latest} (download the latest release from GitHub)"
+        )
+    }
+}
+
 async fn maybe_check_for_updates(cli: &Cli) {
     if cli.quiet {
         return;
@@ -7103,9 +7119,12 @@ async fn maybe_check_for_updates(cli: &Cli) {
     let fetched = fetch_latest_release_version().await;
     if let Some(latest_version) = record_update_check_at(&path, loaded, now, fetched) {
         eprintln!(
-            "Update available: v{} -> v{} (download the latest release from GitHub)",
-            env!("CARGO_PKG_VERSION"),
-            latest_version
+            "{}",
+            update_notice_message(
+                ftp_client_gui_lib::windows_packaging::is_packaged(),
+                env!("CARGO_PKG_VERSION"),
+                &latest_version
+            )
         );
     }
 }
@@ -84830,6 +84849,18 @@ mod isolated_cli;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn update_notice_points_store_builds_at_the_store() {
+        assert_eq!(
+            super::update_notice_message(true, "4.2.8", "4.3.0"),
+            "Update available: v4.2.8 -> v4.3.0 (update AeroFTP from the Microsoft Store)"
+        );
+        assert_eq!(
+            super::update_notice_message(false, "4.2.8", "4.3.0"),
+            "Update available: v4.2.8 -> v4.3.0 (download the latest release from GitHub)"
+        );
+    }
+
     /// A relocation whose discard of the source's Proton session failed after
     /// the Move committed ends as that Move, with the error as a warning; any
     /// other error stays an error.
