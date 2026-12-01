@@ -105,10 +105,12 @@ const PROTOCOL_ITEMS: DiscoverItem[] = [
 /** Object storage items defined at protocol level (not in provider registry) */
 const OBJECT_STORAGE_ITEMS: DiscoverItem[] = [
     { id: 'azure-generic', name: 'Azure Blob', description: 'Azure Blob Storage', protocol: 'azure', badge: 'HMAC', isGeneric: true, healthCheckUrl: 'https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration', source: 'protocol' },
-    // Generic OpenStack Swift: self-hosted Keystone or any Swift cloud. No
-    // providerId, so the Quick Connect Swift form opens blank (auth URL,
-    // account, password/key; the container is discovered per account).
-    { id: 'swift-generic', name: 'OpenStack Swift', description: 'OpenStack Swift object storage (self-hosted Keystone or any Swift cloud)', protocol: 'swift', badge: 'Swift', isGeneric: true, source: 'protocol', searchAliases: ['openstack', 'swift', 'keystone', 'object storage'] },
+    // Generic OpenStack Swift: self-hosted, over the auth flows the connector
+    // actually speaks (Keystone v2 / TempAuth, not Keystone v3). No
+    // providerId, so the Quick Connect Swift form opens blank and the auth URL
+    // must be filled in explicitly (the Blomp default belongs to the Blomp
+    // preset alone).
+    { id: 'swift-generic', name: 'OpenStack Swift', description: 'Self-hosted OpenStack Swift object storage (Keystone v2 or TempAuth)', protocol: 'swift', badge: 'Swift', isGeneric: true, source: 'protocol', searchAliases: ['openstack', 'swift', 'keystone', 'object storage'] },
 ];
 
 const DEVELOPER_ITEMS: DiscoverItem[] = [
@@ -231,6 +233,8 @@ export const DISCOVER_DESC_KEYS: Record<string, string> = {
     'imagekit': 'protocol.discoverImageKit',
     'uploadcare': 'protocol.discoverUploadcare',
     'cloudinary': 'protocol.discoverCloudinary',
+    // Generic protocol tiles
+    'swift-generic': 'protocol.discoverSwiftGeneric',
     // Devices (APPENDIX-DEVICE-PROFILES)
     'mtp-portable': 'protocol.discoverMtpPortable',
 };

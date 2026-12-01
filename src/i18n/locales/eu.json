@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "InfiniCloud nodo zerbitzaria bilatzen...",
             "rebexDemoDisclaimer": "Rebex-ek eskainitako irakurtzeko soilik den demo zerbitzaria. Rebex-ek fitxategi-transferentzia segurua (SFTP, FTP/S, SSH) egiteko .NET liburutegiak eta zerbitzariak garatzen ditu.",
             "discoverCustomS3": "Konektatu edozein S3-rekin bateragarria den biltegiratze-zerbitzura",
+            "discoverSwiftGeneric": "Auto-ostatutako OpenStack Swift objektu biltegiratzea (Keystone v2 edo TempAuth)",
             "discoverCustomWebdav": "Konektatu edozein WebDAV-rekin bateragarria den zerbitzarira",
             "discoverAmazonS3": "Amazon Web Services S3 hodei-objektu biltegiratzea",
             "discoverGoogleCloudStorage": "Google Cloud S3-rekin bateragarria den objektu biltegiratzea (5 GB doan)",

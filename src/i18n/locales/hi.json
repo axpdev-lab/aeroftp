@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "InfiniCloud नोड सर्वर खोजा जा रहा है...",
             "rebexDemoDisclaimer": "Rebex द्वारा प्रदान किया गया केवल-पढ़ने योग्य डेमो सर्वर। Rebex सुरक्षित फ़ाइल ट्रांसफर (SFTP, FTP/S, SSH) के लिए .NET लाइब्रेरी और सर्वर विकसित करता है।",
             "discoverCustomS3": "किसी भी S3-संगत स्टोरेज सेवा से कनेक्ट करें",
+            "discoverSwiftGeneric": "स्व-होस्टेड OpenStack Swift ऑब्जेक्ट स्टोरेज (Keystone v2 या TempAuth)",
             "discoverCustomWebdav": "किसी भी WebDAV-संगत सर्वर से कनेक्ट करें",
             "discoverAmazonS3": "Amazon Web Services S3 क्लाउड ऑब्जेक्ट स्टोरेज",
             "discoverGoogleCloudStorage": "Google Cloud S3-संगत ऑब्जेक्ट स्टोरेज (5 GB मुफ्त)",

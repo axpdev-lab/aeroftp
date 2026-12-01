@@ -126,7 +126,7 @@
     "logoId": "swift",
     "country": "",
     "freeGb": null,
-    "freeNote": "self-hosted / any Keystone cloud",
+    "freeNote": "self-hosted, Keystone v2/TempAuth",
     "freeRequiresCard": false,
     "regions": [],
     "protocols": [

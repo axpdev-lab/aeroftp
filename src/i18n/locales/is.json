@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "Uppgötvar InfiniCloud hnútþjón...",
             "rebexDemoDisclaimer": "Kynningarþjónn með lesaðgangi eingöngu frá Rebex. Rebex þróar .NET söfn og þjóna fyrir öruggar skráaflutningar (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Tengdu við hvaða S3-samhæfða geymsluþjónustu sem er",
+            "discoverSwiftGeneric": "Sjálfshýst OpenStack Swift-hlutgeymsla (Keystone v2 eða TempAuth)",
             "discoverCustomWebdav": "Tengdu við hvaða WebDAV-samhæfðan þjón sem er",
             "discoverAmazonS3": "Amazon Web Services S3 skýjahlutageymla",
             "discoverGoogleCloudStorage": "Google Cloud S3-samhæfð hlutageymla (5 GB ókeypis)",

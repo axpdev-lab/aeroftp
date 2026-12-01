@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "Ανακάλυψη διακομιστή κόμβου InfiniCloud...",
             "rebexDemoDisclaimer": "Διακομιστής επίδειξης μόνο για ανάγνωση από τη Rebex. Η Rebex αναπτύσσει βιβλιοθήκες και διακομιστές .NET για ασφαλή μεταφορά αρχείων (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Σύνδεση σε οποιαδήποτε υπηρεσία αποθήκευσης συμβατή με S3",
+            "discoverSwiftGeneric": "Αυτοφιλοξενούμενη αποθήκευση αντικειμένων OpenStack Swift (Keystone v2 ή TempAuth)",
             "discoverCustomWebdav": "Σύνδεση σε οποιονδήποτε διακομιστή συμβατό με WebDAV",
             "discoverAmazonS3": "Amazon Web Services S3 αποθήκευση αντικειμένων στο cloud",
             "discoverGoogleCloudStorage": "Google Cloud αποθήκευση αντικειμένων συμβατή με S3 (5 GB δωρεάν)",

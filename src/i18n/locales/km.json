@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "កំពុងស្វែងរកម៉ាស៊ីនបម្រើ InfiniCloud...",
             "rebexDemoDisclaimer": "ម៉ាស៊ីនមេបង្ហាញដែលអានបានតែប៉ុណ្ណោះ ផ្ដល់ដោយ Rebex។ Rebex អភិវឌ្ឍបណ្ណាល័យ .NET និងម៉ាស៊ីនមេសម្រាប់ការផ្ទេរឯកសារប្រកបដោយសុវត្ថិភាព (SFTP, FTP/S, SSH)។",
             "discoverCustomS3": "ភ្ជាប់ទៅសេវាកម្មផ្ទុកដែលឆបគ្នា S3 ណាមួយ",
+            "discoverSwiftGeneric": "ការផ្ទុកវត្ថុ OpenStack Swift ម៉ាស៊ីនខ្លួនឯង (Keystone v2 ឬ TempAuth)",
             "discoverCustomWebdav": "ភ្ជាប់ទៅម៉ាស៊ីនមេដែលឆបគ្នា WebDAV ណាមួយ",
             "discoverAmazonS3": "Amazon Web Services S3 ការផ្ទុកវត្ថុពពក",
             "discoverGoogleCloudStorage": "Google Cloud ការផ្ទុកវត្ថុឆបគ្នា S3 (5 GB ឥតគិតថ្លៃ)",

@@ -4,7 +4,8 @@
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createElement } from 'react';
-import { PROVIDER_LOGOS, S3BucketLogo, WebDavLogo, OpenStackSwiftLogo } from './ProviderLogos';
+import { PROVIDER_LOGOS, S3CategoryLogo, WebDavLogo, OpenStackSwiftLogo } from './ProviderLogos';
+import { Bucket } from './connectionMethodIcons';
 import { getServerIcon } from './IntroHub/ServerCard';
 import type { ServerProfile } from '../types';
 
@@ -16,7 +17,7 @@ const profile = (partial: Partial<ServerProfile>): ServerProfile => partial as S
 
 describe('generic protocol logos in PROVIDER_LOGOS', () => {
     it('maps the generic s3 / webdav / swift protocols to their category glyphs', () => {
-        expect(PROVIDER_LOGOS['s3']).toBe(S3BucketLogo);
+        expect(PROVIDER_LOGOS['s3']).toBe(S3CategoryLogo);
         expect(PROVIDER_LOGOS['webdav']).toBe(WebDavLogo);
         expect(PROVIDER_LOGOS['swift']).toBe(OpenStackSwiftLogo);
     });
@@ -32,11 +33,13 @@ describe('generic protocol logos in PROVIDER_LOGOS', () => {
 });
 
 describe('getServerIcon: generic profiles vs presets', () => {
-    it('a generic S3 profile wears the bucket glyph, not a brand logo', () => {
+    it('a generic S3 profile wears the shared bucket glyph, not a brand logo', () => {
         const html = renderToStaticMarkup(createElement(() => <>{getServerIcon(profile({ protocol: 's3' }))}</>));
         expect(html).toContain('<svg');
         expect(html).not.toContain('<img');
-        expect(html).toBe(renderToStaticMarkup(createElement(S3BucketLogo, { size: 20 })));
+        // The generic S3 glyph IS the shared Bucket (handle included), the same
+        // one the sidebar S3 filter wears: identical markup, not a lookalike.
+        expect(html).toBe(renderToStaticMarkup(createElement(Bucket, { size: 20 })));
     });
 
     it('a generic WebDAV profile wears the globe glyph', () => {
@@ -65,8 +68,8 @@ describe('getServerIcon: generic profiles vs presets', () => {
         expect(blomp).toContain('blomp.png');
     });
 
-    it('a preset without its own logo (custom-s3) still gets the generic S3 bucket', () => {
+    it('a preset without its own logo (custom-s3) still gets the shared S3 bucket glyph', () => {
         const html = renderToStaticMarkup(createElement(() => <>{getServerIcon(profile({ protocol: 's3', providerId: 'custom-s3' }))}</>));
-        expect(html).toBe(renderToStaticMarkup(createElement(S3BucketLogo, { size: 20 })));
+        expect(html).toBe(renderToStaticMarkup(createElement(Bucket, { size: 20 })));
     });
 });

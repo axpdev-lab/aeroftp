@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "InfiniCloud düğüm sunucusu keşfediliyor...",
             "rebexDemoDisclaimer": "Rebex tarafından sağlanan salt okunur demo sunucusu. Rebex, güvenli dosya aktarımı (SFTP, FTP/S, SSH) için .NET kütüphaneleri ve sunucuları geliştirmektedir.",
             "discoverCustomS3": "Herhangi bir S3 uyumlu depolama hizmetine bağlanın",
+            "discoverSwiftGeneric": "Kendi barındırılan OpenStack Swift nesne depolama (Keystone v2 veya TempAuth)",
             "discoverCustomWebdav": "Herhangi bir WebDAV uyumlu sunucuya bağlanın",
             "discoverAmazonS3": "Amazon Web Services S3 bulut nesne depolama",
             "discoverGoogleCloudStorage": "Google Cloud S3 uyumlu nesne depolama (5 GB ücretsiz)",

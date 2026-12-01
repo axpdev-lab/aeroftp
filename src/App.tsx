@@ -7855,7 +7855,10 @@ const App: React.FC = () => {
     if (protocol === 'swift') {
       return {
         ...params,
-        server: params.server || 'https://authenticate.blomp.com',
+        // The Blomp auth URL belongs to the Blomp preset only. A generic Swift
+        // profile must name its own auth URL: defaulting an empty host here
+        // would send that cloud's credentials to Blomp's Keystone.
+        server: params.server || (params.providerId === 'blomp' ? 'https://authenticate.blomp.com' : ''),
         port: params.port || 443,
       };
     }
@@ -9074,7 +9077,7 @@ const App: React.FC = () => {
       // blank endpoint: buildProviderParams runs `mega-webdav /` to fill it, so
       // neither field is required here (#215).
       const isAnonymousBridge = !!effectiveParams.options?.anonymous;
-      if ((!effectiveParams.server && !infinicloudWithApiKey && !isAnonymousBridge && protocol !== 'ftp' && protocol !== 'ftps' && protocol !== 'mega' && protocol !== 'proton' && protocol !== 'internxt' && protocol !== 'filen' && protocol !== 'kdrive' && protocol !== 'jottacloud' && protocol !== 'drime' && protocol !== 'azure' && protocol !== 'opendrive' && protocol !== 'yandexdisk' && protocol !== 'github' && protocol !== 'swift') || (!effectiveParams.username && protocol !== 'github' && protocol !== 'proton' && !isAnonymousBridge)) {
+      if ((!effectiveParams.server && !infinicloudWithApiKey && !isAnonymousBridge && protocol !== 'ftp' && protocol !== 'ftps' && protocol !== 'mega' && protocol !== 'proton' && protocol !== 'internxt' && protocol !== 'filen' && protocol !== 'kdrive' && protocol !== 'jottacloud' && protocol !== 'drime' && protocol !== 'azure' && protocol !== 'opendrive' && protocol !== 'yandexdisk' && protocol !== 'github') || (!effectiveParams.username && protocol !== 'github' && protocol !== 'proton' && !isAnonymousBridge)) {
         notify.error(t('toast.missingFields'), t('toast.fillEndpointCreds'));
         return;
       }
@@ -9183,7 +9186,9 @@ const App: React.FC = () => {
               : protocol === 'mega' || protocol === 'internxt' || protocol === 'filen'
                 ? effectiveParams.username
                 : protocol === 'swift'
-                  ? `Blomp ${effectiveParams.username}`
+                  ? (effectiveParams.providerId === 'blomp'
+                    ? `Blomp ${effectiveParams.username}`
+                    : serverHost(effectiveParams.server))
                   : effectiveParams.providerId === 'felicloud'
                     ? `Felicloud ${effectiveParams.username}`
                     : effectiveParams.providerId === 'infinicloud'

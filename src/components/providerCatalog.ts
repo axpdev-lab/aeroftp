@@ -170,11 +170,12 @@ export const PROVIDER_CATALOG: CatalogCompany[] = [
       freeNote: '+40 GB per referral',
       protocols: [{ label: 'Swift', protocol: 'swift', providerId: 'blomp', category: 'cloud-storage' }] },
     // Generic OpenStack Swift: not a company with a free tier, but the
-    // self-hosted / any-Keystone entry point for the swift protocol. No
-    // providerId, so Quick Connect opens the plain Swift form (auth URL,
+    // self-hosted entry point for the swift protocol, over the auth flows the
+    // connector actually speaks (Keystone v2 / TempAuth, not Keystone v3).
+    // No providerId, so Quick Connect opens the plain Swift form (auth URL,
     // account, password/key; the container is discovered per account).
     { company: 'OpenStack Swift', logoId: 'swift', countryCode: '', freeStorageGb: null,
-      freeNote: 'self-hosted / any Keystone cloud',
+      freeNote: 'self-hosted, Keystone v2/TempAuth',
       searchAliases: ['openstack', 'swift', 'keystone', 'object storage'],
       protocols: [{ label: 'Swift', protocol: 'swift', category: 'object-storage' }] },
     { company: 'Storj', logoId: 'storj', countryCode: 'US', freeStorageGb: null,

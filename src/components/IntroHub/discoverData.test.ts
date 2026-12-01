@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it } from 'vitest';
-import { buildDiscoverCategories, getTotalServiceCount } from './discoverData';
+import { buildDiscoverCategories, DISCOVER_DESC_KEYS, getTotalServiceCount } from './discoverData';
 
 describe('Add Service grid: generic OpenStack Swift tile', () => {
     it('appears in the object-storage category, searchable and launchable to the plain Swift form', () => {
@@ -30,5 +30,15 @@ describe('Add Service grid: generic OpenStack Swift tile', () => {
     it('does not displace Blomp from the cloud-storage category', () => {
         const cloud = buildDiscoverCategories().find(c => c.id === 'cloud-storage');
         expect(cloud!.items.find(i => i.id === 'blomp')).toBeDefined();
+    });
+
+    it('describes only the auth flows the connector supports, via a translation key', () => {
+        const tile = buildDiscoverCategories().flatMap(c => c.items).find(i => i.id === 'swift-generic')!;
+        // The connector speaks Keystone v2 / TempAuth only: the public text
+        // must not promise "any Keystone cloud" or "any Swift cloud".
+        expect(tile.description).not.toMatch(/any [A-Za-z ]*cloud/i);
+        expect(tile.description).toContain('Keystone v2');
+        // The description follows the UI language instead of staying English.
+        expect(DISCOVER_DESC_KEYS['swift-generic']).toBe('protocol.discoverSwiftGeneric');
     });
 });

@@ -239,7 +239,7 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
 | Neon Object Storage | US | 5 GB (per project) | S3 |
 | Nextcloud | - | self-hosted | WebDAV |
 | OpenDrive | US | 5 GB | API, WebDAV |
-| OpenStack Swift | - | self-hosted / any Keystone cloud | Swift |
+| OpenStack Swift | - | self-hosted, Keystone v2/TempAuth | Swift |
 | Oracle Cloud | US | 20 GB (always-free, card req.) | S3* |
 | pCloud Drive | CH | 10 GB | OAuth, WebDAV* |
 | PixelUnion | EU | 16 GB (managed Immich) | API |

@@ -7,6 +7,7 @@
  */
 
 import React, { useId } from 'react';
+import { Bucket } from './connectionMethodIcons';
 
 interface LogoProps {
     size?: number;
@@ -21,24 +22,13 @@ interface LogoProps {
     color?: string;
 }
 
-// Generic S3 "bucket" glyph (issue #270, Ehud). A stroke-based bucket that
-// inherits `currentColor`, used in the Add Service list badges to tell an
-// S3 object-storage endpoint apart from a generic REST API at a glance.
-export const S3BucketLogo: React.FC<LogoProps> = ({ size = 16 }) => (
-    <svg
-        width={size}
-        height={size}
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={2}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-    >
-        <path d="M5 7l1.2 11.1a2 2 0 0 0 2 1.8h7.6a2 2 0 0 0 2-1.8L19 7" />
-        <ellipse cx="12" cy="6.5" rx="7" ry="2.5" />
-    </svg>
+// Generic S3: the shared `Bucket` glyph from connectionMethodIcons (the same
+// one the sidebar S3 filter and the connection-method map wear), so a generic
+// S3 profile shows exactly the same mark on every surface, handle included
+// (issue #270, Ehud). A lookalike bucket without the handle would leave My
+// Servers and its sidebar disagreeing again.
+export const S3CategoryLogo: React.FC<LogoProps> = ({ size = 16, color }) => (
+    <Bucket size={size} color={color} />
 );
 
 // Generic WebDAV: the shared `Globe` glyph (connectionMethodIcons WebDAV), so a
@@ -687,7 +677,7 @@ export const PROVIDER_LOGOS: Record<string, React.FC<LogoProps>> = {
     // profile without a preset providerId wears the same mark as its sidebar
     // category and list badge. Presets keep their brand logos via their own
     // providerId keys below.
-    's3': S3BucketLogo,
+    's3': S3CategoryLogo,
     'webdav': WebDavLogo,
     'swift': OpenStackSwiftLogo,
     'amazon-s3': AwsLogo,
