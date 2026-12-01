@@ -2621,6 +2621,11 @@ impl StorageProvider for OneDriveProvider {
             Some("the password")
         } else if options.password.is_some() && reused {
             Some("a password it is known to carry")
+        } else if deadline.is_some() && reused && result.expiration.is_none() {
+            // A link the item had keeps its own expiry, not the one sent:
+            // one Graph does not state may be none at all, a link that
+            // outlives the deadline asked for.
+            Some("an expiry it is known to carry")
         } else if deadline.is_some_and(|deadline| {
             result.expiration.is_some()
                 && !expiry.is_some_and(|at| {
@@ -2649,7 +2654,11 @@ impl StorageProvider for OneDriveProvider {
         Ok(ShareLinkResult {
             url,
             password: None,
-            expires_at: expiry.map(|at| at.to_rfc3339()),
+            // A link this call made expires when it was asked to, stated or
+            // not; shown without an expiry it would read as permanent.
+            expires_at: expiry
+                .map(|at| at.to_rfc3339())
+                .or_else(|| deadline.filter(|_| !reused).map(|at| at.to_rfc3339())),
         })
     }
 
@@ -3742,8 +3751,9 @@ mod tests {
     /// what was asked: a link it states has no password, or an expiry later
     /// than asked, is withheld, and removed only when this call made it (a
     /// link the item had before is left to its recipients). A setting Graph
-    /// leaves out is not taken as dropped. A refusal does not repeat the
-    /// password sent.
+    /// leaves out of a link this call made is not taken as dropped; on a
+    /// link the item had, a password or an expiry Graph does not state is
+    /// not the one sent. A refusal does not repeat the password sent.
     #[tokio::test]
     async fn a_onedrive_link_is_handed_out_only_as_graph_states_it() {
         use axum::response::IntoResponse;
@@ -3819,10 +3829,40 @@ mod tests {
                                 }))
                                 .into_response(),
                                 Some(_) => link("NEW3", serde_json::json!({"hasPassword": true})),
-                                None => link(
-                                    "NEW4",
-                                    serde_json::json!({"expirationDateTime": "2099-01-01T00:00:00Z"}),
-                                ),
+                                // The hours asked for pick the answer.
+                                None => match sent["expirationDateTime"]
+                                    .as_str()
+                                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                                    .map(|at| {
+                                        ((at.with_timezone(&chrono::Utc) - chrono::Utc::now())
+                                            .num_minutes()
+                                            + 30)
+                                            / 60
+                                    }) {
+                                    // The link the item had, its expiry
+                                    // not stated.
+                                    Some(2) => link("OLD", serde_json::json!({})),
+                                    // Another client's link, answered 200,
+                                    // its expiry not stated.
+                                    Some(3) => link("RACED", serde_json::json!({})),
+                                    // A link this call made: the expiry sent
+                                    // holds though Graph does not state it.
+                                    Some(4) => link("NEW5", serde_json::json!({})),
+                                    // A 201 naming a link the item had:
+                                    // its id says it is not new.
+                                    Some(5) => (
+                                        axum::http::StatusCode::CREATED,
+                                        axum::Json(serde_json::json!({
+                                            "id": "OLD",
+                                            "link": {"webUrl": "https://1drv.ms/u/OLD"}
+                                        })),
+                                    )
+                                        .into_response(),
+                                    _ => link(
+                                        "NEW4",
+                                        serde_json::json!({"expirationDateTime": "2099-01-01T00:00:00Z"}),
+                                    ),
+                                },
                             }
                         }
                         ("DELETE", deleting) => {
@@ -3920,6 +3960,32 @@ mod tests {
             deleted.lock().unwrap().last().map(String::as_str),
             Some("/v1.0/me/drive/items/A/permissions/NEW4")
         );
+        let expiring_in = |hours: u64| ShareLinkOptions {
+            expires_in_secs: Some(hours * 3600),
+            ..Default::default()
+        };
+        // A link the item had (answered 200, or 201 under an id it had), or
+        // another client's answered 200, with no expiry stated may be
+        // permanent: not handed out, and it stays.
+        for hours in [2, 3, 5] {
+            let err = provider
+                .create_share_link("/a.txt", expiring_in(hours))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("an expiry it is known to carry") && err.contains("left in place"),
+                "{hours}h: {err}"
+            );
+        }
+        assert_eq!(deleted.lock().unwrap().len(), 2, "those links stay");
+        // A link this call made holds the expiry sent, stated or not.
+        let made = provider
+            .create_share_link("/a.txt", expiring_in(4))
+            .await
+            .unwrap();
+        assert!(made.url.ends_with("/NEW5"), "{}", made.url);
+        assert!(made.expires_at.is_some(), "the expiry sent is the link's");
 
         for password in ["unstated-pw", "kept-pw"] {
             let made = provider
