@@ -208,6 +208,26 @@ fn error_with_note(error: ProviderError, note: &str) -> ProviderError {
     }
 }
 
+/// The error a folder copy reports when the publish rename's outcome is
+/// uncertain. `keep_timeout`'s rule applies: a step that may be half done
+/// describes where things are, not a timeout to retry, and `Timeout`
+/// carries no text for `error_with_note` to extend, so it becomes a
+/// NetworkError that says the request timed out before the note is added.
+fn uncertain_publish_error(error: ProviderError, to: &str, staging: &str) -> ProviderError {
+    let error = match error {
+        ProviderError::Timeout => {
+            ProviderError::NetworkError("the publish request timed out".to_string())
+        }
+        other => other,
+    };
+    error_with_note(
+        error,
+        &format!(
+            "the publish may have completed: the copy is at '{to}' or still at '{staging}'; nothing was removed, check the remote state before retrying"
+        ),
+    )
+}
+
 /// The outcome of the publish rename in `server_side_copy`. `Refused`
 /// means pCloud answered before anything moved (a read refusal code, or an
 /// error before the request went out), so the staging folder is safe to
@@ -909,15 +929,14 @@ impl PCloudProvider {
             &HttpRetryConfig::default().refused_only(),
         )
         .await
-        .map_err(|e| {
-            PublishError::Uncertain(ProviderError::NetworkError(e.without_url().to_string()))
-        })?;
+        .map_http_err(|e| ProviderError::NetworkError(e.without_url().to_string()))
+        .map_err(PublishError::Uncertain)?;
         let response = Self::check_ambiguous_write(response).map_err(PublishError::Uncertain)?;
-        let resp: PCloudResponse = response.json().await.map_err(|e| {
-            PublishError::Uncertain(ProviderError::ParseError(sanitize_api_error(
-                &e.to_string(),
-            )))
-        })?;
+        let resp: PCloudResponse = response
+            .json()
+            .await
+            .map_http_err(|e| ProviderError::ParseError(sanitize_api_error(&e.to_string())))
+            .map_err(PublishError::Uncertain)?;
         Self::check_response(&resp).map_err(PublishError::Refused)
     }
 
@@ -2074,12 +2093,9 @@ impl StorageProvider for PCloudProvider {
                 Err(PublishError::Refused(error)) => Err(self
                     .remove_staging_or_note(staging_id, &staging_path, error)
                     .await),
-                Err(PublishError::Uncertain(error)) => Err(error_with_note(
-                    error,
-                    &format!(
-                        "the publish may have completed: the copy is at '{to_root}' or still at '{staging_path}'; nothing was removed, check the remote state before retrying"
-                    ),
-                )),
+                Err(PublishError::Uncertain(error)) => {
+                    Err(uncertain_publish_error(error, to_root, &staging_path))
+                }
             };
         }
 
@@ -3543,6 +3559,21 @@ mod tests {
             seen_calls.iter().all(|c| !c.starts_with("/deletefolder")),
             "{seen_calls:?}"
         );
+    }
+
+    /// An uncertain publish that timed out still tells the user where the
+    /// copy may be: `Timeout` carries no text, so the error is rewritten
+    /// with words before the note is added (the keep_timeout rule: a step
+    /// that may be half done describes the state, not a timeout to retry).
+    #[test]
+    fn an_uncertain_publish_that_timed_out_still_says_where_the_copy_is() {
+        let error =
+            uncertain_publish_error(ProviderError::Timeout, "/dest/src", "/dest/.aeroftp-copy-x");
+        let text = error.to_string();
+        assert!(text.contains("timed out"), "{text}");
+        assert!(text.contains("may have completed"), "{text}");
+        assert!(text.contains("/dest/src"), "{text}");
+        assert!(text.contains("/dest/.aeroftp-copy-x"), "{text}");
     }
 
     /// An uncertain COPY still removes its staging folder: copyfolder does
