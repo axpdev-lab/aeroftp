@@ -69,11 +69,11 @@ use crate::aerorsync::real_wire::{
     encode_sum_block, encode_sum_head, encode_summary_frame, encode_xattr_datum_section,
     is_symlink_mode, resolve_xattr_datum_section, ClientPreamble, DeflateLiteralDecoder,
     DeflateLiteralStreamEncoder, DeltaOp, DeltaStreamDecoder, DeltaStreamGrammar,
-    DeltaStreamReport, DeltaStreamState, FileListDecodeOptions,
-    FileListDecodeOutcome, FileListEntry, MuxHeader, MuxPoll, MuxStreamReader, MuxTag, NdxState,
-    PreambleCompression, RealWireError, SumBlock, SumHead, SummaryFrame,
-    ZstdLiteralStreamEncoder, ZstdSessionDecoder, CF_VARINT_FLIST_FLAGS, DEFLATE_SYNC_FLUSH_TAIL,
-    MAX_DELTA_LITERAL_LEN, NDX_DONE, NDX_FLIST_EOF, TOKEN_END_FLAG,
+    DeltaStreamReport, DeltaStreamState, FileListDecodeOptions, FileListDecodeOutcome,
+    FileListEntry, MuxHeader, MuxPoll, MuxStreamReader, MuxTag, NdxState, PreambleCompression,
+    RealWireError, SumBlock, SumHead, SummaryFrame, ZstdLiteralStreamEncoder, ZstdSessionDecoder,
+    CF_VARINT_FLIST_FLAGS, DEFLATE_SYNC_FLUSH_TAIL, MAX_DELTA_LITERAL_LEN, NDX_DONE, NDX_FLIST_EOF,
+    TOKEN_END_FLAG,
 };
 use crate::aerorsync::remote_command::{
     always_checksum_from_args, metadata_flags_from_args, preamble_compression_from_args,
@@ -4164,7 +4164,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             let remote_name = self
                 .file_list
                 .first()
-                .map(|e| String::from_utf8_lossy(&e.path).into_owned())
+                .map(|e| e.path.clone())
                 .unwrap_or_else(|| "<unknown>".to_string());
             return Err(AerorsyncError::new(
                 AerorsyncErrorKind::RemoteError,
@@ -4291,6 +4291,11 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// DCtx. Pre-S8j this helper assumed 1 wire Literal = 1 logical
     /// literal, which silently mis-scaled the engine plan whenever the
     /// server split (for anything > ~16 KiB of compressed payload).
+    ///
+    /// Test-only: the receive paths go through the fused
+    /// [`Self::pump_delta_stream`]; this batch form stays as the oracle
+    /// the equivalence tests compare it against.
+    #[cfg(test)]
     fn delta_wire_to_engine_ops(
         &self,
         wire_ops: &[DeltaOp],
@@ -4326,7 +4331,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             literal_run_blobs
         } else {
             match compression {
-                LiteralCompression::Zstd => decompress_zstd_literal_stream_boundaries(&run_slices)
+                LiteralCompression::Zstd => ZstdSessionDecoder::new()
+                    .decompress_boundaries(&run_slices)
                     .map_err(|e| map_realwire_error(e, "zstd decompress delta literals"))?,
                 LiteralCompression::Deflate => {
                     crate::aerorsync::real_wire::decompress_deflate_literal_stream_boundaries(
@@ -10076,10 +10082,10 @@ mod tests {
             preserve_gid: true,
             preserve_acls: false,
             preserve_xattrs: false,
-            preserve_links: true,
+            previous_name: None,
         };
         let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
-        let term_bytes = encode_file_list_terminator(&opts, 0);
+        let term_bytes = encode_file_list_terminator(&opts);
 
         let mut head = canonical_server_preamble_bytes();
         head.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
@@ -10582,10 +10588,10 @@ mod tests {
             preserve_gid: true,
             preserve_acls: false,
             preserve_xattrs: false,
-            preserve_links: true,
+            previous_name: None,
         };
         let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
-        let term_bytes = encode_file_list_terminator(&opts, 0);
+        let term_bytes = encode_file_list_terminator(&opts);
         let mut inbound = encode_server_preamble(&ServerPreamble {
             protocol_version: 31,
             compat_flags: 0x87,
@@ -10739,9 +10745,8 @@ mod tests {
             let wire_ops = receive_decoder_wire_ops(&payloads[0], &payloads[1]);
 
             let d = make_driver(mock_transport());
-            let mut zstd_rx = None;
             let batch = d
-                .delta_wire_to_engine_ops(&wire_ops, &compression, &mut zstd_rx)
+                .delta_wire_to_engine_ops(&wire_ops, &compression)
                 .expect("batch conversion");
 
             let mut dec = DeltaReceiveDecoder::new(compression.clone());
@@ -10767,10 +10772,7 @@ mod tests {
             compressed_payload: vec![0x01],
         }];
         let d = make_driver(mock_transport());
-        let mut zstd_rx = None;
-        assert!(d
-            .delta_wire_to_engine_ops(&wire_ops, &unsupported, &mut zstd_rx)
-            .is_err());
+        assert!(d.delta_wire_to_engine_ops(&wire_ops, &unsupported).is_err());
         let mut dec = DeltaReceiveDecoder::new(unsupported);
         assert!(dec.push(wire_ops[0].clone()).is_err());
     }

@@ -4416,10 +4416,9 @@ fn decompress_zstd_literal_stream_boundaries_ctx(
     ctx: &mut zstd::zstd_safe::DCtx<'_>,
     payloads: &[&[u8]],
 ) -> Result<Vec<Vec<u8>>, RealWireError> {
-    use zstd::zstd_safe::{DCtx, InBuffer, OutBuffer};
+    use zstd::zstd_safe::{InBuffer, OutBuffer};
 
-    let mut ctx = DCtx::create();
-    let staging_capacity = DCtx::out_size().max(1 << 14);
+    let staging_capacity = zstd::zstd_safe::DCtx::out_size().max(1 << 14);
     let mut staging: Vec<u8> = vec![0u8; staging_capacity];
     let mut results: Vec<Vec<u8>> = Vec::with_capacity(payloads.len());
 
