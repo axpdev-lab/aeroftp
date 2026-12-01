@@ -106826,6 +106826,23 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         assert!(seen.iter().any(|p| p.ends_with("b.txt")), "{seen:?}");
     }
 
+    /// The backend mask of `sync --watch` on every platform: the core kinds
+    /// and a close after a write, nothing else. `watch_event_paths` drops
+    /// opens and read-only closes again in userspace, so only this pins the
+    /// mask itself.
+    #[test]
+    fn the_watch_debouncer_keeps_only_core_kinds_and_a_close_after_a_write() {
+        let timeout = std::time::Duration::from_millis(100);
+        assert_eq!(
+            watch_debouncer_config(timeout),
+            notify_debouncer_full::Config::default()
+                .with_timeout(timeout)
+                .with_notify_config(notify::Config::default().with_event_kinds(
+                    notify::EventKindMask::CORE | notify::EventKindMask::ACCESS_CLOSE,
+                ))
+        );
+    }
+
     /// notify-debouncer-full 0.8 drops every access kind unless asked. A file
     /// opened for writing and closed with nothing written raises only an open
     /// and a close after a write on inotify, as a memory-mapped write does:

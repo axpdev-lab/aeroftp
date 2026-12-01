@@ -905,6 +905,44 @@ mod tests {
         assert!(!kinds.contains(EventKindMask::ACCESS_CLOSE_NOWRITE));
     }
 
+    /// The real native watcher on inotify: a read (an open and a read-only
+    /// close) reaches nothing, while a file opened for writing and closed
+    /// with nothing written (an open and a close after a write, as a
+    /// memory-mapped write) is delivered. `collect_changes` does not filter
+    /// access kinds itself, so the backend mask is what decides both.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_native_watcher_drops_reads_and_delivers_a_close_after_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mapped.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut watcher = FileWatcher::new(tx).with_debounce_ms(100);
+        watcher.start_native(dir.path()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(rx.try_recv().is_err(), "a read was delivered");
+
+        drop(std::fs::OpenOptions::new().write(true).open(&file).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let event = loop {
+            match rx.try_recv() {
+                Ok(event) => break event,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(e) => panic!("a close after a write was not delivered: {e:?}"),
+            }
+        };
+        assert!(
+            event.paths.iter().any(|p| p.ends_with("mapped.bin")),
+            "{event:?}"
+        );
+        watcher.stop();
+    }
+
     /// The shortest debounce the setting accepts starts a real watcher: the
     /// debouncer refuses a tick longer than its quiet period.
     #[test]
