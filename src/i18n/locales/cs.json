@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "Importovat {name}",
             "exportAccountUnbound": "Seznam profilů není spojen s účtem; nic nebylo exportováno.",
             "exportAccountChanged": "Aktivní účet se změnil; nic nebylo exportováno.",
-            "exportAccountChangedDuringSave": "Aktivní účet se změnil, zatímco byl dialog pro uložení otevřen; nic nebylo exportováno."
+            "exportAccountChangedDuringSave": "Aktivní účet se změnil, zatímco byl dialog pro uložení otevřen; nic nebylo exportováno.",
+            "autostartStoreDesc": "Ve sestavení z Microsoft Store spouštění při startu spravuje balíček (StartupTask).",
+            "autostartStoreDisabledByUser": "Spuštění při startu je pro AeroFTP ve Windows zakázáno. Povolte ho v Task Manager > Aplikace při spuštění a pak znovu otevřete Nastavení.",
+            "autostartStoreDisabledByPolicy": "Spuštění při startu je blokováno zásadami zařízení (zásady skupiny). Kontaktujte správce.",
+            "fileAssociationIntegrationStore": "Typy souborů jsou registrovány balíčkem Microsoft Store; výchozí aplikace změníte v Windows Settings > Výchozí aplikace."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4545,7 +4549,9 @@
                 "knownHostsExists": "Existuje (~/.ssh/known_hosts)",
                 "snapPackage": "Balíček Snap",
                 "tauriRuntime": "Prostředí Tauri",
-                "browser": "Prohlížeč"
+                "browser": "Prohlížeč",
+                "installFormat": "Instalace",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Všechny úrovně",

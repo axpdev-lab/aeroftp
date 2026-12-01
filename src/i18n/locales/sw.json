@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "Leta {name}",
             "exportAccountUnbound": "Orodha ya wasifu haijafungwa na akaunti; hakuna kilichochukuliwa nje.",
             "exportAccountChanged": "Akaunti hai ilibadilika; hakuna kilichochukuliwa nje.",
-            "exportAccountChangedDuringSave": "Akaunti hai ilibadilika wakati dirisha la kuhifadhi lilipokuwa wazi; hakuna kilichochukuliwa nje."
+            "exportAccountChangedDuringSave": "Akaunti hai ilibadilika wakati dirisha la kuhifadhi lilipokuwa wazi; hakuna kilichochukuliwa nje.",
+            "autostartStoreDesc": "Katika toleo la Microsoft Store, kuanza kunaendeshwa na kifurushi (StartupTask).",
+            "autostartStoreDisabledByUser": "Kuanza kumazimwa kwa AeroFTP katika Windows. Washa katika Task Manager > Programu za kuanza, kisha fungua tena Mipangilio.",
+            "autostartStoreDisabledByPolicy": "Kuanza kumezuiwa na sera ya kifaa (sera ya kikundi). Wasiliana na msimamizi wako.",
+            "fileAssociationIntegrationStore": "Aina za faili zinasajiliwa na kifurushi cha Microsoft Store; badilisha chaguo-msingi katika Windows Settings > Programu chaguo-msingi."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4545,7 +4549,9 @@
                 "knownHostsExists": "Ipo (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Package",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Kivinjari"
+                "browser": "Kivinjari",
+                "installFormat": "Usakinishaji",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Viwango Vyote",

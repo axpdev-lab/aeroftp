@@ -18,6 +18,7 @@ import { AppearanceModeControls } from './settings/AppearanceModeControls';
 import { useIconTheme } from '../hooks/useIconTheme';
 import { getIconThemeProvider, type IconTheme } from '../utils/iconThemes';
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
+import { isMsixInstall, startupTaskEnabled, startupTaskHintKey, storeStartupTaskSet, storeStartupTaskState } from '../utils/storeAutostart';
 import { ServerProfile } from '../types';
 import { LanguageSelector } from './LanguageSelector';
 import { PROVIDER_LOGOS } from './ProviderLogos';
@@ -397,6 +398,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
     useLayoutEffect(() => { panelOpen.current = isOpen; }, [isOpen]);
     const settingsLoadRevision = useRef(0);
     const [portableMode, setPortableMode] = useState<boolean | null>(null);
+    // Install source from portable_info; 'msix' drives the StartupTask commands
+    // instead of the autostart plugin (the package manifest owns autostart).
+    const [installFormat, setInstallFormat] = useState<string | null>(null);
+    const [autostartHintKey, setAutostartHintKey] = useState<string | null>(null);
     const autostartAtOpen = useRef<boolean | null>(null);
     const autostartEditRevision = useRef(0);
     // Whether the user changed the autostart checkbox since the panel opened:
@@ -669,8 +674,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
 
     useEffect(() => {
         let disposed = false;
-        invoke<{ is_portable: boolean }>('portable_info')
-            .then(info => { if (!disposed) setPortableMode(info.is_portable); })
+        invoke<{ is_portable: boolean; install_format?: string }>('portable_info')
+            .then(info => {
+                if (disposed) return;
+                setPortableMode(info.is_portable);
+                setInstallFormat(info.install_format ?? null);
+            })
             .catch(e => logger.debug('Portable mode detection failed:', e));
         return () => { disposed = true; };
     }, []);
@@ -794,11 +803,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
     useEffect(() => {
         autostartAtOpen.current = null;
         autostartTouched.current = false;
+        setAutostartHintKey(null);
         if (!isOpen || portableMode !== false) return;
         let disposed = false;
         const revision = autostartEditRevision.current;
-        isAutostartEnabled()
+        const msix = isMsixInstall(installFormat);
+        const read = msix
+            ? storeStartupTaskState().then(info => {
+                if (info) setAutostartHintKey(startupTaskHintKey(info.state));
+                return info ? startupTaskEnabled(info.state) : null;
+              })
+            : isAutostartEnabled().then(enabled => enabled as boolean | null).catch(() => null);
+        read
             .then(enabled => {
+                if (enabled === null || enabled === undefined) return;
                 // A checkbox edit or an import refresh made during the read is newer.
                 if (disposed || autostartEditRevision.current !== revision) return;
                 autostartAtOpen.current = enabled;
@@ -806,7 +824,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
             })
             .catch(e => logger.debug('Autostart status check failed:', e));
         return () => { disposed = true; };
-    }, [isOpen, portableMode]);
+    }, [isOpen, portableMode, installFormat]);
 
     useEffect(() => {
         if (isOpen) return;
@@ -901,15 +919,29 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
             if (portableMode === false && autostartTouched.current && captured.launchOnStartup !== autostartAtOpen.current) {
                 const revision = autostartEditRevision.current;
                 try {
-                    if (captured.launchOnStartup) {
-                        await enableAutostart();
+                    if (isMsixInstall(installFormat)) {
+                        // Store build: drive the manifest StartupTask; the OS may
+                        // refuse (DisabledByUser/Policy), which the hint shows.
+                        const state = await storeStartupTaskSet(captured.launchOnStartup);
+                        const enabled = startupTaskEnabled(state);
+                        autostartAtOpen.current = enabled;
+                        setAutostartHintKey(startupTaskHintKey(state));
+                        if (autostartEditRevision.current === revision) {
+                            setSettings((prev) => ({ ...prev, launchOnStartup: enabled }));
+                        }
                     } else {
-                        await disableAutostart();
+                        if (captured.launchOnStartup) {
+                            await enableAutostart();
+                        } else {
+                            await disableAutostart();
+                        }
+                        autostartAtOpen.current = captured.launchOnStartup;
                     }
-                    autostartAtOpen.current = captured.launchOnStartup;
                 } catch (e) {
                     logger.debug('Autostart toggle failed:', e);
-                    const actual = await isAutostartEnabled().catch(() => null);
+                    const actual = isMsixInstall(installFormat)
+                        ? startupTaskEnabled((await storeStartupTaskState())?.state ?? null)
+                        : await isAutostartEnabled().catch(() => null);
                     autostartAtOpen.current = actual;
                     if (actual !== null && autostartEditRevision.current === revision) {
                         setSettings((prev) => ({ ...prev, launchOnStartup: actual }));
@@ -1346,6 +1378,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                                                                 <div>
                                                                     <p className="text-sm">{t('settings.launchOnStartup')}</p>
                                                                     <p className="text-xs text-gray-500">{t('settings.launchOnStartupDesc')}</p>
+                                                                    {isMsixInstall(installFormat) && (
+                                                                        <p className="text-xs text-gray-500">{t('settings.autostartStoreDesc')}</p>
+                                                                    )}
+                                                                    {autostartHintKey && (
+                                                                        <p className="text-xs text-amber-600 dark:text-amber-400">{t(autostartHintKey)}</p>
+                                                                    )}
                                                                 </div>
                                                             }
                                                         />
@@ -3827,8 +3865,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                                                                                 if (portableMode === false) {
                                                                                     try {
                                                                                         const revision = autostartEditRevision.current;
-                                                                                        const enabled = await isAutostartEnabled();
+                                                                                        const info = isMsixInstall(installFormat)
+                                                                                            ? await storeStartupTaskState()
+                                                                                            : null;
+                                                                                        const enabled = info
+                                                                                            ? startupTaskEnabled(info.state)
+                                                                                            : await isAutostartEnabled();
                                                                                         autostartAtOpen.current = enabled;
+                                                                                        if (info) setAutostartHintKey(startupTaskHintKey(info.state));
                                                                                         if (autostartEditRevision.current === revision) {
                                                                                             autostartEditRevision.current++;
                                                                                             setSettings(prev => ({ ...prev, launchOnStartup: enabled }));

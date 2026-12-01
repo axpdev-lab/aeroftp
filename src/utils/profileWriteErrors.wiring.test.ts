@@ -17,6 +17,7 @@ import { connectionProfileDefaults } from '../providers/connectionManifest';
 import { getProviderById } from '../providers';
 import { storedPresetForSave } from './protocolSwitch';
 import { canonicalOptionsForEdit } from './profileSecurity';
+import { isMsixInstall, startupTaskEnabled, startupTaskHintKey } from './storeAutostart';
 import type { ServerProfile } from '../types';
 
 // Run the production closures, with their captured IPC and React state cells
@@ -103,6 +104,8 @@ function settingsSaveFixture(launchOnStartup: boolean, autostartAtOpen: boolean 
         oauthSettings: Object.fromEntries(['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'zohoworkdrive', 'yandexdisk'].map(p => [p, {}])),
         localStorage: { removeItem: vi.fn() }, enableAutostart: vi.fn(), disableAutostart: vi.fn(), isAutostartEnabled: vi.fn(),
         setSettings: vi.fn(), setHasChanges: vi.fn(), setSaveState: vi.fn(), onClose: vi.fn(), setTimeout: vi.fn(),
+        installFormat: null, setAutostartHintKey: vi.fn(), isMsixInstall, startupTaskEnabled, startupTaskHintKey,
+        storeStartupTaskState: vi.fn(async () => null), storeStartupTaskSet: vi.fn(async () => 'disabled'),
     });
     return f;
 }
@@ -209,6 +212,8 @@ describe('saved profile write rejection in production handlers', () => {
             oauthSettings: Object.fromEntries(['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'zohoworkdrive', 'yandexdisk'].map(p => [p, {}])),
             localStorage: { removeItem: vi.fn() }, enableAutostart: vi.fn(), disableAutostart: vi.fn(),
             setSettings: vi.fn(), setHasChanges: vi.fn(), setSaveState: vi.fn(), onClose: vi.fn(), setTimeout: vi.fn(),
+            installFormat: null, setAutostartHintKey: vi.fn(), isMsixInstall, startupTaskEnabled, startupTaskHintKey,
+            storeStartupTaskState: vi.fn(async () => null), storeStartupTaskSet: vi.fn(async () => 'disabled'),
         });
         const fn = await execute(settingsSource, ['handleSave'], f.context);
         await fn.handleSave();
@@ -305,6 +310,8 @@ describe('saved profile write rejection in production handlers', () => {
         const setSettings = vi.fn();
         const pending = snippet(settingsSource.slice(start, end), {
             portableMode: false, autostartEditRevision, autostartAtOpen, isAutostartEnabled, setSettings,
+            installFormat: null, setAutostartHintKey: vi.fn(), isMsixInstall, startupTaskEnabled, startupTaskHintKey,
+            storeStartupTaskState: vi.fn(async () => null),
         });
         await vi.waitFor(() => expect(isAutostartEnabled).toHaveBeenCalledOnce());
         autostartEditRevision.current++;

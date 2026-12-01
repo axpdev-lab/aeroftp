@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "Uvozi {name}",
             "exportAccountUnbound": "Seznam profilov ni povezan z računom; nič ni bilo izvoženo.",
             "exportAccountChanged": "Aktivni račun se je spremenil; nič ni bilo izvoženo.",
-            "exportAccountChangedDuringSave": "Aktivni račun se je spremenil, medtem ko je bilo pogovorno okno za shranjevanje odprto; nič ni bilo izvoženo."
+            "exportAccountChangedDuringSave": "Aktivni račun se je spremenil, medtem ko je bilo pogovorno okno za shranjevanje odprto; nič ni bilo izvoženo.",
+            "autostartStoreDesc": "V različici Microsoft Store zagon upravlja paket (StartupTask).",
+            "autostartStoreDisabledByUser": "Zagon je onemogočen za AeroFTP v sistemu Windows. Omogočite ga v Task Manager > Zagonske aplikacije, nato znova odprite Nastavitve.",
+            "autostartStoreDisabledByPolicy": "Zagon je blokiran s pravilnikom naprave (pravilnik skupine). Obrnite se na skrbnika.",
+            "fileAssociationIntegrationStore": "Vrste datotek registrira paket Microsoft Store; spremenite privzete nastavitve v Windows Settings > Privzete aplikacije."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4545,7 +4549,9 @@
                 "knownHostsExists": "Obstaja (~/.ssh/known_hosts)",
                 "snapPackage": "Paket Snap",
                 "tauriRuntime": "Izvajalno okolje Tauri",
-                "browser": "Brskalnik"
+                "browser": "Brskalnik",
+                "installFormat": "Namestitev",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Vse ravni",

@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "Ներմուծել {name}",
             "exportAccountUnbound": "Պրոֆիլների ցանկը կապված չի հաշվի հետ; ոչինչ չի արտահանվեց։",
             "exportAccountChanged": "Ակտիվ Հաշիվը փոխվել է; ոչինչ չի արտահանվեց։",
-            "exportAccountChangedDuringSave": "Ակտիվ Հաշիվը փոխվել է, այս երկխոսության պահպանման բացվելուց հետո; ոչինչ չի արտահանվեց։"
+            "exportAccountChangedDuringSave": "Ակտիվ Հաշիվը փոխվել է, այս երկխոսության պահպանման բացվելուց հետո; ոչինչ չի արտահանվեց։",
+            "autostartStoreDesc": "Microsoft Store-ի տառբեռակում մսակումը կառավվում ե փաթեթ-ի (StartupTask).",
+            "autostartStoreDisabledByUser": "Windows-ում AeroFTP-ի համառ մսակումը անջած ե. միած նե Task Manager > մսակում ապպնեռ-ում, հետօ նօռիծ բացա Կարգավորումներ.",
+            "autostartStoreDisabledByPolicy": "մսակումը բլօկավվում ե համակառգճի պօլիտիկա-ի (խմբաըին պօլիտիկա). կապվեծ ձեռ ադմինիստռաօռի.",
+            "fileAssociationIntegrationStore": "ֆաըլ տիպնեռի ռեգիստռածիա, Microsoft Store փաթեթ. Windows Settings > լռաըին ապպնեռ-ում պօխօղ լռաըին ապպնեռը."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4538,7 +4542,9 @@
                 "knownHostsExists": "Գոյություն ունի (~/.ssh/known_hosts)",
                 "snapPackage": "Snap փաթեթ",
                 "tauriRuntime": "Tauri միջավայր",
-                "browser": "Բրաուզեր"
+                "browser": "Բրաուզեր",
+                "installFormat": "ինստալլի",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Բոլոր մակարդակներ",
