@@ -7666,6 +7666,14 @@ pub fn export_sync_script(opts: SyncScriptExportOptions<'_>) -> Result<String, S
                         "the {what} holds a double quote, which Windows PowerShell 5.1 drops when it passes the value to aeroftp-cli, so the script could sync another folder; export it as a shell script or rename it"
                     ));
                 }
+                // Windows PowerShell 5.1 wraps a value holding a space in
+                // `"` and leaves a trailing `\` as it is: the CLI reads
+                // `\"` as a quote, and the next arguments join this one.
+                if value.ends_with('\\') && value.chars().any(char::is_whitespace) {
+                    return Err(format!(
+                        "the {what} holds a space and ends with a backslash, which Windows PowerShell 5.1 passes to aeroftp-cli so that the backslash escapes the closing quote and the next arguments join this value; export it as a shell script or remove the trailing backslash"
+                    ));
+                }
             }
             out.push_str("#!/usr/bin/env pwsh\n");
             out.push_str("# AeroFTP sync script (auto-generated)\n");
@@ -8152,6 +8160,28 @@ mod sync_script_tests {
             assert_eq!(import_sync_script(&sh).unwrap().remote_path, remote);
         }
         assert!(export("p", "/l", "/r", &[], SyncScriptFormat::PowerShell).is_ok());
+        let spaced = ["My Docs\\".to_string()];
+        for (name, local, remote, exclude, what) in [
+            ("p", "C:\\My Docs\\", "/r", &[][..], "local folder"),
+            ("p", "/l", "/my docs\\", &[][..], "remote folder"),
+            ("my p\\", "/l", "/r", &[][..], "profile name"),
+            ("p", "/l", "/r", &spaced[..], "exclude pattern"),
+        ] {
+            let err =
+                export(name, local, remote, exclude, SyncScriptFormat::PowerShell).unwrap_err();
+            assert!(
+                err.starts_with(&format!(
+                    "the {what} holds a space and ends with a backslash"
+                )),
+                "{err}"
+            );
+        }
+        for local in ["C:\\", "C:\\Docs\\", "C:\\My Docs"] {
+            assert!(
+                export("p", local, "/r", &[], SyncScriptFormat::PowerShell).is_ok(),
+                "{local}"
+            );
+        }
     }
 
     /// PowerShell on Unix expands a native argument that is not a quoted

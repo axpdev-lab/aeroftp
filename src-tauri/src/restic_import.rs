@@ -128,6 +128,41 @@ fn restic_refuses_folder(folder: &str) -> bool {
     go_path_clean(folder).starts_with('~')
 }
 
+/// Whether restic's `path.Clean` would drop a named segment of `folder`: a
+/// `..` after a name (`/a/link/../repo`). restic opens the cleaned `/a/repo`,
+/// while the SFTP connection sends the path as written and the server follows
+/// `link` first, so the two can open different folders. A leading `..` names
+/// no segment and both read it the same way.
+fn restic_cleans_away_a_name(folder: &str) -> bool {
+    let mut names = 0usize;
+    for segment in folder.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." if names > 0 => return true,
+            ".." => {}
+            _ => names += 1,
+        }
+    }
+    false
+}
+
+/// Whether Go's `net/url` refuses this raw URL host: in a host it accepts a
+/// `%XX` escape only for a byte of `0x80` or more, or `%25`. An IPv6 zone
+/// (after `%25` inside brackets) follows other rules and is not checked.
+fn go_url_refuses_host_escape(raw_host: &str) -> bool {
+    let host = if raw_host.starts_with('[') {
+        raw_host.split("%25").next().unwrap_or(raw_host)
+    } else {
+        raw_host
+    };
+    let bytes = host.as_bytes();
+    bytes.iter().enumerate().any(|(i, &b)| {
+        b == b'%'
+            && bytes.get(i + 1).is_some_and(|d| (b'0'..=b'7').contains(d))
+            && !host[i..].starts_with("%25")
+    })
+}
+
 /// The host restic gives `ssh`, refused when `ssh` would not read it as one.
 /// restic's `buildSSHCommand` passes the host as the first argument to `ssh`,
 /// before `-p`, `-l` and `-s sftp`, with no `--` in front: a host that starts
@@ -153,6 +188,12 @@ fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, u32, Option<
         // the path, and `net/url` keeps them (`/../repo` is restic's
         // `../repo`, not `repo`).
         let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        // `net/url` splits the user off at the last `@`, then refuses a host
+        // escape of an ASCII byte (`nas%2Eexample.com`) that `url::Url` would
+        // decode into a usable host.
+        if go_url_refuses_host_escape(authority.rsplit_once('@').map_or(authority, |(_, h)| h)) {
+            return None;
+        }
         // restic refuses a URL with no path.
         if !tail.starts_with('/') {
             return None;
@@ -568,8 +609,11 @@ fn restic_repo_for(p: &ResticExportServer, secret: &str) -> Result<ResticEnv, St
             ))
         }
         (Some("sftp"), _) => {
-            // sftp:user@host:/path (key / agent auth: no secret env). A port
-            // other than 22 needs restic's URL form, sftp://user@host:port//path.
+            // sftp:user@host:/path (key / agent auth: no secret env). The short
+            // form gives ssh no port, so ssh's own config picks it: only a
+            // profile with no port (0) takes it. Any port, 22 included, goes
+            // in restic's URL form, sftp://user@host:port//path, which restic
+            // passes to ssh as `-p`.
             //
             // A repository that starts with `sftp://` is the URL form to
             // restic, so a user starting with `//` goes there too.
@@ -585,8 +629,11 @@ fn restic_repo_for(p: &ResticExportServer, secret: &str) -> Result<ResticEnv, St
             if restic_refuses_folder(&path) {
                 return Err("its folder starts with '~', which restic refuses for an sftp repository (\"fails for most sftp servers\"); use the folder relative to the home without '~', or an absolute one".into());
             }
+            if restic_cleans_away_a_name(&path) {
+                return Err("its folder holds a '..' after a folder name, which restic removes with that name before it connects while the server follows the name (a link can lead elsewhere), so the two could open different folders; write the folder without '..' and export again".into());
+            }
             let host = restic_ssh_host(&p.host)?;
-            let short_form = (p.port == 22 || p.port == 0)
+            let short_form = p.port == 0
                 && matches!(host, crate::bridge_shared::UrlAuthorityHost::Name(_))
                 && !p.username.contains(':')
                 && !p.username.starts_with("//")
@@ -1165,8 +1212,41 @@ mod tests {
             crate::providers::sftp::resolve_start_dir("/home/u", folder.as_deref()),
             "/home/u/../repo"
         );
-        // A raw control character makes no URL to Go's `net/url`.
+        // A raw control character makes no URL to Go's `net/url`, and
+        // neither does a host escape of an ASCII byte; a non-ASCII escape
+        // and a `%25` zone are hosts to it.
         assert!(parse_restic_sftp("sftp://u@nas.exam\tple.com//srv").is_none());
+        for url in [
+            "sftp://u@nas%2Eexample.com//srv",
+            "sftp://u@nas%2eexample.com:2222//srv",
+            "sftp://a%40b@nas%41.example//srv",
+        ] {
+            assert!(parse_restic_sftp(url).is_none(), "{url}");
+        }
+        for url in [
+            "sftp://a%40b@b%C3%BCro.example//srv",
+            "sftp://u@[fe80::1%25eth0]:22//srv",
+        ] {
+            assert!(parse_restic_sftp(url).is_some(), "{url}");
+        }
+        // restic cleans `/a/link/../repo` to `/a/repo`, the server follows
+        // `link`: such a folder is not exported. A leading `..` names no
+        // folder and is.
+        for folder in ["/a/link/../repo", "a/../../r", "/srv/./x/.."] {
+            let refused = repo("nas.example.com", 2222, "u", folder);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("its folder holds a '..'")),
+                "{folder}: {refused:?}"
+            );
+        }
+        for folder in ["../repo", "../../r", "/../x", "/srv/./restic"] {
+            assert!(
+                repo("nas.example.com", 2222, "u", folder).is_ok(),
+                "{folder}"
+            );
+        }
         assert!(parse_restic_sftp("sftp://u@nas.example.com//srv").is_some());
         for (host, port, user, folder, form) in [
             (
@@ -1174,7 +1254,14 @@ mod tests {
                 22,
                 "backup",
                 "/srv/restic",
-                "sftp:backup@",
+                "sftp://backup@nas.example.com:22/",
+            ),
+            (
+                "nas.example.com",
+                0,
+                "backup",
+                "/srv/restic",
+                "sftp:backup@nas.example.com:/srv/restic",
             ),
             (
                 "nas.example.com",

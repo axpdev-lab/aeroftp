@@ -599,6 +599,18 @@ fn duplicacy_storage_for(
             if path.is_empty() {
                 return Err("it has no start folder, and Duplicacy refuses an sftp storage with no directory; set the folder that holds the storage and export again".to_string());
             }
+            // Duplicacy's sftp backend trims the trailing slashes and then
+            // reads the first character: a folder of slashes only (`/`)
+            // leaves nothing, and it fails on it.
+            if path.trim_matches('/').is_empty() {
+                return Err("its start folder is the root (`/`), which a Duplicacy sftp storage cannot name; set the folder that holds the storage and export again".to_string());
+            }
+            // Duplicacy's storage regex stops at a line break: the rest of
+            // the folder would be dropped, and another folder opened. No
+            // control character has a written form in this URL.
+            if path.chars().any(char::is_control) {
+                return Err("its start folder holds a control character, which a Duplicacy storage URL cannot carry (a line break ends it, and another folder would open); rename the folder and export again".to_string());
+            }
             // Duplicacy reads `host/rel` from the home and `host//abs` as
             // absolute: an absolute start folder keeps its leading slash.
             Ok((format!("sftp://{userinfo}{authority}/{path}"), keys))
@@ -1169,7 +1181,7 @@ mod tests {
             .starts_with("its host is empty"));
         // No start folder: Duplicacy refuses an sftp storage with no
         // directory, so the profile is not exported as one.
-        let server = DuplicacyExportServer {
+        let at = |folder: Option<&str>| DuplicacyExportServer {
             id: "s".into(),
             name: "s".into(),
             host: "nas.example.com".into(),
@@ -1178,10 +1190,28 @@ mod tests {
             protocol: Some("sftp".into()),
             options: None,
             provider_id: None,
-            initial_path: None,
+            initial_path: folder.map(str::to_string),
         };
-        let reason = duplicacy_storage_for(&server, Some("p")).unwrap_err();
+        let reason = duplicacy_storage_for(&at(None), Some("p")).unwrap_err();
         assert!(reason.starts_with("it has no start folder"), "{reason}");
+        for (folder, why) in [
+            ("/", "its start folder is the root"),
+            ("//", "its start folder is the root"),
+            (
+                "/srv/backup\nother",
+                "its start folder holds a control character",
+            ),
+            ("srv\tx", "its start folder holds a control character"),
+        ] {
+            let reason = duplicacy_storage_for(&at(Some(folder)), Some("p")).unwrap_err();
+            assert!(reason.starts_with(why), "{folder:?}: {reason}");
+        }
+        for folder in ["/srv/backup", "srv/backup"] {
+            assert!(
+                duplicacy_storage_for(&at(Some(folder)), Some("p")).is_ok(),
+                "{folder}"
+            );
+        }
         for host in ["::1", "[2001:db8::1]", "fe80::1%eth0"] {
             let reason = storage(host, 22, "u").unwrap_err();
             assert!(reason.contains("IPv6"), "{host}: {reason}");

@@ -131,6 +131,19 @@ fn host_reads_back(host: &str) -> Result<(), String> {
     })
 }
 
+/// The skip reason for a bookmark whose port is not a port number: read as
+/// the default port, it would open another service of the host.
+const BAD_BOOKMARK_PORT: &str = "malformed bookmark URL (its port is not a port number)";
+
+/// A bookmark's port: digits only, 1 to 65535.
+fn bookmark_port(port: &str) -> Option<u32> {
+    port.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| port.parse::<u32>().ok())
+        .flatten()
+        .filter(|port| (1..=65535).contains(port))
+}
+
 /// Parse a single lftp bookmark URL into a mapped profile.
 ///
 /// Grammar: `proto://[user[:password]@]host[:port][/path]`. The userinfo and
@@ -183,11 +196,17 @@ fn parse_bookmark_url(url: &str) -> Result<MappedProfile, String> {
         // bracketed IPv6
         match stripped.split_once(']') {
             Some((h6, after)) => {
-                let port = after
-                    .strip_prefix(':')
-                    .and_then(|p| p.parse::<u32>().ok())
-                    .unwrap_or(default_port);
-                (format!("[{}]", url_decode(h6)), port)
+                match after.strip_prefix(':') {
+                    // `]:2222:2223` is no port: refused, never the default.
+                    Some(p) => (
+                        format!("[{}]", url_decode(h6)),
+                        bookmark_port(p).ok_or_else(|| BAD_BOOKMARK_PORT.to_string())?,
+                    ),
+                    None if after.is_empty() => (format!("[{}]", url_decode(h6)), default_port),
+                    // `[evil]h`: the host goes on past the bracket, and the
+                    // host check below refuses it.
+                    None => (url_decode(hostport), default_port),
+                }
             }
             None => (url_decode(hostport), default_port),
         }
@@ -203,7 +222,7 @@ fn parse_bookmark_url(url: &str) -> Result<MappedProfile, String> {
     } else {
         match hostport.split_once(':') {
             Some((h, p)) => {
-                let port = p.parse::<u32>().unwrap_or(default_port);
+                let port = bookmark_port(p).ok_or_else(|| BAD_BOOKMARK_PORT.to_string())?;
                 (url_decode(h), port)
             }
             None => (url_decode(hostport), default_port),
@@ -218,6 +237,13 @@ fn parse_bookmark_url(url: &str) -> Result<MappedProfile, String> {
     // host name, and the WebDAV connection, which rebuilds a URL from it,
     // would read `good.example%40evil.example` as a user on `evil.example`.
     host_reads_back(&host)?;
+    // lftp decodes the host before it reads it: `%3A%3A1` is the IPv6
+    // address `::1`, stored in brackets as the bracketed form is.
+    let host = if !host.starts_with('[') && crate::bridge_shared::is_ipv6_host_literal(&host) {
+        format!("[{host}]")
+    } else {
+        host
+    };
     // A cleartext WebDAV server keeps its scheme in `host` (the WebDAV
     // connection reads a URL there): off port 80 a bare host is taken as HTTPS.
     // The URL is built from the host read above, an IPv6 address in its
@@ -524,23 +550,22 @@ fn lftp_host(host: &str) -> Result<String, String> {
     })
 }
 
-/// A WebDAV endpoint's URL path for a bookmark. The URL parser keeps `;`,
-/// `!`, `&`, `'`, `(`, `$` and the like raw in a path, and lftp reads the
-/// bookmark through its command parser (`open -B <url>`, see [`lftp_host`]),
-/// where a `;` ends the `open` and runs what follows. Every byte but the
-/// unreserved ones, the `/` between segments and the `%` of an escape the
-/// path already holds is percent-encoded: the same path to the server, and
-/// the importer decodes it whole into the same start folder.
-fn lftp_endpoint_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for b in path.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/' | b'%') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
+/// The first character of a WebDAV endpoint's URL path that lftp's command
+/// parser would read as syntax. The URL parser keeps `;`, `!`, `&`, `'`, `(`,
+/// `$` and the like raw in a path, and lftp opens a bookmark through that
+/// parser (`open -B <url>`, see [`lftp_host`]), where a `;` ends the `open`
+/// and runs what follows. Written encoded (`%3B`), the path could name
+/// another collection on a server that routes the two apart (`/dav;v=2`), so
+/// such an endpoint is not exported at all.
+fn lftp_endpoint_path_syntax(path: &str) -> Option<char> {
+    path.chars().find(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                ';' | '&' | '|' | '>' | '<' | '"' | '\'' | '\\' | '`' | '$' | '(' | ')' | '!' | '#'
+            )
+    })
 }
 
 pub fn export_lftp(
@@ -596,6 +621,13 @@ pub fn export_lftp(
             // own path would come back as a separator, another collection.
             if ep.path.to_ascii_lowercase().contains("%2f") {
                 outcome.skip(&server.name, LFTP_ENCODED_SLASH_ENDPOINT);
+                continue;
+            }
+            if let Some(c) = lftp_endpoint_path_syntax(&ep.path) {
+                outcome.skip(
+                    &server.name,
+                    format!("its WebDAV endpoint path holds {c:?}, which lftp reads as command syntax when it opens the bookmark, and written encoded it could name another collection, so it has no lftp bookmark"),
+                );
                 continue;
             }
             scheme = ep.scheme;
@@ -659,7 +691,7 @@ pub fn export_lftp(
             // decoded name, is encoded. The importer decodes the whole path
             // once into one decoded start folder, which the WebDAV connect
             // encodes again when it requests it.
-            url.push_str(&lftp_endpoint_path(&ep.path));
+            url.push_str(&ep.path);
             url.push('/');
             if let Some(path) = start {
                 url.push_str(&url_encode_path(path.trim_start_matches('/')));
@@ -1293,26 +1325,41 @@ mystery gopher://old.example.com/0/
                 outcome.skipped
             );
         }
+        // A path holding what lftp reads as command syntax is not exported:
+        // raw it could run a command, encoded it could name another
+        // collection (`/dav;v=2` and `/dav%3Bv%3D2` can route apart).
+        for host in [
+            "https://dav.example.com/dav;!id",
+            "https://dav.example.com/dav;v=2",
+            "https://dav.example.com:8443/a&b|c'd$(e)/f%20g",
+        ] {
+            let (outcome, body, _) = dav(host);
+            assert_eq!(outcome.exported, 0, "{host}: {body}");
+            assert!(
+                outcome.skipped[0]
+                    .reason
+                    .starts_with("its WebDAV endpoint path holds"),
+                "{host}: {:?}",
+                outcome.skipped
+            );
+        }
+        // Other characters of a path stay as the URL has them, so the
+        // server gets the same path, and the importer reads the same folder.
         for (host, written, folder) in [
             (
-                "https://dav.example.com/dav;!id",
-                "d https://u@dav.example.com/dav%3B%21id/\n",
-                "/dav;!id/",
+                "https://dav.example.com/remote.php/dav/files/u@example.com",
+                "d https://u@dav.example.com/remote.php/dav/files/u@example.com/\n",
+                "/remote.php/dav/files/u@example.com/",
             ),
             (
-                "https://dav.example.com:8443/a&b|c'd$(e)/f%20g",
-                "d https://u@dav.example.com:8443/a%26b%7Cc%27d%24%28e%29/f%20g/\n",
-                "/a&b|c'd$(e)/f g/",
+                "https://dav.example.com:8443/a=b,c+d:e/f%20g",
+                "d https://u@dav.example.com:8443/a=b,c+d:e/f%20g/\n",
+                "/a=b,c+d:e/f g/",
             ),
         ] {
             let (outcome, body, back) = dav(host);
             assert_eq!(outcome.exported, 1, "{host}: {:?}", outcome.skipped);
             assert!(body.ends_with(written), "{host}: {body}");
-            let line = body.lines().last().unwrap_or_default();
-            assert!(
-                !line.contains([';', '!', '&', '|', '\'', '$', '(', ')']),
-                "{line}"
-            );
             let back = back.expect("should reimport");
             assert_eq!(
                 back.servers[0].initial_path.as_deref(),
@@ -1416,10 +1463,36 @@ mystery gopher://old.example.com/0/
                 "http://u@dav.example.com:8080/dav",
                 "http://dav.example.com:8080",
             ),
+            // Decoded, `%3A%3A1` is `::1`: bracketed like the written form.
+            ("http://u@%3A%3A1:8080/dav", "http://[::1]:8080"),
+            ("http://u@[%3A%3A1]:8080/dav", "http://[::1]:8080"),
         ] {
             let back = parse_bookmark_url(url).unwrap();
             assert_eq!(back.host, host, "{url}");
         }
+        // A port that is not a port number makes no profile: read as the
+        // default port it would open another service of the host.
+        for url in [
+            "sftp://u@[%3A%3A1]:2222:2223/srv",
+            "sftp://u@h.example:22x/srv",
+            "sftp://u@h.example:0/srv",
+            "sftp://u@h.example:70000/srv",
+            "sftp://u@h.example:+22/srv",
+        ] {
+            assert_eq!(
+                parse_bookmark_url(url).err().as_deref(),
+                Some(BAD_BOOKMARK_PORT),
+                "{url}"
+            );
+        }
+        // Text after the bracket that is no `:port` belongs to the host,
+        // which the host check refuses.
+        let reason = parse_bookmark_url("sftp://u@[::1]x/srv")
+            .err()
+            .unwrap_or_default();
+        assert!(reason.starts_with("bookmark host refused"), "{reason}");
+        let back6 = parse_bookmark_url("sftp://u@[%3A%3A1]:2222/srv").unwrap();
+        assert_eq!((back6.host.as_str(), back6.port), ("[::1]", 2222));
         let back = parse_bookmark_url("sftp://u@nas%2Eexample.com:2222/srv").unwrap();
         // A host that, decoded, is not a host name makes no profile: the
         // WebDAV connection would read it as a user on another server.
