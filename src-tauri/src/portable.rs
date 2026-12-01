@@ -130,9 +130,35 @@ fn marker_root_status_from_metadata<'a>(
 /// `Pending` distinct from confirmed `Installed` mode and bounding lock waits
 /// so GUI startup and `portable_info` never block indefinitely.
 pub(crate) fn portable_root_status() -> PortableRootStatus<'static> {
-    if let Some(cached) = PORTABLE_ROOT.get() {
+    portable_root_status_unless_packaged(
+        &PORTABLE_ROOT,
+        crate::windows_packaging::is_packaged,
+        probe_running_exe,
+    )
+}
+
+/// Answer from `cache`, else confirm `Installed` for a packaged process
+/// without calling `probe`, else run `probe`.
+///
+/// An MSIX install is never portable. Its install folder under WindowsApps is
+/// read-only, so the marker probe cannot take its batch lock there and would
+/// report `Pending` forever, leaving the app without data dirs.
+fn portable_root_status_unless_packaged<'a>(
+    cache: &'a OnceLock<Option<PathBuf>>,
+    packaged: impl FnOnce() -> bool,
+    probe: impl FnOnce(&'a OnceLock<Option<PathBuf>>) -> PortableRootStatus<'a>,
+) -> PortableRootStatus<'a> {
+    if let Some(cached) = cache.get() {
         return status_from_cached(cached);
     }
+    if packaged() {
+        return status_from_cached(cache.get_or_init(|| None));
+    }
+    probe(cache)
+}
+
+/// Probe the running executable's folder for portable mode.
+fn probe_running_exe(cache: &OnceLock<Option<PathBuf>>) -> PortableRootStatus<'_> {
     let exe_dir = || {
         std::env::current_exe()
             .ok()
@@ -141,7 +167,7 @@ pub(crate) fn portable_root_status() -> PortableRootStatus<'static> {
     #[cfg(any(windows, test))]
     {
         portable_root_status_from_exe(
-            &PORTABLE_ROOT,
+            cache,
             exe_dir,
             crate::portable_docs::running_exe_key,
             Some(PORTABLE_PROBE_LOCK_WAIT),
@@ -152,7 +178,7 @@ pub(crate) fn portable_root_status() -> PortableRootStatus<'static> {
         let Some(dir) = exe_dir() else {
             return PortableRootStatus::Pending;
         };
-        marker_root_status_from_metadata(&PORTABLE_ROOT, &dir, |p| std::fs::metadata(p))
+        marker_root_status_from_metadata(cache, &dir, |p| std::fs::metadata(p))
     }
 }
 
@@ -1619,6 +1645,9 @@ const REGISTRY_UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion
 /// Windows-only install-format detection. Order: marker → registry → path.
 #[cfg(windows)]
 pub fn detect_windows_install_format() -> String {
+    if crate::windows_packaging::is_packaged() {
+        return crate::windows_packaging::MSIX_INSTALL_FORMAT.to_string();
+    }
     match portable_root_status() {
         PortableRootStatus::Portable(_) => return "portable".to_string(),
         PortableRootStatus::Pending => {
@@ -3566,6 +3595,45 @@ mod secval_b_tests {
             aeroftp_data_root_for(installed, "aeroftp", || Some(host_cfg.clone())),
             Some(host_cfg.join("aeroftp"))
         );
+    }
+
+    #[test]
+    fn packaged_process_is_installed_without_running_the_marker_probe() {
+        let cache = OnceLock::new();
+        let status = portable_root_status_unless_packaged(
+            &cache,
+            || true,
+            |_| panic!("a packaged (MSIX) process must never run the portable marker probe"),
+        );
+        assert_eq!(status, PortableRootStatus::Installed);
+        assert_eq!(cache.get(), Some(&None), "packaged result must be cached");
+
+        // Cached answer wins on later calls: neither identity nor probe runs.
+        assert_eq!(
+            portable_root_status_unless_packaged(
+                &cache,
+                || panic!("cached status must not re-query package identity"),
+                |_| panic!("cached status must not re-run the probe"),
+            ),
+            PortableRootStatus::Installed
+        );
+    }
+
+    #[test]
+    fn unpackaged_process_still_runs_the_marker_probe() {
+        let cache = OnceLock::new();
+        let mut probed = false;
+        let status = portable_root_status_unless_packaged(
+            &cache,
+            || false,
+            |_| {
+                probed = true;
+                PortableRootStatus::Pending
+            },
+        );
+        assert!(probed, "an unpackaged process must run the marker probe");
+        assert_eq!(status, PortableRootStatus::Pending);
+        assert!(cache.get().is_none(), "probe outcome alone decides caching");
     }
 
     #[test]
