@@ -593,6 +593,12 @@ fn duplicacy_storage_for(
             } else {
                 format!("{}@", server.username)
             };
+            // Duplicacy refuses an sftp storage with no directory ("The SFTP
+            // storage directory can't be empty"): a profile with no start
+            // folder has no Duplicacy form.
+            if path.is_empty() {
+                return Err("it has no start folder, and Duplicacy refuses an sftp storage with no directory; set the folder that holds the storage and export again".to_string());
+            }
             // Duplicacy reads `host/rel` from the home and `host//abs` as
             // absolute: an absolute start folder keeps its leading slash.
             Ok((format!("sftp://{userinfo}{authority}/{path}"), keys))
@@ -1161,6 +1167,21 @@ mod tests {
         assert!(storage("", 22, "u")
             .unwrap_err()
             .starts_with("its host is empty"));
+        // No start folder: Duplicacy refuses an sftp storage with no
+        // directory, so the profile is not exported as one.
+        let server = DuplicacyExportServer {
+            id: "s".into(),
+            name: "s".into(),
+            host: "nas.example.com".into(),
+            port: 22,
+            username: "deploy".into(),
+            protocol: Some("sftp".into()),
+            options: None,
+            provider_id: None,
+            initial_path: None,
+        };
+        let reason = duplicacy_storage_for(&server, Some("p")).unwrap_err();
+        assert!(reason.starts_with("it has no start folder"), "{reason}");
         for host in ["::1", "[2001:db8::1]", "fe80::1%eth0"] {
             let reason = storage(host, 22, "u").unwrap_err();
             assert!(reason.contains("IPv6"), "{host}: {reason}");

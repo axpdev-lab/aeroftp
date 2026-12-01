@@ -120,13 +120,14 @@ fn map_scheme(scheme: &str) -> Option<(&'static str, u32)> {
 
 /// Whether the decoded `host` of a bookmark is a host name or an IPv6
 /// address: [`lftp_host`] accepts it, the way the export writes one back.
-/// The refusal is the skip reason the import shows.
+/// The refusal is the skip reason the import shows: not the host itself,
+/// which, decoded, may hold a credential written in the wrong field.
 fn host_reads_back(host: &str) -> Result<(), String> {
     lftp_host(host).map(drop).map_err(|reason| {
         let reason = reason
             .strip_suffix("; correct the profile and export again")
             .unwrap_or(&reason);
-        format!("bookmark host {host:?} refused: {reason}")
+        format!("bookmark host refused: {reason}")
     })
 }
 
@@ -219,8 +220,14 @@ fn parse_bookmark_url(url: &str) -> Result<MappedProfile, String> {
     host_reads_back(&host)?;
     // A cleartext WebDAV server keeps its scheme in `host` (the WebDAV
     // connection reads a URL there): off port 80 a bare host is taken as HTTPS.
+    // The URL is built from the host read above, an IPv6 address in its
+    // brackets (`http://2001:db8::1/` names no server), and the port.
     let host = if scheme.eq_ignore_ascii_case("http") {
-        format!("http://{hostport}")
+        if port == 80 {
+            format!("http://{host}")
+        } else {
+            format!("http://{host}:{port}")
+        }
     } else {
         host
     };
@@ -1395,6 +1402,24 @@ mystery gopher://old.example.com/0/
         let (outcome, body) = export("b\u{fc}ro_1.example", 22);
         assert_eq!(outcome.exported, 1, "{:?}", outcome.skipped);
         assert!(body.contains("sftp://u@b\u{fc}ro_1.example"), "{body}");
+        // A cleartext WebDAV bookmark keeps its scheme in the host, as a URL
+        // the connection can open: an IPv6 address in brackets, the port
+        // only off 80.
+        for (url, host) in [
+            ("http://u@2001:db8::1/dav", "http://[2001:db8::1]"),
+            (
+                "http://u@[2001:db8::1]:8080/dav",
+                "http://[2001:db8::1]:8080",
+            ),
+            ("http://u@dav.example.com/dav", "http://dav.example.com"),
+            (
+                "http://u@dav.example.com:8080/dav",
+                "http://dav.example.com:8080",
+            ),
+        ] {
+            let back = parse_bookmark_url(url).unwrap();
+            assert_eq!(back.host, host, "{url}");
+        }
         let back = parse_bookmark_url("sftp://u@nas%2Eexample.com:2222/srv").unwrap();
         // A host that, decoded, is not a host name makes no profile: the
         // WebDAV connection would read it as a user on another server.
@@ -1413,13 +1438,25 @@ mystery gopher://old.example.com/0/
             assert!(reason.starts_with("bookmark host "), "{url}: {reason}");
             assert!(!reason.contains("export again"), "{url}: {reason}");
         }
-        // The import shows why: the host, and what lftp would do with it.
+        // The import shows why: what lftp would do with the host, and not
+        // the host, which may hold a credential written in the wrong field.
         assert_eq!(
             parse_bookmark_url("sftp://u@h.example;!id/srv").err().as_deref(),
             Some(
-                "bookmark host \"h.example;!id\" refused: its host holds ';', which lftp reads as command syntax when it opens the bookmark, so the bookmark could run a command"
+                "bookmark host refused: its host holds ';', which lftp reads as command syntax when it opens the bookmark, so the bookmark could run a command"
             )
         );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks");
+        std::fs::write(
+            &path,
+            "leak sftp://u@deploy%3Asynthsecret77%40nas.example/srv\n",
+        )
+        .unwrap();
+        let result = import_lftp(&path).unwrap();
+        let report = serde_json::to_string(&result.skipped).unwrap();
+        assert!(report.contains("bookmark host refused"), "{report}");
+        assert!(!report.contains("synthsecret77"), "{report}");
         assert_eq!((back.host.as_str(), back.port), ("nas.example.com", 2222));
     }
 }

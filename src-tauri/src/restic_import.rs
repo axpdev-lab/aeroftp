@@ -117,7 +117,15 @@ fn restic_folder(path: &str) -> Option<String> {
 /// does: with two of them the user keeps the first. Either way the folder is
 /// then cleaned with [`go_path_clean`], so it is the one restic opens.
 fn parse_restic_sftp(url: &str) -> Option<(String, String, u32, Option<String>)> {
-    parse_restic_sftp_any_host(url).filter(|(_, host, _, _)| restic_ssh_host(host).is_ok())
+    parse_restic_sftp_any_host(url).filter(|(_, host, _, folder)| {
+        restic_ssh_host(host).is_ok() && !folder.as_deref().is_some_and(restic_refuses_folder)
+    })
+}
+
+/// restic's `sftp.ParseConfig` refuses a folder that, cleaned, starts with
+/// `~` ("fails for most sftp servers"); `/~archive` is accepted.
+fn restic_refuses_folder(folder: &str) -> bool {
+    go_path_clean(folder).starts_with('~')
 }
 
 /// The host restic gives `ssh`, refused when `ssh` would not read it as one.
@@ -135,6 +143,11 @@ fn restic_ssh_host(host: &str) -> Result<crate::bridge_shared::UrlAuthorityHost,
 
 fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, u32, Option<String>)> {
     if let Some(rest) = url.strip_prefix("sftp://") {
+        // Go's `net/url` refuses a URL holding a raw control character;
+        // `url::Url` drops a tab or a line break and reads another host.
+        if rest.chars().any(|c| c.is_ascii_control()) {
+            return None;
+        }
         // The authority ends at the first `/`, `?` or `#`. Only it goes
         // through `url::Url`: that parser removes `.` and `..` segments from
         // the path, and `net/url` keeps them (`/../repo` is restic's
@@ -568,6 +581,10 @@ fn restic_repo_for(p: &ResticExportServer, secret: &str) -> Result<ResticEnv, St
             // folder percent-decoded, an IPv6 address in brackets (its zone's
             // `%` written `%25`), `?` and `#` ending the path.
             let path = p.initial_path.clone().unwrap_or_default();
+            // Either form gives restic this folder, which it cleans first.
+            if restic_refuses_folder(&path) {
+                return Err("its folder starts with '~', which restic refuses for an sftp repository (\"fails for most sftp servers\"); use the folder relative to the home without '~', or an absolute one".into());
+            }
             let host = restic_ssh_host(&p.host)?;
             let short_form = (p.port == 22 || p.port == 0)
                 && matches!(host, crate::bridge_shared::UrlAuthorityHost::Name(_))
@@ -1119,6 +1136,38 @@ mod tests {
             assert!(parse_restic_sftp(url).is_none(), "{url}");
         }
         assert!(parse_restic_sftp("sftp:u@nas-1.example:/srv/restic").is_some());
+        // restic refuses a folder that, cleaned, starts with `~`, in either
+        // form; `/~archive` is a folder it opens.
+        for port in [22, 2222] {
+            let refused = repo("nas.example.com", port, "u", "~archive");
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.contains("starts with '~'")),
+                "{port}: {refused:?}"
+            );
+            assert!(repo("nas.example.com", port, "u", "/~archive").is_ok());
+        }
+        for url in [
+            "sftp:u@nas.example.com:~archive",
+            "sftp:u@nas.example.com:./~archive",
+            "sftp://u@nas.example.com/~archive",
+        ] {
+            assert!(parse_restic_sftp(url).is_none(), "{url}");
+        }
+        assert!(parse_restic_sftp("sftp://u@nas.example.com//~archive").is_some());
+        // restic keeps `../repo` relative to the SSH session's start folder;
+        // the SFTP connection reads the imported folder from the login
+        // folder too, so both open the home's sibling.
+        let (_, _, _, folder) = parse_restic_sftp("sftp://u@nas.example.com/../repo").unwrap();
+        assert_eq!(folder.as_deref(), Some("../repo"));
+        assert_eq!(
+            crate::providers::sftp::resolve_start_dir("/home/u", folder.as_deref()),
+            "/home/u/../repo"
+        );
+        // A raw control character makes no URL to Go's `net/url`.
+        assert!(parse_restic_sftp("sftp://u@nas.exam\tple.com//srv").is_none());
+        assert!(parse_restic_sftp("sftp://u@nas.example.com//srv").is_some());
         for (host, port, user, folder, form) in [
             (
                 "nas.example.com",

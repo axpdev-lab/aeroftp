@@ -7489,16 +7489,23 @@ fn pwsh_reads_as_signature_start(line: &str) -> bool {
     close(&text) || text.strip_prefix(&['#']).is_some_and(close)
 }
 
-/// A header comment of a PowerShell script that shows `text` after `label`,
-/// or names the metadata line when PowerShell would read the comment as the
-/// start of a signature block and refuse to run the script.
+/// A header comment of a PowerShell script that shows `text` after `label`.
+/// When PowerShell would read that comment as the start of a signature block
+/// and refuse to run the script, the text is kept after a longer fixed
+/// prefix, which takes the line out of the marker's reach (the tokenizer
+/// matches a comment of at most 34 characters); only if that still read as
+/// one would the comment name the metadata line instead.
 fn pwsh_header_comment(label: &str, text: &str) -> String {
-    let line = format!("# {label}: {}", script_comment_text(text));
-    if pwsh_reads_as_signature_start(&line) {
-        format!("# {label}: (see the AEROFTP-META line)\n")
-    } else {
-        format!("{line}\n")
+    let shown = script_comment_text(text);
+    let line = format!("# {label}: {shown}");
+    if !pwsh_reads_as_signature_start(&line) {
+        return format!("{line}\n");
     }
+    let kept = format!("# {label} (shown as written): {shown}");
+    if !pwsh_reads_as_signature_start(&kept) {
+        return format!("{kept}\n");
+    }
+    format!("# {label}: (see the AEROFTP-META line)\n")
 }
 
 fn direction_cli_value(direction: CompareDirection) -> &'static str {
@@ -7636,6 +7643,30 @@ pub fn export_sync_script(opts: SyncScriptExportOptions<'_>) -> Result<String, S
             }
         }
         SyncScriptFormat::PowerShell => {
+            // Windows PowerShell 5.1 passes a native argument holding a `"`
+            // without escaping it (its legacy argument passing), so the CLI
+            // gets `/reports/Q1` for `/reports/"Q1"` and may sync another
+            // folder; PowerShell 7.3 and later keep it. No quoting the
+            // script could write reads the same on both, so such a value
+            // has no PowerShell form.
+            let native = [
+                ("profile name", profile_display_name),
+                ("local folder", local_path),
+                ("remote folder", remote_path),
+            ]
+            .into_iter()
+            .chain(
+                exclude_patterns
+                    .iter()
+                    .map(|p| ("exclude pattern", p.as_str())),
+            );
+            for (what, value) in native {
+                if value.contains('"') {
+                    return Err(format!(
+                        "the {what} holds a double quote, which Windows PowerShell 5.1 drops when it passes the value to aeroftp-cli, so the script could sync another folder; export it as a shell script or rename it"
+                    ));
+                }
+            }
             out.push_str("#!/usr/bin/env pwsh\n");
             out.push_str("# AeroFTP sync script (auto-generated)\n");
             out.push_str(&format!("# Generated: {}\n", generated_at));
@@ -8016,8 +8047,9 @@ mod sync_script_tests {
     }
 
     /// A header field that PowerShell's tokenizer would read as the start of
-    /// a signature block (it then refuses to run the script) is not shown:
-    /// the comment names the metadata line, which keeps the value.
+    /// a signature block (it then refuses to run the script) is shown after a
+    /// longer prefix that the tokenizer does not match, so the template's
+    /// name and description stay visible in the script.
     #[test]
     fn a_header_field_never_reads_as_a_signature_block() {
         assert!(pwsh_reads_as_signature_start(
@@ -8060,8 +8092,66 @@ mod sync_script_tests {
                 }
                 assert!(!pwsh_reads_as_signature_start(line), "{line:?}");
             }
+            // Each field keeps its text, plainly or after the longer prefix.
+            for label in ["Template", "Description", "Profile"] {
+                let text = script_comment_text(name);
+                let shown = [
+                    format!("# {label}: {text}"),
+                    format!("# {label} (shown as written): {text}"),
+                ];
+                assert!(
+                    script.lines().any(|l| shown.iter().any(|s| s == l)),
+                    "{label} {name:?}:\n{script}"
+                );
+            }
+            // The full marker itself goes the longer way, still shown.
+            if name == "SIG # Begin signature block" {
+                assert!(
+                    script.contains("# Template (shown as written): SIG # Begin signature block\n"),
+                    "{script}"
+                );
+            }
             assert_eq!(import_sync_script(&script).unwrap().profile_name, name);
         }
+    }
+
+    /// Windows PowerShell 5.1 drops a `"` inside a native argument: a value
+    /// holding one has no PowerShell form, whichever field carries it; the
+    /// shell script keeps it.
+    #[test]
+    fn a_double_quote_in_a_native_argument_has_no_powershell_form() {
+        let profile = sample_profile();
+        let export = |name: &str, local: &str, remote: &str, exclude: &[String], format| {
+            export_sync_script(SyncScriptExportOptions {
+                profile: &profile,
+                profile_display_name: name,
+                template_name: "",
+                template_description: "",
+                local_path: local,
+                remote_path: remote,
+                exclude_patterns: exclude,
+                backup_dir: None,
+                modify_window: None,
+                format,
+            })
+        };
+        let quoted = ["*.\"tmp\"".to_string()];
+        for (name, local, remote, exclude, what) in [
+            ("p\"x", "/l", "/r", &[][..], "profile name"),
+            ("p", "/l/\"a\"", "/r", &[][..], "local folder"),
+            ("p", "/l", "/reports/\"Q1\"", &[][..], "remote folder"),
+            ("p", "/l", "/r", &quoted[..], "exclude pattern"),
+        ] {
+            let err =
+                export(name, local, remote, exclude, SyncScriptFormat::PowerShell).unwrap_err();
+            assert!(
+                err.starts_with(&format!("the {what} holds a double quote")),
+                "{err}"
+            );
+            let sh = export(name, local, remote, exclude, SyncScriptFormat::Bash).unwrap();
+            assert_eq!(import_sync_script(&sh).unwrap().remote_path, remote);
+        }
+        assert!(export("p", "/l", "/r", &[], SyncScriptFormat::PowerShell).is_ok());
     }
 
     /// PowerShell on Unix expands a native argument that is not a quoted
