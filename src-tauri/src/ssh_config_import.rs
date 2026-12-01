@@ -3070,13 +3070,31 @@ impl SshDestinations {
         if port.is_some_and(|port| port == 0 || port > 65535) {
             return Err("its port is not one ssh connects to (1 to 65535)".to_string());
         }
-        let config = self.config.as_ref().map_err(Clone::clone)?;
-        let profile = map_destination(config, host.to_string(), user, port)?;
+        let config = self
+            .config
+            .as_ref()
+            .map_err(|reason| without_import_advice(reason))?;
+        let profile = map_destination(config, host.to_string(), user, port)
+            .map_err(|reason| without_import_advice(&reason))?;
         match config.over_budget() {
-            Some(reason) => Err(reason),
+            Some(reason) => Err(without_import_advice(&reason)),
             None => Ok(profile),
         }
     }
+}
+
+/// `reason` without its advice to import a copy of the file: the program
+/// that runs ssh reads the account's ssh config itself, so a copy imported
+/// here changes nothing for it. The cause stays.
+fn without_import_advice(reason: &str) -> String {
+    [
+        "; to import it, import a copy of the file",
+        "; import a copy of the file",
+    ]
+    .iter()
+    .find_map(|advice| reason.find(advice))
+    .map_or(reason, |at| &reason[..at])
+    .to_string()
 }
 
 /// The ssh config [`SshDestinations::load`] reads in a test.
@@ -7893,6 +7911,44 @@ Host roundtrip
             ssh.resolve("h7", Some("u"), None).map(|p| p.port),
             Ok(10007)
         );
+    }
+
+    /// A reason [`SshDestinations::resolve`] gives names its cause and no
+    /// advice to import a copy of the file, which cannot help the program
+    /// that runs ssh; the import of the file keeps that advice.
+    #[test]
+    fn a_destination_reason_gives_no_advice_to_import_a_copy() {
+        let dns = "CanonicalizeHostname yes\nCanonicalDomains example.com\nHost h\n  HostName h\n";
+        let include = "Include other.conf\nHost h\n  HostName x.example\n";
+        let dir = tempfile::tempdir().unwrap();
+        for (config, cause) in [
+            (dns, "ssh may rename its host through DNS"),
+            (include, "the `Include` on line 1"),
+        ] {
+            let reason = test_ssh_config::with(config, || {
+                SshDestinations::load()
+                    .resolve("h", None, None)
+                    .err()
+                    .unwrap_or_default()
+            });
+            assert!(reason.starts_with(cause), "{reason}");
+            assert!(!reason.contains("import a copy"), "{reason}");
+            // The same host, imported from the file, keeps the advice.
+            let file = dir.path().join("config");
+            std::fs::write(&file, config).unwrap();
+            let imported = import_file(&file, false).unwrap();
+            let all = reasons(&imported);
+            assert!(
+                all.iter()
+                    .any(|r| r.1.starts_with(cause) && r.1.contains("import a copy")),
+                "{all:?}"
+            );
+        }
+        assert_eq!(
+            without_import_advice(&format!("too many; {SMALLER_FILE}")),
+            "too many"
+        );
+        assert_eq!(without_import_advice("no advice"), "no advice");
     }
 
     #[test]

@@ -343,7 +343,10 @@ pub fn parse_restic_repo(url: &str) -> Option<ResticRepoTarget> {
 
 /// `url` without the password of a `scheme://user:password@host` form (a
 /// `rest:` server's, which restic reads): the user stays, so the result
-/// still names the account.
+/// still names the account. A password holding a raw `/`, `?` or `#` ends
+/// the authority early for a reader that splits there first, so when the
+/// authority holds no `@`, whatever stands before the URL's last `@` may be
+/// `user:password` and is read as it.
 fn restic_url_without_password(url: &str) -> String {
     let Some(at) = url.find("://").map(|i| i + 3) else {
         return url.to_string();
@@ -351,14 +354,18 @@ fn restic_url_without_password(url: &str) -> String {
     let end = url[at..]
         .find(['/', '?', '#'])
         .map_or(url.len(), |i| at + i);
-    let authority = &url[at..end];
-    match authority.rsplit_once('@') {
-        Some((userinfo, host)) if userinfo.contains(':') => {
-            let user = userinfo.split(':').next().unwrap_or_default();
-            format!("{}{user}@{host}{}", &url[..at], &url[end..])
-        }
-        _ => url.to_string(),
+    let (userinfo, rest) = match url[at..end].rsplit_once('@') {
+        Some((userinfo, host)) => (userinfo, format!("{host}{}", &url[end..])),
+        None => match url[at..].rfind('@') {
+            Some(i) => (&url[at..at + i], url[at + i + 1..].to_string()),
+            None => return url.to_string(),
+        },
+    };
+    if !userinfo.contains(':') {
+        return url.to_string();
     }
+    let user = userinfo.split(':').next().unwrap_or_default();
+    format!("{}{user}@{rest}", &url[..at])
 }
 
 /// Classify a non-bridgeable URL for a precise skipped-reason message.
@@ -1698,6 +1705,25 @@ mod tests {
         assert_eq!(
             restic_url_without_password("sftp:u@h.example:/srv"),
             "sftp:u@h.example:/srv"
+        );
+        // A password with a raw `/`, `?` or `#`: what stands before the last
+        // `@` goes as a password would, in the result and its log.
+        for url in [
+            "rest:https://u:syn/thpw77@h.example/r",
+            "rest:https://u:syn#thpw77@h.example/r",
+            "rest:https://u:syn?thpw77@h.example/r",
+        ] {
+            assert_eq!(
+                restic_url_without_password(url),
+                "rest:https://u@h.example/r"
+            );
+            let r = import_restic_repo_url(url, &env).unwrap();
+            let all = serde_json::to_string(&r).unwrap();
+            assert!(!all.contains("thpw77"), "{all}");
+        }
+        assert_eq!(
+            restic_url_without_password("rest:https://h.example/r@x"),
+            "rest:https://h.example/r@x"
         );
     }
 

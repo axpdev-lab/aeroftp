@@ -7440,6 +7440,11 @@ fn script_comment_text(s: &str) -> String {
         .collect()
 }
 
+/// What a PowerShell script holding a value Windows PowerShell 5.1 does not
+/// pass as written runs first: it stops on a PowerShell older than 7.3, and
+/// has the newer ones pass every native argument as written.
+const PWSH_STANDARD_ARGUMENT_PASSING: &str = "if ($PSVersionTable.PSVersion.Major -lt 7 -or ($PSVersionTable.PSVersion.Major -eq 7 -and $PSVersionTable.PSVersion.Minor -lt 3)) {\n    throw 'This script passes a value that Windows PowerShell 5.1 does not pass to aeroftp-cli as written: run it with PowerShell 7.3 or later (pwsh).'\n}\n$PSNativeCommandArgumentPassing = 'Standard'\n\n";
+
 /// `value` as one argument of a native command in a PowerShell script.
 ///
 /// PowerShell on Unix expands an argument that is not a quoted string as a
@@ -7550,6 +7555,26 @@ pub fn export_sync_script(opts: SyncScriptExportOptions<'_>) -> Result<String, S
         format,
     } = opts;
     let (max_retries, retries_sleep) = retry_overrides(&profile.retry_policy);
+    // A command line is a C string: a NUL ends the argument there, so the CLI
+    // would get the text before it, another folder, in either shell.
+    let arguments = [
+        ("profile name", profile_display_name),
+        ("local folder", local_path),
+        ("remote folder", remote_path),
+    ]
+    .into_iter()
+    .chain(
+        exclude_patterns
+            .iter()
+            .map(|p| ("exclude pattern", p.as_str())),
+    );
+    for (what, value) in arguments {
+        if value.contains('\0') {
+            return Err(format!(
+                "the {what} holds a NUL character, which no command line can carry, so the script would pass only the text before it; change it"
+            ));
+        }
+    }
 
     let meta = SyncScriptMeta {
         schema: SYNC_SCRIPT_SCHEMA,
@@ -7643,12 +7668,15 @@ pub fn export_sync_script(opts: SyncScriptExportOptions<'_>) -> Result<String, S
             }
         }
         SyncScriptFormat::PowerShell => {
-            // Windows PowerShell 5.1 passes a native argument holding a `"`
-            // without escaping it (its legacy argument passing), so the CLI
-            // gets `/reports/Q1` for `/reports/"Q1"` and may sync another
-            // folder; PowerShell 7.3 and later keep it. No quoting the
-            // script could write reads the same on both, so such a value
-            // has no PowerShell form.
+            // Windows PowerShell 5.1 passes native arguments the legacy way:
+            // it drops a `"` inside a value (the CLI gets `/reports/Q1` for
+            // `/reports/"Q1"`), drops an empty value (the next argument takes
+            // its place), and wraps a value holding a space in `"` without
+            // doubling a trailing `\`, which then escapes the closing quote.
+            // PowerShell 7.3 and later pass each of them as written with
+            // `$PSNativeCommandArgumentPassing = 'Standard'`, so a script
+            // with such a value sets it and stops on an older PowerShell
+            // before it runs anything.
             let native = [
                 ("profile name", profile_display_name),
                 ("local folder", local_path),
@@ -7660,29 +7688,27 @@ pub fn export_sync_script(opts: SyncScriptExportOptions<'_>) -> Result<String, S
                     .iter()
                     .map(|p| ("exclude pattern", p.as_str())),
             );
+            let mut legacy_drops = None;
             for (what, value) in native {
-                if value.contains('"') {
+                // `--%` is the stop-parsing marker to the native binder of
+                // PowerShell 7.4 and later even when quoted, so the CLI never
+                // gets it, whatever the argument passing.
+                if value == "--%" {
                     return Err(format!(
-                        "the {what} holds a double quote, which Windows PowerShell 5.1 drops when it passes the value to aeroftp-cli, so the script could sync another folder; export it as a shell script or rename it"
+                        "the {what} is `--%`, which PowerShell does not pass to aeroftp-cli as an argument, so the script would read the next argument in its place; export it as a shell script or change it"
                     ));
                 }
-                // An empty value is dropped by Windows PowerShell 5.1 and
-                // the next argument takes its place; `--%` is the
-                // stop-parsing marker to the native binder of PowerShell 7.4
-                // and later even when quoted, so the CLI never gets it.
-                if value.is_empty() || value == "--%" {
-                    return Err(format!(
-                        "the {what} is {}, which PowerShell does not pass to aeroftp-cli as an argument, so the script would read the next argument in its place; export it as a shell script or change it",
-                        if value.is_empty() { "empty".to_string() } else { "`--%`".to_string() }
-                    ));
-                }
-                // Windows PowerShell 5.1 wraps a value holding a space in
-                // `"` and leaves a trailing `\` as it is: the CLI reads
-                // `\"` as a quote, and the next arguments join this one.
-                if value.ends_with('\\') && value.chars().any(char::is_whitespace) {
-                    return Err(format!(
-                        "the {what} holds a space and ends with a backslash, which Windows PowerShell 5.1 passes to aeroftp-cli so that the backslash escapes the closing quote and the next arguments join this value; export it as a shell script or remove the trailing backslash"
-                    ));
+                let drops = if value.contains('"') {
+                    Some("holds a double quote")
+                } else if value.is_empty() {
+                    Some("is empty")
+                } else if value.ends_with('\\') && value.chars().any(char::is_whitespace) {
+                    Some("holds a space and ends with a backslash")
+                } else {
+                    None
+                };
+                if let Some(how) = drops {
+                    legacy_drops.get_or_insert(format!("the {what} {how}"));
                 }
             }
             out.push_str("#!/usr/bin/env pwsh\n");
@@ -7698,6 +7724,13 @@ pub fn export_sync_script(opts: SyncScriptExportOptions<'_>) -> Result<String, S
             out.push_str("# Re-import via AeroSync > Templates > Import.\n");
             out.push_str(&format!("# {}{}\n", SYNC_SCRIPT_META_PREFIX, meta_json));
             out.push_str("$ErrorActionPreference = 'Stop'\n\n");
+            if let Some(why) = legacy_drops {
+                out.push_str(&pwsh_header_comment(
+                    "Needs PowerShell 7.3 or later",
+                    &format!("{why}, which Windows PowerShell 5.1 does not pass to aeroftp-cli as written"),
+                ));
+                out.push_str(PWSH_STANDARD_ARGUMENT_PASSING);
+            }
             out.push_str(&format!(
                 "$Profile = {}\n",
                 shell_quote_pwsh(profile_display_name)
@@ -8130,14 +8163,26 @@ mod sync_script_tests {
                 );
             }
             assert_eq!(import_sync_script(&script).unwrap().profile_name, name);
+            // Each PowerShell here runs the script to its command: one that
+            // read a header line as a signature block would stop before it.
+            for shell in powershells() {
+                let (args, _) = run_pwsh_script(shell, &script);
+                assert_eq!(
+                    args.first().map(String::as_str),
+                    Some("sync"),
+                    "{shell} {name:?}"
+                );
+            }
         }
     }
 
-    /// Windows PowerShell 5.1 drops a `"` inside a native argument: a value
-    /// holding one has no PowerShell form, whichever field carries it; the
-    /// shell script keeps it.
+    /// Windows PowerShell 5.1 drops a `"` inside a native argument and an
+    /// empty one, and lets the trailing `\` of a spaced value escape its
+    /// closing quote: a script holding such a value stops on a PowerShell
+    /// older than 7.3 and has the newer ones pass it as written, whichever
+    /// field carries it. `--%` has no PowerShell form at all.
     #[test]
-    fn a_double_quote_in_a_native_argument_has_no_powershell_form() {
+    fn a_value_windows_powershell_drops_needs_powershell_7_3() {
         let profile = sample_profile();
         let export = |name: &str, local: &str, remote: &str, exclude: &[String], format| {
             export_sync_script(SyncScriptExportOptions {
@@ -8154,58 +8199,146 @@ mod sync_script_tests {
             })
         };
         let quoted = ["*.\"tmp\"".to_string()];
-        for (name, local, remote, exclude, what) in [
-            ("p\"x", "/l", "/r", &[][..], "profile name"),
-            ("p", "/l/\"a\"", "/r", &[][..], "local folder"),
-            ("p", "/l", "/reports/\"Q1\"", &[][..], "remote folder"),
-            ("p", "/l", "/r", &quoted[..], "exclude pattern"),
-        ] {
-            let err =
-                export(name, local, remote, exclude, SyncScriptFormat::PowerShell).unwrap_err();
-            assert!(
-                err.starts_with(&format!("the {what} holds a double quote")),
-                "{err}"
-            );
-            let sh = export(name, local, remote, exclude, SyncScriptFormat::Bash).unwrap();
-            assert_eq!(import_sync_script(&sh).unwrap().remote_path, remote);
-        }
-        assert!(export("p", "/l", "/r", &[], SyncScriptFormat::PowerShell).is_ok());
         let spaced = ["My Docs\\".to_string()];
-        for (name, local, remote, exclude, what) in [
-            ("p", "C:\\My Docs\\", "/r", &[][..], "local folder"),
-            ("p", "/l", "/my docs\\", &[][..], "remote folder"),
-            ("my p\\", "/l", "/r", &[][..], "profile name"),
-            ("p", "/l", "/r", &spaced[..], "exclude pattern"),
+        let empty = [String::new()];
+        for (name, local, remote, exclude, why) in [
+            (
+                "p\"x",
+                "/l",
+                "/r",
+                &[][..],
+                "the profile name holds a double quote",
+            ),
+            (
+                "p",
+                "/l/\"a\"",
+                "/r",
+                &[][..],
+                "the local folder holds a double quote",
+            ),
+            (
+                "p",
+                "/l",
+                "/reports/\"Q1\"",
+                &[][..],
+                "the remote folder holds a double quote",
+            ),
+            (
+                "p",
+                "/l",
+                "/r",
+                &quoted[..],
+                "the exclude pattern holds a double quote",
+            ),
+            (
+                "p",
+                "C:\\My Docs\\",
+                "/r",
+                &[][..],
+                "the local folder holds a space and ends with a backslash",
+            ),
+            (
+                "p",
+                "/l",
+                "/my docs\\",
+                &[][..],
+                "the remote folder holds a space and ends with a backslash",
+            ),
+            (
+                "my p\\",
+                "/l",
+                "/r",
+                &[][..],
+                "the profile name holds a space and ends with a backslash",
+            ),
+            (
+                "p",
+                "/l",
+                "/r",
+                &spaced[..],
+                "the exclude pattern holds a space and ends with a backslash",
+            ),
+            ("p", "/l", "/r", &empty[..], "the exclude pattern is empty"),
+            ("p", "/l", "", &[][..], "the remote folder is empty"),
+            ("", "/l", "/r", &[][..], "the profile name is empty"),
         ] {
-            let err =
-                export(name, local, remote, exclude, SyncScriptFormat::PowerShell).unwrap_err();
+            let script =
+                export(name, local, remote, exclude, SyncScriptFormat::PowerShell).unwrap();
             assert!(
-                err.starts_with(&format!(
-                    "the {what} holds a space and ends with a backslash"
+                script.contains(&format!(
+                    "# Needs PowerShell 7.3 or later: {why}, which Windows PowerShell 5.1 does not pass to aeroftp-cli as written\n{PWSH_STANDARD_ARGUMENT_PASSING}"
                 )),
-                "{err}"
+                "{why}:\n{script}"
+            );
+            // The gate comes before the first value is bound or passed.
+            assert!(
+                script.find(PWSH_STANDARD_ARGUMENT_PASSING) < script.find("$Profile = "),
+                "{script}"
+            );
+            let meta = import_sync_script(&script).unwrap();
+            assert_eq!(
+                (
+                    meta.profile_name.as_str(),
+                    meta.local_path.as_str(),
+                    meta.remote_path.as_str(),
+                    &meta.exclude_patterns[..]
+                ),
+                (name, local, remote, exclude)
             );
         }
         let marker = ["--%".to_string()];
-        let empty = [String::new()];
         for (name, local, remote, exclude, what) in [
-            ("p", "/l", "/r", &marker[..], "exclude pattern is `--%`"),
-            ("p", "/l", "/r", &empty[..], "exclude pattern is empty"),
-            ("p", "/l", "", &[][..], "remote folder is empty"),
-            ("", "/l", "/r", &[][..], "profile name is empty"),
-            ("--%", "/l", "/r", &[][..], "profile name is `--%`"),
+            ("p", "/l", "/r", &marker[..], "exclude pattern"),
+            ("--%", "/l", "/r", &[][..], "profile name"),
+            ("p", "--%", "/r", &[][..], "local folder"),
         ] {
             let err =
                 export(name, local, remote, exclude, SyncScriptFormat::PowerShell).unwrap_err();
-            assert!(err.starts_with(&format!("the {what}")), "{err}");
+            assert!(err.starts_with(&format!("the {what} is `--%`")), "{err}");
         }
+        // Any other value runs on every PowerShell, with no gate.
         let ordinary = ["*.tmp".to_string(), "--x".to_string()];
-        assert!(export("p", "/l", "/", &ordinary, SyncScriptFormat::PowerShell).is_ok());
-        for local in ["C:\\", "C:\\Docs\\", "C:\\My Docs"] {
+        for local in ["/l", "C:\\", "C:\\Docs\\", "C:\\My Docs"] {
+            let script = export("p", local, "/", &ordinary, SyncScriptFormat::PowerShell).unwrap();
             assert!(
-                export("p", local, "/r", &[], SyncScriptFormat::PowerShell).is_ok(),
+                !script.contains("PSNativeCommandArgumentPassing"),
                 "{local}"
             );
+            assert!(!script.contains("Needs PowerShell"), "{local}");
+        }
+    }
+
+    /// A command line is a C string: a NUL would end the value there and the
+    /// CLI would get another folder. No script carries one, in either shell.
+    #[test]
+    fn a_nul_in_a_value_has_no_script() {
+        let profile = sample_profile();
+        let nul = ["*.t\0mp".to_string()];
+        for format in [SyncScriptFormat::Bash, SyncScriptFormat::PowerShell] {
+            for (name, local, remote, exclude, what) in [
+                ("p\0x", "/l", "/r", &[][..], "profile name"),
+                ("p", "/l\0x", "/r", &[][..], "local folder"),
+                ("p", "/l", "/reports\0old", &[][..], "remote folder"),
+                ("p", "/l", "/r", &nul[..], "exclude pattern"),
+            ] {
+                let err = export_sync_script(SyncScriptExportOptions {
+                    profile: &profile,
+                    profile_display_name: name,
+                    template_name: "",
+                    template_description: "",
+                    local_path: local,
+                    remote_path: remote,
+                    exclude_patterns: exclude,
+                    backup_dir: None,
+                    modify_window: None,
+                    format,
+                })
+                .unwrap_err();
+                assert!(
+                    err.starts_with(&format!("the {what} holds a NUL character")),
+                    "{err}"
+                );
+            }
         }
     }
 
@@ -8279,12 +8412,29 @@ mod sync_script_tests {
             )
         });
         let args: Vec<&str> = args.lines().collect();
-        for value in ["My*", "proj?", "rem*", "caf\u{e9}*", "*.log"] {
-            assert!(args.contains(&value), "{value:?} -> {args:?}\n{script}");
-        }
-        for expanded in ["proj1", "rem-x", "caf\u{e9}-one", "a.log", "My-file"] {
-            assert!(!args.contains(&expanded), "{expanded:?} -> {args:?}");
-        }
+        let direction = direction_cli_value(profile.direction);
+        let max_delete = UNATTENDED_MAX_DELETE.to_string();
+        let expected = [
+            "sync",
+            "--profile",
+            "My*",
+            "proj?",
+            "rem*",
+            "--direction",
+            direction,
+            "--delete",
+            "--max-delete",
+            &max_delete,
+            "--exclude",
+            "caf\u{e9}*",
+            "--exclude",
+            "*.log",
+            "--retries",
+            "5",
+            "--retries-sleep",
+            "2s",
+        ];
+        assert_eq!(args, expected, "{script}");
     }
 
     /// The PowerShell script of `local` as the local folder, `template` as
@@ -8650,6 +8800,173 @@ mod sync_script_tests {
                 closes_a_single_quote(&yo),
                 "{shell}: `ё` read as {yo:?}"
             );
+        }
+    }
+
+    /// Run `script` in `shell` with `aeroftp-cli` a native command that
+    /// records the arguments it receives across the process boundary, where
+    /// Windows PowerShell 5.1 applies its legacy argument passing: on Unix
+    /// a command on `PATH`, on Windows Python (`aeroftp-cli` a function
+    /// handing its arguments on to it, since a test cannot build an `.exe`).
+    /// `None` when the command was not reached; `Some(None)` when this
+    /// machine has no native probe.
+    fn run_pwsh_with_native_probe(shell: &str, script: &str) -> Option<Option<Vec<String>>> {
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = dir.path().join("sync.ps1");
+        std::fs::write(&script_path, script.as_bytes()).unwrap();
+        let out = dir.path().join("argv");
+        let mut run = std::process::Command::new(shell);
+        run.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .env("AEROFTP_ARGS_OUT", &out);
+        if cfg!(windows) {
+            let python = std::process::Command::new("python")
+                .args(["-c", "pass"])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !python {
+                assert!(
+                    std::env::var_os("GITHUB_ACTIONS").is_none(),
+                    "python not found on the Windows runner"
+                );
+                return Some(None);
+            }
+            let probe_py = dir.path().join("argv.py");
+            std::fs::write(
+                &probe_py,
+                "import json, os, sys\nopen(os.environ['AEROFTP_ARGS_OUT'], 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n",
+            )
+            .unwrap();
+            let probe = dir.path().join("probe.ps1");
+            std::fs::write(
+                &probe,
+                "param($Script)\nfunction aeroftp-cli { & python $env:AEROFTP_ARGV_PY @args }\n. $Script\n",
+            )
+            .unwrap();
+            run.arg(&probe)
+                .arg(&script_path)
+                .env("AEROFTP_ARGV_PY", &probe_py);
+        } else {
+            #[cfg(unix)]
+            {
+                let bin = dir.path().join("bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                crate::util::script_stub::install(
+                    bin.join("aeroftp-cli"),
+                    "for a in \"$@\"; do printf '%s\\0' \"$a\"; done > \"$AEROFTP_ARGS_OUT\"\n",
+                );
+                let path = format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                );
+                run.arg(&script_path).env("PATH", path);
+            }
+        }
+        run.output().unwrap();
+        let recorded = std::fs::read_to_string(&out).ok()?;
+        Some(Some(if cfg!(windows) {
+            serde_json::from_str(&recorded).unwrap()
+        } else {
+            recorded
+                .strip_suffix('\0')
+                .map(|r| r.split('\0').map(str::to_string).collect())
+                .unwrap_or_default()
+        }))
+    }
+
+    /// Every PowerShell here hands the values to a native `aeroftp-cli` as
+    /// written, in order; a value Windows PowerShell 5.1 does not pass as
+    /// written reaches the command on PowerShell 7.3 and later, and on 5.1
+    /// the script stops before it.
+    #[test]
+    fn every_powershell_hands_a_native_command_the_values_as_written() {
+        let shells = powershells();
+        if shells.is_empty() {
+            eprintln!("no PowerShell here: the native-argument test did not run");
+            return;
+        }
+        let mut profile = sample_profile();
+        profile.delete_orphans = false;
+        // The CLI's own retry defaults: no retry argument.
+        profile.retry_policy.max_retries = 3;
+        profile.retry_policy.base_delay_ms = 1000;
+        let direction = direction_cli_value(profile.direction);
+        let spaced_local = if cfg!(windows) {
+            "C:\\My Docs\\"
+        } else {
+            "/tmp/my docs\\"
+        };
+        let cases: [(&str, &str, &str, Vec<String>, bool); 4] = [
+            (
+                "My Server",
+                "C:\\My Docs\\a b",
+                "/a b/$x `y 'z' caf\u{e9}",
+                vec!["*.tmp".into(), "a b\\c".into()],
+                false,
+            ),
+            ("p", "/l", "/reports/\"Q1\"", vec!["*.\"x\" y".into()], true),
+            ("p", spaced_local, "/r", vec![], true),
+            ("p", "/l", "/r", vec![String::new(), "*.log".into()], true),
+        ];
+        for shell in shells {
+            let modern = std::process::Command::new(shell)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "if ($PSVersionTable.PSVersion.Major -gt 7 -or ($PSVersionTable.PSVersion.Major -eq 7 -and $PSVersionTable.PSVersion.Minor -ge 3)) { exit 0 } else { exit 1 }",
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success();
+            for (name, local, remote, exclude, gated) in &cases {
+                let script = export_sync_script(SyncScriptExportOptions {
+                    profile: &profile,
+                    profile_display_name: name,
+                    template_name: "",
+                    template_description: "",
+                    local_path: local,
+                    remote_path: remote,
+                    exclude_patterns: exclude,
+                    backup_dir: None,
+                    modify_window: None,
+                    format: SyncScriptFormat::PowerShell,
+                })
+                .unwrap();
+                let mut expected: Vec<&str> = vec![
+                    "sync",
+                    "--profile",
+                    name,
+                    local,
+                    remote,
+                    "--direction",
+                    direction,
+                ];
+                for pattern in exclude {
+                    expected.extend(["--exclude", pattern.as_str()]);
+                }
+                match run_pwsh_with_native_probe(shell, &script) {
+                    Some(None) => return,
+                    Some(Some(args)) => {
+                        assert!(
+                            !*gated || modern,
+                            "{shell} below 7.3 ran a gated script: {args:?}"
+                        );
+                        assert_eq!(args, expected, "{shell}\n{script}");
+                    }
+                    None => assert!(
+                        *gated && !modern,
+                        "{shell}: the command was not reached\n{script}"
+                    ),
+                }
+            }
         }
     }
 
