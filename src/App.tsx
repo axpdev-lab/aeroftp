@@ -21632,7 +21632,7 @@ const App: React.FC = () => {
                 // this check the saved-connect path would park/disconnect the
                 // current session and only then fail on the empty host (the
                 // Blomp preset is unaffected: its default is applied above).
-                if (normalizedParams.protocol === 'swift' && !normalizedParams.server) {
+                if (normalizedParams.protocol === 'swift' && !normalizedParams.server?.trim()) {
                   notify.error(t('toast.missingFields'), t('toast.fillEndpointCreds'));
                   return 'failed' as const;
                 }

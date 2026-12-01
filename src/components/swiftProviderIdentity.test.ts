@@ -129,7 +129,17 @@ describe('swift endpoint fallback safety', () => {
         expect(app).toContain('swiftServerOrPresetDefault(params.server, params.providerId)');
         expect(app).not.toContain("params.server || 'https://authenticate.blomp.com'");
         // The saved-server connect path (onSavedServerConnect) refuses an empty
-        // Swift endpoint before any session teardown or provider_connect call.
-        expect(app).toMatch(/protocol === 'swift' && !normalizedParams\.server/);
+        // or whitespace-only Swift endpoint before any session teardown or
+        // provider_connect call.
+        expect(app).toMatch(/protocol === 'swift' && !normalizedParams\.server\?\.trim\(\)/);
+    });
+
+    it('a whitespace-only endpoint is rejected by the same guard, not treated as set', () => {
+        // The guard trims: "   " must not count as a configured auth URL.
+        const app = source('App.tsx');
+        const guard = app.match(/if \(normalizedParams\.protocol === 'swift' && !normalizedParams\.server\?\.trim\(\)\)/);
+        expect(guard).toBeTruthy();
+        // And the fallback helper never invents a host for a blank one.
+        expect(swiftServerOrPresetDefault('   ', undefined)).not.toBe(BLOMP_AUTH_URL);
     });
 });
