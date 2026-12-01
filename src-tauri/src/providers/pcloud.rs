@@ -208,6 +208,17 @@ fn error_with_note(error: ProviderError, note: &str) -> ProviderError {
     }
 }
 
+/// The outcome of the publish rename in `server_side_copy`. `Refused`
+/// means pCloud answered before anything moved (a read refusal code, or an
+/// error before the request went out), so the staging folder is safe to
+/// delete. `Uncertain` means the request may have reached pCloud without a
+/// readable answer, so the staging folder may already be the published
+/// destination and must never be deleted.
+enum PublishError {
+    Refused(ProviderError),
+    Uncertain(ProviderError),
+}
+
 /// pCloud folder metadata
 /// pCloud dates its items in RFC 2822; every other provider reports ISO 8601.
 fn iso_modified<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -819,6 +830,29 @@ impl PCloudProvider {
         Self::check_response(&resp)
     }
 
+    /// Remove the staging folder after a failure that certainly left it in
+    /// place, folding a failed cleanup into the error: the operation's own
+    /// message stays first and the note says what may remain.
+    async fn remove_staging_or_note(
+        &self,
+        staging_id: u64,
+        staging_path: &str,
+        error: ProviderError,
+    ) -> ProviderError {
+        match self
+            .delete_folder_by_id("deletefolderrecursive", staging_id)
+            .await
+        {
+            Ok(()) => error,
+            Err(cleanup_error) => error_with_note(
+                error,
+                &format!(
+                    "removing the partial copy at '{staging_path}' failed too ({cleanup_error}), it may remain"
+                ),
+            ),
+        }
+    }
+
     /// `renamefile` or `renamefolder` from `from` to `to`, by the source's
     /// type, with pCloud's own error.
     async fn rename_on_server(
@@ -845,24 +879,46 @@ impl PCloudProvider {
     }
 
     /// `renamefolder` moving the folder `folderid` to `to` (already resolved,
-    /// no trailing slash), with pCloud's own error. pCloud refuses a taken
-    /// name on its own (2004), so a destination that appeared while the copy
-    /// ran is never merged into.
-    async fn rename_folder_by_id(&self, folderid: u64, to: &str) -> Result<(), ProviderError> {
-        let auth = self.auth_header().await?;
+    /// no trailing slash), split by outcome: a refusal pCloud answered is
+    /// `Refused`, while a lost answer, a 5xx or an unreadable body is
+    /// `Uncertain` because the rename may have committed. pCloud refuses a
+    /// taken name on its own (2004), so a destination that appeared while
+    /// the copy ran is never merged into.
+    async fn rename_folder_by_id(&self, folderid: u64, to: &str) -> Result<(), PublishError> {
+        let auth = self.auth_header().await.map_err(PublishError::Refused)?;
         let url = format!(
             "{}/renamefolder?folderid={}&topath={}",
             self.api_base(),
             folderid,
             urlencoding::encode(to)
         );
-        let resp: PCloudResponse = self
-            .get_after_refusal(&url, &auth)
-            .await?
-            .json()
-            .await
-            .map_http_err(|e| ProviderError::ParseError(sanitize_api_error(&e.to_string())))?;
-        Self::check_response(&resp)
+        let request = self
+            .client
+            .get(&url)
+            .header("Authorization", auth)
+            .build()
+            .map_err(|e| {
+                PublishError::Refused(ProviderError::NetworkError(format!(
+                    "Failed to build request: {}",
+                    e.without_url()
+                )))
+            })?;
+        let response = send_with_retry(
+            &self.client,
+            request,
+            &HttpRetryConfig::default().refused_only(),
+        )
+        .await
+        .map_err(|e| {
+            PublishError::Uncertain(ProviderError::NetworkError(e.without_url().to_string()))
+        })?;
+        let response = Self::check_ambiguous_write(response).map_err(PublishError::Uncertain)?;
+        let resp: PCloudResponse = response.json().await.map_err(|e| {
+            PublishError::Uncertain(ProviderError::ParseError(sanitize_api_error(
+                &e.to_string(),
+            )))
+        })?;
+        Self::check_response(&resp).map_err(PublishError::Refused)
     }
 
     /// `folderid` of an existing directory by path; `NotFound` when pCloud
@@ -913,24 +969,14 @@ impl PCloudProvider {
         Self::check_response(&resp)?;
         match resp.metadata.and_then(|m| m.folderid) {
             Some(id) => Ok(id),
-            None => {
-                // createfolder succeeded but named no folderid: remove the
-                // empty folder it just made so a retry is not refused as
-                // AlreadyExists. deletefolder is not recursive, so it can
-                // only remove the empty folder this call created. When the
-                // removal fails the folder stays, and the message says so
-                // instead of claiming it was removed.
-                let outcome = match self.delete_folder_call("deletefolder", dir_path).await {
-                    Ok(()) => "the empty folder it made was removed".to_string(),
-                    Err(e) => format!(
-                        "removing the empty folder it made failed too ({e}), so '{resolved}' may remain"
-                    ),
-                };
-                Err(ProviderError::Other(format!(
-                    "pCloud createfolder for '{}' returned no folderid; {outcome}",
-                    resolved
-                )))
-            }
+            // createfolder succeeded but named no folderid. The empty
+            // folder it made is left in place: removing it by path could
+            // hit a folder another client put at the same path, and the
+            // staging name changes on every retry, so the leftover does
+            // not block the next attempt.
+            None => Err(ProviderError::Other(format!(
+                "pCloud createfolder for '{resolved}' returned no folderid; the empty folder it made was left in place and may remain"
+            ))),
         }
     }
 
@@ -1971,8 +2017,11 @@ impl StorageProvider for PCloudProvider {
             // exists only once everything is in place: another client cannot
             // write into it while the copy runs, a name taken in the
             // meantime is refused by the rename itself (2004, never merged),
-            // and the rollback removes only the staging folder, by id, so it
-            // can never touch `to` or anything else this call did not write.
+            // and cleanup removes only the staging folder, by id, so it can
+            // never touch `to` or anything else this call did not write. A
+            // failed copy always cleans the staging folder, but a publish
+            // whose outcome is uncertain never does: the rename may have
+            // committed, and then the staging folder IS `to`.
             let from_root = from_resolved.trim_end_matches('/');
             let to_root = to_resolved.trim_end_matches('/');
             if to_root == from_root || to_root.starts_with(&format!("{from_root}/")) {
@@ -1990,11 +2039,11 @@ impl StorageProvider for PCloudProvider {
                 Err(error) => return Err(error),
             }
             let from_id = self.folder_id(from_root).await?;
-            let (to_parent, to_name) = to_root.rsplit_once('/').unwrap_or(("", to_root));
+            let (to_parent, _) = to_root.rsplit_once('/').unwrap_or(("", to_root));
             let suffix = uuid::Uuid::new_v4().simple().to_string();
-            let staging_path = format!("{to_parent}/.{to_name}.aeroftp-copy-{}", &suffix[..8]);
+            let staging_path = format!("{to_parent}/.aeroftp-copy-{}", &suffix[..16]);
             let staging_id = self.create_folder_returning_id(&staging_path).await?;
-            let outcome = async {
+            let copy = async {
                 let url = format!(
                     "{}/copyfolder?folderid={}&tofolderid={}&copycontentonly=1&noover=1",
                     self.api_base(),
@@ -2009,27 +2058,29 @@ impl StorageProvider for PCloudProvider {
                     .map_http_err(|e| {
                         ProviderError::ParseError(sanitize_api_error(&e.to_string()))
                     })?;
-                Self::check_response(&resp)?;
-                self.rename_folder_by_id(staging_id, to_root).await
+                Self::check_response(&resp)
             }
             .await;
-            if let Err(error) = outcome {
-                // Only the staging folder is ever removed, by id: `to` did
-                // not exist before the publish and no delete addresses it.
-                return match self
-                    .delete_folder_by_id("deletefolderrecursive", staging_id)
-                    .await
-                {
-                    Ok(()) => Err(error),
-                    Err(cleanup_error) => Err(error_with_note(
-                        error,
-                        &format!(
-                            "removing the partial copy at '{staging_path}' failed too ({cleanup_error}), it may remain"
-                        ),
-                    )),
-                };
+            if let Err(error) = copy {
+                // copyfolder does not move the staging folder, so staging_id
+                // still names our own folder even when the copy's outcome is
+                // uncertain: removing it is always right.
+                return Err(self
+                    .remove_staging_or_note(staging_id, &staging_path, error)
+                    .await);
             }
-            return Ok(());
+            return match self.rename_folder_by_id(staging_id, to_root).await {
+                Ok(()) => Ok(()),
+                Err(PublishError::Refused(error)) => Err(self
+                    .remove_staging_or_note(staging_id, &staging_path, error)
+                    .await),
+                Err(PublishError::Uncertain(error)) => Err(error_with_note(
+                    error,
+                    &format!(
+                        "the publish may have completed: the copy is at '{to_root}' or still at '{staging_path}'; nothing was removed, check the remote state before retrying"
+                    ),
+                )),
+            };
         }
 
         let url = format!(
@@ -2910,12 +2961,12 @@ mod tests {
     /// `provider_on_pcloud_tree` with `createfolder_answer` overriding the
     /// `/createfolder` reply (used to script a folder appearing between the
     /// destination check and the create) and `answers` overriding the
-    /// catch-all reply of an endpoint (endpoint path -> JSON answer).
+    /// catch-all reply of an endpoint (endpoint path, HTTP status, body).
     async fn provider_on_pcloud_tree_full(
         tree: &'static [&'static str],
         renamefile_answer: &'static str,
         createfolder_answer: Option<&'static str>,
-        answers: &'static [(&'static str, &'static str)],
+        answers: &'static [(&'static str, u16, &'static str)],
     ) -> (
         PCloudProvider,
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -2939,31 +2990,43 @@ mod tests {
                     let is_folder = |p: &str| tree.contains(&p) && !p.contains('.');
                     let is_file = |p: &str| tree.contains(&p) && p.contains('.');
                     match uri.path() {
-                        "/stat" if path.contains("busy") => {
-                            r#"{"result":5000,"error":"Internal error."}"#.to_string()
-                        }
-                        "/stat" if is_file(&path) => format!(
-                            r#"{{"result":0,"metadata":{{"name":"{name}","isfolder":false,"fileid":7}}}}"#
+                        "/stat" if path.contains("busy") => (
+                            axum::http::StatusCode::OK,
+                            r#"{"result":5000,"error":"Internal error."}"#.to_string(),
+                        ),
+                        "/stat" if is_file(&path) => (
+                            axum::http::StatusCode::OK,
+                            format!(
+                                r#"{{"result":0,"metadata":{{"name":"{name}","isfolder":false,"fileid":7}}}}"#
+                            ),
                         ),
                         // As live pCloud answers (2026-09-26): a missing path
                         // in an existing folder is "File or folder not found."
                         // under a code the documentation does not list (the
                         // double takes one outside the documented absence
                         // codes); under a missing folder it is 2002.
-                        "/stat" if in_a_known_folder => {
-                            r#"{"result":2055,"error":"File or folder not found."}"#.to_string()
-                        }
-                        "/stat" => r#"{"result":2002,"error":"A component of parent directory does not exist."}"#
-                            .to_string(),
+                        "/stat" if in_a_known_folder => (
+                            axum::http::StatusCode::OK,
+                            r#"{"result":2055,"error":"File or folder not found."}"#.to_string(),
+                        ),
+                        "/stat" => (
+                            axum::http::StatusCode::OK,
+                            r#"{"result":2002,"error":"A component of parent directory does not exist."}"#
+                                .to_string(),
+                        ),
                         "/listfolder" if is_folder(&path) => {
                             let id = tree.iter().position(|p| *p == path).unwrap() + 1;
-                            format!(
-                                r#"{{"result":0,"metadata":{{"name":"{name}","isfolder":true,"folderid":{id}}}}}"#
+                            (
+                                axum::http::StatusCode::OK,
+                                format!(
+                                    r#"{{"result":0,"metadata":{{"name":"{name}","isfolder":true,"folderid":{id}}}}}"#
+                                ),
                             )
                         }
-                        "/listfolder" => {
-                            r#"{"result":2005,"error":"Directory does not exist."}"#.to_string()
-                        }
+                        "/listfolder" => (
+                            axum::http::StatusCode::OK,
+                            r#"{"result":2005,"error":"Directory does not exist."}"#.to_string(),
+                        ),
                         // Recorded like the catch-all: folder-copy resolves
                         // ids through `resolve_or_create_folder_id`, whose
                         // create step lands here.
@@ -2974,8 +3037,11 @@ mod tests {
                                 urlencoding::decode(uri.query().unwrap_or("")).unwrap()
                             ));
                             let id = tree.len() + 1;
-                            format!(
-                                r#"{{"result":0,"metadata":{{"name":"{name}","isfolder":true,"folderid":{id}}}}}"#
+                            (
+                                axum::http::StatusCode::OK,
+                                format!(
+                                    r#"{{"result":0,"metadata":{{"name":"{name}","isfolder":true,"folderid":{id}}}}}"#
+                                ),
                             )
                         }
                         // Same recording; `createfolder` refuses an existing
@@ -2988,11 +3054,14 @@ mod tests {
                                 urlencoding::decode(uri.query().unwrap_or("")).unwrap()
                             ));
                             match createfolder_answer {
-                                Some(answer) => answer.to_string(),
+                                Some(answer) => (axum::http::StatusCode::OK, answer.to_string()),
                                 None => {
                                     let id = tree.len() + 1;
-                                    format!(
-                                        r#"{{"result":0,"metadata":{{"name":"{name}","isfolder":true,"folderid":{id}}}}}"#
+                                    (
+                                        axum::http::StatusCode::OK,
+                                        format!(
+                                            r#"{{"result":0,"metadata":{{"name":"{name}","isfolder":true,"folderid":{id}}}}}"#
+                                        ),
                                     )
                                 }
                             }
@@ -3002,17 +3071,23 @@ mod tests {
                                 "{endpoint}?{}",
                                 urlencoding::decode(uri.query().unwrap_or("")).unwrap()
                             ));
-                            if let Some((_, answer)) =
-                                answers.iter().find(|(e, _)| *e == endpoint)
+                            if let Some((_, status, answer)) =
+                                answers.iter().find(|(e, _, _)| *e == endpoint)
                             {
-                                answer.to_string()
+                                (
+                                    axum::http::StatusCode::from_u16(*status).unwrap(),
+                                    answer.to_string(),
+                                )
                             } else if endpoint == "/renamefile" {
-                                renamefile_answer.to_string()
+                                (axum::http::StatusCode::OK, renamefile_answer.to_string())
                             } else if endpoint == "/renamefolder" && is_file(&path) {
-                                r#"{"result":2005,"error":"Directory does not exist."}"#
-                                    .to_string()
+                                (
+                                    axum::http::StatusCode::OK,
+                                    r#"{"result":2005,"error":"Directory does not exist."}"#
+                                        .to_string(),
+                                )
                             } else {
-                                r#"{"result":0}"#.to_string()
+                                (axum::http::StatusCode::OK, r#"{"result":0}"#.to_string())
                             }
                         }
                     }
@@ -3197,11 +3272,11 @@ mod tests {
             .await
             .expect("folder copy");
         let seen_calls = calls.lock().unwrap().clone();
-        let staging_prefix = "/createfolder?path=/dest/.src.aeroftp-copy-";
+        let staging_prefix = "/createfolder?path=/dest/.aeroftp-copy-";
         assert_eq!(seen_calls.len(), 3, "{seen_calls:?}");
         assert!(
             seen_calls[0].starts_with(staging_prefix)
-                && seen_calls[0].len() == staging_prefix.len() + 8,
+                && seen_calls[0].len() == staging_prefix.len() + 16,
             "{seen_calls:?}"
         );
         assert_eq!(
@@ -3231,16 +3306,18 @@ mod tests {
         let seen_calls = calls.lock().unwrap().clone();
         assert_eq!(seen_calls.len(), 1, "{seen_calls:?}");
         assert!(
-            seen_calls[0].starts_with("/createfolder?path=/dest/.src.aeroftp-copy-"),
+            seen_calls[0].starts_with("/createfolder?path=/dest/.aeroftp-copy-"),
             "{seen_calls:?}"
         );
     }
 
     /// `createfolder` succeeded but named no folderid: the empty staging
-    /// folder it made is removed with a plain `deletefolder` (never
-    /// recursive), so a retry is not refused as AlreadyExists.
+    /// folder it made is left in place and reported as such. Removing it by
+    /// path could hit a folder another client put at the same path, and the
+    /// staging name changes on every retry, so the leftover blocks nothing.
+    /// The single recorded call is the create itself: no delete is sent.
     #[tokio::test]
-    async fn a_created_folder_without_an_id_is_removed_again() {
+    async fn a_created_folder_without_an_id_is_left_in_place_and_reported() {
         let (mut provider, calls) = provider_on_pcloud_tree_full(
             &["/src", "/src/a.txt", "/dest"],
             r#"{"result":0}"#,
@@ -3249,46 +3326,19 @@ mod tests {
         )
         .await;
         let outcome = provider.server_copy("/src", "/dest/src").await;
-        assert!(
-            matches!(&outcome, Err(ProviderError::Other(m)) if m.contains("was removed")),
-            "{outcome:?}"
-        );
-        let seen_calls = calls.lock().unwrap().clone();
-        assert_eq!(seen_calls.len(), 2, "{seen_calls:?}");
-        assert!(
-            seen_calls[0].starts_with("/createfolder?path=/dest/.src.aeroftp-copy-"),
-            "{seen_calls:?}"
-        );
-        assert!(
-            seen_calls[1].starts_with("/deletefolder?path=/dest/.src.aeroftp-copy-"),
-            "{seen_calls:?}"
-        );
-    }
-
-    /// When the removal of the id-less staging folder fails too, the error
-    /// says the folder may remain instead of claiming it was removed.
-    #[tokio::test]
-    async fn a_created_folder_without_an_id_that_cannot_be_removed_says_it_may_remain() {
-        let (mut provider, calls) = provider_on_pcloud_tree_full(
-            &["/src", "/src/a.txt", "/dest"],
-            r#"{"result":0}"#,
-            Some(r#"{"result":0,"metadata":{"name":"src","isfolder":true}}"#),
-            &[(
-                "/deletefolder",
-                r#"{"result":2006,"error":"Folder is not empty."}"#,
-            )],
-        )
-        .await;
-        let outcome = provider.server_copy("/src", "/dest/src").await;
         match &outcome {
             Err(ProviderError::Other(m)) => {
                 assert!(m.contains("may remain"), "{m}");
-                assert!(!m.contains("was removed"), "{m}");
+                assert!(!m.contains("removed"), "{m}");
             }
             other => panic!("expected Other, got {other:?}"),
         }
         let seen_calls = calls.lock().unwrap().clone();
-        assert_eq!(seen_calls.len(), 2, "{seen_calls:?}");
+        assert_eq!(seen_calls.len(), 1, "{seen_calls:?}");
+        assert!(
+            seen_calls[0].starts_with("/createfolder?path=/dest/.aeroftp-copy-"),
+            "{seen_calls:?}"
+        );
     }
 
     /// A failed copy removes only its staging folder, by id: no delete ever
@@ -3302,6 +3352,7 @@ mod tests {
             None,
             &[(
                 "/copyfolder",
+                200,
                 r#"{"result":5000,"error":"Internal error."}"#,
             )],
         )
@@ -3336,6 +3387,7 @@ mod tests {
             None,
             &[(
                 "/copyfolder",
+                200,
                 r#"{"result":2004,"error":"File or folder already exists."}"#,
             )],
         )
@@ -3369,6 +3421,7 @@ mod tests {
             None,
             &[(
                 "/renamefolder",
+                200,
                 r#"{"result":2004,"error":"File or folder already exists."}"#,
             )],
         )
@@ -3381,7 +3434,7 @@ mod tests {
         let seen_calls = calls.lock().unwrap().clone();
         assert_eq!(seen_calls.len(), 4, "{seen_calls:?}");
         assert!(
-            seen_calls[0].starts_with("/createfolder?path=/dest/.src.aeroftp-copy-"),
+            seen_calls[0].starts_with("/createfolder?path=/dest/.aeroftp-copy-"),
             "{seen_calls:?}"
         );
         assert_eq!(
@@ -3412,10 +3465,12 @@ mod tests {
             &[
                 (
                     "/copyfolder",
+                    200,
                     r#"{"result":5000,"error":"Internal error."}"#,
                 ),
                 (
                     "/deletefolderrecursive",
+                    200,
                     r#"{"result":5000,"error":"Internal error."}"#,
                 ),
             ],
@@ -3432,6 +3487,119 @@ mod tests {
         }
         let seen_calls = calls.lock().unwrap().clone();
         assert_eq!(seen_calls.len(), 3, "{seen_calls:?}");
+    }
+
+    /// A publish whose answer is lost (here a 503 after the rename may have
+    /// run) is uncertain: the staging folder may already be the published
+    /// destination, so nothing is deleted. The error keeps its variant,
+    /// says the publish may have completed and names the staging path.
+    #[tokio::test]
+    async fn an_uncertain_publish_never_deletes_the_copy() {
+        let (mut provider, calls) = provider_on_pcloud_tree_full(
+            &["/src", "/src/a.txt", "/dest"],
+            r#"{"result":0}"#,
+            None,
+            &[("/renamefolder", 503, "")],
+        )
+        .await;
+        let outcome = provider.server_copy("/src", "/dest/src").await;
+        match &outcome {
+            Err(ProviderError::ServerError(m)) => {
+                assert!(m.contains("may have completed"), "{m}");
+                assert!(m.contains(".aeroftp-copy-"), "{m}");
+            }
+            other => panic!("expected ServerError, got {other:?}"),
+        }
+        let seen_calls = calls.lock().unwrap().clone();
+        assert_eq!(
+            seen_calls.last().map(String::as_str),
+            Some("/renamefolder?folderid=4&topath=/dest/src"),
+            "{seen_calls:?}"
+        );
+        assert!(
+            seen_calls.iter().all(|c| !c.starts_with("/deletefolder")),
+            "{seen_calls:?}"
+        );
+    }
+
+    /// A publish whose reply cannot be read is uncertain for the same
+    /// reason: the rename may have committed, so no delete is sent.
+    #[tokio::test]
+    async fn an_unreadable_publish_reply_never_deletes_the_copy() {
+        let (mut provider, calls) = provider_on_pcloud_tree_full(
+            &["/src", "/src/a.txt", "/dest"],
+            r#"{"result":0}"#,
+            None,
+            &[("/renamefolder", 200, "not json")],
+        )
+        .await;
+        let outcome = provider.server_copy("/src", "/dest/src").await;
+        assert!(
+            matches!(outcome, Err(ProviderError::ParseError(_))),
+            "{outcome:?}"
+        );
+        let seen_calls = calls.lock().unwrap().clone();
+        assert!(
+            seen_calls.iter().all(|c| !c.starts_with("/deletefolder")),
+            "{seen_calls:?}"
+        );
+    }
+
+    /// An uncertain COPY still removes its staging folder: copyfolder does
+    /// not move the staging folder, so staging_id still names our own copy
+    /// and cleaning it up is right.
+    #[tokio::test]
+    async fn an_uncertain_copy_still_removes_its_staging_folder() {
+        let (mut provider, calls) = provider_on_pcloud_tree_full(
+            &["/src", "/src/a.txt", "/dest"],
+            r#"{"result":0}"#,
+            None,
+            &[("/copyfolder", 503, "")],
+        )
+        .await;
+        let outcome = provider.server_copy("/src", "/dest/src").await;
+        assert!(
+            matches!(outcome, Err(ProviderError::ServerError(_))),
+            "{outcome:?}"
+        );
+        let seen_calls = calls.lock().unwrap().clone();
+        assert_eq!(
+            seen_calls.last().map(String::as_str),
+            Some("/deletefolderrecursive?folderid=4"),
+            "{seen_calls:?}"
+        );
+    }
+
+    /// A destination name at pCloud's 1023-byte limit still gets a staging
+    /// name that fits: the staging basename is a fixed 30 bytes and never
+    /// embeds the destination name, which appears only in the publish's
+    /// `topath`.
+    #[tokio::test]
+    async fn a_destination_name_at_the_limit_still_gets_a_short_staging_name() {
+        let long_name = "a".repeat(1023);
+        let to = format!("/dest/{long_name}");
+        let (mut provider, calls) =
+            provider_on_pcloud_tree(&["/src", "/dest"], r#"{"result":0}"#).await;
+        provider
+            .server_copy("/src", &to)
+            .await
+            .expect("folder copy");
+        let seen_calls = calls.lock().unwrap().clone();
+        assert_eq!(seen_calls.len(), 3, "{seen_calls:?}");
+        let staging_call = seen_calls[0]
+            .strip_prefix("/createfolder?path=")
+            .expect("a createfolder call");
+        let staging_base = staging_call.rsplit('/').next().unwrap();
+        assert_eq!(staging_base.len(), 30, "{staging_base}");
+        assert!(!staging_base.contains("aaaa"), "{staging_base}");
+        assert_eq!(
+            seen_calls[1],
+            "/copyfolder?folderid=1&tofolderid=3&copycontentonly=1&noover=1"
+        );
+        assert_eq!(
+            seen_calls[2],
+            format!("/renamefolder?folderid=3&topath={to}")
+        );
     }
 
     /// `folder_id` only reads: a source that vanished after `stat` answered
