@@ -985,15 +985,31 @@ fn spawn_raw_worker(
                                 eof = true;
                                 let mut stderr = Vec::new();
                                 let _ = channel.stderr().read_to_end(&mut stderr);
-                                let _ = channel.wait_close();
+                                let closed = channel.wait_close();
                                 let status = channel.exit_status().unwrap_or(-1);
+                                let signal = channel.exit_signal().ok().and_then(|s| s.exit_signal);
                                 let stderr = String::from_utf8_lossy(&stderr);
-                                let message =
-                                    format!("read_bytes: remote closed (exit {status}): {stderr}");
+                                let message = match (&closed, &signal) {
+                                    (Err(e), _) => format!(
+                                        "read_bytes: remote closed, wait_close failed ({e}): {stderr}"
+                                    ),
+                                    (Ok(()), Some(sig)) => format!(
+                                        "read_bytes: remote closed by signal {sig}: {stderr}"
+                                    ),
+                                    (Ok(()), None) => {
+                                        format!("read_bytes: remote closed (exit {status}): {stderr}")
+                                    }
+                                };
                                 // Y-RSC.2: exit status 0 is a clean close;
                                 // classify structurally instead of leaving
                                 // the driver to parse the message text.
-                                Err(if status == 0 {
+                                // libssh2 also reports 0 when no
+                                // exit-status message arrived, so a failed
+                                // wait_close or an exit signal (a remote
+                                // process killed by a signal sends no
+                                // status) is never clean.
+                                let clean = closed.is_ok() && signal.is_none() && status == 0;
+                                Err(if clean {
                                     RawWorkerError::CleanEof(message)
                                 } else {
                                     RawWorkerError::Other(message)
