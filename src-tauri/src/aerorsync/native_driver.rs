@@ -59,7 +59,7 @@ use crate::aerorsync::engine_adapter::{
     apply_delta_streaming, BaselineSource, BlockStrongAlgo, DeltaEngineAdapter, DeltaPlanProducer,
     EngineDeltaOp, EngineSignatureBlock, RollingDeltaPlanProducer,
 };
-use crate::aerorsync::events::EventSink;
+use crate::aerorsync::events::{AerorsyncEvent, EventSink};
 use crate::aerorsync::real_wire::{
     compress_zstd_literal_stream, decode_file_list_entry, decode_item_flags, decode_ndx,
     decode_server_hello, decode_server_preamble, decode_server_preamble_with, decode_sum_block,
@@ -930,6 +930,19 @@ fn truncated_download_error(err: AerorsyncError, context: &str) -> AerorsyncErro
     AerorsyncError::new(
         AerorsyncErrorKind::TransportFailure,
         format!("{context}: {}", err.detail),
+    )
+}
+
+/// A download whose sender did not send the requested file. This client
+/// always asks for the file with `ITEM_TRANSFER`, so no answer other than
+/// the file header means "the local baseline is current": a missing
+/// header is a file the sender skipped or could not open. The error is
+/// raised before any local byte is written, so the transport can fall
+/// back to classic SFTP, which reports the real cause.
+fn sender_refused_file_error(what: impl std::fmt::Display) -> AerorsyncError {
+    AerorsyncError::new(
+        AerorsyncErrorKind::RemoteError,
+        format!("delta download: the sender did not send the requested file ({what})"),
     )
 }
 
@@ -2784,7 +2797,26 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         return Ok(bytes);
                     }
                     MuxPoll::Oob(event) => {
+                        // On a download `MSG_NO_SEND` means the sender
+                        // could not open the one file this session asked
+                        // for (`sender.c::send_files`): it writes nothing
+                        // on the data stream and waits for the next index.
+                        // Waiting for the file header would block until
+                        // the transport times out, so fail before any
+                        // local byte is written.
+                        let refused = match (&event, self.session_role) {
+                            (
+                                AerorsyncEvent::NoSend { flist_index },
+                                Some(SessionRole::Receiver),
+                            ) => Some(*flist_index),
+                            _ => None,
+                        };
                         bridge.handle(event);
+                        if let Some(flist_index) = refused {
+                            return Err(sender_refused_file_error(format!(
+                                "MSG_NO_SEND for file index {flist_index}"
+                            )));
+                        }
                         continue;
                     }
                     MuxPoll::Terminal(event) => {
@@ -3896,25 +3928,22 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         // BEFORE the token stream (`sender.c::send_files`), mirroring
         // exactly what our upload `send_delta_phase_single_file` emits.
         // Consume that prefix with the same decoder the upload-receive
-        // path uses (`read_signature_header`). A leading `NDX_DONE` is
-        // the genuine identical-baseline no-op: the sender skipped the
-        // file, so copy the local baseline through unchanged. A close
-        // before or inside the header is never that no-op: it fails
-        // pre-commit and the transport falls back to classic SFTP.
+        // path uses (`read_signature_header`). Anything else in its
+        // place (a leading `NDX_DONE`, a skip notice, a close before or
+        // inside the header) is never an identical-baseline no-op: the
+        // file was requested with `ITEM_TRANSFER`, so it fails pre-commit
+        // and the transport falls back to classic SFTP.
         let seed = match self.read_signature_header(bridge).await {
             Ok(SignatureHeader::Transfer { .. }) => {
                 std::mem::take(&mut self.sig_residual_after_header)
             }
             Ok(SignatureHeader::NoopDone) => {
-                // residual already stashed into `summary_seed`.
-                self.install_download_noop_reconstructed(destination_data);
-                return Ok(());
+                return Err(sender_refused_file_error("NDX_DONE before the header"));
             }
-            Ok(SignatureHeader::Skipped { .. }) => {
-                // Sender-side skip notice (iflags without ITEM_TRANSFER):
-                // same semantics as NoopDone, the baseline is current.
-                self.install_download_noop_reconstructed(destination_data);
-                return Ok(());
+            Ok(SignatureHeader::Skipped { ndx, iflags }) => {
+                return Err(sender_refused_file_error(format!(
+                    "index {ndx} answered without ITEM_TRANSFER, iflags {iflags:#06x}"
+                )));
             }
             Err(e) => {
                 return Err(truncated_download_error(
@@ -3962,16 +3991,12 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 std::mem::take(&mut self.sig_residual_after_header)
             }
             Ok(SignatureHeader::NoopDone) => {
-                self.install_download_noop_streaming(baseline, writer)
-                    .await?;
-                return Ok(());
+                return Err(sender_refused_file_error("NDX_DONE before the header"));
             }
-            Ok(SignatureHeader::Skipped { .. }) => {
-                // Sender-side skip notice (iflags without ITEM_TRANSFER):
-                // same semantics as NoopDone, the baseline is current.
-                self.install_download_noop_streaming(baseline, writer)
-                    .await?;
-                return Ok(());
+            Ok(SignatureHeader::Skipped { ndx, iflags }) => {
+                return Err(sender_refused_file_error(format!(
+                    "index {ndx} answered without ITEM_TRANSFER, iflags {iflags:#06x}"
+                )));
             }
             Err(e) => {
                 return Err(truncated_download_error(
@@ -4210,45 +4235,6 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         seeded.extend_from_slice(leftover);
         seeded.extend_from_slice(&self.summary_seed);
         self.summary_seed = seeded;
-    }
-
-    fn install_download_noop_reconstructed(&mut self, destination_data: &[u8]) {
-        self.reconstructed = Some(destination_data.to_vec());
-        self.received_file_checksum = None;
-        self.phase = AerorsyncSessionPhase::DeltaReceived;
-    }
-
-    async fn install_download_noop_streaming(
-        &mut self,
-        baseline: &mut dyn BaselineSource,
-        writer: &mut (dyn AsyncWrite + Send + Unpin),
-    ) -> Result<(), AerorsyncError> {
-        // Lazy copy ops: the no-op install stays O(1) in memory however
-        // many blocks the baseline has.
-        let (count, block_size) = self.download_noop_copy_plan()?;
-        let ops = (0..count).map(EngineDeltaOp::CopyBlock);
-        apply_delta_streaming(baseline, ops, block_size, writer)
-            .await
-            .map_err(|e| AerorsyncError::invalid_frame(format!("apply_delta_streaming: {e}")))?;
-        self.received_file_checksum = None;
-        self.phase = AerorsyncSessionPhase::DeltaReceived;
-        Ok(())
-    }
-
-    /// Block count and block size of the identical-baseline copy.
-    fn download_noop_copy_plan(&self) -> Result<(u32, usize), AerorsyncError> {
-        let head = self.sent_sum_head.as_ref().ok_or_else(|| {
-            AerorsyncError::invalid_frame(
-                "receive_delta_phase: missing local sum_head for no-op download",
-            )
-        })?;
-        let block_size = head.block_length as usize;
-        if block_size == 0 && head.count > 0 {
-            return Err(AerorsyncError::invalid_frame(
-                "receive_delta_phase: block_size is zero (missing local sum_head)",
-            ));
-        }
-        Ok((u32::try_from(head.count).unwrap_or(0), block_size))
     }
 
     /// Rebuild an `EngineSignatureBlock` vec from the driver's received
@@ -5000,7 +4986,7 @@ mod tests {
         CurrentDeltaSyncBridge, DeltaEngineAdapter, EngineDeltaOp, EngineDeltaPlan,
         EngineSignatureBlock,
     };
-    use crate::aerorsync::events::{classify_oob_frame, AerorsyncEvent, CollectingSink};
+    use crate::aerorsync::events::{classify_oob_frame, CollectingSink};
     use crate::aerorsync::fixtures::RealRsyncBaselineByteTranscript;
     use crate::aerorsync::mock::{
         MockRemoteShellTransport, MockTransportConfig, OpenRawStreamBehavior,
@@ -7687,6 +7673,9 @@ mod tests {
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
+        // The sender announces the file (ndx + iflags + sum_head) before
+        // its tokens; without it the stream is not a transfer at all.
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &empty_delta));
 
         let transport = mock_transport_with_raw_inbound(inbound);
@@ -8489,6 +8478,9 @@ mod tests {
         });
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
+        // The sender announces the file (ndx + iflags + sum_head) before
+        // its tokens; without it the stream is not a transfer at all.
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &empty_delta));
 
         let transport = mock_transport_with_raw_inbound(inbound);
@@ -9736,7 +9728,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn driver_download_delta_treats_ndx_done_as_noop_and_finishes() {
+    async fn driver_download_delta_rejects_ndx_done_in_place_of_the_header() {
         let opts = FileListDecodeOptions {
             protocol: 31,
             xfer_flags_as_varint: true,
@@ -9774,27 +9766,79 @@ mod tests {
         let mut d = make_driver(transport);
         let mut sink = CollectingSink::default();
 
-        d.drive_download_through_delta(
-            RemoteCommandSpec::capture_download("/remote/target.bin"),
-            &destination_data,
-            &adapter,
-            &mut sink,
-        )
-        .await
-        .expect("download no-op delta succeeds");
-
-        assert_eq!(d.reconstructed(), Some(destination_data.as_slice()));
-        assert!(
-            d.received_file_checksum().is_none(),
-            "NDX_DONE no-op carries no file checksum trailer"
-        );
-        assert_eq!(d.phase(), AerorsyncSessionPhase::DeltaReceived);
-
-        d.finish_session(&mut sink)
+        let err = d
+            .drive_download_through_delta(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &destination_data,
+                &adapter,
+                &mut sink,
+            )
             .await
-            .expect("summary tail after no-op delta is preserved");
-        assert_eq!(d.phase(), AerorsyncSessionPhase::Complete);
-        assert!(d.received_summary().is_some());
+            .expect_err("a download answered without the file header must fail");
+
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError);
+        assert!(err.detail.contains("NDX_DONE before the header"), "{err:?}");
+        assert!(
+            d.reconstructed().is_none(),
+            "the local baseline must never be passed off as the remote file"
+        );
+        assert!(!d.committed());
+    }
+
+    /// The stock sender that cannot open the requested file writes
+    /// nothing on the data stream: it sends `MSG_NO_SEND` and waits
+    /// (`sender.c::send_files`). The driver must fail on that message
+    /// instead of blocking on a header that never comes.
+    #[tokio::test]
+    async fn driver_download_fails_on_msg_no_send_instead_of_waiting() {
+        let opts = FileListDecodeOptions {
+            protocol: 31,
+            xfer_flags_as_varint: true,
+            always_checksum: true,
+            csum_len: 16,
+            preserve_uid: true,
+            preserve_gid: true,
+            previous_name: None,
+            preserve_acls: false,
+            preserve_xattrs: false,
+        };
+        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let term_bytes = encode_file_list_terminator(&opts);
+
+        let mut inbound = canonical_server_preamble_bytes();
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
+        inbound.extend_from_slice(&mux_frame(MuxTag::NoSend, &1u32.to_le_bytes()));
+
+        let transport = mock_transport_with_raw_inbound(inbound);
+        let adapter = MockSigAdapter::with_fixed_signatures(
+            4,
+            vec![
+                make_engine_sig(0, 0xA0, 0x01, 4),
+                make_engine_sig(1, 0xA1, 0x02, 4),
+            ],
+        );
+        let destination_data: Vec<u8> = b"BLK1BLK2".to_vec();
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+
+        let err = d
+            .drive_download_through_delta(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &destination_data,
+                &adapter,
+                &mut sink,
+            )
+            .await
+            .expect_err("MSG_NO_SEND must fail the download");
+
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError);
+        assert!(
+            err.detail.contains("MSG_NO_SEND for file index 1"),
+            "{err:?}"
+        );
+        assert!(d.reconstructed().is_none());
+        assert!(!d.committed());
     }
 
     #[tokio::test]
@@ -11495,6 +11539,9 @@ mod tests {
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
+        // The sender announces the file (ndx + iflags + sum_head) before
+        // its tokens; without it the stream is not a transfer at all.
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes));
 
         let transport = mock_transport_with_raw_inbound(inbound);
@@ -12596,7 +12643,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn driver_download_streaming_treats_ndx_done_as_noop_and_writes_baseline() {
+    async fn driver_download_streaming_rejects_ndx_done_in_place_of_the_header() {
         use crate::aerorsync::engine_adapter::MemoryBaseline;
 
         let opts = FileListDecodeOptions {
@@ -12638,25 +12685,24 @@ mod tests {
         let mut d = make_driver(transport);
         let mut sink = CollectingSink::default();
 
-        d.drive_download_through_delta_streaming(
-            RemoteCommandSpec::capture_download("/remote/target.bin"),
-            &mut baseline,
-            &mut writer,
-            &adapter,
-            &mut sink,
-        )
-        .await
-        .expect("streaming no-op delta succeeds");
-
-        let on_writer = captured.lock().expect("captured lock").clone();
-        assert_eq!(on_writer, baseline_bytes);
-        assert!(d.reconstructed().is_none());
-        assert!(d.received_file_checksum().is_none());
-
-        d.finish_session(&mut sink)
+        let err = d
+            .drive_download_through_delta_streaming(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &mut baseline,
+                &mut writer,
+                &adapter,
+                &mut sink,
+            )
             .await
-            .expect("summary tail after no-op delta is preserved");
-        assert_eq!(d.phase(), AerorsyncSessionPhase::Complete);
+            .expect_err("a download answered without the file header must fail");
+
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError);
+        assert!(err.detail.contains("NDX_DONE before the header"), "{err:?}");
+        let on_writer = captured.lock().expect("captured lock").clone();
+        assert!(
+            on_writer.is_empty(),
+            "no baseline byte may reach the writer: {on_writer:?}"
+        );
     }
 
     /// W2.4/Y-RSC.5 test 2: pin that the driver dispatches
