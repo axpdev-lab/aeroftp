@@ -487,8 +487,14 @@ pub fn import_lftp(path: &Path) -> Result<LftpImportResult, String> {
                     color: None,
                     last_connected: None,
                     // The key file ssh offers for this host, by path: no
-                    // key bytes.
-                    options: key_file.map(|key| serde_json::json!({ "private_key_path": key })),
+                    // key bytes. A bookmark with a password keeps password
+                    // login: ssh offers the key and falls back to the
+                    // password, but a profile with a key signs in with the
+                    // key only, so a key the server refuses (or a missing
+                    // one) would hide the password that works.
+                    options: key_file
+                        .filter(|_| mapped.password.is_none())
+                        .map(|key| serde_json::json!({ "private_key_path": key })),
                     provider_id: None,
                     credential: mapped.password,
                     has_stored_credential,
@@ -1652,6 +1658,34 @@ mystery gopher://old.example.com/0/
         let s = result.servers.iter().find(|s| s.name == "a").unwrap();
         assert_eq!((s.host.as_str(), s.port), ("nas", 22));
         assert!(s.options.is_none());
+    }
+
+    /// A profile with a key signs in with the key only, where ssh falls back
+    /// to the password: a bookmark that carries a password gets no key from
+    /// the ssh config, so a key the server refuses cannot hide the password
+    /// that works. The host, port and user still come from the config.
+    #[test]
+    fn an_sftp_bookmark_with_a_password_keeps_password_login() {
+        let config = "Host nas\n  HostName 10.0.0.5\n  Port 2222\n  IdentityFile /k/id_nas\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks");
+        std::fs::write(&path, "pw sftp://u:synthpw@nas/srv\nkey sftp://u@nas/srv\n").unwrap();
+        let result =
+            crate::ssh_config_import::test_ssh_config::with(config, || import_lftp(&path).unwrap());
+        let get = |name: &str| result.servers.iter().find(|s| s.name == name).unwrap();
+        let pw = get("pw");
+        assert_eq!(
+            (pw.host.as_str(), pw.port, pw.username.as_str()),
+            ("10.0.0.5", 2222, "u")
+        );
+        assert!(pw.credential.is_some());
+        assert!(pw.options.is_none(), "{:?}", pw.options);
+        let key = get("key");
+        assert!(key.credential.is_none());
+        assert_eq!(
+            key.options.as_ref().unwrap()["private_key_path"],
+            "/k/id_nas"
+        );
     }
 
     /// An SFTP port, 22 too, is written: without it lftp gives ssh no `-p`
