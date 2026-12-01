@@ -327,6 +327,11 @@ fn skip_reason_for(url: &str) -> String {
             return format!("{scheme} backend not bridgeable / local path");
         }
     }
+    // An SFTP repository reaches here only when restic would refuse it or
+    // read it differently: the reason names the rules, never the host.
+    if url.starts_with("sftp:") {
+        return "sftp: repository restic refuses or reads differently from the SFTP connection (a host starting with '-' or holding an escaped ASCII character, a folder starting with '~', no ':' before the folder in the short form, no path in the URL form, or a control character)".to_string();
+    }
     "local path / unsupported backend not bridgeable / local path".to_string()
 }
 
@@ -826,6 +831,25 @@ mod tests {
         // WebDAV profile produced a connection that could not list anything.
         assert!(parse_restic_repo("rest:https://restic.example.com/").is_none());
         assert!(skip_reason_for("rest:https://restic.example.com/").contains("not WebDAV"));
+        // A refused SFTP repository says why as SFTP, without the host.
+        for url in [
+            "sftp:u@-oProxyCommand=id:/srv",
+            "sftp://u@nas.example.com:2222",
+            "sftp://u@nas%2Eexample.com//srv",
+        ] {
+            let env = |_: &str| -> Option<String> { None };
+            let r = import_restic_repo_url(url, &env).expect("import");
+            assert!(r.servers.is_empty(), "{url}");
+            let reason = &r.skipped[0].reason;
+            assert!(
+                reason.starts_with("sftp: repository restic refuses"),
+                "{url}: {reason}"
+            );
+            assert!(
+                !reason.contains("ProxyCommand") && !reason.contains("nas"),
+                "{reason}"
+            );
+        }
     }
 
     #[test]

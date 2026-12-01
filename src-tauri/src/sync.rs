@@ -7666,6 +7666,16 @@ pub fn export_sync_script(opts: SyncScriptExportOptions<'_>) -> Result<String, S
                         "the {what} holds a double quote, which Windows PowerShell 5.1 drops when it passes the value to aeroftp-cli, so the script could sync another folder; export it as a shell script or rename it"
                     ));
                 }
+                // An empty value is dropped by Windows PowerShell 5.1 and
+                // the next argument takes its place; `--%` is the
+                // stop-parsing marker to the native binder of PowerShell 7.4
+                // and later even when quoted, so the CLI never gets it.
+                if value.is_empty() || value == "--%" {
+                    return Err(format!(
+                        "the {what} is {}, which PowerShell does not pass to aeroftp-cli as an argument, so the script would read the next argument in its place; export it as a shell script or change it",
+                        if value.is_empty() { "empty".to_string() } else { "`--%`".to_string() }
+                    ));
+                }
                 // Windows PowerShell 5.1 wraps a value holding a space in
                 // `"` and leaves a trailing `\` as it is: the CLI reads
                 // `\"` as a quote, and the next arguments join this one.
@@ -8176,6 +8186,21 @@ mod sync_script_tests {
                 "{err}"
             );
         }
+        let marker = ["--%".to_string()];
+        let empty = [String::new()];
+        for (name, local, remote, exclude, what) in [
+            ("p", "/l", "/r", &marker[..], "exclude pattern is `--%`"),
+            ("p", "/l", "/r", &empty[..], "exclude pattern is empty"),
+            ("p", "/l", "", &[][..], "remote folder is empty"),
+            ("", "/l", "/r", &[][..], "profile name is empty"),
+            ("--%", "/l", "/r", &[][..], "profile name is `--%`"),
+        ] {
+            let err =
+                export(name, local, remote, exclude, SyncScriptFormat::PowerShell).unwrap_err();
+            assert!(err.starts_with(&format!("the {what}")), "{err}");
+        }
+        let ordinary = ["*.tmp".to_string(), "--x".to_string()];
+        assert!(export("p", "/l", "/", &ordinary, SyncScriptFormat::PowerShell).is_ok());
         for local in ["C:\\", "C:\\Docs\\", "C:\\My Docs"] {
             assert!(
                 export("p", local, "/r", &[], SyncScriptFormat::PowerShell).is_ok(),
