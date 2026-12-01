@@ -263,7 +263,7 @@ import { StatusBar } from './components/StatusBar';
 import { TransferQueue, useTransferQueue } from './components/TransferQueue';
 import { createFileBatchDispatcher, dispatchGuardForGesture, rearmedOnUserAction } from './components/transferQueueActions';
 import { useCircuitBreaker } from './hooks/useCircuitBreaker';
-import { RECONNECT_ERROR_KINDS, getErrorKindI18nKey, withoutErrorTag } from './utils/transferErrorClassifier';
+import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, withoutErrorTag } from './utils/transferErrorClassifier';
 import {
   buildJournalEntries,
   displayPathForRestore,
@@ -601,7 +601,7 @@ import { usePreview } from './hooks/usePreview';
 import { useOverwriteCheck } from './hooks/useOverwriteCheck';
 import { useDragAndDrop, type RemoteDragTarget } from './hooks/useDragAndDrop';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
-import { useTransferEvents, TRANSFER_EVENT_BRIDGE } from './hooks/useTransferEvents';
+import { useTransferEvents, TRANSFER_EVENT_BRIDGE, pushPendingFileEntry, removePendingFileEntry } from './hooks/useTransferEvents';
 import type { BatchProgressSnapshot } from './hooks/useTransferEvents';
 import { useCloudSync } from './hooks/useCloudSync';
 import { useFileTags } from './hooks/useFileTags';
@@ -11813,10 +11813,13 @@ const App: React.FC = () => {
 
   const downloadFile = useLatestCallback(withTransferGeneration(async (remoteFilePath: string, fileName: string, destinationPath?: string, isDir: boolean = false, fileSize?: number, _skipConflictCheck: boolean = false, onError: TransferErrorMode = 'notify', ownership?: { profileId: string; generation: number; cryptScope?: string; requireOverlay?: boolean }, onTarget?: () => void, targetEpoch?: number): Promise<boolean> => {
     const logId = humanLog.logStart('DOWNLOAD', { filename: fileName });
-    pendingFileLogIds.current.set(fileName, logId); // Dedup
+    pushPendingFileEntry(pendingFileLogIds.current, fileName, logId); // Dedup
     // Real local target once known: the failure line names it, never a path
     // rebuilt from the current folder (wrong on a resume/retry).
     let realLocalPath = fileName;
+    // The pending target-path entry this call pushes, so the finally cleanup
+    // removes exactly it (equality guard) and never a newer concurrent one.
+    let pendingTargetPath: string | null = null;
     const startTime = Date.now();
 
     // Check if we're using a Provider (protocol of the live connection)
@@ -11848,7 +11851,8 @@ const App: React.FC = () => {
         if (downloadPath) {
           const folderPath = remoteDownloadTarget(downloadPath, fileName);
           realLocalPath = folderPath;
-          pendingFileTargetPaths.current.set(fileName, folderPath);
+          pendingTargetPath = folderPath;
+          pushPendingFileEntry(pendingFileTargetPaths.current, fileName, folderPath);
           // For folders, 'ask' defaults to 'overwrite' (FolderOverwriteDialog handles the ask mode at batch level)
           const folderAction = fileExistsAction === 'ask' ? '' : fileExistsAction;
           assertOwnership();
@@ -11929,7 +11933,8 @@ const App: React.FC = () => {
           assertOwnership();
           const localFilePath = remoteDownloadTarget(downloadPath, targetName);
           realLocalPath = localFilePath;
-          pendingFileTargetPaths.current.set(fileName, localFilePath);
+          pendingTargetPath = localFilePath;
+          pushPendingFileEntry(pendingFileTargetPaths.current, fileName, localFilePath);
           const remoteModified = remoteFileInfo?.modified || undefined;
           if (isAeroVaultOverlay) {
             await invoke<string>('aerovault_overlay_extract_entry', {
@@ -11982,18 +11987,24 @@ const App: React.FC = () => {
         }
       }
       // One owner per failure: update this file's own entry in place (never a
-      // second line), name the real local target and carry the reason.
-      const downloadReason = withoutErrorTag(String(error));
+      // second line), name the real local target and carry the reason. The
+      // shared formatter keeps this text identical to the event handler's,
+      // so a line already finalized there is not visibly overwritten.
+      const downloadReason = formatTransferErrorReason(error, t);
       const downloadErrKey = downloadReason ? 'activity.download_error_reason' : 'activity.download_error';
       const downloadErrParams: Record<string, string | number> = downloadReason ? { filename: realLocalPath, reason: downloadReason } : { filename: realLocalPath };
       humanLog.updateEntry(logId, { status: 'error', message: t(downloadErrKey, downloadErrParams) });
-      pendingFileLogIds.current.delete(fileName);
-      pendingFileTargetPaths.current.delete(fileName);
       if (throwsTransferError(onError, error)) throw isTargetChangedRefusal(error) ? new QueuedTargetChangedError(String(error)) : error;
       // Don't spam toasts when batch was cancelled: one summary toast is enough
       if (!batchCancelledRef.current) {
         notify.errorToastOnly(t('toast.downloadFailed'), String(error));
       }
+    } finally {
+      // Clean the pending entries this call pushed, whatever the outcome:
+      // the equality guard keeps a newer entry of a concurrent same-name
+      // transfer (e.g. a multi-row resume) intact.
+      removePendingFileEntry(pendingFileLogIds.current, fileName, logId);
+      if (pendingTargetPath !== null) removePendingFileEntry(pendingFileTargetPaths.current, fileName, pendingTargetPath);
     }
     return completed;
   }));
@@ -12024,6 +12035,9 @@ const App: React.FC = () => {
     // rebuilt from the current folder.
     let logId = '';
     let realTargetPath = fileName;
+    // The pending target-path entry this call pushes, so the finally cleanup
+    // removes exactly it (equality guard) and never a newer concurrent one.
+    let pendingTargetPath: string | null = null;
     const checkTarget = onTarget ?? queuedTargetGuard(snapshotQueuedTarget());
     const assertOwnership = () => {
       checkTarget();
@@ -12048,11 +12062,14 @@ const App: React.FC = () => {
           throw new Error('AeroVault overlay: folder upload not yet supported in main browser');
         }
         logId = humanLog.logStart('UPLOAD', { filename: fileName });
-        pendingFileLogIds.current.set(fileName, logId); // Register for adoption by backend event
+        pushPendingFileEntry(pendingFileLogIds.current, fileName, logId); // Register for adoption by backend event
+        // The folder's real remote root covers both the provider and the
+        // legacy branch: the failure line must name it either way.
+        const remoteRootForFolder = joinRemotePath(remoteBase, fileName);
+        realTargetPath = remoteRootForFolder;
+        pendingTargetPath = remoteRootForFolder;
+        pushPendingFileEntry(pendingFileTargetPaths.current, fileName, remoteRootForFolder);
         if (isProvider) {
-          const remoteRootForFolder = joinRemotePath(remoteBase, fileName);
-          realTargetPath = remoteRootForFolder;
-          pendingFileTargetPaths.current.set(fileName, remoteRootForFolder);
           setScanningState({ active: true, folderName: fileName, message: t('activity.upload_start', { filename: fileName }) || `Uploading ${fileName}...`, operation: 'upload' });
           let providerFolderResult: FolderTransferOutcome;
           try {
@@ -12107,7 +12124,7 @@ const App: React.FC = () => {
           // loadRemoteFiles() is called by the transfer event handler on 'complete'
           return completed;
         }
-        const remotePath = joinRemotePath(remoteBase, fileName);
+        const remotePath = remoteRootForFolder;
         const folderAction2 = fileExistsAction === 'ask' ? '' : fileExistsAction;
         const params: UploadFolderParams = {
           expected_gui_target: expectedGuiTarget,
@@ -12168,7 +12185,6 @@ const App: React.FC = () => {
         assertOwnership();
         const remotePath = joinRemotePath(remoteBase, targetName);
         realTargetPath = remotePath;
-        pendingFileTargetPaths.current.set(fileName, remotePath);
 
         if (isGitHubRepoMode && !commitMessage && gitHubRepoInfo && gitHubRepoInfo.writeModeKind !== 'unknown') {
           setGitHubCommitDialog({
@@ -12182,12 +12198,15 @@ const App: React.FC = () => {
               void uploadFile(localFilePath, fileName, isDir, fileSize, _skipConflictCheck, message, explicitRemoteDir, onError === 'notify-stop-on-target' ? 'notify' : onError, ownership, checkTarget, expectedGuiTarget);
             },
           });
-          // Deferred to the commit dialog: not uploaded yet.
+          // Deferred to the commit dialog: not uploaded yet, and no pending
+          // target-path entry is left behind on this cancel path.
           return false;
         }
 
         logId = humanLog.logStart('UPLOAD', { filename: fileName });
-        pendingFileLogIds.current.set(fileName, logId); // Register for adoption by backend event
+        pushPendingFileEntry(pendingFileLogIds.current, fileName, logId); // Register for adoption by backend event
+        pendingTargetPath = remotePath;
+        pushPendingFileEntry(pendingFileTargetPaths.current, fileName, remotePath);
 
         if (isAeroVaultOverlay) {
           await invoke<string>('aerovault_overlay_add_file', {
@@ -12242,18 +12261,24 @@ const App: React.FC = () => {
         }
       }
       // One owner per failure: update this file's own entry in place (never a
-      // second line), name the real remote target and carry the reason.
-      const uploadReason = withoutErrorTag(String(error));
+      // second line), name the real remote target and carry the reason. The
+      // shared formatter keeps this text identical to the event handler's,
+      // so a line already finalized there is not visibly overwritten.
+      const uploadReason = formatTransferErrorReason(error, t);
       const uploadErrKey = uploadReason ? 'activity.upload_error_reason' : 'activity.upload_error';
       const uploadErrParams: Record<string, string | number> = uploadReason ? { filename: realTargetPath, reason: uploadReason } : { filename: realTargetPath };
       if (logId) humanLog.updateEntry(logId, { status: 'error', message: t(uploadErrKey, uploadErrParams) });
       else humanLog.logRaw(uploadErrKey, 'UPLOAD', uploadErrParams, 'error');
-      pendingFileLogIds.current.delete(fileName);
-      pendingFileTargetPaths.current.delete(fileName);
       if (throwsTransferError(onError, error)) throw isTargetChangedRefusal(error) ? new QueuedTargetChangedError(String(error)) : error;
       if (!batchCancelledRef.current) {
         notify.errorToastOnly(t('toast.uploadFailed'), String(error));
       }
+    } finally {
+      // Clean the pending entries this call pushed, whatever the outcome:
+      // the equality guard keeps a newer entry of a concurrent same-name
+      // transfer (e.g. a multi-row resume) intact.
+      if (logId) removePendingFileEntry(pendingFileLogIds.current, fileName, logId);
+      if (pendingTargetPath !== null) removePendingFileEntry(pendingFileTargetPaths.current, fileName, pendingTargetPath);
     }
     return completed;
   }));
@@ -12272,6 +12297,10 @@ const App: React.FC = () => {
     if (transferQueue.getItemNow(id)?.status !== 'pending') return;
     const direction = entry.direction === 'upload' ? 'upload' : 'download';
     transferQueue.startTransfer(id);
+    // Set only once downloadFile/uploadFile is entered: an error before that
+    // (profile reload, login-folder probe, native-cancel rearm) has no log
+    // line of its own, so the catch must write one instead of toasting only.
+    let enteredTransfer = false;
     try {
       let ownership: { profileId: string; generation: number; cryptScope?: string; requireOverlay: boolean } | undefined;
       if (entry.profile_id) {
@@ -12294,6 +12323,7 @@ const App: React.FC = () => {
         ownership = { profileId: entry.profile_id, generation, requireOverlay, cryptScope: restoredTransferCryptScope(profile, loginFolder) };
       }
       if (direction === 'download') {
+        enteredTransfer = true;
         await downloadFile(
           entry.remote_path,
           entry.filename,
@@ -12306,6 +12336,7 @@ const App: React.FC = () => {
         );
       } else {
         // Option (a): explicit remote dir from the journal.
+        enteredTransfer = true;
         await uploadFile(
           entry.local_path,
           entry.filename,
@@ -12327,6 +12358,15 @@ const App: React.FC = () => {
         transferQueue.cancelTransfer(id, t('transfer.cancelledByUser'));
       } else {
         transferQueue.failTransfer(id, String(error));
+        if (!enteredTransfer) {
+          // The failure happened before the transfer opened its log line:
+          // write the one error entry here, naming the journaled target.
+          const preReason = formatTransferErrorReason(error, t);
+          const preKey = direction === 'download' ? 'activity.download_error' : 'activity.upload_error';
+          const preTarget = displayPathForRestore(direction, entry.local_path, entry.remote_path);
+          humanLog.logRaw(preReason ? `${preKey}_reason` : preKey, 'ERROR',
+            preReason ? { filename: preTarget, reason: preReason } : { filename: preTarget }, 'error');
+        }
         // The failure line is already in the Activity Log (one entry per
         // file): toast only, do not log a second INFO-typed copy.
         notify.errorToastOnly(t(direction === 'download' ? 'toast.downloadFailed' : 'toast.uploadFailed'), String(error));
@@ -15679,8 +15719,12 @@ const App: React.FC = () => {
             // A Start or Retry is the user's own gesture: its Stop count, not the batch's.
             const onRowDispatch = dispatchGuardForGesture(onQueuedTarget, stopCountRef);
             transferQueue.startTransfer(id);
+            // Set only once uploadFile is entered: an error before that
+            // (native-cancel rearm) has no log line of its own.
+            let enteredTransfer = false;
             try {
               const rowEpoch = await rearmNativeCancelForRow(onRowDispatch);
+              enteredTransfer = true;
               await uploadFile(filePath, fileName, file?.is_dir || false, file?.size || undefined, false, batchCommitMessage, remoteDir, 'throw', undefined, onRowDispatch, rowEpoch);
               transferQueue.completeTransfer(id);
             } catch (error) {
@@ -15691,6 +15735,13 @@ const App: React.FC = () => {
                 transferQueue.cancelTransfer(id, t('transfer.cancelledByUser'));
               } else {
                 transferQueue.failTransfer(id, String(error));
+                if (!enteredTransfer) {
+                  // Pre-transfer failure: write the one error entry here.
+                  const preReason = formatTransferErrorReason(error, t);
+                  const preTarget = joinRemotePath(remoteDir, fileName);
+                  humanLog.logRaw(preReason ? 'activity.upload_error_reason' : 'activity.upload_error', 'ERROR',
+                    preReason ? { filename: preTarget, reason: preReason } : { filename: preTarget }, 'error');
+                }
                 // The failure line is already in the Activity Log: toast only.
                 notify.errorToastOnly(t('toast.uploadFailed'), String(error));
               }
@@ -15799,7 +15850,8 @@ const App: React.FC = () => {
                 transferQueue.completeTransfer(item.id);
               } catch (error) {
                 transferQueue.failTransfer(item.id, String(error));
-                if (!batchCancelledRef.current) notify.error(t('toast.uploadFailed'), String(error));
+                // uploadFile already wrote the one failure line: toast only.
+                if (!batchCancelledRef.current) notify.errorToastOnly(t('toast.uploadFailed'), String(error));
               }
             }
             resetOverwriteSettings();
@@ -15947,7 +15999,8 @@ const App: React.FC = () => {
               const result = error instanceof FolderTransferFailedError || error instanceof QueuedTargetChangedError ? null : await circuitBreaker.recordFailure(String(error));
               if (!result || result.isFatal || !result.retryable || result.shouldPause || attempt >= maxUploadRetries) {
                 transferQueue.failTransfer(item.id, String(error));
-                notify.error(t('toast.uploadFailed'), String(error));
+                // uploadFile already wrote the one failure line: toast only.
+                notify.errorToastOnly(t('toast.uploadFailed'), String(error));
                 break;
               }
             }
@@ -16038,8 +16091,12 @@ const App: React.FC = () => {
           // A Start or Retry is the user's own gesture: its Stop count, not the batch's.
           const onRowDispatch = dispatchGuardForGesture(onQueuedTarget, stopCountRef);
           transferQueue.startTransfer(id);
+          // Set only once uploadFile is entered: an error before that
+          // (native-cancel rearm) has no log line of its own.
+          let enteredTransfer = false;
           try {
             const rowEpoch = await rearmNativeCancelForRow(onRowDispatch);
+            enteredTransfer = true;
             await uploadFile(filePath, fileName, false, undefined, true, undefined, remoteDir, 'throw', undefined, onRowDispatch, rowEpoch);
             transferQueue.completeTransfer(id);
           } catch (error) {
@@ -16050,6 +16107,13 @@ const App: React.FC = () => {
               transferQueue.cancelTransfer(id, t('transfer.cancelledByUser'));
             } else {
               transferQueue.failTransfer(id, String(error));
+              if (!enteredTransfer) {
+                // Pre-transfer failure: write the one error entry here.
+                const preReason = formatTransferErrorReason(error, t);
+                const preTarget = joinRemotePath(remoteDir, fileName);
+                humanLog.logRaw(preReason ? 'activity.upload_error_reason' : 'activity.upload_error', 'ERROR',
+                  preReason ? { filename: preTarget, reason: preReason } : { filename: preTarget }, 'error');
+              }
               // The failure line is already in the Activity Log: toast only.
               notify.errorToastOnly(t('toast.uploadFailed'), String(error));
             }
@@ -16173,7 +16237,8 @@ const App: React.FC = () => {
             const result = error instanceof QueuedTargetChangedError ? null : await circuitBreaker.recordFailure(String(error));
             if (!result || result.isFatal || !result.retryable || result.shouldPause || attempt >= maxUploadRetries) {
               transferQueue.failTransfer(item.id, String(error));
-              notify.error(t('toast.uploadFailed'), String(error));
+              // uploadFile already wrote the one failure line: toast only.
+              notify.errorToastOnly(t('toast.uploadFailed'), String(error));
               break;
             }
           }
@@ -16283,8 +16348,12 @@ const App: React.FC = () => {
           // A Start or Retry is the user's own gesture: its Stop count, not the batch's.
           const onRowDispatch = dispatchGuardForGesture(onQueuedTarget, stopCountRef);
           transferQueue.startTransfer(id);
+          // Set only once downloadFile is entered: an error before that
+          // (native-cancel rearm) has no log line of its own.
+          let enteredTransfer = false;
           try {
             const rowEpoch = await rearmNativeCancelForRow(onRowDispatch);
+            enteredTransfer = true;
             await downloadFile(file.path, file.name, frozenLocalPath, file.is_dir, file.size || undefined, false, 'throw', undefined, onRowDispatch, rowEpoch);
             transferQueue.completeTransfer(id);
           } catch (error) {
@@ -16295,6 +16364,13 @@ const App: React.FC = () => {
               transferQueue.cancelTransfer(id, t('transfer.cancelledByUser'));
             } else {
               transferQueue.failTransfer(id, String(error));
+              if (!enteredTransfer) {
+                // Pre-transfer failure: write the one error entry here.
+                const preReason = formatTransferErrorReason(error, t);
+                const preTarget = remoteDownloadTarget(frozenLocalPath, file.name);
+                humanLog.logRaw(preReason ? 'activity.download_error_reason' : 'activity.download_error', 'ERROR',
+                  preReason ? { filename: preTarget, reason: preReason } : { filename: preTarget }, 'error');
+              }
               // The failure line is already in the Activity Log: toast only.
               notify.errorToastOnly(t('toast.downloadFailed'), String(error));
             }
@@ -16456,7 +16532,8 @@ const App: React.FC = () => {
             const result = error instanceof FolderTransferFailedError || error instanceof QueuedTargetChangedError ? null : await circuitBreaker.recordFailure(String(error));
             if (!result || result.isFatal || !result.retryable || result.shouldPause || attempt >= circuitBreaker.config.maxRetriesPerFile) {
               transferQueue.failTransfer(item.id, String(error));
-              notify.error(t('toast.downloadFailed'), String(error));
+              // downloadFile already wrote the one failure line: toast only.
+              notify.errorToastOnly(t('toast.downloadFailed'), String(error));
               break;
             }
           }

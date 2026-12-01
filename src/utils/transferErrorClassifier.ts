@@ -9,8 +9,22 @@
  */
 
 import type { SyncErrorInfo, SyncErrorKind } from '../types';
+import { localizeRestrictedCharError } from './restrictedCharError';
 
 type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+
+type Translate = (key: string, opts?: Record<string, string | number>) => string;
+
+/**
+ * One formatter for a transfer failure's reason, used by every writer of the
+ * failure line (the transfer event handler and the upload/download catches):
+ * a restricted-character error is localized, everything else drops the
+ * classification tag. Same input, same text, so a line finalized by the event
+ * handler is never visibly overwritten by the caller's catch.
+ */
+export function formatTransferErrorReason(error: unknown, t: Translate): string {
+  return localizeRestrictedCharError(error, t) ?? withoutErrorTag(String(error));
+}
 
 /**
  * The text of a command error as the user sees it. A sync runner's command

@@ -100,7 +100,11 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
       expect(attempts(f, UPLOAD)).toBe(1);
       expect(f.row('q0')).toMatchObject({ status: 'error', error });
       expect(f.transferQueue.completeTransfer).not.toHaveBeenCalled();
-      expect(f.notify.error).toHaveBeenCalledTimes(1);
+      // The loop's per-file catch toasts without logging: uploadFile already
+      // wrote the single failure line (a notify.error here would add a second).
+      expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+      expect(f.notify.error).not.toHaveBeenCalled();
+      expect(f.errorLogEntries()).toHaveLength(1);
       expect(circuit.stateRef.current).toBe('closed'); // One failure, not three retries.
 
       // The owner can inspect the remote state and explicitly Retry the row.
@@ -121,7 +125,9 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     for (let i = 0; i < 3; i++) await f.drop([local('up.txt')], false, REMOTE, 'local');
     expect(attempts(f, UPLOAD)).toBe(3);
     expect(circuit.stateRef.current).toBe('open');
-    expect(f.notify.error).toHaveBeenCalledTimes(3);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(3);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.errorLogEntries()).toHaveLength(3);
   });
 
   it.each(['Operation timed out', 'Upload HTTP 503 Service Unavailable'])(
@@ -132,7 +138,9 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
       await uploadPicked(f, circuit);
       expect(attempts(f, UPLOAD)).toBe(1);
       expect(f.row('q0')).toMatchObject({ status: 'error', error });
-      expect(f.notify.error).toHaveBeenCalledTimes(1);
+      expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+      expect(f.notify.error).not.toHaveBeenCalled();
+      expect(f.errorLogEntries()).toHaveLength(1);
       const [retry] = [...f.retryCallbacksRef.current.values()];
       f.transferQueue.retryItem('q0');
       await retry();
@@ -148,14 +156,19 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     expect(attempts(f, DOWNLOAD)).toBe(3);
     expect(f.row('q0')).toMatchObject({ status: 'error', error: 'Operation timed out' });
     expect(circuit.stateRef.current).toBe('open');
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    // One error line per attempt (3 attempts), never a second line per failure.
+    expect(f.errorLogEntries()).toHaveLength(3);
   });
 
   it('an error that a retry cannot fix fails the row at once', async () => {
     const f = await upload({ fail: () => 'No such file or directory' });
     expect(attempts(f, UPLOAD)).toBe(1);
     expect(f.row('q0')).toMatchObject({ status: 'error', error: 'No such file or directory' });
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.errorLogEntries()).toHaveLength(1);
   });
 
   // The backend's error event for the first attempt settles the row, before
@@ -228,7 +241,9 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     await f.drop([remote('a.txt')], true, SUB);
     expect(attempts(f, DOWNLOAD)).toBe(1);
     expect(f.row('q0')).toMatchObject({ status: 'error', error: 'No such file or directory' });
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.errorLogEntries()).toHaveLength(1);
   });
 
   it('a failed single-file upload with toast notifications off shows no toast and logs exactly one error line', async () => {
@@ -241,6 +256,36 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     const errorUpdates = f.humanLog.updateEntry.mock.calls.filter(([, u]) => (u as { status?: string })?.status === 'error');
     expect(errorUpdates).toHaveLength(1);
     expect(f.humanLog.logRaw).not.toHaveBeenCalled();
+    // The shared log (notify.error is wired to it in the fixture, as in App)
+    // holds exactly one error entry: a regression to notify.error doubles it.
+    expect(f.errorLogEntries()).toHaveLength(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+  });
+
+  it('a Retry that fails before the transfer starts still logs exactly one error line (not zero)', async () => {
+    const f = fixture({
+      folders: { [LOCAL]: [local('up.txt')] }, breaker: breaker(),
+      fail: (command, call) => (command === UPLOAD && call === 1 ? 'No such file or directory' : undefined),
+    });
+    await f.drop([local('up.txt')], false, REMOTE, 'local');
+    expect(attempts(f, UPLOAD)).toBe(1);
+    expect(f.row('q0')).toMatchObject({ status: 'error', error: 'No such file or directory' });
+    expect(f.errorLogEntries()).toHaveLength(1);
+    // The retry's native-cancel rearm now fails before uploadFile is entered.
+    const original = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation(async (command: string, args?: Record<string, any>) => {
+      if (command === 'reset_cancel_flag') throw 'CONNECTION_CHANGED: reset refused';
+      return original(command, args);
+    });
+    const [retry] = [...f.retryCallbacksRef.current.values()];
+    f.transferQueue.retryItem('q0');
+    await retry();
+    expect(attempts(f, UPLOAD)).toBe(1); // uploadFile never ran again
+    expect(f.row('q0')).toMatchObject({ status: 'error', error: 'CONNECTION_CHANGED: reset refused' });
+    // The pre-transfer failure wrote its own single line: 2 total, never 0.
+    expect(f.errorLogEntries()).toHaveLength(2);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(2);
+    expect(f.notify.error).not.toHaveBeenCalled();
   });
 
   it('Retry from the queue fails the row again when the file fails again', async () => {
@@ -250,10 +295,11 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     await retry();
     expect(attempts(f, UPLOAD)).toBe(2);
     expect(f.row('q0')).toMatchObject({ status: 'error', error: 'No such file or directory' });
-    // Initial failure toasts via the batch picker (notify.error), the retry
-    // via the row callback (notify.errorToastOnly): one toast per failure either way.
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
-    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    // Both the initial loop failure and the row-callback retry toast without
+    // logging: each failure wrote its own single log line already.
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(2);
+    expect(f.errorLogEntries()).toHaveLength(2);
   });
 
   it('Retry from the queue completes the row when the file lands', async () => {
@@ -263,7 +309,8 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     await retry();
     expect(attempts(f, UPLOAD)).toBe(2);
     expect(f.row('q0')).toMatchObject({ status: 'completed' });
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
   });
 
   it.each(['upload', 'download'] as const)('a Stop during a Retry cancels its file and shows no failure (%s)', async direction => {
@@ -284,8 +331,9 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     f.transferQueue.retryItem('q0');
     await retry();
     expect(f.row('q0')).toMatchObject({ status: 'error', error: 'transfer.cancelledByUser', cancelled: true });
-    // The first attempt's error only.
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    // The first attempt's error only, toast without a second log line.
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
   });
 
   // The flag of a stopped batch stays set until the next batch starts.
@@ -521,7 +569,9 @@ describe('a folder whose files failed fails its queue row', () => {
       await f.drop([sub], false, REMOTE, 'local');
       expect(attempts(f, command)).toBe(1);
       expect(f.row('q0')).toMatchObject({ status: 'error', error: 'Uploaded 3 files, 0 skipped, 2 errors' });
-      expect(f.notify.error).toHaveBeenCalledTimes(1);
+      expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+      expect(f.notify.error).not.toHaveBeenCalled();
+      expect(f.errorLogEntries()).toHaveLength(1);
       expect(recordFailure).not.toHaveBeenCalled();
       // The activity line is not turned into a success.
       expect(f.humanLog.updateEntry.mock.calls.some(([, entry]) => entry.message === 'activity.upload_success')).toBe(false);
@@ -540,7 +590,9 @@ describe('a folder whose files failed fails its queue row', () => {
     expect(attempts(f, command)).toBe(1);
     expect(recordFailure).not.toHaveBeenCalled();
     expect(f.row('q0')).toMatchObject({ status: 'error', error: 'Downloaded 1 files, 0 skipped, 1 errors' });
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.errorLogEntries()).toHaveLength(1);
     expect(f.humanLog.updateEntry.mock.calls.some(([, entry]) => entry.status === 'success')).toBe(false);
   });
 
@@ -575,7 +627,9 @@ describe('a folder whose files failed fails its queue row', () => {
     await f.drop([local('up.txt'), pics], false, INBOX, 'local');
     expect(f.commits()).toEqual([[`${INBOX}/up.txt`]]);
     expect(f.row('q1')).toMatchObject({ status: 'error', error });
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.errorLogEntries()).toHaveLength(1);
   });
 });
 
@@ -693,6 +747,8 @@ describe('every transfer that completes a queue row passes its error on', () => 
     expect(catches).toHaveLength(4);
     expect(catches.filter(text => !text.includes('batchCancelledRef.current && isCancelledTransferError(String(error))'))).toEqual([]);
     expect(catches.filter(text => !/transferQueue\.failTransfer\(id, String\(error\)\);[\s\S]*errorToastOnly\(/.test(text))).toEqual([]);
+    // No Retry catch may log a second line through notify.error.
+    expect(catches.filter(text => text.includes('notify.error('))).toEqual([]);
   });
 
   // The cases run the drop's two loops; the dialog's is read here.

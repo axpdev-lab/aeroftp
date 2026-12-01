@@ -6,7 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { guardedUnlisten } from './useTauriListener';
 import { TransferEvent, TransferProgress } from '../types';
 import { dispatchTransferToast } from '../components/Transfer/TransferToastContainer';
-import { localizeRestrictedCharError } from '../utils/restrictedCharError';
+import { formatTransferErrorReason } from '../utils/transferErrorClassifier';
 import { READ_ONLY_ERROR_PREFIX } from '../utils/aeroShare';
 import { createDeferredRefresh } from '../utils/deferredRefresh';
 import { rowForFileStart } from '../components/transferQueueActions';
@@ -102,6 +102,49 @@ interface UseTransferEventsOptions {
 const isBatchChildId = (key: string, batchId: string): boolean =>
   key.startsWith(`${batchId}-`) && /^\d+$/.test(key.slice(batchId.length + 1));
 
+/** FIFO queue of pending per-file entries, keyed by filename: concurrent
+ * transfers of the same name (e.g. a multi-row resume via Promise.all) each
+ * push their own entry instead of overwriting each other's. */
+export type PendingFileQueue = Map<string, string[]>;
+
+/** Push a pending entry (FIFO tail). */
+export const pushPendingFileEntry = (queue: PendingFileQueue, key: string, value: string): void => {
+  const q = queue.get(key);
+  if (q) q.push(value);
+  else queue.set(key, [value]);
+};
+
+/** The oldest pending entry for a key, without consuming it. */
+export const peekPendingFileEntry = (queue: PendingFileQueue, key: string | undefined): string | undefined =>
+  key === undefined ? undefined : queue.get(key)?.[0];
+
+/** Consume the oldest pending entry for a key (FIFO head). */
+export const takePendingFileEntry = (queue: PendingFileQueue, key: string | undefined): string | undefined => {
+  if (key === undefined) return undefined;
+  const q = queue.get(key);
+  if (!q) return undefined;
+  const value = q.shift();
+  if (q.length === 0) queue.delete(key);
+  return value;
+};
+
+/** Remove one specific entry (equality guard): a cleanup must not cancel a
+ * newer entry a concurrent transfer of the same filename pushed after ours. */
+export const removePendingFileEntry = (queue: PendingFileQueue, key: string | undefined, value: string): void => {
+  if (key === undefined) return;
+  const q = queue.get(key);
+  if (!q) return;
+  const index = q.indexOf(value);
+  if (index >= 0) {
+    q.splice(index, 1);
+    if (q.length === 0) queue.delete(key);
+  }
+};
+
+/** Head of a map entry that is either a plain value or a FIFO queue. */
+const headOf = <T,>(value: T | T[] | undefined): T | undefined =>
+  Array.isArray(value) ? value[0] : value;
+
 export function useTransferEvents(options: UseTransferEventsOptions) {
   // Store ALL options in a ref to avoid stale closures AND prevent re-subscribing.
   // The event listener subscribes once ([] deps) and always reads fresh values via ref.
@@ -128,10 +171,15 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
   const endedAggregateIds = useRef<Set<string>>(new Set());
   const completionHolds = useRef(new Set<string>());
   const transferIdToLogId = useRef<Map<string, string>>(new Map());
-  const pendingFileLogIds = useRef<Map<string, string>>(new Map());
+  const pendingFileLogIds = useRef<PendingFileQueue>(new Map());
   // Real target path per pending file (set by the caller that knows it, e.g.
   // the journal descriptor on a resume): wins over the current-folder guess.
-  const pendingFileTargetPaths = useRef<Map<string, string>>(new Map());
+  const pendingFileTargetPaths = useRef<PendingFileQueue>(new Map());
+  // filename -> logId of the latest failure line finalized for that file,
+  // bounded: a `start` that arrives after the invoke already rejected adopts
+  // the finalized line instead of opening a second one (invoke-reject-before-
+  // start race). Consumed by the next `start` of that filename.
+  const finalizedFileLogIds = useRef<Map<string, string>>(new Map());
   const pendingDeleteLogIds = useRef<Map<string, string>>(new Map());
   const transferIdToDisplayPath = useRef<Map<string, string>>(new Map());
   const detailedDeleteCompletedIds = useRef<Set<string>>(new Set());
@@ -184,27 +232,40 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       return `${base.replace(/\/$/, '')}/${data.filename}`;
     };
 
-    const findTrackedEntry = <T,>(map: Map<string, T>, transferId: string, path?: string, filename?: string): { key: string; value: T } | null => {
+    const findTrackedEntry = <T,>(map: Map<string, T | T[]>, transferId: string, path?: string, filename?: string): { key: string; value: T } | null => {
       const exactKey = `${transferId}:${path || filename || ''}`;
-      const exactValue = map.get(exactKey);
+      const exactValue = headOf(map.get(exactKey));
       if (exactValue !== undefined) {
         return { key: exactKey, value: exactValue };
       }
 
       const prefix = `${transferId}:`;
       for (const [key, value] of map.entries()) {
-        if (key.startsWith(prefix)) {
-          return { key, value };
+        const head = headOf(value);
+        if (head !== undefined && key.startsWith(prefix)) {
+          return { key, value: head };
         }
       }
 
       // A single-file transfer's `start` registers its row under the bare id.
-      const bareValue = singleFileTransferIds.current.has(transferId) ? map.get(transferId) : undefined;
+      const bareValue = headOf(singleFileTransferIds.current.has(transferId) ? map.get(transferId) : undefined);
       if (bareValue !== undefined) {
         return { key: transferId, value: bareValue };
       }
 
       return null;
+    };
+
+    /** Consume the found entry: shift a queue's head, delete a plain value. */
+    const consumeTrackedEntry = <T,>(map: Map<string, T | T[]>, key: string): void => {
+      const value = map.get(key);
+      if (value === undefined) return;
+      if (Array.isArray(value)) {
+        value.shift();
+        if (value.length === 0) map.delete(key);
+      } else {
+        map.delete(key);
+      }
     };
 
     // A transfer that ended: its late progress is ignored. Bounded: past 500,
@@ -259,9 +320,9 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       }
 
       if (updatePendingFileLog) {
-        for (const [key, logId] of pendingFileLogIds.current.entries()) {
+        for (const [key, queue] of pendingFileLogIds.current.entries()) {
           if (key.startsWith(`${transferId}:`)) {
-            updatePendingFileLog(logId);
+            for (const logId of queue) updatePendingFileLog(logId);
             pendingFileLogIds.current.delete(key);
           }
         }
@@ -527,17 +588,23 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         // The real target the caller registered wins over a path rebuilt from
         // the current folder, which is wrong for a resume/retry started while
         // the panel shows another folder.
-        const knownTarget = data.filename ? pendingFileTargetPaths.current.get(data.filename) : undefined;
+        const knownTarget = peekPendingFileEntry(pendingFileTargetPaths.current, data.filename);
         const displayName = (data.path && data.path.trim().length > 0)
           ? data.path
           : knownTarget ?? resolveTransferDisplayPath(data, optRef.current.currentLocalPath, optRef.current.currentRemotePath);
         transferIdToDisplayPath.current.set(data.transfer_id, displayName);
-        if (data.filename) pendingFileTargetPaths.current.delete(data.filename);
+        if (knownTarget !== undefined) takePendingFileEntry(pendingFileTargetPaths.current, data.filename);
         let logId = '';
         // Check if we have a pending manual log for this file (deduplication)
-        if (pendingFileLogIds.current.has(data.filename)) {
-          logId = pendingFileLogIds.current.get(data.filename)!;
-          pendingFileLogIds.current.delete(data.filename);
+        if (data.filename !== undefined && pendingFileLogIds.current.has(data.filename)) {
+          logId = takePendingFileEntry(pendingFileLogIds.current, data.filename)!;
+          finalizedFileLogIds.current.delete(data.filename);
+        } else if (data.filename !== undefined && finalizedFileLogIds.current.has(data.filename)) {
+          // A `start` that arrives after the invoke already rejected: the
+          // failure line was written then, adopt it instead of opening a
+          // second one for the same file.
+          logId = finalizedFileLogIds.current.get(data.filename)!;
+          finalizedFileLogIds.current.delete(data.filename);
         } else {
           logId = humanLog.logStart(data.direction === 'download' ? 'DOWNLOAD' : 'UPLOAD', { filename: displayName });
         }
@@ -630,7 +697,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         const fileLogId = humanLog.logRaw(data.direction === 'download' ? 'activity.download_start' : 'activity.upload_start',
           data.direction === 'download' ? 'DOWNLOAD' : 'UPLOAD',
           { filename: displayName, location: loc }, 'running');
-        pendingFileLogIds.current.set(fileKey, fileLogId);
+        pushPendingFileEntry(pendingFileLogIds.current, fileKey, fileLogId);
 
         // Add individual file to transfer queue
         const fileDirection = data.direction === 'upload' ? 'upload' : 'download';
@@ -686,7 +753,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         const msg = t(successKey, { filename: displayName, location: loc, details: '' }).trim();
         if (trackedLog) {
           activityLog.updateEntry(trackedLog.value, { status: 'success', message: msg });
-          pendingFileLogIds.current.delete(trackedLog.key);
+          consumeTrackedEntry(pendingFileLogIds.current, trackedLog.key);
         } else {
           humanLog.logRaw(successKey, data.direction === 'upload' ? 'UPLOAD' : 'DOWNLOAD',
             { filename: displayName, location: loc, details: '' }, 'success');
@@ -714,12 +781,16 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         emitToastState();
       } else if (data.event_type === 'file_error') {
         const loc = data.direction === 'remote' ? t('browser.remote') : t('browser.local');
-        const displayName = data.path || (data.filename ? pendingFileTargetPaths.current.get(data.filename) : undefined) || data.filename;
+        const knownTarget = peekPendingFileEntry(pendingFileTargetPaths.current, data.filename);
+        const displayName = data.path || knownTarget || data.filename;
+        // Consume the pending target here too: the caller's cleanup must not
+        // be the only place the entry leaves the queue.
+        if (knownTarget !== undefined) takePendingFileEntry(pendingFileTargetPaths.current, data.filename);
         const errorKey = data.direction === 'download' ? 'activity.download_error' : 'activity.upload_error';
         // Close the file's own "Downloading..." entry, as file_complete does:
         // logging a second line and leaving the first one running kept the
         // Activity Log's "ACTIVE" badge lit forever after any failed file.
-        const failReason = data.message ? (localizeRestrictedCharError(data.message, t) ?? data.message) : '';
+        const failReason = data.message ? formatTransferErrorReason(data.message, t) : '';
         const logKey = failReason ? `${errorKey}_reason` : errorKey;
         const logParams: Record<string, string | number> = failReason
           ? { filename: displayName, location: loc, reason: failReason }
@@ -730,15 +801,14 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
             status: 'error',
             message: t(logKey, logParams),
           });
-          pendingFileLogIds.current.delete(trackedLog.key);
+          consumeTrackedEntry(pendingFileLogIds.current, trackedLog.key);
         } else {
           humanLog.logRaw(logKey, 'ERROR', logParams, 'error');
         }
 
         const trackedQueue = findTrackedEntry(transferIdToQueueId.current, data.transfer_id, data.path, data.filename);
         if (trackedQueue) {
-          const failMessage =
-            localizeRestrictedCharError(data.message, t) ?? (data.message || 'Transfer failed');
+          const failMessage = formatTransferErrorReason(data.message ?? 'Transfer failed', t);
           transferQueue.failTransfer(trackedQueue.value, failMessage);
           transferIdToQueueId.current.delete(trackedQueue.key);
         }
@@ -770,16 +840,16 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         const startedChild = [...startedAggregateIds.current].some(id => data.transfer_id.startsWith(`${id}-`));
         const aggregate = (data.transfer_id.includes('-folder-') || data.transfer_id.includes('-files-'))
           && !singleFileTransferIds.current.has(data.transfer_id) && !startedChild;
-        const findSkipped = <T,>(map: Map<string, T>) => {
+        const findSkipped = <T,>(map: Map<string, T | T[]>) => {
           if (!aggregate) return findTrackedEntry(map, data.transfer_id, data.path, data.filename);
           const key = `${data.transfer_id}:${data.path || data.filename || ''}`;
-          const value = map.get(key);
+          const value = headOf(map.get(key));
           return value === undefined ? null : { key, value };
         };
         const trackedLog = findSkipped(pendingFileLogIds.current);
         if (trackedLog) {
           activityLog.updateEntry(trackedLog.value, { status: 'success', message: t('activity.file_skipped', { filename: displayName }) });
-          pendingFileLogIds.current.delete(trackedLog.key);
+          consumeTrackedEntry(pendingFileLogIds.current, trackedLog.key);
         } else {
           humanLog.logRaw('activity.file_skipped', 'INFO', { filename: displayName }, 'success');
         }
@@ -981,20 +1051,55 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         optRef.current.onBatchProgress?.(null);
 
         const loc = data.direction === 'remote' ? t('browser.remote') : t('browser.local');
+        // An error without a preceding `start` still knows the caller's real
+        // target (resume/retry journal descriptor): consume it before the
+        // current-folder fallback, which would name the wrong path.
+        const knownTarget = peekPendingFileEntry(pendingFileTargetPaths.current, data.filename);
         const displayName = transferIdToDisplayPath.current.get(data.transfer_id)
+          || (data.path && data.path.trim().length > 0 ? data.path : knownTarget)
           || resolveTransferDisplayPath(data, optRef.current.currentLocalPath, optRef.current.currentRemotePath);
+        if (knownTarget !== undefined) takePendingFileEntry(pendingFileTargetPaths.current, data.filename);
         const errorKey = data.direction === 'upload' ? 'activity.upload_error' : 'activity.download_error';
-        const eventReason = data.message ? (localizeRestrictedCharError(data.message, t) ?? data.message) : '';
+        const eventReason = data.message ? formatTransferErrorReason(data.message, t) : '';
         const formattedMessage = eventReason
           ? t(`${errorKey}_reason`, { filename: displayName, location: loc, reason: eventReason })
           : t(errorKey, { filename: displayName, location: loc });
 
-        const logId = transferIdToLogId.current.get(data.transfer_id);
+        // Resolve the line to finalize: the transfer's own entry, else the
+        // pending one the caller opened for this file (error before `start`),
+        // else a new line. The pending entry is consumed either way, so the
+        // invoke's reject updates the same line instead of a second one.
+        let logId = transferIdToLogId.current.get(data.transfer_id);
         if (logId) {
-          activityLog.updateEntry(logId, { status: 'error', message: formattedMessage });
           transferIdToLogId.current.delete(data.transfer_id);
         } else {
-          humanLog.logRaw(errorKey, 'ERROR', { filename: displayName, location: loc }, 'error');
+          if (data.filename !== undefined && pendingFileLogIds.current.has(data.filename)) {
+            logId = takePendingFileEntry(pendingFileLogIds.current, data.filename);
+          } else {
+            const trackedLog = findTrackedEntry(pendingFileLogIds.current, data.transfer_id, data.path, data.filename);
+            if (trackedLog) {
+              logId = trackedLog.value;
+              consumeTrackedEntry(pendingFileLogIds.current, trackedLog.key);
+            }
+          }
+        }
+        if (logId) {
+          activityLog.updateEntry(logId, { status: 'error', message: formattedMessage });
+        } else {
+          const logKey = eventReason ? `${errorKey}_reason` : errorKey;
+          const logParams: Record<string, string | number> = eventReason
+            ? { filename: displayName, location: loc, reason: eventReason }
+            : { filename: displayName, location: loc };
+          logId = humanLog.logRaw(logKey, 'ERROR', logParams, 'error');
+        }
+        if (data.filename) {
+          // Bounded: a late `start` (invoke rejected before it) adopts this
+          // line instead of opening a second one for the same file.
+          finalizedFileLogIds.current.set(data.filename, logId);
+          if (finalizedFileLogIds.current.size > 100) {
+            const oldest = finalizedFileLogIds.current.keys().next().value;
+            if (oldest !== undefined) finalizedFileLogIds.current.delete(oldest);
+          }
         }
 
         const queueId = transferIdToQueueId.current.get(data.transfer_id);
@@ -1014,12 +1119,15 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         // localized toast instead of a raw backend string. Use `includes` (not
         // `startsWith`): the transfer pipeline wraps the provider error as
         // "Upload failed: Read-only endpoint: ..." so the marker is mid-string.
+        // The failure line was already written to the Activity Log above:
+        // toast only, so the log keeps exactly one error entry per file. The
+        // option wins; callers without it fall back to notify.errorToastOnly
+        // (never notify.error, which would log a second INFO-typed line).
+        const toastErrorOnly = optRef.current.toastErrorOnly ?? notify.errorToastOnly;
         if (typeof data.message === 'string' && data.message.includes(READ_ONLY_ERROR_PREFIX)) {
-          notify.error(t('aeroShare.toast.readOnlyTitle'), t('aeroShare.toast.readOnlyBody'));
+          toastErrorOnly(t('aeroShare.toast.readOnlyTitle'), t('aeroShare.toast.readOnlyBody'));
         } else {
-          // The failure line was already written to the Activity Log above;
-          // toast only, so the log keeps exactly one error entry per file.
-          optRef.current.toastErrorOnly?.(t('transfer.failed'), data.message);
+          toastErrorOnly(t('transfer.failed'), data.message);
         }
       } else if (data.event_type === 'cancelled') {
         window.dispatchEvent(new CustomEvent(TRANSFER_BATCH_FINISHED_EVENT, { detail: data }));

@@ -11,7 +11,8 @@ import { FolderTransferFailedError, fileBatchCommand, folderTransferFailure, fol
 import type { FolderTransferOutcome } from '../utils/fileBatchRouting';
 import { asLocalFileEntry, localRowNameClashes, selectedLocalTrees } from '../utils/localSelection';
 import { isWindowsLocalPath, isSafeRemoteDownloadName, remoteDownloadTarget } from '../utils/localPath';
-import { RECONNECT_ERROR_KINDS, getErrorKindI18nKey } from '../utils/transferErrorClassifier';
+import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey } from '../utils/transferErrorClassifier';
+import { pushPendingFileEntry, removePendingFileEntry } from '../hooks/useTransferEvents';
 import { isCancelledTransferError } from '../utils/transferQueueJournal';
 import { isDeletionCancelled } from '../utils/localTrash';
 import { QueuedTargetChangedError, type QueuedTarget } from '../utils/queuedTarget';
@@ -254,10 +255,43 @@ export function fixture(options: Options = {}) {
   const retryCallbacksRef = { current: new Map<string, () => Promise<void>>() };
   const toastError = vi.fn();
   const showToastNotifications = options.toastNotifications ?? true;
-  // Mirrors App's notify.errorToastOnly: toast only when notifications are on.
-  const notify = { info: vi.fn(), error: vi.fn(), success: vi.fn(), warning: vi.fn(), errorToastOnly: vi.fn((title: string, msg?: string) => (showToastNotifications ? toastError(title, msg) : null)) };
+  // One shared Activity Log list, as in App (activityLog.log): notify writes
+  // its line here (App.tsx:2722) and humanLog's writers too, so a test can
+  // count exactly the error entries a failure produced.
+  const activityLogEntries: { id: string; operation: string; status: string; message: string }[] = [];
+  let logSeq = 0;
+  const logActivity = (operation: string, message: string, status = 'running'): string => {
+    const id = `log_${++logSeq}`;
+    activityLogEntries.push({ id, operation, status, message });
+    return id;
+  };
+  const updateEntry = vi.fn((id: string, updates: Partial<{ status: string; message: string }>) => {
+    const entry = activityLogEntries.find(e => e.id === id);
+    if (entry) Object.assign(entry, updates);
+  });
+  const humanLog = {
+    logStart: vi.fn((op: string, params?: Record<string, string>) => logActivity(op, `${op} ${params?.filename ?? ''}`, 'running')),
+    logRaw: vi.fn((key: string, type: string, params?: Record<string, unknown>, status: 'running' | 'success' | 'error' = 'running') =>
+      logActivity(type, `${key} ${Object.values(params ?? {}).join(' ')}`, status)),
+    log: logActivity,
+    logError: vi.fn((op: string, params?: Record<string, unknown>, existingId?: string) => {
+      const message = `${op}_error ${Object.values(params ?? {}).join(' ')}`;
+      if (existingId) { updateEntry(existingId, { status: 'error', message }); return existingId; }
+      return logActivity('ERROR', message, 'error');
+    }),
+    logSuccess: vi.fn(),
+    updateEntry,
+  };
+  // Mirrors App's notify: error/success/info/warning write an Activity Log
+  // line, errorToastOnly does not; toasts only when notifications are on.
+  const notify = {
+    success: vi.fn((title: string, msg?: string) => { logActivity('INFO', msg ? `${title}: ${msg}` : title, 'success'); return null; }),
+    error: vi.fn((title: string, msg?: string) => { logActivity('INFO', msg ? `${title}: ${msg}` : title, 'error'); return showToastNotifications ? toastError(title, msg) : null; }),
+    errorToastOnly: vi.fn((title: string, msg?: string) => (showToastNotifications ? toastError(title, msg) : null)),
+    info: vi.fn((title: string, msg?: string) => { logActivity('INFO', msg ? `${title}: ${msg}` : title, 'success'); return null; }),
+    warning: vi.fn((title: string, msg?: string) => { logActivity('INFO', msg ? `${title}: ${msg}` : title, 'success'); return null; }),
+  };
   const withoutErrorTag = (s: string) => s;
-  const humanLog = { logStart: () => 'log', logRaw: vi.fn(), log: vi.fn(), logError: vi.fn(), logSuccess: vi.fn(), updateEntry: vi.fn() };
   const checkFolderOverwrite = vi.fn(async (..._args: unknown[]) => ({ action: options.folderAction ?? 'merge_overwrite', applyToAll: false }));
   const refreshLocalPanelForPath = vi.fn(async () => undefined);
   const loadRemoteFiles = vi.fn(async () => null);
@@ -316,6 +350,7 @@ export function fixture(options: Options = {}) {
     downloadSegments: 0, sftpDownloadPreset: 'balanced', supportsFtpTransferPresets: false,
     buildSftpDownloadPresetPayload: () => ({}), resolveFtpDownloadSegments: () => 0,
     formatBytes: (size: number) => String(size), t: (key: string) => key, notify, toastError, showToastNotifications, withoutErrorTag,
+    formatTransferErrorReason, pushPendingFileEntry, removePendingFileEntry,
     refreshLocalPanelForPath, loadRemoteFiles, loadLocalFiles, crossPanelDropRef, setScanningState: vi.fn(), INITIAL_SCANNING_STATE,
     requestGitHubBatchCommitMessage, setGitHubSyncWarning: vi.fn(),
     fileClipboardRef: { current: null as null | { files: ClipboardFiles; isRemote: boolean; sourceDir: string; operation: 'cut' | 'copy' } },
@@ -363,5 +398,5 @@ export function fixture(options: Options = {}) {
   const switchServer = (change: Partial<ConnectionParams> = { server: 'b.example' }) => {
     live.params = { ...live.params, ...change };
   };
-  return { hardStop, nativeCancel, switchVault, aeroVaultSessionRef: context.aeroVaultSessionRef, switchServer, liveConnectionParams, connectPhase: context.remoteConnectPhaseRef, teardowns: context.backendTeardownsRef, uncertain: context.backendUncertainRef, confirmations: context.backendConfirmationsRef, snapshotQueuedTarget: targetChecks.snapshotQueuedTarget, targetChecks, saveDevToolsFile, fileClipboardRef: context.fileClipboardRef, clipboardCopy, clipboardCut, clipboardPaste, downloadFile, uploadFile, drop, invoke, written, commits, panels, setSelectedRemoteFiles: context.setSelectedRemoteFiles, checkOverwrite, checkFolderOverwrite, requestGitHubBatchCommitMessage, notify, toastError, humanLog, transferQueue, row, batchCancelledRef, stopCountRef, deleteGesturesRef, retryCallbacksRef, retryAllFailedItems, refreshLocalPanelForPath, loadRemoteFiles };
+  return { hardStop, nativeCancel, switchVault, aeroVaultSessionRef: context.aeroVaultSessionRef, switchServer, liveConnectionParams, connectPhase: context.remoteConnectPhaseRef, teardowns: context.backendTeardownsRef, uncertain: context.backendUncertainRef, confirmations: context.backendConfirmationsRef, snapshotQueuedTarget: targetChecks.snapshotQueuedTarget, targetChecks, saveDevToolsFile, fileClipboardRef: context.fileClipboardRef, clipboardCopy, clipboardCut, clipboardPaste, downloadFile, uploadFile, drop, invoke, written, commits, panels, setSelectedRemoteFiles: context.setSelectedRemoteFiles, checkOverwrite, checkFolderOverwrite, requestGitHubBatchCommitMessage, notify, toastError, humanLog, activityLogEntries, errorLogEntries: () => activityLogEntries.filter(e => e.status === 'error'), transferQueue, row, batchCancelledRef, stopCountRef, deleteGesturesRef, retryCallbacksRef, retryAllFailedItems, refreshLocalPanelForPath, loadRemoteFiles };
 }

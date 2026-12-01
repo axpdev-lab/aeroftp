@@ -56,7 +56,7 @@ const makeLog = () => {
 let root: Root;
 let host: HTMLDivElement;
 
-const mount = async (currentRemotePath: string, currentLocalPath: string) => {
+const mount = async (currentRemotePath: string, currentLocalPath: string, extra?: Record<string, unknown>) => {
     const { entries, activityLog, humanLog, t } = makeLog();
     const transferQueue = {
         items: [],
@@ -67,20 +67,24 @@ const mount = async (currentRemotePath: string, currentLocalPath: string) => {
         completeTransfer: vi.fn(),
         cancelTransfer: vi.fn(),
         getItemNow: vi.fn(),
+        addItem: vi.fn(() => 'q1'),
     };
     const toastErrorOnly = vi.fn();
+    const notifyError = vi.fn(() => null);
+    const notifyErrorToastOnly = vi.fn(() => null);
     const options = {
         t,
         activityLog,
         humanLog,
         transferQueue,
-        notify: { success: () => null, error: () => null, info: () => null, warning: () => null },
+        notify: { success: () => null, error: notifyError, errorToastOnly: notifyErrorToastOnly, info: () => null, warning: () => null },
         toastErrorOnly,
         setActiveTransfer: () => undefined,
         loadRemoteFiles: () => undefined,
         loadLocalFiles: () => undefined,
         currentLocalPath,
         currentRemotePath,
+        ...extra,
     } as unknown as Options;
     let controls!: ReturnType<typeof useTransferEvents>;
     const Probe = () => {
@@ -88,7 +92,7 @@ const mount = async (currentRemotePath: string, currentLocalPath: string) => {
         return null;
     };
     await act(async () => root.render(createElement(Probe)));
-    return { entries, controls, toastErrorOnly, transferQueue };
+    return { entries, controls, toastErrorOnly, transferQueue, notifyError, notifyErrorToastOnly };
 };
 
 const emit = async (payload: Record<string, unknown>) => {
@@ -114,8 +118,8 @@ describe('one failure line per failed transfer, with the real path', () => {
         // the real target, which is NOT under the current folder.
         const logId = 'log_resume_1';
         entries.push({ id: logId, operation: 'UPLOAD', status: 'running', message: 'UPLOAD x.bin' });
-        controls.pendingFileLogIds.current.set('x.bin', logId);
-        controls.pendingFileTargetPaths.current.set('x.bin', '/Test-Quota/x.bin');
+        controls.pendingFileLogIds.current.set('x.bin', [logId]);
+        controls.pendingFileTargetPaths.current.set('x.bin', ['/Test-Quota/x.bin']);
 
         await emit({ event_type: 'start', transfer_id: 't-resume', filename: 'x.bin', direction: 'upload' });
         await emit({ event_type: 'error', transfer_id: 't-resume', filename: 'x.bin', direction: 'upload', message: 'Storage quota exceeded' });
@@ -135,8 +139,8 @@ describe('one failure line per failed transfer, with the real path', () => {
         const { entries, controls, toastErrorOnly } = await mount('/', '/home/u');
         const logId = 'log_direct_1';
         entries.push({ id: logId, operation: 'UPLOAD', status: 'running', message: 'UPLOAD quota-test-110mib.bin' });
-        controls.pendingFileLogIds.current.set('quota-test-110mib.bin', logId);
-        controls.pendingFileTargetPaths.current.set('quota-test-110mib.bin', '/quota-test-110mib.bin');
+        controls.pendingFileLogIds.current.set('quota-test-110mib.bin', [logId]);
+        controls.pendingFileTargetPaths.current.set('quota-test-110mib.bin', ['/quota-test-110mib.bin']);
 
         await emit({ event_type: 'start', transfer_id: 't-direct', filename: 'quota-test-110mib.bin', direction: 'upload' });
         await emit({ event_type: 'error', transfer_id: 't-direct', filename: 'quota-test-110mib.bin', direction: 'upload', message: 'Storage quota exceeded' });
@@ -152,8 +156,8 @@ describe('one failure line per failed transfer, with the real path', () => {
         const { entries, controls } = await mount('/srv/data', '/home/u');
         const logId = 'log_dl_1';
         entries.push({ id: logId, operation: 'DOWNLOAD', status: 'running', message: 'DOWNLOAD x.bin' });
-        controls.pendingFileLogIds.current.set('x.bin', logId);
-        controls.pendingFileTargetPaths.current.set('x.bin', '/home/u/Downloads/x.bin');
+        controls.pendingFileLogIds.current.set('x.bin', [logId]);
+        controls.pendingFileTargetPaths.current.set('x.bin', ['/home/u/Downloads/x.bin']);
 
         await emit({ event_type: 'start', transfer_id: 't-dl', filename: 'x.bin', direction: 'download' });
         await emit({ event_type: 'error', transfer_id: 't-dl', filename: 'x.bin', direction: 'download', message: 'read failed' });
@@ -169,7 +173,7 @@ describe('one failure line per failed transfer, with the real path', () => {
         const { entries, controls } = await mount('/', '/home/u');
         const logId = 'log_path_1';
         entries.push({ id: logId, operation: 'UPLOAD', status: 'running', message: 'UPLOAD y.bin' });
-        controls.pendingFileLogIds.current.set('y.bin', logId);
+        controls.pendingFileLogIds.current.set('y.bin', [logId]);
 
         await emit({ event_type: 'start', transfer_id: 't-path', filename: 'y.bin', direction: 'upload', path: '/Elsewhere/y.bin' });
         await emit({ event_type: 'error', transfer_id: 't-path', filename: 'y.bin', direction: 'upload', message: 'boom' });
@@ -177,6 +181,107 @@ describe('one failure line per failed transfer, with the real path', () => {
         const errorEntries = entries.filter(e => e.status === 'error');
         expect(errorEntries).toHaveLength(1);
         expect(errorEntries[0].message).toContain('/Elsewhere/y.bin');
+    });
+});
+
+describe('pre-review #1643: error without start, read-only marker, late-start race', () => {
+    it('(a) file_error consumes pendingFileTargetPaths and carries the reason in one entry', async () => {
+        const { entries, controls, toastErrorOnly } = await mount('/', '/home/u');
+        const logId = 'log_fe_1';
+        entries.push({ id: logId, operation: 'UPLOAD', status: 'running', message: 'UPLOAD x.bin' });
+        controls.pendingFileLogIds.current.set('x.bin', [logId]);
+        controls.pendingFileTargetPaths.current.set('x.bin', ['/Test-Quota/x.bin']);
+
+        await emit({ event_type: 'file_start', transfer_id: 't-fe', filename: 'x.bin', path: '/shown/x.bin', direction: 'upload' });
+        await emit({ event_type: 'file_error', transfer_id: 't-fe', filename: 'x.bin', path: '/shown/x.bin', direction: 'upload', message: 'Storage quota exceeded' });
+
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(1);
+        expect(errorEntries[0].message).toContain('activity.upload_error_reason');
+        expect(errorEntries[0].message).toContain('Storage quota exceeded');
+        // The pending target was consumed, not leaked.
+        expect(controls.pendingFileTargetPaths.current.get('x.bin')).toBeUndefined();
+        expect(toastErrorOnly).not.toHaveBeenCalled(); // file_error has no toast branch
+    });
+
+    it('(b1) error without start adopts the caller-opened pending entry, with reason, one line', async () => {
+        const { entries, controls, toastErrorOnly, notifyError } = await mount('/', '/home/u');
+        const logId = 'log_nostart_1';
+        entries.push({ id: logId, operation: 'UPLOAD', status: 'running', message: 'UPLOAD x.bin' });
+        controls.pendingFileLogIds.current.set('x.bin', [logId]);
+        controls.pendingFileTargetPaths.current.set('x.bin', ['/Test-Quota/x.bin']);
+
+        // No `start` first: the invoke rejected before the backend emitted it.
+        await emit({ event_type: 'error', transfer_id: 't-nostart', filename: 'x.bin', direction: 'upload', message: 'Storage quota exceeded' });
+
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(1);
+        expect(errorEntries[0].id).toBe(logId); // the caller's line, updated in place
+        expect(errorEntries[0].message).toContain('activity.upload_error_reason');
+        expect(errorEntries[0].message).toContain('/Test-Quota/x.bin');
+        expect(errorEntries[0].message).toContain('Storage quota exceeded');
+        expect(controls.pendingFileLogIds.current.get('x.bin')).toBeUndefined();
+        expect(controls.pendingFileTargetPaths.current.get('x.bin')).toBeUndefined();
+        expect(toastErrorOnly).toHaveBeenCalledTimes(1);
+        expect(notifyError).not.toHaveBeenCalled(); // no second INFO-typed log line
+    });
+
+    it('(b2) error without start and without pending entry writes one reasoned line with the real target', async () => {
+        const { entries, controls } = await mount('/', '/home/u');
+        controls.pendingFileTargetPaths.current.set('x.bin', ['/Test-Quota/x.bin']);
+
+        await emit({ event_type: 'error', transfer_id: 't-nostart2', filename: 'x.bin', direction: 'download', message: 'read failed' });
+
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(1);
+        expect(errorEntries[0].message).toContain('activity.download_error_reason');
+        expect(errorEntries[0].message).toContain('/Test-Quota/x.bin');
+        expect(errorEntries[0].message).toContain('read failed');
+        expect(errorEntries[0].message).not.toContain('/home/u/x.bin'); // not the current-folder guess
+        expect(controls.pendingFileTargetPaths.current.get('x.bin')).toBeUndefined();
+    });
+
+    it('(c) READ_ONLY_ERROR_PREFIX: one log line, localized toast, never notify.error', async () => {
+        const { entries, toastErrorOnly, notifyError } = await mount('/', '/home/u');
+        await emit({ event_type: 'start', transfer_id: 't-ro', filename: 'x.bin', direction: 'upload' });
+        await emit({ event_type: 'error', transfer_id: 't-ro', filename: 'x.bin', direction: 'upload', message: 'Upload failed: Read-only endpoint: drive' });
+
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(1); // notify.error would have added a second one
+        expect(toastErrorOnly).toHaveBeenCalledTimes(1);
+        expect(toastErrorOnly.mock.calls[0][0]).toBe('aeroShare.toast.readOnlyTitle');
+        expect(notifyError).not.toHaveBeenCalled();
+    });
+
+    it('(c2) caller without the toastErrorOnly option falls back to notify.errorToastOnly', async () => {
+        const { entries, notifyError, notifyErrorToastOnly } = await mount('/', '/home/u', { toastErrorOnly: undefined });
+        await emit({ event_type: 'start', transfer_id: 't-fb', filename: 'x.bin', direction: 'upload' });
+        await emit({ event_type: 'error', transfer_id: 't-fb', filename: 'x.bin', direction: 'upload', message: 'boom' });
+
+        expect(entries.filter(e => e.status === 'error')).toHaveLength(1);
+        expect(notifyErrorToastOnly).toHaveBeenCalledTimes(1);
+        expect(notifyError).not.toHaveBeenCalled();
+    });
+
+    it('(e) error event then late start (invoke rejected first): the start adopts the finalized line, no second entry', async () => {
+        const { entries, controls } = await mount('/', '/home/u');
+        const logId = 'log_race_1';
+        entries.push({ id: logId, operation: 'UPLOAD', status: 'running', message: 'UPLOAD x.bin' });
+        controls.pendingFileLogIds.current.set('x.bin', [logId]);
+
+        // invoke rejected before the backend's start: error arrives first...
+        await emit({ event_type: 'error', transfer_id: 't-race', filename: 'x.bin', direction: 'upload', message: 'Restricted character "|" is not allowed by Jottacloud' });
+        // ...then the late start arrives: it must not open a second line.
+        await emit({ event_type: 'start', transfer_id: 't-race', filename: 'x.bin', direction: 'upload' });
+
+        expect(entries).toHaveLength(1); // still exactly one entry for the file
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(1);
+        expect(errorEntries[0].id).toBe(logId);
+        // The restricted-char error is localized, not overwritten by a raw string.
+        expect(errorEntries[0].message).toContain('error.restrictedChar');
+        expect(errorEntries[0].message).toContain('|');
+        expect(errorEntries[0].message).toContain('Jottacloud');
     });
 });
 
