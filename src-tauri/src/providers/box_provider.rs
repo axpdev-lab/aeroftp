@@ -4447,6 +4447,33 @@ mod tests {
             shown.ends_with("(bad_request, invalid_parameter: unshared_at, missing_parameter)"),
             "{shown}"
         );
+        // A numeric password Box repeats, as text, as a quoted number or as
+        // a bare JSON number, is not shown in any of those spellings.
+        let (mut p, _puts) = box_sharing(
+            400,
+            serde_json::json!({"type": "error", "code": "bad_request",
+                "message": "password 20261201 is too weak",
+                "context_info": {"errors": [
+                    {"reason": "invalid_parameter", "name": "password", "message": "20261201"},
+                    {"reason": "invalid_parameter", "name": "password", "value": 20261201}]}}),
+        )
+        .await;
+        let err = p
+            .create_share_link(
+                "/a.txt",
+                ShareLinkOptions {
+                    password: Some("20261201".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let shown = err.to_string();
+        assert!(
+            shown.contains("bad_request") && shown.contains("invalid_parameter: password"),
+            "{shown}"
+        );
+        assert!(!shown.contains("20261201"), "{shown}");
         // Listing the file's link: a refused lookup is typed by its status
         // and shows no URL either.
         let app = axum::Router::new().fallback(axum::routing::any(

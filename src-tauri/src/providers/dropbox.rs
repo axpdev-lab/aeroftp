@@ -1119,16 +1119,19 @@ impl DropboxProvider {
             None if access == "viewer" => {}
             None => return Err("a stated access level"),
         }
-        let protected = link
-            .password_protected()
-            .or_else(|| row.as_ref().and_then(|row| row.password_protected()));
+        // The password and the expiry are read from one answer: when the
+        // listing has to fill in either, both come from the listed row, so a
+        // password stated by the first answer is never paired with an expiry
+        // only the listing states (or the other way round).
+        let filled = (password && link.password_protected().is_none())
+            || (deadline.is_some() && link.expires.is_none());
+        let (protected, expires) = match &row {
+            Some(row) if filled => (row.password_protected(), row.expires.clone()),
+            _ => (link.password_protected(), link.expires.clone()),
+        };
         if password && protected != Some(true) {
             return Err("the password");
         }
-        let expires = link
-            .expires
-            .clone()
-            .or_else(|| row.as_ref().and_then(|row| row.expires.clone()));
         if let Some(deadline) = deadline {
             let now = chrono::Utc::now();
             let kept = expires
@@ -3740,6 +3743,16 @@ mod tests {
                                 second_permissions.replace("team_and_password", "public")
                             ),
                         ),
+                        // `own` expiring in half an hour, its password not
+                        // stated.
+                        "/sharing/list_shared_links" if sent["path"] == "/half.txt" => (
+                            axum::http::StatusCode::OK,
+                            format!(
+                                r#"{{"links":[{{"url":"https://www.dropbox.com/scl/fi/own","expires":"{}","link_permissions":{{"link_access_level":{{".tag":"viewer"}}}}}}],"has_more":false}}"#,
+                                (chrono::Utc::now() + chrono::Duration::seconds(1800))
+                                    .format("%Y-%m-%dT%H:%M:%SZ"),
+                            ),
+                        ),
                         // A refusal that repeats a link of the file.
                         "/sharing/list_shared_links" if sent["path"] == "/refused.txt" => (
                             axum::http::StatusCode::BAD_REQUEST,
@@ -4044,6 +4057,26 @@ mod tests {
                 .contains("settings its two answers agree on"),
             "{err}"
         );
+        assert_eq!(called(&calls, "/sharing/revoke_shared_link").len(), 1);
+        // The answer says the password is on and leaves the expiry out; the
+        // listed row has the expiry and does not state the password. The
+        // password and the expiry come from one answer, and the row's does
+        // not confirm the password: revoked, not handed out.
+        let (mut p, calls) = dropbox_sharing(
+            "viewer",
+            None,
+            Some((
+                200,
+                r#"{"url":"https://www.dropbox.com/scl/fi/own","link_permissions":{"link_access_level":{".tag":"viewer"},"require_password":true}}"#,
+            )),
+            None,
+        )
+        .await;
+        let err = p
+            .create_share_link("/half.txt", restricted.clone())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("without the password"), "{err}");
         assert_eq!(called(&calls, "/sharing/revoke_shared_link").len(), 1);
         // A protection the answer does not state, confirmed by the listing.
         let (mut p, _) = dropbox_sharing(

@@ -888,6 +888,45 @@ impl OneDriveProvider {
             .collect())
     }
 
+    /// Whether permission `permission_id` of the item has a password, and
+    /// its expiry, as Graph states them when the permission is read.
+    async fn link_permission_settings(
+        &self,
+        item_id: &str,
+        permission_id: &str,
+    ) -> Result<(Option<bool>, Option<String>), ProviderError> {
+        #[derive(Deserialize)]
+        struct Permission {
+            #[serde(default, rename = "hasPassword")]
+            has_password: Option<bool>,
+            #[serde(default, rename = "expirationDateTime")]
+            expiration: Option<String>,
+        }
+        // An id can be base64 (`+`, `/`, `=`): one path segment, encoded.
+        let response = self
+            .client
+            .get(format!(
+                "{}/permissions/{}",
+                self.api_item(item_id),
+                urlencoding::encode(permission_id)
+            ))
+            .header(AUTHORIZATION, self.auth_header().await?)
+            .send()
+            .await
+            .map_http_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(ProviderError::Other(format!(
+                "Failed to read the share link: {}",
+                response.status()
+            )));
+        }
+        let permission: Permission = response
+            .json()
+            .await
+            .map_http_err(|e| ProviderError::Other(format!("Failed to parse response: {}", e)))?;
+        Ok((permission.has_password, permission.expiration))
+    }
+
     /// Remove permission `permission_id` of the item.
     async fn remove_link_permission(
         &self,
@@ -2601,14 +2640,6 @@ impl StorageProvider for OneDriveProvider {
             .web_url
             .ok_or_else(|| ProviderError::Other("No share URL in response".to_string()))?;
 
-        // What the answer states against what was asked. Graph does not
-        // always state the settings of a link; a setting it leaves out is
-        // not taken as dropped, one it states otherwise is (no password, an
-        // expiry later than asked, with a minute of slack, or already past).
-        let expiry = result
-            .expiration
-            .as_deref()
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
         // A permission the item had before is a link Graph gave back: its
         // password, if it has one, is the old one, and Graph shows no
         // password, so the one sent is not confirmed.
@@ -2617,17 +2648,40 @@ impl StorageProvider for OneDriveProvider {
         // were read is not in `before`, and still answers 200.
         let reused = status != reqwest::StatusCode::CREATED
             || matches!((&result.id, &before), (Some(id), Some(before)) if before.contains(id));
-        let missing = if options.password.is_some() && result.has_password == Some(false) {
+        // A link handed out is one whose restrictions Graph states. When the
+        // answer to a new link leaves one out, the permission is read back;
+        // a setting neither states is not taken as applied.
+        let (mut has_password, mut expiration) = (result.has_password, result.expiration);
+        let unstated = (options.password.is_some() && has_password.is_none())
+            || (deadline.is_some() && expiration.is_none());
+        if unstated && !reused {
+            if let Some(id) = &result.id {
+                if let Ok(stated) = self.link_permission_settings(&item_id, id).await {
+                    has_password = has_password.or(stated.0);
+                    expiration = expiration.or(stated.1);
+                }
+            }
+        }
+        // What Graph states against what was asked: no password, an expiry
+        // later than asked (with a minute of slack) or already past.
+        let expiry = expiration
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+        let missing = if options.password.is_some() && has_password == Some(false) {
             Some("the password")
         } else if options.password.is_some() && reused {
             Some("a password it is known to carry")
-        } else if deadline.is_some() && reused && result.expiration.is_none() {
+        } else if deadline.is_some() && reused && expiration.is_none() {
             // A link the item had keeps its own expiry, not the one sent:
             // one Graph does not state may be none at all, a link that
             // outlives the deadline asked for.
             Some("an expiry it is known to carry")
+        } else if options.password.is_some() && has_password.is_none() {
+            Some("a password it states")
+        } else if deadline.is_some() && expiration.is_none() {
+            Some("an expiry it states")
         } else if deadline.is_some_and(|deadline| {
-            result.expiration.is_some()
+            expiration.is_some()
                 && !expiry.is_some_and(|at| {
                     at <= deadline + chrono::Duration::seconds(60) && at > chrono::Utc::now()
                 })
@@ -2654,11 +2708,8 @@ impl StorageProvider for OneDriveProvider {
         Ok(ShareLinkResult {
             url,
             password: None,
-            // A link this call made expires when it was asked to, stated or
-            // not; shown without an expiry it would read as permanent.
-            expires_at: expiry
-                .map(|at| at.to_rfc3339())
-                .or_else(|| deadline.filter(|_| !reused).map(|at| at.to_rfc3339())),
+            // Asked for, an expiry is handed out only as Graph states it.
+            expires_at: expiry.map(|at| at.to_rfc3339()),
         })
     }
 
@@ -3751,8 +3802,9 @@ mod tests {
     /// what was asked: a link it states has no password, or an expiry later
     /// than asked, is withheld, and removed only when this call made it (a
     /// link the item had before is left to its recipients). A setting Graph
-    /// leaves out of a link this call made is not taken as dropped; on a
-    /// link the item had, a password or an expiry Graph does not state is
+    /// leaves out of a link this call made is read back from the permission,
+    /// and one the permission does not state either is not taken as applied;
+    /// on a link the item had, a password or an expiry Graph does not state is
     /// not the one sent. A refusal does not repeat the password sent.
     #[tokio::test]
     async fn a_onedrive_link_is_handed_out_only_as_graph_states_it() {
@@ -3799,6 +3851,24 @@ mod tests {
                             ]}))
                             .into_response()
                         }
+                        // The permission read back: what Graph states of it.
+                        ("GET", reading)
+                            if reading.starts_with("/v1.0/me/drive/items/A/permissions/") =>
+                        {
+                            let id = reading.rsplit('/').next().unwrap_or_default();
+                            axum::Json(match id {
+                                "NEW2" => serde_json::json!({"id": id, "hasPassword": true}),
+                                "NEW5" => serde_json::json!({
+                                    "id": id,
+                                    "expirationDateTime": (chrono::Utc::now()
+                                        + chrono::Duration::hours(4)
+                                        - chrono::Duration::minutes(1))
+                                    .to_rfc3339()
+                                }),
+                                _ => serde_json::json!({"id": id}),
+                            })
+                            .into_response()
+                        }
                         ("POST", "/v1.0/me/drive/items/A/createLink") => {
                             match sent["password"].as_str() {
                                 Some("echo-long-secret") => (
@@ -3812,7 +3882,10 @@ mod tests {
                                 Some("old-without-pw") => {
                                     link("OLD", serde_json::json!({"hasPassword": false}))
                                 }
+                                // Stated only when the permission is read.
                                 Some("unstated-pw") => link("NEW2", serde_json::json!({})),
+                                // Stated neither in the answer nor read back.
+                                Some("never-stated-pw") => link("NEW6", serde_json::json!({})),
                                 // A link another client made after the
                                 // item's links were read: not in them, 200.
                                 Some("raced-without-pw") => {
@@ -3845,9 +3918,12 @@ mod tests {
                                     // Another client's link, answered 200,
                                     // its expiry not stated.
                                     Some(3) => link("RACED", serde_json::json!({})),
-                                    // A link this call made: the expiry sent
-                                    // holds though Graph does not state it.
+                                    // A link this call made, its expiry
+                                    // stated when the permission is read.
                                     Some(4) => link("NEW5", serde_json::json!({})),
+                                    // A link this call made whose expiry
+                                    // Graph states nowhere.
+                                    Some(6) => link("NEW7", serde_json::json!({})),
                                     // A 201 naming a link the item had:
                                     // its id says it is not new.
                                     Some(5) => (
@@ -3979,13 +4055,46 @@ mod tests {
             );
         }
         assert_eq!(deleted.lock().unwrap().len(), 2, "those links stay");
-        // A link this call made holds the expiry sent, stated or not.
+        // A link this call made whose answer leaves the expiry out is read
+        // back: handed out with the expiry the permission states.
         let made = provider
             .create_share_link("/a.txt", expiring_in(4))
             .await
             .unwrap();
         assert!(made.url.ends_with("/NEW5"), "{}", made.url);
-        assert!(made.expires_at.is_some(), "the expiry sent is the link's");
+        assert!(
+            made.expires_at.is_some(),
+            "the expiry read back is the link's"
+        );
+        // Stated nowhere, the expiry is not taken as applied: the link this
+        // call made is removed again.
+        let err = provider
+            .create_share_link("/a.txt", expiring_in(6))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("an expiry it states") && err.contains("removed again"),
+            "{err}"
+        );
+        assert_eq!(
+            deleted.lock().unwrap().last().map(String::as_str),
+            Some("/v1.0/me/drive/items/A/permissions/NEW7")
+        );
+        let err = provider
+            .create_share_link("/a.txt", with("never-stated-pw"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("a password it states") && err.contains("removed again"),
+            "{err}"
+        );
+        assert!(!err.contains("never-stated-pw"), "{err}");
+        assert_eq!(
+            deleted.lock().unwrap().last().map(String::as_str),
+            Some("/v1.0/me/drive/items/A/permissions/NEW6")
+        );
 
         for password in ["unstated-pw", "kept-pw"] {
             let made = provider
@@ -3998,7 +4107,7 @@ mod tests {
                 made.url
             );
         }
-        assert_eq!(deleted.lock().unwrap().len(), 2);
+        assert_eq!(deleted.lock().unwrap().len(), 4);
     }
 
     /// A cached shortcut read again and found pointing at another target, or
