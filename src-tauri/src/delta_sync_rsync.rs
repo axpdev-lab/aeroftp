@@ -188,10 +188,10 @@ impl DeltaSyncResult {
 /// file it writes ([`crate::delta_transport::ClassicFallbackMetadata`]).
 ///
 /// Only a fallback carries it: a used delta landed the metadata itself, and a
-/// hard error runs no classic download. When the metadata is not known and
-/// the session must not lose it (`fail_on_metadata_loss`), the classic
-/// download could only lose it, so the fallback becomes a hard error before
-/// anything is written.
+/// hard error runs no classic download. When no native session can bind the
+/// metadata to the classic file and the session must not lose it
+/// (`fail_on_metadata_loss`), the classic download could only lose it, so
+/// the fallback becomes a hard error before anything is written.
 fn attach_owed_metadata(
     result: DeltaSyncResult,
     owed: Option<Arc<dyn crate::delta_transport::ClassicFallbackMetadata>>,
@@ -202,9 +202,10 @@ fn attach_owed_metadata(
     let Some(reason) = result.fallback_reason.as_deref() else {
         return result;
     };
-    if owed.is_incomplete() && owed.fail_on_metadata_loss() {
+    if !owed.can_bind() && owed.fail_on_metadata_loss() {
         return DeltaSyncResult::hard_error(format!(
-            "{reason}; a classic download cannot keep the remote extended attributes or ACL, and losing them is refused"
+            "{reason}; no native session can bind the remote {} to a classic download, and the loss is refused",
+            owed.kept()
         ));
     }
     DeltaSyncResult {
@@ -218,8 +219,8 @@ fn attach_owed_metadata(
 /// (a batch whose handshake failed) falls back without a record, yet the
 /// classic download that takes over owes the file what the transport keeps.
 /// The same decision as every other fallback applies: under
-/// `fail_on_metadata_loss` an incomplete record turns the fallback into a
-/// hard error before anything is written.
+/// `fail_on_metadata_loss` a record that cannot bind turns the fallback into
+/// a hard error before anything is written.
 pub fn with_download_policy(
     result: DeltaSyncResult,
     policy: Option<&Arc<dyn crate::delta_transport::ClassicFallbackMetadata>>,
@@ -231,7 +232,7 @@ pub fn with_download_policy(
 }
 
 /// What a classic download owes a file the delta path did not run for at
-/// all (no batch could open): `policy` itself, with every value unknown.
+/// all (no batch could open): `policy` itself, which no session can bind.
 /// `Err` when that loss is refused under `fail_on_metadata_loss`, in which
 /// case the file must not be downloaded classically.
 pub fn owed_without_delta(
@@ -245,9 +246,10 @@ pub fn owed_without_delta(
     }
 }
 
-/// The metadata policy a delta download on `provider` would keep, with every
-/// value unknown: what a classic download owes when the delta path does not
-/// run for it at all (a batch that could not open, a file the batch skipped).
+/// The metadata policy a delta download on `provider` would keep, with no
+/// session to bind it: what a classic download owes when the delta path
+/// does not run for it at all (a batch that could not open, a file the
+/// batch skipped).
 /// `None` when the provider has no delta transport or the transport keeps no
 /// metadata.
 pub fn download_metadata_policy(
@@ -264,22 +266,6 @@ pub fn download_metadata_policy(
         .download_metadata_policy()
 }
 
-/// The remote file at `remote_path` as it is now, for
-/// [`ClassicFallbackStage::commit`]: its size and modification time. `None`
-/// when it cannot be read or carries no parseable time, which the commit
-/// treats as an unconfirmed version.
-pub async fn remote_file_version(
-    provider: &mut dyn crate::providers::StorageProvider,
-    remote_path: &str,
-) -> Option<crate::delta_transport::RemoteFileVersion> {
-    let entry = provider.stat(remote_path).await.ok()?;
-    let mtime = crate::parse_remote_mtime(entry.modified.as_deref()?)?;
-    Some(crate::delta_transport::RemoteFileVersion {
-        size: entry.size,
-        mtime,
-    })
-}
-
 /// Where a classic download that owes remote metadata writes its file, so
 /// the metadata is set before anything is published.
 ///
@@ -287,12 +273,12 @@ pub async fn remote_file_version(
 /// temporary file and only then renames it over the target (as
 /// `rsync.c::finish_transfer` does). A classic download that takes over does
 /// the same through this stage: it writes into a private folder (mode 0700)
-/// created next to the target, [`Self::commit`] restores the metadata on
-/// that file and renames it over the target. When the metadata is refused,
-/// or lost under `fail_on_metadata_loss`, nothing is published: the stage
-/// is removed and the old target stays as it was. Two downloads of the same
-/// target each have their own stage, so neither can set metadata on the
-/// other's file. The folder name starts with [`Self::DIR_PREFIX`], which
+/// created next to the target, [`Self::commit`] binds the metadata to that
+/// file in a fresh native session and renames it over the target. When the
+/// metadata is lost under `fail_on_metadata_loss`, nothing is published: the
+/// stage is removed and the old target stays as it was. Two downloads of the
+/// same target each have their own stage, so neither can touch the other's
+/// file. The folder name starts with [`Self::DIR_PREFIX`], which
 /// scans and watchers skip
 /// ([`crate::providers::atomic_write::is_download_staging_dir_name`]).
 pub struct ClassicFallbackStage {
@@ -356,16 +342,36 @@ impl ClassicFallbackStage {
         &self.staged
     }
 
-    /// Restore the owed metadata on the staged file, then rename it over the
-    /// target. `remote_now` is [`remote_file_version`] read after the
-    /// classic download. `Ok` carries the warnings of a soft loss. On `Err`
-    /// nothing was published and the stage is gone, so the old target is
-    /// untouched.
-    pub fn commit(
-        self,
-        remote_now: Option<crate::delta_transport::RemoteFileVersion>,
-    ) -> Result<Vec<String>, String> {
-        let warnings = self.owed.restore_onto(&self.staged, remote_now)?;
+    /// Bind the owed metadata to the staged file, then rename it over the
+    /// target. The bind ([`crate::delta_transport::ClassicFallbackMetadata::bind`])
+    /// is a fresh native session that reads `remote_path` again and replaces
+    /// the staged file by the content, extended attributes and ACL of that
+    /// one session, so no value an earlier session read is applied. When no
+    /// session can bind them, or the bind fails, the metadata is lost: under
+    /// `fail_on_metadata_loss` that is an `Err`, nothing was published and
+    /// the stage is gone, so the old target is untouched; otherwise the
+    /// classic file is published and the loss is a warning. `Ok` carries the
+    /// warnings.
+    pub async fn commit(self, remote_path: &str) -> Result<Vec<String>, String> {
+        let bound = if self.owed.can_bind() {
+            self.owed.bind(remote_path, &self.staged).await
+        } else {
+            Err(crate::delta_transport::NO_BINDING_SESSION.to_string())
+        };
+        let warnings = match bound {
+            Ok(warnings) => warnings,
+            Err(e) => {
+                let loss = format!(
+                    "could not keep the remote {} of {}: {e}",
+                    self.owed.kept(),
+                    self.target.display()
+                );
+                if self.owed.fail_on_metadata_loss() {
+                    return Err(format!("{loss}; the loss is refused"));
+                }
+                vec![loss]
+            }
+        };
         std::fs::rename(&self.staged, &self.target)
             .map_err(|e| format!("publish {}: {e}", self.target.display()))?;
         Ok(warnings)
@@ -1234,87 +1240,112 @@ mod tests {
 
     #[derive(Debug)]
     struct Owed {
-        incomplete: bool,
+        /// A native session ran, so the commit binds.
+        bindable: bool,
         strict: bool,
-        /// Refuse the restore with this message.
+        /// Fail the bind with this message.
         refuse: Option<&'static str>,
-        /// The file whose bytes the restore records, to show what was
-        /// published at that moment.
+        /// What a bind writes over the staged file: the remote bytes as the
+        /// fresh session reads them.
+        writes: Option<&'static [u8]>,
+        /// The file whose bytes the bind records, to show what was published
+        /// at that moment.
         watch: Option<std::path::PathBuf>,
-        seen: std::sync::Mutex<Vec<RestoreCall>>,
+        seen: std::sync::Mutex<Vec<BindCall>>,
     }
 
-    /// What one restore saw: the staged bytes, the version it was handed,
-    /// and the watched file's bytes at that moment.
+    /// What one bind saw: the remote path, the staged bytes, and the
+    /// watched file's bytes at that moment.
     #[derive(Debug, Clone, PartialEq)]
-    struct RestoreCall {
+    struct BindCall {
+        remote_path: String,
         staged: Vec<u8>,
-        remote_now: Option<crate::delta_transport::RemoteFileVersion>,
         watched: Option<Vec<u8>>,
     }
 
+    #[async_trait::async_trait]
     impl crate::delta_transport::ClassicFallbackMetadata for Owed {
-        fn is_incomplete(&self) -> bool {
-            self.incomplete
+        fn kept(&self) -> &'static str {
+            "extended attributes"
+        }
+        fn can_bind(&self) -> bool {
+            self.bindable
         }
         fn fail_on_metadata_loss(&self) -> bool {
             self.strict
         }
-        fn restore_onto(
-            &self,
-            staged: &Path,
-            remote_now: Option<crate::delta_transport::RemoteFileVersion>,
-        ) -> Result<Vec<String>, String> {
-            self.seen.lock().unwrap().push(RestoreCall {
+        async fn bind(&self, remote_path: &str, staged: &Path) -> Result<Vec<String>, String> {
+            self.seen.lock().unwrap().push(BindCall {
+                remote_path: remote_path.to_string(),
                 staged: std::fs::read(staged).unwrap_or_default(),
-                remote_now,
                 watched: self.watch.as_ref().and_then(|p| std::fs::read(p).ok()),
             });
-            match self.refuse {
-                Some(message) => Err(message.to_string()),
-                None => Ok(vec!["restored".to_string()]),
+            if let Some(message) = self.refuse {
+                return Err(message.to_string());
             }
+            if let Some(bytes) = self.writes {
+                std::fs::write(staged, bytes).map_err(|e| e.to_string())?;
+            }
+            Ok(vec!["bound".to_string()])
         }
     }
 
-    fn owed_record(incomplete: bool, strict: bool) -> Owed {
+    fn owed_record(bindable: bool, strict: bool) -> Owed {
         Owed {
-            incomplete,
+            bindable,
             strict,
             refuse: None,
+            writes: None,
             watch: None,
             seen: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     fn owed(
-        incomplete: bool,
+        bindable: bool,
         strict: bool,
     ) -> Arc<dyn crate::delta_transport::ClassicFallbackMetadata> {
-        Arc::new(owed_record(incomplete, strict))
+        Arc::new(owed_record(bindable, strict))
     }
 
-    /// Codex L2 3528: only a fallback carries the metadata a classic download
-    /// owes; a known record rides along, an unknown one under
-    /// `fail_on_metadata_loss` refuses the classic download before it writes.
+    /// An old target, and a stage for it that the classic download filled
+    /// with `classic`.
+    fn staged_over_old(
+        owed: &Arc<dyn crate::delta_transport::ClassicFallbackMetadata>,
+        classic: &[u8],
+    ) -> (tempfile::TempDir, std::path::PathBuf, ClassicFallbackStage) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("file.bin");
+        std::fs::write(&target, b"old").expect("old target");
+        let stage = ClassicFallbackStage::open_owed(owed, &target).expect("a stage");
+        std::fs::write(stage.path(), classic).expect("classic writes the stage");
+        (dir, target, stage)
+    }
+
+    /// Codex L2 3528, 3536: only a fallback carries the metadata a classic
+    /// download owes; a record that can bind rides along, one that cannot
+    /// under `fail_on_metadata_loss` refuses the classic download before it
+    /// writes.
     #[test]
     fn owed_metadata_rides_only_on_a_fallback() {
         let carried =
-            attach_owed_metadata(DeltaSyncResult::fallback("drop"), Some(owed(false, true)));
+            attach_owed_metadata(DeltaSyncResult::fallback("drop"), Some(owed(true, true)));
         assert!(carried.fallback_metadata.is_some());
         assert_eq!(carried.fallback_reason.as_deref(), Some("drop"));
         let lenient =
-            attach_owed_metadata(DeltaSyncResult::fallback("drop"), Some(owed(true, false)));
+            attach_owed_metadata(DeltaSyncResult::fallback("drop"), Some(owed(false, false)));
         assert!(lenient.fallback_metadata.is_some() && lenient.hard_error.is_none());
         let refused =
-            attach_owed_metadata(DeltaSyncResult::fallback("drop"), Some(owed(true, true)));
+            attach_owed_metadata(DeltaSyncResult::fallback("drop"), Some(owed(false, true)));
         assert!(refused.fallback_reason.is_none() && refused.fallback_metadata.is_none());
         assert!(refused
             .hard_error
             .as_deref()
-            .is_some_and(|e| e.starts_with("drop;")));
+            .is_some_and(|e| e.starts_with("drop;")
+                && e.contains("extended attributes")
+                && e.contains("the loss is refused")));
         let hard =
-            attach_owed_metadata(DeltaSyncResult::hard_error("pin"), Some(owed(false, false)));
+            attach_owed_metadata(DeltaSyncResult::hard_error("pin"), Some(owed(true, false)));
         assert!(hard.fallback_metadata.is_none());
         assert_eq!(hard.hard_error.as_deref(), Some("pin"));
         let untouched = attach_owed_metadata(DeltaSyncResult::fallback("drop"), None);
@@ -1326,18 +1357,20 @@ mod tests {
             .is_none());
     }
 
-    /// Codex L2 3532, publish order: the classic download writes a private
-    /// stage, the metadata is restored there while the old target is still
-    /// in place, and only then is the file renamed over the target. The
-    /// stage folder is one scans and watchers skip, and it is gone after.
-    #[test]
-    fn classic_fallback_stage_restores_before_it_publishes() {
+    /// Codex L2 3532, 3536, publish order: the classic download writes a
+    /// private stage, a fresh session binds the metadata there (and with it
+    /// the remote bytes it read) while the old target is still in place, and
+    /// only then is the file renamed over the target. The stage folder is
+    /// one scans and watchers skip, and it is gone after.
+    #[tokio::test]
+    async fn classic_fallback_stage_binds_before_it_publishes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join("file.bin");
         std::fs::write(&target, b"old").expect("old target");
         let record = Arc::new(Owed {
             watch: Some(target.clone()),
-            ..owed_record(false, true)
+            writes: Some(b"bound"),
+            ..owed_record(true, true)
         });
         let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = record.clone();
         let stage = ClassicFallbackStage::open(Some(&owed), &target)
@@ -1356,43 +1389,47 @@ mod tests {
         }
 
         std::fs::write(stage.path(), b"new").expect("classic writes the stage");
-        let version = crate::delta_transport::RemoteFileVersion { size: 3, mtime: 7 };
         assert_eq!(
-            stage.commit(Some(version)),
-            Ok(vec!["restored".to_string()])
+            stage.commit("/remote/file.bin").await,
+            Ok(vec!["bound".to_string()])
         );
-        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"bound",
+            "what the bind read is published"
+        );
         assert_eq!(
             record.seen.lock().unwrap().as_slice(),
-            &[RestoreCall {
+            &[BindCall {
+                remote_path: "/remote/file.bin".to_string(),
                 staged: b"new".to_vec(),
-                remote_now: Some(version),
                 watched: Some(b"old".to_vec()),
             }],
-            "the restore ran on the staged file while the old target was still published"
+            "the bind ran on the staged file while the old target was still published"
         );
         assert!(!folder.exists(), "the stage folder is removed");
     }
 
-    /// Codex L2 3532, refusal: metadata refused on the staged file publishes
-    /// nothing. The old target keeps its bytes and the stage is removed.
-    #[test]
-    fn classic_fallback_stage_refusal_keeps_the_old_target() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let target = dir.path().join("file.bin");
-        std::fs::write(&target, b"old").expect("old target");
+    /// Codex L2 3532, 3536, refusal: a bind that fails under
+    /// `fail_on_metadata_loss` publishes nothing. The old target keeps its
+    /// bytes and the stage is removed.
+    #[tokio::test]
+    async fn classic_fallback_stage_refusal_keeps_the_old_target() {
         let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(Owed {
-            refuse: Some("restore access ACL: refused"),
-            ..owed_record(false, true)
+            refuse: Some("session dropped"),
+            ..owed_record(true, true)
         });
-        let stage = ClassicFallbackStage::open(Some(&owed), &target)
-            .expect("open")
-            .expect("a stage");
+        let (dir, target, stage) = staged_over_old(&owed, b"new");
         let folder = stage.path().parent().unwrap().to_path_buf();
-        std::fs::write(stage.path(), b"new").expect("classic writes the stage");
-        assert_eq!(
-            stage.commit(None),
-            Err("restore access ACL: refused".to_string())
+        let err = stage
+            .commit("/remote/file.bin")
+            .await
+            .expect_err("a strict loss publishes nothing");
+        assert!(
+            err.contains("extended attributes")
+                && err.contains("session dropped")
+                && err.ends_with("the loss is refused"),
+            "{err}"
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
         assert!(!folder.exists());
@@ -1403,14 +1440,68 @@ mod tests {
         );
     }
 
+    /// Codex L2 3536: a bind that fails under a permissive policy publishes
+    /// the classic file, whole, and names the loss in a warning.
+    #[tokio::test]
+    async fn a_failed_bind_under_a_permissive_policy_publishes_with_a_warning() {
+        let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(Owed {
+            refuse: Some("session dropped"),
+            ..owed_record(true, false)
+        });
+        let (dir, target, stage) = staged_over_old(&owed, b"new");
+        let warnings = stage
+            .commit("/remote/file.bin")
+            .await
+            .expect("a permissive loss publishes");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("session dropped")
+                && warnings[0].starts_with("could not keep the remote extended attributes"),
+            "{warnings:?}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Codex L2 3536: a record no native session ran for binds nothing. A
+    /// permissive one publishes the classic file with a warning and never
+    /// calls the bind; a strict one (which the fallback refuses before any
+    /// download, `attach_owed_metadata`) keeps the old target here too.
+    #[tokio::test]
+    async fn a_record_without_a_session_never_binds() {
+        for strict in [false, true] {
+            let record = Arc::new(owed_record(false, strict));
+            let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = record.clone();
+            let (_dir, target, stage) = staged_over_old(&owed, b"new");
+            let committed = stage.commit("/remote/file.bin").await;
+            assert!(record.seen.lock().unwrap().is_empty(), "no bind ran");
+            if strict {
+                let err = committed.expect_err("strict");
+                assert!(
+                    err.contains(crate::delta_transport::NO_BINDING_SESSION),
+                    "{err}"
+                );
+                assert_eq!(std::fs::read(&target).unwrap(), b"old");
+            } else {
+                let warnings = committed.expect("permissive");
+                assert!(
+                    warnings.len() == 1
+                        && warnings[0].contains(crate::delta_transport::NO_BINDING_SESSION),
+                    "{warnings:?}"
+                );
+                assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            }
+        }
+    }
+
     /// Codex L2 3532, two downloads of one target: each has its own stage,
-    /// each restore sees only its own file, and the last commit wins whole.
-    #[test]
-    fn classic_fallback_stages_of_one_target_stay_apart() {
+    /// each bind sees only its own file, and the last commit wins whole.
+    #[tokio::test]
+    async fn classic_fallback_stages_of_one_target_stay_apart() {
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join("file.bin");
-        let first_record = Arc::new(owed_record(false, false));
-        let second_record = Arc::new(owed_record(false, false));
+        let first_record = Arc::new(owed_record(true, false));
+        let second_record = Arc::new(owed_record(true, false));
         let first_owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> =
             first_record.clone();
         let second_owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> =
@@ -1424,8 +1515,14 @@ mod tests {
         assert_ne!(first.path(), second.path());
         std::fs::write(first.path(), b"first").unwrap();
         std::fs::write(second.path(), b"second").unwrap();
-        second.commit(None).expect("second publishes");
-        first.commit(None).expect("first publishes");
+        second
+            .commit("/remote/file.bin")
+            .await
+            .expect("second publishes");
+        first
+            .commit("/remote/file.bin")
+            .await
+            .expect("first publishes");
         assert_eq!(std::fs::read(&target).unwrap(), b"first");
         assert_eq!(first_record.seen.lock().unwrap()[0].staged, b"first");
         assert_eq!(second_record.seen.lock().unwrap()[0].staged, b"second");
@@ -1434,12 +1531,12 @@ mod tests {
 
     /// Codex L2 3532: a batch fallback that recorded nothing (a
     /// `NoopBatch`), or a file no batch could take, still owes the
-    /// transport's policy. Strict and incomplete refuses the classic
-    /// download; permissive hands it the policy; a record the batch already
-    /// made is kept.
+    /// transport's policy. Strict without a session to bind refuses the
+    /// classic download; permissive hands it the policy; a record the batch
+    /// already made is kept.
     #[test]
     fn a_batch_fallback_without_a_record_takes_the_transport_policy() {
-        let strict = owed(true, true);
+        let strict = owed(false, true);
         let refused = with_download_policy(DeltaSyncResult::fallback("noop"), Some(&strict));
         assert!(refused.fallback_reason.is_none() && refused.fallback_metadata.is_none());
         assert!(refused
@@ -1447,14 +1544,14 @@ mod tests {
             .as_deref()
             .is_some_and(|e| e.starts_with("noop;")));
 
-        let lenient = owed(true, false);
+        let lenient = owed(false, false);
         let carried = with_download_policy(DeltaSyncResult::fallback("noop"), Some(&lenient));
         assert!(carried
             .fallback_metadata
             .as_ref()
             .is_some_and(|m| Arc::ptr_eq(m, &lenient)));
 
-        let recorded = owed(false, true);
+        let recorded = owed(true, true);
         let kept = with_download_policy(
             DeltaSyncResult {
                 fallback_metadata: Some(recorded.clone()),
@@ -1481,8 +1578,8 @@ mod tests {
     /// Codex L2 3532: a download whose delta path stops before the native
     /// session (a remote probe that fails, a local probe that fails) or
     /// whose session records nothing still owes the transport's policy. A
-    /// strict, incomplete policy is a hard error with nothing written; a
-    /// permissive one rides on the fallback.
+    /// strict policy that cannot bind is a hard error with nothing written;
+    /// a permissive one rides on the fallback.
     #[tokio::test]
     async fn every_recoverable_download_exit_keeps_the_transport_policy() {
         use crate::delta_transport::DeltaTransport;
@@ -1535,7 +1632,7 @@ mod tests {
             fn download_metadata_policy(
                 &self,
             ) -> Option<Arc<dyn crate::delta_transport::ClassicFallbackMetadata>> {
-                Some(owed(true, self.strict))
+                Some(owed(false, self.strict))
             }
         }
 
@@ -1585,7 +1682,7 @@ mod tests {
                         result
                             .hard_error
                             .as_deref()
-                            .is_some_and(|e| e.contains("losing them is refused")),
+                            .is_some_and(|e| e.contains("the loss is refused")),
                         "case {case}: {result:?}"
                     );
                 } else {
@@ -1595,7 +1692,7 @@ mod tests {
                             && result
                                 .fallback_metadata
                                 .as_ref()
-                                .is_some_and(|m| m.is_incomplete()),
+                                .is_some_and(|m| !m.can_bind()),
                         "case {case}: the policy rides on the fallback: {result:?}"
                     );
                 }
@@ -1605,126 +1702,65 @@ mod tests {
         clear_probe_cache().await;
     }
 
-    /// Codex L2 3532, with a real record: metadata the staged file refuses
-    /// (an attribute outside `user.*`, which the sanitiser rejects before
-    /// any write) publishes nothing. The old target keeps its bytes, and the
-    /// stage folder is gone.
+    /// Codex L2 3536, with the real record: a record whose native session
+    /// cannot bind (nothing listens on the endpoint) loses the metadata. The
+    /// adapter maps the session's failure into the commit: strict keeps the
+    /// old target and removes the stage, permissive publishes the classic
+    /// file with the failure in its warning. The policy-only record of the
+    /// same transport never tries a session.
     #[cfg(feature = "aerorsync")]
-    #[test]
-    fn a_refused_real_record_keeps_the_old_target() {
-        use crate::aerorsync::delta_transport_impl::FallbackMetadata;
-        use crate::aerorsync::real_wire::{FileListEntry, XattrPair, XattrWireEntry};
+    #[tokio::test]
+    async fn a_real_record_that_cannot_bind_loses_the_metadata_as_the_policy_says() {
+        use crate::aerorsync::delta_transport_impl::{AerorsyncDeltaTransport, FallbackMetadata};
 
-        let entry = FileListEntry {
-            flags: 0,
-            path: b"file.bin".to_vec(),
-            size: 3,
-            mtime: 7,
-            mtime_nsec: None,
-            mode: 0o100_644,
-            uid: None,
-            uid_name: None,
-            gid: None,
-            gid_name: None,
-            checksum: Vec::new(),
-            symlink_target: None,
-            rdev: None,
-            xattrs: Some(XattrWireEntry::Literal(vec![XattrPair::inline(
-                "trusted.aeroftp",
-                b"x".to_vec(),
-            )])),
-            acls: None,
-        };
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+        let port = refused.local_addr().expect("local addr").port();
+        drop(refused);
+        let mut config = crate::aerorsync::russh_session_transport::test_dummy_config();
+        config.port = port;
+        config.connect_timeout_ms = 2_000;
         for strict in [true, false] {
-            let record = FallbackMetadata::for_policy(true, false, strict, Some(&entry))
-                .expect("xattrs asked for");
-            assert!(!record.is_incomplete());
-            let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(record);
-
-            let dir = tempfile::tempdir().expect("tempdir");
-            let target = dir.path().join("file.bin");
-            std::fs::write(&target, b"old").expect("old target");
-            let stage = ClassicFallbackStage::open_owed(&owed, &target).expect("a stage");
+            let transport = AerorsyncDeltaTransport::new(config.clone(), 0)
+                .with_xattrs(true)
+                .with_fail_on_metadata_loss(strict);
+            let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(
+                FallbackMetadata::for_policy(true, false, strict, Some(transport))
+                    .expect("xattrs asked for"),
+            );
+            assert!(owed.can_bind());
+            let (dir, target, stage) = staged_over_old(&owed, b"new");
             let folder = stage.path().parent().unwrap().to_path_buf();
-            std::fs::write(stage.path(), b"new").expect("classic writes the stage");
-            let err = stage
-                .commit(Some(crate::delta_transport::RemoteFileVersion {
-                    size: 3,
-                    mtime: 7,
-                }))
-                .expect_err("a refused attribute publishes nothing");
-            assert!(err.contains("restore extended attributes"), "{err}");
-            assert_eq!(std::fs::read(&target).unwrap(), b"old");
+            let committed = stage.commit("/remote/file.bin").await;
+            if strict {
+                let err = committed.expect_err("a strict loss publishes nothing");
+                assert!(
+                    err.contains("could not keep the remote extended attributes of")
+                        && err.ends_with("the loss is refused"),
+                    "{err}"
+                );
+                assert_eq!(std::fs::read(&target).unwrap(), b"old");
+            } else {
+                let warnings = committed.expect("a permissive loss publishes");
+                assert!(
+                    warnings.len() == 1 && warnings[0].starts_with("could not keep"),
+                    "{warnings:?}"
+                );
+                assert_eq!(std::fs::read(&target).unwrap(), b"new");
+            }
             assert!(!folder.exists());
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         }
-    }
 
-    /// Codex L2 3532, an ACL the destination refuses, with a real record.
-    /// Accepted, the remote access ACL (mode 0600) is set on the staged file
-    /// through its descriptor and is already there when the file appears
-    /// under the target name. Refused (a destination without POSIX ACLs,
-    /// strict record), nothing is published: the old target keeps its bytes
-    /// and its mode, and the stage folder is gone.
-    #[cfg(all(feature = "aerorsync", target_os = "linux"))]
-    #[test]
-    fn a_refused_real_acl_keeps_the_old_target() {
-        use crate::aerorsync::delta_transport_impl::FallbackMetadata;
-        use crate::aerorsync::real_wire::{AclWireEntry, FileListAcls, FileListEntry, RsyncAcl};
-        use std::os::unix::fs::PermissionsExt;
-
-        let entry = FileListEntry {
-            flags: 0,
-            path: b"file.bin".to_vec(),
-            size: 3,
-            mtime: 7,
-            mtime_nsec: None,
-            mode: 0o100_600,
-            uid: None,
-            uid_name: None,
-            gid: None,
-            gid_name: None,
-            checksum: Vec::new(),
-            symlink_target: None,
-            rdev: None,
-            xattrs: None,
-            acls: Some(FileListAcls {
-                access: AclWireEntry::Literal(RsyncAcl::empty()),
-                default: None,
-            }),
-        };
-        let version = Some(crate::delta_transport::RemoteFileVersion { size: 3, mtime: 7 });
-        let record = FallbackMetadata::for_policy(false, true, true, Some(&entry))
-            .expect("the access ACL asked for");
-        assert!(!record.is_incomplete());
-        let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(record);
-        let mode_of = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        let reset_old = |target: &Path| {
-            std::fs::write(target, b"old").expect("old target");
-            std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o644))
-                .expect("chmod the old target");
-        };
-        let dir = tempfile::tempdir().expect("tempdir");
-        let target = dir.path().join("file.bin");
-
-        reset_old(&target);
-        let stage = ClassicFallbackStage::open_owed(&owed, &target).expect("a stage");
-        std::fs::write(stage.path(), b"new").expect("classic writes the stage");
-        assert_eq!(stage.commit(version), Ok(Vec::new()));
-        assert_eq!(std::fs::read(&target).unwrap(), b"new");
-        assert_eq!(mode_of(&target), 0o600, "the remote ACL came with the file");
-
-        reset_old(&target);
-        let stage = ClassicFallbackStage::open_owed(&owed, &target).expect("a stage");
-        let folder = stage.path().parent().unwrap().to_path_buf();
-        std::fs::write(stage.path(), b"new").expect("classic writes the stage");
-        let err = crate::aerorsync::acl_fs::with_forced_enotsup(|| stage.commit(version))
-            .expect_err("a refused ACL publishes nothing");
-        assert!(err.contains("restore access ACL"), "{err}");
-        assert_eq!(std::fs::read(&target).unwrap(), b"old");
-        assert_eq!(mode_of(&target), 0o644, "the old target keeps its mode");
-        assert!(!folder.exists());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let policy_only: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(
+            FallbackMetadata::for_policy(true, false, false, None).expect("xattrs asked for"),
+        );
+        assert!(!policy_only.can_bind());
+        assert_eq!(
+            policy_only
+                .bind("/remote/file.bin", Path::new("/nowhere"))
+                .await,
+            Err(crate::delta_transport::NO_BINDING_SESSION.to_string())
+        );
     }
 
     /// A batch login's outcome, and a probe's answer, as the test transports

@@ -10046,8 +10046,13 @@ fn scan_local_tree_with_progress(
         .max_depth(depth)
         .into_iter()
         // An excluded directory is not descended into: its subtree is excluded.
+        // Neither is a download's private stage folder (a delta fallback, a
+        // Proton or MEGA bulk): what it holds is not content yet.
         .filter_entry(|e| {
-            e.depth() == 0 || !excludes.is_excluded(&sync_relative_path(e.path(), root))
+            e.depth() == 0
+                || !(ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
+                    e.file_name(),
+                ) || excludes.is_excluded(&sync_relative_path(e.path(), root)))
         })
     {
         let walk_entry = match result {
@@ -11563,11 +11568,11 @@ async fn download_transfer_on(
 
 /// [`download_transfer_on`] for a file that owes the remote metadata a
 /// delta download would have kept (xattrs, ACL). The classic download
-/// writes a private stage next to `local_path`; the commit sets the metadata
-/// on that file against the remote file as it is after the download, and
-/// only then renames it over `local_path`. A refusal discards the stage and
-/// keeps the old local file. `Ok` carries the published file's sync state
-/// and the warnings of a soft loss.
+/// writes a private stage next to `local_path`; the commit binds the metadata
+/// to that file in a fresh native session, and only then renames it over
+/// `local_path`. A refusal discards the stage and keeps the old local file.
+/// `Ok` carries the published file's sync state and the warnings of a soft
+/// loss.
 #[cfg(feature = "aerorsync")]
 #[allow(clippy::too_many_arguments)]
 async fn download_staged_on(
@@ -11599,10 +11604,9 @@ async fn download_staged_on(
         max_transfer_limit,
     )
     .await?;
-    let remote_now =
-        ftp_client_gui_lib::delta_sync_rsync::remote_file_version(provider, &remote_path).await;
     let warnings = stage
-        .commit(remote_now)
+        .commit(&remote_path)
+        .await
         .map_err(TransferOnError::about_the_file)?;
     Ok((sync_local_state(&local_path), warnings))
 }
@@ -37010,14 +37014,7 @@ async fn cmd_get(
                 read_time.as_deref().or(remote_modified.as_deref()),
             );
             let committed = match stage {
-                Some(stage) => {
-                    let remote_now = ftp_client_gui_lib::delta_sync_rsync::remote_file_version(
-                        &mut *provider,
-                        remote,
-                    )
-                    .await;
-                    stage.commit(remote_now)
-                }
+                Some(stage) => stage.commit(remote).await,
                 None => Ok(Vec::new()),
             };
             match committed {
@@ -39598,9 +39595,18 @@ async fn cmd_put_recursive(
         .map(|d| d as usize)
         .unwrap_or(MAX_SCAN_DEPTH_PUT);
     let files_from_set = load_files_from(cli);
+    // A download's private stage folder is not uploaded: what it holds is not
+    // content yet.
     let walker = walkdir::WalkDir::new(local_dir)
         .follow_links(false)
-        .max_depth(scan_depth);
+        .max_depth(scan_depth)
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
+                    e.file_name(),
+                )
+        });
     let mut files: Vec<(String, String, u64)> = Vec::new(); // (local, remote, size)
     let mut dirs: Vec<String> = Vec::new();
 
@@ -56885,7 +56891,10 @@ async fn cmd_sync_local_to_local(
         .max_depth(scan_depth)
         .into_iter()
         .filter_entry(|e| {
-            e.depth() == 0 || !exclude_matchers.is_excluded(&sync_relative_path(e.path(), local))
+            e.depth() == 0
+                || !(ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
+                    e.file_name(),
+                ) || exclude_matchers.is_excluded(&sync_relative_path(e.path(), local)))
         });
 
     let mut stats = SyncCycleStats::default();
@@ -57196,10 +57205,15 @@ struct SyncLocalFilter<'a> {
 impl SyncLocalFilter<'_> {
     /// Whether the local file at `relative` (forward slashes, no leading
     /// slash) takes part in the sync. A walk bounded at `max_depth` yields
-    /// files at most that many components deep; the depth check repeats that
-    /// bound for paths that do not come from a walk.
+    /// files at most that many components deep, and none inside a download's
+    /// private stage folder; the checks repeat those bounds for paths that do
+    /// not come from a walk.
     fn keeps(&self, relative: &str) -> bool {
-        relative.split('/').count() <= self.max_depth && !self.exclude.is_excluded(relative)
+        relative.split('/').count() <= self.max_depth
+            && !relative
+                .split('/')
+                .any(ftp_client_gui_lib::providers::atomic_write::is_download_staging_dir_name)
+            && !self.exclude.is_excluded(relative)
     }
 }
 
@@ -57239,9 +57253,11 @@ fn scan_sync_local(local: &str, filter: &SyncLocalFilter) -> SyncScan {
         .into_iter()
         .filter_entry(|e| {
             e.depth() == 0
-                || !filter
+                || !(ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
+                    e.file_name(),
+                ) || filter
                     .exclude
-                    .is_excluded(&sync_relative_path(e.path(), local))
+                    .is_excluded(&sync_relative_path(e.path(), local)))
         });
     for entry in walker {
         if scan.entries.len() + scan.boundaries.links.len() + scan.boundaries.unseen.len()
@@ -68588,7 +68604,12 @@ async fn cmd_crypt_put(
                     continue;
                 }
                 let name = ent.file_name().to_string_lossy().to_string();
-                if name.is_empty() {
+                // A download's private stage folder is not content yet.
+                if name.is_empty()
+                    || ftp_client_gui_lib::providers::atomic_write::is_download_staging_dir_name(
+                        &name,
+                    )
+                {
                     continue;
                 }
                 if entries_seen >= MAX_SCAN_ENTRIES {
@@ -100304,6 +100325,52 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
     }
 
+    /// Codex L2 3536: `put -r` uploads no file from a download's private
+    /// stage folder, at any depth, and creates no remote folder for it.
+    #[test]
+    fn put_recursive_skips_a_download_stage_folder() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let local = dir.path().join("up");
+        let stage = local.join(".aeroftp-fallback-dl-Ab12");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        std::fs::write(local.join("file.bin"), b"published").unwrap();
+        std::fs::write(stage.join("file.bin"), b"staged").unwrap();
+        std::fs::write(stage.join("nested").join("deep.bin"), b"staged").unwrap();
+        let cli = Cli {
+            quiet: true,
+            parallel: 1,
+            ..test_cli()
+        };
+        let state = WorkerFake::state();
+        let local = local.to_string_lossy().into_owned();
+        let code = run_on_fake(&state, || async {
+            cmd_put_recursive(
+                "memory://",
+                &local,
+                Some("/root"),
+                false,
+                &cli,
+                OutputFormat::Text,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        });
+        let st = state.lock().unwrap();
+        assert_eq!(code, 0, "{:?}", st.served);
+        assert_eq!(
+            st.files,
+            HashMap::from([("/root/file.bin".to_string(), b"published".to_vec())])
+        );
+        assert!(
+            !st.mkdirs
+                .iter()
+                .any(|(_, path, _)| path.contains(".aeroftp-")),
+            "{:?}",
+            st.mkdirs
+        );
+    }
+
     /// `put -r` to a provider without a transfer pool (Internxt, MEGA, Filen
     /// and the other single-session APIs) closed its scan connection and
     /// dialled once per file: 60 files to Internxt were 60 logins. With one
@@ -107933,6 +108000,57 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         assert!(entries.is_empty());
         assert!(!completeness.is_complete());
         assert_eq!(boundaries.unbounded, Some("invalid_exclude"));
+    }
+
+    /// Codex L2 3536: a download's private stage folder holds files that are
+    /// not content yet (a classic fallback in flight, or one a crash left
+    /// behind). With no exclude configured, the sync scan, the reconcile scan
+    /// and the watch filter leave every file under it out, at any depth, and
+    /// keep its sibling.
+    #[test]
+    fn a_download_stage_folder_never_enters_a_local_scan() {
+        let dir = tempfile::tempdir().expect("scratch directory");
+        std::fs::create_dir_all(dir.path().join("sub")).expect("sub");
+        std::fs::write(dir.path().join("sub").join("file.bin"), b"published").expect("file");
+        let mut staged = Vec::new();
+        for stage in [".aeroftp-fallback-dl-Ab12", ".aeroftp-proton-bulk-Cd34"] {
+            let folder = dir.path().join("sub").join(stage);
+            std::fs::create_dir_all(folder.join("nested")).expect("stage folder");
+            for relative in ["file.bin", "nested/deep.bin"] {
+                std::fs::write(folder.join(relative), b"staged").expect("staged file");
+                staged.push(folder.join(relative));
+            }
+        }
+        let root = dir.path().to_str().expect("utf-8 root");
+        let exclude = SyncExcludes::default();
+        let filter = SyncLocalFilter {
+            max_depth: 100,
+            exclude: &exclude,
+        };
+
+        let scan = scan_sync_local(root, &filter);
+        let synced: Vec<&str> = scan.entries.iter().map(|(p, _, _)| p.as_str()).collect();
+        assert_eq!(synced, vec!["sub/file.bin"], "sync scan");
+        assert!(scan.completeness.is_complete());
+
+        let (entries, completeness, _) = scan_local_tree_with_progress(
+            root,
+            &ftp_client_gui_lib::sync_core::ScanOptions::default(),
+            &None,
+        );
+        assert!(completeness.is_complete());
+        assert!(
+            entries.iter().any(|e| e.rel_path == "sub/file.bin")
+                && !entries.iter().any(|e| e.rel_path.contains(".aeroftp-")),
+            "reconcile scan: {:?}",
+            entries.iter().map(|e| &e.rel_path).collect::<Vec<_>>()
+        );
+
+        assert!(filter.keeps("sub/file.bin"));
+        assert!(!filter.keeps("sub/.aeroftp-fallback-dl-Ab12/file.bin"));
+        let cycle =
+            incremental_local_scan(dir.path(), &staged, &WatchLocalSnapshot::default(), &filter);
+        assert!(cycle.entries.is_empty(), "watch cycle: {:?}", cycle.entries);
     }
 
     /// `reconcile` walks the local tree with `scan_local_tree_with_progress`.

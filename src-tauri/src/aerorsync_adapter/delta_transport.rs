@@ -21,15 +21,13 @@ use std::path::Path;
 use async_trait::async_trait;
 
 use crate::aerorsync::delta_transport_impl::{
-    AerorsyncBatch, AerorsyncDeltaTransport, FallbackMetadata, RemoteVersion,
-    AERORSYNC_TRANSPORT_NAME,
+    AerorsyncBatch, AerorsyncDeltaTransport, FallbackMetadata, AERORSYNC_TRANSPORT_NAME,
 };
 use crate::aerorsync_adapter::errors::{
     probe_error_to_rsync, probe_to_capability, report_to_rsync_stats, to_rsync_error,
 };
 use crate::delta_transport::{
     BatchStats, ClassicFallbackMetadata, DeltaBatch, DeltaTransport, ObservedDownload,
-    RemoteFileVersion,
 };
 use crate::rsync_over_ssh::{RsyncCapability, RsyncError, RsyncStats};
 
@@ -226,28 +224,26 @@ fn owed_metadata(owed: FallbackMetadata) -> std::sync::Arc<dyn ClassicFallbackMe
     std::sync::Arc::new(owed)
 }
 
+#[async_trait]
 impl ClassicFallbackMetadata for FallbackMetadata {
-    fn is_incomplete(&self) -> bool {
-        FallbackMetadata::is_incomplete(self)
+    fn kept(&self) -> &'static str {
+        FallbackMetadata::kept(self)
+    }
+
+    fn can_bind(&self) -> bool {
+        FallbackMetadata::can_bind(self)
     }
 
     fn fail_on_metadata_loss(&self) -> bool {
         FallbackMetadata::fail_on_metadata_loss(self)
     }
 
-    fn restore_onto(
-        &self,
-        staged: &Path,
-        remote_now: Option<RemoteFileVersion>,
-    ) -> Result<Vec<String>, String> {
-        FallbackMetadata::restore_onto(
-            self,
-            staged,
-            remote_now.map(|v| RemoteVersion {
-                size: v.size,
-                mtime: v.mtime,
-            }),
-        )
+    async fn bind(&self, remote_path: &str, staged: &Path) -> Result<Vec<String>, String> {
+        match FallbackMetadata::bind(self, remote_path, staged).await {
+            Some(Ok(report)) => Ok(report.warnings),
+            Some(Err(e)) => Err(to_rsync_error(e).to_string()),
+            None => Err(crate::delta_transport::NO_BINDING_SESSION.to_string()),
+        }
     }
 }
 

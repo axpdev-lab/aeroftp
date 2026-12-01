@@ -250,24 +250,6 @@ mod sys {
         }
     }
 
-    /// `setxattr` on an open file, for a caller that holds the object it
-    /// means and must not resolve a path again.
-    pub unsafe fn fsetxattr(
-        fd: i32,
-        name: *const c_char,
-        value: *const c_void,
-        size: usize,
-    ) -> i32 {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        {
-            libc::fsetxattr(fd, name, value, size, 0, 0)
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        {
-            libc::fsetxattr(fd, name, value, size, 0)
-        }
-    }
-
     // `removexattr` used to live here, for the sole purpose of cleaning up
     // after the write-based capability probe. R5 replaced that probe with a
     // read-only `listxattr`, so nothing writes an attribute it then has to
@@ -378,45 +360,9 @@ pub fn apply_xattrs(
     }
 }
 
-/// [`apply_xattrs`] on an open file: every pair lands on the object `fd`
-/// refers to, whatever `path` names by the time it is written. `path` names
-/// that object in messages and locates its filesystem for the support
-/// probe. Same sanitising, same outcomes.
-#[cfg(unix)]
-pub fn apply_xattrs_fd(
-    fd: std::os::unix::io::RawFd,
-    path: &Path,
-    pairs: &[XattrPair],
-    fail_on_metadata_loss: bool,
-) -> XattrApplyOutcome {
-    let sanitized = match sanitize_xattrs_for_apply(pairs) {
-        Ok(v) => v,
-        Err(e) => {
-            return XattrApplyOutcome::Failed {
-                message: e.to_string(),
-            };
-        }
-    };
-    if sanitized.is_empty() {
-        return XattrApplyOutcome::Applied { count: 0 };
-    }
-    apply_xattrs_to(path, Some(fd), &sanitized, fail_on_metadata_loss)
-}
-
 #[cfg(unix)]
 fn apply_xattrs_unix(
     path: &Path,
-    pairs: &[(String, Vec<u8>)],
-    fail_on_metadata_loss: bool,
-) -> XattrApplyOutcome {
-    apply_xattrs_to(path, None, pairs, fail_on_metadata_loss)
-}
-
-/// Write `pairs` on `path`, or on `fd` when the caller holds the file open.
-#[cfg(unix)]
-fn apply_xattrs_to(
-    path: &Path,
-    fd: Option<std::os::unix::io::RawFd>,
     pairs: &[(String, Vec<u8>)],
     fail_on_metadata_loss: bool,
 ) -> XattrApplyOutcome {
@@ -458,23 +404,13 @@ fn apply_xattrs_to(
                 message: format!("xattr apply: name contains interior NUL: {name:?}"),
             };
         };
-        // SAFETY: the name and path are NUL-terminated CStrings and the
-        // value pointer is valid for `value.len()` bytes during the call.
         let rc = unsafe {
-            match fd {
-                Some(fd) => sys::fsetxattr(
-                    fd,
-                    c_name.as_ptr(),
-                    value.as_ptr() as *const libc::c_void,
-                    value.len(),
-                ),
-                None => sys::setxattr(
-                    c_path.as_ptr(),
-                    c_name.as_ptr(),
-                    value.as_ptr() as *const libc::c_void,
-                    value.len(),
-                ),
-            }
+            sys::setxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                value.as_ptr() as *const libc::c_void,
+                value.len(),
+            )
         };
         if rc != 0 {
             let err = std::io::Error::last_os_error();

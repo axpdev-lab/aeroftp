@@ -5613,11 +5613,11 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
     }
 
     // A fallen-back delta download that owes the file its remote metadata
-    // writes through a private stage next to the target: the metadata is
-    // restored on the staged file and only then is it published, so a
-    // refusal keeps the old file (Codex L2 3532). Everything below writes
-    // `local_path`, which is the stage while one is open; `published_path`
-    // is the file the user asked for.
+    // writes through a private stage next to the target: a fresh native
+    // session binds the metadata to the staged file and only then is it
+    // published, so a refusal keeps the old file (Codex L2 3532, 3536).
+    // Everything below writes `local_path`, which is the stage while one is
+    // open; `published_path` is the file the user asked for.
     let published_path = local_path.clone();
     let fallback_stage = match crate::delta_sync_rsync::ClassicFallbackStage::open(
         delta_owed_metadata.as_ref(),
@@ -5944,14 +5944,7 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
             }
             crate::preserve_remote_mtime(&local_path, modified.as_deref());
             let committed = match fallback_stage {
-                Some(stage) => {
-                    let remote_now = crate::delta_sync_rsync::remote_file_version(
-                        provider.as_mut(),
-                        &remote_path,
-                    )
-                    .await;
-                    stage.commit(remote_now)
-                }
+                Some(stage) => stage.commit(&remote_path).await,
                 None => Ok(Vec::new()),
             };
             match committed {
@@ -7736,6 +7729,10 @@ async fn provider_upload_folder_inner(
         while let Ok(Some(entry)) = read_dir.next_entry().await {
             let local_entry_path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
+            // A download's private stage folder is not content yet.
+            if crate::providers::atomic_write::is_download_staging_dir_name(&name) {
+                continue;
+            }
             let remote_entry_path =
                 format!("{}/{}", current_remote_dir.trim_end_matches('/'), name);
             let file_type = match entry.file_type().await {

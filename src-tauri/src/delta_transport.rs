@@ -49,15 +49,6 @@ use std::path::Path;
 /// pinned by `delta_transport::tests::aerorsync_delta_progress_sink_is_the_crate_progress_sink`.
 pub type DeltaProgressSink = Box<dyn FnMut(u64, u64) + Send>;
 
-/// The version of a remote file: its size and modification time in
-/// seconds. [`ClassicFallbackMetadata::restore_onto`] compares the version
-/// the delta session saw with the one the classic download read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RemoteFileVersion {
-    pub size: u64,
-    pub mtime: i64,
-}
-
 /// Metadata a classic download owes the file it writes after a delta
 /// download gave up before commit.
 ///
@@ -67,31 +58,39 @@ pub struct RemoteFileVersion {
 /// back with its failure ([`DeltaTransport::download_observed`]), or before
 /// any session when the delta path could not start
 /// ([`DeltaTransport::download_metadata_policy`]). The caller stages the
-/// classic download privately, restores the metadata on the staged file,
-/// and only then publishes it over the target
+/// classic download privately, binds the metadata to the staged file
+/// ([`Self::bind`]), and only then publishes it over the target
 /// (`delta_sync_rsync::ClassicFallbackStage`), so the result does not depend
 /// on which path finished the transfer and a refusal keeps the old target.
+///
+/// No metadata value the failed session read is applied: a change to an ACL
+/// or an xattr leaves the size, the mtime and the bytes of the remote file
+/// as they were, so nothing could tell such a value was stale by the time
+/// the classic download finished.
+#[async_trait]
 pub trait ClassicFallbackMetadata: Send + Sync + std::fmt::Debug {
-    /// Whether some metadata the session was asked to keep is not known
-    /// (the native session gave up before it learned it, for example
-    /// before the remote file entry or a long xattr value arrived).
-    fn is_incomplete(&self) -> bool;
+    /// The metadata the transport keeps, as a message names it.
+    fn kept(&self) -> &'static str;
+
+    /// Whether a native session ran for the file, so [`Self::bind`] can run
+    /// a fresh one. Without it a classic download loses the metadata.
+    fn can_bind(&self) -> bool;
 
     /// Whether losing metadata must fail the transfer instead of warning.
     fn fail_on_metadata_loss(&self) -> bool;
 
-    /// Apply the remote metadata to `staged`, the file the classic download
-    /// produced and has not published yet. `remote_now` is the remote file
-    /// as read after the classic download (`None` when it could not be
-    /// read); metadata of another version is not applied. `Ok` carries the
-    /// warnings of a soft loss; `Err` a refusal, or a loss under
-    /// `fail_on_metadata_loss`, and then `staged` must not be published.
-    fn restore_onto(
-        &self,
-        staged: &Path,
-        remote_now: Option<RemoteFileVersion>,
-    ) -> Result<Vec<String>, String>;
+    /// Bind the remote metadata to `staged`, the file the classic download
+    /// produced and has not published yet: a fresh native session reads the
+    /// remote file at `remote_path` again and, with `staged` as the basis,
+    /// replaces it atomically by the content, extended attributes and access
+    /// ACL of that one session. `Ok` carries the session's warnings. On
+    /// `Err` (no session can bind, or the session failed) `staged` holds a
+    /// complete file without the metadata.
+    async fn bind(&self, remote_path: &str, staged: &Path) -> Result<Vec<String>, String>;
 }
+
+/// Why a [`ClassicFallbackMetadata`] that cannot bind loses the metadata.
+pub const NO_BINDING_SESSION: &str = "no native session ran for the file";
 
 /// What [`DeltaTransport::download_observed`] returns: the outcome, plus on
 /// failure the metadata a classic download that takes over owes the file.

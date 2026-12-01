@@ -24,7 +24,7 @@
 # facade is designed, every legitimate change would redden the lane and the file
 # would be updated without anyone reading the diff, which is worse than no gate.
 #
-# Items: 2762. Emitted from module state at 327159e8, then updated by hand
+# Items: 2745. Emitted from module state at 327159e8, then updated by hand
 # for the MRSYNC01 fixes (not regenerated).
 #
 pub mod aerorsync
@@ -212,6 +212,8 @@ pub fn aerorsync::aerorsync::delta_transport_impl::AerorsyncDeltaTransport::with
 pub fn aerorsync::aerorsync::delta_transport_impl::AerorsyncDeltaTransport::with_xattrs(self, bool) -> Self
 impl aerorsync::aerorsync::delta_transport_impl::AerorsyncDeltaTransport
 pub fn aerorsync::aerorsync::delta_transport_impl::AerorsyncDeltaTransport::ssh_config(&self) -> &aerorsync::aerorsync::ssh_transport::SshTransportConfig
+impl core::clone::Clone for aerorsync::aerorsync::delta_transport_impl::AerorsyncDeltaTransport
+pub fn aerorsync::aerorsync::delta_transport_impl::AerorsyncDeltaTransport::clone(&self) -> aerorsync::aerorsync::delta_transport_impl::AerorsyncDeltaTransport
 impl core::marker::Freeze for aerorsync::aerorsync::delta_transport_impl::AerorsyncDeltaTransport
 impl core::marker::Send for aerorsync::aerorsync::delta_transport_impl::AerorsyncDeltaTransport
 impl core::marker::Sync for aerorsync::aerorsync::delta_transport_impl::AerorsyncDeltaTransport
@@ -221,9 +223,10 @@ impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::delta_tra
 impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::delta_transport_impl::AerorsyncDeltaTransport
 pub struct aerorsync::aerorsync::delta_transport_impl::FallbackMetadata
 impl aerorsync::aerorsync::delta_transport_impl::FallbackMetadata
+pub async fn aerorsync::aerorsync::delta_transport_impl::FallbackMetadata::bind(&self, &str, &std::path::Path) -> core::option::Option<core::result::Result<aerorsync::aerorsync::types::TransferReport, aerorsync::aerorsync::types::TransferError>>
+pub fn aerorsync::aerorsync::delta_transport_impl::FallbackMetadata::can_bind(&self) -> bool
 pub fn aerorsync::aerorsync::delta_transport_impl::FallbackMetadata::fail_on_metadata_loss(&self) -> bool
-pub fn aerorsync::aerorsync::delta_transport_impl::FallbackMetadata::is_incomplete(&self) -> bool
-pub fn aerorsync::aerorsync::delta_transport_impl::FallbackMetadata::restore_onto(&self, &std::path::Path, core::option::Option<aerorsync::aerorsync::delta_transport_impl::RemoteVersion>) -> core::result::Result<alloc::vec::Vec<alloc::string::String>, alloc::string::String>
+pub fn aerorsync::aerorsync::delta_transport_impl::FallbackMetadata::kept(&self) -> &'static str
 impl core::clone::Clone for aerorsync::aerorsync::delta_transport_impl::FallbackMetadata
 pub fn aerorsync::aerorsync::delta_transport_impl::FallbackMetadata::clone(&self) -> aerorsync::aerorsync::delta_transport_impl::FallbackMetadata
 impl core::fmt::Debug for aerorsync::aerorsync::delta_transport_impl::FallbackMetadata
@@ -235,25 +238,6 @@ impl core::marker::Unpin for aerorsync::aerorsync::delta_transport_impl::Fallbac
 impl core::marker::UnsafeUnpin for aerorsync::aerorsync::delta_transport_impl::FallbackMetadata
 impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::delta_transport_impl::FallbackMetadata
 impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::delta_transport_impl::FallbackMetadata
-pub struct aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-pub aerorsync::aerorsync::delta_transport_impl::RemoteVersion::mtime: i64
-pub aerorsync::aerorsync::delta_transport_impl::RemoteVersion::size: u64
-impl core::clone::Clone for aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-pub fn aerorsync::aerorsync::delta_transport_impl::RemoteVersion::clone(&self) -> aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-impl core::cmp::Eq for aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-impl core::cmp::PartialEq for aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-pub fn aerorsync::aerorsync::delta_transport_impl::RemoteVersion::eq(&self, &aerorsync::aerorsync::delta_transport_impl::RemoteVersion) -> bool
-impl core::fmt::Debug for aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-pub fn aerorsync::aerorsync::delta_transport_impl::RemoteVersion::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-impl core::marker::StructuralPartialEq for aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-impl core::marker::Freeze for aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-impl core::marker::Send for aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-impl core::marker::Sync for aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-impl core::marker::Unpin for aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-impl core::marker::UnsafeUnpin for aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::delta_transport_impl::RemoteVersion
-impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::delta_transport_impl::RemoteVersion
 pub mod aerorsync::aerorsync::engine_adapter
 pub enum aerorsync::aerorsync::engine_adapter::BlockStrongAlgo
 pub aerorsync::aerorsync::engine_adapter::BlockStrongAlgo::Md4
@@ -2784,7 +2768,6 @@ pub const aerorsync::aerorsync::xattr_fs::MAX_XATTR_PAIRS: usize
 pub const aerorsync::aerorsync::xattr_fs::MAX_XATTR_TOTAL_BYTES: usize
 pub const aerorsync::aerorsync::xattr_fs::USER_XATTR_PREFIX: &str
 pub fn aerorsync::aerorsync::xattr_fs::apply_xattrs(&std::path::Path, &[aerorsync::aerorsync::real_wire::XattrPair], bool) -> aerorsync::aerorsync::xattr_fs::XattrApplyOutcome
-pub fn aerorsync::aerorsync::xattr_fs::apply_xattrs_fd(std::os::fd::raw::RawFd, &std::path::Path, &[aerorsync::aerorsync::real_wire::XattrPair], bool) -> aerorsync::aerorsync::xattr_fs::XattrApplyOutcome
 pub fn aerorsync::aerorsync::xattr_fs::fs_supports_xattrs(&std::path::Path) -> bool
 pub fn aerorsync::aerorsync::xattr_fs::read_user_xattrs(&std::path::Path) -> core::option::Option<alloc::vec::Vec<aerorsync::aerorsync::real_wire::XattrPair>>
 pub fn aerorsync::aerorsync::xattr_fs::sanitize_xattrs_for_apply(&[aerorsync::aerorsync::real_wire::XattrPair]) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, alloc::vec::Vec<u8>)>, aerorsync::aerorsync::xattr_fs::XattrSanitizeError>

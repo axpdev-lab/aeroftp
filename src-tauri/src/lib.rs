@@ -6517,6 +6517,10 @@ async fn prepare_ftp_upload_entries<R: tauri::Runtime>(
         while let Ok(Some(entry)) = read_dir.next_entry().await {
             let local_path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
+            // A download's private stage folder is not content yet.
+            if crate::providers::atomic_write::is_download_staging_dir_name(&name) {
+                continue;
+            }
             let remote_path = format!("{}/{}", current_remote_dir, name);
 
             let file_type = match entry.file_type().await {
@@ -18924,8 +18928,11 @@ pub async fn get_local_files_recursive_checked(
                 .map(|p| crate::sync::normalize_relative_key(&p.to_string_lossy()))
                 .unwrap_or_else(|_| name.clone());
 
-            // Skip excluded paths
-            if excludes.is_excluded(&relative_path) {
+            // Skip excluded paths, and a download's private stage folder with
+            // what it holds: it is not content yet.
+            if excludes.is_excluded(&relative_path)
+                || crate::providers::atomic_write::is_download_staging_dir_name(&name)
+            {
                 continue;
             }
 
@@ -33723,6 +33730,27 @@ mod scan_completeness_gate_tests {
         get_local_files_recursive_checked(root, root, &[], false, None, None, None)
             .await
             .expect("walk should not hard-error")
+    }
+
+    /// Codex L2 3536: the GUI compare scan, which plans uploads, leaves a
+    /// download's private stage folder out at any depth, with no exclude,
+    /// and stays complete.
+    #[tokio::test]
+    async fn the_compare_scan_skips_a_download_stage_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("sub").join(".aeroftp-fallback-dl-Ab12");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        std::fs::write(stage.join("file.bin"), b"staged").unwrap();
+        std::fs::write(stage.join("nested").join("deep.bin"), b"staged").unwrap();
+        std::fs::write(dir.path().join("sub").join("file.bin"), b"published").unwrap();
+        let (files, completeness) = scan(dir.path().to_str().unwrap()).await;
+        assert!(completeness.is_complete());
+        assert!(files.contains_key("sub/file.bin"), "{:?}", files.keys());
+        assert!(
+            files.keys().all(|key| !key.contains(".aeroftp-")),
+            "{:?}",
+            files.keys()
+        );
     }
 
     #[cfg(unix)]

@@ -2742,10 +2742,10 @@ pub(crate) async fn perform_download(
     }
 
     authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
-    // A delta download that fell back after its session started may owe the
-    // classic download the remote xattrs and ACL. The single-shot attempt's
-    // record replaces the batch's unless it knows less (both describe the
-    // same remote file).
+    // A delta download that fell back may owe the classic download the remote
+    // xattrs and ACL. The single-shot attempt's record replaces the batch's
+    // unless it cannot bind them and the batch's can (both carry the same
+    // policy).
     let mut owed_metadata = None;
     // P3-T01 W4.2: same batch-first routing as perform_upload, direction=Download.
     if matches!(transfer.requested_policy, DeltaPolicy::Delta) {
@@ -2839,11 +2839,11 @@ pub(crate) async fn perform_download(
             }
             Some(result) => {
                 if let Some(owed) = result.fallback_metadata.clone() {
-                    let knows_less = owed.is_incomplete()
+                    let binds_less = !owed.can_bind()
                         && owed_metadata
                             .as_ref()
-                            .is_some_and(|earlier| !earlier.is_incomplete());
-                    if !knows_less {
+                            .is_some_and(|earlier| earlier.can_bind());
+                    if !binds_less {
                         owed_metadata = Some(owed);
                     }
                 }
@@ -2874,9 +2874,7 @@ pub(crate) async fn perform_download(
                         Ok(()) => {
                             authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
                             if let Some(stage) = stage {
-                                if let Err(error) =
-                                    commit_sync_stage(provider.as_mut(), stage, &remote_path).await
-                                {
+                                if let Err(error) = commit_sync_stage(stage, &remote_path).await {
                                     return FileOutcome::Failed { error };
                                 }
                             }
@@ -2927,8 +2925,7 @@ pub(crate) async fn perform_download(
         Ok(()) => {
             authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
             if let Some(stage) = stage {
-                if let Err(error) = commit_sync_stage(provider.as_mut(), stage, &remote_path).await
-                {
+                if let Err(error) = commit_sync_stage(stage, &remote_path).await {
                     return FileOutcome::Failed { error };
                 }
             }
@@ -2978,18 +2975,17 @@ fn stage_write_path(
     )
 }
 
-/// Restore the owed metadata on the staged download, against the remote
-/// file as it is after the download, then publish it over the local file.
-/// A soft loss is logged; a refusal fails the file and keeps the old local
-/// file, as the native commit would have.
+/// Bind the owed metadata to the staged download in a fresh native session,
+/// then publish it over the local file. A soft loss is logged; a refusal
+/// fails the file and keeps the old local file, as the native commit would
+/// have.
 async fn commit_sync_stage(
-    provider: &mut dyn StorageProvider,
     stage: crate::delta_sync_rsync::ClassicFallbackStage,
     remote_path: &str,
 ) -> Result<(), String> {
-    let remote_now = crate::delta_sync_rsync::remote_file_version(provider, remote_path).await;
     let warnings = stage
-        .commit(remote_now)
+        .commit(remote_path)
+        .await
         .map_err(|e| operation_failure("download", &e))?;
     for warning in warnings {
         tracing::warn!("sync.delta: {warning} (remote={remote_path})");
