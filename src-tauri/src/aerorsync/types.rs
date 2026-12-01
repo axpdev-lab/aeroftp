@@ -114,7 +114,13 @@ pub struct SessionStats {
     pub files_skipped: u64,
     pub bytes_sent: u64,
     pub bytes_received: u64,
+    /// File bytes the delta carried as literal data, counted as plaintext
+    /// whatever the wire compression (rsync's `literal_data`).
     pub literal_bytes: u64,
+    /// File bytes reused from the basis, each matched block at its own
+    /// length, a partial last block included (rsync's `matched_data`).
+    /// With `literal_bytes` it adds up to the size of the file the delta
+    /// rebuilt.
     pub matched_bytes: u64,
     /// Number of baseline blocks reused by decoded or emitted CopyRun
     /// operations during this session.

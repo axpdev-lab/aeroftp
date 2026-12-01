@@ -773,12 +773,14 @@ fn non_empty_literal(chunk: &[u8]) -> Option<EngineDeltaOp> {
 /// Hand every engine op [`DeltaReceiveDecoder`] can produce right now
 /// to `apply_delta_streaming`, in slices of at most
 /// [`RECEIVE_APPLY_BATCH_BYTES`] literal bytes or
-/// [`RECEIVE_APPLY_BATCH_OPS`] ops.
+/// [`RECEIVE_APPLY_BATCH_OPS`] ops. Every literal byte handed over is
+/// added to `literal_bytes`, as plaintext.
 async fn apply_decoded_ops(
     literals: &mut DeltaReceiveDecoder,
     baseline: &mut dyn BaselineSource,
     writer: &mut HashingAsyncWriter<'_>,
     block_size: usize,
+    literal_bytes: &mut u64,
 ) -> Result<(), AerorsyncError> {
     let mut batch: Vec<EngineDeltaOp> = Vec::new();
     let mut batch_literal_bytes = 0usize;
@@ -805,6 +807,7 @@ async fn apply_decoded_ops(
         match next {
             Some(op) => {
                 batch_literal_bytes += incoming;
+                *literal_bytes = literal_bytes.saturating_add(incoming as u64);
                 batch.push(op);
             }
             None => return Ok(()),
@@ -860,10 +863,12 @@ impl AsyncWrite for VecAsyncWriter {
 /// END costs no second pass over the reconstructed file (MRSYNC01
 /// condition 4). Hashing happens in `poll_write` AFTER the inner sink
 /// reports how many bytes it took, so a partial write hashes exactly
-/// the accepted prefix.
+/// the accepted prefix. `written` counts that prefix too: the length of
+/// the reconstructed file.
 struct HashingAsyncWriter<'a> {
     inner: &'a mut (dyn AsyncWrite + Send + Unpin),
     hasher: FileChecksumHasher,
+    written: u64,
 }
 
 impl HashingAsyncWriter<'_> {
@@ -886,6 +891,7 @@ impl AsyncWrite for HashingAsyncWriter<'_> {
         match std::pin::Pin::new(&mut *this.inner).poll_write(cx, buf) {
             std::task::Poll::Ready(Ok(n)) => {
                 this.hasher.update(&buf[..n]);
+                this.written = this.written.saturating_add(n as u64);
                 std::task::Poll::Ready(Ok(n))
             }
             other => other,
@@ -3520,12 +3526,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             }
         }
 
+        // As rsync's sender counts them (`match.c:121`, `:433`): the plan
+        // covers the source with literal runs and matched blocks, a matched
+        // last block at its own length, so the matched share is what the
+        // literals leave.
         self.session_stats.copy_blocks = u64::from(plan.copy_blocks);
-        self.session_stats.matched_bytes = self
-            .session_stats
-            .copy_blocks
-            .saturating_mul(block_size as u64);
         self.session_stats.literal_bytes = plan.literal_bytes;
+        self.session_stats.matched_bytes =
+            (source_data.len() as u64).saturating_sub(plan.literal_bytes);
 
         // File-level trailers are unseeded even though per-block strong
         // digests use the negotiated checksum seed.
@@ -3850,10 +3858,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 "send_delta_phase_streaming: declared source_len {source_len} != bytes read {total_source_bytes}"
             )));
         }
-        self.session_stats.matched_bytes = self
-            .session_stats
-            .copy_blocks
-            .saturating_mul(block_size as u64);
+        // Same accounting as the bulk sender: the source is literal runs
+        // plus matched blocks, each at its own length.
+        self.session_stats.matched_bytes =
+            total_source_bytes.saturating_sub(self.session_stats.literal_bytes);
         let file_checksum = file_hasher.finish();
         payload.push(TOKEN_END_FLAG);
         payload.extend_from_slice(&file_checksum);
@@ -4053,8 +4061,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let mut hashing = HashingAsyncWriter {
             inner: writer,
             hasher: checksum_kind.streaming_hasher(),
+            written: 0,
         };
         let mut copy_blocks: u64 = 0;
+        let mut literal_bytes: u64 = 0;
         let phase_started = std::time::Instant::now();
         let mut wire_bytes = seed.len() as u64;
 
@@ -4073,8 +4083,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                             copy_blocks += u64::from(run_length);
                         }
                         literals.push(op)?;
-                        apply_decoded_ops(&mut literals, baseline, &mut hashing, block_size)
-                            .await?;
+                        apply_decoded_ops(
+                            &mut literals,
+                            baseline,
+                            &mut hashing,
+                            block_size,
+                            &mut literal_bytes,
+                        )
+                        .await?;
                     }
                     Ok(None) => {
                         finished = true;
@@ -4091,7 +4107,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 // Close the trailing literal run so its plaintext is
                 // applied before the checksum compare.
                 literals.finish();
-                apply_decoded_ops(&mut literals, baseline, &mut hashing, block_size).await?;
+                apply_decoded_ops(
+                    &mut literals,
+                    baseline,
+                    &mut hashing,
+                    block_size,
+                    &mut literal_bytes,
+                )
+                .await?;
                 break 'outer;
             }
             match self.next_data_frame(bridge).await {
@@ -4127,6 +4150,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let leftover = decoder.take_leftover();
         self.stash_post_delta_into_summary_seed(&leftover);
         self.received_file_checksum = Some(decoder.file_checksum().to_vec());
+        let reconstructed_len = hashing.written;
         let actual = hashing.into_digest();
         if actual.as_slice() != decoder.file_checksum() {
             // RemoteError, not InvalidFrame: the trailer is the SENDER's
@@ -4151,8 +4175,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 ),
             ));
         }
+        // Counted as rsync counts what it reconstructs
+        // (`receiver.c::receive_data`): every literal byte as plaintext
+        // (`:327`), and every matched block at its own length, the last
+        // one at the remainder (`:340-344`). The file is exactly those two
+        // parts, so the matched share is what the literals leave.
         self.session_stats.copy_blocks = copy_blocks;
-        self.session_stats.matched_bytes = copy_blocks.saturating_mul(block_size as u64);
+        self.session_stats.literal_bytes = literal_bytes;
+        self.session_stats.matched_bytes = reconstructed_len.saturating_sub(literal_bytes);
         tracing::debug!(
             "aerorsync delta receive: wire_bytes={} copy_blocks={} matched_bytes={} \
              phase_ms={}",
@@ -9991,6 +10021,13 @@ mod tests {
     /// Returns `(head_inbound, delta_bytes, expected_recon, expected_md5)`
     /// where `head_inbound` is everything before the delta frames.
     fn delta_split_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        delta_fixture_ending_with(b"BLK2")
+    }
+
+    /// [`delta_split_fixture`] whose second CopyRun copies `tail`, the
+    /// baseline's second block: shorter than 4 bytes, it is the partial
+    /// last block of a baseline that is not a whole number of blocks.
+    fn delta_fixture_ending_with(tail: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
         use crate::aerorsync::real_wire::{compress_zstd_literal_stream, encode_delta_stream};
 
         let lit_a: Vec<u8> = (0..120u32)
@@ -10006,7 +10043,7 @@ mod tests {
         let mut expected_recon = b"BLK1".to_vec();
         expected_recon.extend_from_slice(&lit_a);
         expected_recon.extend_from_slice(&lit_b);
-        expected_recon.extend_from_slice(b"BLK2");
+        expected_recon.extend_from_slice(tail);
         let expected_md5 = FileChecksumKind::Md5.digest(&expected_recon);
 
         let report = DeltaStreamReport {
@@ -10153,7 +10190,9 @@ mod tests {
 
     /// Condition 9 pin: `session_stats.copy_blocks`/`matched_bytes`
     /// keep the exact values the retired loop published (two
-    /// `CopyRun`s of length 1 over 4-byte blocks).
+    /// `CopyRun`s of length 1 over 4-byte blocks), and `literal_bytes`
+    /// counts the 200 literal bytes as plaintext, as rsync's
+    /// `literal_data` does (`receiver.c:327`), not their zstd size.
     #[tokio::test]
     async fn driver_download_delta_stats_match_retired_loop_values() {
         let (head, delta_bytes, _, _) = delta_split_fixture();
@@ -10181,6 +10220,45 @@ mod tests {
         assert_eq!(err.kind, AerorsyncErrorKind::UnsupportedVersion);
         assert_eq!(d.session_stats().copy_blocks, 2);
         assert_eq!(d.session_stats().matched_bytes, 2 * 4);
+        assert_eq!(d.session_stats().literal_bytes, 120 + 80);
+    }
+
+    /// A matched partial last block counts its own length, as rsync's
+    /// `matched_data` does (`receiver.c:340-344`, `match.c:121`): over
+    /// the baseline `BLK1BL` (4-byte blocks) the two CopyRuns reuse
+    /// 4 + 2 bytes, not two whole blocks.
+    #[tokio::test]
+    async fn driver_download_delta_counts_a_partial_last_block_at_its_length() {
+        let (head, delta_bytes, expected_recon, _) = delta_fixture_ending_with(b"BL");
+        let mut inbound = head;
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes));
+        let transport = mock_transport_with_raw_inbound(inbound);
+        let adapter = MockSigAdapter::with_fixed_signatures(
+            4,
+            vec![
+                make_engine_sig(0, 0xA0, 0x01, 4),
+                make_engine_sig(1, 0xA1, 0x02, 2),
+            ],
+        );
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+        let _ = d
+            .drive_download(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                b"BLK1BL",
+                &adapter,
+                &mut sink,
+            )
+            .await;
+        assert_eq!(d.reconstructed.as_deref(), Some(expected_recon.as_slice()));
+        let stats = d.session_stats();
+        assert_eq!(stats.copy_blocks, 2);
+        assert_eq!(stats.matched_bytes, 4 + 2);
+        assert_eq!(stats.literal_bytes, 120 + 80);
+        assert_eq!(
+            stats.matched_bytes + stats.literal_bytes,
+            expected_recon.len() as u64
+        );
     }
 
     /// Drive one download over `head` + `delta_frames` and return the
