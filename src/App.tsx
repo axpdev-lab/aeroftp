@@ -9082,6 +9082,13 @@ const App: React.FC = () => {
         notify.error(t('toast.missingFields'), t('toast.fillEndpointCreds'));
         return;
       }
+      // A blank (empty or whitespace-only) Swift endpoint is refused here too,
+      // matching the saved-profile path: otherwise the active session is parked
+      // and disconnected below before the connect fails on the blank host.
+      if (protocol === 'swift' && !effectiveParams.server?.trim()) {
+        notify.error(t('toast.missingFields'), t('toast.fillEndpointCreds'));
+        return;
+      }
       if (protocol === 's3' && !effectiveParams.options?.bucket) {
         notify.error(t('toast.missingFields'), t('toast.fillBucket'));
         return;

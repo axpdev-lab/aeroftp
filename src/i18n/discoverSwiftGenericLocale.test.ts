@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import en from './locales/en.json';
 import hy from './locales/hy.json';
+import ro from './locales/ro.json';
 import sw from './locales/sw.json';
 import tr from './locales/tr.json';
 
@@ -14,8 +15,8 @@ const val = (l: unknown): string => (l as Locale).translations.protocol.discover
 // hy must say self-hosted object storage (not productivity), sw must keep the
 // self-hosted qualifier, tr must use the complete "Kendi kendine barındırılan".
 describe('protocol.discoverSwiftGeneric corrections', () => {
-    it('all three locales carry the key, with the Keystone detail and no English copy', () => {
-        for (const l of [hy, sw, tr]) {
+    it('all reviewed locales carry the key, with the Keystone detail and no English copy', () => {
+        for (const l of [hy, ro, sw, tr]) {
             expect(val(l)).toBeTruthy();
             expect(val(l)).toContain('Keystone v2');
             expect(val(l)).not.toBe(val(en));
@@ -39,5 +40,10 @@ describe('protocol.discoverSwiftGeneric corrections', () => {
         expect(val(hy)).toContain(tokens[2]);
         expect(val(hy)).not.toContain(tokens[1]);
         expect(val(hy)).toContain(`${tokens[4]} ${tokens[5]}`);
+    });
+
+    it('ro uses the Romanian term for self-hosted, like its own discoverMinIO', () => {
+        expect(val(ro)).toContain('auto-găzduită');
+        expect(val(ro)).not.toContain('self-hosted');
     });
 });

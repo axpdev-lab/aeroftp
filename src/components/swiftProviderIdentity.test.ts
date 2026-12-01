@@ -142,4 +142,12 @@ describe('swift endpoint fallback safety', () => {
         // And the fallback helper never invents a host for a blank one.
         expect(swiftServerOrPresetDefault('   ', undefined)).not.toBe(BLOMP_AUTH_URL);
     });
+
+    it('the Quick Connect path rejects a blank Swift endpoint before any session teardown', () => {
+        // Same rule as the saved-profile path: a whitespace-only endpoint must
+        // fail the missing-fields check, before the active session is parked
+        // and provider_disconnect runs.
+        const app = source('App.tsx');
+        expect(app).toMatch(/if \(protocol === 'swift' && !effectiveParams\.server\?\.trim\(\)\)/);
+    });
 });
