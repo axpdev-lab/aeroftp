@@ -925,10 +925,10 @@ pub fn scan_local_tree_checked(
         };
         if walk_entry.depth() > 0
             && (excludes.is_excluded(&relative_of(walk_entry.path()))
-                || walk_entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(crate::providers::atomic_write::is_download_staging_dir_name))
+                || (walk_entry.file_type().is_dir()
+                    && crate::providers::atomic_write::is_download_staging_name(
+                        walk_entry.file_name(),
+                    )))
         {
             if walk_entry.file_type().is_dir() {
                 walk.skip_current_dir();
@@ -4621,6 +4621,24 @@ pub(crate) mod tests {
                 "the root stays a gap with no name (pool={pool})"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_walk_prunes_a_stage_with_a_non_utf8_suffix() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let stage = root
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b".aeroftp-fallback-dl-\xff"));
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join("partial"), b"pending").unwrap();
+        std::fs::write(root.path().join(".aeroftp-fallback-dl-note"), b"published").unwrap();
+        let (files, health, _) =
+            scan_local_tree_checked(root.path().to_str().unwrap(), &ScanOptions::default());
+        assert!(health.is_complete());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rel_path, ".aeroftp-fallback-dl-note");
     }
 
     /// A root that does not exist prints no "failed to list" warning: the

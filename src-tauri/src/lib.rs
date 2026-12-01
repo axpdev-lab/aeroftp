@@ -6517,10 +6517,6 @@ async fn prepare_ftp_upload_entries<R: tauri::Runtime>(
         while let Ok(Some(entry)) = read_dir.next_entry().await {
             let local_path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            // A download's private stage folder is not content yet.
-            if crate::providers::atomic_write::is_download_staging_dir_name(&name) {
-                continue;
-            }
             let remote_path = format!("{}/{}", current_remote_dir, name);
 
             let file_type = match entry.file_type().await {
@@ -6532,6 +6528,12 @@ async fn prepare_ftp_upload_entries<R: tauri::Runtime>(
                 }
             };
 
+            // A download's private stage folder is not content yet.
+            if file_type.is_dir()
+                && crate::providers::atomic_write::is_download_staging_dir_name(&name)
+            {
+                continue;
+            }
             if file_type.is_symlink() {
                 result.files_skipped += 1;
                 crate::transfer_event_sink::emit_gui_transfer_event(
@@ -12103,6 +12105,15 @@ async fn copy_dir_recursive_cancellable(
             continue;
         }
         if metadata.is_dir() {
+            if crate::providers::atomic_write::is_download_staging_name(&entry.file_name()) {
+                if links == NestedLinks::Recreate {
+                    return Err(format!(
+                        "Cannot move a directory containing a download stage: {}",
+                        src_path.display()
+                    ));
+                }
+                continue;
+            }
             Box::pin(copy_dir_recursive_cancellable(
                 &src_path,
                 &dst_path,
@@ -12140,6 +12151,30 @@ mod local_link_tests {
         copy_dir_recursive, copy_local_file_with, copy_then_delete_local, local_delete_walks_into,
         remove_local_file_or_link,
     };
+
+    #[tokio::test]
+    async fn folder_copy_skips_stage_and_cross_device_move_keeps_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let stage = source.join(".aeroftp-fallback-dl-active");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("partial"), b"pending").unwrap();
+        std::fs::write(source.join(".aeroftp-fallback-dl-notes"), b"published").unwrap();
+        let copied = dir.path().join("copied");
+        copy_dir_recursive(&source, &copied, 0, super::NestedLinks::Skip)
+            .await
+            .unwrap();
+        assert!(!copied.join(".aeroftp-fallback-dl-active").exists());
+        assert_eq!(
+            std::fs::read(copied.join(".aeroftp-fallback-dl-notes")).unwrap(),
+            b"published"
+        );
+        assert!(copy_then_delete_local(&source, &dir.path().join("moved"))
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(stage.join("partial")).unwrap(), b"pending");
+        assert!(source.join(".aeroftp-fallback-dl-notes").is_file());
+    }
 
     /// Deep-scan 39, 40: a folder moved across devices arrives with the links
     /// inside it, as links, and their targets are left alone; a copy still
@@ -18930,9 +18965,7 @@ pub async fn get_local_files_recursive_checked(
 
             // Skip excluded paths, and a download's private stage folder with
             // what it holds: it is not content yet.
-            if excludes.is_excluded(&relative_path)
-                || crate::providers::atomic_write::is_download_staging_dir_name(&name)
-            {
+            if excludes.is_excluded(&relative_path) {
                 continue;
             }
 
@@ -18960,6 +18993,9 @@ pub async fn get_local_files_recursive_checked(
             }
 
             let is_dir = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            if is_dir && crate::providers::atomic_write::is_download_staging_dir_name(&name) {
+                continue;
+            }
 
             let modified = metadata.as_ref().and_then(|m| {
                 m.modified().ok().map(|t| {

@@ -238,11 +238,13 @@ impl ClassicFallbackMetadata for FallbackMetadata {
         FallbackMetadata::fail_on_metadata_loss(self)
     }
 
-    async fn bind(&self, remote_path: &str, staged: &Path) -> Result<Vec<String>, String> {
+    async fn bind(&self, remote_path: &str, staged: &Path) -> Result<Vec<String>, RsyncError> {
         match FallbackMetadata::bind(self, remote_path, staged).await {
             Some(Ok(report)) => Ok(report.warnings),
-            Some(Err(e)) => Err(to_rsync_error(e).to_string()),
-            None => Err(crate::delta_transport::NO_BINDING_SESSION.to_string()),
+            Some(Err(e)) => Err(to_rsync_error(e)),
+            None => Err(RsyncError::ProbeFailed(
+                crate::delta_transport::NO_BINDING_SESSION.into(),
+            )),
         }
     }
 }

@@ -86,7 +86,7 @@ pub trait ClassicFallbackMetadata: Send + Sync + std::fmt::Debug {
     /// ACL of that one session. `Ok` carries the session's warnings. On
     /// `Err` (no session can bind, or the session failed) `staged` holds a
     /// complete file without the metadata.
-    async fn bind(&self, remote_path: &str, staged: &Path) -> Result<Vec<String>, String>;
+    async fn bind(&self, remote_path: &str, staged: &Path) -> Result<Vec<String>, RsyncError>;
 }
 
 /// Why a [`ClassicFallbackMetadata`] that cannot bind loses the metadata.

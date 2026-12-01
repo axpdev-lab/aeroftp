@@ -3413,7 +3413,8 @@ fn scan_local_files(
                 return true;
             }
             // A download's private stage folder is not content yet.
-            if crate::providers::atomic_write::is_download_staging_name(e.file_name())
+            if e.file_type().is_dir()
+                && crate::providers::atomic_write::is_download_staging_name(e.file_name())
                 || exclude.is_excluded(&relative_of(e.path()))
             {
                 return false;

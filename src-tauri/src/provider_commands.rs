@@ -7729,10 +7729,6 @@ async fn provider_upload_folder_inner(
         while let Ok(Some(entry)) = read_dir.next_entry().await {
             let local_entry_path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            // A download's private stage folder is not content yet.
-            if crate::providers::atomic_write::is_download_staging_dir_name(&name) {
-                continue;
-            }
             let remote_entry_path =
                 format!("{}/{}", current_remote_dir.trim_end_matches('/'), name);
             let file_type = match entry.file_type().await {
@@ -7746,6 +7742,12 @@ async fn provider_upload_folder_inner(
                 }
             };
 
+            // A download's private stage folder is not content yet.
+            if file_type.is_dir()
+                && crate::providers::atomic_write::is_download_staging_dir_name(&name)
+            {
+                continue;
+            }
             if file_type.is_symlink() {
                 crate::transfer_event_sink::emit_gui_transfer_event(
                     app,

@@ -347,19 +347,27 @@ impl ClassicFallbackStage {
     /// is a fresh native session that reads `remote_path` again and replaces
     /// the staged file by the content, extended attributes and ACL of that
     /// one session, so no value an earlier session read is applied. When no
-    /// session can bind them, or the bind fails, the metadata is lost: under
+    /// session can bind them, or the bind fails recoverably, the metadata is lost: under
     /// `fail_on_metadata_loss` that is an `Err`, nothing was published and
     /// the stage is gone, so the old target is untouched; otherwise the
     /// classic file is published and the loss is a warning. `Ok` carries the
-    /// warnings.
+    /// warnings. A security refusal or cancellation always leaves the target untouched.
     pub async fn commit(self, remote_path: &str) -> Result<Vec<String>, String> {
         let bound = if self.owed.can_bind() {
             self.owed.bind(remote_path, &self.staged).await
         } else {
-            Err(crate::delta_transport::NO_BINDING_SESSION.to_string())
+            Err(RsyncError::ProbeFailed(
+                crate::delta_transport::NO_BINDING_SESSION.into(),
+            ))
         };
         let warnings = match bound {
             Ok(warnings) => warnings,
+            Err(RsyncError::HardRejection(msg))
+                if !crate::rsync_over_ssh::is_transient_native_envelope(&msg) =>
+            {
+                return Err(sanitize_rsync_message(&msg));
+            }
+            Err(RsyncError::Cancelled) => return Err(RsyncError::Cancelled.to_string()),
             Err(e) => {
                 let loss = format!(
                     "could not keep the remote {} of {}: {e}",
@@ -1244,7 +1252,7 @@ mod tests {
         bindable: bool,
         strict: bool,
         /// Fail the bind with this message.
-        refuse: Option<&'static str>,
+        refuse: Option<fn() -> RsyncError>,
         /// What a bind writes over the staged file: the remote bytes as the
         /// fresh session reads them.
         writes: Option<&'static [u8]>,
@@ -1274,17 +1282,17 @@ mod tests {
         fn fail_on_metadata_loss(&self) -> bool {
             self.strict
         }
-        async fn bind(&self, remote_path: &str, staged: &Path) -> Result<Vec<String>, String> {
+        async fn bind(&self, remote_path: &str, staged: &Path) -> Result<Vec<String>, RsyncError> {
             self.seen.lock().unwrap().push(BindCall {
                 remote_path: remote_path.to_string(),
                 staged: std::fs::read(staged).unwrap_or_default(),
                 watched: self.watch.as_ref().and_then(|p| std::fs::read(p).ok()),
             });
-            if let Some(message) = self.refuse {
-                return Err(message.to_string());
+            if let Some(error) = self.refuse {
+                return Err(error());
             }
             if let Some(bytes) = self.writes {
-                std::fs::write(staged, bytes).map_err(|e| e.to_string())?;
+                std::fs::write(staged, bytes).map_err(RsyncError::Io)?;
             }
             Ok(vec!["bound".to_string()])
         }
@@ -1416,7 +1424,7 @@ mod tests {
     #[tokio::test]
     async fn classic_fallback_stage_refusal_keeps_the_old_target() {
         let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(Owed {
-            refuse: Some("session dropped"),
+            refuse: Some(|| RsyncError::ProbeFailed("session dropped".into())),
             ..owed_record(true, true)
         });
         let (dir, target, stage) = staged_over_old(&owed, b"new");
@@ -1445,7 +1453,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_bind_under_a_permissive_policy_publishes_with_a_warning() {
         let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(Owed {
-            refuse: Some("session dropped"),
+            refuse: Some(|| RsyncError::ProbeFailed("session dropped".into())),
             ..owed_record(true, false)
         });
         let (dir, target, stage) = staged_over_old(&owed, b"new");
@@ -1460,6 +1468,26 @@ mod tests {
             "{warnings:?}"
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_permissive_bind_keeps_the_target_on_pin_refusal() {
+        let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(Owed {
+            refuse: Some(|| {
+                RsyncError::HardRejection(
+                    "native hard rejection (PinnedKeyMismatch): pin changed".into(),
+                )
+            }),
+            ..owed_record(true, false)
+        });
+        let (dir, target, stage) = staged_over_old(&owed, b"new");
+        assert!(stage
+            .commit("/remote/file.bin")
+            .await
+            .unwrap_err()
+            .contains("PinnedKeyMismatch"));
+        assert_eq!(std::fs::read(target).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
@@ -1755,12 +1783,12 @@ mod tests {
             FallbackMetadata::for_policy(true, false, false, None).expect("xattrs asked for"),
         );
         assert!(!policy_only.can_bind());
-        assert_eq!(
+        assert!(matches!(
             policy_only
                 .bind("/remote/file.bin", Path::new("/nowhere"))
                 .await,
-            Err(crate::delta_transport::NO_BINDING_SESSION.to_string())
-        );
+            Err(RsyncError::ProbeFailed(message)) if message == crate::delta_transport::NO_BINDING_SESSION
+        ));
     }
 
     /// A batch login's outcome, and a probe's answer, as the test transports

@@ -182,7 +182,9 @@ fn mirror_walk_keeps(
     if entry.depth() == 0 {
         return true;
     }
-    if crate::providers::atomic_write::is_download_staging_name(entry.file_name()) {
+    if entry.file_type().is_dir()
+        && crate::providers::atomic_write::is_download_staging_name(entry.file_name())
+    {
         return false;
     }
     !entry.file_type().is_dir()

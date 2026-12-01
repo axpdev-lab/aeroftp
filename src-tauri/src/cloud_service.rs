@@ -2742,13 +2742,6 @@ impl CloudService {
                     }
                 };
                 let path = entry.path();
-                // A download's private stage folder (a delta fallback, a
-                // Proton or MEGA bulk) is not content yet, as for the
-                // incremental scan and the watchers.
-                if crate::providers::atomic_write::is_download_staging_name(&entry.file_name()) {
-                    continue;
-                }
-
                 // Use symlink_metadata to avoid following symlinks (CF-007)
                 let metadata = match path.symlink_metadata() {
                     Ok(m) => m,
@@ -2761,6 +2754,12 @@ impl CloudService {
                         continue;
                     }
                 };
+
+                if metadata.is_dir()
+                    && crate::providers::atomic_write::is_download_staging_name(&entry.file_name())
+                {
+                    continue;
+                }
 
                 // Skip symlinks entirely to prevent symlink-following attacks
                 if metadata.file_type().is_symlink() {
@@ -3133,7 +3132,9 @@ impl CloudService {
                 let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                     continue;
                 };
-                if crate::providers::atomic_write::is_download_staging_dir_name(&name) {
+                if crate::providers::atomic_write::is_download_staging_dir_name(&name)
+                    && entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                {
                     continue;
                 }
                 let key = if prefix.is_empty() {

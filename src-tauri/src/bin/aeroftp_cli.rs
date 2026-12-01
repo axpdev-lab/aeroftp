@@ -10050,9 +10050,11 @@ fn scan_local_tree_with_progress(
         // Proton or MEGA bulk): what it holds is not content yet.
         .filter_entry(|e| {
             e.depth() == 0
-                || !(ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
-                    e.file_name(),
-                ) || excludes.is_excluded(&sync_relative_path(e.path(), root)))
+                || !((e.file_type().is_dir()
+                    && ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
+                        e.file_name(),
+                    ))
+                    || excludes.is_excluded(&sync_relative_path(e.path(), root)))
         })
     {
         let walk_entry = match result {
@@ -10316,6 +10318,7 @@ impl ReconcilePlanError {
 }
 
 fn load_sync_plan_from_reconcile(
+    local_root: &Path,
     path: &str,
     direction: &str,
     delete: bool,
@@ -10369,33 +10372,27 @@ fn load_sync_plan_from_reconcile(
             path
         ))
     })?;
-    // A `--files-from` list bounds a stored plan the way it bounds a live
-    // scan. The groups are filtered before anything is derived from them, so
-    // the planned operations, the comparison entries and the skipped count
-    // all describe the same listed paths.
-    if let Some(listed) = listed {
-        for group in [
-            &mut groups.matches,
-            &mut groups.differ,
-            &mut groups.missing_remote,
-            &mut groups.missing_local,
-        ] {
-            group.retain(|entry| listed.contains(&entry.path));
-        }
+    // Bound the old plan and its maps by today's filters before deriving operations.
+    for group in [
+        &mut groups.matches,
+        &mut groups.differ,
+        &mut groups.missing_remote,
+        &mut groups.missing_local,
+    ] {
+        group.retain(|entry| {
+            listed.is_none_or(|list| list.contains(&entry.path))
+                && !protected_stage_file(local_root, &entry.path)
+                && !excludes.is_excluded(&entry.path)
+        });
     }
-    // `--exclude` bounds it the same way. A stored plan was made with its own
-    // list (or none), so a path excluded now must not be copied or deleted
-    // because an older plan named it.
-    if !excludes.is_empty() {
-        for group in [
-            &mut groups.matches,
-            &mut groups.differ,
-            &mut groups.missing_remote,
-            &mut groups.missing_local,
-        ] {
-            group.retain(|entry| !excludes.is_excluded(&entry.path));
-        }
-    }
+
+    // Older reports classified regular files with the stage prefix as missing.
+    // Only trust such an absence while the leaf really is missing.
+    groups.missing_local.retain(|entry| {
+        local_stage_leaf(local_root, &entry.path).is_none_or(
+            |result| matches!(result, Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+        )
+    });
 
     if direction == "both" && (delete || !groups.differ.is_empty()) {
         return Err(ReconcilePlanError::Invalid(
@@ -39603,9 +39600,10 @@ async fn cmd_put_recursive(
         .into_iter()
         .filter_entry(|e| {
             e.depth() == 0
-                || !ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
-                    e.file_name(),
-                )
+                || !(e.file_type().is_dir()
+                    && ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
+                        e.file_name(),
+                    ))
         });
     let mut files: Vec<(String, String, u64)> = Vec::new(); // (local, remote, size)
     let mut dirs: Vec<String> = Vec::new();
@@ -56892,9 +56890,11 @@ async fn cmd_sync_local_to_local(
         .into_iter()
         .filter_entry(|e| {
             e.depth() == 0
-                || !(ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
-                    e.file_name(),
-                ) || exclude_matchers.is_excluded(&sync_relative_path(e.path(), local)))
+                || !((e.file_type().is_dir()
+                    && ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
+                        e.file_name(),
+                    ))
+                    || exclude_matchers.is_excluded(&sync_relative_path(e.path(), local)))
         });
 
     let mut stats = SyncCycleStats::default();
@@ -57202,6 +57202,39 @@ struct SyncLocalFilter<'a> {
     exclude: &'a SyncExcludes,
 }
 
+/// File keys have a leaf that may legitimately share the stage prefix.
+fn inside_download_stage(relative: &str) -> bool {
+    relative.rsplit_once('/').is_some_and(|(parents, _)| {
+        parents
+            .split('/')
+            .any(ftp_client_gui_lib::providers::atomic_write::is_download_staging_dir_name)
+    })
+}
+
+/// Check the type only for a stage-like leaf under the local root.
+fn local_stage_leaf(
+    local_root: &Path,
+    relative: &str,
+) -> Option<std::io::Result<std::fs::Metadata>> {
+    let path = Path::new(relative);
+    (path
+        .file_name()
+        .is_some_and(ftp_client_gui_lib::providers::atomic_write::is_download_staging_name)
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_))))
+    .then(|| local_root.join(path).symlink_metadata())
+}
+
+/// A remote file can also have the exact name of a local stage directory.
+fn protected_stage_file(local_root: &Path, relative: &str) -> bool {
+    inside_download_stage(relative)
+        || local_stage_leaf(local_root, relative).is_some_and(|result| match result {
+            Ok(meta) => meta.is_dir(),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        })
+}
+
 impl SyncLocalFilter<'_> {
     /// Whether the local file at `relative` (forward slashes, no leading
     /// slash) takes part in the sync. A walk bounded at `max_depth` yields
@@ -57210,9 +57243,7 @@ impl SyncLocalFilter<'_> {
     /// not come from a walk.
     fn keeps(&self, relative: &str) -> bool {
         relative.split('/').count() <= self.max_depth
-            && !relative
-                .split('/')
-                .any(ftp_client_gui_lib::providers::atomic_write::is_download_staging_dir_name)
+            && !inside_download_stage(relative)
             && !self.exclude.is_excluded(relative)
     }
 }
@@ -57253,11 +57284,13 @@ fn scan_sync_local(local: &str, filter: &SyncLocalFilter) -> SyncScan {
         .into_iter()
         .filter_entry(|e| {
             e.depth() == 0
-                || !(ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
-                    e.file_name(),
-                ) || filter
-                    .exclude
-                    .is_excluded(&sync_relative_path(e.path(), local)))
+                || !((e.file_type().is_dir()
+                    && ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
+                        e.file_name(),
+                    ))
+                    || filter
+                        .exclude
+                        .is_excluded(&sync_relative_path(e.path(), local)))
         });
     for entry in walker {
         if scan.entries.len() + scan.boundaries.links.len() + scan.boundaries.unseen.len()
@@ -58981,6 +59014,7 @@ async fn cmd_sync(
     let (mut local_scan, mut remote_entries): (SyncScan, Vec<(String, u64, Option<String>)>) =
         if let Some(reconcile_path) = from_reconcile {
             match load_sync_plan_from_reconcile(
+                Path::new(local),
                 reconcile_path,
                 direction,
                 delete,
@@ -59153,6 +59187,8 @@ async fn cmd_sync(
 
             (local_scan, remote_entries)
         };
+
+    remote_entries.retain(|(path, _, _)| !protected_stage_file(Path::new(local), path));
 
     // `--files-from` bounds the run, not one side of it. The planner reads a
     // path present on one side only as a copy or an orphan, so a list applied
@@ -68606,9 +68642,7 @@ async fn cmd_crypt_put(
                 let name = ent.file_name().to_string_lossy().to_string();
                 // A download's private stage folder is not content yet.
                 if name.is_empty()
-                    || ftp_client_gui_lib::providers::atomic_write::is_download_staging_dir_name(
-                        &name,
-                    )
+                    || (meta.is_dir() && ftp_client_gui_lib::providers::atomic_write::is_download_staging_dir_name(&name))
                 {
                     continue;
                 }
@@ -73453,6 +73487,7 @@ async fn check_report(
             return Err(6);
         }
     }
+    remotes.retain(|entry| !protected_stage_file(Path::new(local_path), &entry.rel_path));
     let diff = compare_trees(&locals, &remotes, one_way);
 
     let match_count = diff.match_count() as u32;
@@ -74169,6 +74204,7 @@ async fn cmd_reconcile(
             return 6;
         }
     }
+    remotes.retain(|entry| !protected_stage_file(Path::new(local_path), &entry.rel_path));
     // TX-01: an incomplete remote listing makes "missing_remote" unreliable; if a
     // later `sync --from-reconcile --delete` trusted this file it could delete
     // intact local files. Surface the partial state so a pipeline can stop here.
@@ -93111,6 +93147,7 @@ mod tests {
         .unwrap();
 
         let plan = load_sync_plan_from_reconcile(
+            Path::new("."),
             path.to_str().unwrap(),
             "upload",
             true,
@@ -93140,6 +93177,7 @@ mod tests {
         .unwrap();
 
         let err = load_sync_plan_from_reconcile(
+            Path::new("."),
             path.to_str().unwrap(),
             "upload",
             false,
@@ -93177,6 +93215,7 @@ mod tests {
 
         // --delete is refused on a partial reconcile.
         let err = load_sync_plan_from_reconcile(
+            Path::new("."),
             path.to_str().unwrap(),
             "download",
             true,
@@ -93191,6 +93230,7 @@ mod tests {
 
         // The same partial file is still usable for a non-delete transfer.
         let plan = load_sync_plan_from_reconcile(
+            Path::new("."),
             path.to_str().unwrap(),
             "download",
             false,
@@ -93225,6 +93265,7 @@ mod tests {
         std::fs::write(&path, &body).unwrap();
 
         let err = load_sync_plan_from_reconcile(
+            Path::new("."),
             path.to_str().unwrap(),
             "download",
             true,
@@ -93262,6 +93303,7 @@ mod tests {
         std::fs::write(&path, &body).unwrap();
 
         let plan = load_sync_plan_from_reconcile(
+            Path::new("."),
             path.to_str().unwrap(),
             "download",
             true,
@@ -93355,9 +93397,15 @@ mod tests {
         )
         .unwrap();
         let excludes = SyncExcludes::new(&["node_modules"]).unwrap();
-        let plan =
-            load_sync_plan_from_reconcile(path.to_str().unwrap(), "upload", true, None, &excludes)
-                .unwrap();
+        let plan = load_sync_plan_from_reconcile(
+            Path::new("."),
+            path.to_str().unwrap(),
+            "upload",
+            true,
+            None,
+            &excludes,
+        )
+        .unwrap();
         assert_eq!(plan.to_delete_remote, vec!["remote-only.txt"]);
         assert!(plan.to_upload.is_empty(), "{:?}", plan.to_upload);
     }
@@ -100334,7 +100382,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = dir.path().join("up");
         let stage = local.join(".aeroftp-fallback-dl-Ab12");
         std::fs::create_dir_all(stage.join("nested")).unwrap();
-        std::fs::write(local.join("file.bin"), b"published").unwrap();
+        std::fs::write(local.join(".aeroftp-fallback-dl-note"), b"published").unwrap();
         std::fs::write(stage.join("file.bin"), b"staged").unwrap();
         std::fs::write(stage.join("nested").join("deep.bin"), b"staged").unwrap();
         let cli = Cli {
@@ -100360,7 +100408,10 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         assert_eq!(code, 0, "{:?}", st.served);
         assert_eq!(
             st.files,
-            HashMap::from([("/root/file.bin".to_string(), b"published".to_vec())])
+            HashMap::from([(
+                "/root/.aeroftp-fallback-dl-note".to_string(),
+                b"published".to_vec()
+            )])
         );
         assert!(
             !st.mkdirs
@@ -107006,6 +107057,45 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         assert_eq!((same.uploaded, same.skipped), (0, 1));
     }
 
+    #[test]
+    fn upload_delete_keeps_the_stage_subtree_and_a_regular_file_with_its_prefix() {
+        let fixture = FilesFromFixture::new();
+        fixture.local_file(".aeroftp-fallback-dl-note", 1);
+        fixture.local_file("published", 1);
+        std::fs::create_dir(Path::new(&fixture.local()).join(".aeroftp-fallback-dl-active"))
+            .unwrap();
+        fixture.local_file(".aeroftp-fallback-dl-active/partial", 1);
+        std::fs::create_dir(Path::new(&fixture.local()).join(".aeroftp-fallback-dl-collision"))
+            .unwrap();
+        let remote = MemTreeProvider::tree(&[
+            (".aeroftp-fallback-dl-note", 1),
+            ("published", 1),
+            (".aeroftp-fallback-dl-active/remote-only", 3),
+            (".aeroftp-fallback-dl-collision", 5),
+        ]);
+        let stats =
+            plan_sync_with_delete(remote, &fixture.local(), "upload", &test_cli(), None, None);
+        assert_eq!(stats.exit_code, 0);
+        assert_eq!((stats.deleted, stats.uploaded, stats.skipped), (0, 0, 2));
+    }
+
+    #[test]
+    fn old_reconcile_cannot_delete_a_remote_copy_of_a_present_stage_named_file() {
+        let fixture = FilesFromFixture::new();
+        fixture.local_file(".aeroftp-fallback-dl-note", 1);
+        let plan = fixture.dir.path().join("old.json");
+        std::fs::write(&plan, r#"{"status":"ok","groups":{"missing_local":[{"path":".aeroftp-fallback-dl-note","remote_size":1}]}}"#).unwrap();
+        let stats = plan_sync_with_delete(
+            MemTreeProvider::root_files(&[(".aeroftp-fallback-dl-note", 1)]),
+            &fixture.local(),
+            "upload",
+            &test_cli(),
+            None,
+            plan.to_str(),
+        );
+        assert_eq!((stats.exit_code, stats.deleted), (0, 0));
+    }
+
     /// The data-loss case: `sync --direction upload --delete --files-from`
     /// must not plan a single remote delete outside the list. Remote a.txt and
     /// b.txt, local a.txt, the list a.txt: nothing is left to do. The pooled
@@ -108011,7 +108101,11 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
     fn a_download_stage_folder_never_enters_a_local_scan() {
         let dir = tempfile::tempdir().expect("scratch directory");
         std::fs::create_dir_all(dir.path().join("sub")).expect("sub");
-        std::fs::write(dir.path().join("sub").join("file.bin"), b"published").expect("file");
+        std::fs::write(
+            dir.path().join("sub").join(".aeroftp-fallback-dl-note"),
+            b"published",
+        )
+        .expect("file");
         let mut staged = Vec::new();
         for stage in [".aeroftp-fallback-dl-Ab12", ".aeroftp-proton-bulk-Cd34"] {
             let folder = dir.path().join("sub").join(stage);
@@ -108030,7 +108124,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
 
         let scan = scan_sync_local(root, &filter);
         let synced: Vec<&str> = scan.entries.iter().map(|(p, _, _)| p.as_str()).collect();
-        assert_eq!(synced, vec!["sub/file.bin"], "sync scan");
+        assert_eq!(synced, vec!["sub/.aeroftp-fallback-dl-note"], "sync scan");
         assert!(scan.completeness.is_complete());
 
         let (entries, completeness, _) = scan_local_tree_with_progress(
@@ -108040,13 +108134,15 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         );
         assert!(completeness.is_complete());
         assert!(
-            entries.iter().any(|e| e.rel_path == "sub/file.bin")
-                && !entries.iter().any(|e| e.rel_path.contains(".aeroftp-")),
+            entries
+                .iter()
+                .any(|e| e.rel_path == "sub/.aeroftp-fallback-dl-note")
+                && !entries.iter().any(|e| inside_download_stage(&e.rel_path)),
             "reconcile scan: {:?}",
             entries.iter().map(|e| &e.rel_path).collect::<Vec<_>>()
         );
 
-        assert!(filter.keeps("sub/file.bin"));
+        assert!(filter.keeps("sub/.aeroftp-fallback-dl-note"));
         assert!(!filter.keeps("sub/.aeroftp-fallback-dl-Ab12/file.bin"));
         let cycle =
             incremental_local_scan(dir.path(), &staged, &WatchLocalSnapshot::default(), &filter);
@@ -108529,9 +108625,15 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             }),
         );
 
-        let loaded =
-            load_sync_plan_from_reconcile(&plan, "upload", true, None, &SyncExcludes::default())
-                .unwrap_or_else(|_| panic!("a summary in the earlier format must load"));
+        let loaded = load_sync_plan_from_reconcile(
+            Path::new("."),
+            &plan,
+            "upload",
+            true,
+            None,
+            &SyncExcludes::default(),
+        )
+        .unwrap_or_else(|_| panic!("a summary in the earlier format must load"));
 
         assert_eq!(loaded.to_delete_remote, vec!["b.txt"]);
     }
