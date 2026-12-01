@@ -117,6 +117,23 @@ fn restic_folder(path: &str) -> Option<String> {
 /// does: with two of them the user keeps the first. Either way the folder is
 /// then cleaned with [`go_path_clean`], so it is the one restic opens.
 fn parse_restic_sftp(url: &str) -> Option<(String, String, u32, Option<String>)> {
+    parse_restic_sftp_any_host(url).filter(|(_, host, _, _)| restic_ssh_host(host).is_ok())
+}
+
+/// The host restic gives `ssh`, refused when `ssh` would not read it as one.
+/// restic's `buildSSHCommand` passes the host as the first argument to `ssh`,
+/// before `-p`, `-l` and `-s sftp`, with no `--` in front: a host that starts
+/// with `-` is an option to `ssh` (`-oProxyCommand=...` runs a command).
+fn restic_ssh_host(host: &str) -> Result<crate::bridge_shared::UrlAuthorityHost, String> {
+    let host = crate::bridge_shared::url_authority_host(host)?;
+    if matches!(&host, crate::bridge_shared::UrlAuthorityHost::Name(name) if name.starts_with('-'))
+    {
+        return Err("its host holds a leading '-', which restic gives ssh as its first argument, so ssh would read it as an option; correct the profile and export again".into());
+    }
+    Ok(host)
+}
+
+fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, u32, Option<String>)> {
     if let Some(rest) = url.strip_prefix("sftp://") {
         // The authority ends at the first `/`, `?` or `#`. Only it goes
         // through `url::Url`: that parser removes `.` and `..` segments from
@@ -551,7 +568,7 @@ fn restic_repo_for(p: &ResticExportServer, secret: &str) -> Result<ResticEnv, St
             // folder percent-decoded, an IPv6 address in brackets (its zone's
             // `%` written `%25`), `?` and `#` ending the path.
             let path = p.initial_path.clone().unwrap_or_default();
-            let host = crate::bridge_shared::url_authority_host(&p.host)?;
+            let host = restic_ssh_host(&p.host)?;
             let short_form = (p.port == 22 || p.port == 0)
                 && matches!(host, crate::bridge_shared::UrlAuthorityHost::Name(_))
                 && !p.username.contains(':')
@@ -1081,6 +1098,27 @@ mod tests {
             };
             restic_repo_for(&p, "").map(|(repo, _)| repo)
         };
+        // restic gives the host to `ssh` as its first argument: one that
+        // starts with `-` is an ssh option, in either form, and a repository
+        // naming one is not imported.
+        for port in [22, 0, 2222] {
+            let refused = repo("-oProxyCommand=id", port, "u", "/srv/restic");
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("its host holds a leading '-'")),
+                "{port}: {refused:?}"
+            );
+        }
+        for url in [
+            "sftp:u@-oProxyCommand=id:/srv/restic",
+            "sftp:-oProxyCommand=id:/srv/restic",
+            "sftp://u@-oProxyCommand=id//srv/restic",
+            "sftp://u@-oProxyCommand=id:2222//srv/restic",
+        ] {
+            assert!(parse_restic_sftp(url).is_none(), "{url}");
+        }
+        assert!(parse_restic_sftp("sftp:u@nas-1.example:/srv/restic").is_some());
         for (host, port, user, folder, form) in [
             (
                 "nas.example.com",
