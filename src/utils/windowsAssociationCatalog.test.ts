@@ -57,7 +57,7 @@ describe('Windows installer / Settings registration contract', () => {
   it('ships the MSIX file type associations from the same catalog (Microsoft Store package)', () => {
     const frag = read('src-tauri/msix/associations-generated.xml');
     const doc = new JSDOM(
-      `<root xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10">${frag}</root>`,
+      `<root xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2">${frag}</root>`,
       { contentType: 'text/xml' },
     ).window.document;
     const assocs = Array.from(doc.getElementsByTagNameNS('*', 'FileTypeAssociation'));
@@ -78,6 +78,13 @@ describe('Windows installer / Settings registration contract', () => {
     }
     const archive = assocs.find(a => a.getAttribute('Name') === 'aeroftp.archive')!;
     expect(archive.getElementsByTagNameNS('*', 'FileType')).toHaveLength(catalog.archives.length);
+    // archives: Open With only, guaranteed by the schema attribute, never a
+    // silent default takeover; the owned AeroFTP types keep it absent
+    expect(archive.getAttributeNS('http://schemas.microsoft.com/appx/manifest/desktop/windows10/2', 'AllowSilentDefaultTakeOver')).toBe('true');
+    for (const o of catalog.owned) {
+      const assoc = assocs.find(a => a.getAttribute('Name') === o.progid.toLowerCase())!;
+      expect(assoc.getAttributeNS('http://schemas.microsoft.com/appx/manifest/desktop/windows10/2', 'AllowSilentDefaultTakeOver')).toBeNull();
+    }
     for (const assoc of assocs) {
       const parent = assoc.parentNode as Element;
       expect(parent.localName).toBe('Extension');

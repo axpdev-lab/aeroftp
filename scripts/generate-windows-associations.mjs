@@ -80,7 +80,11 @@ for (const o of data.owned) {
   msix += `${indent(8)}</uap:Extension>\n`;
 }
 msix += `${indent(8)}<uap:Extension Category="windows.fileTypeAssociation">\n`;
-msix += `${indent(10)}<uap:FileTypeAssociation Name="aeroftp.archive">\n`;
+// archives only: per the uap schema, AllowSilentDefaultTakeOver="true" makes the
+// app appear in the Open With list WITHOUT becoming the default handler; the
+// owned AeroFTP types keep the attribute absent so they can be the default for
+// their (new) extensions. Never takes over a foreign default either way.
+msix += `${indent(10)}<uap:FileTypeAssociation Name="aeroftp.archive" desktop2:AllowSilentDefaultTakeOver="true">\n`;
 msix += `${indent(12)}<uap:DisplayName>${xmlEsc(progidDisplayName('AeroFTP.Archive'))}</uap:DisplayName>\n`;
 msix += `${indent(12)}<uap:Logo>Assets\\mimetypes\\${mimeToPng('application/x-aeroftp-archive')}</uap:Logo>\n`;
 msix += `${indent(12)}<uap:SupportedFileTypes>\n`;

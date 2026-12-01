@@ -28,6 +28,10 @@
 # The Assets under src-tauri/msix/Assets are pre-generated from
 # src-tauri/icons/icon.png and committed; pass -GenerateAssets on a machine
 # with ImageMagick to regenerate any that are missing.
+#
+# Not proven on Linux: the makeappx/makepri/signtool invocations themselves are
+# only exercised by the Windows CI leg (or on W0/W2); this script's staging,
+# manifest rendering and read-back checks are covered by the vitest suite.
 param(
   [string]$BundleDir = '',
   [string]$Version = '',
@@ -77,27 +81,32 @@ function Invoke-TestSign([string]$MsixPath, [string]$OutDir) {
     $pfxPwd = [Environment]::GetEnvironmentVariable($TestSignPasswordEnv, 'Process')
     if (-not $pfxPwd) { throw "Env var $TestSignPasswordEnv is empty" }
     & $signtool sign /fd SHA256 /td SHA256 /f $pfx /p $pfxPwd $MsixPath
+    if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
   } else {
     # self-signed cert whose subject equals the Publisher CN; sign by thumbprint
     # straight from the store, so no PFX (or password) ever hits the disk
     $script:ephemeralCert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $publisher `
       -CertStoreLocation Cert:\CurrentUser\My -KeyUsage DigitalSignature
     & $signtool sign /fd SHA256 /td SHA256 /sha1 $script:ephemeralCert.Thumbprint $MsixPath
+    if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE); no cert exported" }
     $cerPath = Join-Path $OutDir 'AeroFTP-test-sign.cer'
     Export-Certificate -Cert $script:ephemeralCert -FilePath $cerPath | Out-Null
   }
-  if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
   Write-Host "Test-signed: $MsixPath"
   if ($cerPath) { Write-Host "Sideload cert (trust in TrustedPeople first): $cerPath" }
 }
 
 try {
   if ($SignOnly) {
-    # phase 4: sign an existing (CI artifact) msix in place; keep the
-    # unsigned original for Partner Center by copying first if needed
+    # phase 4: test-sign a COPY of an existing (CI artifact) msix on W0/W2; the
+    # unsigned original stays untouched for the Partner Center upload
     $target = (Resolve-Path $SignOnly).Path
     if (-not $TestSign) { throw '-SignOnly requires -TestSign' }
-    Invoke-TestSign -MsixPath $target -OutDir (Split-Path $target -Parent)
+    $dir = Split-Path $target -Parent
+    $signed = Join-Path $dir (([IO.Path]::GetFileNameWithoutExtension($target)) + '-test-signed.msix')
+    Copy-Item $target $signed -Force
+    Invoke-TestSign -MsixPath $signed -OutDir $dir
+    Write-Host "Unsigned original kept: $target"
     exit 0
   }
 
@@ -113,7 +122,10 @@ try {
   $makepri  = Find-SdkTool 'makepri.exe'
 
   # --- Stage exactly like the portable ZIP step in .github/workflows/build.yml ---
-  $stage = Join-Path $OutputDir 'msix-stage'
+  # The stage lives under the per-run temp dir: a second concurrent run must
+  # never delete the staging of the first. Only the final .msix lands in
+  # $OutputDir.
+  $stage = Join-Path $runTemp 'msix-stage'
   if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
   New-Item -ItemType Directory -Path $stage | Out-Null
 
@@ -255,5 +267,5 @@ try {
 } finally {
   if ($stage -and (Test-Path $stage)) { Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue }
   if (Test-Path $runTemp) { Remove-Item -Recurse -Force $runTemp -ErrorAction SilentlyContinue }
-  if ($ephemeralCert) { Remove-Item "Cert:\CurrentUser\My\$($ephemeralCert.Thumbprint)" -Force -ErrorAction SilentlyContinue }
+  if ($ephemeralCert) { Remove-Item "Cert:\CurrentUser\My\$($ephemeralCert.Thumbprint)" -DeleteKey -Force -ErrorAction SilentlyContinue }
 }

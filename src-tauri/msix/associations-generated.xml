@@ -45,7 +45,7 @@
           </uap:FileTypeAssociation>
         </uap:Extension>
         <uap:Extension Category="windows.fileTypeAssociation">
-          <uap:FileTypeAssociation Name="aeroftp.archive">
+          <uap:FileTypeAssociation Name="aeroftp.archive" desktop2:AllowSilentDefaultTakeOver="true">
             <uap:DisplayName>Compressed Archive</uap:DisplayName>
             <uap:Logo>Assets\mimetypes\application-x-aeroftp-archive-256.png</uap:Logo>
             <uap:SupportedFileTypes>

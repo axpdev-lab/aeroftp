@@ -15,7 +15,8 @@
   xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
-  IgnorableNamespaces="uap uap3 rescap desktop">
+  xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2"
+  IgnorableNamespaces="uap uap3 rescap desktop desktop2">
   <Identity Name="AxpdevLab.AeroFTP" Publisher="CN=101E0981-0CA4-49D3-9879-EA38A732E602" Version="{{VERSION}}" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>AeroFTP</DisplayName>
