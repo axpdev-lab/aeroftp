@@ -98,6 +98,9 @@ struct MappedProfile {
     protocol: String,
     host: String,
     port: u32,
+    /// Whether the URL names the port (`:22` too): lftp then gives ssh
+    /// `-p`, and otherwise ssh's config picks it.
+    port_named: bool,
     username: String,
     password: Option<String>,
     initial_path: Option<String>,
@@ -200,15 +203,15 @@ fn parse_bookmark_url(url: &str) -> Result<MappedProfile, String> {
                     // `]:2222:2223` is no port: refused, never the default.
                     Some(p) => (
                         format!("[{}]", url_decode(h6)),
-                        bookmark_port(p).ok_or_else(|| BAD_BOOKMARK_PORT.to_string())?,
+                        Some(bookmark_port(p).ok_or_else(|| BAD_BOOKMARK_PORT.to_string())?),
                     ),
-                    None if after.is_empty() => (format!("[{}]", url_decode(h6)), default_port),
+                    None if after.is_empty() => (format!("[{}]", url_decode(h6)), None),
                     // `[evil]h`: the host goes on past the bracket, and the
                     // host check below refuses it.
-                    None => (url_decode(hostport), default_port),
+                    None => (url_decode(hostport), None),
                 }
             }
-            None => (url_decode(hostport), default_port),
+            None => (url_decode(hostport), None),
         }
     } else if hostport.matches(':').count() > 1 {
         // An IPv6 address is stored in brackets, as the bracketed form is.
@@ -218,16 +221,18 @@ fn parse_bookmark_url(url: &str) -> Result<MappedProfile, String> {
         } else {
             host
         };
-        (host, default_port)
+        (host, None)
     } else {
         match hostport.split_once(':') {
             Some((h, p)) => {
                 let port = bookmark_port(p).ok_or_else(|| BAD_BOOKMARK_PORT.to_string())?;
-                (url_decode(h), port)
+                (url_decode(h), Some(port))
             }
-            None => (url_decode(hostport), default_port),
+            None => (url_decode(hostport), None),
         }
     };
+    let port_named = port.is_some();
+    let port = port.unwrap_or(default_port);
 
     if host.is_empty() {
         return Err("malformed bookmark URL (missing host)".to_string());
@@ -273,10 +278,50 @@ fn parse_bookmark_url(url: &str) -> Result<MappedProfile, String> {
         protocol: protocol.to_string(),
         host,
         port,
+        port_named,
         username,
         password,
         initial_path,
     })
+}
+
+/// An SFTP or FISH bookmark as lftp opens it: lftp runs `ssh` for both
+/// (`sftp:connect-program`, `ssh -a -x`), with `-l` and `-p` only for a user
+/// and a port the URL names, so the server is the one ssh reads from the
+/// account's ssh config for the host (`HostName`, `Port`, `User`,
+/// `IdentityFile`). AeroFTP dials what the profile holds and reads no ssh
+/// config, so the profile holds what ssh resolves, with the key file ssh
+/// offers; a destination ssh reaches in a way AeroFTP does not (a jump
+/// host, a `ProxyCommand`) or that is known only when ssh runs is the skip
+/// reason. Other protocols pass as they are.
+fn through_ssh(mut mapped: MappedProfile) -> Result<(MappedProfile, Option<String>), String> {
+    if mapped.protocol != "sftp" {
+        return Ok((mapped, None));
+    }
+    let alias = mapped
+        .host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&mapped.host);
+    let user = (!mapped.username.is_empty()).then_some(mapped.username.as_str());
+    let named = mapped.port_named.then_some(mapped.port);
+    let dest = crate::ssh_config_import::ssh_destination(alias, user, named).map_err(|reason| {
+        format!("lftp opens it through ssh, which reads the account's ssh config, and {reason}")
+    })?;
+    let key_file = dest
+        .options
+        .as_ref()
+        .and_then(|o| o.get("private_key_path"))
+        .and_then(|k| k.as_str())
+        .map(str::to_string);
+    mapped.host = if dest.host.contains(':') {
+        format!("[{}]", dest.host)
+    } else {
+        dest.host
+    };
+    mapped.port = dest.port;
+    mapped.username = dest.username;
+    Ok((mapped, key_file))
 }
 
 /// Parse an lftp `bookmarks` file into `name -> url` pairs, preserving file
@@ -403,8 +448,8 @@ pub fn import_lftp(path: &Path) -> Result<LftpImportResult, String> {
             continue;
         }
 
-        match parse_bookmark_url(&url) {
-            Ok(mapped) => {
+        match parse_bookmark_url(&url).and_then(through_ssh) {
+            Ok((mapped, key_file)) => {
                 let id = format!(
                     "lftp-{}-{}",
                     name.to_lowercase().replace(' ', "-"),
@@ -430,7 +475,9 @@ pub fn import_lftp(path: &Path) -> Result<LftpImportResult, String> {
                     local_initial_path: None,
                     color: None,
                     last_connected: None,
-                    options: None,
+                    // The key file ssh offers for this host, by path: no
+                    // key bytes.
+                    options: key_file.map(|key| serde_json::json!({ "private_key_path": key })),
                     provider_id: None,
                     credential: mapped.password,
                     has_stored_credential,
@@ -701,10 +748,15 @@ pub fn export_lftp(
 
             // Only emit a port when it differs from the scheme default so the
             // bookmark stays clean and round-trips to the same parsed port.
+            // An SFTP port, 22 too, is always written: lftp gives ssh `-p`
+            // only for a port the URL names, and without it ssh's config
+            // picks the port, which can be another server's. A profile with
+            // no port (0) names none, and ssh's config picks it, as it does
+            // for AeroFTP's own import of the bookmark.
             let default_port = match scheme {
                 "ftp" => 21,
                 "ftps" => 990,
-                "sftp" => 22,
+                "sftp" => 0,
                 "http" => 80,
                 _ => 443,
             };
@@ -1184,11 +1236,11 @@ mystery gopher://old.example.com/0/
         assert_eq!(outcome.exported, 2, "{:?}", outcome.skipped);
         let body = std::fs::read_to_string(&path).unwrap();
         assert!(
-            body.contains("\nLab sftp://u:secret-a@a.example.com\n"),
+            body.contains("\nLab sftp://u:secret-a@a.example.com:22\n"),
             "{body}"
         );
         assert!(
-            body.contains("\nLab-2 sftp://u:secret-b@b.example.com\n"),
+            body.contains("\nLab-2 sftp://u:secret-b@b.example.com:22\n"),
             "{body}"
         );
     }
@@ -1211,9 +1263,12 @@ mystery gopher://old.example.com/0/
         let path = dir.path().join("bookmarks");
         export_lftp(&servers, &HashMap::new(), &path).unwrap();
         let body = std::fs::read_to_string(&path).unwrap();
-        assert!(body.contains("\nmy_lab sftp://u@a.example.com\n"), "{body}");
         assert!(
-            body.contains("\nmy_lab-2 sftp://u@b.example.com\n"),
+            body.contains("\nmy_lab sftp://u@a.example.com:22\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains("\nmy_lab-2 sftp://u@b.example.com:22\n"),
             "{body}"
         );
     }
@@ -1261,7 +1316,7 @@ mystery gopher://old.example.com/0/
             let body = std::fs::read_to_string(&path).unwrap();
             crate::bridge_shared::assert_no_injected_line(&body, payload);
             assert!(
-                body.contains("\nBüro_nas sftp://%C3%A9lodie@nas.example.com\n"),
+                body.contains("\nBüro_nas sftp://%C3%A9lodie@nas.example.com:22\n"),
                 "{body}"
             );
         }
@@ -1409,13 +1464,13 @@ mystery gopher://old.example.com/0/
             (
                 "[2001:db8::1]",
                 22,
-                "sftp://u@[2001:db8::1]\n",
+                "sftp://u@[2001:db8::1]:22\n",
                 "[2001:db8::1]",
             ),
             (
                 "fe80::1%eth0",
                 22,
-                "sftp://u@[fe80::1%25eth0]\n",
+                "sftp://u@[fe80::1%25eth0]:22\n",
                 "[fe80::1%eth0]",
             ),
             (
@@ -1531,5 +1586,75 @@ mystery gopher://old.example.com/0/
         assert!(report.contains("bookmark host refused"), "{report}");
         assert!(!report.contains("synthsecret77"), "{report}");
         assert_eq!((back.host.as_str(), back.port), ("nas.example.com", 2222));
+    }
+
+    /// lftp opens an SFTP or FISH bookmark through `ssh`, with `-l` and `-p`
+    /// only for a user and a port the URL names: the server is the one ssh
+    /// reads from the account's ssh config.
+    #[test]
+    fn an_sftp_bookmark_opens_the_server_ssh_connects_to() {
+        let config = "Host nas\n  HostName 10.0.0.5\n  Port 2222\n  User backup\n  IdentityFile /k/id_nas\n\nHost hop\n  HostName inner.example\n  ProxyJump bastion.example\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks");
+        std::fs::write(
+            &path,
+            "a sftp://nas/srv\nb sftp://u@nas/srv\nc sftp://u@nas:22/srv\nd fish://nas/srv\ne sftp://u@hop/srv\nf ftp://nas/srv\ng sftp://u@other.example/srv\n",
+        )
+        .unwrap();
+        let result =
+            crate::ssh_config_import::test_ssh_config::with(config, || import_lftp(&path).unwrap());
+        let got = |name: &str| {
+            let s = result.servers.iter().find(|s| s.name == name).unwrap();
+            (s.host.as_str(), s.port, s.username.as_str())
+        };
+        assert_eq!(got("a"), ("10.0.0.5", 2222, "backup"));
+        assert_eq!(got("b"), ("10.0.0.5", 2222, "u"));
+        assert_eq!(got("c"), ("10.0.0.5", 22, "u"));
+        assert_eq!(got("d"), ("10.0.0.5", 2222, "backup"));
+        // FTP does not go through ssh.
+        assert_eq!(got("f"), ("nas", 21, ""));
+        assert_eq!(got("g"), ("other.example", 22, "u"));
+        let key = result.servers.iter().find(|s| s.name == "a").unwrap();
+        assert_eq!(
+            key.options.as_ref().unwrap()["private_key_path"],
+            "/k/id_nas"
+        );
+        let hop = result.skipped.iter().find(|s| s.name == "e").unwrap();
+        assert!(
+            hop.reason.starts_with("lftp opens it through ssh") && hop.reason.contains("jump host"),
+            "{}",
+            hop.reason
+        );
+        // With no ssh config: the host as written, port 22.
+        let result = import_lftp(&path).unwrap();
+        let s = result.servers.iter().find(|s| s.name == "a").unwrap();
+        assert_eq!((s.host.as_str(), s.port), ("nas", 22));
+        assert!(s.options.is_none());
+    }
+
+    /// An SFTP port, 22 too, is written: without it lftp gives ssh no `-p`
+    /// and ssh's config picks the port. A profile with no port names none.
+    #[test]
+    fn an_sftp_bookmark_names_the_port_the_profile_names() {
+        let servers: Vec<LftpExportServer> = [("a", 22), ("b", 0), ("c", 2222)]
+            .iter()
+            .map(|(name, port)| {
+                serde_json::from_value(serde_json::json!({
+                    "id": name, "name": name, "host": "nas.example.com",
+                    "port": port, "username": "u", "protocol": "sftp"
+                }))
+                .unwrap()
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks");
+        export_lftp(&servers, &HashMap::new(), &path).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("\na sftp://u@nas.example.com:22\n"), "{body}");
+        assert!(body.contains("\nb sftp://u@nas.example.com\n"), "{body}");
+        assert!(
+            body.contains("\nc sftp://u@nas.example.com:2222\n"),
+            "{body}"
+        );
     }
 }

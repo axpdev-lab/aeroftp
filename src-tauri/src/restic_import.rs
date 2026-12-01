@@ -65,7 +65,9 @@ use std::path::{Path, PathBuf};
 ///   -> `("s3", map_s3_provider_from_endpoint(host), host, 443, path)`
 /// - `b2:bucket:path` -> `("s3", "backblaze-b2", "", 443, Some(bucket))`
 /// - `sftp:user@host:/path` or `sftp://user@host:port//path` ->
-///   `("sftp", None, host, port, path)` (the user comes from [`parse_restic_sftp`])
+///   `("sftp", None, host, port, path)`, the port 0 when the repository names
+///   none (the user comes from [`parse_restic_sftp`]; [`import_restic_repo_url`]
+///   reads the host, port and user ssh connects with from its config)
 /// - `rest:https://host/` -> `None`: restic's REST server protocol, which no
 ///   AeroFTP transport speaks (it is not WebDAV)
 /// - `rclone:remote:path` -> `None` (caller chains into the rclone importer)
@@ -107,7 +109,8 @@ fn restic_folder(path: &str) -> Option<String> {
 }
 
 /// An SFTP repository as restic's `sftp.ParseConfig` reads it:
-/// `(user, host, port, folder)`.
+/// `(user, host, port, folder)`, the port `None` when the repository names
+/// none: restic then gives ssh no `-p`, and ssh's config picks it.
 ///
 /// The URL form `sftp://user@host:port//path` goes through Go's `net/url`:
 /// the user and the folder are percent-decoded, an IPv6 host is in brackets,
@@ -116,7 +119,7 @@ fn restic_folder(path: &str) -> Option<String> {
 /// first `:`, and the user at the `@` the way `strings.SplitN(host, "@", 3)`
 /// does: with two of them the user keeps the first. Either way the folder is
 /// then cleaned with [`go_path_clean`], so it is the one restic opens.
-fn parse_restic_sftp(url: &str) -> Option<(String, String, u32, Option<String>)> {
+fn parse_restic_sftp(url: &str) -> Option<(String, String, Option<u32>, Option<String>)> {
     parse_restic_sftp_any_host(url).filter(|(_, host, _, folder)| {
         restic_ssh_host(host).is_ok() && !folder.as_deref().is_some_and(restic_refuses_folder)
     })
@@ -144,6 +147,19 @@ fn restic_cleans_away_a_name(folder: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `s` holds a `%` that is not followed by two hex digits, which Go's
+/// `net/url` refuses in every part it unescapes (user, host, zone, path,
+/// fragment: "invalid URL escape"). `urlencoding::decode` keeps such a `%`
+/// as written, so the import would name a folder restic never opens.
+fn go_url_bad_escape(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.iter().enumerate().any(|(i, &b)| {
+        b == b'%'
+            && !(bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
+    })
 }
 
 /// Whether Go's `net/url` refuses this raw URL host: in a host it accepts a
@@ -176,7 +192,7 @@ fn restic_ssh_host(host: &str) -> Result<crate::bridge_shared::UrlAuthorityHost,
     Ok(host)
 }
 
-fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, u32, Option<String>)> {
+fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, Option<u32>, Option<String>)> {
     if let Some(rest) = url.strip_prefix("sftp://") {
         // Go's `net/url` refuses a URL holding a raw control character;
         // `url::Url` drops a tab or a line break and reads another host.
@@ -196,6 +212,17 @@ fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, u32, Option<
         }
         // restic refuses a URL with no path.
         if !tail.starts_with('/') {
+            return None;
+        }
+        // `net/url` unescapes the user, the host, the path and the fragment,
+        // and refuses a malformed escape in any of them; it leaves the query
+        // as written.
+        let (before_fragment, fragment) = tail.split_once('#').unwrap_or((tail, ""));
+        let raw_path = before_fragment.split('?').next().unwrap_or_default();
+        if [authority, raw_path, fragment]
+            .iter()
+            .any(|part| go_url_bad_escape(part))
+        {
             return None;
         }
         // `url::Url` refuses an IPv6 zone (`[fe80::1%25eth0]`), which
@@ -224,9 +251,8 @@ fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, u32, Option<
             None => urlencoding::decode(host).ok()?.into_owned(),
         };
         crate::bridge_shared::url_authority_host(&host).ok()?;
-        let port = parsed.port().map_or(22, u32::from);
+        let port = parsed.port().map(u32::from);
         let user = urlencoding::decode(parsed.username()).ok()?.into_owned();
-        let raw_path = tail.split(['?', '#']).next().unwrap_or_default();
         let path = urlencoding::decode(raw_path).ok()?;
         let path = path.strip_prefix('/').unwrap_or(&path);
         return Some((user, host, port, restic_folder(path)));
@@ -242,7 +268,7 @@ fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, u32, Option<
     };
     // A third `@`, a `/` or a `%` stays in what restic gives SSH as the host.
     crate::bridge_shared::url_authority_host(host).ok()?;
-    Some((user, host.to_string(), 22, restic_folder(path)))
+    Some((user, host.to_string(), None, restic_folder(path)))
 }
 
 pub fn parse_restic_repo(url: &str) -> Option<ResticRepoTarget> {
@@ -290,7 +316,7 @@ pub fn parse_restic_repo(url: &str) -> Option<ResticRepoTarget> {
     // ---- SFTP (`sftp:user@host:/path`, `sftp://user@host:port//path`) ----
     if url.starts_with("sftp:") {
         let (_, host, port, path) = parse_restic_sftp(url)?;
-        return Some(("sftp", None, host, port, path));
+        return Some(("sftp", None, host, port.unwrap_or(0), path));
     }
 
     // ---- Restic REST server (`rest:https://host/`): not bridgeable ----
@@ -396,7 +422,8 @@ pub fn import_restic_repo_url(
 
     let source_path = url.to_string();
 
-    let Some((protocol, provider_id, host, port, initial_path)) = parse_restic_repo(url) else {
+    let Some((protocol, provider_id, mut host, mut port, initial_path)) = parse_restic_repo(url)
+    else {
         // Not bridgeable: report it as skipped, not as a hard error, so the
         // CLI can surface a precise message and still exit cleanly.
         return Ok(ResticImportResult {
@@ -422,15 +449,65 @@ pub fn import_restic_repo_url(
             env("AWS_SECRET_ACCESS_KEY").filter(|v| !v.is_empty()),
         ),
         // SFTP: key / ssh-agent auth. We never copy key bytes; credential
-        // stays None regardless of the environment. The user is the one the
-        // repository names.
-        "sftp" => (
-            parse_restic_sftp(url)
-                .map(|(user, ..)| user)
-                .unwrap_or_default(),
-            None,
-        ),
+        // stays None regardless of the environment. The user is set below,
+        // with the server ssh connects to.
         _ => (String::new(), None),
+    };
+
+    // restic's SFTP backend runs `ssh host [-p port] [-l user] -s sftp`, so
+    // the server it reaches is the one ssh reads from the account's ssh
+    // config for that host (`HostName`, `Port`, `User`, `IdentityFile`);
+    // the repository's own port and user win, as `-p` and `-l` do. AeroFTP
+    // dials what the profile holds and reads no ssh config, so the profile
+    // holds what ssh resolves; a destination ssh reaches in a way AeroFTP
+    // does not (a jump host, a `ProxyCommand`) or that is known only when
+    // ssh runs is skipped with the reason.
+    let mut key_file = None;
+    let username = if protocol == "sftp" {
+        let Some((user, _, url_port, _)) = parse_restic_sftp(url) else {
+            return Err("restic sftp repository: not read".to_string());
+        };
+        let alias = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&host);
+        match crate::ssh_config_import::ssh_destination(
+            alias,
+            (!user.is_empty()).then_some(user.as_str()),
+            url_port,
+        ) {
+            Ok(dest) => {
+                host = if dest.host.contains(':') {
+                    format!("[{}]", dest.host)
+                } else {
+                    dest.host
+                };
+                port = dest.port;
+                key_file = dest
+                    .options
+                    .as_ref()
+                    .and_then(|o| o.get("private_key_path"))
+                    .and_then(|k| k.as_str())
+                    .map(str::to_string);
+                dest.username
+            }
+            Err(reason) => {
+                return Ok(ResticImportResult {
+                    servers: Vec::new(),
+                    skipped: vec![ResticSkippedRemote {
+                        name: "restic-repo".to_string(),
+                        kind: "restic".to_string(),
+                        reason: format!(
+                            "sftp: restic opens this repository through ssh, which reads the account's ssh config, and {reason}"
+                        ),
+                    }],
+                    source_path,
+                    total_remotes: 1,
+                });
+            }
+        }
+    } else {
+        username
     };
 
     // Honest secret note: when the backend would need a secret but the env
@@ -460,6 +537,13 @@ pub fn import_restic_repo_url(
         ("repo_kind", Some("restic".to_string())),
         ("repo_url", Some(url.to_string())),
     ]);
+    if let Some(key) = key_file {
+        // The key file ssh offers for this host, by path: no key bytes.
+        opts.insert(
+            "private_key_path".to_string(),
+            serde_json::Value::String(key),
+        );
+    }
     if protocol == "s3" {
         if let Some(bucket) = initial_path.clone() {
             // Mirror the rclone/kopia S3 shape: the bucket lives in options.
@@ -663,13 +747,21 @@ fn restic_repo_for(p: &ResticExportServer, secret: &str) -> Result<ResticEnv, St
                     } else {
                         format!("{}@", urlencoding::encode(&p.username))
                     };
-                    let port = if p.port == 0 { 22 } else { p.port };
+                    // A profile with no port (0) names none in the URL form
+                    // either: restic then gives ssh no `-p`, and ssh's own
+                    // config picks the port, as in the short form. Any other
+                    // port, 22 included, is written and passed as `-p`.
+                    let port = if p.port == 0 {
+                        String::new()
+                    } else {
+                        format!(":{}", p.port)
+                    };
                     let folder = path
                         .split('/')
                         .map(|segment| urlencoding::encode(segment).into_owned())
                         .collect::<Vec<_>>()
                         .join("/");
-                    format!("sftp://{userinfo}{host}:{port}/{folder}")
+                    format!("sftp://{userinfo}{host}{port}/{folder}")
                 }
             };
             Ok((repo, Vec::new()))
@@ -821,7 +913,8 @@ mod tests {
         assert_eq!(proto, "sftp");
         assert!(pid.is_none());
         assert_eq!(host, "nas.example.com");
-        assert_eq!(port, 22);
+        // The short form names no port: ssh's config picks it.
+        assert_eq!(port, 0);
         assert_eq!(path.as_deref(), Some("/srv/restic"));
     }
 
@@ -1318,10 +1411,26 @@ mod tests {
                 "srv",
                 "sftp://u@[2001:db8::1]:2200/",
             ),
+            // No port: none in the URL form either, so restic gives ssh no
+            // `-p` and ssh's config picks it, as for the short form.
+            (
+                "2001:db8::1",
+                0,
+                "u",
+                "/srv/restic",
+                "sftp://u@[2001:db8::1]//srv",
+            ),
+            (
+                "nas.example.com",
+                0,
+                "a:b",
+                "/srv/restic",
+                "sftp://a%3Ab@nas.example.com//srv",
+            ),
         ] {
             let url = repo(host, port, user, folder).unwrap();
             assert!(url.starts_with(form), "{url}");
-            let port = if port == 0 { 22 } else { port };
+            let port = (port != 0).then_some(port);
             let host = if host.contains(':') && !host.starts_with('[') {
                 format!("[{host}]")
             } else {
@@ -1343,7 +1452,7 @@ mod tests {
             Some((
                 "u".to_string(),
                 "[fe80::1%eth0]".to_string(),
-                22,
+                Some(22),
                 Some("/r".to_string())
             ))
         );
@@ -1416,7 +1525,7 @@ mod tests {
             Some((
                 "//backup".to_string(),
                 "nas.example.com".to_string(),
-                22,
+                Some(22),
                 Some("/srv/restic".to_string())
             ))
         );
@@ -1429,5 +1538,103 @@ mod tests {
         assert_eq!(s.host, "nas.example.com");
         assert_eq!(s.port, 2222);
         assert_eq!(s.initial_path.as_deref(), Some("/srv/restic"));
+        // A port 22 written is exported as written: restic passes it as
+        // `-p 22`, over the port ssh's config sets.
+        assert!(repo("2001:db8::1", 22, "u", "/srv/restic")
+            .unwrap()
+            .starts_with("sftp://u@[2001:db8::1]:22//srv"));
+    }
+
+    /// `net/url` refuses a `%` not followed by two hex digits in the user,
+    /// the host, the path and the fragment ("invalid URL escape"), and
+    /// leaves the query as written; `%25` is a literal `%`.
+    #[test]
+    fn a_malformed_escape_is_refused_as_restic_refuses_it() {
+        for url in [
+            "sftp://u@nas.example.com:2222//srv/repo%ZZ",
+            "sftp://u@nas.example.com:2222//srv/repo%2",
+            "sftp://u@nas.example.com:2222//srv/repo%",
+            "sftp://u%ZZ@nas.example.com//srv/repo",
+            "sftp://u@nas%ZZ.example.com//srv/repo",
+            "sftp://u@nas.example.com//srv/repo#a%ZZ",
+        ] {
+            assert_eq!(parse_restic_sftp(url), None, "{url}");
+        }
+        assert_eq!(
+            parse_restic_sftp("sftp://u@nas.example.com:2222//srv/repo%25ZZ").map(|r| r.3),
+            Some(Some("/srv/repo%ZZ".to_string()))
+        );
+        assert_eq!(
+            parse_restic_sftp("sftp://u@nas.example.com//srv/repo?a%ZZ").map(|r| r.3),
+            Some(Some("/srv/repo".to_string()))
+        );
+    }
+
+    /// restic runs `ssh host [-p port] [-l user] -s sftp`: the server is the
+    /// one ssh reads from the account's ssh config, and a port or a user the
+    /// repository names wins, as `-p` and `-l` do.
+    #[test]
+    fn an_sftp_repository_opens_the_server_ssh_connects_to() {
+        let env = |_: &str| -> Option<String> { None };
+        let import = |url: &str| import_restic_repo_url(url, &env).expect("import");
+        let config = "Host nas\n  HostName 10.0.0.5\n  Port 2222\n  User backup\n  IdentityFile /k/id_nas\n\nHost hop\n  HostName inner.example\n  ProxyJump bastion.example\n\nHost v6\n  HostName 2001:db8::7\n";
+        crate::ssh_config_import::test_ssh_config::with(config, || {
+            for (url, port, user) in [
+                ("sftp:nas:/srv/restic", 2222, "backup"),
+                ("sftp://nas//srv/restic", 2222, "backup"),
+                ("sftp:u@nas:/srv/restic", 2222, "u"),
+                ("sftp://u@nas:22//srv/restic", 22, "u"),
+                ("sftp://nas:2200//srv/restic", 2200, "backup"),
+            ] {
+                let r = import(url);
+                let s = &r.servers[0];
+                assert_eq!(
+                    (s.host.as_str(), s.port, s.username.as_str()),
+                    ("10.0.0.5", port, user),
+                    "{url}"
+                );
+                assert_eq!(
+                    s.options.as_ref().unwrap()["private_key_path"],
+                    "/k/id_nas",
+                    "{url}"
+                );
+                assert_eq!(s.initial_path.as_deref(), Some("/srv/restic"), "{url}");
+            }
+            // An IPv6 host name is bracketed, as the import writes one.
+            let r = import("sftp:u@v6:/srv");
+            assert_eq!(
+                (r.servers[0].host.as_str(), r.servers[0].port),
+                ("[2001:db8::7]", 22)
+            );
+            // A jump host AeroFTP does not open: skipped, with the reason.
+            let r = import("sftp:u@hop:/srv/restic");
+            assert!(r.servers.is_empty());
+            assert!(
+                r.skipped[0]
+                    .reason
+                    .starts_with("sftp: restic opens this repository through ssh")
+                    && r.skipped[0].reason.contains("jump host"),
+                "{}",
+                r.skipped[0].reason
+            );
+            // A host the file does not name: as written, on port 22.
+            let r = import("sftp:u@other.example:/srv");
+            assert_eq!(
+                (r.servers[0].host.as_str(), r.servers[0].port),
+                ("other.example", 22)
+            );
+        });
+        // With no ssh config, port 22.
+        let r = import("sftp:u@nas.example.com:/srv");
+        assert_eq!(
+            (r.servers[0].host.as_str(), r.servers[0].port),
+            ("nas.example.com", 22)
+        );
+        assert!(r.servers[0]
+            .options
+            .as_ref()
+            .unwrap()
+            .get("private_key_path")
+            .is_none());
     }
 }

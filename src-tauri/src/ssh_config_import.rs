@@ -2713,15 +2713,29 @@ fn profile_alias(block: &HostBlock, steps: &Steps) -> Result<String, String> {
 /// that cannot be imported.
 fn map_host_block(config: &SshConfig, index: usize) -> Result<ServerProfileExport, String> {
     let alias = profile_alias(&config.blocks[index], &config.steps)?;
+    map_destination(config, alias, None, None)
+}
+
+/// The profile of what `ssh alias` connects to, with the values ssh reads
+/// for it from every block ([`host_values`]). A `user` or `port` given is
+/// the one ssh takes from its command line (`-l`, `-p`), which wins over the
+/// file's `User` and `Port`, and expands as `%r` and `%p`.
+fn map_destination(
+    config: &SshConfig,
+    alias: String,
+    user: Option<&str>,
+    port: Option<u32>,
+) -> Result<ServerProfileExport, String> {
     let kv = &host_values(config, &alias)?;
     // A port outside 1 to 65535, or a service name the system does not
     // know, already refused the whole file.
-    let port = match kv.get("port") {
-        Some(p) => ssh_a2port(p, &config.services)?
+    let port = match (port, kv.get("port")) {
+        (Some(port), _) => port,
+        (None, Some(p)) => ssh_a2port(p, &config.services)?
             .filter(|p| *p > 0)
             .map(u32::from)
             .ok_or("its port is a service name the system does not know")?,
-        None => 22,
+        (None, None) => 22,
     };
     // ssh expands `HostName` first (its `%h` is the alias), then the others
     // against that host name: the order the tokens are resolved in below.
@@ -2745,11 +2759,13 @@ fn map_host_block(config: &SshConfig, index: usize) -> Result<ServerProfileExpor
     // to its name (ssh.c sets the user before it expands `IdentityFile`),
     // so the profile takes that name too; when it cannot be read, `%r`
     // skips the host, never an empty name, and the profile has no user name.
-    let username = match kv.get("user") {
-        Some(u) => ssh_expand("user name", u, "dhnpu", &tokens, true)?,
-        None => config.account.0.clone().unwrap_or_default(),
+    let username = match (user, kv.get("user")) {
+        (Some(user), _) => user.to_string(),
+        (None, Some(u)) => ssh_expand("user name", u, "dhnpu", &tokens, true)?,
+        (None, None) => config.account.0.clone().unwrap_or_default(),
     };
-    tokens.user = (kv.contains_key("user") || !username.is_empty()).then_some(username.as_str());
+    tokens.user = (user.is_some() || kv.contains_key("user") || !username.is_empty())
+        .then_some(username.as_str());
 
     let mut options = serde_json::Map::new();
     if let Some(identity) = kv.get("identityfile").filter(|s| !s.is_empty()) {
@@ -2859,6 +2875,98 @@ fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
+    }
+}
+
+/// What `ssh host [-l user] [-p port]` connects to, as a profile: the host
+/// name, port, user and key ssh reads for `host` from the account's own ssh
+/// config ([`default_ssh_config_path`], its `Include` lines too), the way
+/// [`import_ssh_config`] reads a `Host` block. A tool that runs `ssh` for
+/// its transfers (restic's SFTP backend) reaches this server, not the one
+/// its own text names. `Err` is the reason ssh's destination is not known or
+/// not one AeroFTP opens (a `ProxyCommand`, a jump host, a `Match` known
+/// only when ssh runs). With no ssh config, ssh connects to `host` on port
+/// 22 as the local account, and so does the profile.
+pub fn ssh_destination(
+    host: &str,
+    user: Option<&str>,
+    port: Option<u32>,
+) -> Result<ServerProfileExport, String> {
+    // A test reads the ssh config it names, none by default, never the
+    // account's own ([`test_ssh_config::with`]).
+    #[cfg(test)]
+    return test_ssh_config::FILE
+        .with(|config| ssh_destination_in(config.borrow().as_deref(), false, host, user, port));
+    #[cfg(not(test))]
+    ssh_destination_in(default_ssh_config_path().as_deref(), true, host, user, port)
+}
+
+/// The ssh config [`ssh_destination`] reads in a test.
+#[cfg(test)]
+pub(crate) mod test_ssh_config {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    thread_local! {
+        pub(super) static FILE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// The file a test set, removed with the setting when the test ends,
+    /// a failing one too.
+    struct Set(PathBuf);
+
+    impl Drop for Set {
+        fn drop(&mut self) {
+            FILE.with(|c| *c.borrow_mut() = None);
+            std::fs::remove_file(&self.0).ok();
+        }
+    }
+
+    /// Run `f` with [`super::ssh_destination`] reading `config` as the
+    /// account's ssh config.
+    pub(crate) fn with<T>(config: &str, f: impl FnOnce() -> T) -> T {
+        let set = Set(std::env::temp_dir().join(format!(
+            "aeroftp-test-ssh-config-{}",
+            &crate::bridge_shared::uuid_v4()[..8]
+        )));
+        std::fs::write(&set.0, config).expect("write ssh config");
+        FILE.with(|c| *c.borrow_mut() = Some(set.0.clone()));
+        f()
+    }
+}
+
+/// [`ssh_destination`] read from `config` (none: no file), opening the
+/// paths of an `Include` when `includes`.
+pub(crate) fn ssh_destination_in(
+    config: Option<&Path>,
+    includes: bool,
+    host: &str,
+    user: Option<&str>,
+    port: Option<u32>,
+) -> Result<ServerProfileExport, String> {
+    let content = match config.map(std::fs::read_to_string) {
+        None => String::new(),
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Some(Err(e)) => {
+            return Err(format!(
+                "the ssh config ssh reads for its host, port and user cannot be read ({e})"
+            ))
+        }
+        Some(Ok(content)) => content,
+    };
+    let services = Services::default();
+    let (blocks, error, cost) = parse_ssh_config_with(&content, &services, includes);
+    let config = SshConfig::with(blocks, services);
+    config.steps.charge(cost);
+    if let Some(reason) = error.or_else(|| config.too_much_work()) {
+        return Err(format!(
+            "the ssh config ssh reads for its host, port and user is not read here: {reason}"
+        ));
+    }
+    let profile = map_destination(&config, host.to_string(), user, port)?;
+    match config.over_budget() {
+        Some(reason) => Err(reason),
+        None => Ok(profile),
     }
 }
 
