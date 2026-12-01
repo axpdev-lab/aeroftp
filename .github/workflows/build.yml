@@ -71,6 +71,15 @@ jobs:
         with:
           persist-credentials: false
 
+      # Self-contained (docker only, no Node/Rust setup): it runs right after
+      # the checkout so a broken helper fails fast, before the long Rust steps.
+      # Greptile thread 4752938007 on #1647 asked for a committed regression
+      # test of the helper's rpm branch (key import before rpm -U, and a
+      # failed import must stop the update).
+      - name: Test the rpm update helper (Fedora 45, signed update)
+        timeout-minutes: 15
+        run: bash scripts/test-rpm-update-helper.sh
+
       - name: Setup Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
