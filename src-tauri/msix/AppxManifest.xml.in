@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  AeroFTP MSIX manifest template for the Microsoft Store package.
+  Rendered by scripts/build-msix.ps1 at pack time: the VERSION placeholder
+  becomes X.Y.Z.0 (the Store requires revision 0) and the ASSOCIATIONS
+  placeholder is replaced with src-tauri/msix/associations-generated.xml
+  (generated from src-tauri/installer/association-registry.json, never
+  edited by hand). Identity values come from the Partner Center reservation
+  (Store ID 9P8MRT623XT5); the Store re-signs the package, so no
+  code-signing certificate is needed here.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  IgnorableNamespaces="uap uap3 rescap desktop desktop4">
+  <Identity Name="AxpdevLab.AeroFTP" Publisher="CN=101E0981-0CA4-49D3-9879-EA38A732E602" Version="{{VERSION}}" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>AeroFTP</DisplayName>
+    <PublisherDisplayName>Axpdev Lab</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us" />
+    <Resource Language="it-it" />
+  </Resources>
+  <Applications>
+    <Application Id="AeroFTP" Executable="AeroFTP.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="AeroFTP"
+        Description="Modern multi-protocol file client with AI, encryption and cloud storage"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" Square310x310Logo="Assets\Square310x310Logo.png">
+          <uap:ShowNameOnTiles>
+            <uap:ShowOn Tile="square150x150Logo" />
+            <uap:ShowOn Tile="wide310x150Logo" />
+            <uap:ShowOn Tile="square310x310Logo" />
+          </uap:ShowNameOnTiles>
+        </uap:DefaultTile>
+        <uap:SplashScreen Image="Assets\SplashScreen.png" />
+      </uap:VisualElements>
+      <Extensions>
+{{ASSOCIATIONS}}
+        <uap3:Extension Category="windows.appExecutionAlias">
+          <uap3:AppExecutionAlias>
+            <desktop:ExecutionAlias Alias="aeroftp-cli.exe" />
+            <desktop:ExecutionAlias Alias="aftp.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+        <desktop4:Extension Category="windows.startupTask" Executable="AeroFTP.exe">
+          <desktop4:StartupTask TaskId="AeroFTPStartup" Enabled="false" Arguments="--autostart" />
+        </desktop4:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <Capability Name="internetClient" />
+    <Capability Name="internetClientServer" />
+    <Capability Name="privateNetworkClientServer" />
+  </Capabilities>
+</Package>

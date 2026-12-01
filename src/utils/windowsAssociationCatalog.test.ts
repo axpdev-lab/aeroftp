@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
 const read = (path: string) => readFileSync(path, 'utf8');
 const catalog = JSON.parse(read('src-tauri/installer/association-registry.json')) as {
-  owned: { extension: string; progid: string; aliases: string[] }[];
+  owned: { extension: string; progid: string; mime: string; aliases: string[] }[];
   archives: string[];
   values: { group: string; key: string; name: string; value: string }[];
 };
@@ -51,6 +51,34 @@ describe('Windows installer / Settings registration contract', () => {
       expect(condition.getAttribute('Level')).toBe('2');
       expect(condition.textContent).toBe('AEROFTP_NOASSOC = "1"');
     }
+  });
+  it('ships the MSIX file type associations from the same catalog (Microsoft Store package)', () => {
+    const frag = read('src-tauri/msix/associations-generated.xml');
+    const doc = new JSDOM(
+      `<root xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10">${frag}</root>`,
+      { contentType: 'text/xml' },
+    ).window.document;
+    const assocs = Array.from(doc.getElementsByTagNameNS('*', 'FileTypeAssociation'));
+    const files = assocs.flatMap(a => Array.from(a.getElementsByTagNameNS('*', 'FileType')).map(f => f.getAttribute('Extension')!));
+    const expected = [...catalog.owned.map(o => '.' + o.extension), ...catalog.archives.map(e => '.' + e)];
+    expect([...files].sort()).toEqual([...expected].sort());
+    for (const o of catalog.owned) {
+      const assoc = assocs.find(a => a.getAttribute('Name') === o.progid);
+      expect(assoc, `MSIX association for ${o.progid}`).toBeTruthy();
+      const fileType = assoc!.getElementsByTagNameNS('*', 'FileType')[0];
+      expect(fileType.getAttribute('MimeType')).toBe(o.mime);
+      const logo = assoc!.getElementsByTagNameNS('*', 'Logo')[0].textContent!;
+      expect(logo.replace(/\\/g, '/')).toBe(`Assets/mimetypes/${o.mime}-256.png`);
+    }
+    const archive = assocs.find(a => a.getAttribute('Name') === 'AeroFTP.Archive')!;
+    expect(archive.getElementsByTagNameNS('*', 'FileType')).toHaveLength(catalog.archives.length);
+    for (const assoc of assocs) {
+      const parent = assoc.parentNode as Element;
+      expect(parent.localName).toBe('Extension');
+      expect(parent.getAttribute('Category')).toBe('windows.fileTypeAssociation');
+    }
+    // the manifest template pulls the generated fragment in at pack time
+    expect(read('src-tauri/msix/AppxManifest.xml.in')).toContain('{{ASSOCIATIONS}}');
   });
   it('covers every bundled AeroFTP type and never sets an extension default', () => {
     const config = JSON.parse(read('src-tauri/tauri.conf.json'));
