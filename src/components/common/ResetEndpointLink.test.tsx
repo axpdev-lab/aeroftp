@@ -6,6 +6,7 @@ import React, { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getProviderById } from '../../providers';
+import type { ProviderConfig } from '../../providers/types';
 import type { EndpointDefault } from '../../providers/presetEndpoint';
 import { ResetEndpointLink } from './ResetEndpointLink';
 
@@ -31,7 +32,7 @@ function Harness({ providerId, initialServer }: { providerId: string; initialSer
                 provider={provider}
                 params={params}
                 fallbackPort={443}
-                onReset={(def: EndpointDefault) => setParams({ ...params, server: def.server, port: def.port ?? params.port })}
+                onReset={(def: EndpointDefault) => setParams({ ...params, server: def.server, port: def.port ?? 443 })}
             />
         </div>
     );
@@ -88,5 +89,49 @@ describe('ResetEndpointLink', () => {
     it('renders nothing for a generic provider', async () => {
         await render(<Harness providerId="custom-webdav" initialServer="https://anything.example.com" />);
         expect(link()).toBeNull();
+    });
+
+    // A preset whose defaults name a server but no port: resetting must fall
+    // back to the fallback port, not keep the custom one being edited.
+    const portlessPreset = {
+        id: 'portless-webdav',
+        name: 'Portless',
+        protocol: 'webdav',
+        category: 'webdav',
+        isGeneric: false,
+        defaults: { server: 'https://dav.portless.example.com' },
+    } as unknown as ProviderConfig;
+
+    function PortHarness() {
+        // Mirrors the fixed ConnectionScreen call site: `def.port ?? fallback`.
+        const [params, setParams] = useState({ server: 'https://custom.example.com/alice', port: 8443, username: 'alice' });
+        return (
+            <div>
+                <input
+                    aria-label="endpoint"
+                    value={params.server}
+                    onChange={(e) => setParams({ ...params, server: e.target.value })}
+                />
+                <span aria-label="port">{params.port}</span>
+                <ResetEndpointLink
+                    provider={portlessPreset}
+                    params={params}
+                    fallbackPort={443}
+                    onReset={(def: EndpointDefault) => setParams({ ...params, server: def.server, port: def.port ?? 443 })}
+                />
+            </div>
+        );
+    }
+
+    it('a preset without defaults.port resets a custom port 8443 back to the fallback 443 and the link disappears', async () => {
+        await render(<PortHarness />);
+        expect(link()).not.toBeNull(); // server and port both differ from the default
+        expect(container.querySelector('[aria-label="port"]')!.textContent).toBe('8443');
+        await act(async () => {
+            link()!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        });
+        expect(input().value).toBe('https://dav.portless.example.com');
+        expect(container.querySelector('[aria-label="port"]')!.textContent).toBe('443');
+        expect(link()).toBeNull(); // no longer customized
     });
 });

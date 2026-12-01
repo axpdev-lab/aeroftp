@@ -27,9 +27,14 @@ export function legacyPuterProfileForEdit(
     }
     const host_ = url.hostname.toLowerCase();
     if (host_ !== 'dav.puter.com' && !host_.endsWith('.dav.puter.com')) return null;
+    // Exactly one path segment is the account. A subpath (`/AeroFTP/Documents`)
+    // is a custom root: rewriting the host to the template would silently drop
+    // it, so the profile is left as it is.
+    const segments = url.pathname.split('/').filter(Boolean);
+    if (segments.length !== 1) return null;
     let account: string;
     try {
-        account = decodeURIComponent(url.pathname.split('/').filter(Boolean)[0] ?? '');
+        account = decodeURIComponent(segments[0]);
     } catch {
         return null;
     }

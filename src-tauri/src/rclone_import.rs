@@ -6209,7 +6209,14 @@ pub fn export_rclone(
                 };
                 body.push_str(&format!("url = {}\n", url));
                 body.push_str(&format!("vendor = {}\n", vendor));
-                body.push_str(&format!("user = {}\n", server.username));
+                // Puter signs in with an API token only: the account is in
+                // the URL above, and the wire user is the literal `-token`.
+                // Writing the account here made rclone answer 401.
+                let wire_user = crate::providers::types::puter_export_wire_user(
+                    server.provider_id.as_deref(),
+                    &server.username,
+                );
+                body.push_str(&format!("user = {}\n", wire_user));
                 if let Some(pw) = password {
                     body.push_str(&format!(
                         "pass = {}\n",
@@ -14302,6 +14309,14 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
                         .find_map(|l| l.strip_prefix("url = "))
                         .unwrap_or_else(|| panic!("no url for {id}:\n{conf}"));
                     assert_eq!(norm(url), norm(&connect), "rclone {id} {user}");
+                    if *id == "puter-webdav" {
+                        // The account is in the URL; the wire user is the
+                        // literal `-token`, never the account (401 otherwise).
+                        assert!(
+                            conf.contains("user = -token"),
+                            "rclone {id} {user}: no 'user = -token':\n{conf}"
+                        );
+                    }
                 }
 
                 let duck_server: crate::cyberduck_import::CyberduckExportServer =
@@ -14334,6 +14349,14 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
                     norm(&connect),
                     "cyberduck {id} {user}:\n{duck}"
                 );
+                if *id == "puter-webdav" {
+                    // Same wire user as the rclone export: the bookmark's
+                    // Username is `-token`, the account is in the Hostname.
+                    assert!(
+                        duck.contains("<key>Username</key>\n\t<string>-token</string>"),
+                        "cyberduck {id} {user}: no '-token' username:\n{duck}"
+                    );
+                }
             }
             if server.contains("{username}") {
                 assert!(

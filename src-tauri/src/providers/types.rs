@@ -534,6 +534,19 @@ pub(crate) fn puter_export_username_guard(
     }
 }
 
+/// Export-side wire user: for `puter-webdav` the literal `-token` (the
+/// account names the WebDAV root in the URL, the API token is the password),
+/// every other provider passes through unchanged. The export guard has
+/// already refused an email account by the time an exporter writes the user
+/// line, so the error arm keeps the raw username rather than panicking.
+pub(crate) fn puter_export_wire_user(provider_id: Option<&str>, username: &str) -> String {
+    if provider_id == Some(PUTER_PROVIDER_ID) {
+        puter_wire_user(username).unwrap_or_else(|_| username.to_string())
+    } else {
+        username.to_string()
+    }
+}
+
 impl WebDavConfig {
     pub fn from_provider_config(config: &ProviderConfig) -> Result<Self, ProviderError> {
         // Build WebDAV URL from host. Three knobs decide the scheme, in order:

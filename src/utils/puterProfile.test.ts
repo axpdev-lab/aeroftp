@@ -12,9 +12,13 @@ describe('legacyPuterProfileForEdit', () => {
         });
     });
 
-    it('takes the first path segment with a trailing slash or a deeper path', () => {
+    it('takes the single path segment, with a trailing slash', () => {
         expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com/AeroFTP/', '-token')?.username).toBe('AeroFTP');
-        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com/AeroFTP/Documents', '-token')?.username).toBe('AeroFTP');
+    });
+
+    it('returns null for a subpath: rewriting the host to the template would drop the custom root', () => {
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com/AeroFTP/Documents', '-token')).toBeNull();
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com/AeroFTP/Documents/Sub', '-token')).toBeNull();
     });
 
     it('returns null for a profile already in the new form', () => {

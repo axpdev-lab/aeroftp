@@ -6115,7 +6115,9 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                     onReset={(def) => onConnectionParamsChange({
                                                         ...connectionParams,
                                                         server: def.server,
-                                                        port: def.port ?? connectionParams.port ?? 443,
+                                                        // A preset without its own port resets to the
+                                                        // fallback, not to the custom one being edited.
+                                                        port: def.port ?? 443,
                                                         // Resetting the auth URL crosses the Blomp
                                                         // boundary exactly like editing it, so the
                                                         // opt-in follows the preset again.
@@ -6510,7 +6512,9 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                         onReset={(def) => onConnectionParamsChange({
                                                             ...connectionParams,
                                                             server: def.server,
-                                                            port: def.port ?? connectionParams.port ?? 443,
+                                                            // A preset without its own port resets to the
+                                                            // fallback, not to the custom one being edited.
+                                                            port: def.port ?? 443,
                                                         })}
                                                     />
                                                 </div>
@@ -6592,7 +6596,9 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                                 onReset={(def) => onConnectionParamsChange({
                                                                     ...connectionParams,
                                                                     server: def.server,
-                                                                    port: def.port ?? connectionParams.port,
+                                                                    // A preset without its own port resets to the
+                                                                    // protocol's default, not to the custom one.
+                                                                    port: def.port ?? getDefaultPort(protocol),
                                                                 })}
                                                             />
                                                             {!advancedUnlocked && (
