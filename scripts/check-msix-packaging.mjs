@@ -27,13 +27,13 @@ if (!match) {
 const helper = match[0];
 
 // node exits with the given code, on every OS vitest/pwsh run on.
-// The path is single-quoted in the pwsh command, so apostrophes in it
-// (e.g. C:\Users\O'Brien\node.exe) must be doubled.
-const exe = process.execPath.replace(/'/g, "''");
+// The node path reaches pwsh through the environment, never inside the
+// command text, so no character in it (ASCII or typographic apostrophe)
+// can break PowerShell quoting.
 const run = (code) =>
   execFileSync('pwsh', ['-NoProfile', '-Command',
-    `${helper}; Invoke-Magick '${exe}' @('-e', 'process.exit(${code})')`],
-    { stdio: 'pipe' });
+    `${helper}; Invoke-Magick $env:AEROFTP_CHECK_NODE @('-e', 'process.exit(${code})')`],
+    { stdio: 'pipe', env: { ...process.env, AEROFTP_CHECK_NODE: process.execPath } });
 
 let ok = true;
 try {
