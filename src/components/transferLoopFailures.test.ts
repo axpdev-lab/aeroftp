@@ -882,6 +882,26 @@ describe('bot review on #1643: early failures keep the supplied destination, pos
     expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
   });
 
+  it('an early ownership refusal on upload still names the supplied remote dir, in its single error line', async () => {
+    const f = fixture({ folders: { [LOCAL]: [local('report.txt')] } });
+    const refuse = () => { throw new Error('CONNECTION_CHANGED: target moved'); };
+    const ok = await f.uploadFile(`${LOCAL}/report.txt`, 'report.txt', false, 10, false, undefined, '/backup', 'notify', undefined, refuse);
+    expect(ok).toBe(false);
+    expect(attempts(f, UPLOAD)).toBe(0); // refused before any write
+    expect(f.errorLogEntries()).toHaveLength(1);
+    expect(failureFilenames(f, 'activity.upload_error_reason')).toEqual(['/backup/report.txt']);
+  });
+
+  it('an early ownership refusal on download still names the supplied local dir, in its single error line', async () => {
+    const f = fixture({ folders: { [REMOTE]: [remote('report.txt')] } });
+    const refuse = () => { throw new Error('CONNECTION_CHANGED: target moved'); };
+    const ok = await f.downloadFile(`${REMOTE}/report.txt`, 'report.txt', '/downloads', false, 10, false, 'notify', undefined, refuse);
+    expect(ok).toBe(false);
+    expect(attempts(f, DOWNLOAD)).toBe(0);
+    expect(f.errorLogEntries()).toHaveLength(1);
+    expect(failureFilenames(f, 'activity.download_error_reason')).toEqual(['/downloads/report.txt']);
+  });
+
   it('the unified plan loops toast only after a post-execution refusal (no notify.error in their catches)', () => {
     // The two per-entry catches run after uploadFile/downloadFile already
     // wrote the entry's failure line: they must toast, never log again.

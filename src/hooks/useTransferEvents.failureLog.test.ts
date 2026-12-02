@@ -464,6 +464,35 @@ describe('pre-review #1643: error without start, read-only marker, late-start ra
         expect(errorEntries[0].message).not.toContain('/remote/docs');
         expect(controls.pendingFileTargetPaths.current.get('docs')).toBeUndefined();
     });
+
+    it('(n) a failed folder-download child names the local destination mapped via the parent\'s root, not the remote path', async () => {
+        const { entries, controls } = await mount('/remote', '/home/u');
+        controls.pendingFileTargetPaths.current.set('docs', ['/home/u/Downloads/docs']);
+        // Folder download start: path is the remote root, target binds local.
+        await emit({ event_type: 'start', transfer_id: 'dl-folder-9', filename: 'docs', direction: 'download', path: '/remote/docs' });
+        // The bulk backend reports the child's remote path in file events.
+        await emit({ event_type: 'file_start', transfer_id: 'dl-folder-9-0', filename: 'f.txt', path: '/remote/docs/sub/f.txt', direction: 'download' });
+        await emit({ event_type: 'file_error', transfer_id: 'dl-folder-9-0', filename: 'f.txt', path: '/remote/docs/sub/f.txt', direction: 'download', message: 'io error' });
+
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(1);
+        expect(errorEntries[0].message).toContain('/home/u/Downloads/docs/sub/f.txt');
+        expect(errorEntries[0].message).not.toContain('/remote/docs');
+    });
+
+    it('(o) the bound-target cap never evicts the binding of the transfer just started', async () => {
+        const { entries, controls } = await mount('/', '/home/u');
+        // 101 live targeted transfers: the 101st start triggers the cap while
+        // its own transferIdToLogId registration happens right after.
+        for (let i = 0; i < 101; i++) {
+            controls.pendingFileTargetPaths.current.set(`f${i}.bin`, [`/x/f${i}.bin`]);
+            await emit({ event_type: 'start', transfer_id: `t-${i}`, filename: `f${i}.bin`, direction: 'upload' });
+        }
+        await emit({ event_type: 'error', transfer_id: 't-100', filename: 'f100.bin', direction: 'upload', message: 'boom' });
+        const err = entries.filter(e => e.status === 'error').find(e => e.message.includes('boom'));
+        expect(err).toBeDefined();
+        expect(err!.message).toContain('/x/f100.bin'); // its own bound target survived the cap
+    });
 });
 
 describe('transfer.resumeConnectConfirm plural', () => {

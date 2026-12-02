@@ -179,6 +179,10 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
   // consumed it: a terminal handler reuses this binding instead of consuming
   // another same-named transfer's pending entry. Bounded like the maps below.
   const transferIdToBoundTarget = useRef<Map<string, string>>(new Map());
+  // aggregate (folder/batch) id -> the remote root its `start` event carried,
+  // so a child's remote path in file_error can be mapped onto the parent's
+  // bound local destination on downloads. Released with the terminal paths.
+  const aggregateRemoteRoots = useRef<Map<string, string>>(new Map());
   // transfer_id -> logId of the failure line finalized for that transfer when
   // its invoke rejected before its `start` arrived (invoke-reject-before-start
   // race). Keyed by transfer ID so a same-named other transfer cannot
@@ -284,6 +288,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       // A terminal transfer releases its bound target: only a running
       // transfer keeps one.
       transferIdToBoundTarget.current.delete(transferId);
+      aggregateRemoteRoots.current.delete(transferId);
     };
 
     const completeQueueRow = (id: string) => {
@@ -622,7 +627,10 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
             // oldest at all (the map stays bounded).
             let evicted = false;
             for (const id of transferIdToBoundTarget.current.keys()) {
-              if (!transferIdToLogId.current.has(id)) {
+              // The just-inserted binding belongs to the transfer now starting
+              // (transferIdToLogId registers it right after this cap): never
+              // evict it here.
+              if (id !== data.transfer_id && !transferIdToLogId.current.has(id)) {
                 transferIdToBoundTarget.current.delete(id);
                 evicted = true;
                 break;
@@ -687,6 +695,16 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           singleFileTransferIds.current.delete(data.transfer_id);
           startedAggregateIds.current.add(data.transfer_id);
           endedAggregateIds.current.delete(data.transfer_id);
+          // A folder/batch start carries the remote root: child file events
+          // report remote paths, mapped onto the bound local destination via
+          // this root on downloads.
+          if (data.path && data.path.trim().length > 0) {
+            aggregateRemoteRoots.current.set(data.transfer_id, data.path);
+            if (aggregateRemoteRoots.current.size > 250) {
+              const oldest = aggregateRemoteRoots.current.keys().next().value;
+              if (oldest !== undefined) aggregateRemoteRoots.current.delete(oldest);
+            }
+          }
         } else {
           singleFileTransferIds.current.add(data.transfer_id);
         }
@@ -837,7 +855,19 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         const queuedTarget = aggregateChild || boundTarget !== undefined
           ? undefined
           : peekPendingFileEntry(pendingFileTargetPaths.current, data.filename);
-        const displayName = boundTarget || queuedTarget || data.path || data.filename;
+        let displayName = boundTarget || queuedTarget || data.path || data.filename;
+        // A folder/bulk download child's event carries the child's REMOTE
+        // path (transfer_bulk.rs emits entry.remote_path): map it onto the
+        // parent's bound local destination through the parent's remote root.
+        if (aggregateChild && data.direction === 'download' && data.path) {
+          const parentId = [...startedAggregateIds.current].find(id => data.transfer_id.startsWith(`${id}-`));
+          const root = parentId === undefined ? undefined : aggregateRemoteRoots.current.get(parentId);
+          const parentLocal = parentId === undefined ? undefined : transferIdToBoundTarget.current.get(parentId);
+          if (parentId !== undefined && root && parentLocal && data.path.startsWith(root)) {
+            const rel = data.path.slice(root.length);
+            displayName = rel.startsWith('/') ? parentLocal + rel : `${parentLocal}/${rel}`;
+          }
+        }
         // Consume the pending target here too: the caller's cleanup must not
         // be the only place the entry leaves the queue.
         if (queuedTarget !== undefined) takePendingFileEntry(pendingFileTargetPaths.current, data.filename);

@@ -11854,6 +11854,9 @@ const App: React.FC = () => {
       }
     };
     try {
+      // The supplied destination is the real target even before the ownership
+      // checks: an early refusal must still name it in the failure line.
+      if (destinationPath) realLocalPath = remoteDownloadTarget(destinationPath, fileName);
       assertOwnership();
       const expectedGuiTarget = targetEpoch ?? await captureGuiTarget(assertOwnership);
       if (ownership && (!isProvider || isAeroVaultOverlay)) throw new Error('Operation not supported: restored profile transport');
@@ -12064,6 +12067,9 @@ const App: React.FC = () => {
         throw new Error('CONNECTION_CHANGED: the restored transfer profile is no longer active');
       }
     };
+    // The intended remote target is known before the ownership checks: an
+    // early refusal must still name it, not the bare filename.
+    realTargetPath = joinRemotePath(explicitRemoteDir ?? currentRemotePath, fileName);
     try {
       assertOwnership();
       const expectedGuiTarget = targetEpoch ?? await captureGuiTarget(assertOwnership);
