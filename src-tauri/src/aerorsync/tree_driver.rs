@@ -224,6 +224,10 @@ pub enum EntryFailure {
     /// The peer chose a symlink whose target escapes the download root:
     /// Failed(UnsafeSymlink) and the walk continues.
     UnsafeSymlink,
+    /// The sender answered this entry's request with `MSG_NO_SEND`
+    /// (sender.c:366: it could not open the file): nothing is created
+    /// locally and the walk continues with the next entry.
+    NotSentBySender,
 }
 
 /// What a decoded ndx means for the B3.2 event loop. Pure function:
