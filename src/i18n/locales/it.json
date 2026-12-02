@@ -719,6 +719,7 @@
             "infinicloudDiscovering": "Ricerca del server nodo InfiniCloud in corso...",
             "rebexDemoDisclaimer": "Server dimostrativo di sola lettura fornito da Rebex. Rebex sviluppa librerie e server .NET per il trasferimento sicuro di file (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Connetti a qualsiasi servizio di archiviazione S3-compatibile",
+            "discoverSwiftGeneric": "Archiviazione oggetti OpenStack Swift self-hosted (Keystone v2 o TempAuth)",
             "discoverCustomWebdav": "Connetti a qualsiasi server WebDAV-compatibile",
             "discoverAmazonS3": "Amazon Web Services S3 archiviazione oggetti cloud",
             "discoverGoogleCloudStorage": "Google Cloud archiviazione oggetti S3-compatibile (5 GB gratis)",

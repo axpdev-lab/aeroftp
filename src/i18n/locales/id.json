@@ -2299,6 +2299,7 @@
             "infinicloudDiscovering": "Menemukan server node InfiniCloud...",
             "rebexDemoDisclaimer": "Server demo hanya-baca yang disediakan oleh Rebex. Rebex mengembangkan pustaka dan server .NET untuk transfer file yang aman (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Hubungkan ke layanan penyimpanan S3-kompatibel mana pun",
+            "discoverSwiftGeneric": "Penyimpanan objek OpenStack Swift self-hosted (Keystone v2 atau TempAuth)",
             "discoverCustomWebdav": "Hubungkan ke server WebDAV-kompatibel mana pun",
             "discoverAmazonS3": "Amazon Web Services S3 penyimpanan objek cloud",
             "discoverGoogleCloudStorage": "Google Cloud penyimpanan objek S3-kompatibel (5 GB gratis)",

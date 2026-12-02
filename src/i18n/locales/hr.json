@@ -2299,6 +2299,7 @@
             "infinicloudDiscovering": "Otkrivanje čvorišnog poslužitelja InfiniCloud...",
             "rebexDemoDisclaimer": "Demo poslužitelj samo za čitanje koji pruža Rebex. Rebex razvija .NET biblioteke i poslužitelje za siguran prijenos datoteka (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Povežite se na bilo koji S3-kompatibilni servis za pohranu",
+            "discoverSwiftGeneric": "Samohostirana pohrana objekata OpenStack Swift (Keystone v2 ili TempAuth)",
             "discoverCustomWebdav": "Povežite se na bilo koji WebDAV-kompatibilni poslužitelj",
             "discoverAmazonS3": "Amazon Web Services S3 pohrana objekata u oblaku",
             "discoverGoogleCloudStorage": "Google Cloud S3-kompatibilna pohrana objekata (5 GB besplatno)",

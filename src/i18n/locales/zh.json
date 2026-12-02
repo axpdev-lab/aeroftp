@@ -2299,6 +2299,7 @@
             "infinicloudDiscovering": "正在发现 InfiniCloud 节点服务器...",
             "rebexDemoDisclaimer": "由 Rebex 提供的只读演示服务器。Rebex 开发用于安全文件传输（SFTP、FTP/S、SSH）的 .NET 库和服务器。",
             "discoverCustomS3": "连接到任何 S3 兼容存储服务",
+            "discoverSwiftGeneric": "自托管 OpenStack Swift 对象存储（Keystone v2 或 TempAuth）",
             "discoverCustomWebdav": "连接到任何 WebDAV 兼容服务器",
             "discoverAmazonS3": "Amazon Web Services S3 云对象存储",
             "discoverGoogleCloudStorage": "Google Cloud S3 兼容对象存储（5 GB 免费）",

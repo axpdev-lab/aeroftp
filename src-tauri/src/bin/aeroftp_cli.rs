@@ -41416,11 +41416,39 @@ async fn cmd_cp(url: &str, from: &str, to: &str, cli: &Cli, format: OutputFormat
 fn parse_expires(s: &str) -> Option<u64> {
     let s = s.trim();
     if let Some(h) = s.strip_suffix('h') {
-        h.parse::<u64>().ok().map(|v| v * 3600)
+        h.parse::<u64>().ok().and_then(|v| v.checked_mul(3600))
     } else if let Some(d) = s.strip_suffix('d') {
-        d.parse::<u64>().ok().map(|v| v * 86400)
+        d.parse::<u64>().ok().and_then(|v| v.checked_mul(86400))
     } else {
         s.parse::<u64>().ok()
+    }
+}
+
+#[cfg(test)]
+mod parse_expires_tests {
+    use super::parse_expires;
+
+    /// An expiry in hours or days that does not fit in the seconds counter is
+    /// refused, not wrapped to a short one: the largest value that fits is
+    /// kept exactly, and the next one is no expiry at all.
+    #[test]
+    fn an_expiry_too_long_to_count_in_seconds_is_refused() {
+        let max_hours = u64::MAX / 3600;
+        let max_days = u64::MAX / 86400;
+        assert_eq!(
+            parse_expires(&format!("{max_hours}h")),
+            Some(max_hours * 3600)
+        );
+        assert_eq!(parse_expires(&format!("{}h", max_hours + 1)), None);
+        assert_eq!(
+            parse_expires(&format!("{max_days}d")),
+            Some(max_days * 86400)
+        );
+        assert_eq!(parse_expires(&format!("{}d", max_days + 1)), None);
+        assert_eq!(parse_expires("24h"), Some(86_400));
+        assert_eq!(parse_expires("7d"), Some(604_800));
+        assert_eq!(parse_expires("3600"), Some(3600));
+        assert_eq!(parse_expires("soon"), None);
     }
 }
 
@@ -41458,7 +41486,7 @@ async fn cmd_link(
         return 1;
     }
 
-    let options = ShareLinkOptions {
+    let options = match (ShareLinkOptions {
         expires_in_secs,
         password: password.map(|s| s.to_string()),
         permissions: if permissions == "view" {
@@ -41466,6 +41494,16 @@ async fn cmd_link(
         } else {
             Some(permissions.to_string())
         },
+    })
+    .checked(&provider.share_link_capabilities())
+    {
+        Ok(options) => options,
+        Err(e) => {
+            let code = provider_error_to_exit_code(&e);
+            print_error(format, &e.to_string(), code);
+            let _ = provider.disconnect().await;
+            return code;
+        }
     };
 
     match provider.create_share_link(path, options).await {
@@ -70106,6 +70144,19 @@ fn watch_event_paths(event: &notify::Event, root: &std::path::Path) -> Vec<std::
         .collect()
 }
 
+/// The debouncer settings of `sync --watch`. notify-debouncer-full 0.8
+/// drops every access kind by default, and `watch_event_paths` forwards a
+/// close after a write: the backend keeps that one next to the core kinds.
+fn watch_debouncer_config(timeout: std::time::Duration) -> notify_debouncer_full::Config {
+    notify_debouncer_full::Config::default()
+        .with_timeout(timeout)
+        .with_notify_config(
+            notify::Config::default().with_event_kinds(
+                notify::EventKindMask::CORE | notify::EventKindMask::ACCESS_CLOSE,
+            ),
+        )
+}
+
 /// Start a filesystem watcher and return a boxed handle (dropped to stop).
 /// Filtered, debounced paths are sent on `tx`.
 fn start_watch_watcher(
@@ -70133,8 +70184,7 @@ fn start_watch_watcher(
                 config,
             )
             .map_err(|e| format!("Failed to create poll watcher: {}", e))?;
-            // PollWatcher with notify 8 doesn't need explicit watch call for config,
-            // but we do need to add the path:
+            // The poll watcher is created without a path: add the root.
             let mut w = watcher;
             notify::Watcher::watch(&mut w, watch_path, notify::RecursiveMode::Recursive)
                 .map_err(|e| format!("Failed to watch path: {}", e))?;
@@ -70142,11 +70192,15 @@ fn start_watch_watcher(
         }
         _ => {
             // native or auto: use debounced watcher
-            use notify_debouncer_full::new_debouncer;
+            use notify_debouncer_full::{new_debouncer_opt, RecommendedCache};
 
             let (dtx, drx) = std::sync::mpsc::channel();
-            let mut debouncer = new_debouncer(debounce_dur, None, dtx)
-                .map_err(|e| format!("Failed to create watcher: {}", e))?;
+            let mut debouncer = new_debouncer_opt::<_, notify::RecommendedWatcher, _>(
+                watch_debouncer_config(debounce_dur),
+                dtx,
+                RecommendedCache::new(),
+            )
+            .map_err(|e| format!("Failed to create watcher: {}", e))?;
             debouncer
                 .watch(watch_path, notify::RecursiveMode::Recursive)
                 .map_err(|e| format!("Failed to watch path: {}", e))?;
@@ -106929,6 +106983,44 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("a user's file must be forwarded");
         assert!(seen.iter().any(|p| p.ends_with("b.txt")), "{seen:?}");
+    }
+
+    /// The backend mask of `sync --watch` on every platform: the core kinds
+    /// and a close after a write, nothing else. `watch_event_paths` drops
+    /// opens and read-only closes again in userspace, so only this pins the
+    /// mask itself.
+    #[test]
+    fn the_watch_debouncer_keeps_only_core_kinds_and_a_close_after_a_write() {
+        let timeout = std::time::Duration::from_millis(100);
+        assert_eq!(
+            watch_debouncer_config(timeout),
+            notify_debouncer_full::Config::default()
+                .with_timeout(timeout)
+                .with_notify_config(notify::Config::default().with_event_kinds(
+                    notify::EventKindMask::CORE | notify::EventKindMask::ACCESS_CLOSE,
+                ))
+        );
+    }
+
+    /// notify-debouncer-full 0.8 drops every access kind unless asked. A file
+    /// opened for writing and closed with nothing written raises only an open
+    /// and a close after a write on inotify, as a memory-mapped write does:
+    /// the real watcher must still forward it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_close_after_a_write_reaches_the_debounced_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let file = root.join("mapped.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _watcher = start_watch_watcher(&root, "native", 100, tx).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(std::fs::OpenOptions::new().write(true).open(&file).unwrap());
+        let seen = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a close after a write must be forwarded");
+        assert!(seen.iter().any(|p| p.ends_with("mapped.bin")), "{seen:?}");
     }
 
     /// m5 (same verification): an event that asks for a rescan (an inotify

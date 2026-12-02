@@ -3336,9 +3336,10 @@ pub fn protocol_class(proto: &str) -> &'static str {
         "sftp" => "SFTP",
         "scp" => "SCP",
         "s3" => "S3",
+        "swift" => "Swift",
         "azure" => "Azure",
         // Native API providers (Koofr, Jottacloud, OpenDrive, kDrive, Drime, FileLu,
-        // GitHub, GitLab, Swift, Immich, Backblaze, ...)
+        // GitHub, GitLab, Immich, Backblaze, ...)
         _ => "API",
     }
 }
@@ -10331,6 +10332,11 @@ pub(crate) mod tests {
         assert_eq!(protocol_class("dropbox"), "OAuth");
         assert_eq!(protocol_class("mega"), "E2E");
         assert_eq!(protocol_class("proton"), "E2E");
+        assert_eq!(
+            protocol_class("swift"),
+            "Swift",
+            "swift is its own object-storage class, matching the frontend"
+        );
         assert_eq!(
             protocol_class("koofr"),
             "API",

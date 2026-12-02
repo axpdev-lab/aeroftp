@@ -2299,6 +2299,7 @@
             "infinicloudDiscovering": "Inagundua seva ya nodi ya InfiniCloud...",
             "rebexDemoDisclaimer": "Seva ya maonyesho ya kusoma tu iliyotolewa na Rebex. Rebex inatengeneza maktaba na seva za .NET kwa uhamishaji salama wa faili (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Unganisha na huduma yoyote ya hifadhi inayolingana na S3",
+            "discoverSwiftGeneric": "Hifadhi ya vitu ya OpenStack Swift inayohifadhiwa binafsi (Keystone v2 au TempAuth)",
             "discoverCustomWebdav": "Unganisha na seva yoyote inayolingana na WebDAV",
             "discoverAmazonS3": "Hifadhi ya vitu kwenye wingu la Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Hifadhi ya vitu ya Google Cloud inayolingana na S3 (5 GB bure)",

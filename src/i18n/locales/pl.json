@@ -2299,6 +2299,7 @@
             "infinicloudDiscovering": "Wykrywanie serwera węzła InfiniCloud...",
             "rebexDemoDisclaimer": "Serwer demonstracyjny tylko do odczytu dostarczony przez Rebex. Rebex tworzy biblioteki i serwery .NET do bezpiecznego transferu plików (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Połącz z dowolną usługą przechowywania zgodną z S3",
+            "discoverSwiftGeneric": "Własny magazyn obiektów OpenStack Swift (Keystone v2 lub TempAuth)",
             "discoverCustomWebdav": "Połącz z dowolnym serwerem zgodnym z WebDAV",
             "discoverAmazonS3": "Magazyn obiektowy Amazon Web Services S3 w chmurze",
             "discoverGoogleCloudStorage": "Magazyn obiektowy Google Cloud zgodny z S3 (5 GB za darmo)",

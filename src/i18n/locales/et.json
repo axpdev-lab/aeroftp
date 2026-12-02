@@ -2299,6 +2299,7 @@
             "infinicloudDiscovering": "InfiniCloud sõlmeserveri avastamine...",
             "rebexDemoDisclaimer": "Rebex'i pakutav kirjutuskaitstud demoserver. Rebex arendab .NET teeke ja servereid turvalise failiedastuse jaoks (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Ühenda mis tahes S3-ühilduva salvestusteenusega",
+            "discoverSwiftGeneric": "Ise majutatud OpenStack Swift objektisalvestus (Keystone v2 või TempAuth)",
             "discoverCustomWebdav": "Ühenda mis tahes WebDAV-ühilduva serveriga",
             "discoverAmazonS3": "Amazon Web Services S3 pilvepõhine objektisalvestus",
             "discoverGoogleCloudStorage": "Google Cloud S3-ühilduv objektisalvestus (5 GB tasuta)",

@@ -2299,6 +2299,7 @@
             "infinicloudDiscovering": "Đang khám phá máy chủ nút InfiniCloud...",
             "rebexDemoDisclaimer": "Máy chủ demo chỉ đọc được cung cấp bởi Rebex. Rebex phát triển các thư viện và máy chủ .NET cho truyền tệp an toàn (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Kết nối với bất kỳ dịch vụ lưu trữ tương thích S3 nào",
+            "discoverSwiftGeneric": "Lưu trữ đối tượng OpenStack Swift tự lưu trữ (Keystone v2 hoặc TempAuth)",
             "discoverCustomWebdav": "Kết nối với bất kỳ máy chủ tương thích WebDAV nào",
             "discoverAmazonS3": "Lưu trữ đối tượng đám mây Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Lưu trữ đối tượng Google Cloud tương thích S3 (5 GB miễn phí)",

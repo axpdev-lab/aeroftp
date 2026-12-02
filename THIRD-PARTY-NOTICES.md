@@ -588,10 +588,10 @@ source version and its SHA-256.
 | noq | 1.3.0 | MIT OR Apache-2.0 | [Link](https://github.com/n0-computer/noq) |
 | noq-proto | 1.3.0 | MIT OR Apache-2.0 | [Link](https://github.com/n0-computer/noq) |
 | noq-udp | 1.3.0 | MIT OR Apache-2.0 | [Link](https://github.com/n0-computer/noq) |
-| notify | 8.2.2 | CC0-1.0 | [Link](https://github.com/notify-rs/notify.git) |
-| notify-debouncer-full | 0.6.0 | MIT OR Apache-2.0 | [Link](https://github.com/notify-rs/notify.git) |
+| notify | 9.0.0 | CC0-1.0 | [Link](https://github.com/notify-rs/notify.git) |
+| notify-debouncer-full | 0.8.0 | MIT OR Apache-2.0 | [Link](https://github.com/notify-rs/notify.git) |
 | notify-rust | 4.18.0 | MIT OR Apache-2.0 | [Link](https://github.com/hoodie/notify-rust) |
-| notify-types | 2.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/notify-rs/notify.git) |
+| notify-types | 2.3.1 | MIT OR Apache-2.0 | [Link](https://github.com/notify-rs/notify.git) |
 | nu-ansi-term | 0.50.3 | MIT | [Link](https://github.com/nushell/nu-ansi-term) |
 | num | 0.4.3 | MIT OR Apache-2.0 | [Link](https://github.com/rust-num/num) |
 | num-bigint | 0.4.8 | MIT OR Apache-2.0 | [Link](https://github.com/rust-num/num-bigint) |
@@ -19826,8 +19826,8 @@ SOFTWARE.
 
 **Used by component(s):**
 - `file-id@0.2.3` (cargo, file: `LICENSE-APACHE`)
-- `notify-debouncer-full@0.6.0` (cargo, file: `LICENSE-APACHE`)
-- `notify-types@2.1.0` (cargo, file: `LICENSE-APACHE`)
+- `notify-debouncer-full@0.8.0` (cargo, file: `LICENSE-APACHE`)
+- `notify-types@2.3.1` (cargo, file: `LICENSE-APACHE`)
 
 ```text
 Apache License
@@ -20037,8 +20037,8 @@ limitations under the License.
 
 **Used by component(s):**
 - `file-id@0.2.3` (cargo, file: `LICENSE-MIT`)
-- `notify-debouncer-full@0.6.0` (cargo, file: `LICENSE-MIT`)
-- `notify-types@2.1.0` (cargo, file: `LICENSE-MIT`)
+- `notify-debouncer-full@0.8.0` (cargo, file: `LICENSE-MIT`)
+- `notify-types@2.3.1` (cargo, file: `LICENSE-MIT`)
 
 ```text
 Copyright (c) 2023 Notify Contributors
@@ -31742,7 +31742,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ### Notice Entry 417
 
 **Used by component(s):**
-- `notify@8.2.2` (cargo, file: `LICENSE-CC0`)
+- `notify@9.0.0` (cargo, file: `LICENSE-CC0`)
   - No copyright notice is shipped in the package
 
 ```text
@@ -46534,7 +46534,7 @@ DEALINGS IN THE SOFTWARE.
 ### Standard License: CC0-1.0
 
 Authors for the following components as listed in package manifests or reviewed attributions:
-- `notify@8.2.2` - SPDX: `CC0-1.0` (authors: Félix Saparelli <me@passcod.name>, Daniel Faust <hessijames@gmail.com>, Aron Heinecke <Ox0p54r36@t-online.de>)
+- `notify@9.0.0` - SPDX: `CC0-1.0` (authors: Félix Saparelli <me@passcod.name>, Daniel Faust <hessijames@gmail.com>, Aron Heinecke <Ox0p54r36@t-online.de>)
   - No copyright notice is shipped in the package
 
 ```text

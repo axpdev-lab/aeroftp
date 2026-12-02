@@ -2299,6 +2299,7 @@
             "infinicloudDiscovering": "InfiniCloud კვანძის სერვერის მოძიება...",
             "rebexDemoDisclaimer": "Rebex-ის მიერ მოწოდებული მხოლოდ წაკითხვის დემო სერვერი. Rebex ავითარებს .NET ბიბლიოთეკებს და სერვერებს უსაფრთხო ფაილის გადაცემისთვის (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "დაუკავშირდით ნებისმიერ S3-თავსებად შენახვის სერვისს",
+            "discoverSwiftGeneric": "თვითჰოსტირებული OpenStack Swift ობიექტების შენახვა (Keystone v2/TempAuth)",
             "discoverCustomWebdav": "დაუკავშირდით ნებისმიერ WebDAV-თავსებად სერვერს",
             "discoverAmazonS3": "Amazon Web Services S3 ღრუბლოვანი ობიექტების შენახვა",
             "discoverGoogleCloudStorage": "Google Cloud S3-თავსებადი ობიექტების შენახვა (5 GB უფასო)",

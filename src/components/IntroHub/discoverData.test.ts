@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+import { describe, expect, it } from 'vitest';
+import { buildDiscoverCategories, DISCOVER_DESC_KEYS, getTotalServiceCount } from './discoverData';
+
+describe('Add Service grid: generic OpenStack Swift tile', () => {
+    it('appears in the object-storage category, searchable and launchable to the plain Swift form', () => {
+        const objectStorage = buildDiscoverCategories().find(c => c.id === 'object-storage');
+        expect(objectStorage).toBeDefined();
+        const tile = objectStorage!.items.find(i => i.id === 'swift-generic');
+        expect(tile).toBeDefined();
+        expect(tile!.name).toBe('OpenStack Swift');
+        expect(tile!.protocol).toBe('swift');
+        // No providerId: the tile launches Quick Connect on the generic Swift
+        // form (auth URL, account, password/key), not on Blomp's preset.
+        expect(tile!.providerId).toBeUndefined();
+        expect(tile!.badge).toBe('Swift');
+        expect(tile!.isGeneric).toBe(true);
+        expect(tile!.searchAliases).toEqual(expect.arrayContaining(['openstack', 'swift']));
+    });
+
+    it('is counted in the canonical Add Service total', () => {
+        const total = getTotalServiceCount();
+        const sum = buildDiscoverCategories().reduce((n, c) => n + c.count, 0) + 1;
+        expect(total).toBe(sum);
+        expect(total).toBeGreaterThan(0);
+    });
+
+    it('does not displace Blomp from the cloud-storage category', () => {
+        const cloud = buildDiscoverCategories().find(c => c.id === 'cloud-storage');
+        expect(cloud!.items.find(i => i.id === 'blomp')).toBeDefined();
+    });
+
+    it('describes only the auth flows the connector supports, via a translation key', () => {
+        const tile = buildDiscoverCategories().flatMap(c => c.items).find(i => i.id === 'swift-generic')!;
+        // The connector speaks Keystone v2 / TempAuth only: the public text
+        // must not promise "any Keystone cloud" or "any Swift cloud".
+        expect(tile.description).not.toMatch(/any [A-Za-z ]*cloud/i);
+        expect(tile.description).toContain('Keystone v2');
+        // The description follows the UI language instead of staying English.
+        expect(DISCOVER_DESC_KEYS['swift-generic']).toBe('protocol.discoverSwiftGeneric');
+    });
+});
