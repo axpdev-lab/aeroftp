@@ -11,7 +11,7 @@ import { FolderTransferFailedError, fileBatchCommand, folderTransferFailure, fol
 import type { FolderTransferOutcome } from '../utils/fileBatchRouting';
 import { asLocalFileEntry, localRowNameClashes, selectedLocalTrees } from '../utils/localSelection';
 import { isWindowsLocalPath, isSafeRemoteDownloadName, remoteDownloadTarget } from '../utils/localPath';
-import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey } from '../utils/transferErrorClassifier';
+import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams } from '../utils/transferErrorClassifier';
 import { pushPendingFileEntry, removePendingFileEntry } from '../hooks/useTransferEvents';
 import { isCancelledTransferError } from '../utils/transferQueueJournal';
 import { isDeletionCancelled } from '../utils/localTrash';
@@ -356,7 +356,7 @@ export function fixture(options: Options = {}) {
     // any t() call through the mock to pin which path a failure line names.
     t: tMock,
     notify, toastError, showToastNotifications, withoutErrorTag,
-    formatTransferErrorReason, pushPendingFileEntry, removePendingFileEntry,
+    formatTransferErrorReason, redactCredentialParams, pushPendingFileEntry, removePendingFileEntry,
     refreshLocalPanelForPath, loadRemoteFiles, loadLocalFiles, crossPanelDropRef, setScanningState: vi.fn(), INITIAL_SCANNING_STATE,
     requestGitHubBatchCommitMessage, setGitHubSyncWarning: vi.fn(),
     fileClipboardRef: { current: null as null | { files: ClipboardFiles; isRemote: boolean; sourceDir: string; operation: 'cut' | 'copy' } },
@@ -404,5 +404,5 @@ export function fixture(options: Options = {}) {
   const switchServer = (change: Partial<ConnectionParams> = { server: 'b.example' }) => {
     live.params = { ...live.params, ...change };
   };
-  return { hardStop, nativeCancel, switchVault, aeroVaultSessionRef: context.aeroVaultSessionRef, switchServer, liveConnectionParams, connectPhase: context.remoteConnectPhaseRef, teardowns: context.backendTeardownsRef, uncertain: context.backendUncertainRef, confirmations: context.backendConfirmationsRef, snapshotQueuedTarget: targetChecks.snapshotQueuedTarget, targetChecks, saveDevToolsFile, fileClipboardRef: context.fileClipboardRef, clipboardCopy, clipboardCut, clipboardPaste, downloadFile, uploadFile, drop, invoke, written, commits, panels, setSelectedRemoteFiles: context.setSelectedRemoteFiles, checkOverwrite, checkFolderOverwrite, requestGitHubBatchCommitMessage, notify, toastError, t: tMock, humanLog, activityLogEntries, errorLogEntries: () => activityLogEntries.filter(e => e.status === 'error'), transferQueue, row, batchCancelledRef, stopCountRef, deleteGesturesRef, retryCallbacksRef, retryAllFailedItems, refreshLocalPanelForPath, loadRemoteFiles };
+  return { hardStop, nativeCancel, switchVault, aeroVaultSessionRef: context.aeroVaultSessionRef, switchServer, liveConnectionParams, connectPhase: context.remoteConnectPhaseRef, teardowns: context.backendTeardownsRef, uncertain: context.backendUncertainRef, confirmations: context.backendConfirmationsRef, snapshotQueuedTarget: targetChecks.snapshotQueuedTarget, targetChecks, saveDevToolsFile, fileClipboardRef: context.fileClipboardRef, clipboardCopy, clipboardCut, clipboardPaste, downloadFile, uploadFile, drop, invoke, written, commits, panels, setSelectedRemoteFiles: context.setSelectedRemoteFiles, checkOverwrite, checkFolderOverwrite, requestGitHubBatchCommitMessage, notify, toastError, t: tMock, humanLog, activityLogEntries, errorLogEntries: () => activityLogEntries.filter(e => e.status === 'error'), pendingFileLogIds: context.pendingFileLogIds, pendingFileTargetPaths: context.pendingFileTargetPaths, transferQueue, row, batchCancelledRef, stopCountRef, deleteGesturesRef, retryCallbacksRef, retryAllFailedItems, refreshLocalPanelForPath, loadRemoteFiles };
 }

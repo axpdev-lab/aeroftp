@@ -7,6 +7,7 @@ import { transformWithOxc } from 'vite';
 import { splitForFileBatch } from '../utils/fileBatchRouting';
 import { usesProviderApi } from '../types';
 import { isCancelledTransferError } from '../utils/transferQueueJournal';
+import { redactCredentialParams } from '../utils/transferErrorClassifier';
 import app from '../App.tsx?raw';
 import { DEFAULT_CONFIG, useCircuitBreaker } from '../hooks/useCircuitBreaker';
 import { INBOX, LOCAL, REMOTE, SUB, fixture, folder, local, remote, type Options } from './appTransfers.testkit';
@@ -71,7 +72,7 @@ async function uploadPicked(f: ReturnType<typeof fixture>, circuit: ReturnType<t
     captureGuiTarget: async (check: () => void) => { check(); const epoch = await f.invoke('provider_gui_target_epoch'); check(); return epoch; },
     QueuedTargetChangedError: Error,
     uploadFile: f.uploadFile, notify: f.notify, checkOverwrite: f.checkOverwrite,
-    humanLog: f.humanLog, isCancelledTransferError,
+    humanLog: f.humanLog, isCancelledTransferError, redactCredentialParams,
     joinRemotePath: (dir: string, name: string) => `${dir}/${name}`,
   };
   const run = new Function(...Object.keys(context), pickerCode)(...Object.values(context));
@@ -905,9 +906,44 @@ describe('bot review on #1643: early failures keep the supplied destination, pos
   it('the unified plan loops toast only after a post-execution refusal (no notify.error in their catches)', () => {
     // The two per-entry catches run after uploadFile/downloadFile already
     // wrote the entry's failure line: they must toast, never log again.
-    expect(app).toContain("notify.errorToastOnly(t('toast.uploadFailed') || 'Upload failed', `${entry.name}: ${String(e)}`)");
-    expect(app).toContain("notify.errorToastOnly(t('toast.downloadFailed') || 'Download failed', `${entry.name}: ${String(e)}`)");
+    expect(app).toContain("notify.errorToastOnly(t('toast.uploadFailed') || 'Upload failed', `${entry.name}: ${redactCredentialParams(String(e))}`)");
+    expect(app).toContain("notify.errorToastOnly(t('toast.downloadFailed') || 'Download failed', `${entry.name}: ${redactCredentialParams(String(e))}`)");
     expect(app).not.toContain("notify.error(t('toast.uploadFailed') || 'Upload failed', `${entry.name}");
     expect(app).not.toContain("notify.error(t('toast.downloadFailed') || 'Download failed', `${entry.name}");
+  });
+});
+
+describe('bot review on #1643 final round: credential redaction, batch download local target', () => {
+  it.each(['upload', 'download'] as const)('a signed-URL secret in a %s transport error is redacted from the log line and the toast', async direction => {
+    const err = 'Transfer failed: https://cdn.example/f.bin?X-Amz-Credential=AKIAEXAMPLE%2Fdate&X-Amz-Signature=SECRETVALUE123&sig=TOPSECRET456&token=tok789';
+    const f = fixture({ folders: { [LOCAL]: [local('up.txt')], [REMOTE]: [remote('up.txt')] }, fail: () => err });
+    if (direction === 'upload') {
+      await f.uploadFile(`${LOCAL}/up.txt`, 'up.txt', false, 10, true);
+    } else {
+      await f.downloadFile(`${REMOTE}/up.txt`, 'up.txt', '/downloads', false, 10, true);
+    }
+    const logText = f.activityLogEntries.map(e => e.message).join('\n')
+      + JSON.stringify(f.t.mock.calls)
+      + JSON.stringify(f.humanLog.logRaw.mock.calls)
+      + JSON.stringify(f.humanLog.updateEntry.mock.calls);
+    for (const secret of ['SECRETVALUE123', 'TOPSECRET456', 'tok789', 'AKIAEXAMPLE']) {
+      expect(logText).not.toContain(secret);
+    }
+    expect(logText).toContain('[redacted]');
+    const toastText = JSON.stringify(f.toastError.mock.calls);
+    for (const secret of ['SECRETVALUE123', 'TOPSECRET456', 'tok789', 'AKIAEXAMPLE']) {
+      expect(toastText).not.toContain(secret);
+    }
+  });
+
+  it('runFileBatch registers a download batch\'s local destination under its "N files" label, cleaned in finally', () => {
+    const batchStart = app.indexOf('const runFileBatch = useLatestCallback(');
+    const batch = app.slice(batchStart, app.indexOf('\n  const uploadMultipleFiles =', batchStart));
+    // The backend names the batch "N files" (provider_commands.rs) and its
+    // start.path is the first entry's remote folder: the local destination is
+    // registered under that label for downloads only, so the start binds it
+    // and child file_error events map remote paths onto it.
+    expect(batch).toMatch(/if \(isDownload\) pushPendingFileEntry\(pendingFileTargetPaths\.current, batchLabel, targetDir\);/);
+    expect(batch).toContain('removePendingFileEntry(pendingFileTargetPaths.current, batchLabel, targetDir)');
   });
 });

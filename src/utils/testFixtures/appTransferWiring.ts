@@ -14,7 +14,7 @@ import { fileBatchCommand, folderTransferIsComplete, keepsSingleFilePath } from 
 import { createFileBatchDispatcher, rearmedOnUserAction } from '../../components/transferQueueActions';
 import { isTargetChangedRefusal } from '../targetChanged';
 import { isWindowsLocalPath, isSafeRemoteDownloadName, remoteDownloadTarget } from '../localPath';
-import { formatTransferErrorReason } from '../transferErrorClassifier';
+import { formatTransferErrorReason, redactCredentialParams } from '../transferErrorClassifier';
 import { pushPendingFileEntry, removePendingFileEntry } from '../../hooks/useTransferEvents';
 
 
@@ -134,7 +134,7 @@ export function fixture(options: { hold?: { holdFileCompletions: (ids: readonly 
     downloadSegments: 0, sftpDownloadPreset: 'balanced', supportsFtpTransferPresets: false,
     buildSftpDownloadPresetPayload: () => ({}), resolveFtpDownloadSegments: () => 0,
     formatBytes: (size: number) => String(size), t: (key: string) => key, notify, toastError, showToastNotifications, withoutErrorTag,
-    formatTransferErrorReason, pushPendingFileEntry, removePendingFileEntry,
+    formatTransferErrorReason, redactCredentialParams, pushPendingFileEntry, removePendingFileEntry,
     // Outside React, a function from useLatestCallback is the function itself.
     useLatestCallback: <F,>(fn: F) => fn,
   };

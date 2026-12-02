@@ -5,6 +5,7 @@ import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import { isDeletionCancelled } from './localTrash';
 import { splitForFileBatch } from './fileBatchRouting';
+import { redactCredentialParams } from './transferErrorClassifier';
 import { createUnifiedTransferPlan } from './unifiedTransferPlanner';
 import { createLocalEndpoint } from './panelEndpoints';
 import { asLocalFileEntry, localRowNameClashes, selectedLocalTrees } from './localSelection';
@@ -734,7 +735,7 @@ describe('a transfer plan whose server changes after it was made', () => {
             setUnifiedTransferExecuting: vi.fn(), setPendingUnifiedTransferPlan: vi.fn(),
             splitForFileBatch: route === 'batch' ? splitForFileBatch : (items: unknown[]) => ({ batch: [], sequential: [...items] }),
             currentRemotePath: REMOTE, uploadFile: f.uploadFile, downloadFile: f.downloadFile,
-            notify: f.notify, t: (key: string) => key, loadRemoteFiles: f.loadRemoteFiles,
+            notify: f.notify, t: (key: string) => key, redactCredentialParams, loadRemoteFiles: f.loadRemoteFiles,
         };
         const execute = new Function(...Object.keys(context), `${code}; return executeUnifiedTransferPlan;`)(...Object.values(context)) as () => Promise<void>;
         await execute();
@@ -766,7 +767,7 @@ describe('a transfer plan whose server changes after it was made', () => {
             setUnifiedTransferExecuting: vi.fn(), setPendingUnifiedTransferPlan: vi.fn(),
             splitForFileBatch: (items: unknown[]) => ({ batch: [], sequential: [...items] }),
             currentRemotePath: REMOTE, uploadFile: f.uploadFile, downloadFile: f.downloadFile,
-            notify: f.notify, t: (key: string) => key, loadRemoteFiles: f.loadRemoteFiles,
+            notify: f.notify, t: (key: string) => key, redactCredentialParams, loadRemoteFiles: f.loadRemoteFiles,
         };
         const execute = new Function(...Object.keys(context), `${code}; return executeUnifiedTransferPlan;`)(...Object.values(context)) as () => Promise<void>;
         await execute();
@@ -935,7 +936,7 @@ describe('a transfer plan whose server changes during its first entry', () => {
             // The per-entry path, where each entry asks its own overwrite question.
             splitForFileBatch: (items: unknown[]) => ({ batch: [], sequential: [...items] }),
             currentRemotePath: REMOTE, uploadFile: f.uploadFile, downloadFile: f.downloadFile,
-            notify: f.notify, t: (key: string) => key, loadRemoteFiles: f.loadRemoteFiles,
+            notify: f.notify, t: (key: string) => key, redactCredentialParams, loadRemoteFiles: f.loadRemoteFiles,
         };
         const execute = new Function(...Object.keys(context), `${code}; return executeUnifiedTransferPlan;`)(...Object.values(context)) as () => Promise<void>;
         await execute();
@@ -973,7 +974,7 @@ describe('a transfer plan whose server changes during its first entry', () => {
             setUnifiedTransferExecuting: vi.fn(), setPendingUnifiedTransferPlan: vi.fn(),
             splitForFileBatch: (items: unknown[]) => ({ batch: [], sequential: [...items] }),
             currentRemotePath: REMOTE, uploadFile: f.uploadFile, downloadFile: f.downloadFile, remoteFiles: [],
-            notify: f.notify, t: (key: string) => key, loadRemoteFiles: f.loadRemoteFiles, loadLocalFiles: vi.fn(), loadLocalFiles2: vi.fn(),
+            notify: f.notify, t: (key: string) => key, redactCredentialParams, loadRemoteFiles: f.loadRemoteFiles, loadLocalFiles: vi.fn(), loadLocalFiles2: vi.fn(),
         };
         const execute = new Function(...Object.keys(context), `${code}; return executeUnifiedTransferPlan;`)(...Object.values(context)) as () => Promise<void>;
         // The frontend target is the plan's own throughout: only the backend refuses.
@@ -1011,7 +1012,7 @@ describe('a transfer plan whose server changes during its first entry', () => {
             splitForFileBatch: route === 'batch' ? splitForFileBatch : (items: unknown[]) => ({ batch: [], sequential: [...items] }),
             // The panel stands in REMOTE; the plan was made for its Inbox.
             currentRemotePath: REMOTE, uploadFile: f.uploadFile, downloadFile: f.downloadFile,
-            notify: f.notify, t: (key: string) => key, loadRemoteFiles: f.loadRemoteFiles,
+            notify: f.notify, t: (key: string) => key, redactCredentialParams, loadRemoteFiles: f.loadRemoteFiles,
         };
         const execute = new Function(...Object.keys(context), `${code}; return executeUnifiedTransferPlan;`)(...Object.values(context)) as () => Promise<void>;
         await execute();
@@ -1045,7 +1046,7 @@ describe('a transfer plan whose server changes during its first entry', () => {
             setUnifiedTransferExecuting: vi.fn(), setPendingUnifiedTransferPlan: vi.fn(),
             // The batch path: two plain files go out as one batch.
             splitForFileBatch, currentRemotePath: REMOTE, uploadFile: f.uploadFile, downloadFile: f.downloadFile,
-            notify: f.notify, t: (key: string) => key, loadRemoteFiles: f.loadRemoteFiles,
+            notify: f.notify, t: (key: string) => key, redactCredentialParams, loadRemoteFiles: f.loadRemoteFiles,
         };
         const execute = new Function(...Object.keys(context), `${code}; return executeUnifiedTransferPlan;`)(...Object.values(context)) as () => Promise<void>;
         await execute();

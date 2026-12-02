@@ -493,6 +493,60 @@ describe('pre-review #1643: error without start, read-only marker, late-start ra
         expect(err).toBeDefined();
         expect(err!.message).toContain('/x/f100.bin'); // its own bound target survived the cap
     });
+
+    it('(p) the cap never evicts a running transfer\'s binding: A keeps /a/report.csv across 100 live others and does not consume B\'s pending target', async () => {
+        const { entries, controls } = await mount('/', '/home/u');
+        // A is the first of 101 live targeted transfers.
+        controls.pendingFileTargetPaths.current.set('report.csv', ['/a/report.csv']);
+        await emit({ event_type: 'start', transfer_id: 't-a', filename: 'report.csv', direction: 'upload' });
+        for (let i = 0; i < 100; i++) {
+            controls.pendingFileTargetPaths.current.set(`g${i}.bin`, [`/x/g${i}.bin`]);
+            await emit({ event_type: 'start', transfer_id: `t-${i}`, filename: `g${i}.bin`, direction: 'upload' });
+        }
+        // B registers the same filename while A is still running.
+        controls.pendingFileTargetPaths.current.set('report.csv', ['/b/report.csv']);
+        await emit({ event_type: 'error', transfer_id: 't-a', filename: 'report.csv', direction: 'upload', message: 'boom' });
+
+        const aError = entries.filter(e => e.status === 'error').find(e => e.message.includes('boom'));
+        expect(aError).toBeDefined();
+        expect(aError!.message).toContain('/a/report.csv');
+        expect(aError!.message).not.toContain('/b/report.csv');
+        expect(controls.pendingFileTargetPaths.current.get('report.csv')).toEqual(['/b/report.csv']);
+    });
+
+    it('(q) a batch download child\'s file_error maps the remote path onto the batch\'s bound local destination', async () => {
+        const { entries, controls } = await mount('/remote', '/home/u');
+        // App registers the batch's local destination under its "N files" label.
+        controls.pendingFileTargetPaths.current.set('2 files', ['/home/u/Downloads/photos']);
+        // Batch start: filename is the label, path is the first entry's remote folder.
+        await emit({ event_type: 'start', transfer_id: 'dl-files-1', filename: '2 files', direction: 'download', path: '/remote/photos' });
+        await emit({ event_type: 'file_start', transfer_id: 'dl-files-1-0', filename: 'a.jpg', path: '/remote/photos/a.jpg', direction: 'download' });
+        await emit({ event_type: 'file_error', transfer_id: 'dl-files-1-0', filename: 'a.jpg', path: '/remote/photos/a.jpg', direction: 'download', message: 'io error' });
+
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(1);
+        expect(errorEntries[0].message).toContain('/home/u/Downloads/photos/a.jpg');
+        expect(errorEntries[0].message).not.toContain('/remote/photos');
+    });
+
+    it('(r) a signed-URL secret in an error event is redacted from the log line and the toast', async () => {
+        const { entries, toastErrorOnly } = await mount('/', '/home/u');
+        await emit({
+            event_type: 'error', transfer_id: 't-sec', filename: 'x.bin', direction: 'upload',
+            message: 'Upload failed: https://cdn.example/x.bin?X-Amz-Signature=SECRETVALUE123&sig=TOPSECRET456&token=tok789',
+        });
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(1);
+        for (const secret of ['SECRETVALUE123', 'TOPSECRET456', 'tok789']) {
+            expect(errorEntries[0].message).not.toContain(secret);
+        }
+        expect(errorEntries[0].message).toContain('[redacted]');
+        expect(toastErrorOnly).toHaveBeenCalledTimes(1);
+        const toastText = JSON.stringify(toastErrorOnly.mock.calls);
+        for (const secret of ['SECRETVALUE123', 'TOPSECRET456', 'tok789']) {
+            expect(toastText).not.toContain(secret);
+        }
+    });
 });
 
 describe('transfer.resumeConnectConfirm plural', () => {

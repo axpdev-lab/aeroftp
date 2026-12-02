@@ -6,7 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { guardedUnlisten } from './useTauriListener';
 import { TransferEvent, TransferProgress } from '../types';
 import { dispatchTransferToast } from '../components/Transfer/TransferToastContainer';
-import { formatTransferErrorReason } from '../utils/transferErrorClassifier';
+import { formatTransferErrorReason, redactCredentialParams } from '../utils/transferErrorClassifier';
 import { READ_ONLY_ERROR_PREFIX } from '../utils/aeroShare';
 import { createDeferredRefresh } from '../utils/deferredRefresh';
 import { rowForFileStart } from '../components/transferQueueActions';
@@ -621,24 +621,16 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           // of another same-named transfer must not consume the next entry.
           transferIdToBoundTarget.current.set(data.transfer_id, knownTarget);
           if (transferIdToBoundTarget.current.size > 100) {
-            // Never evict a running transfer's binding: its terminal event
-            // must still find its own target. Evict the oldest finished one;
-            // only if every binding belongs to a running transfer, evict the
-            // oldest at all (the map stays bounded).
-            let evicted = false;
+            // Never evict a running transfer's binding (including the one
+            // just inserted: transferIdToLogId registers it right after this
+            // cap): its terminal event must still find its own target. Only
+            // finished bindings are evicted; terminal paths release theirs,
+            // so an all-running overflow simply waits for one to end.
             for (const id of transferIdToBoundTarget.current.keys()) {
-              // The just-inserted binding belongs to the transfer now starting
-              // (transferIdToLogId registers it right after this cap): never
-              // evict it here.
               if (id !== data.transfer_id && !transferIdToLogId.current.has(id)) {
                 transferIdToBoundTarget.current.delete(id);
-                evicted = true;
                 break;
               }
-            }
-            if (!evicted) {
-              const oldest = transferIdToBoundTarget.current.keys().next().value;
-              if (oldest !== undefined) transferIdToBoundTarget.current.delete(oldest);
             }
           }
         }
@@ -1197,7 +1189,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
 
         const queueId = transferIdToQueueId.current.get(data.transfer_id);
         if (queueId) {
-          transferQueue.failTransfer(queueId, data.message || 'Transfer failed');
+          transferQueue.failTransfer(queueId, redactCredentialParams(data.message || 'Transfer failed'));
           transferIdToQueueId.current.delete(data.transfer_id);
         }
         cleanupTrackedTransferEntries(
@@ -1220,7 +1212,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         if (typeof data.message === 'string' && data.message.includes(READ_ONLY_ERROR_PREFIX)) {
           toastErrorOnly(t('aeroShare.toast.readOnlyTitle'), t('aeroShare.toast.readOnlyBody'));
         } else {
-          toastErrorOnly(t('transfer.failed'), data.message);
+          toastErrorOnly(t('transfer.failed'), redactCredentialParams(String(data.message ?? '')));
         }
       } else if (data.event_type === 'cancelled') {
         window.dispatchEvent(new CustomEvent(TRANSFER_BATCH_FINISHED_EVENT, { detail: data }));

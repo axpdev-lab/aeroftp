@@ -264,7 +264,7 @@ import { StatusBar } from './components/StatusBar';
 import { TransferQueue, useTransferQueue } from './components/TransferQueue';
 import { createFileBatchDispatcher, dispatchGuardForGesture, rearmedOnUserAction } from './components/transferQueueActions';
 import { useCircuitBreaker } from './hooks/useCircuitBreaker';
-import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, withoutErrorTag } from './utils/transferErrorClassifier';
+import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams, withoutErrorTag } from './utils/transferErrorClassifier';
 import {
   buildJournalEntries,
   displayPathForRestore,
@@ -12019,7 +12019,7 @@ const App: React.FC = () => {
       if (throwsTransferError(onError, error)) throw isTargetChangedRefusal(error) ? new QueuedTargetChangedError(String(error)) : error;
       // Don't spam toasts when batch was cancelled: one summary toast is enough
       if (!batchCancelledRef.current) {
-        notify.errorToastOnly(t('toast.downloadFailed'), String(error));
+        notify.errorToastOnly(t('toast.downloadFailed'), redactCredentialParams(String(error)));
       }
     } finally {
       // Clean the pending entries this call pushed, whatever the outcome:
@@ -12301,7 +12301,7 @@ const App: React.FC = () => {
       else humanLog.logRaw(uploadErrKey, 'UPLOAD', uploadErrParams, 'error');
       if (throwsTransferError(onError, error)) throw isTargetChangedRefusal(error) ? new QueuedTargetChangedError(String(error)) : error;
       if (!batchCancelledRef.current) {
-        notify.errorToastOnly(t('toast.uploadFailed'), String(error));
+        notify.errorToastOnly(t('toast.uploadFailed'), redactCredentialParams(String(error)));
       }
     } finally {
       // Clean the pending entries this call pushed, whatever the outcome:
@@ -13602,7 +13602,7 @@ const App: React.FC = () => {
             // Post-execution refusal: uploadFile already wrote this entry's
             // single failure line before rethrowing, so toast only here.
             if (!stoppedSinceStart()) {
-              notify.errorToastOnly(t('toast.uploadFailed') || 'Upload failed', `${entry.name}: ${String(e)}`);
+              notify.errorToastOnly(t('toast.uploadFailed') || 'Upload failed', `${entry.name}: ${redactCredentialParams(String(e))}`);
             }
             // The plan's target refused this entry, here or in the backend
             // (a stale epoch, as after a reconnect, while the panel still
@@ -13667,7 +13667,7 @@ const App: React.FC = () => {
             // Post-execution refusal: downloadFile already wrote this entry's
             // single failure line before rethrowing, so toast only here.
             if (!stoppedSinceStart()) {
-              notify.errorToastOnly(t('toast.downloadFailed') || 'Download failed', `${entry.name}: ${String(e)}`);
+              notify.errorToastOnly(t('toast.downloadFailed') || 'Download failed', `${entry.name}: ${redactCredentialParams(String(e))}`);
             }
             // The plan's target refused this entry, here or in the backend
             // (a stale epoch, as after a reconnect, while the panel still
@@ -14901,7 +14901,7 @@ const App: React.FC = () => {
             break;
           }
           if (!pasteStopped()) {
-            notify.errorToastOnly(t(sourceIsRemote ? 'toast.downloadFailed' : 'toast.uploadFailed'), `${file.name}: ${String(e)}`);
+            notify.errorToastOnly(t(sourceIsRemote ? 'toast.downloadFailed' : 'toast.uploadFailed'), `${file.name}: ${redactCredentialParams(String(e))}`);
           }
         }
       }
@@ -15402,6 +15402,13 @@ const App: React.FC = () => {
       // The batch id is ours, so each row is registered against its per-file
       // event id (`<batchId>-<index>`) before anything starts.
       const batchId = `${isDownload ? 'dl' : 'ul'}-files-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      // A download batch's start event names it "N files" (the backend's
+      // display name for the entry count) and carries the first entry's
+      // remote folder as its path: register the local destination under
+      // that label, so the start binds it and a child's file_error maps its
+      // remote path onto the local one (useTransferEvents.ts).
+      const batchLabel = `${batchEntries.length} file${batchEntries.length === 1 ? '' : 's'}`;
+      if (isDownload) pushPendingFileEntry(pendingFileTargetPaths.current, batchLabel, targetDir);
       if (isProvider) registerFileBatchRows(batchId, queueIds);
       const params = {
         expected_gui_target: attempt.epoch,
@@ -15462,11 +15469,17 @@ const App: React.FC = () => {
         // forbids, a locked crypt store): no file event will ever settle these
         // queue rows, so settle them here instead of leaving them pending.
         result.failed += batchEntries.length;
-        for (const id of queueIds) transferQueue.failTransfer(id, String(error));
+        for (const id of queueIds) transferQueue.failTransfer(id, redactCredentialParams(String(error)));
         if (!batchCancelledRef.current) {
-          notify.error(t(isDownload ? 'toast.downloadFailed' : 'toast.uploadFailed'), String(error));
+          notify.error(t(isDownload ? 'toast.downloadFailed' : 'toast.uploadFailed'), redactCredentialParams(String(error)));
         }
-      } finally { releaseCompletion(); }
+      } finally {
+        releaseCompletion();
+        // The batch start consumes the label entry; this removes it only
+        // when no start ever arrived (equality guard keeps a concurrent
+        // same-count batch's entry intact).
+        if (isDownload) removePendingFileEntry(pendingFileTargetPaths.current, batchLabel, targetDir);
+      }
       return landedIds;
     });
 
@@ -15784,7 +15797,7 @@ const App: React.FC = () => {
                     preReason ? { filename: preTarget, reason: preReason } : { filename: preTarget }, 'error');
                 }
                 // The failure line is already in the Activity Log: toast only.
-                notify.errorToastOnly(t('toast.uploadFailed'), String(error));
+                notify.errorToastOnly(t('toast.uploadFailed'), redactCredentialParams(String(error)));
               }
             }
           }));
@@ -15892,7 +15905,7 @@ const App: React.FC = () => {
               } catch (error) {
                 transferQueue.failTransfer(item.id, String(error));
                 // uploadFile already wrote the one failure line: toast only.
-                if (!batchCancelledRef.current) notify.errorToastOnly(t('toast.uploadFailed'), String(error));
+                if (!batchCancelledRef.current) notify.errorToastOnly(t('toast.uploadFailed'), redactCredentialParams(String(error)));
               }
             }
             resetOverwriteSettings();
@@ -16041,7 +16054,7 @@ const App: React.FC = () => {
               if (!result || result.isFatal || !result.retryable || result.shouldPause || attempt >= maxUploadRetries) {
                 transferQueue.failTransfer(item.id, String(error));
                 // uploadFile already wrote the one failure line: toast only.
-                notify.errorToastOnly(t('toast.uploadFailed'), String(error));
+                notify.errorToastOnly(t('toast.uploadFailed'), redactCredentialParams(String(error)));
                 break;
               }
             }
@@ -16156,7 +16169,7 @@ const App: React.FC = () => {
                   preReason ? { filename: preTarget, reason: preReason } : { filename: preTarget }, 'error');
               }
               // The failure line is already in the Activity Log: toast only.
-              notify.errorToastOnly(t('toast.uploadFailed'), String(error));
+              notify.errorToastOnly(t('toast.uploadFailed'), redactCredentialParams(String(error)));
             }
           }
         }));
@@ -16279,7 +16292,7 @@ const App: React.FC = () => {
             if (!result || result.isFatal || !result.retryable || result.shouldPause || attempt >= maxUploadRetries) {
               transferQueue.failTransfer(item.id, String(error));
               // uploadFile already wrote the one failure line: toast only.
-              notify.errorToastOnly(t('toast.uploadFailed'), String(error));
+              notify.errorToastOnly(t('toast.uploadFailed'), redactCredentialParams(String(error)));
               break;
             }
           }
@@ -16413,7 +16426,7 @@ const App: React.FC = () => {
                   preReason ? { filename: preTarget, reason: preReason } : { filename: preTarget }, 'error');
               }
               // The failure line is already in the Activity Log: toast only.
-              notify.errorToastOnly(t('toast.downloadFailed'), String(error));
+              notify.errorToastOnly(t('toast.downloadFailed'), redactCredentialParams(String(error)));
             }
           }
         }));
@@ -16574,7 +16587,7 @@ const App: React.FC = () => {
             if (!result || result.isFatal || !result.retryable || result.shouldPause || attempt >= circuitBreaker.config.maxRetriesPerFile) {
               transferQueue.failTransfer(item.id, String(error));
               // downloadFile already wrote the one failure line: toast only.
-              notify.errorToastOnly(t('toast.downloadFailed'), String(error));
+              notify.errorToastOnly(t('toast.downloadFailed'), redactCredentialParams(String(error)));
               break;
             }
           }
