@@ -713,7 +713,6 @@
             "restoredQueueDescription": "{count} flutning(ar) voru endurheimt(ir). Halda áfram tengist vistaða þjóninum ef þörf krefur og keyrir þá síðan aftur. Fleygja fjarlægir þá.",
             "resumeRestoredAll": "Halda öllu áfram",
             "discardRestored": "Fleygja",
-            "resumeConnectConfirm": "Tengjast „{name}“ og halda áfram með {count} flutning(a)?",
             "connectAndResume": "Tengjast og halda áfram",
             "resumeNeedsConnection": "Tengstu fyrst við þjón, haltu síðan áfram með þennan flutning.",
             "resumeNoProfile": "Þessi flutningur hefur ekkert vistað þjónasnið. Tengstu handvirkt og haltu síðan áfram.",
@@ -781,7 +780,9 @@
             "failedCount": "Mistókst: {count}",
             "queuedForAnotherServer": "Ekki ræst: þessi flutningur var í biðröð fyrir annan netþjón eða reikning. Farðu aftur á flipa hans og reyndu aftur.",
             "queuedOverlayChanged": "Ekki hafið: dulkóðaða overlay-lagið sem þessi flutningur var settur í biðröð undir er læst eða nær ekki lengur yfir þessa möppu. Opnaðu það á þeim netþjóni og reyndu aftur.",
-            "pasteFromAnotherServer": "Ekki límt: þessar skrár voru klipptar eða afritaðar á netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og límdu aftur."
+            "pasteFromAnotherServer": "Ekki límt: þessar skrár voru klipptar eða afritaðar á netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og límdu aftur.",
+            "resumeConnectConfirm_one": "Tengjast \"{name}\" og haltu áfram {count} færslu?",
+            "resumeConnectConfirm_many": "Tengjast \"{name}\" og haltu áfram færslum ({count})?"
         },
         "settings": {
             "title": "Stillingar",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "Stillingasniðmát flutt inn: {imported} flutt inn, {skipped} sleppt, {invalid} ógild",
             "templateLogBlocks": "Blokkir: {blocks}",
             "templateDuplicateInTemplate": "tvítekning í sniðmáti",
-            "templateSelectProfile": "Flytja inn {name}"
+            "templateSelectProfile": "Flytja inn {name}",
+            "exportAccountUnbound": "Prófillistinn er ekki tengdur við reikning; ekkert var flutt út.",
+            "exportAccountChanged": "Virkalegur reikningur breyttist; ekkert var flutt út.",
+            "exportAccountChangedDuringSave": "Virkalegur reikningur breyttist á meðan vista glugginn var opinn; ekkert var flutt út."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (stækkaði um {percent}%)",
             "extract_details": "{input} → {output} (afþjappað)",
             "download_details": "({size} á {seconds} sek.)",
-            "transfer_details": "({size} á {time})"
+            "transfer_details": "({size} á {time})",
+            "download_error_reason": "Niðurhal {filename} mistókst: {reason}",
+            "upload_error_reason": "Hleðsla {filename} mistókst: {reason}"
         },
         "protocol": {
             "selectProtocol": "Select protocol...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "Uppgötvar InfiniCloud hnútþjón...",
             "rebexDemoDisclaimer": "Kynningarþjónn með lesaðgangi eingöngu frá Rebex. Rebex þróar .NET söfn og þjóna fyrir öruggar skráaflutningar (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Tengdu við hvaða S3-samhæfða geymsluþjónustu sem er",
+            "discoverSwiftGeneric": "Sjálfshýst OpenStack Swift-hlutgeymsla (Keystone v2 eða TempAuth)",
             "discoverCustomWebdav": "Tengdu við hvaða WebDAV-samhæfðan þjón sem er",
             "discoverAmazonS3": "Amazon Web Services S3 skýjahlutageymla",
             "discoverGoogleCloudStorage": "Google Cloud S3-samhæfð hlutageymla (5 GB ókeypis)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "„{name}“ er þegar vistað á {user}",
             "relocateError": "Ekki tókst að flytja þjóninn: {error}",
             "relocateWrongPassword": "Rangt lykilorð fyrir {user}.",
-            "relocateSecretsNotCopied": "„{name}“ komst á {user}, en vistað lykilorð eða token fylgdu ekki með, svo beðið verður um þau aftur þar."
+            "relocateSecretsNotCopied": "„{name}“ komst á {user}, en vistað lykilorð eða token fylgdu ekki með, svo beðið verður um þau aftur þar.",
+            "relocateMovedCleanupFailed": "\"{name}\" var flutt til {user}, en ekki tókst að fjarlægja Proton Drive lotu þess af upprunalega reikningnum."
         },
         "cyberTools": {
             "title": "Öryggistæki",
@@ -5953,7 +5961,9 @@
                 "months": "{count} mán"
             },
             "demoTabLabel": "Sýnishorn: {protocol}",
-            "newTabLabel": "Nýtt: {name}"
+            "newTabLabel": "Nýtt: {name}",
+            "protonSessionEndsAtUnlock": "Proton-lotu þessa prófíls lýkur næst þegar þessi aðgangur er aflæstur, nema annar aðgangur á þessari tölvu noti hana.",
+            "profileSecretsNotRemoved": "Sniðið var fjarlægt, en ekki tókst að eyða sumum vistuðum auðkennisupplýsingum þess úr hvelfingunni."
         },
         "gitlab": {
             "projectPath": "Verkefnisslóð",

@@ -713,7 +713,6 @@
             "restoredQueueDescription": "{count} transfert(s) ont été restaurés. Reprendre se connecte au serveur enregistré si nécessaire, puis les relance. Ignorer les supprime.",
             "resumeRestoredAll": "Tout reprendre",
             "discardRestored": "Ignorer",
-            "resumeConnectConfirm": "Se connecter à « {name} » et reprendre {count} transfert(s) ?",
             "connectAndResume": "Connecter et reprendre",
             "resumeNeedsConnection": "Connectez-vous d'abord à un serveur, puis reprenez ce transfert.",
             "resumeNoProfile": "Ce transfert n'a pas de profil de serveur enregistré. Connectez-vous manuellement, puis reprenez.",
@@ -781,7 +780,9 @@
             "failedCount": "Échecs : {count}",
             "queuedForAnotherServer": "Non démarré : ce transfert était en file d'attente pour un autre serveur ou compte. Revenez à son onglet, puis réessayez.",
             "queuedOverlayChanged": "Non démarré : l'overlay chiffré sous lequel ce transfert a été mis en file d'attente est verrouillé ou ne couvre plus ce dossier. Déverrouillez-le sur ce serveur, puis réessayez.",
-            "pasteFromAnotherServer": "Non collé : ces fichiers ont été coupés ou copiés sur un serveur, compte ou surcouche chiffrée qui n'est pas actif actuellement. Revenez à son onglet, puis collez à nouveau."
+            "pasteFromAnotherServer": "Non collé : ces fichiers ont été coupés ou copiés sur un serveur, compte ou surcouche chiffrée qui n'est pas actif actuellement. Revenez à son onglet, puis collez à nouveau.",
+            "resumeConnectConfirm_one": "Se connecter à « {name} » et reprendre {count} transfert ?",
+            "resumeConnectConfirm_many": "Se connecter à « {name} » et reprendre {count} transferts ?"
         },
         "settings": {
             "title": "Paramètres",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "Modèle de configuration importé : {imported} importé(s), {skipped} ignoré(s), {invalid} invalide(s)",
             "templateLogBlocks": "Blocs : {blocks}",
             "templateDuplicateInTemplate": "doublon dans le modèle",
-            "templateSelectProfile": "Importer {name}"
+            "templateSelectProfile": "Importer {name}",
+            "exportAccountUnbound": "La liste des profils n'est pas liée à un compte ; rien n'a été exporté.",
+            "exportAccountChanged": "Le compte actif a changé ; rien n'a été exporté.",
+            "exportAccountChangedDuringSave": "Le compte actif a changé pendant que la boîte de dialogue d'enregistrement était ouverte ; rien n'a été exporté."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (+{percent} %)",
             "extract_details": "{input} → {output} (décompressé)",
             "download_details": "({size} en {seconds} s)",
-            "transfer_details": "({size} en {time})"
+            "transfer_details": "({size} en {time})",
+            "download_error_reason": "Échec du téléchargement de {filename} : {reason}",
+            "upload_error_reason": "Échec de l’envoi de {filename} : {reason}"
         },
         "protocol": {
             "selectProtocol": "Sélectionner un protocole...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "Découverte du serveur nœud InfiniCloud en cours...",
             "rebexDemoDisclaimer": "Serveur de démonstration en lecture seule fourni par Rebex. Rebex développe des bibliothèques et des serveurs .NET pour le transfert sécurisé de fichiers (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Se connecter à n'importe quel service de stockage compatible S3",
+            "discoverSwiftGeneric": "Stockage d'objets OpenStack Swift auto-hébergé (Keystone v2 ou TempAuth)",
             "discoverCustomWebdav": "Se connecter à n'importe quel serveur compatible WebDAV",
             "discoverAmazonS3": "Stockage d'objets cloud Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Stockage d'objets compatible S3 Google Cloud (5 GB gratuits)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "« {name} » est déjà enregistré dans {user}",
             "relocateError": "Impossible de transférer le serveur : {error}",
             "relocateWrongPassword": "Mot de passe incorrect pour {user}.",
-            "relocateSecretsNotCopied": "« {name} » a atteint {user}, mais le mot de passe ou le token enregistré n'a pas suivi, il sera donc redemandé là-bas."
+            "relocateSecretsNotCopied": "« {name} » a atteint {user}, mais le mot de passe ou le token enregistré n'a pas suivi, il sera donc redemandé là-bas.",
+            "relocateMovedCleanupFailed": "\"{name}\" a été déplacé vers {user}, mais sa session Proton Drive n'a pas pu être supprimée du compte source."
         },
         "cyberTools": {
             "title": "Outils de sécurité",
@@ -5934,7 +5942,9 @@
                 "months": "{count} mois"
             },
             "demoTabLabel": "Démo : {protocol}",
-            "newTabLabel": "Nouveau : {name}"
+            "newTabLabel": "Nouveau : {name}",
+            "protonSessionEndsAtUnlock": "La session Proton de ce profil prend fin au prochain déverrouillage de ce compte, sauf si un autre compte de cet ordinateur l'utilise.",
+            "profileSecretsNotRemoved": "Le profil a été supprimé, mais certains de ses identifiants enregistrés n'ont pas pu être effacés du coffre."
         },
         "gitlab": {
             "projectPath": "Chemin du projet",

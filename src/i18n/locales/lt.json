@@ -713,7 +713,6 @@
             "restoredQueueDescription": "Atkurta perdavimų: {count}. Tęsimas prireikus prisijungia prie išsaugoto serverio, tada juos paleidžia iš naujo. Atmesti juos pašalina.",
             "resumeRestoredAll": "Tęsti visus",
             "discardRestored": "Atsisakyti",
-            "resumeConnectConfirm": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?",
             "connectAndResume": "Prisijungti ir tęsti",
             "resumeNeedsConnection": "Pirmiausia prisijunkite prie serverio, tada tęskite šį perdavimą.",
             "resumeNoProfile": "Šis perdavimas neturi išsaugoto serverio profilio. Prisijunkite rankiniu būdu, tada tęskite.",
@@ -781,7 +780,9 @@
             "failedCount": "Nepavyko: {count}",
             "queuedForAnotherServer": "Nepradėta: šis perkėlimas buvo įtrauktas į eilę kitam serveriui ar paskyrai. Grįžkite į jo skirtuką ir bandykite dar kartą.",
             "queuedOverlayChanged": "Nepradėta: užšifruotas overlay, pagal kurį šis perdavimas buvo įtrauktas į eilę, yra užrakintas arba nebedengia šio aplanko. Atrakinkite jį tame serveryje ir bandykite dar kartą.",
-            "pasteFromAnotherServer": "Neįklijuota: šie failai buvo iškirpti arba nukopijuoti serveryje, paskyroje ar šifruotame sluoksnyje, kuris dabar neaktyvus. Grįžkite į jo skirtuką ir įklijuokite dar kartą."
+            "pasteFromAnotherServer": "Neįklijuota: šie failai buvo iškirpti arba nukopijuoti serveryje, paskyroje ar šifruotame sluoksnyje, kuris dabar neaktyvus. Grįžkite į jo skirtuką ir įklijuokite dar kartą.",
+            "resumeConnectConfirm_one": "Prisijungti prie „{name}\" ir tęsti {count} perkėlimą?",
+            "resumeConnectConfirm_many": "Prisijungti prie „{name}\" ir tęsti perkėlimus ({count})?"
         },
         "settings": {
             "title": "Nustatymai",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "Konfigūracijos šablonas importuotas: {imported} importuota, {skipped} praleista, {invalid} netinkamų",
             "templateLogBlocks": "Blokai: {blocks}",
             "templateDuplicateInTemplate": "dublikatas šablone",
-            "templateSelectProfile": "Importuoti {name}"
+            "templateSelectProfile": "Importuoti {name}",
+            "exportAccountUnbound": "Profiliai neriebę su paskyra; nieko neeksportuota.",
+            "exportAccountChanged": "Aktyvi paskyra pasikeitė; nieko neeksportuota.",
+            "exportAccountChangedDuringSave": "Aktyvi paskyra pasikeitė, kol išsaugoti dialogas buvo atviras; nieko neeksportuota."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (padidėjo {percent}%)",
             "extract_details": "{input} → {output} (išskleista)",
             "download_details": "({size} per {seconds} s)",
-            "transfer_details": "({size} per {time})"
+            "transfer_details": "({size} per {time})",
+            "download_error_reason": "Nepavyko atsisiųsti {filename}: {reason}",
+            "upload_error_reason": "Nepavyko įkelti {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Pasirinkti protokolą...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "Aptinkamas InfiniCloud mazgo serveris...",
             "rebexDemoDisclaimer": "Tik skaitymo demonstracinė serveris, kurį teikia Rebex. Rebex kuria .NET bibliotekas ir serverius saugiam failų perdavimui (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Prisijunkite prie bet kurios S3 suderinamos saugyklos paslaugos",
+            "discoverSwiftGeneric": "Savos talpybos OpenStack Swift objektų saugykla (Keystone v2 arba TempAuth)",
             "discoverCustomWebdav": "Prisijunkite prie bet kurio WebDAV suderinamo serverio",
             "discoverAmazonS3": "Amazon Web Services S3 debesies objektų saugykla",
             "discoverGoogleCloudStorage": "Google Cloud S3 suderinama objektų saugykla (5 GB nemokamai)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "„{name}“ jau išsaugota paskyroje {user}",
             "relocateError": "Nepavyko perkelti serverio: {error}",
             "relocateWrongPassword": "Neteisingas {user} slaptažodis.",
-            "relocateSecretsNotCopied": "„{name}“ pasiekė {user}, bet jo išsaugotas slaptažodis ar prieigos raktas nepasiekė, todėl ten jų bus paprašyta dar kartą."
+            "relocateSecretsNotCopied": "„{name}“ pasiekė {user}, bet jo išsaugotas slaptažodis ar prieigos raktas nepasiekė, todėl ten jų bus paprašyta dar kartą.",
+            "relocateMovedCleanupFailed": "\"{name}\" perkeltas naudotojui {user}, bet jo Proton Drive seanso nepavyko pašalinti iš šaltinio paskyros."
         },
         "cyberTools": {
             "title": "Saugumo įrankiai",
@@ -5934,7 +5942,9 @@
                 "months": "{count} mėn."
             },
             "demoTabLabel": "Demonstracija: {protocol}",
-            "newTabLabel": "Naujas: {name}"
+            "newTabLabel": "Naujas: {name}",
+            "protonSessionEndsAtUnlock": "Šio profilio Proton seansas baigiasi kitą kartą atrakinus šią paskyrą, nebent jį naudoja kita šio kompiuterio paskyra.",
+            "profileSecretsNotRemoved": "Profilis pašalintas, bet kai kurių jo išsaugotų prisijungimo duomenų nepavyko ištrinti iš saugyklos."
         },
         "gitlab": {
             "projectPath": "Projekto kelias",

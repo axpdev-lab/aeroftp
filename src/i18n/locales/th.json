@@ -713,7 +713,6 @@
             "restoredQueueDescription": "กู้คืนการถ่ายโอน {count} รายการ ดำเนินการต่อจะเชื่อมต่อกับเซิร์ฟเวอร์ที่บันทึกไว้หากจำเป็น แล้วรันอีกครั้ง ละทิ้งจะลบออก",
             "resumeRestoredAll": "ดำเนินการต่อทั้งหมด",
             "discardRestored": "ยกเลิก",
-            "resumeConnectConfirm": "เชื่อมต่อกับ \"{name}\" และดำเนินการต่อการถ่ายโอน {count} รายการหรือไม่?",
             "connectAndResume": "เชื่อมต่อและดำเนินการต่อ",
             "resumeNeedsConnection": "เชื่อมต่อกับเซิร์ฟเวอร์ก่อน แล้วจึงดำเนินการต่อการถ่ายโอนนี้",
             "resumeNoProfile": "การถ่ายโอนนี้ไม่มีโปรไฟล์เซิร์ฟเวอร์ที่บันทึกไว้ เชื่อมต่อด้วยตนเอง แล้วจึงดำเนินการต่อ",
@@ -781,7 +780,9 @@
             "failedCount": "ล้มเหลว {count}",
             "queuedForAnotherServer": "ยังไม่เริ่ม: การถ่ายโอนนี้อยู่ในคิวสำหรับเซิร์ฟเวอร์หรือบัญชีอื่น กลับไปที่แท็บของมัน แล้วลองอีกครั้ง",
             "queuedOverlayChanged": "ยังไม่เริ่ม: โอเวอร์เลย์ที่เข้ารหัสซึ่งใช้จัดคิวการถ่ายโอนนี้ถูกล็อกอยู่ หรือไม่ครอบคลุมโฟลเดอร์นี้อีกต่อไป โปรดปลดล็อกบนเซิร์ฟเวอร์นั้น แล้วลองอีกครั้ง",
-            "pasteFromAnotherServer": "ยังไม่ได้วาง: ไฟล์เหล่านี้ถูกตัดหรือคัดลอกบนเซิร์ฟเวอร์ บัญชี หรือเลเยอร์เข้ารหัสที่ไม่ได้ใช้งานอยู่ในขณะนี้ กลับไปที่แท็บของมัน แล้ววางอีกครั้ง"
+            "pasteFromAnotherServer": "ยังไม่ได้วาง: ไฟล์เหล่านี้ถูกตัดหรือคัดลอกบนเซิร์ฟเวอร์ บัญชี หรือเลเยอร์เข้ารหัสที่ไม่ได้ใช้งานอยู่ในขณะนี้ กลับไปที่แท็บของมัน แล้ววางอีกครั้ง",
+            "resumeConnectConfirm_one": "เชื่อมต่อกับ \"{name}\" และดำเนินการต่อการถ่ายโอน {count} รายการหรือไม่?",
+            "resumeConnectConfirm_many": "เชื่อมต่อกับ \"{name}\" และดำเนินการต่อการถ่ายโอน {count} รายการหรือไม่?"
         },
         "settings": {
             "title": "การตั้งค่า",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "นำเข้าเทมเพลตการกำหนดค่าแล้ว: นำเข้า {imported}, ข้าม {skipped}, ไม่ถูกต้อง {invalid}",
             "templateLogBlocks": "บล็อก: {blocks}",
             "templateDuplicateInTemplate": "ซ้ำกันในเทมเพลต",
-            "templateSelectProfile": "นำเข้า {name}"
+            "templateSelectProfile": "นำเข้า {name}",
+            "exportAccountUnbound": "รายการโปรไฟล์ไม่ได้เชื่อมโยงกับบัญชี จึงไม่มีการส่งออก",
+            "exportAccountChanged": "บัญชีที่ใช้งานอยู่ถูกเปลี่ยนแปลง จึงไม่มีการส่งออก",
+            "exportAccountChangedDuringSave": "บัญชีที่ใช้งานอยู่ถูกเปลี่ยนแปลงขณะกล่องโต้ตอบการบันทึกเปิดอยู่ จึงไม่มีการส่งออก"
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (เพิ่มขึ้น {percent}%)",
             "extract_details": "{input} → {output} (แตกไฟล์แล้ว)",
             "download_details": "({size} ใน {seconds} วินาที)",
-            "transfer_details": "({size} ใน {time})"
+            "transfer_details": "({size} ใน {time})",
+            "download_error_reason": "ดาวน์โหลด {filename} ล้มเหลว: {reason}",
+            "upload_error_reason": "อัปโหลด {filename} ล้มเหลว: {reason}"
         },
         "protocol": {
             "selectProtocol": "เลือกโปรโตคอล...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "กำลังค้นหาเซิร์ฟเวอร์โหนด InfiniCloud...",
             "rebexDemoDisclaimer": "เซิร์ฟเวอร์สาธิตแบบอ่านอย่างเดียวจาก Rebex Rebex พัฒนาไลบรารีและเซิร์ฟเวอร์ .NET สำหรับการถ่ายโอนไฟล์ที่ปลอดภัย (SFTP, FTP/S, SSH)",
             "discoverCustomS3": "เชื่อมต่อบริการจัดเก็บข้อมูลที่รองรับ S3 ใดๆ",
+            "discoverSwiftGeneric": "ที่เก็บออบเจกต์ OpenStack Swift แบบโฮสต์เอง (Keystone v2 หรือ TempAuth)",
             "discoverCustomWebdav": "เชื่อมต่อเซิร์ฟเวอร์ที่รองรับ WebDAV ใดๆ",
             "discoverAmazonS3": "พื้นที่จัดเก็บออบเจกต์บนคลาวด์ Amazon Web Services S3",
             "discoverGoogleCloudStorage": "พื้นที่จัดเก็บออบเจกต์ Google Cloud รองรับ S3 (5 GB ฟรี)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "\"{name}\" ถูกบันทึกใน {user} อยู่แล้ว",
             "relocateError": "ไม่สามารถถ่ายโอนเซิร์ฟเวอร์ได้: {error}",
             "relocateWrongPassword": "รหัสผ่านไม่ถูกต้องสำหรับ {user}",
-            "relocateSecretsNotCopied": "\"{name}\" ไปถึง {user} แล้ว แต่รหัสผ่านหรือโทเค็นที่บันทึกไว้ไม่ได้ตามไปด้วย จึงจะขอใหม่อีกครั้งที่นั่น"
+            "relocateSecretsNotCopied": "\"{name}\" ไปถึง {user} แล้ว แต่รหัสผ่านหรือโทเค็นที่บันทึกไว้ไม่ได้ตามไปด้วย จึงจะขอใหม่อีกครั้งที่นั่น",
+            "relocateMovedCleanupFailed": "ย้าย \"{name}\" ไปให้ {user} แล้ว แต่ไม่สามารถลบเซสชัน Proton Drive ของรายการนี้ออกจากบัญชีต้นทางได้"
         },
         "cyberTools": {
             "title": "เครื่องมือความปลอดภัย",
@@ -5934,7 +5942,9 @@
                 "months": "{count} เดือน"
             },
             "demoTabLabel": "สาธิต: {protocol}",
-            "newTabLabel": "ใหม่: {name}"
+            "newTabLabel": "ใหม่: {name}",
+            "protonSessionEndsAtUnlock": "เซสชัน Proton ของโปรไฟล์นี้จะสิ้นสุดเมื่อปลดล็อกบัญชีนี้ครั้งถัดไป เว้นแต่บัญชีอื่นในคอมพิวเตอร์เครื่องนี้ใช้งานอยู่",
+            "profileSecretsNotRemoved": "ลบโปรไฟล์แล้ว แต่ไม่สามารถลบข้อมูลรับรองที่บันทึกไว้บางส่วนออกจากตู้นิรภัยได้."
         },
         "gitlab": {
             "projectPath": "เส้นทางโปรเจกต์",

@@ -713,7 +713,6 @@
             "restoredQueueDescription": "Restauráronse {count} transferencia(s). Retomar conéctase ao servidor gardado se é necesario e logo volve executalas. Descartar elimínaas.",
             "resumeRestoredAll": "Retomar todo",
             "discardRestored": "Descartar",
-            "resumeConnectConfirm": "Conectar a «{name}» e retomar {count} transferencia(s)?",
             "connectAndResume": "Conectar e retomar",
             "resumeNeedsConnection": "Conéctese primeiro a un servidor e despois retome esta transferencia.",
             "resumeNoProfile": "Esta transferencia non ten un perfil de servidor gardado. Conéctese manualmente e despois retome.",
@@ -781,7 +780,9 @@
             "failedCount": "Fallidos: {count}",
             "queuedForAnotherServer": "Non iniciado: esta transferencia estaba na cola para outro servidor ou conta. Volve á súa lapela e téntao de novo.",
             "queuedOverlayChanged": "Non iniciada: o overlay cifrado baixo o que se puxo en cola esta transferencia está bloqueado ou xa non cobre este cartafol. Desbloquéao nese servidor e téntao de novo.",
-            "pasteFromAnotherServer": "Non pegado: estes ficheiros cortáronse ou copiáronse nun servidor, conta ou superposición cifrada que agora non está activa. Volve á súa lapela e pega de novo."
+            "pasteFromAnotherServer": "Non pegado: estes ficheiros cortáronse ou copiáronse nun servidor, conta ou superposición cifrada que agora non está activa. Volve á súa lapela e pega de novo.",
+            "resumeConnectConfirm_one": "Conectar a \"{name}\" e retomar {count} transferencia?",
+            "resumeConnectConfirm_many": "Conectar a \"{name}\" e retomar {count} transferencias?"
         },
         "settings": {
             "title": "Axustes",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "Modelo de configuración importado: {imported} importados, {skipped} omitidos, {invalid} non válidos",
             "templateLogBlocks": "Bloques: {blocks}",
             "templateDuplicateInTemplate": "duplicado no modelo",
-            "templateSelectProfile": "Importar {name}"
+            "templateSelectProfile": "Importar {name}",
+            "exportAccountUnbound": "A lista de perfís non está vinculada a ningunha conta; non se exportou nada.",
+            "exportAccountChanged": "A conta activa cambiou; non se exportou nada.",
+            "exportAccountChangedDuringSave": "A conta activa cambiou mentres a caixa de diálogo de gardado estaba aberta; non se exportou nada."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (medrou un {percent}%)",
             "extract_details": "{input} → {output} (expandido)",
             "download_details": "({size} en {seconds} s)",
-            "transfer_details": "({size} en {time})"
+            "transfer_details": "({size} en {time})",
+            "download_error_reason": "Erro ao descargar {filename}: {reason}",
+            "upload_error_reason": "Erro ao subir {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Seleccionar protocolo...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "Descubrindo servidor de nodo InfiniCloud...",
             "rebexDemoDisclaimer": "Servidor de demostración de só lectura proporcionado por Rebex. Rebex desenvolve bibliotecas e servidores .NET para a transferencia segura de ficheiros (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Conectar a calquera servizo de almacenamento compatible con S3",
+            "discoverSwiftGeneric": "Almacenamento de obxectos OpenStack Swift autoaloxado (Keystone v2 ou TempAuth)",
             "discoverCustomWebdav": "Conectar a calquera servidor compatible con WebDAV",
             "discoverAmazonS3": "Almacenamento de obxectos na nube Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Almacenamento de obxectos compatible con S3 de Google Cloud (5 GB gratis)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "«{name}» xa está gardado en {user}",
             "relocateError": "Non se puido transferir o servidor: {error}",
             "relocateWrongPassword": "Contrasinal incorrecto para {user}.",
-            "relocateSecretsNotCopied": "«{name}» chegou a {user}, pero o contrasinal ou o token gardados non, así que os volverá pedir alí."
+            "relocateSecretsNotCopied": "«{name}» chegou a {user}, pero o contrasinal ou o token gardados non, así que os volverá pedir alí.",
+            "relocateMovedCleanupFailed": "Moveuse \"{name}\" a {user}, pero non se puido eliminar a súa sesión de Proton Drive da conta de orixe."
         },
         "cyberTools": {
             "title": "Ferramentas de seguridade",
@@ -5953,7 +5961,9 @@
                 "months": "{count} mes."
             },
             "demoTabLabel": "Demo: {protocol}",
-            "newTabLabel": "Novo: {name}"
+            "newTabLabel": "Novo: {name}",
+            "protonSessionEndsAtUnlock": "A sesión de Proton deste perfil remata a próxima vez que se desbloquee esta conta, agás que outra conta deste ordenador a utilice.",
+            "profileSecretsNotRemoved": "O perfil elimináronse, pero algunhas das súas credenciais gardadas non se puideron borrar do cofre."
         },
         "gitlab": {
             "projectPath": "Ruta do proxecto",

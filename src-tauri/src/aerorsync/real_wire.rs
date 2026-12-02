@@ -164,6 +164,14 @@ pub enum RealWireError {
         token_index: i32,
         block_count: i32,
     },
+    /// A delta-token record is structurally impossible: an unknown tag
+    /// byte or any other value the grammar cannot produce. Unlike [`RealWireError::DeltaTokenTruncated`]
+    /// this is NOT fixed by more bytes, so the streaming decoder fails
+    /// immediately instead of pulling frames until EOF. `at` names the
+    /// rejected field, mirroring `DeltaTokenTruncated::at`.
+    DeltaTokenMalformed {
+        at: &'static str,
+    },
     /// A `DeltaOp::Literal`'s compressed payload could not be decoded
     /// by the zstd library. `reason` carries the underlying error
     /// message: malformed frame, truncated stream, unsupported
@@ -341,6 +349,9 @@ impl fmt::Display for RealWireError {
                     f,
                     "delta token {token_index} out of range for sum_head.count={block_count}"
                 )
+            }
+            RealWireError::DeltaTokenMalformed { at } => {
+                write!(f, "delta token malformed at {at}")
             }
             RealWireError::ZstdDecompressionFailed { reason } => {
                 write!(f, "zstd decompression failed: {reason}")
@@ -3581,6 +3592,17 @@ pub const TOKENRUN_REL: u8 = 0xC0;
 /// spread as `hi6 << 8 | lo8`.
 pub const MAX_DELTA_LITERAL_LEN: usize = 16_383;
 
+/// Largest piece of a raw-grammar literal [`DeltaStreamDecoder`] hands
+/// out at once: rsync's `CHUNK_SIZE` (`rsync.h:157`), the size
+/// `simple_recv_token` reads its residue in.
+pub(crate) const RAW_LITERAL_CHUNK: usize = 32 * 1024;
+
+/// Most blocks one `TOKENRUN_*` record can carry: the first block plus a
+/// 16-bit extra count of 65535. The stock sender closes a run exactly at
+/// this size (`token >= run_start + 65536`, `token.c:384`), so a long
+/// unchanged stretch produces records of the full 65536 blocks.
+pub(crate) const MAX_COPY_RUN_BLOCKS: u32 = 65_536;
+
 /// One decoded delta instruction. The compressed path's three distinct
 /// encodings are normalised into two op variants here: `CopyRun` with
 /// `run_length == 1` is equivalent to a single `Copy` and the caller gets
@@ -3588,10 +3610,13 @@ pub const MAX_DELTA_LITERAL_LEN: usize = 16_383;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeltaOp {
     /// One or more consecutive matched blocks starting at
-    /// `start_token_index`. `run_length >= 1`.
+    /// `start_token_index`. `run_length >= 1`. One wire record carries
+    /// at most 65536 blocks (a 16-bit extra count plus the first block),
+    /// which is why the field is wider than `u16`; the encoder splits a
+    /// longer run into several records.
     CopyRun {
         start_token_index: i32,
-        run_length: u16,
+        run_length: u32,
     },
     /// An opaque compressed literal payload. The bytes are the raw
     /// contents of a streaming raw-deflate or zstd segment: the outer
@@ -3667,7 +3692,7 @@ pub fn decode_delta_op(
     }
 
     // DEFLATED_DATA: tag = 0x40 | hi6(len); second byte = low 8 bits of len.
-    // Total len = (hi6 << 8) | lo8, valid range 1..=16383.
+    // Total len = (hi6 << 8) | lo8, range 0..=16383.
     if (tag & 0xC0) == TOKEN_DEFLATED_DATA {
         if buf.len() < 2 {
             return Err(RealWireError::DeltaTokenTruncated {
@@ -3679,15 +3704,13 @@ pub fn decode_delta_op(
         let hi6 = usize::from(tag & 0x3F);
         let lo8 = usize::from(buf[1]);
         let len = (hi6 << 8) | lo8;
-        if len == 0 {
-            // rsync never emits a zero-length DEFLATED_DATA. Treat as a
-            // malformed record rather than silently accepting.
-            return Err(RealWireError::DeltaTokenTruncated {
-                at: "deflated_len_zero",
-                needed: 1,
-                available: 0,
-            });
-        }
+        // A zero-length record is legal. Stock rsync 3.2.7 writes it on a
+        // zstd flush that has nothing to emit: `send_zstd_token` gates
+        // the write on `flush == ZSTD_e_flush`, not on `pos > 0`
+        // (`token.c:755-762`), and `recv_zstd_token` reads the empty
+        // record and goes back to parsing (`token.c:814-822`, `:863`).
+        // It decodes as an empty literal that consumes its two header
+        // bytes.
         let payload_start = 2usize;
         let payload_end = payload_start + len;
         if buf.len() < payload_end {
@@ -3722,7 +3745,7 @@ pub fn decode_delta_op(
         }
         let rel = i32::from(tag & 0x3F);
         let run_extra = u16::from_le_bytes([buf[1], buf[2]]);
-        let run_length = run_extra.saturating_add(1);
+        let run_length = u32::from(run_extra) + 1;
         let start = state.last_run_end.wrapping_add(rel);
         state.last_run_end = start.wrapping_add(i32::from(run_extra));
         return Ok((
@@ -3759,7 +3782,7 @@ pub fn decode_delta_op(
         }
         let start = i32::from_le_bytes(buf[1..5].try_into().unwrap());
         let run_extra = u16::from_le_bytes([buf[5], buf[6]]);
-        let run_length = run_extra.saturating_add(1);
+        let run_length = u32::from(run_extra) + 1;
         state.last_run_end = start.wrapping_add(i32::from(run_extra));
         return Ok((
             DeltaOpOutcome::Op(DeltaOp::CopyRun {
@@ -3791,11 +3814,9 @@ pub fn decode_delta_op(
     }
 
     // Any other tag byte is unknown: rsync itself exits on unknown tags.
-    Err(RealWireError::DeltaTokenTruncated {
-        at: "unknown_tag",
-        needed: 1,
-        available: 1,
-    })
+    // Malformed, not truncated: no amount of additional input can make
+    // this record valid, so callers must fail instead of pulling frames.
+    Err(RealWireError::DeltaTokenMalformed { at: "unknown_tag" })
 }
 
 /// Decode the file-level strong checksum that follows `END_FLAG`.
@@ -3854,35 +3875,52 @@ pub fn encode_delta_op(op: &DeltaOp, state: &mut DeltaStreamState) -> Vec<u8> {
             start_token_index,
             run_length,
         } => {
-            let rel = start_token_index.wrapping_sub(state.last_run_end);
-            let use_rel = (0..=63).contains(&rel);
-            let run_extra = run_length.saturating_sub(1);
-            let last_token = start_token_index.wrapping_add(i32::from(run_extra));
-            state.last_run_end = last_token;
-            if use_rel && *run_length == 1 {
-                // TOKEN_REL: single byte 0x80 | rel6
-                vec![TOKEN_REL | (rel as u8)]
-            } else if use_rel {
-                // TOKENRUN_REL: 0xC0 | rel6 + 2-byte extra-run LE
-                let mut out = Vec::with_capacity(3);
-                out.push(TOKENRUN_REL | (rel as u8));
-                out.extend_from_slice(&run_extra.to_le_bytes());
-                out
-            } else if *run_length == 1 {
-                // TOKEN_LONG: 0x20 + 4-byte int32 LE
-                let mut out = Vec::with_capacity(5);
-                out.push(TOKEN_LONG);
-                out.extend_from_slice(&start_token_index.to_le_bytes());
-                out
-            } else {
-                // TOKENRUN_LONG: 0x21 + 4-byte int32 LE + 2-byte extra-run LE
-                let mut out = Vec::with_capacity(7);
-                out.push(TOKENRUN_LONG);
-                out.extend_from_slice(&start_token_index.to_le_bytes());
-                out.extend_from_slice(&run_extra.to_le_bytes());
-                out
+            // A run longer than one record goes out as consecutive
+            // records, the way the stock sender splits it. A zero length
+            // keeps its historical meaning of one block.
+            let mut out = Vec::new();
+            let mut start = *start_token_index;
+            let mut remaining = (*run_length).max(1);
+            while remaining > 0 {
+                let chunk = remaining.min(MAX_COPY_RUN_BLOCKS);
+                out.extend_from_slice(&encode_copy_run_record(start, chunk, state));
+                start = start.wrapping_add(chunk as i32);
+                remaining -= chunk;
             }
+            out
         }
+    }
+}
+
+/// One `TOKEN_*` / `TOKENRUN_*` record of `blocks` (1..=
+/// [`MAX_COPY_RUN_BLOCKS`]) consecutive blocks from `start`.
+fn encode_copy_run_record(start: i32, blocks: u32, state: &mut DeltaStreamState) -> Vec<u8> {
+    let rel = start.wrapping_sub(state.last_run_end);
+    let use_rel = (0..=63).contains(&rel);
+    let run_extra = (blocks - 1) as u16;
+    state.last_run_end = start.wrapping_add(i32::from(run_extra));
+    if use_rel && blocks == 1 {
+        // TOKEN_REL: single byte 0x80 | rel6
+        vec![TOKEN_REL | (rel as u8)]
+    } else if use_rel {
+        // TOKENRUN_REL: 0xC0 | rel6 + 2-byte extra-run LE
+        let mut out = Vec::with_capacity(3);
+        out.push(TOKENRUN_REL | (rel as u8));
+        out.extend_from_slice(&run_extra.to_le_bytes());
+        out
+    } else if blocks == 1 {
+        // TOKEN_LONG: 0x20 + 4-byte int32 LE
+        let mut out = Vec::with_capacity(5);
+        out.push(TOKEN_LONG);
+        out.extend_from_slice(&start.to_le_bytes());
+        out
+    } else {
+        // TOKENRUN_LONG: 0x21 + 4-byte int32 LE + 2-byte extra-run LE
+        let mut out = Vec::with_capacity(7);
+        out.push(TOKENRUN_LONG);
+        out.extend_from_slice(&start.to_le_bytes());
+        out.extend_from_slice(&run_extra.to_le_bytes());
+        out
     }
 }
 
@@ -3900,56 +3938,317 @@ pub fn encode_delta_stream(report: &DeltaStreamReport) -> Vec<u8> {
     out
 }
 
+/// Which delta-token grammar a session's download stream uses.
+///
+/// `Compressed` is the `TOKEN_*` / `DEFLATED_DATA` tag framing emitted
+/// whenever a literal compressor was negotiated (`send_zstd_token` /
+/// `send_deflated_token` in `token.c`). `Raw` is the uncompressed
+/// `simple_send_token` shape: int32 LE tokens where `0` ends the file
+/// data, `> 0` is a literal of that many raw bytes and `< 0` a
+/// single-block match `-(tag + 1)` (measured on the b0c0 no-`-z`
+/// captures). The driver picks between them from the negotiated
+/// compression: `none` selects `Raw`, every compressor selects
+/// `Compressed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeltaStreamGrammar {
+    Compressed,
+    Raw,
+}
+
+/// Incremental decoder for one file's delta stream, covering BOTH wire
+/// grammars ([`DeltaStreamGrammar`]).
+///
+/// This is the cursor-based replacement for the quadratic
+/// accumulate-then-reparse loop: bytes are fed once ([`Self::feed`]),
+/// consumed bytes are compacted once per feed, and each
+/// [`Self::next_op`] call decodes at most one record from the retained
+/// tail. Peak buffered memory is bounded by one incomplete record
+/// plus the current feed: a `DEFLATED_DATA` literal is at most
+/// [`MAX_DELTA_LITERAL_LEN`] payload bytes plus header, and a raw
+/// literal is handed out in pieces of at most [`RAW_LITERAL_CHUNK`]
+/// bytes as they arrive, whatever length the peer declared, exactly
+/// like rsync's `simple_recv_token` reads its residue
+/// (`token.c:290-302`).
+///
+/// Error contract, per `next_op`:
+/// - `Ok(Some(op))`: one decoded op.
+/// - `Ok(None)`: the stream is finished (END marker AND the
+///   `checksum_len`-byte trailer consumed); [`Self::is_finished`] is
+///   true. Bytes fed past the trailer stay buffered for
+///   [`Self::take_leftover`].
+/// - `Err(DeltaTokenTruncated { .. })`: the buffered tail does not hold
+///   a complete record yet; feed more bytes and call again. The
+///   compressed grammar consumed nothing; the raw grammar may have
+///   consumed a literal header whose payload has not arrived yet, and
+///   that residue carries over to the next call, so retrying after a
+///   feed is always correct.
+/// - `Err(DeltaTokenMalformed { .. })` / `Err(DeltaTokenOutOfRange { .. })`
+///   / decompression-shaped errors: structural failures that more input
+///   cannot fix; the caller must abort the transfer.
+///
+/// The `Compressed` grammar reuses [`decode_delta_op`] per record, so
+/// `TOKEN_REL`/`TOKENRUN_REL` resolution through
+/// [`DeltaStreamState::last_run_end`] is identical to the one-shot
+/// decoder. The `Raw` grammar keeps no cross-record state.
+pub(crate) struct DeltaStreamDecoder {
+    grammar: DeltaStreamGrammar,
+    /// Bytes fed but not yet consumed. `start` is the decode cursor;
+    /// `feed` compacts `..start` once per call so the retained prefix
+    /// never grows past one feed's worth of unconsumed tail.
+    pending: Vec<u8>,
+    start: usize,
+    /// Compressed grammar only: relative-token baseline.
+    state: DeltaStreamState,
+    /// Length of the whole-file checksum trailer that follows the END
+    /// marker (negotiated upfront, never tagged on the wire).
+    checksum_len: usize,
+    /// `sum_head.count` range check for `CopyRun` ops on both
+    /// grammars, `None` to skip (hand-assembled fixtures).
+    sum_head_count: Option<i32>,
+    /// Raw grammar only: payload bytes of the current literal record
+    /// not handed out yet.
+    raw_residue: usize,
+    /// END marker seen; the decoder now expects `checksum_len` trailer
+    /// bytes before reporting finished.
+    end_seen: bool,
+    /// END marker AND trailer consumed.
+    finished: bool,
+    /// Trailer bytes captured at END (empty until then).
+    file_checksum: Vec<u8>,
+}
+
+impl DeltaStreamDecoder {
+    /// Start decoding one file's delta stream. `checksum_len` is the
+    /// negotiated whole-file checksum width; `sum_head_count` enables
+    /// the `CopyRun` range check on the compressed grammar (`None`
+    /// disables it, matching `decode_delta_stream`'s contract).
+    pub(crate) fn new(
+        grammar: DeltaStreamGrammar,
+        checksum_len: usize,
+        sum_head_count: Option<i32>,
+    ) -> Self {
+        Self {
+            grammar,
+            pending: Vec::new(),
+            start: 0,
+            state: DeltaStreamState::new(),
+            checksum_len,
+            sum_head_count,
+            raw_residue: 0,
+            end_seen: false,
+            finished: false,
+            file_checksum: Vec::new(),
+        }
+    }
+
+    /// Append the next chunk of the token stream. Consumed bytes are
+    /// dropped first, so `pending` holds at most one unconsumed tail
+    /// plus `chunk`.
+    pub(crate) fn feed(&mut self, chunk: &[u8]) {
+        if self.start > 0 {
+            self.pending.drain(..self.start);
+            self.start = 0;
+        }
+        self.pending.extend_from_slice(chunk);
+    }
+
+    /// Bytes fed and not yet consumed (the incomplete record tail).
+    #[cfg(test)]
+    pub(crate) fn buffered(&self) -> usize {
+        self.pending.len() - self.start
+    }
+
+    /// Bytes the decoder holds in memory, consumed or not. This is the
+    /// figure the memory bound is about: it stays small only while
+    /// `feed` keeps dropping the consumed prefix.
+    #[cfg(test)]
+    pub(crate) fn retained(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// True once the END marker and the whole-file checksum trailer
+    /// have been consumed.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// The whole-file checksum trailer bytes, available once
+    /// [`Self::is_finished`] is true.
+    pub(crate) fn file_checksum(&self) -> &[u8] {
+        &self.file_checksum
+    }
+
+    /// Bytes fed past the end of this file's delta stream (the next
+    /// phase's markers sharing the last frame). Only meaningful after
+    /// [`Self::is_finished`]; drains the decoder.
+    pub(crate) fn take_leftover(&mut self) -> Vec<u8> {
+        let out = self.pending[self.start..].to_vec();
+        self.pending.clear();
+        self.start = 0;
+        out
+    }
+
+    /// Decode the next op, the END transition, or report that more
+    /// input is needed. See the type-level docs for the error contract.
+    pub(crate) fn next_op(&mut self) -> Result<Option<DeltaOp>, RealWireError> {
+        if self.finished {
+            return Ok(None);
+        }
+        if self.end_seen {
+            return self.finish_checksum();
+        }
+        let buf = &self.pending[self.start..];
+        match self.grammar {
+            DeltaStreamGrammar::Compressed => {
+                let (outcome, consumed) = decode_delta_op(buf, &mut self.state)?;
+                self.start += consumed;
+                match outcome {
+                    DeltaOpOutcome::EndFlag => {
+                        self.end_seen = true;
+                        self.next_op()
+                    }
+                    DeltaOpOutcome::Op(op) => {
+                        if let DeltaOp::CopyRun {
+                            start_token_index,
+                            run_length,
+                        } = &op
+                        {
+                            self.check_copy_range(*start_token_index, *run_length)?;
+                        }
+                        Ok(Some(op))
+                    }
+                }
+            }
+            DeltaStreamGrammar::Raw => self.next_op_raw(),
+        }
+    }
+
+    /// Reject a `CopyRun` that addresses blocks outside the receiver's
+    /// own signature set (`sum_head.count`), on either grammar. Without
+    /// a count (hand-assembled fixtures) every index is accepted.
+    fn check_copy_range(
+        &self,
+        start_token_index: i32,
+        run_length: u32,
+    ) -> Result<(), RealWireError> {
+        let Some(count) = self.sum_head_count else {
+            return Ok(());
+        };
+        let end = i64::from(start_token_index) + i64::from(run_length);
+        if start_token_index < 0 || end > i64::from(count) {
+            return Err(RealWireError::DeltaTokenOutOfRange {
+                token_index: start_token_index,
+                block_count: count,
+            });
+        }
+        Ok(())
+    }
+
+    /// Consume the `checksum_len`-byte trailer once the END marker has
+    /// been seen. `Ok(None)` reports completion; a short tail is
+    /// `DeltaTokenTruncated` so the caller feeds another frame.
+    fn finish_checksum(&mut self) -> Result<Option<DeltaOp>, RealWireError> {
+        let buf = &self.pending[self.start..];
+        if buf.len() < self.checksum_len {
+            return Err(RealWireError::DeltaTokenTruncated {
+                at: "file_checksum",
+                needed: self.checksum_len,
+                available: buf.len(),
+            });
+        }
+        self.file_checksum = buf[..self.checksum_len].to_vec();
+        self.start += self.checksum_len;
+        self.finished = true;
+        Ok(None)
+    }
+
+    /// One raw-grammar record (`simple_send_token`): int32 LE tag,
+    /// `0` = end of file data, `> 0` = literal of `tag` raw bytes,
+    /// `< 0` = single-block match `-(tag + 1)`.
+    ///
+    /// A literal is never buffered whole: once its header is consumed
+    /// the payload is handed out as `Literal` pieces of at most
+    /// [`RAW_LITERAL_CHUNK`] bytes as they arrive, the way rsync's
+    /// `simple_recv_token` reads its residue (`token.c:290-302`). The
+    /// stock sender never writes more than `CHUNK_SIZE` per record
+    /// (`token.c:308-314`), but the receiver must not trust a peer's
+    /// declared length to size a buffer.
+    fn next_op_raw(&mut self) -> Result<Option<DeltaOp>, RealWireError> {
+        let buf = &self.pending[self.start..];
+        if self.raw_residue > 0 {
+            if buf.is_empty() {
+                return Err(RealWireError::DeltaTokenTruncated {
+                    at: "raw_literal",
+                    needed: self.raw_residue.min(RAW_LITERAL_CHUNK),
+                    available: 0,
+                });
+            }
+            let take = buf.len().min(self.raw_residue).min(RAW_LITERAL_CHUNK);
+            let payload = buf[..take].to_vec();
+            self.start += take;
+            self.raw_residue -= take;
+            return Ok(Some(DeltaOp::Literal {
+                compressed_payload: payload,
+            }));
+        }
+        if buf.len() < 4 {
+            return Err(RealWireError::DeltaTokenTruncated {
+                at: "raw_token",
+                needed: 4,
+                available: buf.len(),
+            });
+        }
+        let tag = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if tag == 0 {
+            self.start += 4;
+            self.end_seen = true;
+            return self.next_op();
+        }
+        if tag > 0 {
+            self.start += 4;
+            self.raw_residue = tag as usize;
+            return self.next_op_raw();
+        }
+        let start_token_index = -(tag + 1);
+        self.check_copy_range(start_token_index, 1)?;
+        self.start += 4;
+        Ok(Some(DeltaOp::CopyRun {
+            start_token_index,
+            run_length: 1,
+        }))
+    }
+}
+
 /// One-shot decoder: iterate delta tokens until `END_FLAG`, then read the
 /// trailing file checksum of length `checksum_len`. Validates COPY
 /// targets against `sum_head.count` if provided; pass `None` to skip the
 /// range check (useful when driving the decoder against hand-assembled
 /// fixtures where no sum_head precedes the stream).
+///
+/// Thin wrapper over `DeltaStreamDecoder` kept for the existing
+/// tests and callers that genuinely need the whole report at once;
+/// production receive paths use the incremental decoder directly.
 pub fn decode_delta_stream(
     buf: &[u8],
     checksum_len: usize,
     sum_head_count: Option<i32>,
 ) -> Result<(DeltaStreamReport, usize), RealWireError> {
-    let mut state = DeltaStreamState::new();
-    let mut cursor = 0usize;
+    let mut decoder =
+        DeltaStreamDecoder::new(DeltaStreamGrammar::Compressed, checksum_len, sum_head_count);
+    decoder.feed(buf);
     let mut ops: Vec<DeltaOp> = Vec::new();
-
-    loop {
-        let (outcome, consumed) = decode_delta_op(&buf[cursor..], &mut state)?;
-        cursor += consumed;
-        match outcome {
-            DeltaOpOutcome::EndFlag => break,
-            DeltaOpOutcome::Op(op) => {
-                if let (
-                    Some(count),
-                    DeltaOp::CopyRun {
-                        start_token_index,
-                        run_length,
-                    },
-                ) = (sum_head_count, &op)
-                {
-                    let end = start_token_index
-                        .checked_add(i32::from(*run_length))
-                        .ok_or(RealWireError::DeltaTokenOutOfRange {
-                            token_index: *start_token_index,
-                            block_count: count,
-                        })?;
-                    if *start_token_index < 0 || end > count {
-                        return Err(RealWireError::DeltaTokenOutOfRange {
-                            token_index: *start_token_index,
-                            block_count: count,
-                        });
-                    }
-                }
-                ops.push(op);
-            }
-        }
+    while let Some(op) = decoder.next_op()? {
+        ops.push(op);
     }
-
-    let (file_checksum, csum_consumed) = decode_file_checksum(&buf[cursor..], checksum_len)?;
-    cursor += csum_consumed;
-
-    Ok((DeltaStreamReport { ops, file_checksum }, cursor))
+    let leftover = decoder.take_leftover();
+    let consumed = buf.len() - leftover.len();
+    Ok((
+        DeltaStreamReport {
+            ops,
+            file_checksum: decoder.file_checksum().to_vec(),
+        },
+        consumed,
+    ))
 }
 
 /// Decompress every `DeltaOp::Literal.compressed_payload` of a session
@@ -4034,27 +4333,112 @@ pub fn decompress_zstd_literal_stream(payloads: &[&[u8]]) -> Result<Vec<u8>, Rea
     Ok(out)
 }
 
-/// Decompress a sequence of compressed literal payloads in wire order
-/// and return one `Vec<u8>` **per input payload** (preserving the
-/// boundaries between them). Uses the same session-wide `DCtx` as
-/// `decompress_zstd_literal_stream`, so the decompressed bytes are
-/// identical; the only difference is the output shape.
+/// Session-wide zstd decompressor for the download path. Stock rsync
+/// (`token.c::send_zstd_token`) compresses the whole session's token
+/// stream into ONE streaming zstd frame and emits it as successive
+/// `DEFLATED_DATA` records (one per flushed chunk, not one per file), so
+/// the `DCtx` must persist across files: a fresh context per file fails
+/// on every chunk after the first with "Unknown frame descriptor"
+/// (measured on the p9z-dl-inc capture: one zstd magic in the whole
+/// sender stream).
+pub(crate) struct ZstdSessionDecoder {
+    ctx: zstd::zstd_safe::DCtx<'static>,
+    /// Output buffer of [`Self::decompress_step`]: one step never
+    /// yields more than this many plaintext bytes.
+    staging: Vec<u8>,
+}
+
+impl std::fmt::Debug for ZstdSessionDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ZstdSessionDecoder(..)")
+    }
+}
+
+impl ZstdSessionDecoder {
+    pub(crate) fn new() -> Self {
+        Self {
+            ctx: zstd::zstd_safe::DCtx::create(),
+            staging: vec![0u8; zstd::zstd_safe::DCtx::out_size().max(1 << 14)],
+        }
+    }
+
+    /// One bounded decompression step for the fused receive loop:
+    /// feed `input[*pos..]` to the session context once, advance `*pos`
+    /// past what it consumed, and return the plaintext it produced (at
+    /// most one staging buffer) plus whether another step on the same
+    /// input may still yield bytes.
+    ///
+    /// Calling this until it reports `false` is the step-by-step form
+    /// of the loop in [`Self::decompress_boundaries`], including its
+    /// rule that a step which fills the staging buffer is followed by
+    /// one more, so the last buffered block is never dropped. The
+    /// zstd stream is indifferent to where the record boundaries fall,
+    /// so stepping record by record yields the same bytes as
+    /// decompressing the concatenated run.
+    pub(crate) fn decompress_step(
+        &mut self,
+        input: &[u8],
+        pos: &mut usize,
+    ) -> Result<(&[u8], bool), RealWireError> {
+        use zstd::zstd_safe::{InBuffer, OutBuffer};
+
+        let capacity = self.staging.len();
+        let mut in_buf = InBuffer::around(input);
+        in_buf.set_pos(*pos);
+        let mut out_buf = OutBuffer::around(&mut self.staging[..]);
+        self.ctx
+            .decompress_stream(&mut out_buf, &mut in_buf)
+            .map_err(|code| RealWireError::ZstdDecompressionFailed {
+                reason: zstd::zstd_safe::get_error_name(code).to_string(),
+            })?;
+        let produced = out_buf.pos();
+        let before = *pos;
+        *pos = in_buf.pos();
+        if produced == 0 && *pos == before && *pos < input.len() {
+            // No input taken and no output given: stepping again would
+            // spin forever on the same bytes.
+            return Err(RealWireError::ZstdDecompressionFailed {
+                reason: format!("zstd stalled after {} of {} bytes", *pos, input.len()),
+            });
+        }
+        let more = *pos < input.len() || produced == capacity;
+        Ok((&self.staging[..produced], more))
+    }
+
+    /// Decompress a sequence of compressed literal payloads in wire order
+    /// through the session context and return one `Vec<u8>` **per input
+    /// payload** (preserving the boundaries between them), so the driver
+    /// knows which decompressed bytes belong to which `DeltaOp::Literal`
+    /// when interleaving them with `CopyRun` ops. Empty input payloads
+    /// produce empty outputs (1:1 mapping for tidy indexing).
+    pub(crate) fn decompress_boundaries(
+        &mut self,
+        payloads: &[&[u8]],
+    ) -> Result<Vec<Vec<u8>>, RealWireError> {
+        decompress_zstd_literal_stream_boundaries_ctx(&mut self.ctx, payloads)
+    }
+}
+
+/// One-shot form of `ZstdSessionDecoder::decompress_boundaries`: a fresh
+/// session context for this call, one output `Vec` per input payload.
 ///
-/// Intended use: the native rsync driver's download path needs to know
-/// which decompressed bytes belong to which `DeltaOp::Literal` in order
-/// to interleave them with `CopyRun` ops when building the
-/// `EngineDeltaOp` stream for the delta engine. The flat-concatenated
-/// shape of `decompress_zstd_literal_stream` loses that mapping.
-///
-/// Empty input payloads produce empty `Vec<u8>` outputs (retaining the
-/// 1:1 input/output mapping for tidy indexing).
+/// It is the zstd twin of [`decompress_deflate_literal_stream_boundaries`].
+/// It only fits payloads that start a zstd session: the download driver
+/// keeps one `ZstdSessionDecoder` for the whole session instead, because
+/// stock rsync compresses every file of a session into a single frame.
 pub fn decompress_zstd_literal_stream_boundaries(
     payloads: &[&[u8]],
 ) -> Result<Vec<Vec<u8>>, RealWireError> {
-    use zstd::zstd_safe::{DCtx, InBuffer, OutBuffer};
+    ZstdSessionDecoder::new().decompress_boundaries(payloads)
+}
 
-    let mut ctx = DCtx::create();
-    let staging_capacity = DCtx::out_size().max(1 << 14);
+fn decompress_zstd_literal_stream_boundaries_ctx(
+    ctx: &mut zstd::zstd_safe::DCtx<'_>,
+    payloads: &[&[u8]],
+) -> Result<Vec<Vec<u8>>, RealWireError> {
+    use zstd::zstd_safe::{InBuffer, OutBuffer};
+
+    let staging_capacity = zstd::zstd_safe::DCtx::out_size().max(1 << 14);
     let mut staging: Vec<u8> = vec![0u8; staging_capacity];
     let mut results: Vec<Vec<u8>> = Vec::with_capacity(payloads.len());
 
@@ -4148,7 +4532,7 @@ pub fn decompress_zstd_literal_stream_boundaries(
 
 /// The four bytes `deflate(Z_SYNC_FLUSH)` leaves at the end of a block and
 /// that rsync strips before putting the record on the wire.
-const DEFLATE_SYNC_FLUSH_TAIL: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
+pub(crate) const DEFLATE_SYNC_FLUSH_TAIL: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
 
 /// Inflate a sequence of `DEFLATED_DATA` payloads through one
 /// file-wide raw-inflate stream, mirroring `recv_deflated_token`.
@@ -4162,23 +4546,94 @@ pub fn decompress_deflate_literal_stream(payloads: &[&[u8]]) -> Result<Vec<u8>, 
     Ok(boundaries.concat())
 }
 
-/// Same stream, but keeping one output `Vec` per input payload.
+/// Per-file raw-deflate literal decompressor, the streaming twin of
+/// [`DeflateLiteralStreamEncoder`] and of rsync's `recv_deflated_token`
+/// (`inflateReset` at every file boundary, `token.c:522`). One instance
+/// covers exactly one file's `DEFLATED_DATA` records: the fused
+/// decode→apply loop creates it per file and drops it at END, which is
+/// also what [`decompress_deflate_literal_stream_boundaries`] did
+/// implicitly by building a fresh `Decompress` per call.
 ///
-/// The delta path needs this: it maps literal *runs* back onto the wire
-/// ops that produced them, and a single concatenated blob loses that.
-pub fn decompress_deflate_literal_stream_boundaries(
-    payloads: &[&[u8]],
-) -> Result<Vec<Vec<u8>>, RealWireError> {
-    use flate2::{Decompress, FlushDecompress};
+/// Available only when the `aerorsync` feature is enabled.
+pub(crate) struct DeflateLiteralDecoder {
+    inflater: flate2::Decompress,
+    staging: Vec<u8>,
+}
 
-    // `false` = raw deflate, no zlib header: the `-15` of inflateInit2.
-    let mut inflater = Decompress::new(false);
-    let mut out: Vec<Vec<u8>> = Vec::with_capacity(payloads.len());
+impl DeflateLiteralDecoder {
+    pub(crate) fn new() -> Self {
+        Self {
+            // `false` = raw deflate, no zlib header: the `-15` of
+            // inflateInit2 (token.c:514).
+            inflater: flate2::Decompress::new(false),
+            staging: vec![0u8; 32 * 1024],
+        }
+    }
 
-    for payload in payloads {
+    /// One bounded inflate step for the fused receive loop, the
+    /// step-by-step form of rsync's `recv_deflated_token`.
+    ///
+    /// - With `run_end == false`, `input` is one `DEFLATED_DATA`
+    ///   payload, inflated as it arrives with no flush, like the
+    ///   `r_inflating` state (`token.c:601-614`).
+    /// - With `run_end == true`, `input` must be
+    ///   [`DEFLATE_SYNC_FLUSH_TAIL`]: the literal run just closed (a
+    ///   token or END followed), so the stripped tail goes back in and
+    ///   every pending output byte is drained, like the `r_inflated`
+    ///   branch (`token.c:543-581`).
+    ///
+    /// Each step feeds `input[*pos..]` once, advances `*pos`, and
+    /// returns the plaintext produced (at most one staging buffer) plus
+    /// whether another step on the same input may still yield bytes.
+    /// The stock sender flushes only at the end of a run
+    /// (`token.c:433-434`), so records inside a run end at arbitrary
+    /// bytes; stepping them one by one and adding the tail once at the
+    /// end yields the same bytes as inflating the concatenated run.
+    pub(crate) fn inflate_step(
+        &mut self,
+        input: &[u8],
+        pos: &mut usize,
+        run_end: bool,
+    ) -> Result<(&[u8], bool), RealWireError> {
+        use flate2::FlushDecompress;
+
+        let flush = if run_end {
+            FlushDecompress::Sync
+        } else {
+            FlushDecompress::None
+        };
+        let before_in = self.inflater.total_in();
+        let before_out = self.inflater.total_out();
+        let status = self
+            .inflater
+            .decompress(&input[*pos..], &mut self.staging, flush)
+            .map_err(|e| RealWireError::DeflateDecompressionFailed {
+                reason: e.to_string(),
+            })?;
+        let read = (self.inflater.total_in() - before_in) as usize;
+        let wrote = (self.inflater.total_out() - before_out) as usize;
+        *pos += read;
+        if matches!(status, flate2::Status::StreamEnd) {
+            return Err(deflate_final_block_error());
+        }
+        if read == 0 && wrote == 0 && *pos < input.len() {
+            return Err(RealWireError::DeflateDecompressionFailed {
+                reason: format!("inflate stalled after {} of {} bytes", *pos, input.len()),
+            });
+        }
+        let more = *pos < input.len() || wrote == self.staging.len();
+        Ok((&self.staging[..wrote], more))
+    }
+
+    /// Inflate ONE `DEFLATED_DATA` payload and return its plaintext.
+    /// The four-byte `Z_SYNC_FLUSH` tail the sender stripped is
+    /// re-attached first, exactly as `recv_deflated_token` does; the
+    /// inflater keeps its history for the next record of the same file.
+    pub(crate) fn decompress_literal(&mut self, payload: &[u8]) -> Result<Vec<u8>, RealWireError> {
+        use flate2::FlushDecompress;
+
         if payload.is_empty() {
-            out.push(Vec::new());
-            continue;
+            return Ok(Vec::new());
         }
         // Re-attach the tail the sender stripped, then inflate the whole
         // block. Both halves go through one call sequence so the stream
@@ -4188,25 +4643,30 @@ pub fn decompress_deflate_literal_stream_boundaries(
         framed.extend_from_slice(&DEFLATE_SYNC_FLUSH_TAIL);
 
         let mut produced: Vec<u8> = Vec::new();
-        let mut staging = vec![0u8; 32 * 1024];
         let mut consumed_total = 0usize;
 
         loop {
-            let before_in = inflater.total_in();
-            let before_out = inflater.total_out();
-            let status = inflater
+            let before_in = self.inflater.total_in();
+            let before_out = self.inflater.total_out();
+            let status = self
+                .inflater
                 .decompress(
                     &framed[consumed_total..],
-                    &mut staging,
+                    &mut self.staging,
                     FlushDecompress::Sync,
                 )
                 .map_err(|e| RealWireError::DeflateDecompressionFailed {
                     reason: e.to_string(),
                 })?;
-            let read = (inflater.total_in() - before_in) as usize;
-            let wrote = (inflater.total_out() - before_out) as usize;
+            let read = (self.inflater.total_in() - before_in) as usize;
+            let wrote = (self.inflater.total_out() - before_out) as usize;
             consumed_total += read;
-            produced.extend_from_slice(&staging[..wrote]);
+            produced.extend_from_slice(&self.staging[..wrote]);
+            // Before the "all consumed" exit: an empty final block can
+            // consume the whole input with StreamEnd and no output.
+            if matches!(status, flate2::Status::StreamEnd) {
+                return Err(deflate_final_block_error());
+            }
 
             // Done when the whole framed block has been handed over and
             // the last call produced nothing more. `read == 0 && wrote == 0`
@@ -4223,13 +4683,36 @@ pub fn decompress_deflate_literal_stream_boundaries(
                     ),
                 });
             }
-            if matches!(status, flate2::Status::StreamEnd) {
-                break;
-            }
         }
-        out.push(produced);
+        Ok(produced)
     }
-    Ok(out)
+}
+
+/// The literal stream reached a final deflate block. The stock sender
+/// only sync-flushes (`token.c` `send_deflated_token`) and its receiver
+/// fails on anything but `Z_OK` / `Z_BUF_ERROR` (`recv_deflated_token`),
+/// so a finished stream is malformed, refused before its bytes count.
+fn deflate_final_block_error() -> RealWireError {
+    RealWireError::DeflateDecompressionFailed {
+        reason: "deflate literal stream ended with a final block; rsync only sync-flushes"
+            .to_string(),
+    }
+}
+
+/// Same stream, but keeping one output `Vec` per input payload.
+///
+/// The delta path needs this: it maps literal *runs* back onto the wire
+/// ops that produced them, and a single concatenated blob loses that.
+pub fn decompress_deflate_literal_stream_boundaries(
+    payloads: &[&[u8]],
+) -> Result<Vec<Vec<u8>>, RealWireError> {
+    // One inflater for the whole call: the caller hands it exactly one
+    // file's records, matching rsync's per-file `inflateReset`.
+    let mut decoder = DeflateLiteralDecoder::new();
+    payloads
+        .iter()
+        .map(|payload| decoder.decompress_literal(payload))
+        .collect()
 }
 
 /// Deflate a sequence of literal payloads through one file-wide
@@ -6410,17 +6893,20 @@ mod tests {
     }
 
     #[test]
-    fn decode_delta_op_deflated_data_zero_length_is_rejected() {
-        // rsync never emits DEFLATED_DATA with len=0. Treat as malformed.
+    fn decode_delta_op_deflated_data_zero_length_is_an_empty_literal() {
+        // Stock rsync 3.2.7 writes `40 00` on a zstd flush with no
+        // pending output (`token.c:755-762`). The record consumes its
+        // two header bytes and nothing else.
         let mut state = DeltaStreamState::new();
-        let err = decode_delta_op(&[0x40, 0x00], &mut state).unwrap_err();
-        assert!(matches!(
-            err,
-            RealWireError::DeltaTokenTruncated {
-                at: "deflated_len_zero",
-                ..
+        let (outcome, consumed) = decode_delta_op(&[0x40, 0x00, 0xFF], &mut state).unwrap();
+        assert_eq!(consumed, 2);
+        match outcome {
+            DeltaOpOutcome::Op(DeltaOp::Literal { compressed_payload }) => {
+                assert!(compressed_payload.is_empty());
             }
-        ));
+            other => panic!("expected an empty Literal, got {:?}", other),
+        }
+        assert_eq!(state.last_run_end(), 0);
     }
 
     #[test]
@@ -6475,6 +6961,35 @@ mod tests {
         );
         assert_eq!(consumed, 5);
         assert_eq!(state.last_run_end(), 42);
+    }
+
+    /// Codex L2 review 3524, finding 3: the stock sender closes a run at
+    /// 65536 blocks (`token.c:384`, `token >= run_start + 65536`), so a
+    /// TOKENRUN record with extra 65535 is valid and carries 65536
+    /// blocks. A `u16` run length saturated it to 65535 and silently
+    /// dropped the last block of every full run.
+    #[test]
+    fn decode_delta_op_full_run_of_65536_blocks_keeps_every_block() {
+        for wire in [
+            // TOKENRUN_REL, rel 0, extra 65535
+            vec![0xC0u8, 0xFF, 0xFF],
+            // TOKENRUN_LONG, index 0, extra 65535
+            vec![0x21u8, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF],
+        ] {
+            let mut state = DeltaStreamState::new();
+            let (outcome, consumed) = decode_delta_op(&wire, &mut state).unwrap();
+            assert_eq!(consumed, wire.len());
+            let DeltaOpOutcome::Op(DeltaOp::CopyRun {
+                start_token_index,
+                run_length,
+            }) = outcome
+            else {
+                panic!("expected a CopyRun, got {outcome:?}");
+            };
+            assert_eq!(start_token_index, 0);
+            assert_eq!(u64::from(run_length), 65_536, "wire {wire:02X?}");
+            assert_eq!(state.last_run_end(), 65_535);
+        }
     }
 
     #[test]
@@ -6627,6 +7142,519 @@ mod tests {
             }
             other => panic!("unexpected error: {:?}", other),
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // MRSYNC01 D-DL-QUAD: DeltaStreamDecoder incremental-decode pins.
+    // ---------------------------------------------------------------------
+
+    /// Mixed op stream exercising TOKEN_REL/TOKENRUN_REL relative
+    /// resolution, DEFLATED_DATA literals and the END+checksum trailer,
+    /// plus trailing bytes that belong to the NEXT phase (the leftover
+    /// pin: they must come back untouched through `take_leftover`).
+    fn delta_decoder_fixture() -> (Vec<u8>, DeltaStreamReport) {
+        let report = DeltaStreamReport {
+            ops: vec![
+                DeltaOp::CopyRun {
+                    start_token_index: 0,
+                    run_length: 3,
+                },
+                DeltaOp::Literal {
+                    compressed_payload: vec![0xAB; 40],
+                },
+                DeltaOp::CopyRun {
+                    start_token_index: 4,
+                    run_length: 2,
+                },
+                DeltaOp::Literal {
+                    compressed_payload: vec![0xCD; 5],
+                },
+                DeltaOp::CopyRun {
+                    start_token_index: 8,
+                    run_length: 1,
+                },
+            ],
+            file_checksum: vec![0x5A; 16],
+        };
+        let mut wire = encode_delta_stream(&report);
+        wire.extend_from_slice(b"NEXT_PHASE");
+        (wire, report)
+    }
+
+    /// Drain every currently-decodable record; `DeltaTokenTruncated`
+    /// means "feed more", anything else is a hard failure.
+    fn drain_decoder(dec: &mut DeltaStreamDecoder) -> Vec<DeltaOp> {
+        let mut ops = Vec::new();
+        loop {
+            match dec.next_op() {
+                Ok(Some(op)) => ops.push(op),
+                Ok(None) => break,
+                Err(RealWireError::DeltaTokenTruncated { .. }) => break,
+                Err(e) => panic!("unexpected decoder error: {e:?}"),
+            }
+        }
+        ops
+    }
+
+    /// Merge adjacent raw literals: the raw grammar hands a literal out
+    /// in the pieces that have arrived, so where a feed boundary falls
+    /// changes the piece boundaries but never the bytes.
+    fn coalesce_raw_literals(ops: Vec<DeltaOp>) -> Vec<DeltaOp> {
+        let mut out: Vec<DeltaOp> = Vec::new();
+        for op in ops {
+            if let DeltaOp::Literal { compressed_payload } = &op {
+                if let Some(DeltaOp::Literal {
+                    compressed_payload: acc,
+                }) = out.last_mut()
+                {
+                    acc.extend_from_slice(compressed_payload);
+                    continue;
+                }
+            }
+            out.push(op);
+        }
+        out
+    }
+
+    /// Condition 6: feeding the SAME bytes split at ANY single point
+    /// must produce the one-shot result, byte for byte, including the
+    /// trailer and the post-stream leftover.
+    #[test]
+    fn delta_stream_decoder_matches_one_shot_at_every_split_point() {
+        let (wire, _) = delta_decoder_fixture();
+        let stream_len = wire.len() - b"NEXT_PHASE".len();
+        let (expected, _) = decode_delta_stream(&wire[..stream_len], 16, None).unwrap();
+
+        for k in 0..=wire.len() {
+            let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Compressed, 16, None);
+            dec.feed(&wire[..k]);
+            let mut ops = drain_decoder(&mut dec);
+            dec.feed(&wire[k..]);
+            ops.extend(drain_decoder(&mut dec));
+            assert!(dec.is_finished(), "split {k}: decoder not finished");
+            assert_eq!(ops, expected.ops, "ops diverged at split {k}");
+            assert_eq!(
+                dec.file_checksum(),
+                expected.file_checksum.as_slice(),
+                "checksum diverged at split {k}"
+            );
+            assert_eq!(
+                dec.take_leftover().as_slice(),
+                b"NEXT_PHASE",
+                "leftover diverged at split {k}"
+            );
+        }
+    }
+
+    /// Condition 6: 200 deterministic pseudo-random multi-way splits
+    /// (xorshift64*, fixed seed) must equal the one-shot decode.
+    #[test]
+    fn delta_stream_decoder_matches_one_shot_under_200_seeded_splits() {
+        let (wire, _) = delta_decoder_fixture();
+        let stream_len = wire.len() - b"NEXT_PHASE".len();
+        let (expected, _) = decode_delta_stream(&wire[..stream_len], 16, None).unwrap();
+
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+
+        for case in 0..200u32 {
+            let n_cuts = 1 + (next() % 4) as usize;
+            let mut cuts = vec![0usize, wire.len()];
+            for _ in 0..n_cuts {
+                cuts.push((next() as usize) % (wire.len() + 1));
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+
+            let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Compressed, 16, None);
+            let mut ops = Vec::new();
+            for w in cuts.windows(2) {
+                dec.feed(&wire[w[0]..w[1]]);
+                ops.extend(drain_decoder(&mut dec));
+            }
+            assert!(dec.is_finished(), "case {case}: decoder not finished");
+            assert_eq!(ops, expected.ops, "ops diverged in case {case}");
+            assert_eq!(
+                dec.file_checksum(),
+                expected.file_checksum.as_slice(),
+                "checksum diverged in case {case}"
+            );
+            assert_eq!(
+                dec.take_leftover().as_slice(),
+                b"NEXT_PHASE",
+                "leftover diverged in case {case}"
+            );
+        }
+    }
+
+    /// The `Raw` grammar (`simple_send_token`: int32 LE tags, `0` = end,
+    /// `> 0` literal bytes, `< 0` single-block match) gets the same
+    /// split-equivalence guarantee on both axes.
+    #[test]
+    fn delta_stream_decoder_raw_grammar_matches_reference_at_every_split() {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&3i32.to_le_bytes()); // literal "abc"
+        wire.extend_from_slice(b"abc");
+        wire.extend_from_slice(&(-4i32).to_le_bytes()); // match block -(−4+1)=3
+        wire.extend_from_slice(&7i32.to_le_bytes()); // literal 7 bytes
+        wire.extend_from_slice(b"1234567");
+        wire.extend_from_slice(&0i32.to_le_bytes()); // end of file data
+        wire.extend_from_slice(&[0x11; 8]); // 8-byte checksum trailer
+        wire.extend_from_slice(b"TAIL");
+
+        let expected_ops = vec![
+            DeltaOp::Literal {
+                compressed_payload: b"abc".to_vec(),
+            },
+            DeltaOp::CopyRun {
+                start_token_index: 3,
+                run_length: 1,
+            },
+            DeltaOp::Literal {
+                compressed_payload: b"1234567".to_vec(),
+            },
+        ];
+
+        for k in 0..=wire.len() {
+            let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Raw, 8, None);
+            dec.feed(&wire[..k]);
+            let mut ops = drain_decoder(&mut dec);
+            dec.feed(&wire[k..]);
+            ops.extend(drain_decoder(&mut dec));
+            assert!(dec.is_finished(), "raw split {k}: not finished");
+            assert_eq!(
+                coalesce_raw_literals(ops),
+                expected_ops,
+                "raw ops diverged at split {k}"
+            );
+            assert_eq!(dec.file_checksum(), [0x11; 8].as_slice());
+            assert_eq!(dec.take_leftover().as_slice(), b"TAIL");
+        }
+    }
+
+    /// Review R2 pin: a raw literal is handed out as it arrives, in
+    /// pieces of at most `RAW_LITERAL_CHUNK` bytes, so the decoder never
+    /// buffers a peer-declared length. A 1 MiB literal fed in 1-byte and
+    /// 7 KiB frames must come back byte-exact while `buffered()` stays
+    /// within one piece plus one feed.
+    #[test]
+    fn delta_stream_decoder_raw_literal_streams_its_residue() {
+        let literal: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 253) as u8).collect();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(literal.len() as i32).to_le_bytes());
+        wire.extend_from_slice(&literal);
+        wire.extend_from_slice(&0i32.to_le_bytes());
+        wire.extend_from_slice(&[0x33; 8]);
+
+        for feed_len in [1usize, 7 * 1024] {
+            let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Raw, 8, None);
+            let mut ops = Vec::new();
+            let mut peak_buffered = 0usize;
+            let mut peak_retained = 0usize;
+            for chunk in wire.chunks(feed_len) {
+                dec.feed(chunk);
+                peak_buffered = peak_buffered.max(dec.buffered());
+                peak_retained = peak_retained.max(dec.retained());
+                ops.extend(drain_decoder(&mut dec));
+                peak_retained = peak_retained.max(dec.retained());
+            }
+            assert!(dec.is_finished(), "feed {feed_len}: not finished");
+            assert!(ops.iter().all(|op| matches!(
+                op,
+                DeltaOp::Literal { compressed_payload } if compressed_payload.len() <= RAW_LITERAL_CHUNK
+            )));
+            assert_eq!(
+                coalesce_raw_literals(ops),
+                vec![DeltaOp::Literal {
+                    compressed_payload: literal.clone()
+                }],
+                "feed {feed_len}: literal bytes diverged"
+            );
+            assert!(
+                peak_buffered <= 4 + RAW_LITERAL_CHUNK + feed_len,
+                "feed {feed_len}: peak buffered {peak_buffered} means the literal is hoarded"
+            );
+            // The same bound on what the decoder holds, cursor aside: a
+            // decoder that advanced the cursor without dropping the
+            // consumed prefix would keep `buffered()` small and still
+            // retain the whole megabyte.
+            assert!(
+                peak_retained <= 4 + RAW_LITERAL_CHUNK + feed_len,
+                "feed {feed_len}: peak retained {peak_retained} means consumed bytes are kept"
+            );
+        }
+
+        // One feed holding the whole 1 MiB literal: still handed out in
+        // pieces, none above the bound.
+        let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Raw, 8, None);
+        dec.feed(&wire);
+        let ops = drain_decoder(&mut dec);
+        assert!(dec.is_finished());
+        assert!(ops.len() >= literal.len() / RAW_LITERAL_CHUNK);
+    }
+
+    /// Review R3 pin: the raw grammar range-checks a match against
+    /// `sum_head.count` exactly like the compressed grammar, and fails
+    /// without asking for more input.
+    /// Finding 3, encoder side: a run longer than one record goes out as
+    /// consecutive records of at most [`MAX_COPY_RUN_BLOCKS`] blocks and
+    /// decodes back to the same blocks in the same order.
+    #[test]
+    fn encode_delta_op_splits_runs_longer_than_one_record() {
+        for blocks in [65_536u32, 65_537, 2 * 65_536 + 3] {
+            let mut enc_state = DeltaStreamState::new();
+            let wire = encode_delta_op(
+                &DeltaOp::CopyRun {
+                    start_token_index: 5,
+                    run_length: blocks,
+                },
+                &mut enc_state,
+            );
+            let mut dec_state = DeltaStreamState::new();
+            let mut pos = 0usize;
+            let mut next = 5i64;
+            let mut total = 0u64;
+            let mut records = 0u32;
+            while pos < wire.len() {
+                let (outcome, used) = decode_delta_op(&wire[pos..], &mut dec_state).unwrap();
+                pos += used;
+                let DeltaOpOutcome::Op(DeltaOp::CopyRun {
+                    start_token_index,
+                    run_length,
+                }) = outcome
+                else {
+                    panic!("expected a CopyRun, got {outcome:?}");
+                };
+                assert_eq!(i64::from(start_token_index), next, "{blocks} blocks");
+                assert!(run_length <= MAX_COPY_RUN_BLOCKS);
+                next += i64::from(run_length);
+                total += u64::from(run_length);
+                records += 1;
+            }
+            assert_eq!(total, u64::from(blocks));
+            assert_eq!(records, blocks.div_ceil(MAX_COPY_RUN_BLOCKS));
+            assert_eq!(enc_state.last_run_end(), dec_state.last_run_end());
+        }
+    }
+
+    /// Codex L2 review 3524, minor point on question 1: a deflate
+    /// stream that reaches a final block is not something the stock
+    /// sender writes (it only sync-flushes), and both inflate paths
+    /// refuse it at once instead of ending the record early.
+    #[test]
+    fn deflate_final_block_is_refused_by_both_inflate_paths() {
+        let mut compress = flate2::Compress::new(flate2::Compression::new(6), false);
+        let mut finished = vec![0u8; 256];
+        compress
+            .compress(
+                b"literal bytes",
+                &mut finished,
+                flate2::FlushCompress::Finish,
+            )
+            .expect("deflate finish");
+        finished.truncate(compress.total_out() as usize);
+
+        let mut step = DeflateLiteralDecoder::new();
+        let mut pos = 0usize;
+        assert!(matches!(
+            step.inflate_step(&finished, &mut pos, false),
+            Err(RealWireError::DeflateDecompressionFailed { .. })
+        ));
+        let mut batch = DeflateLiteralDecoder::new();
+        assert!(matches!(
+            batch.decompress_literal(&finished),
+            Err(RealWireError::DeflateDecompressionFailed { .. })
+        ));
+
+        // Codex L2 3526: an EMPTY final stored block whose LEN/NLEN come
+        // from the re-attached sync-flush tail (`01` + `00 00 ff ff`)
+        // consumes all input with StreamEnd and no output; both paths
+        // must still refuse it.
+        let empty_final = [0x01u8];
+        let mut step = DeflateLiteralDecoder::new();
+        let mut pos = 0usize;
+        let (out, _) = step
+            .inflate_step(&empty_final, &mut pos, false)
+            .expect("the block header alone is not an error yet");
+        assert!(out.is_empty());
+        let mut tail_pos = 0usize;
+        assert!(matches!(
+            step.inflate_step(&DEFLATE_SYNC_FLUSH_TAIL, &mut tail_pos, true),
+            Err(RealWireError::DeflateDecompressionFailed { .. })
+        ));
+        let mut batch = DeflateLiteralDecoder::new();
+        assert!(matches!(
+            batch.decompress_literal(&empty_final),
+            Err(RealWireError::DeflateDecompressionFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn delta_stream_decoder_raw_match_out_of_range_fails_now() {
+        let count = 4i32;
+        let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Raw, 8, Some(count));
+        // -(3 + 1): block 3, the last valid one.
+        dec.feed(&(-4i32).to_le_bytes());
+        assert_eq!(
+            dec.next_op().unwrap(),
+            Some(DeltaOp::CopyRun {
+                start_token_index: 3,
+                run_length: 1
+            })
+        );
+        // -(4 + 1): block 4 == count, out of range.
+        dec.feed(&(-(count + 1)).to_le_bytes());
+        assert!(matches!(
+            dec.next_op(),
+            Err(RealWireError::DeltaTokenOutOfRange {
+                token_index: 4,
+                block_count: 4
+            })
+        ));
+        assert!(!dec.is_finished());
+    }
+
+    /// Condition 5: a structurally impossible record must surface as
+    /// `DeltaTokenMalformed` immediately, and feeding MORE bytes must
+    /// not change that (the cursor did not consume the bad tag).
+    #[test]
+    fn delta_stream_decoder_malformed_tag_fails_without_more_input() {
+        let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Compressed, 4, None);
+        dec.feed(&[0x80]); // TOKEN_REL rel=0 -> CopyRun{0,1}
+        assert_eq!(
+            dec.next_op().unwrap(),
+            Some(DeltaOp::CopyRun {
+                start_token_index: 0,
+                run_length: 1
+            })
+        );
+        // 0x05 is none of END/REL/LONG/DEFLATED_DATA: malformed.
+        dec.feed(&[0x05, 0xAA, 0xBB]);
+        let err = dec.next_op().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RealWireError::DeltaTokenMalformed { at: "unknown_tag" }
+            ),
+            "expected unknown_tag malformed, got {err:?}"
+        );
+        // Extra input cannot repair it: the bad tag is still next.
+        dec.feed(&[TOKEN_END_FLAG, 0, 0, 0, 0]);
+        assert!(matches!(
+            dec.next_op(),
+            Err(RealWireError::DeltaTokenMalformed { .. })
+        ));
+        assert!(!dec.is_finished());
+    }
+
+    #[test]
+    fn delta_stream_decoder_accepts_zero_length_deflated_data() {
+        let empty = DeltaOp::Literal {
+            compressed_payload: Vec::new(),
+        };
+
+        // `40 00` before a copy token: the copy still decodes, and a
+        // relative token still resolves against the right baseline.
+        let copy = DeltaOp::CopyRun {
+            start_token_index: 3,
+            run_length: 1,
+        };
+        let mut state = DeltaStreamState::new();
+        let copy_bytes = encode_delta_op(&copy, &mut state);
+        let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Compressed, 4, None);
+        dec.feed(&[0x40, 0x00]);
+        dec.feed(&copy_bytes);
+        dec.feed(&[TOKEN_END_FLAG, 1, 2, 3, 4]);
+        assert_eq!(drain_decoder(&mut dec), vec![empty.clone(), copy]);
+        assert!(dec.is_finished());
+        assert_eq!(dec.file_checksum(), &[1, 2, 3, 4]);
+
+        // `40 00` right before END: the stream still finishes.
+        let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Compressed, 4, None);
+        dec.feed(&[0x40, 0x00, TOKEN_END_FLAG, 9, 8, 7, 6]);
+        assert_eq!(drain_decoder(&mut dec), vec![empty]);
+        assert!(dec.is_finished());
+        assert_eq!(dec.file_checksum(), &[9, 8, 7, 6]);
+    }
+
+    /// Condition 2 pin: `pending` is compacted once per `feed`, so the
+    /// buffered tail stays within ~one maximum-size record plus the
+    /// current chunk, no matter how large the stream is. A decoder that
+    /// accumulated everything would show `buffered()` growing to the
+    /// full stream length.
+    #[test]
+    fn delta_stream_decoder_buffered_stays_within_one_record() {
+        const CHUNK: usize = 4_096;
+        let mut ops = Vec::new();
+        // Three max-size literal records plus REL copy runs: the encoded
+        // stream is ~49 KiB, far above any single record.
+        for i in 0..3u8 {
+            ops.push(DeltaOp::Literal {
+                compressed_payload: vec![0x30 + i; MAX_DELTA_LITERAL_LEN],
+            });
+            ops.push(DeltaOp::CopyRun {
+                start_token_index: i as i32,
+                run_length: 1,
+            });
+        }
+        ops.push(DeltaOp::CopyRun {
+            start_token_index: 7,
+            run_length: 1,
+        });
+        let report = DeltaStreamReport {
+            ops,
+            file_checksum: vec![0x77; 16],
+        };
+        let wire = encode_delta_stream(&report);
+        assert!(
+            wire.len() > 3 * (MAX_DELTA_LITERAL_LEN + 2),
+            "fixture must exceed three max-size records"
+        );
+
+        let (expected, _) = decode_delta_stream(&wire, 16, None).unwrap();
+        let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Compressed, 16, None);
+        let mut ops_out = Vec::new();
+        let mut peak_buffered = 0usize;
+        let mut peak_retained = 0usize;
+        let mut fed = 0usize;
+        while fed < wire.len() {
+            let end = (fed + CHUNK).min(wire.len());
+            dec.feed(&wire[fed..end]);
+            fed = end;
+            peak_buffered = peak_buffered.max(dec.buffered());
+            peak_retained = peak_retained.max(dec.retained());
+            ops_out.extend(drain_decoder(&mut dec));
+            peak_retained = peak_retained.max(dec.retained());
+        }
+        assert!(dec.is_finished());
+        ops_out.extend(drain_decoder(&mut dec));
+        assert_eq!(ops_out, expected.ops);
+        // One DEFLATED_DATA record is at most 2 + MAX_DELTA_LITERAL_LEN
+        // bytes; plus the in-flight chunk and a small slack for the
+        // just-fed tail. Anything near the ~49 KiB stream size would
+        // mean the decoder is hoarding instead of consuming.
+        let bound = 2 + MAX_DELTA_LITERAL_LEN + CHUNK + 64;
+        assert!(
+            peak_buffered <= bound,
+            "peak buffered {peak_buffered} exceeds one-record bound {bound} \
+             (stream was {} bytes)",
+            wire.len()
+        );
+        // Same bound on the whole retained buffer, cursor aside: without
+        // the per-feed compaction `buffered()` would still look small
+        // while `pending` grew to the full stream.
+        assert!(
+            peak_retained <= bound,
+            "peak retained {peak_retained} exceeds one-record bound {bound} \
+             (stream was {} bytes)",
+            wire.len()
+        );
+        assert_eq!(dec.file_checksum(), expected.file_checksum.as_slice());
     }
 
     #[test]

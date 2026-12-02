@@ -713,7 +713,6 @@
             "restoredQueueDescription": "Obnovené prenosy: {count}. Obnovenie sa v prípade potreby pripojí k uloženému serveru a potom ich znova spustí. Zahodenie ich odstráni.",
             "resumeRestoredAll": "Obnoviť všetko",
             "discardRestored": "Zahodiť",
-            "resumeConnectConfirm": "Pripojiť k „{name}“ a obnoviť prenosy ({count})?",
             "connectAndResume": "Pripojiť a obnoviť",
             "resumeNeedsConnection": "Najprv sa pripojte k serveru a potom obnovte tento prenos.",
             "resumeNoProfile": "Tento prenos nemá uložený profil servera. Pripojte sa ručne a potom obnovte.",
@@ -781,7 +780,9 @@
             "failedCount": "Zlyhalo: {count}",
             "queuedForAnotherServer": "Nespustené: tento prenos bol zaradený do frontu pre iný server alebo účet. Vráťte sa na jeho kartu a skúste to znova.",
             "queuedOverlayChanged": "Nespustené: šifrovaný overlay, pod ktorým bol tento prenos zaradený do frontu, je zamknutý alebo už túto priečinok nepokrýva. Odomknite ho na tom serveri a skúste to znova.",
-            "pasteFromAnotherServer": "Nevložené: tieto súbory boli vystrihnuté alebo skopírované na serveri, účte alebo šifrovanej vrstve, ktoré teraz nie sú aktívne. Vráťte sa na jeho kartu a vložte ich znova."
+            "pasteFromAnotherServer": "Nevložené: tieto súbory boli vystrihnuté alebo skopírované na serveri, účte alebo šifrovanej vrstve, ktoré teraz nie sú aktívne. Vráťte sa na jeho kartu a vložte ich znova.",
+            "resumeConnectConfirm_one": "Pripojiť sa k \"{name}\" a obnoviť {count} prenos?",
+            "resumeConnectConfirm_many": "Pripojiť sa k \"{name}\" a obnoviť prenosy ({count})?"
         },
         "settings": {
             "title": "Nastavenia",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "Šablóna konfigurácie importovaná: {imported} importovaných, {skipped} preskočených, {invalid} neplatných",
             "templateLogBlocks": "Bloky: {blocks}",
             "templateDuplicateInTemplate": "duplikát v šablóne",
-            "templateSelectProfile": "Importovať {name}"
+            "templateSelectProfile": "Importovať {name}",
+            "exportAccountUnbound": "Zoznam profilov nie je priradený k účtu; nič nebolo exportované.",
+            "exportAccountChanged": "Aktívny účet sa zmenil; nič nebolo exportované.",
+            "exportAccountChangedDuringSave": "Aktívny účet sa zmenil, kým bolo otvorené dialógové okno uloženia; nič nebolo exportované."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (zväčšené o {percent}%)",
             "extract_details": "{input} → {output} (rozbalené)",
             "download_details": "({size} za {seconds} s)",
-            "transfer_details": "({size} za {time})"
+            "transfer_details": "({size} za {time})",
+            "download_error_reason": "Stiahnutie {filename} zlyhalo: {reason}",
+            "upload_error_reason": "Nahratie {filename} zlyhalo: {reason}"
         },
         "protocol": {
             "selectProtocol": "Vybrať protokol...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "Zisťovanie uzlového servera InfiniCloud...",
             "rebexDemoDisclaimer": "Ukážkový server iba na čítanie od Rebex. Rebex vyvíja .NET knižnice a servery pre bezpečný prenos súborov (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Pripojenie k akejkoľvek službe úložiska kompatibilnej s S3",
+            "discoverSwiftGeneric": "Self-hosted objektové úložisko OpenStack Swift (Keystone v2 alebo TempAuth)",
             "discoverCustomWebdav": "Pripojenie k akémukoľvek serveru kompatibilnému s WebDAV",
             "discoverAmazonS3": "Cloudové objektové úložisko Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Objektové úložisko Google Cloud kompatibilné s S3 (5 GB zadarmo)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "„{name}“ je už uložené v {user}",
             "relocateError": "Server sa nepodarilo preniesť: {error}",
             "relocateWrongPassword": "Nesprávne heslo pre {user}.",
-            "relocateSecretsNotCopied": "„{name}“ sa dostalo do {user}, ale uložené heslo alebo token nie, preto si ich tam vypýta znova."
+            "relocateSecretsNotCopied": "„{name}“ sa dostalo do {user}, ale uložené heslo alebo token nie, preto si ich tam vypýta znova.",
+            "relocateMovedCleanupFailed": "Server \"{name}\" bol presunutý k používateľovi {user}, ale jeho reláciu Proton Drive sa nepodarilo zo zdrojového účtu odstrániť."
         },
         "cyberTools": {
             "title": "Bezpečnostné nástroje",
@@ -5934,7 +5942,9 @@
                 "months": "{count} mes."
             },
             "demoTabLabel": "Ukážka: {protocol}",
-            "newTabLabel": "Nový: {name}"
+            "newTabLabel": "Nový: {name}",
+            "protonSessionEndsAtUnlock": "Relácia Proton tohto profilu sa skončí pri ďalšom odomknutí tohto účtu, pokiaľ ju nepoužíva iný účet v tomto počítači.",
+            "profileSecretsNotRemoved": "Profil bol odstránený, ale niektoré jeho uložené prihlasovacie údaje sa nepodarilo odstrániť z trezoru."
         },
         "gitlab": {
             "projectPath": "Cesta k projektu",

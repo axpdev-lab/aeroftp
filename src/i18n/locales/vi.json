@@ -713,7 +713,6 @@
             "restoredQueueDescription": "Đã khôi phục {count} quá trình truyền. Tiếp tục sẽ kết nối tới máy chủ đã lưu nếu cần, rồi chạy lại chúng. Hủy bỏ sẽ xóa chúng.",
             "resumeRestoredAll": "Tiếp tục tất cả",
             "discardRestored": "Hủy bỏ",
-            "resumeConnectConfirm": "Kết nối tới \"{name}\" và tiếp tục {count} quá trình truyền?",
             "connectAndResume": "Kết nối & Tiếp tục",
             "resumeNeedsConnection": "Hãy kết nối tới máy chủ trước, rồi tiếp tục quá trình truyền này.",
             "resumeNoProfile": "Quá trình truyền này không có hồ sơ máy chủ đã lưu. Hãy kết nối thủ công, rồi tiếp tục.",
@@ -781,7 +780,9 @@
             "failedCount": "Thất bại: {count}",
             "queuedForAnotherServer": "Chưa bắt đầu: lượt truyền này đã được xếp hàng cho máy chủ hoặc tài khoản khác. Hãy quay lại tab của nó, rồi thử lại.",
             "queuedOverlayChanged": "Chưa bắt đầu: overlay được mã hóa mà lượt truyền này được xếp hàng đợi bên dưới đang bị khóa hoặc không còn bao phủ thư mục này. Hãy mở khóa nó trên máy chủ đó, rồi thử lại.",
-            "pasteFromAnotherServer": "Chưa dán: các tệp này đã được cắt hoặc sao chép trên máy chủ, tài khoản hoặc lớp phủ mã hóa hiện không hoạt động. Hãy quay lại tab của nó, rồi dán lại."
+            "pasteFromAnotherServer": "Chưa dán: các tệp này đã được cắt hoặc sao chép trên máy chủ, tài khoản hoặc lớp phủ mã hóa hiện không hoạt động. Hãy quay lại tab của nó, rồi dán lại.",
+            "resumeConnectConfirm_one": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?",
+            "resumeConnectConfirm_many": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?"
         },
         "settings": {
             "title": "Cài đặt",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "Đã nhập mẫu cấu hình: {imported} đã nhập, {skipped} đã bỏ qua, {invalid} không hợp lệ",
             "templateLogBlocks": "Các khối: {blocks}",
             "templateDuplicateInTemplate": "trùng lặp trong mẫu",
-            "templateSelectProfile": "Nhập {name}"
+            "templateSelectProfile": "Nhập {name}",
+            "exportAccountUnbound": "Danh sách hồ sơ không được liên kết với tài khoản; không có gì được xuất.",
+            "exportAccountChanged": "Tài khoản đang hoạt động đã thay đổi; không có gì được xuất.",
+            "exportAccountChangedDuringSave": "Tài khoản đang hoạt động đã thay đổi trong khi hộp thoại lưu đang mở; không có gì được xuất."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (tăng {percent}%)",
             "extract_details": "{input} → {output} (đã giải nén)",
             "download_details": "({size} trong {seconds} giây)",
-            "transfer_details": "({size} trong {time})"
+            "transfer_details": "({size} trong {time})",
+            "download_error_reason": "Tải xuống {filename} thất bại: {reason}",
+            "upload_error_reason": "Tải lên {filename} thất bại: {reason}"
         },
         "protocol": {
             "selectProtocol": "Chọn giao thức...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "Đang khám phá máy chủ nút InfiniCloud...",
             "rebexDemoDisclaimer": "Máy chủ demo chỉ đọc được cung cấp bởi Rebex. Rebex phát triển các thư viện và máy chủ .NET cho truyền tệp an toàn (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Kết nối với bất kỳ dịch vụ lưu trữ tương thích S3 nào",
+            "discoverSwiftGeneric": "Lưu trữ đối tượng OpenStack Swift tự lưu trữ (Keystone v2 hoặc TempAuth)",
             "discoverCustomWebdav": "Kết nối với bất kỳ máy chủ tương thích WebDAV nào",
             "discoverAmazonS3": "Lưu trữ đối tượng đám mây Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Lưu trữ đối tượng Google Cloud tương thích S3 (5 GB miễn phí)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "\"{name}\" đã được lưu trong {user}",
             "relocateError": "Không thể chuyển máy chủ: {error}",
             "relocateWrongPassword": "Sai mật khẩu cho {user}.",
-            "relocateSecretsNotCopied": "\"{name}\" đã sang tới {user}, nhưng mật khẩu hoặc token đã lưu thì không, nên sẽ yêu cầu nhập lại ở đó."
+            "relocateSecretsNotCopied": "\"{name}\" đã sang tới {user}, nhưng mật khẩu hoặc token đã lưu thì không, nên sẽ yêu cầu nhập lại ở đó.",
+            "relocateMovedCleanupFailed": "Đã chuyển \"{name}\" sang {user}, nhưng không thể xóa phiên Proton Drive của nó khỏi tài khoản nguồn."
         },
         "cyberTools": {
             "title": "Công cụ bảo mật",
@@ -5934,7 +5942,9 @@
                 "months": "{count} tháng"
             },
             "demoTabLabel": "Dùng thử: {protocol}",
-            "newTabLabel": "Mới: {name}"
+            "newTabLabel": "Mới: {name}",
+            "protonSessionEndsAtUnlock": "Phiên Proton của hồ sơ này kết thúc vào lần mở khóa tài khoản này tiếp theo, trừ khi một tài khoản khác trên máy tính này đang sử dụng nó.",
+            "profileSecretsNotRemoved": "Hồ sơ đã được xóa, nhưng một số thông tin xác thực đã lưu của hồ sơ không thể xóa khỏi kho bảo mật."
         },
         "gitlab": {
             "projectPath": "Đường dẫn dự án",

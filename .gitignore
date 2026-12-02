@@ -148,6 +148,8 @@ run-clean.sh
 # invisible in `git status`, because an ignored file looks exactly like a clean tree.
 !/scripts/check-version-sites.mjs
 !/scripts/check-appstream.mjs
+# Exception: rpm update helper regression test, run by linux-validate in build.yml (#1647)
+!/scripts/test-rpm-update-helper.sh
 # Production build boundary: development GUI harness must never ship.
 !/scripts/check-gui-controller-bundle.mjs
 # Linux inspector adapter for autonomous isolated GUI development tests.
@@ -191,6 +193,7 @@ run-clean.sh
 # Security reports: keep latest snapshot in repo, ignore dated copies
 /docs/security/security-report-20*.html
 /docs/security/security-report-20*.json
+/docs/security/security-report-20*.md
 
 # Temporary output files
 check_output*.txt

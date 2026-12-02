@@ -713,7 +713,6 @@
             "restoredQueueDescription": "{count} pemindahan dipulihkan. Sambung semula menyambung ke pelayan tersimpan jika perlu, kemudian menjalankannya semula. Buang mengalih keluarnya.",
             "resumeRestoredAll": "Sambung semua",
             "discardRestored": "Buang",
-            "resumeConnectConfirm": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?",
             "connectAndResume": "Sambung & Sambung semula",
             "resumeNeedsConnection": "Sambung ke pelayan dahulu, kemudian sambung semula pemindahan ini.",
             "resumeNoProfile": "Pemindahan ini tiada profil pelayan tersimpan. Sambung secara manual, kemudian sambung semula.",
@@ -781,7 +780,9 @@
             "failedCount": "Gagal: {count}",
             "queuedForAnotherServer": "Tidak dimulakan: pemindahan ini diberi baris gilir untuk pelayan atau akaun lain. Kembali ke tabnya, kemudian cuba lagi.",
             "queuedOverlayChanged": "Belum dimulakan: overlay disulitkan yang menjadi asas pemindahan ini dibaris gilir telah dikunci atau tidak lagi meliputi folder ini. Buka kuncinya pada pelayan itu, kemudian cuba lagi.",
-            "pasteFromAnotherServer": "Tidak ditampal: fail ini dipotong atau disalin pada pelayan, akaun atau tindanan disulitkan yang tidak aktif sekarang. Kembali ke tabnya, kemudian tampal semula."
+            "pasteFromAnotherServer": "Tidak ditampal: fail ini dipotong atau disalin pada pelayan, akaun atau tindanan disulitkan yang tidak aktif sekarang. Kembali ke tabnya, kemudian tampal semula.",
+            "resumeConnectConfirm_one": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?",
+            "resumeConnectConfirm_many": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?"
         },
         "settings": {
             "title": "Tetapan",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "Templat konfigurasi diimport: {imported} diimport, {skipped} dilangkau, {invalid} tidak sah",
             "templateLogBlocks": "Blok: {blocks}",
             "templateDuplicateInTemplate": "pendua dalam templat",
-            "templateSelectProfile": "Import {name}"
+            "templateSelectProfile": "Import {name}",
+            "exportAccountUnbound": "Senarai profil tidak terikat pada akaun; tiada apa yang dieksport.",
+            "exportAccountChanged": "Akaun aktif berubah; tiada apa yang dieksport.",
+            "exportAccountChangedDuringSave": "Akaun aktif berubah semasa dialog penyimpanan dibuka; tiada apa yang dieksport."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (bertambah {percent}%)",
             "extract_details": "{input} → {output} (diekstrak)",
             "download_details": "({size} dalam {seconds} saat)",
-            "transfer_details": "({size} dalam {time})"
+            "transfer_details": "({size} dalam {time})",
+            "download_error_reason": "Gagal memuat turun {filename}: {reason}",
+            "upload_error_reason": "Gagal memuat naik {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Pilih protokol...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "Mencari pelayan nod InfiniCloud...",
             "rebexDemoDisclaimer": "Pelayan demo baca sahaja yang disediakan oleh Rebex. Rebex membangunkan pustaka dan pelayan .NET untuk pemindahan fail yang selamat (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Sambung ke mana-mana perkhidmatan storan serasi S3",
+            "discoverSwiftGeneric": "Storan objek OpenStack Swift hos sendiri (Keystone v2 atau TempAuth)",
             "discoverCustomWebdav": "Sambung ke mana-mana pelayan serasi WebDAV",
             "discoverAmazonS3": "Amazon Web Services S3 storan objek awan",
             "discoverGoogleCloudStorage": "Google Cloud storan objek serasi S3 (5 GB percuma)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "\"{name}\" sudah disimpan dalam {user}",
             "relocateError": "Pelayan tidak dapat dipindahkan: {error}",
             "relocateWrongPassword": "Kata laluan salah untuk {user}.",
-            "relocateSecretsNotCopied": "\"{name}\" telah sampai ke {user}, tetapi kata laluan atau token yang disimpan tidak sampai, jadi ia akan memintanya semula di sana."
+            "relocateSecretsNotCopied": "\"{name}\" telah sampai ke {user}, tetapi kata laluan atau token yang disimpan tidak sampai, jadi ia akan memintanya semula di sana.",
+            "relocateMovedCleanupFailed": "\"{name}\" dialihkan kepada {user}, tetapi sesi Proton Drive-nya tidak dapat dialih keluar daripada akaun sumber."
         },
         "cyberTools": {
             "title": "Alatan Keselamatan",
@@ -5934,7 +5942,9 @@
                 "months": "{count} bln"
             },
             "demoTabLabel": "Demo: {protocol}",
-            "newTabLabel": "Baharu: {name}"
+            "newTabLabel": "Baharu: {name}",
+            "protonSessionEndsAtUnlock": "Sesi Proton profil ini tamat apabila akaun ini dibuka kunci seterusnya, melainkan akaun lain pada komputer ini menggunakannya.",
+            "profileSecretsNotRemoved": "Profil telah dialih keluar, tetapi sebahagian kelayakan tersimpannya tidak dapat dipadam daripada peti besi."
         },
         "gitlab": {
             "projectPath": "Laluan Projek",

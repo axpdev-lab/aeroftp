@@ -713,7 +713,6 @@
             "restoredQueueDescription": "Adferwyd {count} trosglwyddiad(au). Ailgychwyn yn cysylltu â'r gweinydd wedi'i gadw os oes angen, yna'n eu hail-redeg. Gwaredu yn eu gollwng.",
             "resumeRestoredAll": "Ailddechrau popeth",
             "discardRestored": "Taflu",
-            "resumeConnectConfirm": "Cysylltu â \"{name}\" ac ailgychwyn {count} trosglwyddiad(au)?",
             "connectAndResume": "Cysylltu ac Ailgychwyn",
             "resumeNeedsConnection": "Cysylltwch â gweinydd yn gyntaf, yna ailgychwynnwch y trosglwyddiad hwn.",
             "resumeNoProfile": "Nid oes proffil gweinydd wedi'i gadw gan y trosglwyddiad hwn. Cysylltwch â llaw, yna ailgychwynnwch.",
@@ -781,7 +780,9 @@
             "failedCount": "Wedi methu: {count}",
             "queuedForAnotherServer": "Heb ddechrau: roedd y trosglwyddiad hwn wedi'i roi mewn ciw ar gyfer gweinydd neu gyfrif arall. Ewch yn ôl i'w dab, yna ceisiwch eto.",
             "queuedOverlayChanged": "Heb ddechrau: mae'r troshaen wedi'i amgryptio y cafodd y trosglwyddiad hwn ei ciwio oddi tano wedi'i gloi neu nid yw'n cwmpasu'r ffolder hon mwyach. Datgloi ef ar y gweinydd hwnnw, yna ceisiwch eto.",
-            "pasteFromAnotherServer": "Heb ludo: cafodd y ffeiliau hyn eu torri neu eu copïo ar weinydd, cyfrif neu droshaen amgryptiedig nad yw'n weithredol nawr. Ewch yn ôl i'w dab, yna gludwch eto."
+            "pasteFromAnotherServer": "Heb ludo: cafodd y ffeiliau hyn eu torri neu eu copïo ar weinydd, cyfrif neu droshaen amgryptiedig nad yw'n weithredol nawr. Ewch yn ôl i'w dab, yna gludwch eto.",
+            "resumeConnectConfirm_one": "Cysylltu â \"{name}\" ac ailgychwyn {count} trosglwyddiad?",
+            "resumeConnectConfirm_many": "Cysylltu â \"{name}\" ac ailgychwyn {count} trosglwyddiadau?"
         },
         "settings": {
             "title": "Gosodiadau",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "Templed ffurfweddu wedi'i fewnforio: {imported} wedi'u mewnforio, {skipped} wedi'u hepgor, {invalid} yn annilys",
             "templateLogBlocks": "Blociau: {blocks}",
             "templateDuplicateInTemplate": "dyblyg yn y templed",
-            "templateSelectProfile": "Mewnforio {name}"
+            "templateSelectProfile": "Mewnforio {name}",
+            "exportAccountUnbound": "Nid yw y rhestr proffiliau'n gysylltiedig â chyfrif; does dim byd wedi'i allforio.",
+            "exportAccountChanged": "Newidiwyd y cyfrif yn weithredol; does dim byd wedi'i allforio.",
+            "exportAccountChangedDuringSave": "Newidiwyd y cyfrif yn weithredol tra dangosai'r deialog cadw; does dim byd wedi'i allforio."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (tyfodd {percent}%)",
             "extract_details": "{input} → {output} (wedi ehangu)",
             "download_details": "({size} mewn {seconds}e)",
-            "transfer_details": "({size} mewn {time})"
+            "transfer_details": "({size} mewn {time})",
+            "download_error_reason": "Methodd lawrlwytho {filename}: {reason}",
+            "upload_error_reason": "Methodd uwchlwytho {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Dewis protocol...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "Darganfod gweinydd nod InfiniCloud...",
             "rebexDemoDisclaimer": "Gweinydd demo darllen yn unig gan Rebex. Mae Rebex yn datblygu llyfrgelloedd a gweinyddion .NET ar gyfer trosglwyddo ffeiliau yn ddiogel (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Cysylltu ag unrhyw wasanaeth storio cydnaws ag S3",
+            "discoverSwiftGeneric": "Storfa gwrthrychau OpenStack Swift hunan-letyol (Keystone v2 neu TempAuth)",
             "discoverCustomWebdav": "Cysylltu ag unrhyw weinydd cydnaws a WebDAV",
             "discoverAmazonS3": "Storfa gwrthrychau cwmwl Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Storfa gwrthrychau cydnaws ag S3 Google Cloud (5 GB am ddim)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "Mae \"{name}\" eisoes wedi'i gadw yn {user}",
             "relocateError": "Methu trosglwyddo'r gweinydd: {error}",
             "relocateWrongPassword": "Cyfrinair anghywir ar gyfer {user}.",
-            "relocateSecretsNotCopied": "Cyrhaeddodd \"{name}\" {user}, ond ni chyrhaeddodd y cyfrinair neu'r token a gadwyd, felly bydd yn gofyn amdanynt eto yno."
+            "relocateSecretsNotCopied": "Cyrhaeddodd \"{name}\" {user}, ond ni chyrhaeddodd y cyfrinair neu'r token a gadwyd, felly bydd yn gofyn amdanynt eto yno.",
+            "relocateMovedCleanupFailed": "Symudwyd \"{name}\" i {user}, ond nid oedd modd dileu ei sesiwn Proton Drive o'r cyfrif ffynhonnell."
         },
         "cyberTools": {
             "title": "Offer diogelwch",
@@ -5953,7 +5961,9 @@
                 "months": "{count} mis"
             },
             "demoTabLabel": "Demo: {protocol}",
-            "newTabLabel": "Newydd: {name}"
+            "newTabLabel": "Newydd: {name}",
+            "protonSessionEndsAtUnlock": "Mae sesiwn Proton y proffil hwn yn dod i ben y tro nesaf y caiff y cyfrif hwn ei ddatgloi, oni bai bod cyfrif arall ar y cyfrifiadur hwn yn ei defnyddio.",
+            "profileSecretsNotRemoved": "Cafodd y proffil ei dynnu, ond nid oedd modd dileu rhai o'i fanylion mewngofnodi wedi'u cadw o'r gladdgell."
         },
         "gitlab": {
             "projectPath": "Llwybr y prosiect",

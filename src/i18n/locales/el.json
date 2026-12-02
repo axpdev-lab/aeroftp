@@ -713,7 +713,6 @@
             "restoredQueueDescription": "Επαναφέρθηκαν {count} μεταφορά(ές). Η συνέχιση συνδέεται στον αποθηκευμένο διακομιστή αν χρειάζεται και στη συνέχεια τις εκτελεί ξανά. Η απόρριψη τις αφαιρεί.",
             "resumeRestoredAll": "Συνέχεια όλων",
             "discardRestored": "Απόρριψη",
-            "resumeConnectConfirm": "Σύνδεση στο «{name}» και συνέχιση {count} μεταφοράς(ών);",
             "connectAndResume": "Σύνδεση και συνέχιση",
             "resumeNeedsConnection": "Συνδεθείτε πρώτα σε έναν διακομιστή και μετά συνεχίστε αυτή τη μεταφορά.",
             "resumeNoProfile": "Αυτή η μεταφορά δεν έχει αποθηκευμένο προφίλ διακομιστή. Συνδεθείτε χειροκίνητα και μετά συνεχίστε.",
@@ -781,7 +780,9 @@
             "failedCount": "Απέτυχαν: {count}",
             "queuedForAnotherServer": "Δεν ξεκίνησε: αυτή η μεταφορά ήταν στην ουρά για άλλον διακομιστή ή λογαριασμό. Επιστρέψτε στην καρτέλα του και δοκιμάστε ξανά.",
             "queuedOverlayChanged": "Δεν ξεκίνησε: το κρυπτογραφημένο overlay υπό το οποίο μπήκε σε ουρά αυτή η μεταφορά είναι κλειδωμένο ή δεν καλύπτει πλέον αυτόν τον φάκελο. Ξεκλειδώστε το σε εκείνον τον διακομιστή και δοκιμάστε ξανά.",
-            "pasteFromAnotherServer": "Δεν επικολλήθηκε: αυτά τα αρχεία αποκόπηκαν ή αντιγράφηκαν σε διακομιστή, λογαριασμό ή κρυπτογραφημένο επίπεδο που δεν είναι ενεργό τώρα. Επιστρέψτε στην καρτέλα του και επικολλήστε ξανά."
+            "pasteFromAnotherServer": "Δεν επικολλήθηκε: αυτά τα αρχεία αποκόπηκαν ή αντιγράφηκαν σε διακομιστή, λογαριασμό ή κρυπτογραφημένο επίπεδο που δεν είναι ενεργό τώρα. Επιστρέψτε στην καρτέλα του και επικολλήστε ξανά.",
+            "resumeConnectConfirm_one": "Σύνδεση στο \"{name}\" και συνέχιση {count} μεταφοράς;",
+            "resumeConnectConfirm_many": "Σύνδεση στο \"{name}\" και συνέχιση {count} μεταφορών;"
         },
         "settings": {
             "title": "Ρυθμίσεις",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "Το πρότυπο διαμόρφωσης εισήχθη: {imported} εισήχθησαν, {skipped} παραλείφθηκαν, {invalid} μη έγκυρα",
             "templateLogBlocks": "Μπλοκ: {blocks}",
             "templateDuplicateInTemplate": "διπλότυπο στο πρότυπο",
-            "templateSelectProfile": "Εισαγωγή {name}"
+            "templateSelectProfile": "Εισαγωγή {name}",
+            "exportAccountUnbound": "Η λίστα προφίλ δεν είναι συνδεδεμένη με λογαριασμό· τίποτα δεν εξήχθη.",
+            "exportAccountChanged": "Ο ενεργός λογαριασμός άλλαξε· τίποτα δεν εξήχθη.",
+            "exportAccountChangedDuringSave": "Ο ενεργός λογαριασμός άλλαξε ενώ ήταν ανοιχτό το παράθυρο αποθήκευσης· τίποτα δεν εξήχθη."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (αύξηση {percent}%)",
             "extract_details": "{input} → {output} (αποσυμπιέστηκε)",
             "download_details": "({size} σε {seconds} δευτ.)",
-            "transfer_details": "({size} σε {time})"
+            "transfer_details": "({size} σε {time})",
+            "download_error_reason": "Η λήψη του {filename} απέτυχε: {reason}",
+            "upload_error_reason": "Η μεταφόρτωση του {filename} απέτυχε: {reason}"
         },
         "protocol": {
             "selectProtocol": "Επιλογή πρωτοκόλλου...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "Ανακάλυψη διακομιστή κόμβου InfiniCloud...",
             "rebexDemoDisclaimer": "Διακομιστής επίδειξης μόνο για ανάγνωση από τη Rebex. Η Rebex αναπτύσσει βιβλιοθήκες και διακομιστές .NET για ασφαλή μεταφορά αρχείων (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Σύνδεση σε οποιαδήποτε υπηρεσία αποθήκευσης συμβατή με S3",
+            "discoverSwiftGeneric": "Αυτοφιλοξενούμενη αποθήκευση αντικειμένων OpenStack Swift (Keystone v2 ή TempAuth)",
             "discoverCustomWebdav": "Σύνδεση σε οποιονδήποτε διακομιστή συμβατό με WebDAV",
             "discoverAmazonS3": "Amazon Web Services S3 αποθήκευση αντικειμένων στο cloud",
             "discoverGoogleCloudStorage": "Google Cloud αποθήκευση αντικειμένων συμβατή με S3 (5 GB δωρεάν)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "Το «{name}» είναι ήδη αποθηκευμένο στο {user}",
             "relocateError": "Δεν ήταν δυνατή η μεταφορά του διακομιστή: {error}",
             "relocateWrongPassword": "Λάθος κωδικός για {user}.",
-            "relocateSecretsNotCopied": "Το «{name}» έφτασε στο {user}, αλλά ο αποθηκευμένος κωδικός ή το token δεν έφτασαν, οπότε θα τα ζητήσει ξανά εκεί."
+            "relocateSecretsNotCopied": "Το «{name}» έφτασε στο {user}, αλλά ο αποθηκευμένος κωδικός ή το token δεν έφτασαν, οπότε θα τα ζητήσει ξανά εκεί.",
+            "relocateMovedCleanupFailed": "Το \"{name}\" μεταφέρθηκε στον χρήστη {user}, αλλά η συνεδρία του Proton Drive δεν ήταν δυνατό να αφαιρεθεί από τον λογαριασμό προέλευσης."
         },
         "cyberTools": {
             "title": "Εργαλεία Ασφαλείας",
@@ -5934,7 +5942,9 @@
                 "months": "{count} μήν"
             },
             "demoTabLabel": "Επίδειξη: {protocol}",
-            "newTabLabel": "Νέο: {name}"
+            "newTabLabel": "Νέο: {name}",
+            "protonSessionEndsAtUnlock": "Η συνεδρία Proton αυτού του προφίλ λήγει την επόμενη φορά που θα ξεκλειδωθεί αυτός ο λογαριασμός, εκτός αν τη χρησιμοποιεί άλλος λογαριασμός σε αυτόν τον υπολογιστή.",
+            "profileSecretsNotRemoved": "Το προφίλ αφαιρέθηκε, αλλά ορισμένα από τα αποθηκευμένα διαπιστευτήριά του δεν ήταν δυνατό να διαγραφούν από το χρηματοκιβώτιο."
         },
         "gitlab": {
             "projectPath": "Διαδρομή Έργου",

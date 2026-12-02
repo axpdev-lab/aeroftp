@@ -172,8 +172,8 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 portable-pty = "0.9"
 reqwest = { version = "0.13", features = ["json", "stream", "multipart"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
-notify = { version = "8", default-features = true }                          # Filesystem watcher (v8 required by debouncer-full 0.6)
-notify-debouncer-full = "0.6"                                               # Debouncer with rename tracking, event dedup, quiet-period batching
+notify = { version = "9", default-features = true }                          # Filesystem watcher (v9 required by debouncer-full 0.8)
+notify-debouncer-full = "0.8"                                               # Debouncer with rename tracking, event dedup, quiet-period batching
 tauri-plugin-single-instance = "2.4.2"
 tauri-plugin-autostart = "2"                                               # Launch on system startup
 tauri-plugin-window-state = "2"
@@ -209,7 +209,7 @@ rand_010 = { package = "rand", version = "0.10" }
 tauri-plugin-shell = "2"
 tauri-plugin-notification = "2.4.0"
 semver = "1.0.28"
-sigstore = { version = "0.14", default-features = false, features = ["verify", "sigstore-trust-root", "native-tls"] }
+sigstore = { version = "0.15", default-features = false, features = ["verify", "sigstore-trust-root", "native-tls"] }
 
 # Secure Credential Storage (v1.3.2 hotfix)
 argon2 = "0.6"
@@ -247,7 +247,7 @@ russh-sftp = "2.1"
 ssh2 = { version = "0.9.5", features = ["vendored-openssl", "openssl-on-win32"] }
 
 # Archive Support with Encryption (v1.3.0+)
-sevenz-rust2 = { version = "0.24", features = ["aes256", "compress", "util"] }  # 7z with AES-256 + encrypted header (-mhe)
+sevenz-rust2 = { version = "0.27", features = ["aes256", "compress", "util"] }  # 7z with AES-256 + encrypted header (-mhe)
 unrar = "0.5"                                                          # RAR extraction
 trash = "5"                                                            # Cross-platform trash/recycle bin
 tar = "0.4.46"                                                        # TAR archives (CVE symlink chmod + PAX size fix)
@@ -374,6 +374,9 @@ windows = { version = "0.58", features = [
     # PuTTY session names are in the ANSI code page (putty_import.rs):
     # WideCharToMultiByte / MultiByteToWideChar with CP_ACP.
     "Win32_Globalization",
+    # GetCurrentPackageFullName: detect an MSIX (Microsoft Store) install
+    # so the updater, portable probe and registry integrations stand aside.
+    "Win32_Storage_Packaging_Appx",
 ] }
 # Windows Registry access for auto-update install-format detection.
 # Walks HKLM/HKCU `Software\Microsoft\Windows\CurrentVersion\Uninstall`

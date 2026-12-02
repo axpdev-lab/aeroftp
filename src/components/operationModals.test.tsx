@@ -404,7 +404,7 @@ describe('ShareLinkModal (Discussion #1527)', () => {
     const link = { url: 'https://share.example.com/s/SENTINEL-LINK', password: 'SENTINEL-ONE-TIME', expires_at: null };
     const open = async (onClose: () => void, caps: Partial<typeof noCaps> = {}) => {
         mocks.handlers.provider_share_link_capabilities = async () => ({ ...noCaps, ...caps });
-        await render(<ShareLinkModal path="/docs/a.txt" fileName="a.txt" providerName="Lab" onClose={onClose} />);
+        await render(<ShareLinkModal path="/docs/a.txt" isDir={false} fileName="a.txt" providerName="Lab" onClose={onClose} />);
     };
     const creating = async (onClose: () => void) => {
         const pending = deferred<unknown>();

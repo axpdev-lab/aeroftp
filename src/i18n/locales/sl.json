@@ -713,7 +713,6 @@
             "restoredQueueDescription": "Obnovljeni prenosi: {count}. Nadaljevanje se po potrebi poveže s shranjenim strežnikom in jih nato znova zažene. Zavrži jih odstrani.",
             "resumeRestoredAll": "Nadaljuj vse",
             "discardRestored": "Zavrzi",
-            "resumeConnectConfirm": "Povezati se s »{name}« in nadaljevati prenose ({count})?",
             "connectAndResume": "Poveži in nadaljuj",
             "resumeNeedsConnection": "Najprej se povežite s strežnikom, nato nadaljujte ta prenos.",
             "resumeNoProfile": "Ta prenos nima shranjenega profila strežnika. Povežite se ročno, nato nadaljujte.",
@@ -781,7 +780,9 @@
             "failedCount": "Neuspešno: {count}",
             "queuedForAnotherServer": "Ni zagnano: ta prenos je bil v čakalni vrsti za drug strežnik ali račun. Vrnite se na njegov zavihek in poskusite znova.",
             "queuedOverlayChanged": "Ni zagnano: šifrirani overlay, pod katerim je bil ta prenos postavljen v čakalno vrsto, je zaklenjen ali te mape ne pokriva več. Odklenite ga na tem strežniku in poskusite znova.",
-            "pasteFromAnotherServer": "Ni prilepljeno: te datoteke so bile izrezane ali kopirane na strežniku, računu ali šifriranem sloju, ki trenutno ni aktiven. Vrnite se na njegov zavihek in prilepite znova."
+            "pasteFromAnotherServer": "Ni prilepljeno: te datoteke so bile izrezane ali kopirane na strežniku, računu ali šifriranem sloju, ki trenutno ni aktiven. Vrnite se na njegov zavihek in prilepite znova.",
+            "resumeConnectConfirm_one": "Poveži se z \"{name}\" in nadaljuj {count} prenos?",
+            "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?"
         },
         "settings": {
             "title": "Nastavitve",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "Predloga konfiguracije uvožena: {imported} uvoženih, {skipped} preskočenih, {invalid} neveljavnih",
             "templateLogBlocks": "Bloki: {blocks}",
             "templateDuplicateInTemplate": "dvojnik v predlogi",
-            "templateSelectProfile": "Uvozi {name}"
+            "templateSelectProfile": "Uvozi {name}",
+            "exportAccountUnbound": "Seznam profilov ni povezan z računom; nič ni bilo izvoženo.",
+            "exportAccountChanged": "Aktivni račun se je spremenil; nič ni bilo izvoženo.",
+            "exportAccountChangedDuringSave": "Aktivni račun se je spremenil, medtem ko je bilo pogovorno okno za shranjevanje odprto; nič ni bilo izvoženo."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (povečano za {percent}%)",
             "extract_details": "{input} → {output} (razširjeno)",
             "download_details": "({size} v {seconds} s)",
-            "transfer_details": "({size} v {time})"
+            "transfer_details": "({size} v {time})",
+            "download_error_reason": "Prenos {filename} ni uspel: {reason}",
+            "upload_error_reason": "Nalaganje {filename} ni uspelo: {reason}"
         },
         "protocol": {
             "selectProtocol": "Izberi protokol...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "Odkrivanje vozliščnega strežnika InfiniCloud...",
             "rebexDemoDisclaimer": "Demonstracijski strežnik samo za branje, ki ga zagotavlja Rebex. Rebex razvija .NET knjižnice in strežnike za varni prenos datotek (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Povezava z poljubno storitev shranjevanja, združljivo s S3",
+            "discoverSwiftGeneric": "Samogostovano objektno shranjevanje OpenStack Swift (Keystone v2 ali TempAuth)",
             "discoverCustomWebdav": "Povezava s poljubnim strežnikom, združljivim z WebDAV",
             "discoverAmazonS3": "Oblačno objektno shranjevanje Amazon Web Services S3",
             "discoverGoogleCloudStorage": "S3-združljivo objektno shranjevanje Google Cloud (5 GB brezplačno)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "»{name}« je že shranjen v {user}",
             "relocateError": "Strežnika ni bilo mogoče prenesti: {error}",
             "relocateWrongPassword": "Napačno geslo za {user}.",
-            "relocateSecretsNotCopied": "»{name}« je prispel v {user}, vendar shranjeno geslo ali žeton nista, zato bo tam znova zahteval vnos."
+            "relocateSecretsNotCopied": "»{name}« je prispel v {user}, vendar shranjeno geslo ali žeton nista, zato bo tam znova zahteval vnos.",
+            "relocateMovedCleanupFailed": "\"{name}\" je bil premaknjen k uporabniku {user}, vendar seje Proton Drive ni bilo mogoče odstraniti iz izvornega računa."
         },
         "cyberTools": {
             "title": "Varnostna orodja",
@@ -5934,7 +5942,9 @@
                 "months": "{count} mes."
             },
             "demoTabLabel": "Predstavitev: {protocol}",
-            "newTabLabel": "Novo: {name}"
+            "newTabLabel": "Novo: {name}",
+            "protonSessionEndsAtUnlock": "Seja Proton tega profila se konča ob naslednjem odklepanju tega računa, razen če jo uporablja drug račun v tem računalniku.",
+            "profileSecretsNotRemoved": "Profil je bil odstranjen, vendar nekaterih njegovih shranjenih poverilnic ni bilo mogoče izbrisati iz trezorja."
         },
         "gitlab": {
             "projectPath": "Pot projekta",

@@ -713,7 +713,6 @@
             "restoredQueueDescription": "{count}টি স্থানান্তর পুনরুদ্ধার করা হয়েছে। পুনরায় শুরু করলে প্রয়োজনে সংরক্ষিত সার্ভারে সংযোগ করে, তারপর সেগুলো আবার চালায়। বাতিল করলে সেগুলো সরিয়ে দেয়।",
             "resumeRestoredAll": "সব পুনরায় শুরু করুন",
             "discardRestored": "বাতিল করুন",
-            "resumeConnectConfirm": "\"{name}\"-এ সংযোগ করে {count}টি স্থানান্তর পুনরায় শুরু করবেন?",
             "connectAndResume": "সংযোগ ও পুনরায় শুরু",
             "resumeNeedsConnection": "আগে একটি সার্ভারে সংযোগ করুন, তারপর এই স্থানান্তর পুনরায় শুরু করুন।",
             "resumeNoProfile": "এই স্থানান্তরের কোনো সংরক্ষিত সার্ভার প্রোফাইল নেই। ম্যানুয়ালি সংযোগ করুন, তারপর পুনরায় শুরু করুন।",
@@ -781,7 +780,9 @@
             "failedCount": "ব্যর্থ: {count}",
             "queuedForAnotherServer": "শুরু হয়নি: এই ট্রান্সফারটি অন্য একটি সার্ভার বা অ্যাকাউন্টের জন্য সারিতে ছিল। এর ট্যাবে ফিরে যান, তারপর আবার চেষ্টা করুন।",
             "queuedOverlayChanged": "শুরু হয়নি: যে এনক্রিপ্টেড ওভারলের অধীনে এই ট্রান্সফারটি সারিতে ছিল সেটি লক করা আছে বা আর এই ফোল্ডারকে কভার করে না। ওই সার্ভারে এটি আনলক করুন, তারপর আবার চেষ্টা করুন।",
-            "pasteFromAnotherServer": "পেস্ট হয়নি: এই ফাইলগুলো এমন একটি সার্ভার, অ্যাকাউন্ট বা এনক্রিপ্টেড ওভারলেতে কাট বা কপি করা হয়েছিল যা এখন সক্রিয় নয়। এর ট্যাবে ফিরে যান, তারপর আবার পেস্ট করুন।"
+            "pasteFromAnotherServer": "পেস্ট হয়নি: এই ফাইলগুলো এমন একটি সার্ভার, অ্যাকাউন্ট বা এনক্রিপ্টেড ওভারলেতে কাট বা কপি করা হয়েছিল যা এখন সক্রিয় নয়। এর ট্যাবে ফিরে যান, তারপর আবার পেস্ট করুন।",
+            "resumeConnectConfirm_one": "\"{name}\"-এ সংযোগ করে {count}টি স্থানান্তর পুনরায় শুরু করবেন?",
+            "resumeConnectConfirm_many": "\"{name}\"-এ সংযোগ করে {count}টি স্থানান্তর পুনরায় শুরু করবেন?"
         },
         "settings": {
             "title": "সেটিংস",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "কনফিগারেশন টেমপ্লেট আমদানি হয়েছে: {imported}টি আমদানি, {skipped}টি এড়ানো হয়েছে, {invalid}টি অবৈধ",
             "templateLogBlocks": "ব্লকসমূহ: {blocks}",
             "templateDuplicateInTemplate": "টেমপ্লেটে অনুলিপি",
-            "templateSelectProfile": "{name} আমদানি করুন"
+            "templateSelectProfile": "{name} আমদানি করুন",
+            "exportAccountUnbound": "প্রোফাইল তালিকাটি কোনো অ্যাকাউন্টের সাথে যুক্ত নয়; কিছুই রপ্তানি করা হয়নি।",
+            "exportAccountChanged": "সক্রিয় অ্যাকাউন্ট বদলে গেছে; কিছুই রপ্তানি করা হয়নি।",
+            "exportAccountChangedDuringSave": "সেভ ডায়ালগ খোলা থাকাকালীন সক্রিয় অ্যাকাউন্ট বদলে গেছে; কিছুই রপ্তানি করা হয়নি।"
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} ({percent}% বৃদ্ধি)",
             "extract_details": "{input} → {output} (প্রসারিত)",
             "download_details": "({seconds} সেকেন্ডে {size})",
-            "transfer_details": "({time}-এ {size})"
+            "transfer_details": "({time}-এ {size})",
+            "download_error_reason": "{filename}-এর ডাউনলোড ব্যর্থ: {reason}",
+            "upload_error_reason": "{filename}-এর আপলোড ব্যর্থ: {reason}"
         },
         "protocol": {
             "selectProtocol": "প্রোটোকল নির্বাচন করুন...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "InfiniCloud নোড সার্ভার আবিষ্কার করা হচ্ছে...",
             "rebexDemoDisclaimer": "Rebex-এর দেওয়া শুধুমাত্র পড়ার যোগ্য ডেমো সার্ভার। Rebex নিরাপদ ফাইল ট্রান্সফারের (SFTP, FTP/S, SSH) জন্য .NET লাইব্রেরি ও সার্ভার তৈরি করে।",
             "discoverCustomS3": "যেকোনো S3-সামঞ্জস্যপূর্ণ স্টোরেজ পরিষেবায় সংযোগ করুন",
+            "discoverSwiftGeneric": "স্ব-হোস্টেড OpenStack Swift অবজেক্ট স্টোরেজ (Keystone v2 বা TempAuth)",
             "discoverCustomWebdav": "যেকোনো WebDAV-সামঞ্জস্যপূর্ণ সার্ভারে সংযোগ করুন",
             "discoverAmazonS3": "Amazon Web Services S3 ক্লাউড অবজেক্ট স্টোরেজ",
             "discoverGoogleCloudStorage": "Google Cloud S3-সামঞ্জস্যপূর্ণ অবজেক্ট স্টোরেজ (5 GB বিনামূল্যে)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "\"{name}\" ইতিমধ্যে {user}-এ সংরক্ষিত আছে",
             "relocateError": "সার্ভার স্থানান্তর করা যায়নি: {error}",
             "relocateWrongPassword": "{user}-এর জন্য ভুল পাসওয়ার্ড।",
-            "relocateSecretsNotCopied": "\"{name}\" {user}-এ পৌঁছেছে, কিন্তু এর সংরক্ষিত পাসওয়ার্ড বা টোকেন পৌঁছায়নি, তাই সেখানে সেগুলো আবার চাওয়া হবে।"
+            "relocateSecretsNotCopied": "\"{name}\" {user}-এ পৌঁছেছে, কিন্তু এর সংরক্ষিত পাসওয়ার্ড বা টোকেন পৌঁছায়নি, তাই সেখানে সেগুলো আবার চাওয়া হবে।",
+            "relocateMovedCleanupFailed": "\"{name}\" {user}-এ সরানো হয়েছে, কিন্তু এর Proton Drive সেশন উৎস অ্যাকাউন্ট থেকে সরানো যায়নি।"
         },
         "cyberTools": {
             "title": "নিরাপত্তা সরঞ্জাম",
@@ -5934,7 +5942,9 @@
                 "months": "{count} মাস"
             },
             "demoTabLabel": "ডেমো: {protocol}",
-            "newTabLabel": "নতুন: {name}"
+            "newTabLabel": "নতুন: {name}",
+            "protonSessionEndsAtUnlock": "এই প্রোফাইলের Proton সেশনটি পরের বার এই অ্যাকাউন্টটি আনলক করা হলে শেষ হয়, যদি না এই কম্পিউটারের অন্য কোনো অ্যাকাউন্ট এটি ব্যবহার করে।",
+            "profileSecretsNotRemoved": "প্রোফাইলটি সরানো হয়েছে, কিন্তু এর কিছু সংরক্ষিত শংসাপত্র ভল্ট থেকে মুছে ফেলা যায়নি."
         },
         "gitlab": {
             "projectPath": "প্রকল্পের পাথ",

@@ -713,7 +713,6 @@
             "restoredQueueDescription": "Враћени преноси: {count}. Наставак се по потреби повезује са сачуваним сервером, а затим их поново покреће. Одбаци их уклања.",
             "resumeRestoredAll": "Настави све",
             "discardRestored": "Одбаци",
-            "resumeConnectConfirm": "Повезати се са „{name}“ и наставити преносе ({count})?",
             "connectAndResume": "Повежи и настави",
             "resumeNeedsConnection": "Прво се повежите са сервером, затим наставите овај пренос.",
             "resumeNoProfile": "Овај пренос нема сачувани профил сервера. Повежите се ручно, затим наставите.",
@@ -781,7 +780,9 @@
             "failedCount": "Неуспешно: {count}",
             "queuedForAnotherServer": "Није покренуто: овај пренос је био у реду за други сервер или налог. Вратите се на његов језичак и покушајте поново.",
             "queuedOverlayChanged": "Није покренуто: шифровани overlay под којим је овај пренос стављен у ред закључан је или више не покрива ову фасциклу. Откључајте га на том серверу, па покушајте поново.",
-            "pasteFromAnotherServer": "Није налепљено: ове датотеке су исечене или копиране на серверу, налогу или шифрованом слоју који тренутно није активан. Вратите се на његов језичак и налепите поново."
+            "pasteFromAnotherServer": "Није налепљено: ове датотеке су исечене или копиране на серверу, налогу или шифрованом слоју који тренутно није активан. Вратите се на његов језичак и налепите поново.",
+            "resumeConnectConfirm_one": "Повежи се на „{name}\" и настави {count} пренос?",
+            "resumeConnectConfirm_many": "Повежи се на „{name}\" и настави преносе ({count})?"
         },
         "settings": {
             "title": "Подешавања",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "Шаблон конфигурације увезен: {imported} увезено, {skipped} прескочено, {invalid} неважећих",
             "templateLogBlocks": "Блокови: {blocks}",
             "templateDuplicateInTemplate": "дупликат у шаблону",
-            "templateSelectProfile": "Увези {name}"
+            "templateSelectProfile": "Увези {name}",
+            "exportAccountUnbound": "Листа профила није повезана са налогом; ништа није извезено.",
+            "exportAccountChanged": "Активни налог се променио; ништа није извезено.",
+            "exportAccountChangedDuringSave": "Активни налог се променио откако је овај дијалог за чување отворен; ништа није извезено."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (повећано {percent}%)",
             "extract_details": "{input} → {output} (распаковано)",
             "download_details": "({size} за {seconds} с)",
-            "transfer_details": "({size} за {time})"
+            "transfer_details": "({size} за {time})",
+            "download_error_reason": "Неуспешно преузимање {filename}: {reason}",
+            "upload_error_reason": "Неуспешно отпремање {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Изабери протокол...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "Откривање чвор сервера InfiniCloud...",
             "rebexDemoDisclaimer": "Демо сервер само за читање који пружа Rebex. Rebex развија .NET библиотеке и сервере за безбедан пренос датотека (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Повезивање на било који S3-компатибилни сервис за складиштење",
+            "discoverSwiftGeneric": "Самохостовано складиште објеката OpenStack Swift (Keystone v2 или TempAuth)",
             "discoverCustomWebdav": "Повезивање на било који WebDAV-компатибилни сервер",
             "discoverAmazonS3": "Amazon Web Services S3 облачно складиште објеката",
             "discoverGoogleCloudStorage": "S3-компатибилно складиште објеката Google Cloud (5 GB бесплатно)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "„{name}“ је већ сачуван у {user}",
             "relocateError": "Сервер није могуће пренети: {error}",
             "relocateWrongPassword": "Погрешна лозинка за {user}.",
-            "relocateSecretsNotCopied": "„{name}“ је стигао на {user}, али сачувана лозинка или токен нису, па ће их тамо поново затражити."
+            "relocateSecretsNotCopied": "„{name}“ је стигао на {user}, али сачувана лозинка или токен нису, па ће их тамо поново затражити.",
+            "relocateMovedCleanupFailed": "\"{name}\" је премештен код корисника {user}, али се његова Proton Drive сесија није могла уклонити са изворног налога."
         },
         "cyberTools": {
             "title": "Безбедносни алати",
@@ -5934,7 +5942,9 @@
                 "months": "{count} мес"
             },
             "demoTabLabel": "Демо: {protocol}",
-            "newTabLabel": "Ново: {name}"
+            "newTabLabel": "Ново: {name}",
+            "protonSessionEndsAtUnlock": "Proton сесија овог профила завршава се при следећем откључавању овог налога, осим ако је користи други налог на овом рачунару.",
+            "profileSecretsNotRemoved": "Профил је уклоњен, али неке од његових сачуваних акредитива није било могуће обрисати из сефа."
         },
         "gitlab": {
             "projectPath": "Путања пројекта",

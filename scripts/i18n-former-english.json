@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "491d8a59dcbbe100a23d567b71390478fae6c3ce1d5fe12694619fe0f374edb4",
+    "enHash": "58764bf72a62c9ed784f9af5a41b4007789e501b36fb3dd9474ccfa423a98ee6",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -450,6 +450,9 @@
         "introHub.list.searchPlaceholder": [
             "Search providers, protocols..."
         ],
+        "introHub.protonSessionEndsAtUnlock": [
+            "The profile was removed. Its Proton Drive session will be closed the next time {account} is unlocked."
+        ],
         "introHub.tab.discover": [
             "Discover Services"
         ],
@@ -692,6 +695,9 @@
         ],
         "providers.versioning": [
             "Versioning"
+        ],
+        "savedServers.relocateMovedCleanupFailed": [
+            "Moved \"{name}\" to {user}, but its Proton Drive session could not be removed from this account."
         ],
         "savedServers.s3Provider": [
             "{bucket} — {provider}",

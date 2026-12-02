@@ -972,7 +972,7 @@
     ]
   },
   "parity": {
-    "name_matched_count": 476,
+    "name_matched_count": 478,
     "name_unmatched": [
       "app_ready",
       "set_close_to_tray",
@@ -1525,6 +1525,7 @@
       "user_partitions_load_active_server_profiles_scoped",
       "user_partitions_save_active_server_profiles",
       "user_partitions_store_legacy_server_profiles",
+      "user_partitions_read_legacy_server_profiles",
       "user_partitions_relocate_server_profile",
       "user_partitions_add_user",
       "user_partitions_copy_user",
@@ -1602,6 +1603,7 @@
       "bridge_source_meta",
       "bridge_identify",
       "import_bridge_config",
+      "settle_bridge_import",
       "export_bridge_config",
       "preview_configuration_template",
       "import_configuration_template",

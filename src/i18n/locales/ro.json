@@ -713,7 +713,6 @@
             "restoredQueueDescription": "Transferuri restaurate: {count}. Reluarea se conectează la serverul salvat dacă e necesar, apoi le reexecută. Renunțarea le elimină.",
             "resumeRestoredAll": "Reluați tot",
             "discardRestored": "Renunțați",
-            "resumeConnectConfirm": "Conectați-vă la „{name}” și reluați transferurile ({count})?",
             "connectAndResume": "Conectare și reluare",
             "resumeNeedsConnection": "Conectați-vă mai întâi la un server, apoi reluați acest transfer.",
             "resumeNoProfile": "Acest transfer nu are un profil de server salvat. Conectați-vă manual, apoi reluați.",
@@ -781,7 +780,9 @@
             "failedCount": "Eșuate: {count}",
             "queuedForAnotherServer": "Nu a început: acest transfer era în coadă pentru alt server sau cont. Reveniți la fila lui, apoi încercați din nou.",
             "queuedOverlayChanged": "Nepornit: overlay-ul criptat sub care a fost pus în coadă acest transfer este blocat sau nu mai acoperă acest folder. Deblochează-l pe acel server, apoi încearcă din nou.",
-            "pasteFromAnotherServer": "Nu a fost lipit: aceste fișiere au fost decupate sau copiate pe un server, cont sau strat criptat care nu este activ acum. Reveniți la fila lui, apoi lipiți din nou."
+            "pasteFromAnotherServer": "Nu a fost lipit: aceste fișiere au fost decupate sau copiate pe un server, cont sau strat criptat care nu este activ acum. Reveniți la fila lui, apoi lipiți din nou.",
+            "resumeConnectConfirm_one": "Conectează-te la \"{name}\" și reia {count} transfer?",
+            "resumeConnectConfirm_many": "Conectează-te la \"{name}\" și reia transferurile ({count})?"
         },
         "settings": {
             "title": "Setări",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "Șablon de configurare importat: {imported} importate, {skipped} omise, {invalid} nevalide",
             "templateLogBlocks": "Blocuri: {blocks}",
             "templateDuplicateInTemplate": "duplicat în șablon",
-            "templateSelectProfile": "Importă {name}"
+            "templateSelectProfile": "Importă {name}",
+            "exportAccountUnbound": "Lista de profiluri nu este asociată cu un cont; nimic nu a fost exportat.",
+            "exportAccountChanged": "Contul activ s-a schimbat; nimic nu a fost exportat.",
+            "exportAccountChangedDuringSave": "Contul activ s-a schimbat în timp ce dialogul de salvare era deschis; nimic nu a fost exportat."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (crescut cu {percent}%)",
             "extract_details": "{input} → {output} (extins)",
             "download_details": "({size} în {seconds} s)",
-            "transfer_details": "({size} în {time})"
+            "transfer_details": "({size} în {time})",
+            "download_error_reason": "Descărcarea {filename} a eșuat: {reason}",
+            "upload_error_reason": "Încărcarea {filename} a eșuat: {reason}"
         },
         "protocol": {
             "selectProtocol": "Selectare protocol...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "Se descoperă serverul de nod InfiniCloud...",
             "rebexDemoDisclaimer": "Server de demonstrație numai în citire furnizat de Rebex. Rebex dezvoltă biblioteci și servere .NET pentru transfer securizat de fișiere (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Conectare la orice serviciu de stocare compatibil S3",
+            "discoverSwiftGeneric": "Stocare de obiecte OpenStack Swift auto-găzduită (Keystone v2 sau TempAuth)",
             "discoverCustomWebdav": "Conectare la orice server compatibil WebDAV",
             "discoverAmazonS3": "Stocare obiecte în cloud Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Stocare obiecte Google Cloud compatibilă S3 (5 GB gratuit)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "„{name}” este deja salvat în {user}",
             "relocateError": "Serverul nu a putut fi transferat: {error}",
             "relocateWrongPassword": "Parolă greșită pentru {user}.",
-            "relocateSecretsNotCopied": "„{name}” a ajuns la {user}, dar parola sau tokenul salvate nu, așa că le va cere din nou acolo."
+            "relocateSecretsNotCopied": "„{name}” a ajuns la {user}, dar parola sau tokenul salvate nu, așa că le va cere din nou acolo.",
+            "relocateMovedCleanupFailed": "\"{name}\" a fost mutat la {user}, dar sesiunea sa Proton Drive nu a putut fi eliminată din contul sursă."
         },
         "cyberTools": {
             "title": "Instrumente de Securitate",
@@ -5934,7 +5942,9 @@
                 "months": "{count} luni"
             },
             "demoTabLabel": "Demo: {protocol}",
-            "newTabLabel": "Nou: {name}"
+            "newTabLabel": "Nou: {name}",
+            "protonSessionEndsAtUnlock": "Sesiunea Proton a acestui profil se încheie la următoarea deblocare a acestui cont, cu excepția cazului în care o folosește un alt cont de pe acest computer.",
+            "profileSecretsNotRemoved": "Profilul a fost eliminat, dar unele dintre datele sale de autentificare salvate nu au putut fi șterse din seif."
         },
         "gitlab": {
             "projectPath": "Calea proiectului",

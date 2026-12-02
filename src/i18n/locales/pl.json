@@ -713,7 +713,6 @@
             "restoredQueueDescription": "Przywrócone transfery: {count}. Wznów w razie potrzeby łączy się z zapisanym serwerem, a następnie uruchamia je ponownie. Odrzuć usuwa je.",
             "resumeRestoredAll": "Wznów wszystkie",
             "discardRestored": "Odrzuć",
-            "resumeConnectConfirm": "Połączyć z „{name}” i wznowić transfery ({count})?",
             "connectAndResume": "Połącz i wznów",
             "resumeNeedsConnection": "Najpierw połącz się z serwerem, a następnie wznów ten transfer.",
             "resumeNoProfile": "Ten transfer nie ma zapisanego profilu serwera. Połącz się ręcznie, a następnie wznów.",
@@ -781,7 +780,9 @@
             "failedCount": "Nieudane: {count}",
             "queuedForAnotherServer": "Nie rozpoczęto: ten transfer czekał w kolejce dla innego serwera lub konta. Wróć do jego karty i spróbuj ponownie.",
             "queuedOverlayChanged": "Nie rozpoczęto: zaszyfrowany overlay, pod którym ten transfer został umieszczony w kolejce, jest zablokowany lub nie obejmuje już tego folderu. Odblokuj go na tym serwerze, a następnie spróbuj ponownie.",
-            "pasteFromAnotherServer": "Nie wklejono: te pliki zostały wycięte lub skopiowane na serwerze, koncie lub zaszyfrowanej nakładce, które nie są teraz aktywne. Wróć do jego karty i wklej ponownie."
+            "pasteFromAnotherServer": "Nie wklejono: te pliki zostały wycięte lub skopiowane na serwerze, koncie lub zaszyfrowanej nakładce, które nie są teraz aktywne. Wróć do jego karty i wklej ponownie.",
+            "resumeConnectConfirm_one": "Połącz z „{name}\" i wznów {count} transfer?",
+            "resumeConnectConfirm_many": "Połącz z „{name}\" i wznów transfery ({count})?"
         },
         "settings": {
             "title": "Ustawienia",
@@ -1449,7 +1450,10 @@
             "templateLogImported": "Zaimportowano szablon konfiguracji: {imported} zaimportowano, {skipped} pominięto, {invalid} nieprawidłowych",
             "templateLogBlocks": "Bloki: {blocks}",
             "templateDuplicateInTemplate": "duplikat w szablonie",
-            "templateSelectProfile": "Importuj {name}"
+            "templateSelectProfile": "Importuj {name}",
+            "exportAccountUnbound": "Lista profili nie jest powiązana z kontem; nic nie zostało wyeksportowane.",
+            "exportAccountChanged": "Aktywne konto uległo zmianie; nic nie zostało wyeksportowane.",
+            "exportAccountChangedDuringSave": "Aktywne konto uległo zmianie, gdy okno dialogowe zapisu było otwarte; nic nie zostało wyeksportowane."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2151,9 @@
             "compress_details_grew": "{input} → {output} (wzrost o {percent}%)",
             "extract_details": "{input} → {output} (rozpakowano)",
             "download_details": "({size} w {seconds} s)",
-            "transfer_details": "({size} w {time})"
+            "transfer_details": "({size} w {time})",
+            "download_error_reason": "Nie udało się pobrać {filename}: {reason}",
+            "upload_error_reason": "Nie udało się przesłać {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Wybierz protokół...",
@@ -2302,6 +2308,7 @@
             "infinicloudDiscovering": "Wykrywanie serwera węzła InfiniCloud...",
             "rebexDemoDisclaimer": "Serwer demonstracyjny tylko do odczytu dostarczony przez Rebex. Rebex tworzy biblioteki i serwery .NET do bezpiecznego transferu plików (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Połącz z dowolną usługą przechowywania zgodną z S3",
+            "discoverSwiftGeneric": "Własny magazyn obiektów OpenStack Swift (Keystone v2 lub TempAuth)",
             "discoverCustomWebdav": "Połącz z dowolnym serwerem zgodnym z WebDAV",
             "discoverAmazonS3": "Magazyn obiektowy Amazon Web Services S3 w chmurze",
             "discoverGoogleCloudStorage": "Magazyn obiektowy Google Cloud zgodny z S3 (5 GB za darmo)",
@@ -4973,7 +4980,8 @@
             "relocateAlreadyPresent": "„{name}” jest już zapisane w {user}",
             "relocateError": "Nie udało się przenieść serwera: {error}",
             "relocateWrongPassword": "Nieprawidłowe hasło do {user}.",
-            "relocateSecretsNotCopied": "„{name}” dotarł do {user}, ale zapisane hasło lub token nie dotarły, więc poprosi o nie tam ponownie."
+            "relocateSecretsNotCopied": "„{name}” dotarł do {user}, ale zapisane hasło lub token nie dotarły, więc poprosi o nie tam ponownie.",
+            "relocateMovedCleanupFailed": "Przeniesiono \"{name}\" do użytkownika {user}, ale nie udało się usunąć jego sesji Proton Drive z konta źródłowego."
         },
         "cyberTools": {
             "title": "Narzędzia bezpieczeństwa",
@@ -5934,7 +5942,9 @@
                 "months": "{count} mies."
             },
             "demoTabLabel": "Demo: {protocol}",
-            "newTabLabel": "Nowy: {name}"
+            "newTabLabel": "Nowy: {name}",
+            "protonSessionEndsAtUnlock": "Sesja Proton tego profilu kończy się przy następnym odblokowaniu tego konta, chyba że korzysta z niej inne konto na tym komputerze.",
+            "profileSecretsNotRemoved": "Profil został usunięty, ale nie udało się usunąć z sejfu niektórych jego zapisanych danych logowania."
         },
         "gitlab": {
             "projectPath": "Ścieżka projektu",
