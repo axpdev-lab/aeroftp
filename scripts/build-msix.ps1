@@ -210,16 +210,38 @@ try {
   Set-Content -Path $manifestPath -Value $manifest -Encoding UTF8
   [xml]$doc = Get-Content $manifestPath -Raw   # fails on malformed XML
 
-  # every manifest-referenced asset must exist in the stage
-  $logoRefs = @($doc.Package.Properties.Logo) +
-    @($doc.Package.Applications.Application.VisualElements.Square150x150Logo,
-      $doc.Package.Applications.Application.VisualElements.Square44x44Logo,
-      $doc.Package.Applications.Application.VisualElements.DefaultTile.Wide310x150Logo,
-      $doc.Package.Applications.Application.VisualElements.DefaultTile.Square310x310Logo,
-      $doc.Package.Applications.Application.VisualElements.SplashScreen.Image) +
-    @($doc.Package.Applications.Application.Extensions.Extension.FileTypeAssociation.Logo)
-  foreach ($ref in $logoRefs) {
-    if (-not $ref) { continue }
+  # every manifest-referenced asset must exist in the stage. Iterate the
+  # Applications explicitly: with one GUI app plus one hidden app per CLI
+  # alias, member enumeration over all Application elements would hit the
+  # optional elements that only the GUI app declares (DefaultTile,
+  # SplashScreen) and throw on the null values.
+  $logoRefs = @()
+  if ($doc.Package.Properties.Logo) { $logoRefs += $doc.Package.Properties.Logo }
+  foreach ($app in @($doc.Package.Applications.Application)) {
+    $ve = $app.VisualElements
+    if ($ve) {
+      foreach ($attr in @('Square150x150Logo', 'Square44x44Logo')) {
+        $node = $ve.Attributes[$attr]
+        if ($node -and $node.Value) { $logoRefs += $node.Value }
+      }
+      if ($ve.DefaultTile) {
+        foreach ($attr in @('Wide310x150Logo', 'Square310x310Logo')) {
+          $node = $ve.DefaultTile.Attributes[$attr]
+          if ($node -and $node.Value) { $logoRefs += $node.Value }
+        }
+      }
+      if ($ve.SplashScreen) {
+        $node = $ve.SplashScreen.Attributes['Image']
+        if ($node -and $node.Value) { $logoRefs += $node.Value }
+      }
+    }
+    # association icons: Logo elements under FileTypeAssociation, any depth
+    foreach ($logo in @($app.SelectNodes('.//*[local-name()="Logo"]'))) {
+      $text = $logo.InnerText.Trim()
+      if ($text) { $logoRefs += $text }
+    }
+  }
+  foreach ($ref in @($logoRefs | Where-Object { $_ })) {
     $p = Join-Path $stage ($ref -replace '\\', '/')
     if (-not (Test-Path $p)) { throw "Manifest references missing asset: $ref" }
   }

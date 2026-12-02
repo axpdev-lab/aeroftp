@@ -90,20 +90,51 @@ describe('Windows installer / Settings registration contract', () => {
       expect(parent.localName).toBe('Extension');
       expect(parent.getAttribute('Category')).toBe('windows.fileTypeAssociation');
     }
-    // the manifest template pulls the generated fragment in at pack time
+    // the manifest template pulls the generated fragment in at pack time;
+    // parse the RENDERED manifest (what makeappx validates) for the
+    // application-structure assertions below
     const template = read('src-tauri/msix/AppxManifest.xml.in');
     expect(template).toContain('{{ASSOCIATIONS}}');
-    // one alias extension per CLI target, each with its own Executable
-    const tdoc = parseXml(template);
-    const exts = Array.from(tdoc.getElementsByTagNameNS('*', 'Extension')).filter(e => e.getAttribute('Category') === 'windows.appExecutionAlias');
-    expect(exts.map(e => e.getAttribute('Executable')).sort()).toEqual(['aeroftp-cli.exe', 'aftp.exe'].sort());
-    for (const e of exts) {
-      expect(e.getAttribute('EntryPoint')).toBe('Windows.FullTrustApplication');
-      const aliases = Array.from(e.getElementsByTagNameNS('*', 'ExecutionAlias')).map(a => a.getAttribute('Alias'));
-      expect(aliases).toEqual([e.getAttribute('Executable')]);
+    const tdoc = parseXml(template.replace('{{VERSION}}', '0.0.0.0').replace('{{ASSOCIATIONS}}', frag));
+    const apps = Array.from(tdoc.getElementsByTagNameNS('*', 'Application'));
+    const extsOf = (app: Element) => Array.from(app.getElementsByTagNameNS('*', 'Extension'));
+    // makeappx rejects a second windows.appExecutionAlias in the same
+    // Application (0x80080204), so each alias gets its own hidden Application
+    // and the alias must equal that Application's own Executable
+    for (const app of apps) {
+      const aliasExts = extsOf(app).filter(e => e.getAttribute('Category') === 'windows.appExecutionAlias');
+      expect(aliasExts.length).toBeLessThanOrEqual(1);
     }
+    const aliasExts = apps.flatMap(app => extsOf(app)
+      .filter(e => e.getAttribute('Category') === 'windows.appExecutionAlias')
+      .map(ext => ({ app, ext })));
+    expect(aliasExts.map(({ ext }) => {
+      const aliases = Array.from(ext.getElementsByTagNameNS('*', 'ExecutionAlias')).map(a => a.getAttribute('Alias'));
+      expect(aliases).toHaveLength(1);
+      return aliases[0];
+    }).sort()).toEqual(['aeroftp-cli.exe', 'aftp.exe'].sort());
+    for (const { app, ext } of aliasExts) {
+      const aliases = Array.from(ext.getElementsByTagNameNS('*', 'ExecutionAlias')).map(a => a.getAttribute('Alias'));
+      expect(aliases).toEqual([app.getAttribute('Executable')]);
+      expect(app.getAttribute('EntryPoint')).toBe('Windows.FullTrustApplication');
+      // hidden from Start and search: the CLI entries never join the app list
+      const ve = app.getElementsByTagNameNS('*', 'VisualElements')[0];
+      expect(ve.getAttribute('AppListEntry')).toBe('none');
+      // associations and the startup task belong to the GUI app only
+      const cats = extsOf(app).map(e => e.getAttribute('Category'));
+      expect(cats).not.toContain('windows.fileTypeAssociation');
+      expect(cats).not.toContain('windows.startupTask');
+    }
+    // the GUI app keeps the executable, every association and the startup task
+    const gui = apps.find(a => a.getAttribute('Id') === 'AeroFTP')!;
+    expect(gui).toBeTruthy();
+    expect(gui.getAttribute('Executable')).toBe('AeroFTP.exe');
+    expect(gui.getAttribute('EntryPoint')).toBe('Windows.FullTrustApplication');
+    const guiCats = extsOf(gui).map(e => e.getAttribute('Category'));
+    expect(guiCats.filter(c => c === 'windows.fileTypeAssociation')).toHaveLength(assocs.length);
+    expect(guiCats).not.toContain('windows.appExecutionAlias');
     // startup task in the documented desktop form, no Arguments before uap11
-    const task = tdoc.getElementsByTagNameNS('http://schemas.microsoft.com/appx/manifest/desktop/windows10', 'StartupTask')[0];
+    const task = gui.getElementsByTagNameNS('http://schemas.microsoft.com/appx/manifest/desktop/windows10', 'StartupTask')[0];
     expect(task.getAttribute('TaskId')).toBe('AeroFTPStartup');
     expect(task.getAttribute('Enabled')).toBe('false');
     expect(task.getAttribute('Arguments')).toBeNull();
