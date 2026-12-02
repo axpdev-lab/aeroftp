@@ -877,7 +877,7 @@ jobs:
       # longer than the installers because the submission happens after CI.
       - name: Upload MSIX artifact (Store submission only, not a release asset)
         if: matrix.target == 'windows'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: chainguard-actions/actions-upload-artifact@c91615377dcc230c6b156542d25044f9b8d80dd8 # v7.0.2
         with:
           name: msix-${{ env.MSIX_PKG_VERSION }}
           path: src-tauri/target/release/bundle/AeroFTP-*-x64.msix

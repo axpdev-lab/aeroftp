@@ -59,6 +59,7 @@ New-Item -ItemType Directory -Path $runTemp | Out-Null
 $stage = $null
 $unpack = $null
 $ephemeralCert = $null
+$ephemeralCerts = @()
 
 # --- Windows SDK tools: newest installed kit, never a hardcoded version ---
 function Find-SdkTool([string]$Tool) {
@@ -80,8 +81,34 @@ function Invoke-TestSign([string]$MsixPath, [string]$OutDir) {
     $pfx = (Resolve-Path $TestSignPfx).Path
     $pfxPwd = [Environment]::GetEnvironmentVariable($TestSignPasswordEnv, 'Process')
     if (-not $pfxPwd) { throw "Env var $TestSignPasswordEnv is empty" }
-    & $signtool sign /fd SHA256 /td SHA256 /f $pfx /p $pfxPwd $MsixPath
+    # Import the PFX in-process with a SecureString so the password never
+    # appears on a command line (Process Explorer / WMI / event 4688), then
+    # drop the plain-text copy.
+    $securePwd = ConvertTo-SecureString -String $pfxPwd -AsPlainText -Force
+    Remove-Variable pfxPwd
+    # Thumbprints the PFX carries: end-entity AND chain. Import-PfxCertificate
+    # returns only the certs with private keys but imports the whole chain,
+    # so the returned objects alone are not a safe cleanup list. Enumerate the
+    # cert OBJECTS and drop nulls: member enumeration on an empty collection
+    # yields $null, which must never reach the cleanup list.
+    $pfxData = Get-PfxData -FilePath $pfx -Password $securePwd
+    $pfxThumbs = @(@($pfxData.EndEntityCertificates) + @($pfxData.OtherCertificates) |
+      Where-Object { $_ } | ForEach-Object { $_.Thumbprint })
+    # Snapshot the store BEFORE importing, failing hard if it cannot be
+    # enumerated: the finally block must never delete a pre-existing cert.
+    $before = @(Get-ChildItem Cert:\CurrentUser\My -ErrorAction Stop | ForEach-Object { $_.Thumbprint })
+    # Build the cleanup list before the import, as thumbprint strings: even a
+    # half-failed import is cleaned up, and only certs this run added go.
+    $script:ephemeralCerts = @($pfxThumbs | Where-Object { $before -notcontains $_ })
+    $imported = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $securePwd)
+    # Sign with the cert that holds the private key and whose subject equals
+    # the manifest Publisher.
+    $signing = $imported | Where-Object { $_.HasPrivateKey -and $_.Subject -eq $publisher } | Select-Object -First 1
+    if (-not $signing) { throw 'PFX subject does not match the manifest Publisher' }
+    & $signtool sign /fd SHA256 /td SHA256 /sha1 $signing.Thumbprint $MsixPath
     if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
+    $cerPath = Join-Path $OutDir 'AeroFTP-test-sign.cer'
+    Export-Certificate -Cert $signing -FilePath $cerPath | Out-Null
   } else {
     # self-signed cert whose subject equals the Publisher CN; sign by thumbprint
     # straight from the store, so no PFX (or password) ever hits the disk
@@ -357,4 +384,18 @@ try {
   if ($stage -and (Test-Path $stage)) { Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue }
   if (Test-Path $runTemp) { Remove-Item -Recurse -Force $runTemp -ErrorAction SilentlyContinue }
   if ($ephemeralCert) { Remove-Item "Cert:\CurrentUser\My\$($ephemeralCert.Thumbprint)" -DeleteKey -Force -ErrorAction SilentlyContinue }
+  # $ephemeralCerts holds thumbprint strings of certs this run added (built
+  # before the import). -DeleteKey only where the cert has a private key;
+  # SilentlyContinue stays only here so cleanup never masks the real error.
+  # The 40-hex guard is belt and braces: a null or malformed entry must never
+  # become "Cert:\CurrentUser\My\" (the whole store).
+  foreach ($t in $ephemeralCerts) {
+    if ($t -notmatch '^[0-9A-Fa-f]{40}$') { continue }
+    $certPath = "Cert:\CurrentUser\My\$t"
+    if (Test-Path $certPath) {
+      $c = Get-Item $certPath -ErrorAction SilentlyContinue
+      if ($c -and $c.HasPrivateKey) { Remove-Item $certPath -DeleteKey -Force -ErrorAction SilentlyContinue }
+      else { Remove-Item $certPath -Force -ErrorAction SilentlyContinue }
+    }
+  }
 }
