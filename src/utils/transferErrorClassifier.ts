@@ -48,6 +48,12 @@ const CREDENTIAL_QUERY_PARAM = /([?&](?:sig|signature|x-amz-signature|x-amz-secu
 export const redactCredentialParams = (text: string): string =>
   text.replace(CREDENTIAL_QUERY_PARAM, '$1[redacted]');
 
+/** The text of a transfer error as shown anywhere user-visible (queue row,
+ * toast, Activity Log): classification tag dropped and credential query
+ * params redacted, so a presigned URL in a transport error cannot leak. */
+export const sanitizeTransferErrorText = (text: string): string =>
+  withoutErrorTag(redactCredentialParams(text));
+
 /**
  * One formatter for a transfer failure's reason, used by every writer of the
  * failure line (the transfer event handler and the upload/download catches):

@@ -264,7 +264,7 @@ import { StatusBar } from './components/StatusBar';
 import { TransferQueue, useTransferQueue } from './components/TransferQueue';
 import { createFileBatchDispatcher, dispatchGuardForGesture, rearmedOnUserAction } from './components/transferQueueActions';
 import { useCircuitBreaker } from './hooks/useCircuitBreaker';
-import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams, withoutErrorTag } from './utils/transferErrorClassifier';
+import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams, sanitizeTransferErrorText, withoutErrorTag } from './utils/transferErrorClassifier';
 import {
   buildJournalEntries,
   displayPathForRestore,
@@ -2719,7 +2719,9 @@ const App: React.FC = () => {
     error: (title: string, rawMessage?: string): string | null => {
       // A runner command's error ends with its classification tag, which the
       // user never sees (see `withoutErrorTag`).
-      const message = rawMessage === undefined ? undefined : withoutErrorTag(rawMessage);
+      // Central redaction for every notify.error: the Activity Log line, the
+      // toast and the debug panel all carry the sanitized text only.
+      const message = rawMessage === undefined ? undefined : sanitizeTransferErrorText(rawMessage);
       // Activity log: short title only. Debug panel: full details via console.error
       logActivity('INFO', message ? `${title}: ${message}` : title, 'error');
       if (message) console.error(`[ERROR] ${title}: ${message}`);
@@ -2728,7 +2730,7 @@ const App: React.FC = () => {
     // Toast + Debug panel only, NO Activity Log line: for failures whose log
     // line was already written, so the log keeps exactly one entry per failure.
     errorToastOnly: (title: string, rawMessage?: string): string | null => {
-      const message = rawMessage === undefined ? undefined : withoutErrorTag(rawMessage);
+      const message = rawMessage === undefined ? undefined : sanitizeTransferErrorText(rawMessage);
       if (message) console.error(`[ERROR] ${title}: ${message}`);
       return showToastNotifications ? toastError(title, message) : null;
     },

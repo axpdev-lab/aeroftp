@@ -547,6 +547,25 @@ describe('pre-review #1643: error without start, read-only marker, late-start ra
             expect(toastText).not.toContain(secret);
         }
     });
+
+    it('(s) the orphan queue/log path of a terminal error redacts credential params too', async () => {
+        const { entries, controls, transferQueue } = await mount('/', '/home/u');
+        // A child registered its own queue/log entries under the parent id.
+        await emit({ event_type: 'file_start', transfer_id: 't-orphan', filename: 'f.bin', path: '/p/f.bin', direction: 'upload' });
+        // The parent's terminal error carries a presigned URL.
+        await emit({
+            event_type: 'error', transfer_id: 't-orphan', filename: 'f.bin', path: '/p/f.bin', direction: 'upload',
+            message: 'Upload failed: https://cdn.example/f.bin?X-Amz-Signature=ORPHANSECRET&sig=ZZZ9',
+        });
+        const failText = JSON.stringify(transferQueue.failTransfer.mock.calls);
+        expect(failText).not.toContain('ORPHANSECRET');
+        expect(failText).not.toContain('ZZZ9');
+        expect(failText).toContain('[redacted]');
+        const logText = entries.map(e => e.message).join('\n');
+        expect(logText).not.toContain('ORPHANSECRET');
+        expect(logText).not.toContain('ZZZ9');
+        expect(logText).toContain('[redacted]');
+    });
 });
 
 describe('transfer.resumeConnectConfirm plural', () => {

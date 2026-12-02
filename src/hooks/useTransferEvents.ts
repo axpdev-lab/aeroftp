@@ -6,7 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import { guardedUnlisten } from './useTauriListener';
 import { TransferEvent, TransferProgress } from '../types';
 import { dispatchTransferToast } from '../components/Transfer/TransferToastContainer';
-import { formatTransferErrorReason, redactCredentialParams } from '../utils/transferErrorClassifier';
+import { formatTransferErrorReason, redactCredentialParams, sanitizeTransferErrorText } from '../utils/transferErrorClassifier';
 import { READ_ONLY_ERROR_PREFIX } from '../utils/aeroShare';
 import { createDeferredRefresh } from '../utils/deferredRefresh';
 import { rowForFileStart } from '../components/transferQueueActions';
@@ -1194,8 +1194,8 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         }
         cleanupTrackedTransferEntries(
           data.transfer_id,
-          (orphanQueueId) => transferQueue.failTransfer(orphanQueueId, data.message || 'Transfer failed'),
-          (orphanLogId) => activityLog.updateEntry(orphanLogId, { status: 'error', message: data.message || formattedMessage })
+          (orphanQueueId) => transferQueue.failTransfer(orphanQueueId, redactCredentialParams(data.message || 'Transfer failed')),
+          (orphanLogId) => activityLog.updateEntry(orphanLogId, { status: 'error', message: data.message ? sanitizeTransferErrorText(data.message) : formattedMessage })
         );
         transferIdToDisplayPath.current.delete(data.transfer_id);
 

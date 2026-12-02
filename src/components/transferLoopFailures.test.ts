@@ -9,6 +9,7 @@ import { usesProviderApi } from '../types';
 import { isCancelledTransferError } from '../utils/transferQueueJournal';
 import { redactCredentialParams } from '../utils/transferErrorClassifier';
 import app from '../App.tsx?raw';
+import appTransfersSrc from './TransferQueue.tsx?raw';
 import { DEFAULT_CONFIG, useCircuitBreaker } from '../hooks/useCircuitBreaker';
 import { INBOX, LOCAL, REMOTE, SUB, fixture, folder, local, remote, type Options } from './appTransfers.testkit';
 import { dispatchGuardForGesture } from './transferQueueActions';
@@ -945,5 +946,18 @@ describe('bot review on #1643 final round: credential redaction, batch download 
     // and child file_error events map remote paths onto it.
     expect(batch).toMatch(/if \(isDownload\) pushPendingFileEntry\(pendingFileTargetPaths\.current, batchLabel, targetDir\);/);
     expect(batch).toContain('removePendingFileEntry(pendingFileTargetPaths.current, batchLabel, targetDir)');
+  });
+});
+
+describe('bot review on #1643 last round: central redaction sinks', () => {
+  it('the queue row, notify.error and notify.errorToastOnly all sanitize centrally', () => {
+    // transferQueue.failTransfer (the single definition behind every caller,
+    // including the restored-entry catch and the batch paths) sanitizes.
+    const tqStart = appTransfersSrc.indexOf('const failTransfer = (id: string, error: string)');
+    expect(tqStart).toBeGreaterThanOrEqual(0);
+    expect(appTransfersSrc.slice(tqStart, tqStart + 220)).toContain('sanitizeTransferErrorText(error)');
+    // App's notify.error and notify.errorToastOnly sanitize the raw message once.
+    const errOnly = app.match(/const message = rawMessage === undefined \? undefined : sanitizeTransferErrorText\(rawMessage\);/g) ?? [];
+    expect(errOnly).toHaveLength(2);
   });
 });

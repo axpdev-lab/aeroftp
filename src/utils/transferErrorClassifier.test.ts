@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it } from 'vitest';
-import { classifyErrorFast, FATAL_ERROR_KINDS, PER_FILE_ERROR_KINDS } from './transferErrorClassifier';
+import { classifyErrorFast, FATAL_ERROR_KINDS, PER_FILE_ERROR_KINDS, redactCredentialParams, sanitizeTransferErrorText } from './transferErrorClassifier';
 
 describe('classifyErrorFast: a file over the destination limit', () => {
     // Zoho WorkDrive answered a 287 MB upload this way. It used to be `unknown`
@@ -74,5 +74,34 @@ describe('classifyErrorFast: a file over the destination limit', () => {
         expect(
             classifyErrorFast('/docs/a.txt: File too large: Server says: quota reached'),
         ).toEqual({ kind: 'quota_exceeded', retryable: false });
+    });
+});
+
+describe('redactCredentialParams / sanitizeTransferErrorText: presigned-URL secrets never reach the UI', () => {
+    it.each([
+        'sig=', 'Signature=', 'X-Amz-Signature=', 'x-amz-signature=', 'X-Amz-Security-Token=',
+        'X-Amz-Credential=', 'X-Goog-Signature=', 'X-Goog-Credential=', 'AWSAccessKeyId=',
+        'access_token=', 'token=', 'key=',
+    ])('redacts the value of ?%s... (case-insensitive)', param => {
+        const out = redactCredentialParams(`GET https://cdn.example/f.bin?${param}SECRET123&other=keep`);
+        expect(out).not.toContain('SECRET123');
+        expect(out).toContain(`${param}[redacted]`);
+        expect(out).toContain('other=keep');
+    });
+
+    it('redacts after & too, and keeps the URL otherwise intact', () => {
+        const out = redactCredentialParams('failed: https://x.example/a?b=1&X-Amz-Signature=ABCDEF&sig=ZZZ');
+        expect(out).toBe('failed: https://x.example/a?b=1&X-Amz-Signature=[redacted]&sig=[redacted]');
+    });
+
+    it('does not redact a param name inside a longer word or plain text', () => {
+        expect(redactCredentialParams('monkey=1 token bucket full')).toBe('monkey=1 token bucket full');
+    });
+
+    it('sanitizeTransferErrorText drops the classification tag and redacts', () => {
+        const out = sanitizeTransferErrorText('Upload failed: x?sig=SECRET [sync-error:quota_exceeded:false]');
+        expect(out).not.toContain('SECRET');
+        expect(out).not.toContain('sync-error');
+        expect(out).toContain('sig=[redacted]');
     });
 });
