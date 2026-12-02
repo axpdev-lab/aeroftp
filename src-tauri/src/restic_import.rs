@@ -290,7 +290,7 @@ fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, Option<u32>,
         let zone_at = authority
             .rfind('[')
             .and_then(|open| authority[open..].find("%25").map(|at| open + at));
-        let (authority, zone) = match zone_at {
+        let (authority, _zone) = match zone_at {
             Some(at) => {
                 let (before, after) = (&authority[..at], &authority[at + 3..]);
                 let (zone, rest) = after.split_once(']')?;
@@ -305,10 +305,11 @@ fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, Option<u32>,
         let host = parsed.host_str().filter(|h| !h.is_empty())?;
         // An `sftp` URL's host stays percent-encoded in `url::Url`; `net/url`
         // decodes it.
-        let host = match (raw_ipv6, zone) {
-            (Some(raw), _) => urlencoding::decode(raw).ok()?.into_owned(),
-            (None, Some(zone)) => format!("{}%{zone}]", host.strip_suffix(']')?),
-            (None, None) => urlencoding::decode(host).ok()?.into_owned(),
+        // A zone is only ever inside a bracketed host, which is read as
+        // written (`raw_ipv6`).
+        let host = match raw_ipv6 {
+            Some(raw) => urlencoding::decode(raw).ok()?.into_owned(),
+            None => urlencoding::decode(host).ok()?.into_owned(),
         };
         crate::bridge_shared::url_authority_host(&host).ok()?;
         let port = parsed.port().map(u32::from);
@@ -493,7 +494,19 @@ fn skip_reason_for(url: &str) -> String {
             .to_string();
     }
     if url.starts_with("s3:") && restic_userinfo_is_ambiguous(url) {
-        return "s3: endpoint whose user name and password cannot be told apart from its path (an `@` after its first `/` with a `:` before it), so no part of it is imported; write the endpoint without a user name or password, which restic reads from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY".to_string();
+        return "s3: endpoint with an `@` after its first `/` and a `:` before it, which reads either as a user name and password holding a `/` or as a port or folder followed by an `@` (`host:9000/bucket/user@example.com`); since a password cannot be told apart, no part of it is imported. Without a user name or password in it (restic reads them from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY), add the profile in AeroFTP by hand".to_string();
+    }
+    // restic reads the path decoded (`url.Path`); one that decodes to bytes
+    // that are not text cannot be a profile's bucket or folder.
+    if let Some(r) = url.strip_prefix("s3:").and_then(|r| {
+        r.strip_prefix("https://")
+            .or_else(|| r.strip_prefix("http://"))
+    }) {
+        let path = r.split_once('/').map_or("", |(_, path)| path);
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        if urlencoding::decode(path).is_err() {
+            return "s3: endpoint whose path holds a percent escape that does not decode to text (such as `%FF`), which an AeroFTP profile cannot hold as a bucket or folder".to_string();
+        }
     }
     if url.starts_with("s3:") {
         return "s3: endpoint restic cannot reach (no host, or a user name or password in an endpoint written without `https://`)".to_string();
@@ -808,8 +821,20 @@ fn sh_squote(value: &str) -> String {
 type ResticEnv = (String, Vec<(&'static str, String)>);
 
 /// The `RESTIC_REPOSITORY` value and credential variables for one profile,
-/// or why the profile has no Restic form.
+/// or why the profile has no Restic form, reading the ssh config for it
+/// alone.
+#[cfg(test)]
 fn restic_repo_for(p: &ResticExportServer, secret: &str) -> Result<ResticEnv, String> {
+    restic_repo_with(p, secret, &mut None)
+}
+
+/// [`restic_repo_for`] with the account's ssh config read once for a whole
+/// export (`ssh`, filled on the first SFTP profile).
+fn restic_repo_with(
+    p: &ResticExportServer,
+    secret: &str,
+    ssh: &mut Option<crate::ssh_config_import::SshDestinations>,
+) -> Result<ResticEnv, String> {
     let opts = p.options.as_ref().and_then(|v| v.as_object());
     let bucket = opts
         .and_then(|m| m.get("bucket"))
@@ -890,11 +915,12 @@ fn restic_repo_for(p: &ResticExportServer, secret: &str) -> Result<ResticEnv, St
             }
             // restic runs ssh, which reads the account's ssh config: the
             // short form names no port, the URL form names the profile's.
-            crate::ssh_config_import::SshDestinations::load().reaches_the_profile(
-                &p.host,
-                (!p.username.is_empty()).then_some(p.username.as_str()),
-                (p.port != 0).then_some(p.port),
-            )?;
+            ssh.get_or_insert_with(crate::ssh_config_import::SshDestinations::load)
+                .reaches_the_profile(
+                    &p.host,
+                    (!p.username.is_empty()).then_some(p.username.as_str()),
+                    (p.port != 0).then_some(p.port),
+                )?;
             let short_form = p.port == 0
                 && matches!(host, crate::bridge_shared::UrlAuthorityHost::Name(_))
                 && !p.username.contains(':')
@@ -975,6 +1001,8 @@ pub fn export_restic(
 
     let mut outcome = crate::bridge_shared::BridgeExportOutcome::default();
     let mut chosen: Option<(&str, ResticEnv)> = None;
+    // Read once for the whole export, and only when a profile runs ssh.
+    let mut ssh = None;
     for p in servers {
         if let Some((first, _)) = &chosen {
             outcome.skip(
@@ -987,7 +1015,7 @@ pub fn export_restic(
             continue;
         }
         let secret = crate::bridge_shared::export_secret(passwords, &p.id).unwrap_or("");
-        match restic_repo_for(p, secret) {
+        match restic_repo_with(p, secret, &mut ssh) {
             Ok(found) => chosen = Some((p.name.as_str(), found)),
             Err(reason) => outcome.skip(&p.name, reason),
         }
@@ -1481,7 +1509,15 @@ mod tests {
                     "{host}:{port}: {refused:?}"
                 );
             }
-            assert!(repo("hop", 22).is_err());
+            // A jump host: ssh reaches the server another way than the
+            // profile, and the reason says so for the exported file.
+            let hop = repo("hop", 22);
+            assert!(
+                hop.as_ref()
+                    .is_err_and(|e| e.starts_with("the exported file runs ssh")
+                        && e.contains("`ProxyJump`")),
+                "{hop:?}"
+            );
             for (host, port, written) in [
                 ("moved", 2222, "sftp://u@moved:2222//srv/restic"),
                 ("moved", 22, "sftp://u@moved:22//srv/restic"),
@@ -1497,6 +1533,56 @@ mod tests {
                 assert_eq!(repo(host, port).as_deref(), Ok(written), "{host}:{port}");
             }
         });
+    }
+
+    /// The export reads the ssh config once, for its first SFTP profile,
+    /// however many it tries, and not at all without one.
+    #[test]
+    fn a_restic_export_reads_the_ssh_config_once() {
+        let loads = || crate::ssh_config_import::test_ssh_config::LOADS.with(|n| n.get());
+        let server = |name: &str, host: &str, protocol: &str| ResticExportServer {
+            id: name.into(),
+            name: name.into(),
+            host: host.into(),
+            port: 22,
+            username: "u".into(),
+            protocol: Some(protocol.into()),
+            options: None,
+            provider_id: None,
+            initial_path: Some("/srv/restic".into()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("restic.env");
+        let servers = [
+            server("a", "nas.example", "sftp"),
+            server("b", "nas.example", "sftp"),
+            server("c", "plain.example", "sftp"),
+        ];
+        let before = loads();
+        let outcome = crate::ssh_config_import::test_ssh_config::with(
+            "Host nas.example\n  HostName other.example\n",
+            || export_restic(&servers, &HashMap::new(), &out).unwrap(),
+        );
+        assert_eq!(loads() - before, 1);
+        assert_eq!(outcome.exported, 1);
+        assert_eq!(
+            outcome.skipped.len(),
+            2,
+            "{:?}",
+            outcome
+                .skipped
+                .iter()
+                .map(|s| &s.reason)
+                .collect::<Vec<_>>()
+        );
+        let before = loads();
+        export_restic(
+            &[server("s", "s3.example.com", "s3")],
+            &HashMap::new(),
+            &out,
+        )
+        .unwrap();
+        assert_eq!(loads(), before);
     }
 
     #[test]
@@ -1960,15 +2046,39 @@ mod tests {
             let r = import_restic_repo_url(url, &env).unwrap();
             assert!(r.servers.is_empty(), "{url}");
             assert!(
-                r.skipped[0]
-                    .reason
-                    .starts_with("s3: endpoint whose user name and password cannot be told apart"),
+                r.skipped[0].reason.starts_with(
+                    "s3: endpoint with an `@` after its first `/` and a `:` before it"
+                ),
                 "{url}: {}",
                 r.skipped[0].reason
             );
             let all = serde_json::to_string(&r).unwrap();
             assert!(!all.contains("synthpw77"), "{all}");
         }
+        // The same shape with no password in it (a port, then an `@` in the
+        // folder) cannot be told apart either: the reason names both
+        // readings. An `@` with no `:` before it holds no password.
+        let r = import_restic_repo_url("s3:http://minio.local:9000/backups/user@example.com", &env)
+            .unwrap();
+        assert!(r.servers.is_empty());
+        assert!(
+            r.skipped[0]
+                .reason
+                .contains("host:9000/bucket/user@example.com"),
+            "{}",
+            r.skipped[0].reason
+        );
+        let r = import_restic_repo_url("s3:https://storage.example/backups/user@example.com", &env)
+            .unwrap();
+        assert_eq!(r.servers[0].host, "storage.example");
+        // A path that decodes to bytes that are not text has its own reason.
+        let r = import_restic_repo_url("s3:https://storage.example/b%FFx", &env).unwrap();
+        assert!(r.servers.is_empty());
+        assert!(
+            r.skipped[0].reason.contains("does not decode to text"),
+            "{}",
+            r.skipped[0].reason
+        );
         let r = import_restic_repo_url("s3:https://storage.example/bucket", &env).unwrap();
         assert_eq!(r.servers[0].host, "storage.example");
         assert_eq!(r.servers[0].initial_path.as_deref(), Some("bucket"));

@@ -2287,9 +2287,18 @@ fn host_values(
         // give it the same values.
         let host = ssh_host_name(&match_host(&values, alias, config));
         let (mut again, mut keys) = (values.clone(), identities.clone());
+        // A profile that signs in with a password does not use the key
+        // file, so a key the second reading changes does not matter to it.
+        let used = |v: &HashMap<String, String>| {
+            let mut v = v.clone();
+            if !with_key {
+                v.remove("identityfile");
+            }
+            v
+        };
         let same = read_pass(config, &mut again, &mut keys, &host, alias, true, with_key).is_ok()
-            && again == values
-            && keys == identities;
+            && used(&again) == used(&values)
+            && (!with_key || keys == identities);
         if !same {
             return Err(format!("the `Include` on {at} {}, and its files may hold a `Match final`, which makes ssh read the file a second time even from a block that does not apply, and that reading gives the host other values; import a copy of the file that holds only a `Host` block for it, with the `HostName`, `Port`, `User`, `IdentityFile` and `ProxyJump` you know it connects with, and no `Include`", why.text()));
         }
@@ -3153,7 +3162,9 @@ impl SshDestinations {
                 .to_string()
         };
         let host = unbracket(host);
-        let dest = self.resolve_without_key(&host, user, port)?;
+        let dest = self.resolve_without_key(&host, user, port).map_err(|reason| {
+            format!("the exported file runs ssh, which reads the account's ssh config, and the server ssh reaches for `{host}` from there is not the one the profile connects to directly, or is not known here: {reason}")
+        })?;
         let (named, port) = (ssh_host_name(&host), port.unwrap_or(22));
         let reached = unbracket(&dest.host);
         if !reached.eq_ignore_ascii_case(&named) || dest.port != port {
@@ -4678,6 +4689,50 @@ Host roundtrip
             let word = "${HOME}".repeat(MAX_INCLUDE_PATH / home.len() + 2);
             assert!(matches!(include_pattern(&word), Ok(None)));
         }
+    }
+
+    /// A profile that signs in with a password does not use the key file:
+    /// a key that a possible second reading (a `Match final` in an
+    /// `Include` the import cannot read) would add does not skip it, while
+    /// a profile signing in with the key is skipped, and so is a password
+    /// profile whose port that reading would change.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_reading_that_changes_only_the_key_does_not_skip_a_password_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let path = d.join("config");
+        let load = |second: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "Host never\n  Include {}/x/%n.conf\n{second}Host nas\n  HostName 10.0.0.5\n",
+                    d.display()
+                ),
+            )
+            .unwrap();
+            SshDestinations::from_files(Some(&path), None, true)
+        };
+        let second = "may hold a `Match final`";
+        let ssh = load("Match host 10.0.0.5\n  IdentityFile /k/x\n");
+        let pw = ssh.resolve_without_key("nas", Some("u"), None);
+        assert_eq!(
+            pw.map(|p| (p.host, p.port)),
+            Ok(("10.0.0.5".to_string(), 22))
+        );
+        let key = ssh.resolve("nas", Some("u"), None);
+        assert!(
+            key.as_ref().is_err_and(|e| e.contains(second)),
+            "{:?}",
+            key.err()
+        );
+        let ssh = load("Match host 10.0.0.5\n  Port 2200\n");
+        let pw = ssh.resolve_without_key("nas", Some("u"), None);
+        assert!(
+            pw.as_ref().is_err_and(|e| e.contains(second)),
+            "{:?}",
+            pw.err()
+        );
     }
 
     /// ssh acts on a `Match final` in an included file wherever the
