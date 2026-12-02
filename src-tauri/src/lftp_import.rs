@@ -691,6 +691,8 @@ pub fn export_lftp(
     let mut names = crate::bridge_shared::ExportEntryNames::exact(
         servers.iter().map(|s| lftp_bookmark_name(&s.name)),
     );
+    // Read once for the whole export, and only when a profile runs ssh.
+    let mut ssh: Option<crate::ssh_config_import::SshDestinations> = None;
 
     for server in servers {
         let proto = server.protocol.as_deref().unwrap_or("ftp");
@@ -778,6 +780,21 @@ pub fn export_lftp(
                 continue;
             }
         };
+        // lftp's sftp runs ssh, which reads the account's ssh config; the
+        // bookmark names the profile's port (none for 0), given as `-p`.
+        if scheme == "sftp" {
+            let reached = ssh
+                .get_or_insert_with(crate::ssh_config_import::SshDestinations::load)
+                .reaches_the_profile(
+                    &server.host,
+                    (!server.username.is_empty()).then_some(server.username.as_str()),
+                    (server.port != 0).then_some(server.port),
+                );
+            if let Err(reason) = reached {
+                outcome.skip(&server.name, reason);
+                continue;
+            }
+        }
         let safe_name = names.claim(&safe_name);
 
         let mut url = String::from(scheme);
@@ -1151,29 +1168,54 @@ mystery gopher://old.example.com/0/
     }
 
     /// A bookmark with a password signs in with it, so a key file AeroFTP
-    /// cannot expand (`%C`) does not skip it; without a password the key is
-    /// what the profile signs in with, and the bookmark is skipped.
+    /// cannot expand (`%C`), or one a `Match` decided only when ssh runs may
+    /// set, does not skip it; without a password the key is what the
+    /// profile signs in with, and the bookmark is skipped. What decides the
+    /// server (`HostName` under such a `Match`) still skips both.
     #[test]
     fn a_password_bookmark_is_not_held_to_a_key_file_it_does_not_use() {
-        let config = "Host nas\n  HostName 10.0.0.5\n  IdentityFile /k/id_%C\n";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bookmarks");
         std::fs::write(&path, "pw sftp://u:synthpw@nas/srv\nkey sftp://u@nas/srv\n").unwrap();
-        let result =
-            crate::ssh_config_import::test_ssh_config::with(config, || import_lftp(&path).unwrap());
-        let pw = result.servers.iter().find(|s| s.name == "pw").unwrap();
-        assert_eq!(pw.host, "10.0.0.5");
-        assert!(pw.options.is_none());
-        assert!(
-            result.skipped.iter().any(|s| s.name == "key"),
-            "{}",
+        let reasons = |result: &LftpImportResult| {
             result
                 .skipped
                 .iter()
-                .map(|s| s.reason.as_str())
+                .map(|s| format!("{}: {}", s.name, s.reason))
                 .collect::<Vec<_>>()
                 .join(" | ")
-        );
+        };
+        for (config, key_reason) in [
+            (
+                "Host nas\n  HostName 10.0.0.5\n  IdentityFile /k/id_%C\n",
+                "the ssh token %C",
+            ),
+            (
+                "Host nas\n  HostName 10.0.0.5\n\nMatch exec true\n  IdentityFile /k/missing\n",
+                "may set its `identityfile`",
+            ),
+        ] {
+            let result = crate::ssh_config_import::test_ssh_config::with(config, || {
+                import_lftp(&path).unwrap()
+            });
+            let pw = result.servers.iter().find(|s| s.name == "pw");
+            let pw = pw.unwrap_or_else(|| panic!("{config:?}: {}", reasons(&result)));
+            assert_eq!(pw.host, "10.0.0.5");
+            assert!(pw.options.is_none());
+            let key = result.skipped.iter().find(|s| s.name == "key");
+            assert!(
+                key.is_some_and(|s| s.reason.contains(key_reason)),
+                "{config:?}: {}",
+                reasons(&result)
+            );
+        }
+        // The first value ssh obtains wins: a `Match` above the `Host` block
+        // decides the server.
+        let config = "Match exec true\n  HostName 10.0.0.9\n\nHost nas\n  HostName 10.0.0.5\n";
+        let result =
+            crate::ssh_config_import::test_ssh_config::with(config, || import_lftp(&path).unwrap());
+        assert!(result.servers.is_empty(), "{}", reasons(&result));
+        assert_eq!(result.skipped.len(), 2, "{}", reasons(&result));
     }
 
     #[test]
@@ -1941,6 +1983,58 @@ mystery gopher://old.example.com/0/
             body.contains("\nc sftp://u@nas.example.com:2222\n"),
             "{body}"
         );
+    }
+
+    /// lftp's sftp runs ssh, which reads the account's ssh config; AeroFTP
+    /// connects to the profile's host and port without it. A bookmark ssh
+    /// would open on another server is not written, and the config is read
+    /// once for the export, and not for one with no SFTP profile.
+    #[test]
+    fn an_sftp_bookmark_ssh_sends_elsewhere_is_not_exported() {
+        let loads = || crate::ssh_config_import::test_ssh_config::LOADS.with(|n| n.get());
+        let config = "Host nas.example\n  HostName other.example\n\nHost moved\n  Port 2222\n";
+        let servers: Vec<LftpExportServer> = [
+            ("a", "nas.example", 22, "sftp"),
+            ("b", "moved", 0, "sftp"),
+            ("c", "moved", 2222, "sftp"),
+            ("d", "plain.example", 22, "sftp"),
+            ("e", "nas.example", 21, "ftp"),
+        ]
+        .iter()
+        .map(|(name, host, port, protocol)| {
+            serde_json::from_value(serde_json::json!({
+                "id": name, "name": name, "host": host,
+                "port": port, "username": "u", "protocol": protocol
+            }))
+            .unwrap()
+        })
+        .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks");
+        let before = loads();
+        let outcome = crate::ssh_config_import::test_ssh_config::with(config, || {
+            export_lftp(&servers, &HashMap::new(), &path).unwrap()
+        });
+        assert_eq!(loads() - before, 1);
+        let body = std::fs::read_to_string(&path).unwrap();
+        for (name, to) in [
+            ("a", "to other.example on port 22"),
+            ("b", "to moved on port 2222"),
+        ] {
+            let skip = outcome.skipped.iter().find(|s| s.name == name).unwrap();
+            assert!(
+                skip.reason.contains(to) && skip.reason.contains("would open another server"),
+                "{}",
+                skip.reason
+            );
+            assert!(!body.contains(&format!("\n{name} ")), "{body}");
+        }
+        assert!(body.contains("\nc sftp://u@moved:2222\n"), "{body}");
+        assert!(body.contains("\nd sftp://u@plain.example:22\n"), "{body}");
+        assert!(body.contains("\ne ftp://u@nas.example\n"), "{body}");
+        let before = loads();
+        export_lftp(&servers[4..], &HashMap::new(), &path).unwrap();
+        assert_eq!(loads(), before);
     }
 
     /// lftp gives ssh an SFTP port as written, and ssh reads `+2222` and a

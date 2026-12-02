@@ -2221,9 +2221,18 @@ fn host_values(
     config: &SshConfig,
     alias: &str,
     mut values: HashMap<String, String>,
+    with_key: bool,
 ) -> Result<HashMap<String, String>, String> {
     let mut identities = Identities::default();
-    let late = read_pass(config, &mut values, &mut identities, alias, alias, false)?;
+    let late = read_pass(
+        config,
+        &mut values,
+        &mut identities,
+        alias,
+        alias,
+        false,
+        with_key,
+    )?;
     // `true` is `yes` to ssh (`ssh -G`: `CanonicalizeHostname true` reads
     // the file again for the host name).
     let canonicalize = values.get("canonicalizehostname").is_some_and(|v| {
@@ -2261,7 +2270,15 @@ fn host_values(
     }
     if canonicalize || config.second_pass {
         let host = ssh_host_name(&match_host(&values, alias, config));
-        read_pass(config, &mut values, &mut identities, &host, alias, true)?;
+        read_pass(
+            config,
+            &mut values,
+            &mut identities,
+            &host,
+            alias,
+            true,
+            with_key,
+        )?;
     } else if let Some((at, why)) = &config.unread {
         // ssh acts on a `Match final` wherever it stands, in a block that
         // does not apply too (`ssh -G`: `Host never` / `Include d/%n.conf`,
@@ -2270,7 +2287,7 @@ fn host_values(
         // give it the same values.
         let host = ssh_host_name(&match_host(&values, alias, config));
         let (mut again, mut keys) = (values.clone(), identities.clone());
-        let same = read_pass(config, &mut again, &mut keys, &host, alias, true).is_ok()
+        let same = read_pass(config, &mut again, &mut keys, &host, alias, true, with_key).is_ok()
             && again == values
             && keys == identities;
         if !same {
@@ -2401,6 +2418,7 @@ fn read_pass(
     name: &str,
     alias: &str,
     second: bool,
+    with_key: bool,
 ) -> Result<Option<String>, String> {
     let mut decided: HashMap<usize, Decision> = HashMap::new();
     let mut late = None;
@@ -2443,6 +2461,9 @@ fn read_pass(
                     let unset = PROFILE_KEYS.iter().chain(&RESOLUTION_KEYS).find(|key| {
                         !(second && (**key == "hostname" || RESOLUTION_KEYS.contains(*key)))
                             && !FALLBACK_KEYS.contains(*key)
+                            // A profile that signs in with a password does
+                            // not use the key file a `Match` may set.
+                            && (with_key || **key != "identityfile")
                             && block.kv.contains_key(**key)
                             && !values.contains_key(**key)
                             && !(PROXY_KEYS.contains(*key)
@@ -2798,7 +2819,7 @@ fn map_destination(
     if let Some(port) = port {
         seed.insert("port".to_string(), port.to_string());
     }
-    let kv = &host_values(config, &alias, seed)?;
+    let kv = &host_values(config, &alias, seed, with_key)?;
     // A port outside 1 to 65535, or a service name the system does not
     // know, already refused the whole file.
     let port = match (port, kv.get("port")) {
@@ -3111,6 +3132,37 @@ impl SshDestinations {
         port: Option<u32>,
     ) -> Result<ServerProfileExport, String> {
         self.destination(host, user, port, false)
+    }
+
+    /// `Ok` when `ssh [-l user] [-p port] host`, which restic and lftp run
+    /// for an exported SFTP profile, reaches the server AeroFTP connects to:
+    /// `host` on `port`, 22 for none (AeroFTP reads no ssh config). A
+    /// `HostName` or a `Port` the account's ssh config gives `host` would
+    /// take the exported file to another server; `Err` names it, or the
+    /// reason the server ssh reaches is not known here.
+    pub fn reaches_the_profile(
+        &self,
+        host: &str,
+        user: Option<&str>,
+        port: Option<u32>,
+    ) -> Result<(), String> {
+        let unbracket = |h: &str| {
+            h.strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(h)
+                .to_string()
+        };
+        let host = unbracket(host);
+        let dest = self.resolve_without_key(&host, user, port)?;
+        let (named, port) = (ssh_host_name(&host), port.unwrap_or(22));
+        let reached = unbracket(&dest.host);
+        if !reached.eq_ignore_ascii_case(&named) || dest.port != port {
+            return Err(format!(
+                "the account's ssh config sends ssh for `{host}` to {reached} on port {}, while the profile connects to {named} on port {port}, so the exported file would open another server; name the server ssh reaches in the profile, or export it on an account whose ssh config does not remap it",
+                dest.port
+            ));
+        }
+        Ok(())
     }
 
     fn destination(
@@ -6826,8 +6878,9 @@ Host roundtrip
                      Host pq\n  ProxyJump j1 # \"x\n\
                      Host pc\n  ProxyJump none # c\n";
         let config = SshConfig::new(parse_ssh_config(jumps).0);
-        let jump =
-            |name: &str| host_values(&config, name, HashMap::new()).unwrap()["proxyjump"].clone();
+        let jump = |name: &str| {
+            host_values(&config, name, HashMap::new(), true).unwrap()["proxyjump"].clone()
+        };
         assert_eq!(jump("esc"), "j1,j2");
         assert_eq!(jump("pj"), "jump.example.com");
         assert_eq!(jump("pq"), "j1");

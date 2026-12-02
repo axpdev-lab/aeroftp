@@ -596,12 +596,18 @@ fn duplicacy_storage_for(
             // Duplicacy refuses an sftp storage with no directory ("The SFTP
             // storage directory can't be empty"): a profile with no start
             // folder has no Duplicacy form.
-            // AeroFTP reads `~` and `~/x` under the login folder; Duplicacy
-            // reads `host/x` from the home, and `~` as a folder of that name,
-            // so the home is written as a folder relative to it.
-            let path = match path.as_str() {
-                "~" => "",
-                p => p.strip_prefix("~/").unwrap_or(p),
+            // AeroFTP reads `~` and `~/x` under the login folder (`~//x` is
+            // `<home>//x`); Duplicacy reads `host/x` from the home, `host/.`
+            // as the home itself, and `~` as a folder of that name, so the
+            // home is written as a folder relative to it, never as `/x`.
+            let path = match path.strip_prefix('~') {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                    match rest.trim_start_matches('/') {
+                        "" => ".",
+                        rest => rest,
+                    }
+                }
+                _ => path.as_str(),
             };
             if path.is_empty() {
                 return Err("it has no start folder, and Duplicacy refuses an sftp storage with no directory; set the folder that holds the storage and export again".to_string());
@@ -1216,12 +1222,22 @@ mod tests {
                 "{folder}"
             );
         }
-        // AeroFTP's `~` and `~/x` are under the login folder: Duplicacy reads
-        // `host/x` from the home, so the folder is written relative to it.
-        let (url, _) = duplicacy_storage_for(&at(Some("~/repo")), Some("p")).unwrap();
-        assert!(url.ends_with("nas.example.com/repo"), "{url}");
-        let reason = duplicacy_storage_for(&at(Some("~")), Some("p")).unwrap_err();
-        assert!(reason.starts_with("it has no start folder"), "{reason}");
+        // AeroFTP's `~` and `~/x` are under the login folder (`~//x` is
+        // `<home>//x`): Duplicacy reads `host/x` from the home and `host/.`
+        // as the home, so the folder is written relative to it, never as an
+        // absolute `/x`.
+        for (folder, end) in [
+            ("~/repo", "nas.example.com/repo"),
+            ("~//repo", "nas.example.com/repo"),
+            ("~", "nas.example.com/."),
+            ("~/", "nas.example.com/."),
+            ("~bob/repo", "nas.example.com/~bob/repo"),
+        ] {
+            let (url, _) = duplicacy_storage_for(&at(Some(folder)), Some("p")).unwrap();
+            assert!(url.ends_with(end), "{folder}: {url}");
+            // An absolute folder is written `host//x`.
+            assert!(!url.contains(".com//"), "{folder}: {url}");
+        }
         // A tab, a carriage return: Duplicacy's `.` reads them, and the
         // folder reaches SFTP whole.
         for folder in ["srv\tx", "/srv/a\rb"] {

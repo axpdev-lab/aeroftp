@@ -334,6 +334,13 @@ fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, Option<u32>,
 pub fn parse_restic_repo(url: &str) -> Option<ResticRepoTarget> {
     // ---- S3 (and S3-compatible endpoints) ----
     if let Some(r) = url.strip_prefix("s3:") {
+        // The endpoint is split by hand below: when its user information
+        // cannot be told apart from the path (`u:pre/secret@host/bucket`),
+        // a part of a password would land in the host, the folder or the
+        // bucket, so it is not imported, as the report withholds it.
+        if restic_userinfo_is_ambiguous(url) {
+            return None;
+        }
         // `s3:https://endpoint/bucket` and `s3:http://...` both legal.
         let cleartext = r.starts_with("http://");
         let has_scheme = cleartext || r.starts_with("https://");
@@ -412,19 +419,11 @@ pub fn parse_restic_repo(url: &str) -> Option<ResticRepoTarget> {
     None
 }
 
-/// `url` as a report shows it: without the password of a
-/// `scheme://user:password@host` form (a `rest:` server's, an `s3:`
-/// endpoint's) or of a backend written without `//`
-/// (`s3:user:password@host/bucket`), and without the query and fragment of a
-/// URL form, which may carry a token. The user stays, so the result still
-/// names the account. The backend and its scheme are read only at the start:
-/// a `://` inside a password is not one. When the user information cannot be
-/// told apart (an `@` after the first `/`, `?` or `#`, with a `:` before it,
-/// so a password may hold a raw `/` or an `@`), the address is withheld.
-fn restic_url_without_password(url: &str) -> String {
-    let Some(colon) = url.find(':') else {
-        return url.to_string();
-    };
+/// Where the authority of a restic `url` starts and ends, and whether it is
+/// a URL form (`backend://` or `backend:scheme://`). The backend and its
+/// scheme are read only at the start: a `://` inside a password is not one.
+fn restic_url_authority(url: &str) -> Option<(usize, usize, bool)> {
+    let colon = url.find(':')?;
     let rest = &url[colon + 1..];
     let scheme = rest
         .find("://")
@@ -439,11 +438,39 @@ fn restic_url_without_password(url: &str) -> String {
     let end = url[at..]
         .find(['/', '?', '#'])
         .map_or(url.len(), |i| at + i);
-    if url[end..].contains('@') {
+    Some((at, end, url_form))
+}
+
+/// Whether the user information of a restic `url` cannot be told apart from
+/// what follows it: an `@` after the first `/`, `?` or `#`, with a `:`
+/// before it, so a password may hold a raw `/` or an `@`
+/// (`s3:https://u:pre/secret@host/bucket`). Such an address is withheld
+/// from a report and not imported.
+fn restic_userinfo_is_ambiguous(url: &str) -> bool {
+    let Some((at, end, _)) = restic_url_authority(url) else {
+        return false;
+    };
+    url[end..].contains('@') && {
         let last_at = at + url[at..].rfind('@').unwrap_or_default();
-        if url[at..last_at].contains(':') {
-            return format!("{}(address withheld: it may hold a password)", &url[..at]);
-        }
+        url[at..last_at].contains(':')
+    }
+}
+
+/// `url` as a report shows it: without the password of a
+/// `scheme://user:password@host` form (a `rest:` server's, an `s3:`
+/// endpoint's) or of a backend written without `//`
+/// (`s3:user:password@host/bucket`), and without the query and fragment of a
+/// URL form, which may carry a token. The user stays, so the result still
+/// names the account. The backend and its scheme are read only at the start:
+/// a `://` inside a password is not one. When the user information cannot be
+/// told apart (an `@` after the first `/`, `?` or `#`, with a `:` before it,
+/// so a password may hold a raw `/` or an `@`), the address is withheld.
+fn restic_url_without_password(url: &str) -> String {
+    let Some((at, end, url_form)) = restic_url_authority(url) else {
+        return url.to_string();
+    };
+    if restic_userinfo_is_ambiguous(url) {
+        return format!("{}(address withheld: it may hold a password)", &url[..at]);
     }
     let tail = if url_form {
         url[end..].split(['?', '#']).next().unwrap_or_default()
@@ -464,6 +491,9 @@ fn skip_reason_for(url: &str) -> String {
     if url.strip_prefix("rclone:").is_some() {
         return "rclone: backend defined in rclone.conf, import via `aeroftp import rclone`"
             .to_string();
+    }
+    if url.starts_with("s3:") && restic_userinfo_is_ambiguous(url) {
+        return "s3: endpoint whose user name and password cannot be told apart from its path (an `@` after its first `/` with a `:` before it), so no part of it is imported; write the endpoint without a user name or password, which restic reads from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY".to_string();
     }
     if url.starts_with("s3:") {
         return "s3: endpoint restic cannot reach (no host, or a user name or password in an endpoint written without `https://`)".to_string();
@@ -858,6 +888,13 @@ fn restic_repo_for(p: &ResticExportServer, secret: &str) -> Result<ResticEnv, St
             if p.port > 65535 {
                 return Err("its port is past 65535, which ssh does not connect to; correct the profile and export again".into());
             }
+            // restic runs ssh, which reads the account's ssh config: the
+            // short form names no port, the URL form names the profile's.
+            crate::ssh_config_import::SshDestinations::load().reaches_the_profile(
+                &p.host,
+                (!p.username.is_empty()).then_some(p.username.as_str()),
+                (p.port != 0).then_some(p.port),
+            )?;
             let short_form = p.port == 0
                 && matches!(host, crate::bridge_shared::UrlAuthorityHost::Name(_))
                 && !p.username.contains(':')
@@ -1407,6 +1444,61 @@ mod tests {
     /// the URL form otherwise (a `:` in the user, two `@`, another port, an
     /// IPv6 address). A host that would name another server is refused. The
     /// URL form used to come back with its port read as part of the folder.
+    /// restic runs ssh, which reads the account's ssh config; AeroFTP
+    /// connects to the profile's host and port (22 for none) without it. A
+    /// `HostName` or a `Port` that sends ssh elsewhere is not exported, in
+    /// either form; a block that changes neither keeps the export.
+    #[test]
+    fn an_sftp_repository_ssh_sends_elsewhere_is_not_exported() {
+        let config = "Host nas.example\n  HostName other.example\n\nHost moved\n  Port 2222\n\nHost same\n  HostName same\n  Port 22\n  User backup\n\nHost hop\n  ProxyJump bastion.example\n";
+        let repo = |host: &str, port: u32| {
+            let p = ResticExportServer {
+                id: "s".into(),
+                name: "s".into(),
+                host: host.into(),
+                port,
+                username: "u".into(),
+                protocol: Some("sftp".into()),
+                options: None,
+                provider_id: None,
+                initial_path: Some("/srv/restic".into()),
+            };
+            restic_repo_for(&p, "").map(|(repo, _)| repo)
+        };
+        crate::ssh_config_import::test_ssh_config::with(config, || {
+            for (host, port, to) in [
+                ("nas.example", 22, "to other.example on port 22"),
+                ("nas.example", 0, "to other.example on port 22"),
+                ("moved", 0, "to moved on port 2222"),
+            ] {
+                let refused = repo(host, port);
+                assert!(
+                    refused
+                        .as_ref()
+                        .is_err_and(|e| e.starts_with("the account's ssh config sends ssh for")
+                            && e.contains(to)
+                            && e.contains("would open another server")),
+                    "{host}:{port}: {refused:?}"
+                );
+            }
+            assert!(repo("hop", 22).is_err());
+            for (host, port, written) in [
+                ("moved", 2222, "sftp://u@moved:2222//srv/restic"),
+                ("moved", 22, "sftp://u@moved:22//srv/restic"),
+                ("same", 0, "sftp:u@same:/srv/restic"),
+                ("plain.example", 0, "sftp:u@plain.example:/srv/restic"),
+                ("Plain.Example", 22, "sftp://u@Plain.Example:22//srv/restic"),
+                // ssh matches a `Host` pattern against the host as written
+                // (OpenSSH 10.2 `ssh -G NAS.example` skips `Host
+                // nas.example`) and connects to it lowercased.
+                ("NAS.example", 2222, "sftp://u@NAS.example:2222//srv/restic"),
+                ("[2001:db8::7]", 22, "sftp://u@[2001:db8::7]:22//srv/restic"),
+            ] {
+                assert_eq!(repo(host, port).as_deref(), Ok(written), "{host}:{port}");
+            }
+        });
+    }
+
     #[test]
     fn an_sftp_repository_names_the_server_the_profile_names() {
         let repo = |host: &str, port: u32, user: &str, folder: &str| {
@@ -1791,6 +1883,8 @@ mod tests {
             "sftp://u:synthpw77@nas.example.com:2222//srv/restic",
             "rest:https://u:synthpw77@restic.example.com/repo",
             "sftp://u:synthpw77@hop//srv/restic",
+            "sftp://u:synthpw77@nas.example.com:2222",
+            "sftp://u:synthpw77@nas.example.com",
         ] {
             let r = crate::ssh_config_import::test_ssh_config::with(
                 "Host hop\n  ProxyJump bastion.example\n",
@@ -1856,8 +1950,28 @@ mod tests {
             .starts_with("s3: endpoint restic cannot reach"));
         let all = serde_json::to_string(&r).unwrap();
         assert!(!all.contains("synthpw77"), "{all}");
+        // A password holding a `/`: split at that `/`, its tail would be
+        // the folder and the bucket. No part of it is imported.
+        for url in [
+            "s3:https://u:pre/synthpw77@storage.example/bucket",
+            "s3:u:pre/synthpw77@storage.example/bucket",
+            "s3:https://u:pre?synthpw77@storage.example/bucket",
+        ] {
+            let r = import_restic_repo_url(url, &env).unwrap();
+            assert!(r.servers.is_empty(), "{url}");
+            assert!(
+                r.skipped[0]
+                    .reason
+                    .starts_with("s3: endpoint whose user name and password cannot be told apart"),
+                "{url}: {}",
+                r.skipped[0].reason
+            );
+            let all = serde_json::to_string(&r).unwrap();
+            assert!(!all.contains("synthpw77"), "{all}");
+        }
         let r = import_restic_repo_url("s3:https://storage.example/bucket", &env).unwrap();
         assert_eq!(r.servers[0].host, "storage.example");
+        assert_eq!(r.servers[0].initial_path.as_deref(), Some("bucket"));
     }
 
     /// ssh matches its config's `Host` against the IPv6 literal as restic
