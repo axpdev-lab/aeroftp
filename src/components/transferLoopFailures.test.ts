@@ -7,7 +7,7 @@ import { transformWithOxc } from 'vite';
 import { splitForFileBatch } from '../utils/fileBatchRouting';
 import { usesProviderApi } from '../types';
 import { isCancelledTransferError } from '../utils/transferQueueJournal';
-import { redactCredentialParams } from '../utils/transferErrorClassifier';
+import { redactCredentialParams, sanitizeTransferErrorText } from '../utils/transferErrorClassifier';
 import app from '../App.tsx?raw';
 import appTransfersSrc from './TransferQueue.tsx?raw';
 import { DEFAULT_CONFIG, useCircuitBreaker } from '../hooks/useCircuitBreaker';
@@ -959,5 +959,15 @@ describe('bot review on #1643 last round: central redaction sinks', () => {
     // App's notify.error and notify.errorToastOnly sanitize the raw message once.
     const errOnly = app.match(/const message = rawMessage === undefined \? undefined : sanitizeTransferErrorText\(rawMessage\);/g) ?? [];
     expect(errOnly).toHaveLength(2);
+    // ...and the title too (a title can carry a raw error via t(key, { error: String(e) })).
+    const safeTitles = app.match(/const safeTitle = sanitizeTransferErrorText\(title\);/g) ?? [];
+    expect(safeTitles).toHaveLength(2);
+  });
+
+  it('a signed-URL secret in a notify title is sanitized (pure check of the central transform)', () => {
+    const title = sanitizeTransferErrorText(`Rename failed: https://cdn.example/f?x-signature=TITLESECRET&sig=T2`);
+    expect(title).not.toContain('TITLESECRET');
+    expect(title).not.toContain('T2');
+    expect(title).toContain('[redacted]');
   });
 });

@@ -548,23 +548,35 @@ describe('pre-review #1643: error without start, read-only marker, late-start ra
         }
     });
 
-    it('(s) the orphan queue/log path of a terminal error redacts credential params too', async () => {
-        const { entries, controls, transferQueue } = await mount('/', '/home/u');
-        // A child registered its own queue/log entries under the parent id.
+    it('(s) the orphan queue/log path of a terminal error redacts credential params too (2 tracked children, one consumed, one orphan)', async () => {
+        const { entries, transferQueue } = await mount('/', '/home/u');
+        // Two children registered their own queue/log entries under the parent id.
         await emit({ event_type: 'file_start', transfer_id: 't-orphan', filename: 'f.bin', path: '/p/f.bin', direction: 'upload' });
+        await emit({ event_type: 'file_start', transfer_id: 't-orphan', filename: 'g.bin', path: '/p/g.bin', direction: 'upload' });
+        // g.bin's log entry is the one the orphan-log cleanup must update.
+        const gId = entries.find(e => e.message.includes('/p/g.bin'))!.id;
         // The parent's terminal error carries a presigned URL.
         await emit({
             event_type: 'error', transfer_id: 't-orphan', filename: 'f.bin', path: '/p/f.bin', direction: 'upload',
             message: 'Upload failed: https://cdn.example/f.bin?X-Amz-Signature=ORPHANSECRET&sig=ZZZ9',
         });
+        // Every queue failure call is redacted (the matched row and the orphans).
         const failText = JSON.stringify(transferQueue.failTransfer.mock.calls);
+        expect(transferQueue.failTransfer.mock.calls.length).toBeGreaterThanOrEqual(2);
         expect(failText).not.toContain('ORPHANSECRET');
         expect(failText).not.toContain('ZZZ9');
         expect(failText).toContain('[redacted]');
+        // The orphan-log cleanup branch ran: g.bin's entry was updated with
+        // the sanitized message (f.bin's was consumed by the main path).
+        const gLine = entries.find(e => e.id === gId);
+        expect(gLine).toBeDefined();
+        expect(gLine!.status).toBe('error');
+        expect(gLine!.message).not.toContain('ORPHANSECRET');
+        expect(gLine!.message).not.toContain('ZZZ9');
+        expect(gLine!.message).toContain('[redacted]');
         const logText = entries.map(e => e.message).join('\n');
         expect(logText).not.toContain('ORPHANSECRET');
         expect(logText).not.toContain('ZZZ9');
-        expect(logText).toContain('[redacted]');
     });
 });
 

@@ -2719,20 +2719,24 @@ const App: React.FC = () => {
     error: (title: string, rawMessage?: string): string | null => {
       // A runner command's error ends with its classification tag, which the
       // user never sees (see `withoutErrorTag`).
-      // Central redaction for every notify.error: the Activity Log line, the
-      // toast and the debug panel all carry the sanitized text only.
+      // Central redaction for every notify.error: the title too can carry a
+      // raw error (e.g. t('toast.renameFailed', { error: String(e) })), so
+      // the Activity Log line, the toast and the debug panel all carry
+      // sanitized text only.
+      const safeTitle = sanitizeTransferErrorText(title);
       const message = rawMessage === undefined ? undefined : sanitizeTransferErrorText(rawMessage);
       // Activity log: short title only. Debug panel: full details via console.error
-      logActivity('INFO', message ? `${title}: ${message}` : title, 'error');
-      if (message) console.error(`[ERROR] ${title}: ${message}`);
-      return showToastNotifications ? toastError(title, message) : null;
+      logActivity('INFO', message ? `${safeTitle}: ${message}` : safeTitle, 'error');
+      if (message) console.error(`[ERROR] ${safeTitle}: ${message}`);
+      return showToastNotifications ? toastError(safeTitle, message) : null;
     },
     // Toast + Debug panel only, NO Activity Log line: for failures whose log
     // line was already written, so the log keeps exactly one entry per failure.
     errorToastOnly: (title: string, rawMessage?: string): string | null => {
+      const safeTitle = sanitizeTransferErrorText(title);
       const message = rawMessage === undefined ? undefined : sanitizeTransferErrorText(rawMessage);
-      if (message) console.error(`[ERROR] ${title}: ${message}`);
-      return showToastNotifications ? toastError(title, message) : null;
+      if (message) console.error(`[ERROR] ${safeTitle}: ${message}`);
+      return showToastNotifications ? toastError(safeTitle, message) : null;
     },
     info: (title: string, message?: string): string | null => {
       logActivity('INFO', message ? `${title}: ${message}` : title, 'success');

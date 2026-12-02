@@ -79,7 +79,7 @@ describe('classifyErrorFast: a file over the destination limit', () => {
 
 describe('redactCredentialParams / sanitizeTransferErrorText: presigned-URL secrets never reach the UI', () => {
     it.each([
-        'sig=', 'Signature=', 'X-Amz-Signature=', 'x-amz-signature=', 'X-Amz-Security-Token=',
+        'sig=', 'Signature=', 'X-Amz-Signature=', 'x-amz-signature=', 'x-signature=', 'X-Goog-Signature=', 'X-Amz-Security-Token=',
         'X-Amz-Credential=', 'X-Goog-Signature=', 'X-Goog-Credential=', 'AWSAccessKeyId=',
         'access_token=', 'token=', 'key=',
     ])('redacts the value of ?%s... (case-insensitive)', param => {

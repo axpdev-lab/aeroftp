@@ -41,7 +41,7 @@ type Translate = (key: string, opts?: Record<string, string | number>) => string
  * Log or a toast, so a signed URL inside a transport error cannot leak its
  * secret through either sink. Case-insensitive, anchored to `?`/`&` so a
  * param name inside a longer word never matches. */
-const CREDENTIAL_QUERY_PARAM = /([?&](?:sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential|awsaccesskeyid|access_token|token|key)=)[^&\s"']+/gi;
+const CREDENTIAL_QUERY_PARAM = /([?&](?:sig|(?:[a-z0-9-]*-)?signature|(?:[a-z0-9-]*-)?security-token|(?:[a-z0-9-]*-)?credential|awsaccesskeyid|access_token|token|key)=)[^&\s"']+/gi;
 
 /** Redact credential-valued query params (`sig=`, `X-Amz-Signature=`,
  * `access_token=`, ...) from an error text, keeping the param names. */
