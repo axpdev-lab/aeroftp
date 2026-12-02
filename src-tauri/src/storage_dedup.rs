@@ -43,6 +43,7 @@ pub enum ProtocolClass {
     WebDav,
     E2e,
     S3,
+    Swift,
     Azure,
     Ftp,
     Ftps,
@@ -58,6 +59,7 @@ impl ProtocolClass {
             ProtocolClass::WebDav => "WebDAV",
             ProtocolClass::E2e => "E2E",
             ProtocolClass::S3 => "S3",
+            ProtocolClass::Swift => "Swift",
             ProtocolClass::Azure => "Azure",
             ProtocolClass::Ftp => "FTP",
             ProtocolClass::Ftps => "FTPS",
@@ -79,6 +81,7 @@ pub fn classify(protocol: &str) -> ProtocolClass {
         // The same SSH server whichever of the two reaches it.
         "sftp" | "scp" => ProtocolClass::Sftp,
         "s3" => ProtocolClass::S3,
+        "swift" => ProtocolClass::Swift,
         "azure" => ProtocolClass::Azure,
         _ => ProtocolClass::Api,
     }
@@ -693,6 +696,15 @@ mod tests {
         assert!(!is_s3_preset(Some("amazon-s3")));
         assert!(!is_s3_preset(Some("custom-s3")));
         assert!(!is_s3_preset(None));
+    }
+
+    #[test]
+    fn classify_gives_swift_its_own_class() {
+        // Mirrors the frontend's getProtocolClass: the same saved profile must
+        // read "Swift" in the GUI badge and in `profiles --json`, not "API".
+        assert_eq!(classify("swift"), ProtocolClass::Swift);
+        assert_eq!(classify("swift").label(), "Swift");
+        assert_eq!(classify("s3"), ProtocolClass::S3);
     }
 
     #[test]
