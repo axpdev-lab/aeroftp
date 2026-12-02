@@ -25,6 +25,7 @@ import type { MtpDeviceInfo } from '../types/aerofile';
 import { deviceFingerprintFromMtpInfo, matchLiveDevice } from '../utils/mtpFingerprint';
 import { listMtpDevices } from '../utils/mtpListDevices';
 import { PROVIDER_LOGOS } from './ProviderLogos';
+import { hasPresetLogoRestriction, resolveProfileIconKey } from './profileIconKey';
 import { PasswordStrengthBar } from './vault/PasswordStrengthBar';
 import { PasswordMatchHint } from './common/PasswordMatchHint';
 import { useTranslation } from '../i18n';
@@ -1657,11 +1658,11 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     // True when this provider/protocol ships a built-in preset logo (Filen,
     // OneDrive, ...). The icon picker is shown for every Quick Connect page now,
     // but preset providers are restricted to the custom-icons library so they
-    // cannot be assigned a *different* provider's logo (#270).
-    const profileIconProviderKey = protocol === 'swift'
-        ? (isBlompAuthUrl(connectionParams.server) ? 'blomp' : 'swift')
-        : (selectedProviderId || protocol || '');
-    const hasProviderLogoForSave = !!PROVIDER_LOGOS[profileIconProviderKey];
+    // cannot be assigned a *different* provider's logo (#270). The protocol
+    // keys in PROVIDER_LOGOS (s3/webdav/swift) are display glyphs, not presets:
+    // generic profiles keep the Shipped catalog in the picker.
+    const profileIconProviderKey = resolveProfileIconKey(protocol, selectedProviderId, connectionParams.server);
+    const hasProviderLogoForSave = hasPresetLogoRestriction(protocol, selectedProviderId, connectionParams.server);
 
     const renderIconPicker = () => {
         const proto = connectionParams.protocol || 'ftp';
