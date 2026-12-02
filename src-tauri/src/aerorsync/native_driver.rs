@@ -11215,7 +11215,7 @@ mod tests {
 
             let d = make_driver(mock_transport());
             let batch = d
-                .delta_wire_to_engine_ops(&wire_ops, &compression)
+                .delta_wire_to_engine_ops(&wire_ops, &compression, &mut None)
                 .expect("batch conversion");
 
             let mut dec = DeltaReceiveDecoder::new(compression.clone());
@@ -11241,7 +11241,9 @@ mod tests {
             compressed_payload: vec![0x01],
         }];
         let d = make_driver(mock_transport());
-        assert!(d.delta_wire_to_engine_ops(&wire_ops, &unsupported).is_err());
+        assert!(d
+            .delta_wire_to_engine_ops(&wire_ops, &unsupported, &mut None)
+            .is_err());
         let mut dec = DeltaReceiveDecoder::new(unsupported);
         assert!(dec.push(wire_ops[0].clone()).is_err());
     }
