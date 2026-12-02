@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "{name} आयात करें",
             "exportAccountUnbound": "प्रोफ़ाइल सूची किसी खाते से बंधी नहीं है; कुछ भी निर्यात नहीं किया गया।",
             "exportAccountChanged": "सक्रिय खाता बदल गया; कुछ भी निर्यात नहीं किया गया।",
-            "exportAccountChangedDuringSave": "सहेजने का संवाद खुले रहते सक्रिय खाता बदल गया; कुछ भी निर्यात नहीं किया गया।"
+            "exportAccountChangedDuringSave": "सहेजने का संवाद खुले रहते सक्रिय खाता बदल गया; कुछ भी निर्यात नहीं किया गया।",
+            "autostartStoreDesc": "Microsoft Store संस्करण में स्वतः प्रारंभ का प्रबंधन पैकेज करता है (StartupTask)।",
+            "autostartStoreDisabledByUser": "Windows में AeroFTP के लिए स्वतः प्रारंभ बंद है। इसे Task Manager > स्टार्टअप ऐप्स में चालू करें, फिर सेटिंग्स दोबारा खोलें।",
+            "autostartStoreDisabledByPolicy": "स्वतः प्रारंभ को डिवाइस नीति (समूह नीति) द्वारा अवरुद्ध किया गया है। अपने व्यवस्थापक से संपर्क करें।",
+            "fileAssociationIntegrationStore": "फ़ाइल प्रकार Microsoft Store पैकेज द्वारा पंजीकृत किए जाते हैं; डिफ़ॉल्ट को Windows Settings > डिफ़ॉल्ट ऐप्स में बदलें।"
         },
         "devtools": {
             "title": "AeroTools",
@@ -4546,7 +4550,9 @@
                 "knownHostsExists": "मौजूद है (~/.ssh/known_hosts)",
                 "snapPackage": "Snap पैकेज",
                 "tauriRuntime": "Tauri रनटाइम",
-                "browser": "ब्राउज़र"
+                "browser": "ब्राउज़र",
+                "installFormat": "स्थापना",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "सभी स्तर",

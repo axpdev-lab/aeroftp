@@ -1930,7 +1930,11 @@
             "templateSelectProfile": "Importa {name}",
             "exportAccountUnbound": "L'elenco dei profili non è associato a un account; non è stato esportato nulla.",
             "exportAccountChanged": "L'account attivo è cambiato; non è stato esportato nulla.",
-            "exportAccountChangedDuringSave": "L'account attivo è cambiato mentre la finestra di salvataggio era aperta; non è stato esportato nulla."
+            "exportAccountChangedDuringSave": "L'account attivo è cambiato mentre la finestra di salvataggio era aperta; non è stato esportato nulla.",
+            "autostartStoreDesc": "Nella build di Microsoft Store, l'avvio è gestito dal pacchetto (StartupTask).",
+            "autostartStoreDisabledByUser": "L'avvio è disattivato per AeroFTP in Windows. Attivalo in Task Manager > App di avvio, poi riapri Impostazioni.",
+            "autostartStoreDisabledByPolicy": "L'avvio è bloccato da un criterio del dispositivo (criteri di gruppo). Contatta l'amministratore.",
+            "fileAssociationIntegrationStore": "I tipi di file sono registrati dal pacchetto Microsoft Store; modifica i predefiniti in Windows Settings > App predefinite."
         },
         "appearance": {
             "patternCross": "Croce",
@@ -4995,7 +4999,9 @@
                 "knownHostsExists": "Presente (~/.ssh/known_hosts)",
                 "snapPackage": "Pacchetto Snap",
                 "tauriRuntime": "Runtime Tauri",
-                "browser": "Browser"
+                "browser": "Browser",
+                "installFormat": "Installazione",
+                "installStore": "Microsoft Store"
             },
             "bundle": {
                 "title": "Esporta bundle diagnostico (ZIP)"

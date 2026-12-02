@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "{name} 가져오기",
             "exportAccountUnbound": "프로필 목록이 계정에 연결되어 있지 않아 아무것도 내보내지 않았습니다.",
             "exportAccountChanged": "활성 계정이 변경되어 아무것도 내보내지 않았습니다.",
-            "exportAccountChangedDuringSave": "저장 대화 상자가 열려 있는 동안 활성 계정이 변경되어 아무것도 내보내지 않았습니다."
+            "exportAccountChangedDuringSave": "저장 대화 상자가 열려 있는 동안 활성 계정이 변경되어 아무것도 내보내지 않았습니다.",
+            "autostartStoreDesc": "Microsoft Store 버전에서는 시작을 패키지(StartupTask)가 관리합니다.",
+            "autostartStoreDisabledByUser": "Windows에서 AeroFTP 시작이 꺼져 있습니다. Task Manager > 시작 앱에서 켠 후 설정을 다시 여세요.",
+            "autostartStoreDisabledByPolicy": "장치 정책(그룹 정책)으로 인해 시작이 차단되었습니다. 관리자에게 문의하세요.",
+            "fileAssociationIntegrationStore": "파일 형식은 Microsoft Store 패키지에 의해 등록됩니다. Windows Settings > 기본 앱에서 기본값을 변경하세요."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4546,7 +4550,9 @@
                 "knownHostsExists": "존재함 (~/.ssh/known_hosts)",
                 "snapPackage": "Snap 패키지",
                 "tauriRuntime": "Tauri 런타임",
-                "browser": "브라우저"
+                "browser": "브라우저",
+                "installFormat": "설치",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "모든 수준",

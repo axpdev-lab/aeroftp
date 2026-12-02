@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "Importēt {name}",
             "exportAccountUnbound": "Profila saraksts nav saistīts ar kontu; nekas netika eksportēts.",
             "exportAccountChanged": "Aktīvais konts tika mainīts; nekas netika eksportēts.",
-            "exportAccountChangedDuringSave": "Aktīvais konts tika mainīts, kamēr saglabāšanas dialoglodziņš bija atvērts; nekas netika eksportēts."
+            "exportAccountChangedDuringSave": "Aktīvais konts tika mainīts, kamēr saglabāšanas dialoglodziņš bija atvērts; nekas netika eksportēts.",
+            "autostartStoreDesc": "Microsoft Store versijā palaišanu pārvalda pakotne (StartupTask).",
+            "autostartStoreDisabledByUser": "AeroFTP palaišana Windows ir izslēgta. Iespējojiet to Task Manager > Startēšanas lietotnes, pēc tam vēlreiz atveriet Iestatījumi.",
+            "autostartStoreDisabledByPolicy": "Palaišana ir bloķēta ar ierīces politiku (grupas politiku). Sazinieties ar administratoru.",
+            "fileAssociationIntegrationStore": "Failu tipus reģistrē Microsoft Store pakotne; mainiet noklusējumus: Windows Settings > Noklusējuma lietotnes."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4546,7 +4550,9 @@
                 "knownHostsExists": "Pastāv (~/.ssh/known_hosts)",
                 "snapPackage": "Snap pakotne",
                 "tauriRuntime": "Tauri izpildes vide",
-                "browser": "Pārlūkprogramma"
+                "browser": "Pārlūkprogramma",
+                "installFormat": "Instalēšana",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Visi līmeņi",

@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "Importera {name}",
             "exportAccountUnbound": "Profilistan är inte knuten till ett konto; ingenting exporterades.",
             "exportAccountChanged": "Det aktiva kontot ändrades; ingenting exporterades.",
-            "exportAccountChangedDuringSave": "Det aktiva kontot ändrades medan spara-dialogen var öppen; ingenting exporterades."
+            "exportAccountChangedDuringSave": "Det aktiva kontot ändrades medan spara-dialogen var öppen; ingenting exporterades.",
+            "autostartStoreDesc": "I Microsoft Store-versionen hanteras start av paketet (StartupTask).",
+            "autostartStoreDisabledByUser": "Start är inaktiverat för AeroFTP i Windows. Aktivera det i Task Manager > Startappar och öppna sedan Inställningar igen.",
+            "autostartStoreDisabledByPolicy": "Start blockeras av en enhetsprincip (grupprincip). Kontakta administratören.",
+            "fileAssociationIntegrationStore": "Filtyper registreras av Microsoft Store-paketet; ändra standardvärden i Windows Settings > Standardappar."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4546,7 +4550,9 @@
                 "knownHostsExists": "Finns (~/.ssh/known_hosts)",
                 "snapPackage": "Snap-paket",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Webbläsare"
+                "browser": "Webbläsare",
+                "installFormat": "Installation",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Alla nivåer",

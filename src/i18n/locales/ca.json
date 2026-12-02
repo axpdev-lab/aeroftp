@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "Importa {name}",
             "exportAccountUnbound": "La llista de perfils no està vinculada a cap compte; no s'ha exportat res.",
             "exportAccountChanged": "El compte actiu ha canviat; no s'ha exportat res.",
-            "exportAccountChangedDuringSave": "El compte actiu ha canviat mentre el diàleg de desament estava obert; no s'ha exportat res."
+            "exportAccountChangedDuringSave": "El compte actiu ha canviat mentre el diàleg de desament estava obert; no s'ha exportat res.",
+            "autostartStoreDesc": "A la versió de Microsoft Store, l'inici automàtic el gestiona el paquet (StartupTask).",
+            "autostartStoreDisabledByUser": "L'inici automàtic està desactivat per a AeroFTP a Windows. Activeu-lo a Task Manager > Aplicacions d'inici i després torneu a obrir Configuració.",
+            "autostartStoreDisabledByPolicy": "L'inici automàtic està bloquejat per una política del dispositiu (política de grup). Contacteu amb l'administrador.",
+            "fileAssociationIntegrationStore": "Els tipus de fitxers estan registrats pel paquet de Microsoft Store; canvieu els predeterminats a Windows Settings > Aplicacions predeterminades."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4546,7 +4550,9 @@
                 "knownHostsExists": "Existeix (~/.ssh/known_hosts)",
                 "snapPackage": "Paquet Snap",
                 "tauriRuntime": "Entorn d'execució Tauri",
-                "browser": "Navegador"
+                "browser": "Navegador",
+                "installFormat": "Instal·lació",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Tots els nivells",

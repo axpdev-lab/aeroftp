@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "Εισαγωγή {name}",
             "exportAccountUnbound": "Η λίστα προφίλ δεν είναι συνδεδεμένη με λογαριασμό· τίποτα δεν εξήχθη.",
             "exportAccountChanged": "Ο ενεργός λογαριασμός άλλαξε· τίποτα δεν εξήχθη.",
-            "exportAccountChangedDuringSave": "Ο ενεργός λογαριασμός άλλαξε ενώ ήταν ανοιχτό το παράθυρο αποθήκευσης· τίποτα δεν εξήχθη."
+            "exportAccountChangedDuringSave": "Ο ενεργός λογαριασμός άλλαξε ενώ ήταν ανοιχτό το παράθυρο αποθήκευσης· τίποτα δεν εξήχθη.",
+            "autostartStoreDesc": "Στην έκδοση του Microsoft Store, η εκκίνηση διαχειρίζεται από το πακέτο (StartupTask).",
+            "autostartStoreDisabledByUser": "Η εκκίνηση είναι απενεργοποιημένη για το AeroFTP στα Windows. Ενεργοποιήστε την στο Task Manager > Εφαρμογές εκκίνησης και έπειτα ανοίξτε ξανά τις Ρυθμίσεις.",
+            "autostartStoreDisabledByPolicy": "Η εκκίνηση έχει αποκλειστεί από μια πολιτική συσκευής (πολιτική ομάδας). Επικοινωνήστε με το διαχειριστή σας.",
+            "fileAssociationIntegrationStore": "Οι τύποι αρχείων καταχωρούνται από το πακέτο του Microsoft Store· αλλάξτε τις προεπιλογές στο Windows Settings > Προεπιλεγμένες εφαρμογές."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4546,7 +4550,9 @@
                 "knownHostsExists": "Υπάρχει (~/.ssh/known_hosts)",
                 "snapPackage": "Πακέτο Snap",
                 "tauriRuntime": "Χρόνος Εκτέλεσης Tauri",
-                "browser": "Πρόγραμμα Περιήγησης"
+                "browser": "Πρόγραμμα Περιήγησης",
+                "installFormat": "Εγκατάσταση",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Όλα τα Επίπεδα",

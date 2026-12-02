@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "Import {name}",
             "exportAccountUnbound": "Senarai profil tidak terikat pada akaun; tiada apa yang dieksport.",
             "exportAccountChanged": "Akaun aktif berubah; tiada apa yang dieksport.",
-            "exportAccountChangedDuringSave": "Akaun aktif berubah semasa dialog penyimpanan dibuka; tiada apa yang dieksport."
+            "exportAccountChangedDuringSave": "Akaun aktif berubah semasa dialog penyimpanan dibuka; tiada apa yang dieksport.",
+            "autostartStoreDesc": "Dalam binaan Microsoft Store, permulaan diurus oleh pakej (StartupTask).",
+            "autostartStoreDisabledByUser": "Permulaan dimatikan untuk AeroFTP dalam Windows. Dayakan dalam Task Manager > Aplikasi permulaan, kemudian buka semula Tetapan.",
+            "autostartStoreDisabledByPolicy": "Permulaan disekat oleh dasar peranti (dasar grup). Hubungi pentadbir anda.",
+            "fileAssociationIntegrationStore": "Jenis fail didaftarkan oleh pakej Microsoft Store; tukar lalai dalam Windows Settings > Aplikasi lalai."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4546,7 +4550,9 @@
                 "knownHostsExists": "Wujud (~/.ssh/known_hosts)",
                 "snapPackage": "Pakej Snap",
                 "tauriRuntime": "Runtime Tauri",
-                "browser": "Pelayar"
+                "browser": "Pelayar",
+                "installFormat": "Pemasangan",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Semua Tahap",

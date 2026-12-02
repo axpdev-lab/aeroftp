@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "នាំចូល {name}",
             "exportAccountUnbound": "បញ្ជីប្រវត្តិរូបមិនទាក់ទងនឹងគណនីទេ; គ្មានអ្វីត្រូវបាននាំចេញទេ។",
             "exportAccountChanged": "គណនីសកម្មបានផ្លាស់ប្តូរ; គ្មានអ្វីត្រូវបាននាំចេញទេ។",
-            "exportAccountChangedDuringSave": "គណនីសកម្មបានផ្លាស់ប្តូរខណៈដែលប្រអប់រក្សាទុកកំពុងបើក; គ្មានអ្វីត្រូវបាននាំចេញទេ។"
+            "exportAccountChangedDuringSave": "គណនីសកម្មបានផ្លាស់ប្តូរខណៈដែលប្រអប់រក្សាទុកកំពុងបើក; គ្មានអ្វីត្រូវបាននាំចេញទេ។",
+            "autostartStoreDesc": "នៅក្នុងកំណែ Microsoft Store ការចាប់ផ្តើមត្រូវបានគ្រប់គ្រងដោយកញ្ចប់ (StartupTask)។",
+            "autostartStoreDisabledByUser": "ការចាប់ផ្តើមត្រូវបានបិទសម្រាប់ AeroFTP នៅក្នុង Windows។ បើកវានៅក្នុង Task Manager > កម្មវិធីចាប់ផ្តើម បន្ទាប់មកបើកការកំណត់ម្តងទៀត។",
+            "autostartStoreDisabledByPolicy": "ការចាប់ផ្តើមត្រូវបានទប់ស្កាត់ដោយគោលការណ៍ឧបករណ៍ (គោលការណ៍ក្រុម)។ ទាក់ទងអ្នកគ្រប់គ្រងរបស់អ្នក។",
+            "fileAssociationIntegrationStore": "ប្រភេទឯកសារត្រូវបានចុះបញ្ជីដោយកញ្ចប់ Microsoft Store; ប្តូរលំនាំដើមនៅក្នុង Windows Settings > កម្មវិធីលំនាំដើម។"
         },
         "devtools": {
             "title": "AeroTools",
@@ -4546,7 +4550,9 @@
                 "knownHostsExists": "មាន",
                 "snapPackage": "កញ្ចប់ Snap",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "កម្មវិធីរុករក"
+                "browser": "កម្មវិធីរុករក",
+                "installFormat": "ការដំឡើង",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "កម្រិតទាំងអស់",

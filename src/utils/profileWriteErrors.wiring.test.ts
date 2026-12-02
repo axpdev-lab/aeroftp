@@ -17,6 +17,7 @@ import { connectionProfileDefaults } from '../providers/connectionManifest';
 import { getProviderById } from '../providers';
 import { storedPresetForSave } from './protocolSwitch';
 import { canonicalOptionsForEdit } from './profileSecurity';
+import { isKnownStartupTaskState, isMsixInstall, startupTaskEnabled, startupTaskHintKey } from './storeAutostart';
 import type { ServerProfile } from '../types';
 
 // Run the production closures, with their captured IPC and React state cells
@@ -103,6 +104,8 @@ function settingsSaveFixture(launchOnStartup: boolean, autostartAtOpen: boolean 
         oauthSettings: Object.fromEntries(['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'zohoworkdrive', 'yandexdisk'].map(p => [p, {}])),
         localStorage: { removeItem: vi.fn() }, enableAutostart: vi.fn(), disableAutostart: vi.fn(), isAutostartEnabled: vi.fn(),
         setSettings: vi.fn(), setHasChanges: vi.fn(), setSaveState: vi.fn(), onClose: vi.fn(), setTimeout: vi.fn(),
+        installFormat: null, setAutostartHintKey: vi.fn(), isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey,
+        storeStartupTaskState: vi.fn(async () => null), storeStartupTaskSet: vi.fn(async () => 'disabled'),
     });
     return f;
 }
@@ -209,6 +212,8 @@ describe('saved profile write rejection in production handlers', () => {
             oauthSettings: Object.fromEntries(['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'zohoworkdrive', 'yandexdisk'].map(p => [p, {}])),
             localStorage: { removeItem: vi.fn() }, enableAutostart: vi.fn(), disableAutostart: vi.fn(),
             setSettings: vi.fn(), setHasChanges: vi.fn(), setSaveState: vi.fn(), onClose: vi.fn(), setTimeout: vi.fn(),
+            installFormat: null, setAutostartHintKey: vi.fn(), isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey,
+            storeStartupTaskState: vi.fn(async () => null), storeStartupTaskSet: vi.fn(async () => 'disabled'),
         });
         const fn = await execute(settingsSource, ['handleSave'], f.context);
         await fn.handleSave();
@@ -262,6 +267,67 @@ describe('saved profile write rejection in production handlers', () => {
         expect(f.context.disableAutostart).not.toHaveBeenCalled();
     });
 
+    it('MSIX Settings save reports a failed StartupTask write as an error and keeps the panel open', async () => {
+        const f = settingsSaveFixture(true, false, false);
+        f.context.installFormat = 'msix';
+        f.context.storeStartupTaskSet = vi.fn(async () => { throw new Error('winrt unavailable'); });
+        f.context.storeStartupTaskState = vi.fn(async () => null);
+        const fn = await execute(settingsSource, ['handleSave'], f.context);
+        await fn.handleSave();
+        expect(f.context.storeStartupTaskSet).toHaveBeenCalledWith(true);
+        // Existing error feedback path, not a "saved" state, no auto-close.
+        expect(f.events.some(e => e.type === 'aeroftp-toast' && e.detail?.type === 'error')).toBe(true);
+        expect(f.context.setSaveState).not.toHaveBeenCalledWith('saved');
+        expect(f.context.setSaveState).toHaveBeenLastCalledWith('idle');
+        expect(f.context.setTimeout).not.toHaveBeenCalled();
+        expect(f.context.onClose).not.toHaveBeenCalled();
+        // The other preferences were still persisted before the toggle.
+        expect(f.context.updateAppSettings).toHaveBeenCalled();
+        // An unreadable re-read must not become a "disabled" default.
+        expect(f.context.autostartAtOpen.current).toBeNull();
+    });
+
+    it('MSIX Settings save treats an OS refusal as a failed choice, not a successful toggle', async () => {
+        const f = settingsSaveFixture(true, false, false);
+        f.context.installFormat = 'msix';
+        f.context.storeStartupTaskSet = vi.fn(async () => 'disabledByUser');
+        const fn = await execute(settingsSource, ['handleSave'], f.context);
+        await fn.handleSave();
+        expect(f.events.some(e => e.type === 'aeroftp-toast' && e.detail?.type === 'error')).toBe(true);
+        expect(f.context.setSaveState).not.toHaveBeenCalledWith('saved');
+        expect(f.context.setTimeout).not.toHaveBeenCalled();
+        expect(f.context.onClose).not.toHaveBeenCalled();
+        // The checkbox shows the real OS state, not the requested one.
+        expect(f.context.setSettings).toHaveBeenCalledWith(expect.any(Function));
+    });
+
+    it('MSIX Settings save uses the generic Store description when a refusal has no specific hint', async () => {
+        // Disabling while a policy keeps the task on: enabledByPolicy, no hint key.
+        const f = settingsSaveFixture(false, true, false);
+        f.context.installFormat = 'msix';
+        f.context.storeStartupTaskSet = vi.fn(async () => 'enabledByPolicy');
+        const fn = await execute(settingsSource, ['handleSave'], f.context);
+        await fn.handleSave();
+        const toast = f.events.find(e => e.type === 'aeroftp-toast' && e.detail?.type === 'error');
+        expect(toast).toBeTruthy();
+        expect(toast!.detail.title).toBe('toast.saveFailed');
+        expect(toast!.detail.message).toBe('settings.autostartStoreDesc');
+        expect(f.context.setSaveState).not.toHaveBeenCalledWith('saved');
+        expect(f.context.setTimeout).not.toHaveBeenCalled();
+    });
+
+    it('MSIX Settings save treats an out-of-range StartupTask state as unavailable, not disabled', async () => {
+        const f = settingsSaveFixture(true, false, false);
+        f.context.installFormat = 'msix';
+        f.context.storeStartupTaskSet = vi.fn(async () => 'unknown');
+        f.context.storeStartupTaskState = vi.fn(async () => null);
+        const fn = await execute(settingsSource, ['handleSave'], f.context);
+        await fn.handleSave();
+        expect(f.events.some(e => e.type === 'aeroftp-toast' && e.detail?.type === 'error')).toBe(true);
+        expect(f.context.setSaveState).not.toHaveBeenCalledWith('saved');
+        expect(f.context.autostartAtOpen.current).toBeNull();
+    });
+
     it('saved-settings load keeps an OS autostart value that resolved first', async () => {
         const marker = settingsSource.indexOf('    // Load settings on open');
         const start = settingsSource.indexOf('    useEffect(() => {', marker);
@@ -305,6 +371,8 @@ describe('saved profile write rejection in production handlers', () => {
         const setSettings = vi.fn();
         const pending = snippet(settingsSource.slice(start, end), {
             portableMode: false, autostartEditRevision, autostartAtOpen, isAutostartEnabled, setSettings,
+            installFormat: null, setAutostartHintKey: vi.fn(), isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey,
+            storeStartupTaskState: vi.fn(async () => null),
         });
         await vi.waitFor(() => expect(isAutostartEnabled).toHaveBeenCalledOnce());
         autostartEditRevision.current++;

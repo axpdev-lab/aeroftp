@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "Inportatu {name}",
             "exportAccountUnbound": "Profilen zerrenda ez dago kontu bati lotuta; ezer ez da esportatu.",
             "exportAccountChanged": "Kontu aktiboa aldatu da; ezer ez da esportatu.",
-            "exportAccountChangedDuringSave": "Kontu aktiboa aldatu da gorde elkarrizketa irekitakoan; ezer ez da esportatu."
+            "exportAccountChangedDuringSave": "Kontu aktiboa aldatu da gorde elkarrizketa irekitakoan; ezer ez da esportatu.",
+            "autostartStoreDesc": "Microsoft Store bertsioan, saioa hastean abiaraztea paketeak kudeatzen du (StartupTask).",
+            "autostartStoreDisabledByUser": "AeroFTP-ren abiaraztea desaktibatuta dago Windows-en. Aktibatu Task Manager > Abioko aplikazioak atalean, eta ireki berriro Ezarpenak.",
+            "autostartStoreDisabledByPolicy": "Abiaraztea gailuaren gidalerro batek blokeatu du (talde-gidalerroa). Jarri harremanetan administratzailearekin.",
+            "fileAssociationIntegrationStore": "Fitxategi motak Microsoft Store paketeak erregistratzen ditu; aldatu lehenetsiak Windows Settings > Aplikazio lehenetsiak atalean."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4546,7 +4550,9 @@
                 "knownHostsExists": "Existitzen da (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Paketea",
                 "tauriRuntime": "Tauri Exekuzio-ingurunea",
-                "browser": "Nabigatzailea"
+                "browser": "Nabigatzailea",
+                "installFormat": "Instalazioa",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Maila Guztiak",

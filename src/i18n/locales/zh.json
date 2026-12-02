@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "导入 {name}",
             "exportAccountUnbound": "配置文件列表未绑定到账户；未导出任何内容。",
             "exportAccountChanged": "活动账户已更改；未导出任何内容。",
-            "exportAccountChangedDuringSave": "自打开保存对话框以来，活动账户已更改；未导出任何内容。"
+            "exportAccountChangedDuringSave": "自打开保存对话框以来，活动账户已更改；未导出任何内容。",
+            "autostartStoreDesc": "在 Microsoft Store 版本中，启动由包 (StartupTask) 管理。",
+            "autostartStoreDisabledByUser": "Windows 中已关闭 AeroFTP 的启动。请在 Task Manager > 启动应用 中启用，然后重新打开设置。",
+            "autostartStoreDisabledByPolicy": "启动已被设备策略（组策略）阻止。请联系您的管理员。",
+            "fileAssociationIntegrationStore": "文件类型由 Microsoft Store 包注册；请在 Windows Settings > 默认应用 中更改默认设置。"
         },
         "devtools": {
             "title": "AeroTools",
@@ -4546,7 +4550,9 @@
                 "knownHostsExists": "存在 (~/.ssh/known_hosts)",
                 "snapPackage": "Snap 包",
                 "tauriRuntime": "Tauri 运行时",
-                "browser": "浏览器"
+                "browser": "浏览器",
+                "installFormat": "安装",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "所有级别",

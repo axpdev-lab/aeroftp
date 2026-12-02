@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "Flytja inn {name}",
             "exportAccountUnbound": "Prófillistinn er ekki tengdur við reikning; ekkert var flutt út.",
             "exportAccountChanged": "Virkalegur reikningur breyttist; ekkert var flutt út.",
-            "exportAccountChangedDuringSave": "Virkalegur reikningur breyttist á meðan vista glugginn var opinn; ekkert var flutt út."
+            "exportAccountChangedDuringSave": "Virkalegur reikningur breyttist á meðan vista glugginn var opinn; ekkert var flutt út.",
+            "autostartStoreDesc": "Í Microsoft Store-útgáfunni stjórnar pakkinn ræsingu við innskráningu (StartupTask).",
+            "autostartStoreDisabledByUser": "Slökkt er á ræsingu AeroFTP í Windows. Kveiktu á henni í Task Manager > Ræsingarforrit og opnaðu síðan Stillingar aftur.",
+            "autostartStoreDisabledByPolicy": "Ræsing er læst af tækjastefnu (hópstefnu). Hafðu samband við kerfisstjórann þinn.",
+            "fileAssociationIntegrationStore": "Skráargerðir eru skráðar af Microsoft Store-pakkanum; breyttu sjálfgefnum stillingum í Windows Settings > Sjálfgefin forrit."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4546,7 +4550,9 @@
                 "knownHostsExists": "Til staðar (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Pakki",
                 "tauriRuntime": "Tauri Keyrslutími",
-                "browser": "Vafri"
+                "browser": "Vafri",
+                "installFormat": "Uppsetning",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Öll Stig",

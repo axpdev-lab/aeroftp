@@ -138,6 +138,13 @@ pub fn status() -> Result<WindowsIntegrationStatus, String> {
 }
 
 fn read_status() -> Result<WindowsIntegrationStatus, String> {
+    // MSIX: the manifest registers every association; report that instead of
+    // probing the uninstall registry / HKCU (the package folder is read-only).
+    if let Some(status) =
+        crate::file_associations::packaged_windows_status(crate::windows_packaging::is_packaged())
+    {
+        return Ok(status);
+    }
     if !crate::portable::is_confirmed_installed() {
         return Ok(WindowsIntegrationStatus {
             owned_formats: false,
@@ -367,6 +374,11 @@ pub fn apply(choices: Choices) -> Result<WindowsIntegrationStatus, String> {
     let _guard = OPERATION_LOCK
         .lock()
         .map_err(|_| "Windows integration lock is poisoned")?;
+    if let Some(refusal) =
+        crate::file_associations::packaged_apply_refusal(crate::windows_packaging::is_packaged())
+    {
+        return Err(refusal);
+    }
     if !crate::portable::is_confirmed_installed() {
         return Err("Install AeroFTP before changing Windows integration".into());
     }
@@ -497,6 +509,11 @@ fn apply_nsis(journal: &mut Journal, choices: Choices, dir: &str, exe: &str) -> 
 }
 
 pub fn cleanup_history(choices: Choices) -> Result<(), String> {
+    // MSIX: associations live in the manifest and vanish with the package; there
+    // is no HKCU history to clean, so the uninstall hook becomes a no-op.
+    if crate::windows_packaging::is_packaged() {
+        return Ok(());
+    }
     let catalog = catalog()?;
     let mut journal = Journal::new();
     let result = (|| {

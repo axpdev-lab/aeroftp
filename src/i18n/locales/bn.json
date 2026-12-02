@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "{name} আমদানি করুন",
             "exportAccountUnbound": "প্রোফাইল তালিকাটি কোনো অ্যাকাউন্টের সাথে যুক্ত নয়; কিছুই রপ্তানি করা হয়নি।",
             "exportAccountChanged": "সক্রিয় অ্যাকাউন্ট বদলে গেছে; কিছুই রপ্তানি করা হয়নি।",
-            "exportAccountChangedDuringSave": "সেভ ডায়ালগ খোলা থাকাকালীন সক্রিয় অ্যাকাউন্ট বদলে গেছে; কিছুই রপ্তানি করা হয়নি।"
+            "exportAccountChangedDuringSave": "সেভ ডায়ালগ খোলা থাকাকালীন সক্রিয় অ্যাকাউন্ট বদলে গেছে; কিছুই রপ্তানি করা হয়নি।",
+            "autostartStoreDesc": "Microsoft Store সংস্করণে স্বয়ংক্রিয়ভাবে চালু হওয়ার বিষয়টি প্যাকেজ নিয়ন্ত্রণ করে (StartupTask)।",
+            "autostartStoreDisabledByUser": "Windows-এ AeroFTP-এর স্বয়ংক্রিয়ভাবে চালু হওয়া বন্ধ করা আছে। Task Manager > স্টার্টআপ অ্যাপ থেকে এটি চালু করুন, তারপর সেটিংস আবার খুলুন।",
+            "autostartStoreDisabledByPolicy": "ডিভাইস নীতি (গোষ্ঠী নীতি) স্বয়ংক্রিয়ভাবে চালু হওয়া অবরুদ্ধ করেছে। আপনার প্রশাসকের সাথে যোগাযোগ করুন।",
+            "fileAssociationIntegrationStore": "ফাইলের ধরনগুলি Microsoft Store প্যাকেজ নিবন্ধন করে; পূর্বনির্ধারিত অ্যাপ পরিবর্তন করতে Windows Settings > পূর্বনির্ধারিত অ্যাপ-এ যান।"
         },
         "devtools": {
             "title": "AeroTools",
@@ -4546,7 +4550,9 @@
                 "knownHostsExists": "বিদ্যমান (~/.ssh/known_hosts)",
                 "snapPackage": "Snap প্যাকেজ",
                 "tauriRuntime": "Tauri রানটাইম",
-                "browser": "ব্রাউজার"
+                "browser": "ব্রাউজার",
+                "installFormat": "স্থাপন",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "সব লেভেল",

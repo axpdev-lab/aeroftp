@@ -1442,7 +1442,11 @@
             "templateSelectProfile": "Імпортувати {name}",
             "exportAccountUnbound": "Список профілів не пов'язаний з обліковим записом; нічого не було експортовано.",
             "exportAccountChanged": "Активний обліковий запис змінився; нічого не було експортовано.",
-            "exportAccountChangedDuringSave": "Активний обліковий запис змінився з моменту відкриття діалогу збереження; нічого не було експортовано."
+            "exportAccountChangedDuringSave": "Активний обліковий запис змінився з моменту відкриття діалогу збереження; нічого не було експортовано.",
+            "autostartStoreDesc": "У версії з Microsoft Store автозапуск керується пакетом (StartupTask).",
+            "autostartStoreDisabledByUser": "Автозапуск AeroFTP у Windows вимкнено. Увімкніть його в Task Manager > Автозавантаження, потім знову відкрийте Налаштування.",
+            "autostartStoreDisabledByPolicy": "Автозапуск заблоковано політикою пристрою (груповою політикою). Зверніться до адміністратора.",
+            "fileAssociationIntegrationStore": "Типи файлів реєструються пакетом Microsoft Store; змініть типові параметри в Windows Settings > Програми за замовчуванням."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4546,7 +4550,9 @@
                 "knownHostsExists": "Існує (~/.ssh/known_hosts)",
                 "snapPackage": "Пакет Snap",
                 "tauriRuntime": "Середовище Tauri",
-                "browser": "Браузер"
+                "browser": "Браузер",
+                "installFormat": "Встановлення",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Усі рівні",
