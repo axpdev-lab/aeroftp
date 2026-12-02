@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (c) 2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 //
 // Dedicated packaging check for scripts/build-msix.ps1 (NOT part of
 // test:unit): it executes the Invoke-Magick helper extracted from the build
@@ -27,9 +27,12 @@ if (!match) {
 const helper = match[0];
 
 // node exits with the given code, on every OS vitest/pwsh run on.
+// The path is single-quoted in the pwsh command, so apostrophes in it
+// (e.g. C:\Users\O'Brien\node.exe) must be doubled.
+const exe = process.execPath.replace(/'/g, "''");
 const run = (code) =>
   execFileSync('pwsh', ['-NoProfile', '-Command',
-    `${helper}; Invoke-Magick '${process.execPath}' @('-e', 'process.exit(${code})')`],
+    `${helper}; Invoke-Magick '${exe}' @('-e', 'process.exit(${code})')`],
     { stdio: 'pipe' });
 
 let ok = true;
