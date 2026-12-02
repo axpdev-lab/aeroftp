@@ -142,15 +142,16 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
   <tr>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/aws-s3"><img src="public/icons/providers/grid/coritan.png" width="36" alt="Coritan" /></a><br><sub>Coritan</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/minio"><img src="public/icons/providers/grid/minio.png" width="36" alt="MinIO" /></a><br><sub>MinIO</sub></td>
+    <td align="center" width="80"><a href="https://docs.aeroftp.app/protocols/swift"><img src="public/icons/providers/grid/openstack-swift.svg" width="36" alt="OpenStack Swift" /></a><br><sub>OpenStack Swift</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/yandex-object-storage"><img src="public/icons/providers/grid/yandexcloud.png" width="36" alt="Yandex Object Storage" /></a><br><sub>Yandex Object Storage</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/s3drive"><img src="public/icons/providers/grid/s3drive.png" width="36" alt="S3Drive" /></a><br><sub>S3Drive</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/quotaless"><img src="public/icons/providers/grid/quotaless.png" width="36" alt="Quotaless" /></a><br><sub>Quotaless</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/ibm-cloud-object-storage" title="IBM Cloud Object Storage"><img src="public/icons/providers/grid/ibm-cloud.png" width="36" alt="IBM COS" /></a><br><sub>IBM COS</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/nextcloud"><img src="public/icons/providers/grid/nextcloud.png" width="36" alt="Nextcloud" /></a><br><sub>Nextcloud</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/felicloud"><img src="public/icons/providers/grid/felicloud.png" width="36" alt="Felicloud" /></a><br><sub>Felicloud</sub></td>
-    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/tabdigital"><img src="public/icons/providers/grid/tabdigital.png" width="36" alt="TAB.DIGITAL" /></a><br><sub>TAB.DIGITAL</sub></td>
   </tr>
   <tr>
+    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/tabdigital"><img src="public/icons/providers/grid/tabdigital.png" width="36" alt="TAB.DIGITAL" /></a><br><sub>TAB.DIGITAL</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/cloudme"><img src="public/icons/providers/grid/cloudme.png" width="36" alt="CloudMe" /></a><br><sub>CloudMe</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/puter"><img src="public/icons/providers/grid/puter.png" width="36" alt="Puter" /></a><br><sub>Puter</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/infinicloud"><img src="public/icons/providers/grid/infiniCloud.png" width="36" alt="InfiniCloud" /></a><br><sub>InfiniCloud</sub></td>
@@ -159,9 +160,9 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/drivehq"><img src="public/icons/providers/grid/drivehq.png" width="36" alt="DriveHQ" /></a><br><sub>DriveHQ</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/mailru-cloud"><img src="public/icons/providers/grid/mailru-cloud.png" width="36" alt="Mail.ru Cloud" /></a><br><sub>Mail.ru Cloud</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/lifetimecloud"><img src="public/icons/providers/grid/lifetimecloud.png" width="36" alt="LifetimeCloud" /></a><br><sub>LifetimeCloud</sub></td>
-    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/hetzner-storage-box"><img src="public/icons/providers/grid/hetzner.png" width="36" alt="Hetzner Storage Box" /></a><br><sub>Hetzner Storage Box</sub></td>
   </tr>
   <tr>
+    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/hetzner-storage-box"><img src="public/icons/providers/grid/hetzner.png" width="36" alt="Hetzner Storage Box" /></a><br><sub>Hetzner Storage Box</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/github"><img src="public/icons/providers/grid/github.png" width="36" alt="GitHub" /></a><br><sub>GitHub</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/gitlab"><img src="public/icons/providers/grid/gitlab.png" width="36" alt="GitLab" /></a><br><sub>GitLab</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/sourceforge"><img src="public/icons/providers/grid/sourceforge.png" width="36" alt="SourceForge" /></a><br><sub>SourceForge</sub></td>
@@ -238,6 +239,7 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
 | Neon Object Storage | US | 5 GB (per project) | S3 |
 | Nextcloud | - | self-hosted | WebDAV |
 | OpenDrive | US | 5 GB | API, WebDAV |
+| OpenStack Swift | - | self-hosted, Keystone v2/TempAuth | Swift |
 | Oracle Cloud | US | 20 GB (always-free, card req.) | S3* |
 | pCloud Drive | CH | 10 GB | OAuth, WebDAV* |
 | PixelUnion | EU | 16 GB (managed Immich) | API |
@@ -258,7 +260,7 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
 | Yandex Object Storage | RU | 1 GB (always-free, card req.) | S3* |
 | Zoho WorkDrive | IN | 5 GB | OAuth |
 
-<sub>62 providers, 76 connection methods. `*` marks a paid / credit-card-gated plan. HQ is the ISO 3166-1 alpha-2 of the company HQ (EU = pan-European). Free-tier sizes are approximate: verify with the provider.</sub>
+<sub>63 providers, 77 connection methods. `*` marks a paid / credit-card-gated plan. HQ is the ISO 3166-1 alpha-2 of the company HQ (EU = pan-European). Free-tier sizes are approximate: verify with the provider.</sub>
 
 <!-- END PROVIDERS-TABLE -->
 
@@ -610,11 +612,11 @@ See [SECURITY.md](SECURITY.md) for the security policy and architecture summary,
 AeroFTP runs its own vulnerability audit pipeline that does not depend on any vendor SaaS. The pipeline aggregates three independent advisory databases (RustSec, npm registry, Google OSV) and cross-references findings against a documented suppression list with written rationales for every accepted advisory.
 
 ```bash
-npm run security:report        # generate HTML report
+npm run security:report        # generate HTML + Markdown reports
 npm run security:report -- --json    # machine-readable output
 ```
 
-Output is published in [`docs/security/security-report-latest.html`](docs/security/security-report-latest.html). The script and suppression list ([`src-tauri/.cargo/audit.toml`](src-tauri/.cargo/audit.toml)) are in the repository. `npm run security:report` regenerates that HTML report on a developer machine. It is not a GitHub Actions step. The Checks workflow runs `cargo audit --deny warnings`. On a pull request that whole step is non-blocking. A push to `main` and the Monday run fail the job.
+Output is published in [`docs/security/security-report-latest.md`](docs/security/security-report-latest.md) (rendered by GitHub; the HTML twin [`security-report-latest.html`](docs/security/security-report-latest.html) stays for local browser viewing). The script and suppression list ([`src-tauri/.cargo/audit.toml`](src-tauri/.cargo/audit.toml)) are in the repository. `npm run security:report` regenerates those reports on a developer machine. It is not a GitHub Actions step. The Checks workflow runs `cargo audit --deny warnings`. On a pull request that whole step is non-blocking. A push to `main` and the Monday run fail the job.
 
 | Month | Version | Open | Suppressed (justified) | Notes |
 |---|---|---|---|---|
@@ -622,14 +624,15 @@ Output is published in [`docs/security/security-report-latest.html`](docs/securi
 | Jun 2026 | v4.0.5 | **0** | 23 | russh 0.61.2 cleared GHSA-wwx6-x28x-8259 (HIGH) + GHSA-hpv4-5h6f-wqr3 (MEDIUM) + SFTP parsing advisories; 2 suppressions removed |
 | Jun 2026 | v4.0.7 | **0** | 28 | Full self-hosted run (`cargo audit` + `npm audit` + `osv-scanner` 2.4.0): 0 open, 28 advisories suppressed per `audit.toml`; dual blind AeroVault audit remediation shipped (grade A) |
 | Nov 2026 | v4.2.6 (`main` at `9fe735ab8` plus this audit's changes) | **0** | 25 | Full self-hosted run (`cargo audit` 0.22.2 + `npm audit` + `osv-scanner` 2.4.0). The one open finding on `main` at `ccf3f4be9`, tokio RUSTSEC-2026-0386 in the test-only fake portal lockfile, was cleared by moving it to tokio 1.54.1; the scanned tree includes that change. 16 ignores that no longer matched any advisory were removed from `audit.toml`, which now lists 17 IDs. From this run a suppressed finding is one package version and one advisory, counted once across lockfiles; earlier rows counted one per lockfile record |
+| Nov 2026 | v4.2.8+ (`main` at `5baea18e` plus the RUSTSEC-2026-0592 fix in peer-l0) | **0** | 35 | Full self-hosted run (`cargo-audit` 0.22.2 + `npm audit` 11.19.0 + `osv-scanner` 2.3.8): 0 open, 35 advisories suppressed per `audit.toml`. `url` 2.5.8 -> 2.5.9 in `src-tauri/peer-l0/Cargo.lock` cleared RUSTSEC-2026-0592; `cargo audit` is clean on all three lockfiles. The report is now also emitted as GitHub-rendered Markdown (`security-report-latest.md`) |
 
-The rows above are dated runs. The newest one is a scan of `main` at `9fe735ab8` (after 4.2.6) with this audit's lockfile and `audit.toml` changes applied, not of a later revision. Release preparation must use current audit results. Past Aikido Security reports remain linked in the Security Posture table below for archive.
+The rows above are dated runs. The newest one is a scan of `main` at `5baea18e` (after 4.2.6) with the peer-l0 lockfile fix applied, not of a later revision. Release preparation must use current audit results. Past Aikido Security reports remain linked in the Security Posture table below for archive.
 
 ### Security Posture
 
 | Area | Details |
 |---|---|
-| **Self-Hosted Audit** | `cargo audit` + `npm audit` + `osv-scanner` aggregator with documented suppression list - dated results in the [checked-in report](docs/security/security-report-latest.html); rerun for the release revision |
+| **Self-Hosted Audit** | `cargo audit` + `npm audit` + `osv-scanner` aggregator with documented suppression list - dated results in the [checked-in report](docs/security/security-report-latest.md) ([HTML](docs/security/security-report-latest.html)); rerun for the release revision |
 | **OpenSSF Best Practices** | [100% passing](https://www.bestpractices.dev/projects/11994) - all 67 criteria met |
 | **Aikido Security** | Past audits archived - **Top 5% benchmark**, 0 open issues during trial period (Feb-May 2026) |
 | **Socket.dev** | Supply chain SCA monitoring on every push - dependency risk scoring, typosquatting detection |
@@ -795,6 +798,12 @@ Download from [GitHub Releases](https://github.com/axpdev-lab/aeroftp/releases/l
 - **.deb** - Ubuntu, Debian, Linux Mint, Pop!_OS
 - **.rpm** - Fedora, openSUSE, RHEL
 - **.AppImage** - Portable, runs on any distro ([AppImageHub](https://appimage.github.io/AeroFTP/))
+
+The `.rpm` is signed with the project's OpenPGP key from v4.2.9 on (fingerprint `E6F7 42AC 0AD0 3434 DF72  FEAD 1D4F 4488 022D 7D42`). Import the key once before the first install: Fedora 45 and later refuse a package they cannot verify.
+```bash
+sudo rpm --import https://raw.githubusercontent.com/axpdev-lab/aeroftp/main/src-tauri/resources/RPM-GPG-KEY-aeroftp.asc
+```
+Updates installed from inside the app import the key shipped in the package on their own.
 
 ### Windows
 

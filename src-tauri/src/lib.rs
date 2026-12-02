@@ -106,6 +106,7 @@ pub mod aws_credentials_import;
 pub mod bridge_commands;
 #[cfg(test)]
 mod bridge_export_endpoint_tests;
+pub(crate) mod bridge_import_scan;
 pub mod bridge_shared;
 mod chat_history;
 pub mod cloud_config;
@@ -177,6 +178,7 @@ pub mod peer;
 pub mod peer_commands;
 pub mod peer_identity;
 pub mod portable;
+pub mod windows_packaging;
 
 /// Every command that saves a remote folder the user wrote refuses a `..`
 /// under the login folder before it writes: the settings, the pair list and
@@ -3340,7 +3342,128 @@ fn current_appimage() -> Option<PathBuf> {
     )
 }
 
-/// Detect how the app was installed (deb, appimage, snap, flatpak, rpm, exe, dmg)
+/// The distribution families whose native package format is rpm, as
+/// `/etc/os-release` names them in `ID` or `ID_LIKE`: Fedora, RHEL and their
+/// rebuilds (`ID_LIKE="rhel centos fedora"`), openSUSE and SLES
+/// (`ID_LIKE="opensuse suse"`), Mageia and PCLinuxOS (`mandriva`), openEuler.
+const RPM_OS_RELEASE_FAMILIES: &[&str] = &[
+    "fedora",
+    "rhel",
+    "centos",
+    "suse",
+    "opensuse",
+    "sles",
+    "mageia",
+    "mandriva",
+    "openeuler",
+];
+
+/// True when `/etc/os-release` places this system in an rpm family, by its
+/// `ID` or any word of its `ID_LIKE`. Values may be quoted; the comparison
+/// ignores case (openEuler writes `ID=openEuler`).
+fn os_release_is_rpm_family(os_release: &str) -> bool {
+    os_release
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            matches!(key.trim(), "ID" | "ID_LIKE").then_some(value)
+        })
+        .flat_map(|value| {
+            value
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>()
+        })
+        .any(|word| RPM_OS_RELEASE_FAMILIES.contains(&word.as_str()))
+}
+
+/// The package format of a Linux install that is not a Snap, a Flatpak or an
+/// AppImage, so the updater fetches the artifact the system can install.
+///
+/// The package manager that owns this executable answers first: rpm, then
+/// dpkg. That is how the app was installed, whatever the distribution. When
+/// neither owns it (a build run from a checkout, an executable replaced on
+/// disk by an update while it runs) the distribution decides: the Red Hat
+/// and Fedora release files or an rpm family in `/etc/os-release` mean rpm,
+/// a pacman system means `pacman` (notify-only, see
+/// [`update_download_supported`]), and anything else keeps the `deb` default.
+///
+/// Before #1632 only the two release files counted, so openSUSE, which ships
+/// neither, was offered the `.deb`.
+///
+/// Every probe is a parameter so the branches are unit-testable without the
+/// real package managers or filesystem.
+fn linux_package_format(
+    owned_by_rpm: impl FnOnce() -> bool,
+    owned_by_dpkg: impl FnOnce() -> bool,
+    path_exists: impl Fn(&str) -> bool,
+    os_release: Option<&str>,
+) -> &'static str {
+    if owned_by_rpm() {
+        return "rpm";
+    }
+    if owned_by_dpkg() {
+        return "deb";
+    }
+    if path_exists("/etc/redhat-release")
+        || path_exists("/etc/fedora-release")
+        || os_release.is_some_and(os_release_is_rpm_family)
+    {
+        return "rpm";
+    }
+    // Arch and its derivatives (Manjaro, EndeavourOS, Artix). The AUR package
+    // is installed by pacman, which the in-app updater cannot drive. Report a
+    // format that `update_download_supported` excludes so the updater degrades
+    // to notify-only, exactly as it already does for Snap and Flatpak.
+    if is_pacman_system(&path_exists) {
+        return "pacman";
+    }
+    "deb"
+}
+
+/// The files whose owning package tells how this executable was installed:
+/// the executable itself and, beside it, the dispatcher.
+///
+/// The GUI runs as `/usr/lib/aeroftp/aeroftp.bin`. The .deb lists that file,
+/// but in the .rpm the GUI payload is `/usr/bin/aeroftp` and the postinstall
+/// moves it to `aeroftp.bin`, a path rpm does not know. Both packages list
+/// `/usr/lib/aeroftp/aeroftp-dispatch`, so that file answers for either.
+///
+/// The kernel appends ` (deleted)` to `/proc/self/exe` once an update has
+/// replaced the file on disk; the suffix is dropped so the query names the
+/// installed path.
+fn current_package_paths() -> Vec<std::ffi::OsString> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let exe = match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(stripped) => PathBuf::from(stripped),
+        None => exe,
+    };
+    let dispatcher = exe.with_file_name("aeroftp-dispatch");
+    let mut paths = vec![exe.into_os_string()];
+    if dispatcher.is_file() {
+        paths.push(dispatcher.into_os_string());
+    }
+    paths
+}
+
+/// True when `program` runs and exits 0. A program that is not installed is
+/// `false`, as is any failure to spawn it.
+fn command_succeeds(program: &str, args: &[&std::ffi::OsStr]) -> bool {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Detect how the app was installed (deb, appimage, snap, flatpak, rpm, exe, msi,
+/// portable, msix, dmg)
 fn detect_install_format() -> String {
     let os = std::env::consts::OS;
 
@@ -3357,22 +3480,22 @@ fn detect_install_format() -> String {
             if current_appimage().is_some() {
                 return "appimage".to_string();
             }
-            // Check for RPM-based distros (Fedora, CentOS, RHEL)
-            if std::path::Path::new("/etc/redhat-release").exists()
-                || std::path::Path::new("/etc/fedora-release").exists()
-            {
-                return "rpm".to_string();
-            }
-            // Check for Arch and its derivatives (Manjaro, EndeavourOS, Artix).
-            // The AUR package is installed by pacman, and the in-app updater can
-            // only install a .deb through pkexec. Report a format that
-            // `update_download_supported` excludes so the updater degrades to
-            // notify-only, exactly as it already does for Snap and Flatpak.
-            if is_pacman_system(|path| std::path::Path::new(path).exists()) {
-                return "pacman".to_string();
-            }
-            // Default to DEB for Debian/Ubuntu based
-            "deb".to_string()
+            let paths = current_package_paths();
+            linux_package_format(
+                || {
+                    paths.iter().any(|path| {
+                        command_succeeds("rpm", &["-qf".as_ref(), "--quiet".as_ref(), path])
+                    })
+                },
+                || {
+                    paths
+                        .iter()
+                        .any(|path| command_succeeds("dpkg-query", &["-S".as_ref(), path]))
+                },
+                |path| std::path::Path::new(path).exists(),
+                std::fs::read_to_string("/etc/os-release").ok().as_deref(),
+            )
+            .to_string()
         }
         "windows" => portable::detect_windows_install_format(),
         "macos" => "dmg".to_string(),
@@ -3518,7 +3641,11 @@ async fn resolve_hostname(hostname: String, port: u16) -> Result<String, String>
 #[tauri::command]
 async fn check_update(app: tauri::AppHandle) -> Result<UpdateInfo, String> {
     let current_version = app.package_info().version.to_string();
-    let install_format = detect_install_format();
+    // Off the async runtime: on Linux the format comes from asking rpm and
+    // dpkg who owns this executable.
+    let install_format = tokio::task::spawn_blocking(detect_install_format)
+        .await
+        .map_err(|error| format!("Install format detection failed: {error}"))?;
 
     info!(
         "Checking for updates... Current: v{}, Format: {}",
@@ -3605,6 +3732,27 @@ async fn check_update(app: tauri::AppHandle) -> Result<UpdateInfo, String> {
 #[tauri::command]
 fn log_update_detection(version: String) {
     info!("New version detected: v{}", version);
+}
+
+/// The .deb and .rpm updates run the helper as root through pkexec, which is
+/// its own package on openSUSE and on Debian and Ubuntu since 0.105-33, and
+/// a minimal install can lack it. Both packages recommend it (#1632). Without
+/// it the launch failed with a bare "No such file or directory"; say what is
+/// missing and where the verified package is, before anything is staged.
+fn require_pkexec(downloaded_path: &str) -> Result<(), String> {
+    require_pkexec_with(local_bridge::which_on_path, downloaded_path)
+}
+
+/// [`require_pkexec`] with the PATH lookup passed in, so a test can take
+/// pkexec away without touching the process environment.
+fn require_pkexec_with(found: impl Fn(&str) -> bool, downloaded_path: &str) -> Result<(), String> {
+    if found("pkexec") {
+        return Ok(());
+    }
+    Err(format!(
+        "pkexec is not installed, so AeroFTP cannot ask for permission to install the update. \
+         Install pkexec with your package manager, or install {downloaded_path} with it directly."
+    ))
 }
 
 /// A8-03: Validate that update file path is in Downloads, temp directory, or
@@ -4136,6 +4284,7 @@ async fn install_deb_update(
     if !helper.exists() {
         return Err("Secure update helper not found; aborting privileged install".to_string());
     }
+    require_pkexec(&downloaded_path)?;
 
     // Fail closed AND derive the helper's hash from the verified artifact: only
     // install bytes this process downloaded and Sigstore-verified, and pass the
@@ -4184,6 +4333,7 @@ async fn install_rpm_update(
     if !helper.exists() {
         return Err("Secure update helper not found; aborting privileged install".to_string());
     }
+    require_pkexec(&downloaded_path)?;
 
     // Fail closed AND derive the helper's hash from the verified artifact: only
     // install bytes this process downloaded and Sigstore-verified, and pass the
@@ -24281,6 +24431,23 @@ pub fn fill_oauth_app(
     client_id: Option<&str>,
     client_secret: Option<&str>,
 ) -> Result<bool, String> {
+    fill_oauth_app_recorded(store, provider, client_id, client_secret, |_, _, _| Ok(()))
+}
+
+/// [`fill_oauth_app`] that hands `record` each slot it fills, by key and
+/// value, before it writes any: a bridge scan keeps them in its ledger
+/// ([`bridge_import_scan`]), so a scan never confirmed takes them back. It
+/// hands it too, with `fills` false, each slot that already holds a value
+/// the config carries or, when it carries neither app field, the stored
+/// app it relies on: another scan may have filled it and not settled
+/// ([`bridge_import_scan::Scan::share_app`]). A record refused writes nothing.
+pub(crate) fn fill_oauth_app_recorded(
+    store: &credential_store::CredentialStore,
+    provider: &str,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+    record: impl Fn(&str, &str, bool) -> Result<(), String>,
+) -> Result<bool, String> {
     let conn = user_partitions::open_or_init_cli()?;
     let _lock = user_partitions::ProfileListLock::acquire(&conn)?;
     let (stored_id, stored_secret) = stored_oauth_app(store, provider)?;
@@ -24294,12 +24461,39 @@ pub fn fill_oauth_app(
             stored_secret.as_deref(),
             client_id.filter(|id| !id.is_empty()),
         );
+    let (client_id_given, client_secret_given) = (client_id, client_secret);
     let [client_id, client_secret] = oauth_app_gaps(
         stored_id.as_deref(),
         stored_secret.as_deref(),
         client_id,
         client_secret,
     );
+    let [given_id, given_secret] =
+        [client_id_given, client_secret_given].map(|value| value.filter(|value| !value.is_empty()));
+    // An app is one unit: a config that names a slot of the stored app by
+    // its value relies on every slot the app holds, the ones whose value it
+    // does not carry included. A share of the id alone would let the scan
+    // that filled the secret take it back and leave an id with no secret.
+    let omits_app = given_id.is_none() && given_secret.is_none();
+    let relies_on_app = !other_app
+        && (omits_app
+            || [
+                (given_id, stored_id.as_deref()),
+                (given_secret, stored_secret.as_deref()),
+            ]
+            .iter()
+            .any(|(given, stored)| given.is_some() && given == stored));
+    for (name, fills, stored) in [
+        ("client_id", client_id, stored_id.as_deref()),
+        ("client_secret", client_secret, stored_secret.as_deref()),
+    ] {
+        let key = format!("oauth_{provider}_{name}");
+        if let Some(value) = fills {
+            record(&key, value, true)?;
+        } else if let Some(value) = stored.filter(|_| relies_on_app) {
+            record(&key, value, false)?;
+        }
+    }
     write_oauth_app(
         &VaultOnlySlots { store },
         provider,
@@ -24473,63 +24667,202 @@ async fn delete_credential_for_active_account(
     .map_err(|e| format!("Failed to delete credential: {}", e))
 }
 
+/// What a profile purge did: the keys it removed, the keys it found and could
+/// not remove (they stay under the deleted profile's id, and the window says
+/// so), and the account whose next unlock ends the profile's native Proton
+/// session, when the account was locked and could not read it (`None`
+/// otherwise, the usual case).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PurgedProfileSecrets {
+    removed: Vec<String>,
+    failed: Vec<String>,
+    proton_session_ends_at_unlock_of: Option<String>,
+}
+
 /// Remove EVERY vault secret scoped to a saved profile id, so deleting a profile
 /// leaves nothing behind (the user action is complete, no residue). Enumerates
 /// the keys from [`per_profile_vault_keys`] (the single source of truth shared
-/// with export and duplicate). Best-effort per key: a key absent for this
-/// profile kind is a no-op, never an error. Returns the keys that were actually
-/// present and removed. `protocol` lets the OAuth-token key be derived.
+/// with export and duplicate). Every key is tried: a key absent for this
+/// profile kind is a no-op, never an error. Reports the keys removed and those
+/// left behind ([`purge_profile_secret_keys`]). `protocol` lets the
+/// OAuth-token key be derived. `expected_user_id` is the account whose list
+/// the profile was removed from: its secrets are the ones purged, whichever
+/// account is active by then.
 #[tauri::command]
 async fn purge_profile_secrets(
     profile_id: String,
     protocol: Option<String>,
-) -> Result<Vec<String>, String> {
+    expected_user_id: Option<i64>,
+) -> Result<PurgedProfileSecrets, String> {
     let store = credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "STORE_NOT_READY".to_string())?;
-    let user_id = user_partitions::cli_get_active_user(&store)?.map(|user| user.id);
-    // A native Proton Drive session is ended on Proton before its key goes,
-    // so a deleted profile leaves no live session behind.
-    #[cfg(feature = "proton-native")]
-    providers::proton_native::vault::end_session(
-        providers::proton_native::vault::SessionOwner::for_user(user_id),
-        Some(&profile_id),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(purge_profile_secret_keys(
-        &profile_id,
-        protocol.as_deref(),
-        |key| store.get(key).map(|v| !v.is_empty()).unwrap_or(false),
-        |key| {
-            match user_id {
-                Some(user) => user_partitions::delete_credential_for_user_dual(&store, user, key),
-                // No account: the delete reads the account active when it
-                // runs, and finds none unless one was activated meanwhile.
-                None => user_partitions::delete_credential_dual_as(&store, None, key),
-            }
-            .is_ok()
-        },
-        |key| {
-            if let Some(user) = user_id {
-                user_partitions::unmirror_credential_for_user_best_effort_any(user, key);
-            }
-        },
-    ))
+    let user_id = purge_account(&store, expected_user_id)?;
+    purge_profile_secrets_for(&store, user_id, &profile_id, protocol.as_deref()).await
 }
 
-fn purge_profile_secret_keys<Exists, Delete, Unmirror>(
+/// The account a profile purge works on: the one the caller removed the
+/// profile from when it names one (an account deleted since is an error, and
+/// nothing is purged), else the active account. An account switch between
+/// the list write and the purge never sends the purge to the other account.
+fn purge_account(
+    store: &credential_store::CredentialStore,
+    expected_user_id: Option<i64>,
+) -> Result<Option<i64>, String> {
+    match expected_user_id {
+        Some(user) => {
+            if user_partitions::cli_list_users(store)?
+                .iter()
+                .any(|account| account.id == user)
+            {
+                Ok(Some(user))
+            } else {
+                Err(format!(
+                    "The account {user} the profile was removed from no longer exists; no secret was removed"
+                ))
+            }
+        }
+        None => {
+            let users = user_partitions::cli_list_users(store)?;
+            if users.is_empty() {
+                Ok(None)
+            } else {
+                Err(
+                    "The profile list named no account, and an account exists now; no secret was removed"
+                        .to_string(),
+                )
+            }
+        }
+    }
+}
+
+/// The body of [`purge_profile_secrets`] for an explicit store and account.
+async fn purge_profile_secrets_for(
+    store: &credential_store::CredentialStore,
+    user_id: Option<i64>,
+    profile_id: &str,
+    protocol: Option<&str>,
+) -> Result<PurgedProfileSecrets, String> {
+    // A session that cannot be told or ended is reported left behind, and
+    // the profile's other secrets are purged all the same: the profile is
+    // already gone from the list.
+    #[cfg(feature = "proton-native")]
+    let (proton_session_ends_at_unlock_of, session_left) =
+        match end_purged_proton_session(store, user_id, profile_id).await {
+            Ok(account) => (account, None),
+            Err(error) => {
+                log::warn!("Profile purge: the Proton session was not ended: {error}");
+                (None, Some(format!("proton_native_session_{profile_id}")))
+            }
+        };
+    #[cfg(not(feature = "proton-native"))]
+    let (proton_session_ends_at_unlock_of, session_left) = (None, None::<String>);
+    let (removed, mut failed) = purge_profile_secret_keys(
+        profile_id,
+        protocol,
+        // Where the account reads it: another account's token is its row
+        // alone, which a locked account holds too.
+        |key| match user_id {
+            Some(user) => user_partitions::holds_credential(store, user, key),
+            None => match store.get(key) {
+                Ok(value) => Ok(!value.is_empty()),
+                Err(credential_store::CredentialError::NotFound(_)) => Ok(false),
+                Err(error) => Err(error.to_string()),
+            },
+        },
+        // Both halves, checked: a partition row left behind is read first,
+        // so a delete that leaves one is a failure.
+        |key| match user_id {
+            Some(user) => user_partitions::delete_credential_for_user_dual(store, user, key),
+            // No account: the delete reads the account active when it
+            // runs, and finds none unless one was activated meanwhile.
+            None => user_partitions::delete_credential_dual_as(store, None, key),
+        },
+    );
+    failed.extend(session_left);
+    if !failed.is_empty() {
+        log::warn!(
+            "Profile purge: {} secret(s) could not be removed",
+            failed.len()
+        );
+    }
+    Ok(PurgedProfileSecrets {
+        removed,
+        failed,
+        proton_session_ends_at_unlock_of,
+    })
+}
+
+/// Ends on Proton the native session of the profile a purge removes, before
+/// its key goes, so a deleted profile leaves no live session behind. Only a
+/// profile with a saved session, seen by its key and nothing decrypted,
+/// reaches Proton. A locked account cannot read its session to end it, and
+/// an unlocked one whose sign-out on Proton did not end it (failed, or a
+/// session another account may hold) cannot drop it: the row stays as it
+/// is, marked, and the account's next unlock ends it; the account's name is
+/// returned for the window to say so. With no account there is no unlock to
+/// leave it to: the session stays and the purge reports it left behind.
+#[cfg(feature = "proton-native")]
+async fn end_purged_proton_session(
+    store: &credential_store::CredentialStore,
+    user_id: Option<i64>,
+    profile_id: &str,
+) -> Result<Option<String>, String> {
+    use providers::proton_native::vault;
+    #[cfg(test)]
+    if profile_secret_purge_tests::SESSION_PROBE_REFUSED.with(std::cell::Cell::get) {
+        return Err("the session probe was refused (test)".to_string());
+    }
+    if !vault::holds_saved_session(store, vault::SessionOwner::for_user(user_id), profile_id)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(None);
+    }
+    let defer = |user: i64| -> Result<Option<String>, String> {
+        user_partitions::defer_proton_revoke(store, user, profile_id)?;
+        let name = user_partitions::cli_list_users(store)?
+            .into_iter()
+            .find(|account| account.id == user)
+            .map_or_else(|| user.to_string(), |account| account.name);
+        Ok(Some(name))
+    };
+    if let Some(user) = user_id {
+        if user_partitions::partition_locked(store, user)? {
+            return defer(user);
+        }
+    }
+    let outcome = vault::end_session_reporting(vault::SessionOwner::for_user(user_id), profile_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    match (outcome.may_still_be_live(), user_id) {
+        (None, _) => Ok(None),
+        (Some(_), Some(user)) => defer(user),
+        (Some(why), None) => Err(format!(
+            "the Proton session was not ended on Proton, so it stays: {why}"
+        )),
+    }
+}
+
+/// The keys of `profile_id` a purge removed, and those it left behind: every
+/// key is tried either way. `exists` says whether a key was there, as its
+/// account reads it; `delete` removes every copy of it, and fails when one is
+/// left. A key found and not removed is left behind. So is one whose
+/// presence could not be read and whose delete failed: it may still be there,
+/// and the window says so. One whose presence could not be read and whose
+/// delete succeeded is removed: nothing of it is left either way. A failed
+/// delete of a key that was not there leaves nothing behind.
+pub fn purge_profile_secret_keys<Exists, Delete>(
     profile_id: &str,
     protocol: Option<&str>,
     mut exists: Exists,
     mut delete: Delete,
-    mut unmirror: Unmirror,
-) -> Vec<String>
+) -> (Vec<String>, Vec<String>)
 where
-    Exists: FnMut(&str) -> bool,
-    Delete: FnMut(&str) -> bool,
-    Unmirror: FnMut(&str),
+    Exists: FnMut(&str) -> Result<bool, String>,
+    Delete: FnMut(&str) -> Result<(), String>,
 {
     let mut removed = Vec::new();
+    let mut failed = Vec::new();
     for key in per_profile_vault_keys_for_delete(profile_id, protocol) {
         // The caller has already removed this entry under its session lease.
         // Never perform an unleased second delete of a concurrent new sign-in.
@@ -24537,17 +24870,20 @@ where
         if key == format!("proton_native_session_{profile_id}") {
             continue;
         }
-        // Only report keys that existed; delete is idempotent and a missing key
-        // is expected for most profile kinds.
         let existed = exists(&key);
-        if delete(&key) {
-            unmirror(&key);
-            if existed {
-                removed.push(key);
+        if let Err(error) = &existed {
+            log::warn!("Profile purge: whether {key} is saved could not be read: {error}");
+        }
+        match (existed, delete(&key)) {
+            (Ok(false), _) => {}
+            (_, Ok(())) => removed.push(key),
+            (_, Err(error)) => {
+                log::warn!("Profile purge: {key} was not removed: {error}");
+                failed.push(key);
             }
         }
     }
-    removed
+    (removed, failed)
 }
 
 /// Copy EVERY vault secret scoped to `source_id` onto `target_id`, so
@@ -24642,6 +24978,7 @@ mod copy_profile_secrets_for_tests {
         prev_data_root: Option<std::path::PathBuf>,
         prev_xdg: Option<std::ffi::OsString>,
         store: CredentialStore,
+        owner: i64,
         other: i64,
         _guard: std::sync::MutexGuard<'static, ()>,
         // Declared last so it is released after the vault is locked again.
@@ -24676,6 +25013,7 @@ mod copy_profile_secrets_for_tests {
                 prev_data_root,
                 prev_xdg,
                 store,
+                owner: owner.id,
                 other,
                 _guard: guard,
                 _partitions: partitions,
@@ -24714,6 +25052,78 @@ mod copy_profile_secrets_for_tests {
             )
             .unwrap(),
             None
+        );
+    }
+
+    /// Without the native provider build the shared-import restore applies
+    /// the same ownership rule: a carried Proton session another account may
+    /// hold is withheld and the profile is reported, not restored; a session
+    /// nobody holds is restored.
+    #[cfg(not(feature = "proton-native"))]
+    #[test]
+    fn an_import_without_the_native_build_withholds_a_held_session() {
+        let env = Accounts::new();
+        let held = r#"{"uid":"held-uid","access_token":"a","refresh_token":"r"}"#;
+        let free = r#"{"uid":"free-uid","access_token":"a","refresh_token":"r"}"#;
+        user_partitions::store_credential_for_user(
+            &env.store,
+            env.owner,
+            "proton_native_session_held",
+            "proton_native_session",
+            held,
+        )
+        .unwrap();
+        let server = |id: &str| profile_export::ServerProfileExport {
+            id: id.into(),
+            name: id.into(),
+            protocol: Some("proton".into()),
+            ..Default::default()
+        };
+        let secrets = std::collections::HashMap::from([
+            (
+                "held-copy".to_string(),
+                profile_export::ProviderSecrets {
+                    proton_native_session: Some(held.to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "free-copy".to_string(),
+                profile_export::ProviderSecrets {
+                    proton_native_session: Some(free.to_string()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let shared = restore_shared_import_secrets(
+            &env.store,
+            env.other,
+            &[server("held-copy"), server("free-copy")],
+            &secrets,
+            &std::collections::HashMap::new(),
+        );
+        assert!(shared.failed.contains("held-copy"));
+        assert!(!shared.restored_sessions.contains("held-copy"));
+        assert!(shared.restored_sessions.contains("free-copy"));
+        assert!(
+            user_partitions::resolve_credential_for_user(
+                &env.store,
+                env.other,
+                "proton_native_session_held-copy"
+            )
+            .unwrap()
+            .is_none(),
+            "the held session is not written for the importing account"
+        );
+        assert!(
+            user_partitions::resolve_credential_for_user(
+                &env.store,
+                env.other,
+                "proton_native_session_free-copy"
+            )
+            .unwrap()
+            .is_some(),
+            "a session nobody holds is restored"
         );
     }
 
@@ -24811,6 +25221,211 @@ mod copy_profile_secrets_for_tests {
         );
     }
 
+    /// The profile was removed from the owner's list, and the other account
+    /// (holding a profile of the same id) became active before the purge: the
+    /// purge removes the owner's secret and leaves the other account's. An
+    /// account deleted meanwhile purges nothing.
+    #[test]
+    fn a_purge_removes_the_secrets_of_the_account_the_profile_left() {
+        let env = Accounts::new();
+        let key = "server_srv_both";
+        for (user, secret) in [(env.owner, "owner-pw"), (env.other, "other-pw")] {
+            user_partitions::store_credential_dual_as(&env.store, Some(user), key, secret).unwrap();
+        }
+        assert_eq!((rows_of(env.owner, key), rows_of(env.other, key)), (1, 1));
+        let refused = tauri::async_runtime::block_on(purge_profile_secrets(
+            "srv_both".into(),
+            None,
+            Some(i64::MAX),
+        ));
+        assert!(refused.is_err(), "a deleted account's purge went on");
+        assert_eq!((rows_of(env.owner, key), rows_of(env.other, key)), (1, 1));
+        let purged = tauri::async_runtime::block_on(purge_profile_secrets(
+            "srv_both".into(),
+            None,
+            Some(env.owner),
+        ))
+        .unwrap();
+        assert!(purged.failed.is_empty(), "{:?}", purged.failed);
+        assert_eq!(
+            (rows_of(env.owner, key), rows_of(env.other, key)),
+            (0, 1),
+            "the purge went to the active account instead of the one the profile left"
+        );
+    }
+
+    /// The profile list named no account when it was read, but one exists
+    /// by the purge: nothing is removed, not the legacy vault either.
+    #[test]
+    fn a_purge_with_no_account_at_the_read_refuses_once_one_exists() {
+        let env = Accounts::new();
+        let key = "server_srv_late";
+        env.store.store(key, "password").unwrap();
+        let refused =
+            tauri::async_runtime::block_on(purge_profile_secrets("srv_late".into(), None, None));
+        let error = refused.expect_err("a purge with accounts present went on");
+        assert!(error.contains("no account"), "unexpected refusal: {error}");
+        assert!(env.store.get(key).is_ok(), "the secret was purged anyway");
+    }
+
+    /// The rows of `user` under `key`, counted without decrypting.
+    fn rows_of(user: i64, key: &str) -> i64 {
+        user_partitions::open_or_init_cli()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM user_credentials WHERE user_id = ?1 AND credential_id = ?2",
+                rusqlite::params![user, key],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The legacy owner's token is in the vault and in its row, and the row
+    /// cannot be deleted: the vault copy goes, the row stays, and the purge
+    /// reports the key left behind, not removed.
+    #[test]
+    fn a_purge_whose_row_delete_fails_reports_the_key_left_behind() {
+        let env = Accounts::new();
+        user_partitions::cli_set_active_user(&env.store, env.owner).unwrap();
+        let key = "oauth_dropbox_srv_gone";
+        user_partitions::store_credential_for_user_typed_dual(
+            &env.store,
+            env.owner,
+            key,
+            "oauth",
+            "{\"access_token\":\"tok\"}",
+        )
+        .unwrap();
+        assert_eq!(rows_of(env.owner, key), 1);
+        let conn = user_partitions::open_or_init_cli().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER keep_row BEFORE DELETE ON user_credentials
+             WHEN OLD.credential_id = '{key}'
+             BEGIN SELECT RAISE(FAIL, 'disk full'); END;"
+        ))
+        .unwrap();
+        let purged = tauri::async_runtime::block_on(purge_profile_secrets_for(
+            &env.store,
+            Some(env.owner),
+            "srv_gone",
+            Some("dropbox"),
+        ))
+        .unwrap();
+        conn.execute_batch("DROP TRIGGER keep_row;").unwrap();
+        assert_eq!(
+            purged.failed,
+            vec![key.to_string()],
+            "a key whose row stays was not reported left behind"
+        );
+        assert!(
+            !purged.removed.contains(&key.to_string()),
+            "a key whose row stays was reported removed: {:?}",
+            purged.removed
+        );
+        assert_eq!(rows_of(env.owner, key), 1, "the report is not true");
+    }
+
+    /// Whether the account holds a key cannot be read (its vault entry is
+    /// damaged), and its delete fails: the purge reports it left behind
+    /// instead of leaving it out as absent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_purge_that_cannot_read_a_key_reports_it_when_its_delete_fails() {
+        let env = Accounts::new();
+        let key = "server_srv_unread";
+        env.store.store(key, "password").unwrap();
+        env.store.corrupt_entry_for_test(key);
+        user_partitions::PARTITION_DELETE_REFUSED.with(|refused| refused.set(true));
+        let purged = tauri::async_runtime::block_on(purge_profile_secrets_for(
+            &env.store,
+            Some(env.other),
+            "srv_unread",
+            None,
+        ));
+        user_partitions::PARTITION_DELETE_REFUSED.with(|refused| refused.set(false));
+        assert_eq!(
+            purged.unwrap().failed,
+            vec![key.to_string()],
+            "a key of unknown presence whose delete failed was left out"
+        );
+    }
+
+    /// The purge cannot tell whether the profile holds a native Proton
+    /// session: the session's key is reported left behind, and the
+    /// profile's other secrets are purged, instead of the whole purge
+    /// stopping with all of them left.
+    #[cfg(feature = "proton-native")]
+    #[test]
+    fn a_purge_whose_session_probe_fails_removes_the_rest() {
+        let env = Accounts::new();
+        let key = "server_srv_proton";
+        user_partitions::store_credential_dual_as(&env.store, Some(env.other), key, "password")
+            .unwrap();
+        super::profile_secret_purge_tests::SESSION_PROBE_REFUSED.with(|refused| refused.set(true));
+        let purged = tauri::async_runtime::block_on(purge_profile_secrets_for(
+            &env.store,
+            Some(env.other),
+            "srv_proton",
+            Some("proton"),
+        ));
+        super::profile_secret_purge_tests::SESSION_PROBE_REFUSED.with(|refused| refused.set(false));
+        let purged = purged.expect("the purge stopped at the session probe");
+        assert_eq!(
+            purged.failed,
+            vec!["proton_native_session_srv_proton".to_string()]
+        );
+        assert_eq!(purged.removed, vec![key.to_string()]);
+        assert_eq!(
+            user_partitions::resolve_credential_for_user(&env.store, env.other, key).unwrap(),
+            None
+        );
+    }
+
+    /// While a restore's profile tags wait, an account's row that may be a
+    /// copy of the legacy owner's token is not copied by a duplicate: under a
+    /// fresh id no other account holds, the next alignment would take the
+    /// copy for the account's own and keep it.
+    #[test]
+    fn a_duplicate_never_carries_a_row_that_may_be_the_owners_copy() {
+        let env = Accounts::new();
+        let key = "oauth_dropbox_srv_x";
+        env.store.store(key, "owners-token").unwrap();
+        user_partitions::store_credential_for_user_typed_dual(
+            &env.store,
+            env.other,
+            key,
+            "oauth",
+            "owners-token",
+        )
+        .unwrap();
+        user_partitions::open_or_init_cli()
+            .unwrap()
+            .execute_batch(&format!(
+                "DELETE FROM global_state WHERE key = 'private_tokens_aligned_{other}';
+                 INSERT INTO global_state(key, value, updated_at)
+                 VALUES ('profile_tags_pending_{owner}', '1', 0);",
+                other = env.other,
+                owner = env.owner,
+            ))
+            .unwrap();
+        assert_eq!(rows_of(env.other, key), 1);
+        let copied = copy_profile_secrets_for(
+            &env.store,
+            Some(env.other),
+            "srv_x",
+            "srv_y",
+            Some("dropbox"),
+        )
+        .unwrap();
+        assert_eq!(copied.get("oauth_dropbox"), Some(&false));
+        assert_eq!(rows_of(env.other, "oauth_dropbox_srv_y"), 0);
+        assert_eq!(
+            user_partitions::resolve_credential_for_user_owner_aware(&env.store, env.other, key)
+                .unwrap(),
+            None
+        );
+    }
+
     #[test]
     fn a_duplicated_oauth_token_stays_private_to_its_account() {
         let env = Accounts::new();
@@ -24845,6 +25460,55 @@ mod copy_profile_secrets_for_tests {
             .unwrap()
             .map(|value| value.to_string()),
             Some(token.to_string())
+        );
+    }
+
+    /// CodeRabbit r6034347929: a config that omits both app fields relies
+    /// on the stored provider app, so `fill_oauth_app_recorded` records
+    /// the stored id and secret as shares (fills=false) for the scan's
+    /// ledger: another unsettled scan's settle cannot take the app this
+    /// config's profiles still use. Red if the omitted config records no
+    /// share.
+    #[test]
+    fn a_config_omitting_the_app_records_the_stored_app_as_a_share() {
+        let env = Accounts::new();
+        env.store
+            .store("oauth_shareprov_client_id", "stored-id")
+            .unwrap();
+        env.store
+            .store("oauth_shareprov_client_secret", "stored-secret")
+            .unwrap();
+        let recorded = std::cell::RefCell::new(Vec::new());
+        let filled = crate::fill_oauth_app_recorded(
+            &env.store,
+            "shareprov",
+            None,
+            None,
+            |key, value, fills| {
+                recorded
+                    .borrow_mut()
+                    .push((key.to_string(), value.to_string(), fills));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let recorded = recorded.into_inner();
+        assert!(!filled, "no other app is stored");
+        assert_eq!(
+            recorded,
+            vec![
+                (
+                    "oauth_shareprov_client_id".to_string(),
+                    "stored-id".to_string(),
+                    false
+                ),
+                (
+                    "oauth_shareprov_client_secret".to_string(),
+                    "stored-secret".to_string(),
+                    false
+                ),
+            ],
+            "the omitted config shares both stored app slots"
         );
     }
 }
@@ -25083,7 +25747,7 @@ pub fn per_profile_vault_keys(profile_id: &str, protocol: Option<&str>) -> Vec<S
     // The per-profile OAuth token lives under `oauth_<slug>_<id>`; the slug is
     // provider-specific, so it is only added when the protocol maps to one.
     if let Some(slug) = protocol.and_then(oauth_vault_slug_for_protocol) {
-        keys.push(format!("oauth_{}_{}", slug, profile_id));
+        keys.push(providers::oauth2::oauth_token_key(slug, profile_id));
     }
     keys
 }
@@ -25119,7 +25783,7 @@ pub fn per_profile_vault_keys_for_target_reset(
 ) -> Vec<String> {
     let mut keys = per_profile_vault_keys_for_delete(profile_id, None);
     for slug in ALL_OAUTH_VAULT_SLUGS {
-        keys.push(format!("oauth_{slug}_{profile_id}"));
+        keys.push(providers::oauth2::oauth_token_key(slug, profile_id));
     }
     keys.retain(|k| !preserve_keys.iter().any(|keep| keep == k));
     keys
@@ -25161,7 +25825,7 @@ pub(crate) fn collect_provider_secrets_for_server_for_user(
     // MUV-4: read the per-profile token from the captured user's partition (vault
     // fallback inside resolve), then the legacy singleton key from the vault.
     if let Some(slug) = oauth_vault_slug_for_protocol(&protocol) {
-        let per_profile = format!("oauth_{}_{}", slug, server.id);
+        let per_profile = providers::oauth2::oauth_token_key(slug, &server.id);
         let read = |key: &str| {
             resolve_user_owner_aware(key)
                 .map_err(|e| format!("{}: cannot read its OAuth token: {e}", server.name))
@@ -26065,7 +26729,9 @@ fn import_server_profiles_blocking(
         };
         // The blob mirrors the active account. The partition write succeeded, so
         // a mirror failure is a warning.
-        if let Err(e) = user_partitions::mirror_active_profiles_to_legacy_blob(&store, &list) {
+        if let Err(e) =
+            user_partitions::mirror_active_profiles_to_legacy_blob(&store, Some(user), &list)
+        {
             tracing::warn!("Could not mirror server profiles to the legacy blob: {e}");
         }
         let shared = restore_shared_import_secrets(
@@ -26149,7 +26815,9 @@ pub fn store_imported_profiles<T>(
                 continue;
             }
         };
-        if let Err(e) = user_partitions::mirror_active_profiles_to_legacy_blob(store, &stored) {
+        if let Err(e) =
+            user_partitions::mirror_active_profiles_to_legacy_blob(store, Some(user), &stored)
+        {
             tracing::warn!("Could not mirror server profiles to the legacy blob: {e}");
         }
         return Ok((result, sent, stored));
@@ -26361,7 +27029,7 @@ pub(crate) fn import_secret_writes(
         if let Some(oauth_json) = &secrets.oauth {
             if let Some(slug) = oauth_vault_slug_for_protocol(&protocol) {
                 writes.push(SecretWrite::new(
-                    format!("oauth_{slug}_{id}"),
+                    providers::oauth2::oauth_token_key(slug, id),
                     Some("oauth"),
                     oauth_json,
                 ));
@@ -26454,8 +27122,11 @@ pub(crate) struct SharedImportSecrets {
     /// Profiles whose custom OAuth app was not written, the provider's stored
     /// app being another one.
     pub(crate) kept_oauth_apps: std::collections::HashSet<String>,
-    /// Profiles whose shared secret or native session could not be written.
+    /// Profiles whose shared secret or native session could not be written,
+    /// or whose native session another account on this device may hold.
     pub(crate) failed: std::collections::HashSet<String>,
+    /// Profiles whose native session was stored.
+    pub(crate) restored_sessions: std::collections::HashSet<String>,
 }
 
 /// Write what the list commit must come before, in file order: the provider-wide
@@ -26572,25 +27243,49 @@ pub(crate) fn restore_shared_import_secrets(
         // Native Proton Drive session, under the key the native provider reads,
         // mirrored into the user's partition with the type the provider writes
         // it with. The fault can be in the file, where a retry could never fix it.
+        // A session another account on this device may hold is not imported:
+        // a sign-out here would revoke it there.
         if let Some(v) = &secrets.proton_native_session {
             #[cfg(feature = "proton-native")]
-            let result = providers::proton_native::vault::restore_session_blocking(
+            let result = providers::proton_native::vault::import_session_blocking(
                 native_owner,
                 profile_id,
                 v,
             )
             .map_err(|error| error.to_string());
             #[cfg(not(feature = "proton-native"))]
-            let result = user_partitions::store_credential_for_user_typed_dual(
-                store,
-                user,
-                &format!("proton_native_session_{profile_id}"),
-                "proton_native_session",
-                v,
-            );
-            if let Err(e) = result {
-                log::warn!("Import: {profile_id} proton session not restored: {e}");
-                shared.failed.insert(profile_id.clone());
+            let result = (|| -> Result<bool, String> {
+                // The same rule the native path applies: a session another
+                // account on this device may hold is not restored, or a
+                // sign-out here would revoke it there.
+                let uid = user_partitions::proton_session_uid(v)
+                    .ok_or_else(|| "the carried session names no account".to_string())?;
+                if user_partitions::another_account_may_hold_session(store, Some(user), &uid)? {
+                    return Ok(false);
+                }
+                user_partitions::store_credential_for_user_typed_dual(
+                    store,
+                    user,
+                    &format!("proton_native_session_{profile_id}"),
+                    "proton_native_session",
+                    v,
+                )
+                .map(|()| true)
+            })();
+            match result {
+                Ok(true) => {
+                    shared.restored_sessions.insert(profile_id.clone());
+                }
+                Ok(false) => {
+                    log::info!(
+                        "Import: {profile_id} proton session not restored: another account on this device may hold it"
+                    );
+                    shared.failed.insert(profile_id.clone());
+                }
+                Err(e) => {
+                    log::warn!("Import: {profile_id} proton session not restored: {e}");
+                    shared.failed.insert(profile_id.clone());
+                }
             }
         }
     }
@@ -27880,6 +28575,12 @@ mod profile_secret_purge_tests {
     use std::cell::RefCell;
     use std::collections::HashSet;
 
+    #[cfg(feature = "proton-native")]
+    thread_local! {
+        /// The purge cannot tell whether the profile holds a Proton session.
+        pub(super) static SESSION_PROBE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     #[test]
     fn profile_purge_forces_unmirror_for_oauth_without_touching_app_globals() {
         let vault = RefCell::new(HashSet::from([
@@ -27902,18 +28603,17 @@ mod profile_secret_purge_tests {
             "profile_auth_deadline_profile-1".to_string(),
         ]));
 
-        let removed = purge_profile_secret_keys(
+        let (removed, failed) = purge_profile_secret_keys(
             "profile-1",
             Some("dropbox"),
-            |key| vault.borrow().contains(key),
+            |key| Ok(vault.borrow().contains(key)),
             |key| {
                 vault.borrow_mut().remove(key);
-                true
-            },
-            |key| {
                 partition.borrow_mut().remove(key);
+                Ok(())
             },
         );
+        assert!(failed.is_empty());
 
         assert!(removed.contains(&"oauth_dropbox_profile-1".to_string()));
         assert!(
@@ -27926,6 +28626,67 @@ mod profile_secret_purge_tests {
         );
         assert!(vault.borrow().is_empty());
         assert_eq!(partition.borrow().len(), 1);
+    }
+
+    /// A key that existed and whose delete failed is reported as failed, not
+    /// left out; a failed delete of a key that was not there is no failure.
+    #[test]
+    fn profile_purge_reports_the_keys_it_could_not_remove() {
+        let vault = RefCell::new(HashSet::from([
+            "server_profile-1".to_string(),
+            "jottacloud_refresh_profile-1".to_string(),
+        ]));
+        let (removed, failed) = purge_profile_secret_keys(
+            "profile-1",
+            Some("jottacloud"),
+            |key| Ok(vault.borrow().contains(key)),
+            |key| {
+                if key.starts_with("jottacloud_refresh_") || key.starts_with("oauth_") {
+                    return Err("refused".to_string());
+                }
+                vault.borrow_mut().remove(key);
+                Ok(())
+            },
+        );
+        assert_eq!(removed, vec!["server_profile-1".to_string()]);
+        assert_eq!(failed, vec!["jottacloud_refresh_profile-1".to_string()]);
+        assert!(vault.borrow().contains("jottacloud_refresh_profile-1"));
+    }
+
+    /// Whether a key is saved could not be read: it is not taken for absent.
+    /// A delete that then fails leaves it reported left behind; one that
+    /// succeeds leaves nothing of it, and it is reported removed.
+    #[test]
+    fn a_key_whose_presence_is_unknown_is_reported_with_its_delete() {
+        let unknown = ["server_profile-1", "oauth_dropbox_profile-1"];
+        let (removed, failed) = purge_profile_secret_keys(
+            "profile-1",
+            Some("dropbox"),
+            |key| {
+                if unknown.contains(&key) {
+                    Err("the vault entry cannot be read".to_string())
+                } else {
+                    Ok(false)
+                }
+            },
+            |key| {
+                if key == "server_profile-1" {
+                    Err("disk full".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(
+            failed,
+            vec!["server_profile-1".to_string()],
+            "an unknown key whose delete failed was not reported left behind"
+        );
+        assert_eq!(
+            removed,
+            vec!["oauth_dropbox_profile-1".to_string()],
+            "an unknown key whose delete succeeded was not reported removed"
+        );
     }
 }
 
@@ -29493,6 +30254,7 @@ pub fn run() {
             user_partitions::user_partitions_load_active_server_profiles_scoped,
             user_partitions::user_partitions_save_active_server_profiles,
             user_partitions::user_partitions_store_legacy_server_profiles,
+            user_partitions::user_partitions_read_legacy_server_profiles,
             user_partitions::user_partitions_relocate_server_profile,
             user_partitions::user_partitions_add_user,
             user_partitions::user_partitions_copy_user,
@@ -29579,6 +30341,7 @@ pub fn run() {
             bridge_commands::bridge_source_meta,
             bridge_commands::bridge_identify,
             bridge_commands::import_bridge_config,
+            bridge_commands::settle_bridge_import,
             bridge_commands::export_bridge_config,
             template_import::preview_configuration_template,
             template_import::import_configuration_template,
@@ -33592,6 +34355,257 @@ mod privileged_update_staging_tests {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod linux_package_script_tests {
+    //! The rpm requires neither diffutils nor gawk, so the package scripts run
+    //! here on a PATH that holds only the tools they are allowed to use: with
+    //! the host PATH a test would pass even if `cmp` or `awk` came back.
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const POSTINST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/deb-postinst.sh");
+    const HELPER: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/resources/aeroftp-update-helper"
+    );
+
+    /// A directory of symlinks to the named host tools, and nothing else.
+    fn restricted_bin(dir: &Path, tools: &[&str]) -> PathBuf {
+        let bin = dir.join("restricted-bin");
+        std::fs::create_dir_all(&bin).expect("restricted bin");
+        for tool in tools {
+            let host = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| panic!("host tool {tool} not found"));
+            std::os::unix::fs::symlink(host, bin.join(tool)).expect("tool link");
+        }
+        bin
+    }
+
+    /// Payload files: only tested with `-x`, never run (a fake the scripts
+    /// run is a `script_stub`, which keeps clear of ETXTBSY).
+    fn write_exec(path: &Path, body: &[u8]) {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        std::fs::write(path, body).expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// A fresh install as rpm leaves it: the GUI payload at /usr/bin/aeroftp.
+    fn package_root(dir: &Path) -> PathBuf {
+        let root = dir.join("root");
+        write_exec(&root.join("usr/bin/aeroftp"), b"GUI payload");
+        write_exec(
+            &root.join("usr/lib/aeroftp/aeroftp-dispatch"),
+            b"dispatcher",
+        );
+        write_exec(&root.join("usr/lib/aeroftp/aeroftp-cli"), b"cli");
+        root
+    }
+
+    fn run_postinst(root: &Path, bin: &Path) -> std::process::ExitStatus {
+        Command::new("/bin/bash")
+            .arg(POSTINST)
+            .env_clear()
+            .env("PATH", bin)
+            .env("AEROFTP_PACKAGE_ROOT", root)
+            .status()
+            .expect("postinst")
+    }
+
+    const POSTINST_TOOLS: &[&str] = &[
+        "mkdir",
+        "mv",
+        "chmod",
+        "install",
+        "ln",
+        "rm",
+        "find",
+        "sha256sum",
+        "cp",
+        "grep",
+        "sed",
+    ];
+
+    /// Without `cmp` the old `! cmp -s` test was always true, so the second
+    /// run moved the dispatcher over the GUI payload.
+    #[test]
+    fn postinst_run_twice_without_cmp_keeps_the_gui_payload() {
+        let dir = tempfile::tempdir().expect("test dir");
+        let bin = restricted_bin(dir.path(), POSTINST_TOOLS);
+        assert!(!bin.join("cmp").exists());
+        let root = package_root(dir.path());
+        for run in 1..=2 {
+            assert!(run_postinst(&root, &bin).success(), "run {run}");
+            assert_eq!(
+                std::fs::read(root.join("usr/lib/aeroftp/aeroftp.bin")).expect("gui"),
+                b"GUI payload",
+                "run {run}"
+            );
+            assert_eq!(
+                std::fs::read(root.join("usr/bin/aeroftp")).expect("dispatcher"),
+                b"dispatcher",
+                "run {run}"
+            );
+        }
+    }
+
+    /// A file that cannot be hashed stops the script before anything moves:
+    /// guessing "different" would move the dispatcher over the GUI payload.
+    #[test]
+    fn postinst_that_cannot_hash_moves_nothing() {
+        let dir = tempfile::tempdir().expect("test dir");
+        let tools: Vec<&str> = POSTINST_TOOLS
+            .iter()
+            .copied()
+            .filter(|t| *t != "sha256sum")
+            .collect();
+        let bin = restricted_bin(dir.path(), &tools);
+        crate::util::script_stub::install(bin.join("sha256sum"), "exit 1\n");
+        let root = package_root(dir.path());
+        // Exit 1 from digest_of, not 126/127 from a fake that failed to run.
+        assert_eq!(run_postinst(&root, &bin).code(), Some(1));
+        assert_eq!(
+            std::fs::read(root.join("usr/bin/aeroftp")).expect("gui stays"),
+            b"GUI payload"
+        );
+        assert!(!root.join("usr/lib/aeroftp/aeroftp.bin").exists());
+    }
+
+    /// The helper hashed with `awk`, which a minimal rpm system may not have
+    /// (rc 127 live on a Tumbleweed container). It runs here with no awk.
+    #[test]
+    fn update_helper_installs_without_awk() {
+        let dir = tempfile::tempdir().expect("test dir");
+        let bin = restricted_bin(dir.path(), &["mktemp", "cp", "rm", "sha256sum"]);
+        assert!(!bin.join("awk").exists());
+        let called = dir.path().join("dpkg-called");
+        crate::util::script_stub::install(
+            bin.join("dpkg"),
+            format!(": > '{}'\n", called.display()),
+        );
+        let source = dir.path().join("AeroFTP_4.2.8_amd64.deb");
+        std::fs::write(&source, b"verified package").expect("package");
+        let digest = super::sha256_file_hex(&source).expect("digest");
+        let staged = super::stage_privileged_update_package(&source, &digest).expect("staged");
+        let status = Command::new("/bin/bash")
+            .arg(HELPER)
+            .arg(&staged.path)
+            .arg(&staged.sha256)
+            .env_clear()
+            .env("PATH", &bin)
+            .status()
+            .expect("helper");
+        assert!(status.success());
+        assert!(called.exists());
+    }
+
+    #[test]
+    fn a_missing_pkexec_refuses_the_install_and_names_the_package() {
+        let error = super::require_pkexec_with(|_| false, "/home/u/Downloads/AeroFTP.rpm")
+            .expect_err("no pkexec");
+        assert!(error.contains("pkexec is not installed"), "{error}");
+        assert!(error.contains("/home/u/Downloads/AeroFTP.rpm"), "{error}");
+        assert!(super::require_pkexec_with(|tool| tool == "pkexec", "/x.rpm").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod linux_package_format_tests {
+    use super::{detect_install_format, linux_package_format, os_release_is_rpm_family};
+
+    /// Live check of the real probes, for an installed system: copy this test
+    /// binary over `/usr/lib/aeroftp/aeroftp.bin` (where the GUI runs) and run
+    /// it with `AEROFTP_EXPECT_INSTALL_FORMAT=rpm` (or `deb`) and `--ignored`.
+    #[test]
+    #[ignore = "needs an installed .deb or .rpm, see the doc comment"]
+    fn installed_package_format_matches_expectation() {
+        let expected = std::env::var("AEROFTP_EXPECT_INSTALL_FORMAT")
+            .expect("set AEROFTP_EXPECT_INSTALL_FORMAT");
+        assert_eq!(detect_install_format(), expected);
+    }
+
+    const OPENSUSE_TUMBLEWEED: &str =
+        "NAME=\"openSUSE Tumbleweed\"\nID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n";
+    const SLES: &str = "NAME=\"SLES\"\nID=\"sles\"\nID_LIKE=\"suse\"\n";
+    const FEDORA: &str = "NAME=\"Fedora Linux\"\nID=fedora\n";
+    const ROCKY: &str = "NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n";
+    const MAGEIA: &str = "NAME=\"Mageia\"\nID=mageia\nID_LIKE=\"mandriva fedora\"\n";
+    const OPENEULER: &str = "NAME=\"openEuler\"\nID=\"openEuler\"\n";
+    const UBUNTU: &str = "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n";
+    const ARCH: &str = "NAME=\"Arch Linux\"\nID=arch\n";
+
+    fn no_files(_: &str) -> bool {
+        false
+    }
+
+    /// #1632: openSUSE has neither Red Hat release file. Its rpm install was
+    /// detected as `deb` and offered the `.deb`.
+    #[test]
+    fn opensuse_without_ownership_is_rpm() {
+        let format = linux_package_format(|| false, || false, no_files, Some(OPENSUSE_TUMBLEWEED));
+        assert_eq!(format, "rpm");
+    }
+
+    /// The owning package manager is the answer, whatever the distribution says.
+    #[test]
+    fn rpm_ownership_wins() {
+        let format =
+            linux_package_format(|| true, || panic!("dpkg not asked"), no_files, Some(UBUNTU));
+        assert_eq!(format, "rpm");
+    }
+
+    #[test]
+    fn dpkg_ownership_wins_over_an_rpm_family() {
+        let format = linux_package_format(|| false, || true, no_files, Some(OPENSUSE_TUMBLEWEED));
+        assert_eq!(format, "deb");
+    }
+
+    /// The release files still count when os-release is missing.
+    #[test]
+    fn red_hat_release_files_still_mean_rpm() {
+        for marker in ["/etc/redhat-release", "/etc/fedora-release"] {
+            let format = linux_package_format(|| false, || false, |path| path == marker, None);
+            assert_eq!(format, "rpm", "{marker}");
+        }
+    }
+
+    #[test]
+    fn debian_family_keeps_the_deb_default() {
+        assert_eq!(
+            linux_package_format(|| false, || false, no_files, Some(UBUNTU)),
+            "deb"
+        );
+        assert_eq!(
+            linux_package_format(|| false, || false, no_files, None),
+            "deb"
+        );
+    }
+
+    #[test]
+    fn arch_stays_notify_only() {
+        let format = linux_package_format(
+            || false,
+            || false,
+            |path| path == "/etc/arch-release",
+            Some(ARCH),
+        );
+        assert_eq!(format, "pacman");
+    }
+
+    #[test]
+    fn rpm_families_by_id_or_id_like() {
+        for os_release in [OPENSUSE_TUMBLEWEED, SLES, FEDORA, ROCKY, MAGEIA, OPENEULER] {
+            assert!(os_release_is_rpm_family(os_release), "{os_release}");
+        }
+        for os_release in [UBUNTU, ARCH, "", "ID_LIKE=\n", "VERSION_ID=\"fedora\"\n"] {
+            assert!(!os_release_is_rpm_family(os_release), "{os_release}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod arch_install_format_tests {
     use super::{
@@ -33665,6 +34679,36 @@ mod arch_install_format_tests {
             "AeroFTP_4.1.3_amd64.deb",
             "pacman"
         ));
+    }
+
+    /// A Store (MSIX) install is updated by the Microsoft Store. The in-app
+    /// updater must never pick the MSI, NSIS or portable asset for it: that
+    /// would install a second, unpackaged copy beside the packaged one.
+    #[test]
+    fn msix_is_notify_only_and_selects_no_windows_asset() {
+        let format = crate::windows_packaging::MSIX_INSTALL_FORMAT;
+        assert!(!update_download_supported(format));
+        let mut assets = Vec::new();
+        for name in [
+            "AeroFTP_4.1.3_x64_en-US.msi",
+            "AeroFTP_4.1.3_x64-setup.exe",
+            "AeroFTP-4.1.3-portable-windows-x64.zip",
+        ] {
+            for suffix in ["", ".sigstore.json"] {
+                let file = format!("{name}{suffix}");
+                assets.push(GitHubAsset {
+                    browser_download_url: format!("https://example.invalid/{file}"),
+                    name: file,
+                });
+            }
+        }
+        let release = GitHubRelease {
+            tag_name: "4.1.3".to_string(),
+            assets,
+        };
+        assert!(select_release_asset(&release, format).is_none());
+        // Discriminating guard: the same fixture resolves for the MSI build.
+        assert!(select_release_asset(&release, "msi").is_some());
     }
 
     /// `snap` and `flatpak` already degrade to notify-only. `pacman` joins them,
@@ -36520,7 +37564,9 @@ mod export_account_binding_tests {
         assert!(!none_file.exists());
 
         // Legacy pin: with no active account at all, a no-account request
-        // reads the legacy keys only and exports them.
+        // reads the legacy scope only and exports it. The legacy scope is
+        // the legacy owner's credential scope: its partition row wins over
+        // the raw vault entry of the same key.
         {
             let conn = user_partitions::open_or_init_cli().unwrap();
             conn.execute("DELETE FROM global_state WHERE key = 'active_user_id'", [])
@@ -36541,7 +37587,7 @@ mod export_account_binding_tests {
         let (imported, _secrets, _meta) =
             profile_export::import_profiles(&legacy_file, "export-file-password")
                 .expect("the legacy export must decrypt");
-        assert_eq!(imported[0].credential.as_deref(), Some("legacy-vault-pw"));
+        assert_eq!(imported[0].credential.as_deref(), Some("first-account-pw"));
 
         // ...and the moment an account appears, the same no-account request
         // is refused instead of reading a partition.

@@ -1439,7 +1439,10 @@
             "templateLogImported": "Määritysmalli tuotu: {imported} tuotu, {skipped} ohitettu, {invalid} virheellistä",
             "templateLogBlocks": "Lohkot: {blocks}",
             "templateDuplicateInTemplate": "kaksoiskappale mallissa",
-            "templateSelectProfile": "Tuo {name}"
+            "templateSelectProfile": "Tuo {name}",
+            "exportAccountUnbound": "Profililista ei ole sidottu tiliin; mitään ei viety.",
+            "exportAccountChanged": "Aktiivinen tili muuttui; mitään ei viety.",
+            "exportAccountChangedDuringSave": "Aktiivinen tili muuttui tallennusikkunan ollessa auki; mitään ei viety."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2292,6 +2295,7 @@
             "infinicloudDiscovering": "Etsitään InfiniCloud-solmupalvelinta...",
             "rebexDemoDisclaimer": "Rebexin tarjoama vain luku -demopäläin. Rebex kehittää .NET-kirjastoja ja palvelimia tietoturvalliseen tiedostonsiirtoon (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Yhdistä mihin tahansa S3-yhteensopivaan tallennuspalveluun",
+            "discoverSwiftGeneric": "Itse isännöity OpenStack Swift -objektitallennus (Keystone v2 tai TempAuth)",
             "discoverCustomWebdav": "Yhdistä mihin tahansa WebDAV-yhteensopivaan palvelimeen",
             "discoverAmazonS3": "Amazon Web Services S3 pilviobjektitallennus",
             "discoverGoogleCloudStorage": "Google Cloud S3-yhteensopiva objektitallennus (5 GB ilmaiseksi)",
@@ -4962,7 +4966,8 @@
             "relocateAlreadyPresent": "”{name}” on jo tallennettu tilille {user}",
             "relocateError": "Palvelinta ei voitu siirtää: {error}",
             "relocateWrongPassword": "Väärä salasana tilille {user}.",
-            "relocateSecretsNotCopied": "”{name}” pääsi tilille {user}, mutta sen tallennettu salasana tai avain ei päässyt, joten se kysyy ne siellä uudelleen."
+            "relocateSecretsNotCopied": "”{name}” pääsi tilille {user}, mutta sen tallennettu salasana tai avain ei päässyt, joten se kysyy ne siellä uudelleen.",
+            "relocateMovedCleanupFailed": "\"{name}\" siirrettiin käyttäjälle {user}, mutta sen Proton Drive -istuntoa ei voitu poistaa lähdetililtä."
         },
         "cyberTools": {
             "title": "Turvallisuustyö­kalut",
@@ -5923,7 +5928,9 @@
                 "months": "{count} kk"
             },
             "demoTabLabel": "Esittely: {protocol}",
-            "newTabLabel": "Uusi: {name}"
+            "newTabLabel": "Uusi: {name}",
+            "protonSessionEndsAtUnlock": "Tämän profiilin Proton-istunto päättyy, kun tämän tilin lukitus avataan seuraavan kerran, ellei jokin toinen tämän tietokoneen tili käytä sitä.",
+            "profileSecretsNotRemoved": "Profiili poistettiin, mutta joitakin sen tallennettuja tunnistetietoja ei voitu poistaa holvista."
         },
         "gitlab": {
             "projectPath": "Projektipolku",

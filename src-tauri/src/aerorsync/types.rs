@@ -272,8 +272,8 @@ impl AerorsyncError {
     /// only the machine-readable [`TransportErrorClass::CleanEof`] marker
     /// differs, so `kind`-based policies downstream (fallback matrix,
     /// teardown tolerance) are unaffected. The class only says how the
-    /// channel ended; the download driver never reads it as proof that
-    /// a file is current (only `NDX_DONE` or a skip notice is), and it
+    /// channel ended, never that a transfer was verified: the download
+    /// driver does not read it as proof that a file is current, and it
     /// drops the class when the close cut a transfer short.
     pub fn transport_clean_eof(detail: impl Into<String>) -> Self {
         Self {

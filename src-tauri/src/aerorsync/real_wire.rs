@@ -165,8 +165,7 @@ pub enum RealWireError {
         block_count: i32,
     },
     /// A delta-token record is structurally impossible: an unknown tag
-    /// byte, a zero-length `DEFLATED_DATA`, or any other value the
-    /// grammar cannot produce. Unlike [`RealWireError::DeltaTokenTruncated`]
+    /// byte or any other value the grammar cannot produce. Unlike [`RealWireError::DeltaTokenTruncated`]
     /// this is NOT fixed by more bytes, so the streaming decoder fails
     /// immediately instead of pulling frames until EOF. `at` names the
     /// rejected field, mirroring `DeltaTokenTruncated::at`.
@@ -4478,7 +4477,7 @@ pub fn decode_delta_op(
     }
 
     // DEFLATED_DATA: tag = 0x40 | hi6(len); second byte = low 8 bits of len.
-    // Total len = (hi6 << 8) | lo8, valid range 1..=16383.
+    // Total len = (hi6 << 8) | lo8, range 0..=16383.
     if (tag & 0xC0) == TOKEN_DEFLATED_DATA {
         if buf.len() < 2 {
             return Err(RealWireError::DeltaTokenTruncated {
@@ -4490,13 +4489,13 @@ pub fn decode_delta_op(
         let hi6 = usize::from(tag & 0x3F);
         let lo8 = usize::from(buf[1]);
         let len = (hi6 << 8) | lo8;
-        if len == 0 {
-            // rsync never emits a zero-length DEFLATED_DATA. Treat as a
-            // malformed record rather than silently accepting.
-            return Err(RealWireError::DeltaTokenMalformed {
-                at: "deflated_len_zero",
-            });
-        }
+        // A zero-length record is legal. Stock rsync 3.2.7 writes it on a
+        // zstd flush that has nothing to emit: `send_zstd_token` gates
+        // the write on `flush == ZSTD_e_flush`, not on `pos > 0`
+        // (`token.c:755-762`), and `recv_zstd_token` reads the empty
+        // record and goes back to parsing (`token.c:814-822`, `:863`).
+        // It decodes as an empty literal that consumes its two header
+        // bytes.
         let payload_start = 2usize;
         let payload_end = payload_start + len;
         if buf.len() < payload_end {
@@ -4968,6 +4967,14 @@ impl DeltaStreamDecoder {
         self.pending.len() - self.start
     }
 
+    /// Bytes the decoder holds in memory, consumed or not. This is the
+    /// figure the memory bound is about: it stays small only while
+    /// `feed` keeps dropping the consumed prefix.
+    #[cfg(test)]
+    pub(crate) fn retained(&self) -> usize {
+        self.pending.len()
+    }
+
     /// True once the END marker and the whole-file checksum trailer
     /// have been consumed.
     pub(crate) fn is_finished(&self) -> bool {
@@ -5127,7 +5134,7 @@ impl DeltaStreamDecoder {
 /// range check (useful when driving the decoder against hand-assembled
 /// fixtures where no sum_head precedes the stream).
 ///
-/// Thin wrapper over [`DeltaStreamDecoder`] kept for the existing
+/// Thin wrapper over `DeltaStreamDecoder` kept for the existing
 /// tests and callers that genuinely need the whole report at once;
 /// production receive paths use the incremental decoder directly.
 pub fn decode_delta_stream(
@@ -7887,18 +7894,20 @@ mod tests {
     }
 
     #[test]
-    fn decode_delta_op_deflated_data_zero_length_is_rejected() {
-        // rsync never emits DEFLATED_DATA with len=0. Malformed, not
-        // truncated: extra input cannot make this record valid (MRSYNC01
-        // condition 5).
+    fn decode_delta_op_deflated_data_zero_length_is_an_empty_literal() {
+        // Stock rsync 3.2.7 writes `40 00` on a zstd flush with no
+        // pending output (`token.c:755-762`). The record consumes its
+        // two header bytes and nothing else.
         let mut state = DeltaStreamState::new();
-        let err = decode_delta_op(&[0x40, 0x00], &mut state).unwrap_err();
-        assert!(matches!(
-            err,
-            RealWireError::DeltaTokenMalformed {
-                at: "deflated_len_zero",
+        let (outcome, consumed) = decode_delta_op(&[0x40, 0x00, 0xFF], &mut state).unwrap();
+        assert_eq!(consumed, 2);
+        match outcome {
+            DeltaOpOutcome::Op(DeltaOp::Literal { compressed_payload }) => {
+                assert!(compressed_payload.is_empty());
             }
-        ));
+            other => panic!("expected an empty Literal, got {:?}", other),
+        }
+        assert_eq!(state.last_run_end(), 0);
     }
 
     #[test]
@@ -8347,10 +8356,13 @@ mod tests {
             let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Raw, 8, None);
             let mut ops = Vec::new();
             let mut peak_buffered = 0usize;
+            let mut peak_retained = 0usize;
             for chunk in wire.chunks(feed_len) {
                 dec.feed(chunk);
                 peak_buffered = peak_buffered.max(dec.buffered());
+                peak_retained = peak_retained.max(dec.retained());
                 ops.extend(drain_decoder(&mut dec));
+                peak_retained = peak_retained.max(dec.retained());
             }
             assert!(dec.is_finished(), "feed {feed_len}: not finished");
             assert!(ops.iter().all(|op| matches!(
@@ -8367,6 +8379,14 @@ mod tests {
             assert!(
                 peak_buffered <= 4 + RAW_LITERAL_CHUNK + feed_len,
                 "feed {feed_len}: peak buffered {peak_buffered} means the literal is hoarded"
+            );
+            // The same bound on what the decoder holds, cursor aside: a
+            // decoder that advanced the cursor without dropping the
+            // consumed prefix would keep `buffered()` small and still
+            // retain the whole megabyte.
+            assert!(
+                peak_retained <= 4 + RAW_LITERAL_CHUNK + feed_len,
+                "feed {feed_len}: peak retained {peak_retained} means consumed bytes are kept"
             );
         }
 
@@ -8534,20 +8554,33 @@ mod tests {
     }
 
     #[test]
-    fn delta_stream_decoder_zero_length_deflated_data_is_malformed() {
+    fn delta_stream_decoder_accepts_zero_length_deflated_data() {
+        let empty = DeltaOp::Literal {
+            compressed_payload: Vec::new(),
+        };
+
+        // `40 00` before a copy token: the copy still decodes, and a
+        // relative token still resolves against the right baseline.
+        let copy = DeltaOp::CopyRun {
+            start_token_index: 3,
+            run_length: 1,
+        };
+        let mut state = DeltaStreamState::new();
+        let copy_bytes = encode_delta_op(&copy, &mut state);
         let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Compressed, 4, None);
-        dec.feed(&[0x40, 0x00]); // DEFLATED_DATA len=0
-        assert!(matches!(
-            dec.next_op(),
-            Err(RealWireError::DeltaTokenMalformed {
-                at: "deflated_len_zero"
-            })
-        ));
-        dec.feed(&[TOKEN_END_FLAG, 0, 0, 0, 0]);
-        assert!(matches!(
-            dec.next_op(),
-            Err(RealWireError::DeltaTokenMalformed { .. })
-        ));
+        dec.feed(&[0x40, 0x00]);
+        dec.feed(&copy_bytes);
+        dec.feed(&[TOKEN_END_FLAG, 1, 2, 3, 4]);
+        assert_eq!(drain_decoder(&mut dec), vec![empty.clone(), copy]);
+        assert!(dec.is_finished());
+        assert_eq!(dec.file_checksum(), &[1, 2, 3, 4]);
+
+        // `40 00` right before END: the stream still finishes.
+        let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Compressed, 4, None);
+        dec.feed(&[0x40, 0x00, TOKEN_END_FLAG, 9, 8, 7, 6]);
+        assert_eq!(drain_decoder(&mut dec), vec![empty]);
+        assert!(dec.is_finished());
+        assert_eq!(dec.file_checksum(), &[9, 8, 7, 6]);
     }
 
     /// Condition 2 pin: `pending` is compacted once per `feed`, so the
@@ -8588,13 +8621,16 @@ mod tests {
         let mut dec = DeltaStreamDecoder::new(DeltaStreamGrammar::Compressed, 16, None);
         let mut ops_out = Vec::new();
         let mut peak_buffered = 0usize;
+        let mut peak_retained = 0usize;
         let mut fed = 0usize;
         while fed < wire.len() {
             let end = (fed + CHUNK).min(wire.len());
             dec.feed(&wire[fed..end]);
             fed = end;
             peak_buffered = peak_buffered.max(dec.buffered());
+            peak_retained = peak_retained.max(dec.retained());
             ops_out.extend(drain_decoder(&mut dec));
+            peak_retained = peak_retained.max(dec.retained());
         }
         assert!(dec.is_finished());
         ops_out.extend(drain_decoder(&mut dec));
@@ -8607,6 +8643,15 @@ mod tests {
         assert!(
             peak_buffered <= bound,
             "peak buffered {peak_buffered} exceeds one-record bound {bound} \
+             (stream was {} bytes)",
+            wire.len()
+        );
+        // Same bound on the whole retained buffer, cursor aside: without
+        // the per-feed compaction `buffered()` would still look small
+        // while `pending` grew to the full stream.
+        assert!(
+            peak_retained <= bound,
+            "peak retained {peak_retained} exceeds one-record bound {bound} \
              (stream was {} bytes)",
             wire.len()
         );

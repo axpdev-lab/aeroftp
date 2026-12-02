@@ -2867,6 +2867,17 @@ mod tests {
             // unrelated error; the typed malformed error is the pin.
             Err(TransferError::Native { error, committed }) => {
                 assert!(!committed, "the refusal happens before any commit");
+                assert_eq!(
+                    error.kind,
+                    crate::aerorsync::types::AerorsyncErrorKind::InvalidFrame,
+                    "a malformed token is a protocol violation, not a remote refusal"
+                );
+                // A broken token stream is not something the classic
+                // path should paper over: the error reaches the user.
+                assert_eq!(
+                    crate::aerorsync::fallback_policy::classify_fallback(error, *committed),
+                    crate::aerorsync::fallback_policy::FallbackVerdict::HardError
+                );
                 assert!(
                     error.detail.contains("malformed") && !error.detail.contains("SENTINEL"),
                     "the error must name the malformed token, before the next frame: {}",
@@ -2887,6 +2898,82 @@ mod tests {
         assert!(
             !streaming_temp.exists(),
             "temp must be discarded on the mid-stream error path"
+        );
+    }
+
+    /// CodeRabbit on #1667, end to end: the file list announces fewer
+    /// bytes than the sender then delivers (a source that grew, or a
+    /// wrong sender). The pump refuses the write that would cross the
+    /// announced size, so the temp never grows past it; the refusal is
+    /// pre-commit and falls back to classic SFTP, as the size guard did
+    /// for this case before, after the whole stream had been written.
+    #[tokio::test]
+    async fn download_refuses_output_past_the_announced_size_and_falls_back() {
+        use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
+        use crate::aerorsync::real_wire::{
+            compress_zstd_literal_stream, encode_delta_stream, DeltaOp, DeltaStreamReport,
+        };
+        use md5::{Digest, Md5};
+
+        let dir = fresh_tempdir();
+        let content = b"the source grew after the file list was sent".to_vec();
+        let announced = 8i64;
+        let compressed =
+            compress_zstd_literal_stream(&[content.as_slice()]).expect("zstd fixture literal");
+        let delta_bytes = encode_delta_stream(&DeltaStreamReport {
+            ops: vec![DeltaOp::Literal {
+                compressed_payload: compressed[0].clone(),
+            }],
+            file_checksum: Md5::digest(&content).to_vec(),
+        });
+        let inbound = download_session_inbound_with_delta(announced, Some("md5"), 16, delta_bytes);
+        let local_path = dir.path().join("target.bin");
+        let transport = MockRemoteShellTransport::new(
+            MockTransportConfig::healthy_upload().with_raw_inbound(inbound),
+        );
+        let result = do_download(
+            transport,
+            CancelHandle::inert(),
+            "/remote/target.bin",
+            &local_path,
+            PreambleProfile::default(),
+            None,
+            false,
+            false,
+            false,
+        )
+        .await;
+
+        match &result {
+            Err(TransferError::Native { error, committed }) => {
+                assert!(!committed, "the refusal happens before any commit");
+                assert_eq!(
+                    error.kind,
+                    crate::aerorsync::types::AerorsyncErrorKind::RemoteError,
+                    "{}",
+                    error.detail
+                );
+                assert_eq!(
+                    crate::aerorsync::fallback_policy::classify_fallback(error, *committed),
+                    crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback
+                );
+                assert!(
+                    error.detail.contains("exceeds the 8 bytes"),
+                    "the error must name the announced size: {}",
+                    error.detail
+                );
+            }
+            other => panic!("oversized output must fail natively, got {other:?}"),
+        }
+        assert!(!local_path.exists(), "nothing may reach the target path");
+        let streaming_temp = {
+            let mut os = local_path.as_os_str().to_os_string();
+            os.push(".aerotmp");
+            PathBuf::from(os)
+        };
+        assert!(
+            !streaming_temp.exists(),
+            "temp must be discarded so the classic fallback can reopen it"
         );
     }
 
