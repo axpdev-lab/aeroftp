@@ -1443,10 +1443,10 @@
             "exportAccountUnbound": "Profiliai neriebę su paskyra; nieko neeksportuota.",
             "exportAccountChanged": "Aktyvi paskyra pasikeitė; nieko neeksportuota.",
             "exportAccountChangedDuringSave": "Aktyvi paskyra pasikeitė, kol išsaugoti dialogas buvo atviras; nieko neeksportuota.",
-            "autostartStoreDesc": "Microsoft Store versijoje paleistį valdo paketas (StartupTask).",
-            "autostartStoreDisabledByUser": "AeroFTP paleidimas Windows yra išjungtas. Įjunkite jį Task Manager > Pradžios programos, tada dar kartą atidarykite Nustatymai.",
-            "autostartStoreDisabledByPolicy": "Paleidimą blokuoja įrenginio politika (grupės politika). Kreipkitės į administratorių.",
-            "fileAssociationIntegrationStore": "Failų tipus registruoja Microsoft Store paketas; keiskite numatytuosius Windows Settings > Numatytosios programos."
+            "autostartStoreDesc": "Microsoft Store versijoje paleidimą prisijungiant valdo paketas (StartupTask).",
+            "autostartStoreDisabledByUser": "AeroFTP paleidimas prisijungiant išjungtas sistemoje Windows. Įjunkite jį per Task Manager > Paleisties programos, tada vėl atidarykite Nustatymus.",
+            "autostartStoreDisabledByPolicy": "Paleidimą blokuoja įrenginio strategija (grupės strategija). Kreipkitės į administratorių.",
+            "fileAssociationIntegrationStore": "Failų tipus registruoja Microsoft Store paketas; numatytąsias programas pakeiskite per Windows Settings > Numatytosios programos."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4550,7 +4550,7 @@
                 "snapPackage": "Snap paketas",
                 "tauriRuntime": "Tauri vykdymo aplinka",
                 "browser": "Naršyklė",
-                "installFormat": "Įdiegimas",
+                "installFormat": "Diegimas",
                 "installStore": "Microsoft Store"
             },
             "logs": {

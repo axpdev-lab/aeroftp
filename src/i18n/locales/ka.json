@@ -1443,10 +1443,10 @@
             "exportAccountUnbound": "პროფილების სია არ არის მიბმული ანგარიშზე; არაფერი ექსპორტირდა.",
             "exportAccountChanged": "აქტიური ანგარიში შეიცვალა; არაფერი ექსპორტირდა.",
             "exportAccountChangedDuringSave": "აქტიური ანგარიში შეიცვალა შენახვის დიალოგის ღია მდგომარეობისას; არაფერი ექსპორტირდა.",
-            "autostartStoreDesc": "Microsoft Store ვერსიაში სთართუპ პაკეტიით იმართება (StartupTask).",
-            "autostartStoreDisabledByUser": "Windows-ში AeroFTP-ისთვის სთართუპ გამორთულია. ენაბლე ეს Task Manager > სთართუპ აპებში, შემდეგ კვლავ შეინახე პარამეტრები.",
-            "autostartStoreDisabledByPolicy": "სთართუპ ბლოკირებულია დევიცესთან პოლითიკათ (ძგუფის პოლითიკათ). დაუკავშირდ თკვენი ადმინისთრათორი.",
-            "fileAssociationIntegrationStore": "ფაილი თიპის რეგისთრაცია, Microsoft Store პაკეტი. Windows Settings > დეფაულთ აპებში შეცვალე დეფაულთები."
+            "autostartStoreDesc": "Microsoft Store-ის ვერსიაში ავტომატურ გაშვებას მართავს პაკეტი (StartupTask).",
+            "autostartStoreDisabledByUser": "AeroFTP-ის ავტომატური გაშვება გამორთულია Windows-ში. ჩართეთ ის Task Manager > გაშვების აპები განყოფილებაში, შემდეგ ხელახლა გახსენით პარამეტრები.",
+            "autostartStoreDisabledByPolicy": "ავტომატური გაშვება დაბლოკილია მოწყობილობის პოლიტიკით (ჯგუფური პოლიტიკა). დაუკავშირდით თქვენს ადმინისტრატორს.",
+            "fileAssociationIntegrationStore": "ფაილის ტიპებს არეგისტრირებს Microsoft Store-ის პაკეტი; ნაგულისხმევი პარამეტრები შეცვალეთ Windows Settings > ნაგულისხმევი აპები განყოფილებაში."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4550,7 +4550,7 @@
                 "snapPackage": "Snap პაკეტი",
                 "tauriRuntime": "Tauri Runtime",
                 "browser": "ბრაუზერი",
-                "installFormat": "ინსთალი",
+                "installFormat": "დაყენება",
                 "installStore": "Microsoft Store"
             },
             "logs": {

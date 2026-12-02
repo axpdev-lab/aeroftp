@@ -1443,10 +1443,10 @@
             "exportAccountUnbound": "Nid yw y rhestr proffiliau'n gysylltiedig â chyfrif; does dim byd wedi'i allforio.",
             "exportAccountChanged": "Newidiwyd y cyfrif yn weithredol; does dim byd wedi'i allforio.",
             "exportAccountChangedDuringSave": "Newidiwyd y cyfrif yn weithredol tra dangosai'r deialog cadw; does dim byd wedi'i allforio.",
-            "autostartStoreDesc": "Yn y fersiwn Microsoft Store, mae'r cychwyn yn cael ei reoli gan y pecyn (StartupTask).",
-            "autostartStoreDisabledByUser": "Mae cychwyn AeroFTP wedi'i analluogi yn Windows. Gallwchwch ef yn Task Manager > Apiau cychwyn, yna ailagorwch Gosodiadau.",
-            "autostartStoreDisabledByPolicy": "Mae'r cychwyn wedi'i rwystro gan bolisi'r ddyfais (polisi grŵp). Cysylltwch â'ch gweinyddwr.",
-            "fileAssociationIntegrationStore": "Mae mathau ffeiliau wedi'u cofrestru gan becyn Microsoft Store; newidiwch y rhagosodiadau yn Windows Settings > Apiau rhagosodedig."
+            "autostartStoreDesc": "Yn fersiwn Microsoft Store, mae'r pecyn yn rheoli cychwyn wrth fewngofnodi (StartupTask).",
+            "autostartStoreDisabledByUser": "Mae cychwyn wedi'i ddiffodd ar gyfer AeroFTP yn Windows. Galluogwch ef yn Task Manager > Apiau cychwyn, yna ailagorwch y Gosodiadau.",
+            "autostartStoreDisabledByPolicy": "Mae cychwyn wedi'i rwystro gan bolisi dyfais (polisi grŵp). Cysylltwch â'ch gweinyddwr.",
+            "fileAssociationIntegrationStore": "Mae mathau o ffeiliau wedi'u cofrestru gan becyn Microsoft Store; newidiwch y rhagosodiadau yn Windows Settings > Apiau rhagosodedig."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4550,7 +4550,7 @@
                 "snapPackage": "Pecyn Snap",
                 "tauriRuntime": "Amser Rhedeg Tauri",
                 "browser": "Porwr",
-                "installFormat": "Gosod",
+                "installFormat": "Gosodiad",
                 "installStore": "Microsoft Store"
             },
             "logs": {

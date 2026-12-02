@@ -1443,10 +1443,10 @@
             "exportAccountUnbound": "Պրոֆիլների ցանկը կապված չի հաշվի հետ; ոչինչ չի արտահանվեց։",
             "exportAccountChanged": "Ակտիվ Հաշիվը փոխվել է; ոչինչ չի արտահանվեց։",
             "exportAccountChangedDuringSave": "Ակտիվ Հաշիվը փոխվել է, այս երկխոսության պահպանման բացվելուց հետո; ոչինչ չի արտահանվեց։",
-            "autostartStoreDesc": "Microsoft Store-ի տառբեռակում մսակումը կառավվում ե փաթեթ-ի (StartupTask).",
-            "autostartStoreDisabledByUser": "Windows-ում AeroFTP-ի համառ մսակումը անջած ե. միած նե Task Manager > մսակում ապպնեռ-ում, հետօ նօռիծ բացա Կարգավորումներ.",
-            "autostartStoreDisabledByPolicy": "մսակումը բլօկավվում ե համակառգճի պօլիտիկա-ի (խմբաըին պօլիտիկա). կապվեծ ձեռ ադմինիստռաօռի.",
-            "fileAssociationIntegrationStore": "ֆաըլ տիպնեռի ռեգիստռածիա, Microsoft Store փաթեթ. Windows Settings > լռաըին ապպնեռ-ում պօխօղ լռաըին ապպնեռը."
+            "autostartStoreDesc": "Microsoft Store-ի տարբերակում ինքնագործարկումը կառավարվում է փաթեթի կողմից (StartupTask)։",
+            "autostartStoreDisabledByUser": "AeroFTP-ի ինքնագործարկումն անջատված է Windows-ում։ Միացրեք այն Task Manager > Գործարկման հավելվածներ բաժնում, ապա կրկին բացեք Կարգավորումները։",
+            "autostartStoreDisabledByPolicy": "Ինքնագործարկումն արգելափակված է սարքի քաղաքականությամբ (խմբային քաղաքականություն)։ Դիմեք ձեր ադմինիստրատորին։",
+            "fileAssociationIntegrationStore": "Ֆայլերի տեսակները գրանցում է Microsoft Store-ի փաթեթը։ Լռելյայն հավելվածները փոխեք Windows Settings > Լռելյայն հավելվածներ բաժնում։"
         },
         "devtools": {
             "title": "AeroTools",
@@ -4543,7 +4543,7 @@
                 "snapPackage": "Snap փաթեթ",
                 "tauriRuntime": "Tauri միջավայր",
                 "browser": "Բրաուզեր",
-                "installFormat": "ինստալլի",
+                "installFormat": "Տեղադրում",
                 "installStore": "Microsoft Store"
             },
             "logs": {
