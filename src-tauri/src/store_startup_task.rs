@@ -101,14 +101,19 @@ fn startup_task() -> windows::core::Result<windows::ApplicationModel::StartupTas
 }
 
 #[cfg(windows)]
-fn info_from(task: &windows::ApplicationModel::StartupTask) -> StoreStartupTaskInfo {
-    let state = task.State().map(|s| s.0).unwrap_or(-1);
+fn info_from(
+    task: &windows::ApplicationModel::StartupTask,
+) -> windows::core::Result<StoreStartupTaskInfo> {
+    // Propagate a State() error: an OS fault must surface as a failed
+    // command, never as a synthetic state the frontend could read as
+    // "disabled".
+    let state = task.State()?.0;
     let name = startup_task_state_name(state);
-    StoreStartupTaskInfo {
+    Ok(StoreStartupTaskInfo {
         task_id: STARTUP_TASK_ID.to_string(),
         state: name.to_string(),
         can_enable: matches!(name, "disabled" | "enabled"),
-    }
+    })
 }
 
 #[tauri::command]
@@ -119,7 +124,12 @@ pub async fn store_startup_task_state() -> Result<StoreStartupTaskInfo, String> 
             tauri::async_runtime::spawn_blocking(|| startup_task().map_err(|e| e.to_string()))
                 .await
                 .map_err(|e| e.to_string())??;
-        Ok(info_from(&task))
+        let info = tauri::async_runtime::spawn_blocking(move || {
+            info_from(&task).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok(info)
     }
     #[cfg(not(windows))]
     {
