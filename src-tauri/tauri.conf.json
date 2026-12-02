@@ -87,7 +87,8 @@
                     "gstreamer1.0-plugins-bad"
                 ],
                 "recommends": [
-                    "python3-nautilus"
+                    "python3-nautilus",
+                    "pkexec | policykit-1"
                 ],
                 "files": {
                     "/usr/share/doc/aeroftp/THIRD-PARTY-NOTICES.md": "../THIRD-PARTY-NOTICES.md",
@@ -152,6 +153,9 @@
                 "depends": [
                     "libacl.so.1()(64bit)"
                 ],
+                "recommends": [
+                    "/usr/bin/pkexec"
+                ],
                 "files": {
                     "/usr/share/doc/aeroftp/THIRD-PARTY-NOTICES.md": "../THIRD-PARTY-NOTICES.md",
                     "/usr/lib/aeroftp/aeroftp-cli": "target/release/aeroftp-dispatch-bundle/aeroftp-cli",
@@ -161,6 +165,7 @@
                     "/usr/share/mime/packages/com.aeroftp.AeroVault.xml": "../com.aeroftp.AeroVault.xml",
                     "/usr/share/polkit-1/actions/com.aeroftp.update.policy": "resources/com.aeroftp.update.policy",
                     "/usr/lib/aeroftp/aeroftp-update-helper": "resources/aeroftp-update-helper",
+                    "/usr/lib/aeroftp/RPM-GPG-KEY-aeroftp.asc": "resources/RPM-GPG-KEY-aeroftp.asc",
                     "/usr/lib/aeroftp/aeroftp-restart-helper": "resources/aeroftp-restart-helper",
                     "/usr/share/icons/hicolor/16x16/mimetypes/application-x-aerovault.png": "icons/mimetypes/application-x-aerovault-16.png",
                     "/usr/share/icons/hicolor/24x24/mimetypes/application-x-aerovault.png": "icons/mimetypes/application-x-aerovault-24.png",

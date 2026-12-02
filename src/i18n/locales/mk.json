@@ -1439,7 +1439,10 @@
             "templateLogImported": "Шаблонот за конфигурација е увезен: {imported} увезени, {skipped} прескокнати, {invalid} невалидни",
             "templateLogBlocks": "Блокови: {blocks}",
             "templateDuplicateInTemplate": "дупликат во шаблонот",
-            "templateSelectProfile": "Увези {name}"
+            "templateSelectProfile": "Увези {name}",
+            "exportAccountUnbound": "Список на профили не е поврзан со сметка; ништо не е извезено.",
+            "exportAccountChanged": "Активна сметка се промени; ништо не е извезено.",
+            "exportAccountChangedDuringSave": "Активна сметка се промени откако е отворен овој дијалог за зачувување; ништо не е извезено."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2292,6 +2295,7 @@
             "infinicloudDiscovering": "Откривање јазол сервер на InfiniCloud...",
             "rebexDemoDisclaimer": "Демо сервер само за читање обезбеден од Rebex. Rebex развива .NET библиотеки и сервери за безбеден пренос на датотеки (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Поврзете се со било кој S3-компатибилен сервис за складирање",
+            "discoverSwiftGeneric": "Самохостирано складирање на објекти OpenStack Swift (Keystone v2 или TempAuth)",
             "discoverCustomWebdav": "Поврзете се со било кој WebDAV-компатибилен сервер",
             "discoverAmazonS3": "Amazon Web Services S3 облак за складирање објекти",
             "discoverGoogleCloudStorage": "Google Cloud S3-компатибилно складирање објекти (5 GB бесплатно)",
@@ -4962,7 +4966,8 @@
             "relocateAlreadyPresent": "„{name}“ е веќе зачуван во {user}",
             "relocateError": "Серверот не може да се пренесе: {error}",
             "relocateWrongPassword": "Погрешна лозинка за {user}.",
-            "relocateSecretsNotCopied": "„{name}“ стигна до {user}, но зачуваната лозинка или токен не стигнаа, па ќе ги побара повторно таму."
+            "relocateSecretsNotCopied": "„{name}“ стигна до {user}, но зачуваната лозинка или токен не стигнаа, па ќе ги побара повторно таму.",
+            "relocateMovedCleanupFailed": "\"{name}\" е преместен кај {user}, но неговата сесија на Proton Drive не можеше да се отстрани од изворната сметка."
         },
         "cyberTools": {
             "title": "Безбедносни алатки",
@@ -5942,7 +5947,9 @@
                 "months": "{count} мес"
             },
             "demoTabLabel": "Демо: {protocol}",
-            "newTabLabel": "Ново: {name}"
+            "newTabLabel": "Ново: {name}",
+            "protonSessionEndsAtUnlock": "Сесијата Proton на овој профил завршува при следното отклучување на оваа сметка, освен ако ја користи друга сметка на овој компјутер.",
+            "profileSecretsNotRemoved": "Профилот беше отстранет, но некои од неговите зачувани податоци за најава не можеа да се избришат од сефот."
         },
         "gitlab": {
             "projectPath": "Патека на проект",

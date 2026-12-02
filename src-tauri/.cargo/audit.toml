@@ -87,6 +87,12 @@
 #           advisories on heapless 0.7.17, reached only through postcard 1.1.3 in the
 #           iroh/peer-l0 graph; no compatible patched release, no affected function
 #           called. Added with the reach and the exit path; see below.)
+# Reviewed: 2026-11-30 (RUSTSEC-2026-0620 published 2026-11-29: curve25519-dalek
+#           AVX-512 backend arithmetic bug, patched only in >= 5.1.0. BUMPED
+#           curve25519-dalek 5.0.0 -> 5.1.0 in this lock (russh, iroh-base,
+#           ed25519-dalek 3), lock version, checksum and edges only. Added the ID
+#           for the 4.1.3 copy, which has no patched 4.x release, and for the
+#           5.0.0-rc.0 copy in the standalone peer-l0 lock; see below.)
 
 [advisories]
 ignore = [
@@ -524,6 +530,37 @@ ignore = [
     "RUSTSEC-2026-0580",  # heapless 0.7.17 pool treiber stack race (not called)
     "RUSTSEC-2026-0581",  # heapless 0.7.17 Deque::make_contiguous (not called)
     "RUSTSEC-2026-0582",  # heapless 0.7.17 IndexMap::insert (not called)
+
+    # ----------------------------------------------------------------
+    # RUSTSEC-2026-0620 - curve25519-dalek AVX-512 backend arithmetic bug
+    # ----------------------------------------------------------------
+    # Published 2026-11-29. On the AVX-512 backend only, a scalar
+    # multiplication on an attacker-chosen Edwards or Ristretto point can give a
+    # wrong result. The serial, fiat and simd (AVX2) backends are not affected.
+    # Patched only in curve25519-dalek >= 5.1.0.
+    #
+    # This lock: the 5.0.0 copy (russh, iroh-base, ed25519-dalek 3) is bumped
+    # to 5.1.0, so the ignore does not cover it. What remains:
+    #   - 4.1.3 <- ed25519-dalek 2.2.0, x25519-dalek 2.0.1, pgp 0.21.0 (and
+    #     through them openidconnect, proton-rpgp, peer-l0). All of them
+    #     require curve25519-dalek ^4 and no 4.x release carries the fix.
+    #     In 4.1.3 the AVX-512 backend is selected only under cfg(nightly):
+    #     src/backend/mod.rs get_selected_backend() and every Avx512 match arm
+    #     are #[cfg(all(curve25519_dalek_backend = "simd", nightly))], and
+    #     build.rs emits `nightly` only when the rustc channel is Nightly.
+    #     rust-toolchain.toml and every workflow pin stable 1.97.1, so the
+    #     backend is not compiled and the AVX2 or serial backend runs.
+    #   - 5.0.0-rc.0 in src-tauri/peer-l0/Cargo.lock (standalone spike lock;
+    #     the app build resolves peer-l0 through this lock, on 5.1.0). iroh
+    #     1.0.0 pins it with `=5.0.0-rc.0`. Its AVX-512 backend needs
+    #     --cfg curve25519_dalek_backend="unstable_avx512" on nightly, and
+    #     build.rs panics if that cfg is set on stable; nothing here sets it.
+    #
+    # Exit path: remove this ignore when pgp, ed25519-dalek 2 and x25519-dalek 2
+    # users in the graph move to curve25519-dalek >= 5.1.0, and the peer-l0
+    # lock moves off iroh 1.0.0. Re-check before any switch to a nightly
+    # toolchain or a build with -C target-cpu=native.
+    "RUSTSEC-2026-0620",  # curve25519-dalek AVX-512 backend (5.0.0 bumped to 5.1.0; 4.1.3 and peer-l0 5.0.0-rc.0 stable-only, backend not compiled)
 ]
 
 # We do NOT ignore "informational" advisories blanket-style. Each ignore is
