@@ -139,6 +139,42 @@ describe('Windows installer / Settings registration contract', () => {
     expect(task.getAttribute('Enabled')).toBe('false');
     expect(task.getAttribute('Arguments')).toBeNull();
   });
+  it('ships every MSIX asset the build script requires, at its declared pixel size', () => {
+    // mirrors $requiredAssets in scripts/build-msix.ps1, including the
+    // unplated target-size variants the PRI index picks up by name
+    const expected: Record<string, [number, number]> = {
+      'StoreLogo.png': [50, 50],
+      'StoreLogo.scale-200.png': [100, 100],
+      'Square44x44Logo.png': [44, 44],
+      'Square44x44Logo.scale-200.png': [88, 88],
+      'Square150x150Logo.png': [150, 150],
+      'Square150x150Logo.scale-200.png': [300, 300],
+      'Square310x310Logo.png': [310, 310],
+      'Square310x310Logo.scale-200.png': [620, 620],
+      'Wide310x150Logo.png': [310, 150],
+      'Wide310x150Logo.scale-200.png': [620, 300],
+      'SplashScreen.png': [620, 300],
+      'SplashScreen.scale-200.png': [1240, 600],
+      'Square44x44Logo.targetsize-16.png': [16, 16],
+      'Square44x44Logo.targetsize-24.png': [24, 24],
+      'Square44x44Logo.targetsize-32.png': [32, 32],
+      'Square44x44Logo.targetsize-48.png': [48, 48],
+      'Square44x44Logo.targetsize-256.png': [256, 256],
+      'Square44x44Logo.targetsize-16_altform-unplated.png': [16, 16],
+      'Square44x44Logo.targetsize-24_altform-unplated.png': [24, 24],
+      'Square44x44Logo.targetsize-32_altform-unplated.png': [32, 32],
+      'Square44x44Logo.targetsize-48_altform-unplated.png': [48, 48],
+      'Square44x44Logo.targetsize-256_altform-unplated.png': [256, 256],
+    };
+    for (const [name, [w, h]] of Object.entries(expected)) {
+      const p = `src-tauri/msix/Assets/${name}`;
+      expect(fsExists(p), `asset exists: ${p}`).toBe(true);
+      const buf = readFileSync(p);
+      expect(buf.subarray(0, 8).toString('hex'), `${name} is a PNG`).toBe('89504e470d0a1a0a');
+      // PNG IHDR: width/height are big-endian uint32 at offsets 16 and 20
+      expect([buf.readUInt32BE(16), buf.readUInt32BE(20)], `${name} is ${w}x${h}`).toEqual([w, h]);
+    }
+  });
   it('covers every bundled AeroFTP type and never sets an extension default', () => {
     const config = JSON.parse(read('src-tauri/tauri.conf.json'));
     expect(catalog.owned.map(t => t.extension).sort()).toEqual(config.bundle.fileAssociations.flatMap((item: { ext: string[] }) => item.ext).sort());

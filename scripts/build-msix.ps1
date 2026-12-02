@@ -129,16 +129,22 @@ try {
   if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
   New-Item -ItemType Directory -Path $stage | Out-Null
 
-  foreach ($bin in @('AeroFTP.exe', 'aeroftp-cli.exe', 'aeroftp-dispatch.exe')) {
+  foreach ($bin in @('AeroFTP.exe', 'aeroftp-cli.exe')) {
     $src = Join-Path $BundleDir $bin
     if (-not (Test-Path $src)) { throw "Missing $bin in $BundleDir (run tauri build first)" }
     Copy-Item $src (Join-Path $stage $bin)
   }
   # `aftp` short-name launcher: a copy of the dispatcher, exactly as NSIS does
-  # (installer/hooks.nsh); the dispatcher routes by argv[0].
-  Copy-Item (Join-Path $BundleDir 'aeroftp-dispatch.exe') (Join-Path $stage 'aftp.exe')
-  # Never staged: portable.marker, the portable README.txt, aeroftp-app.exe and
-  # seed_test_profiles (in-place updater / portable-only payloads).
+  # (installer/hooks.nsh); the dispatcher routes by argv[0]. The dispatcher
+  # itself is NOT staged: no Application points at aeroftp-dispatch.exe (its
+  # GUI route expects aeroftp-gui.exe, absent from the package); it only serves
+  # as the copy source for aftp.exe.
+  $dispatch = Join-Path $BundleDir 'aeroftp-dispatch.exe'
+  if (-not (Test-Path $dispatch)) { throw "Missing aeroftp-dispatch.exe in $BundleDir (run tauri build first)" }
+  Copy-Item $dispatch (Join-Path $stage 'aftp.exe')
+  # Never staged: portable.marker, the portable README.txt, aeroftp-app.exe,
+  # seed_test_profiles, aeroftp-dispatch.exe itself (in-place updater /
+  # portable-only payloads; the dispatcher only feeds the aftp.exe copy).
 
   Copy-Item (Join-Path $RepoRoot 'LICENSE') (Join-Path $stage 'LICENSE')
   Copy-Item (Join-Path $RepoRoot 'THIRD-PARTY-NOTICES.md') (Join-Path $stage 'THIRD-PARTY-NOTICES.md')
@@ -166,7 +172,12 @@ try {
     'SplashScreen.scale-200.png', 'StoreLogo.scale-200.png'
   ) + @('Square44x44Logo.targetsize-16.png', 'Square44x44Logo.targetsize-24.png',
        'Square44x44Logo.targetsize-32.png', 'Square44x44Logo.targetsize-48.png',
-       'Square44x44Logo.targetsize-256.png')
+       'Square44x44Logo.targetsize-256.png') +
+    @('Square44x44Logo.targetsize-16_altform-unplated.png',
+      'Square44x44Logo.targetsize-24_altform-unplated.png',
+      'Square44x44Logo.targetsize-32_altform-unplated.png',
+      'Square44x44Logo.targetsize-48_altform-unplated.png',
+      'Square44x44Logo.targetsize-256_altform-unplated.png')
   $missing = @($requiredAssets | Where-Object { -not (Test-Path (Join-Path $assetsSrc $_)) })
   if ($missing.Count -gt 0) {
     if (-not $GenerateAssets) {
@@ -185,6 +196,9 @@ try {
     & $magick (Join-Path $assetsSrc 'StoreLogo.png')         -resize 100x100 (Join-Path $assetsSrc 'StoreLogo.scale-200.png')
     foreach ($n in @(16, 24, 32, 48, 256)) {
       & $magick (Join-Path $icons 'icon.png') -resize "${n}x${n}" (Join-Path $assetsSrc "Square44x44Logo.targetsize-$n.png")
+      # unplated variants: same pixels, no background plate, so taskbar/Start
+      # show the icon without a boxed background at these target sizes
+      & $magick (Join-Path $icons 'icon.png') -resize "${n}x${n}" (Join-Path $assetsSrc "Square44x44Logo.targetsize-${n}_altform-unplated.png")
     }
     & $magick (Join-Path $icons 'icon.png') -resize 130x130 -background none -gravity center -extent 310x150  (Join-Path $assetsSrc 'Wide310x150Logo.png')
     & $magick (Join-Path $icons 'icon.png') -resize 260x260 -background none -gravity center -extent 620x300  (Join-Path $assetsSrc 'Wide310x150Logo.scale-200.png')
@@ -247,11 +261,50 @@ try {
   }
 
   # --- PRI (en-us default) then pack ---
+  # /of is mandatory: without it makepri writes resources.pri to its own
+  # current directory and the package ships without the resource index, so
+  # every scale-200 / targetsize asset would be dead weight.
   $priConfig = Join-Path $runTemp 'priconfig.xml'
   & $makepri createconfig /o /cf $priConfig /pv 10.0.0 /dq en-us
   if ($LASTEXITCODE -ne 0) { throw "makepri createconfig failed ($LASTEXITCODE)" }
-  & $makepri new /cf $priConfig /pr $stage /o
+  # single MSIX = single PRI: Microsoft guidance says to omit the packaging
+  # node from the PRI config, so no resource pack ever splits off
+  [xml]$priCfgDoc = Get-Content $priConfig -Raw
+  # the MakePri config schema calls the node <packaging> all lowercase, direct
+  # child of the <resources> root; match case-insensitively but stay anchored,
+  # so a nested element with the same name is never touched
+  $packagingXpath = "/*/*[translate(local-name(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='packaging']"
+  foreach ($packaging in @($priCfgDoc.SelectNodes($packagingXpath))) {
+    $packaging.ParentNode.RemoveChild($packaging) | Out-Null
+  }
+  $priCfgDoc.Save($priConfig)
+  $priPath = Join-Path $stage 'resources.pri'
+  & $makepri new /cf $priConfig /pr $stage /of $priPath /o
   if ($LASTEXITCODE -ne 0) { throw "makepri new failed ($LASTEXITCODE)" }
+  $stagedPri = @(Get-ChildItem $stage -Filter '*.pri')
+  if ($stagedPri.Count -ne 1 -or $stagedPri[0].Name -ne 'resources.pri' -or $stagedPri[0].Length -eq 0) {
+    throw 'makepri new must produce exactly one non-empty resources.pri in the stage'
+  }
+  # dump the index and require the qualified candidates under the
+  # Square44x44Logo.png NamedResource; a plain substring search could match
+  # file names anywhere in the dump instead of real qualifiers
+  $priDump = Join-Path $runTemp 'resources.pri.xml'
+  & $makepri dump /if $priPath /of $priDump /dt Detailed
+  if ($LASTEXITCODE -ne 0) { throw "makepri dump failed ($LASTEXITCODE)" }
+  [xml]$dumpDoc = Get-Content $priDump -Raw
+  $logoResources = @($dumpDoc.SelectNodes('//*[local-name()="NamedResource"]') |
+    Where-Object { $_.name -and $_.name.ToLowerInvariant().EndsWith('square44x44logo.png') })
+  if ($logoResources.Count -eq 0) { throw 'resources.pri dump has no NamedResource for Square44x44Logo.png' }
+  $quals = @()
+  foreach ($nr in $logoResources) {
+    foreach ($c in @($nr.Candidate)) { if ($c.qualifiers) { $quals += $c.qualifiers.ToLowerInvariant() } }
+  }
+  if (-not ($quals | Where-Object { $_ -match 'scale-200' })) {
+    throw 'resources.pri: Square44x44Logo.png has no Scale-200 candidate'
+  }
+  if (-not ($quals | Where-Object { $_ -match 'targetsize-\d+' -and $_ -match 'unplated' })) {
+    throw 'resources.pri: Square44x44Logo.png has no TargetSize+Unplated candidate'
+  }
 
   $msix = Join-Path $OutputDir "AeroFTP-$pkgVersion-x64.msix"
   if (Test-Path $msix) { Remove-Item -Force $msix }
@@ -278,6 +331,10 @@ try {
   }
   foreach ($f in @('AeroFTP.exe','aeroftp-cli.exe','aftp.exe','AppxManifest.xml','LICENSE','THIRD-PARTY-NOTICES.md')) {
     if (-not (Test-Path (Join-Path $unpack $f))) { throw "Packaged msix is missing $f" }
+  }
+  $unpackPri = Join-Path $unpack 'resources.pri'
+  if (-not (Test-Path $unpackPri) -or (Get-Item $unpackPri).Length -eq 0) {
+    throw 'Packaged msix is missing a non-empty resources.pri'
   }
 
   # --- Optional test signing for phase-4 sideloading (never commit secrets) ---
