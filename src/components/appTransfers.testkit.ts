@@ -254,6 +254,7 @@ export function fixture(options: Options = {}) {
   const deleteGesturesRef = { current: [] as string[] };
   const retryCallbacksRef = { current: new Map<string, () => Promise<void>>() };
   const toastError = vi.fn();
+  const tMock = vi.fn((key: string, _params?: Record<string, unknown>) => key);
   const showToastNotifications = options.toastNotifications ?? true;
   // One shared Activity Log list, as in App (activityLog.log): notify writes
   // its line here (App.tsx:2722) and humanLog's writers too, so a test can
@@ -349,7 +350,12 @@ export function fixture(options: Options = {}) {
     effectiveMaxConcurrentTransfers: 4, retryCount: 1, timeoutSeconds: 30,
     downloadSegments: 0, sftpDownloadPreset: 'balanced', supportsFtpTransferPresets: false,
     buildSftpDownloadPresetPayload: () => ({}), resolveFtpDownloadSegments: () => 0,
-    formatBytes: (size: number) => String(size), t: (key: string) => key, notify, toastError, showToastNotifications, withoutErrorTag,
+    formatBytes: (size: number) => String(size),
+    // A mock that answers the key only (as before), so notify assertions on
+    // exact arguments keep working; a test can still inspect the params of
+    // any t() call through the mock to pin which path a failure line names.
+    t: tMock,
+    notify, toastError, showToastNotifications, withoutErrorTag,
     formatTransferErrorReason, pushPendingFileEntry, removePendingFileEntry,
     refreshLocalPanelForPath, loadRemoteFiles, loadLocalFiles, crossPanelDropRef, setScanningState: vi.fn(), INITIAL_SCANNING_STATE,
     requestGitHubBatchCommitMessage, setGitHubSyncWarning: vi.fn(),
@@ -398,5 +404,5 @@ export function fixture(options: Options = {}) {
   const switchServer = (change: Partial<ConnectionParams> = { server: 'b.example' }) => {
     live.params = { ...live.params, ...change };
   };
-  return { hardStop, nativeCancel, switchVault, aeroVaultSessionRef: context.aeroVaultSessionRef, switchServer, liveConnectionParams, connectPhase: context.remoteConnectPhaseRef, teardowns: context.backendTeardownsRef, uncertain: context.backendUncertainRef, confirmations: context.backendConfirmationsRef, snapshotQueuedTarget: targetChecks.snapshotQueuedTarget, targetChecks, saveDevToolsFile, fileClipboardRef: context.fileClipboardRef, clipboardCopy, clipboardCut, clipboardPaste, downloadFile, uploadFile, drop, invoke, written, commits, panels, setSelectedRemoteFiles: context.setSelectedRemoteFiles, checkOverwrite, checkFolderOverwrite, requestGitHubBatchCommitMessage, notify, toastError, humanLog, activityLogEntries, errorLogEntries: () => activityLogEntries.filter(e => e.status === 'error'), transferQueue, row, batchCancelledRef, stopCountRef, deleteGesturesRef, retryCallbacksRef, retryAllFailedItems, refreshLocalPanelForPath, loadRemoteFiles };
+  return { hardStop, nativeCancel, switchVault, aeroVaultSessionRef: context.aeroVaultSessionRef, switchServer, liveConnectionParams, connectPhase: context.remoteConnectPhaseRef, teardowns: context.backendTeardownsRef, uncertain: context.backendUncertainRef, confirmations: context.backendConfirmationsRef, snapshotQueuedTarget: targetChecks.snapshotQueuedTarget, targetChecks, saveDevToolsFile, fileClipboardRef: context.fileClipboardRef, clipboardCopy, clipboardCut, clipboardPaste, downloadFile, uploadFile, drop, invoke, written, commits, panels, setSelectedRemoteFiles: context.setSelectedRemoteFiles, checkOverwrite, checkFolderOverwrite, requestGitHubBatchCommitMessage, notify, toastError, t: tMock, humanLog, activityLogEntries, errorLogEntries: () => activityLogEntries.filter(e => e.status === 'error'), transferQueue, row, batchCancelledRef, stopCountRef, deleteGesturesRef, retryCallbacksRef, retryAllFailedItems, refreshLocalPanelForPath, loadRemoteFiles };
 }

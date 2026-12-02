@@ -199,6 +199,9 @@ describe('pre-review #1643: error without start, read-only marker, late-start ra
         expect(errorEntries).toHaveLength(1);
         expect(errorEntries[0].message).toContain('activity.upload_error_reason');
         expect(errorEntries[0].message).toContain('Storage quota exceeded');
+        // The failure entry reports the caller's target, not the event path.
+        expect(errorEntries[0].message).toContain('/Test-Quota/x.bin');
+        expect(errorEntries[0].message).not.toContain('/shown/x.bin');
         // The pending target was consumed, not leaked.
         expect(controls.pendingFileTargetPaths.current.get('x.bin')).toBeUndefined();
         expect(toastErrorOnly).not.toHaveBeenCalled(); // file_error has no toast branch
@@ -282,6 +285,57 @@ describe('pre-review #1643: error without start, read-only marker, late-start ra
         expect(errorEntries[0].message).toContain('error.restrictedChar');
         expect(errorEntries[0].message).toContain('|');
         expect(errorEntries[0].message).toContain('Jottacloud');
+    });
+
+    it('(f) a late start of ANOTHER transfer with the same filename opens its own line and leaves the earlier failure unchanged', async () => {
+        const { entries, controls } = await mount('/', '/home/u');
+        const logId = 'log_f_1';
+        entries.push({ id: logId, operation: 'UPLOAD', status: 'running', message: 'UPLOAD report.csv' });
+        controls.pendingFileLogIds.current.set('report.csv', [logId]);
+
+        // Transfer A fails before its start: the failure line is finalized.
+        await emit({ event_type: 'error', transfer_id: 't-a', filename: 'report.csv', direction: 'upload', message: 'quota exceeded' });
+        expect(entries.filter(e => e.status === 'error')).toHaveLength(1);
+
+        // Transfer B, same filename, starts later: it must NOT adopt A's line.
+        await emit({ event_type: 'start', transfer_id: 't-b', filename: 'report.csv', direction: 'upload' });
+        expect(entries).toHaveLength(2); // A's failure line plus B's own new line
+        expect(entries[0]).toMatchObject({ id: logId, status: 'error' });
+        expect(entries[1].status).toBe('running');
+
+        // B fails: its own line is updated, A's failure message is untouched.
+        await emit({ event_type: 'error', transfer_id: 't-b', filename: 'report.csv', direction: 'upload', message: 'disk full' });
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(2);
+        expect(errorEntries[0]).toMatchObject({ id: logId });
+        expect(errorEntries[0].message).toContain('quota exceeded');
+        expect(errorEntries[0].message).not.toContain('disk full');
+        expect(errorEntries[1].message).toContain('disk full');
+    });
+
+    it('(g) a terminal event reuses the target bound at start and never consumes another transfer\'s pending target', async () => {
+        const { entries, controls } = await mount('/', '/home/u');
+        // Two same-named transfers registered their real targets, in order.
+        controls.pendingFileTargetPaths.current.set('report.csv', ['/a/report.csv', '/b/report.csv']);
+
+        // A starts: it consumes and binds the first target.
+        await emit({ event_type: 'start', transfer_id: 't-a', filename: 'report.csv', direction: 'upload' });
+        expect(controls.pendingFileTargetPaths.current.get('report.csv')).toEqual(['/b/report.csv']);
+
+        // A fails before B starts: the terminal handler must reuse A's bound
+        // target, not consume B's entry.
+        await emit({ event_type: 'error', transfer_id: 't-a', filename: 'report.csv', direction: 'upload', message: 'boom' });
+        expect(controls.pendingFileTargetPaths.current.get('report.csv')).toEqual(['/b/report.csv']);
+        const aLine = entries.find(e => e.status === 'error');
+        expect(aLine?.message).toContain('/a/report.csv');
+        expect(aLine?.message).not.toContain('/b/report.csv');
+
+        // B starts afterwards and still gets its own registered target.
+        await emit({ event_type: 'start', transfer_id: 't-b', filename: 'report.csv', direction: 'upload' });
+        expect(controls.pendingFileTargetPaths.current.get('report.csv')).toBeUndefined();
+        const bStart = entries[entries.length - 1];
+        expect(bStart.status).toBe('running');
+        expect(bStart.message).toContain('/b/report.csv');
     });
 });
 

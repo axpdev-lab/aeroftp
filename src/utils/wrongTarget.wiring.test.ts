@@ -902,7 +902,12 @@ describe('a local file uploaded into another folder of a vault overlay', () => {
         other.clipboardCopy([{ name: 'up.txt', path: `${LOCAL}/up.txt`, is_dir: false }], false, LOCAL);
         await other.clipboardPaste(true, INBOX);
         expect(other.invoke.mock.calls.filter(([command]) => command === 'aerovault_overlay_add_file')).toEqual([]);
-        expect(other.notify.error).toHaveBeenCalled();
+        // uploadFile's catch already wrote the single failure line (the
+        // listing refused before any write), so the paste catch toasts only:
+        // a notify.error here would add a second Activity Log entry.
+        expect(other.errorLogEntries()).toHaveLength(1);
+        expect(other.notify.error).not.toHaveBeenCalled();
+        expect(other.notify.errorToastOnly).toHaveBeenCalled();
     });
 });
 
@@ -977,7 +982,12 @@ describe('a transfer plan whose server changes during its first entry', () => {
         await execute();
         expect(queuedTargetProblem(staged.queuedTarget)).toBeNull();
         expect(f.invoke.mock.calls.filter(([command]) => command === single)).toHaveLength(1);
-        expect(f.notify.error).toHaveBeenCalledTimes(1);
+        // The backend refused the first entry's epoch: uploadFile/downloadFile
+        // already wrote that entry's single failure line before rethrowing, so
+        // the plan's per-entry catch toasts only, never a second log line.
+        expect(f.errorLogEntries()).toHaveLength(1);
+        expect(f.notify.error).not.toHaveBeenCalled();
+        expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
     });
 
     // CodeRabbit CLI on the round: the plan's uploads went to the folder the

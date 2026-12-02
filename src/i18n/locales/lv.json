@@ -772,7 +772,7 @@
             "queuedOverlayChanged": "Nav sākts: šifrētais overlay, ar kuru šī pārsūtīšana tika ievietota rindā, ir bloķēts vai vairs neaptver šo mapi. Atbloķējiet to attiecīgajā serverī un mēģiniet vēlreiz.",
             "pasteFromAnotherServer": "Nav ielīmēts: šie faili tika izgriezti vai kopēti serverī, kontā vai šifrētā slānī, kas pašlaik nav aktīvs. Atgriezieties tā cilnē un ielīmējiet vēlreiz.",
             "resumeConnectConfirm_one": "Izveidot savienojumu ar \"{name}\" un atsākt {count} pārsūtīšanu?",
-            "resumeConnectConfirm_many": "Izveidot savienojumu ar \"{name}\" un atsākt {count} pārsūtīšanas?"
+            "resumeConnectConfirm_many": "Izveidot savienojumu ar \"{name}\" un atsākt pārsūtīšanas ({count})?"
         },
         "settings": {
             "title": "Iestatījumi",

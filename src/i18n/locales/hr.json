@@ -772,7 +772,7 @@
             "queuedOverlayChanged": "Nije pokrenuto: šifrirani overlay pod kojim je ovaj prijenos stavljen u red zaključan je ili više ne pokriva ovu mapu. Otključajte ga na tom poslužitelju, zatim pokušajte ponovno.",
             "pasteFromAnotherServer": "Nije zalijepljeno: ove su datoteke izrezane ili kopirane na poslužitelju, računu ili šifriranom sloju koji trenutno nije aktivan. Vratite se na njegovu karticu pa ponovno zalijepite.",
             "resumeConnectConfirm_one": "Poveži se s \"{name}\" i nastavi {count} prijenos?",
-            "resumeConnectConfirm_many": "Poveži se s \"{name}\" i nastavi {count} prijenosa?"
+            "resumeConnectConfirm_many": "Poveži se s \"{name}\" i nastavi prijenose ({count})?"
         },
         "settings": {
             "title": "Postavke",

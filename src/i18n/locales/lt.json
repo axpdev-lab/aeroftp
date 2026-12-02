@@ -772,7 +772,7 @@
             "queuedOverlayChanged": "Nepradėta: užšifruotas overlay, pagal kurį šis perdavimas buvo įtrauktas į eilę, yra užrakintas arba nebedengia šio aplanko. Atrakinkite jį tame serveryje ir bandykite dar kartą.",
             "pasteFromAnotherServer": "Neįklijuota: šie failai buvo iškirpti arba nukopijuoti serveryje, paskyroje ar šifruotame sluoksnyje, kuris dabar neaktyvus. Grįžkite į jo skirtuką ir įklijuokite dar kartą.",
             "resumeConnectConfirm_one": "Prisijungti prie „{name}\" ir tęsti {count} perkėlimą?",
-            "resumeConnectConfirm_many": "Prisijungti prie „{name}\" ir tęsti {count} perkėlimų?"
+            "resumeConnectConfirm_many": "Prisijungti prie „{name}\" ir tęsti perkėlimus ({count})?"
         },
         "settings": {
             "title": "Nustatymai",

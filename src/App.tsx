@@ -11921,6 +11921,10 @@ const App: React.FC = () => {
           }
           let targetName = fileName;
           const remoteFileInfo = remoteFiles.find(f => f.name === fileName && !f.is_dir);
+          // The intended destination is known before the fallible preflight:
+          // a failure in the listing or the checks below still names the
+          // real local target, not the bare filename.
+          realLocalPath = remoteDownloadTarget(downloadPath, targetName);
 
           if (!_skipConflictCheck) {
             // Check file conflict before downloading (single file transfers only)
@@ -11941,12 +11945,13 @@ const App: React.FC = () => {
 
             if (overwriteResult.newName) {
               targetName = overwriteResult.newName;
+              // An overwrite rename moves the real target.
+              realLocalPath = remoteDownloadTarget(downloadPath, targetName);
             }
           }
 
           assertOwnership();
-          const localFilePath = remoteDownloadTarget(downloadPath, targetName);
-          realLocalPath = localFilePath;
+          const localFilePath = realLocalPath;
           pendingTargetPath = localFilePath;
           pushPendingFileEntry(pendingFileTargetPaths.current, fileName, localFilePath);
           const remoteModified = remoteFileInfo?.modified || undefined;
@@ -12166,6 +12171,10 @@ const App: React.FC = () => {
         // Continue an interrupted upload from the remote partial instead of
         // re-sending it from zero (backend fail-safes crypt/unsupported to full).
         let wantResume = false;
+        // The intended remote target is known before the fallible preflight
+        // (the listing of remoteBase, the ownership check): an early failure
+        // still names it, not the bare filename.
+        realTargetPath = joinRemotePath(remoteBase, targetName);
 
         if (!_skipConflictCheck) {
           // Check file conflict before uploading (single file transfers only)
@@ -12193,12 +12202,13 @@ const App: React.FC = () => {
 
           if (overwriteResult.newName) {
             targetName = overwriteResult.newName;
+            // An overwrite rename moves the real target.
+            realTargetPath = joinRemotePath(remoteBase, targetName);
           }
         }
 
         assertOwnership();
-        const remotePath = joinRemotePath(remoteBase, targetName);
-        realTargetPath = remotePath;
+        const remotePath = realTargetPath;
 
         if (isGitHubRepoMode && !commitMessage && gitHubRepoInfo && gitHubRepoInfo.writeModeKind !== 'unknown') {
           setGitHubCommitDialog({
@@ -13583,8 +13593,10 @@ const App: React.FC = () => {
             if (await uploadFile(entry.path, entry.name, entry.is_dir, entry.size, false, undefined, plan.destination.path, 'notify-stop-on-target', undefined, planDispatch, planEpoch)) ok += 1;
           } catch (e) {
             failed += 1;
+            // Post-execution refusal: uploadFile already wrote this entry's
+            // single failure line before rethrowing, so toast only here.
             if (!stoppedSinceStart()) {
-              notify.error(t('toast.uploadFailed') || 'Upload failed', `${entry.name}: ${String(e)}`);
+              notify.errorToastOnly(t('toast.uploadFailed') || 'Upload failed', `${entry.name}: ${String(e)}`);
             }
             // The plan's target refused this entry, here or in the backend
             // (a stale epoch, as after a reconnect, while the panel still
@@ -13646,8 +13658,10 @@ const App: React.FC = () => {
             if (await downloadFile(entry.path, entry.name, plan.destination.path, entry.is_dir, entry.size, false, 'notify-stop-on-target', undefined, planDispatch, planEpoch)) ok += 1;
           } catch (e) {
             failed += 1;
+            // Post-execution refusal: downloadFile already wrote this entry's
+            // single failure line before rethrowing, so toast only here.
             if (!stoppedSinceStart()) {
-              notify.error(t('toast.downloadFailed') || 'Download failed', `${entry.name}: ${String(e)}`);
+              notify.errorToastOnly(t('toast.downloadFailed') || 'Download failed', `${entry.name}: ${String(e)}`);
             }
             // The plan's target refused this entry, here or in the backend
             // (a stale epoch, as after a reconnect, while the panel still
@@ -14872,13 +14886,16 @@ const App: React.FC = () => {
             : await uploadFile(file.path, file.name, file.is_dir, undefined, false, undefined, targetDir, 'throw', undefined, onPasteDispatch, expectedGuiTarget);
           if (ok) landed.push(file);
         } catch (e) {
+          // Post-execution failures: uploadFile/downloadFile already wrote
+          // this file's single failure line (and rethrew), so toast only
+          // here, a notify.error would add a second Activity Log entry.
           if (e instanceof QueuedTargetChangedError || isTargetChangedRefusal(e)) {
             retargetNotified = true;
-            notify.error(t('contextMenu.paste'), t('transfer.pasteFromAnotherServer'));
+            notify.errorToastOnly(t('contextMenu.paste'), t('transfer.pasteFromAnotherServer'));
             break;
           }
           if (!pasteStopped()) {
-            notify.error(t(sourceIsRemote ? 'toast.downloadFailed' : 'toast.uploadFailed'), `${file.name}: ${String(e)}`);
+            notify.errorToastOnly(t(sourceIsRemote ? 'toast.downloadFailed' : 'toast.uploadFailed'), `${file.name}: ${String(e)}`);
           }
         }
       }

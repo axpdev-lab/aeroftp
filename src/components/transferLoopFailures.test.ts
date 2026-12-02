@@ -832,3 +832,62 @@ it.each(['upload', 'download'] as const)('creates no pending %s rows after Stop 
   expect(f.transferQueue.addItem).not.toHaveBeenCalled();
   expect(f.written()).toEqual([]);
 });
+
+describe('bot review on #1643: early failures keep the supplied destination, post-execution catches do not log twice', () => {
+  // The failure line's filename: the params of the t() call that built the
+  // updateEntry message, or of the raw logRaw params when no entry was open.
+  const failureFilenames = (f: ReturnType<typeof fixture>, key: string) => [
+    ...f.humanLog.logRaw.mock.calls.filter(([k]) => k === key).map(([, , p]) => (p as { filename?: string } | undefined)?.filename),
+    ...f.t.mock.calls.filter(([k]) => k === key).map(([, p]) => (p as { filename?: string } | undefined)?.filename),
+  ].filter(Boolean);
+
+  it('an upload whose destination listing fails still names the supplied remote dir, in its single error line', async () => {
+    const f = fixture({ folders: { [LOCAL]: [local('report.txt')] }, unlistable: ['/backup'] });
+    const ok = await f.uploadFile(`${LOCAL}/report.txt`, 'report.txt', false, 10, false, undefined, '/backup', 'notify');
+    expect(ok).toBe(false);
+    expect(attempts(f, UPLOAD)).toBe(0); // the listing failed before any write
+    expect(f.errorLogEntries()).toHaveLength(1);
+    // The line names the supplied destination, not the bare filename.
+    expect(failureFilenames(f, 'activity.upload_error_reason')).toEqual(['/backup/report.txt']);
+  });
+
+  it('a download whose destination listing fails still names the supplied local dir, in its single error line', async () => {
+    const f = fixture({ folders: { [REMOTE]: [remote('report.txt')] }, unlistable: ['/downloads'] });
+    const ok = await f.downloadFile(`${REMOTE}/report.txt`, 'report.txt', '/downloads', false, 10, false, 'notify');
+    expect(ok).toBe(false);
+    expect(attempts(f, DOWNLOAD)).toBe(0);
+    expect(f.errorLogEntries()).toHaveLength(1);
+    expect(failureFilenames(f, 'activity.download_error_reason')).toEqual(['/downloads/report.txt']);
+  });
+
+  it('a clipboard paste whose upload fails logs exactly one error line (no notify.error second entry)', async () => {
+    const f = fixture({ folders: { [LOCAL]: [local('up.txt')] }, breaker: breaker(), fail: () => 'Disk full' });
+    f.clipboardCut([local('up.txt')], false, LOCAL);
+    await f.clipboardPaste(true, REMOTE);
+    expect(attempts(f, UPLOAD)).toBe(1);
+    // uploadFile's own catch wrote the single failure line; the paste catch
+    // toasts only, a notify.error here would add a second Activity Log entry.
+    expect(f.errorLogEntries()).toHaveLength(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+  });
+
+  it('a clipboard paste refused for a changed target logs exactly one error line and toasts only', async () => {
+    const f = fixture({ folders: { [LOCAL]: [local('up.txt')] }, fail: () => 'CONNECTION_CHANGED: target moved' });
+    f.clipboardCut([local('up.txt')], false, LOCAL);
+    await f.clipboardPaste(true, REMOTE);
+    expect(attempts(f, UPLOAD)).toBe(1);
+    expect(f.errorLogEntries()).toHaveLength(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+  });
+
+  it('the unified plan loops toast only after a post-execution refusal (no notify.error in their catches)', () => {
+    // The two per-entry catches run after uploadFile/downloadFile already
+    // wrote the entry's failure line: they must toast, never log again.
+    expect(app).toContain("notify.errorToastOnly(t('toast.uploadFailed') || 'Upload failed', `${entry.name}: ${String(e)}`)");
+    expect(app).toContain("notify.errorToastOnly(t('toast.downloadFailed') || 'Download failed', `${entry.name}: ${String(e)}`)");
+    expect(app).not.toContain("notify.error(t('toast.uploadFailed') || 'Upload failed', `${entry.name}");
+    expect(app).not.toContain("notify.error(t('toast.downloadFailed') || 'Download failed', `${entry.name}");
+  });
+});

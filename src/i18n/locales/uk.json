@@ -772,7 +772,7 @@
             "queuedOverlayChanged": "Не розпочато: зашифрований оверлей, під яким цю передачу було поставлено в чергу, заблоковано або він більше не охоплює цю теку. Розблокуйте його на цьому сервері й повторіть спробу.",
             "pasteFromAnotherServer": "Не вставлено: ці файли були вирізані або скопійовані на сервері, в обліковому записі чи зашифрованому оверлеї, які зараз не активні. Поверніться на його вкладку та вставте знову.",
             "resumeConnectConfirm_one": "Підключитися до \"{name}\" і відновити {count} передачу?",
-            "resumeConnectConfirm_many": "Підключитися до \"{name}\" і відновити {count} передач?"
+            "resumeConnectConfirm_many": "Підключитися до \"{name}\" і відновити передачі ({count})?"
         },
         "settings": {
             "title": "Налаштування",
@@ -2142,8 +2142,8 @@
             "extract_details": "{input} → {output} (розпаковано)",
             "download_details": "({size} за {seconds} с)",
             "transfer_details": "({size} за {time})",
-            "download_error_reason": "Не вдалося завантажити {filename}: {reason}",
-            "upload_error_reason": "Не вдалося завантажити {filename}: {reason}"
+            "download_error_reason": "[Локально] Не вдалося завантажити {filename}: {reason}",
+            "upload_error_reason": "[Віддалено] Не вдалося завантажити {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Виберіть протокол...",

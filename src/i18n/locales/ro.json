@@ -772,7 +772,7 @@
             "queuedOverlayChanged": "Nepornit: overlay-ul criptat sub care a fost pus în coadă acest transfer este blocat sau nu mai acoperă acest folder. Deblochează-l pe acel server, apoi încearcă din nou.",
             "pasteFromAnotherServer": "Nu a fost lipit: aceste fișiere au fost decupate sau copiate pe un server, cont sau strat criptat care nu este activ acum. Reveniți la fila lui, apoi lipiți din nou.",
             "resumeConnectConfirm_one": "Conectează-te la \"{name}\" și reia {count} transfer?",
-            "resumeConnectConfirm_many": "Conectează-te la \"{name}\" și reia {count} transferuri?"
+            "resumeConnectConfirm_many": "Conectează-te la \"{name}\" și reia transferurile ({count})?"
         },
         "settings": {
             "title": "Setări",

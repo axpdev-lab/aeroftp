@@ -772,7 +772,7 @@
             "queuedOverlayChanged": "Ekki hafið: dulkóðaða overlay-lagið sem þessi flutningur var settur í biðröð undir er læst eða nær ekki lengur yfir þessa möppu. Opnaðu það á þeim netþjóni og reyndu aftur.",
             "pasteFromAnotherServer": "Ekki límt: þessar skrár voru klipptar eða afritaðar á netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og límdu aftur.",
             "resumeConnectConfirm_one": "Tengjast \"{name}\" og haltu áfram {count} færslu?",
-            "resumeConnectConfirm_many": "Tengjast \"{name}\" og haltu áfram {count} færslur?"
+            "resumeConnectConfirm_many": "Tengjast \"{name}\" og haltu áfram færslum ({count})?"
         },
         "settings": {
             "title": "Stillingar",

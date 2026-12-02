@@ -772,7 +772,7 @@
             "queuedOverlayChanged": "Nespuštěno: šifrovaný overlay, pod kterým byl tento přenos zařazen do fronty, je zamčený nebo už tuto složku nepokrývá. Odemkněte jej na onom serveru a zkuste to znovu.",
             "pasteFromAnotherServer": "Nevloženo: tyto soubory byly vyjmuty nebo zkopírovány na serveru, účtu nebo šifrované vrstvě, která teď není aktivní. Vraťte se na její kartu a vložte je znovu.",
             "resumeConnectConfirm_one": "Připojit se k \"{name}\" a obnovit {count} přenos?",
-            "resumeConnectConfirm_many": "Připojit se k \"{name}\" a obnovit {count} přenosů?"
+            "resumeConnectConfirm_many": "Připojit se k \"{name}\" a obnovit přenosy ({count})?"
         },
         "settings": {
             "title": "Nastavení",
