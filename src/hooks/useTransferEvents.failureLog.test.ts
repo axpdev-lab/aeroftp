@@ -337,6 +337,94 @@ describe('pre-review #1643: error without start, read-only marker, late-start ra
         expect(bStart.status).toBe('running');
         expect(bStart.message).toContain('/b/report.csv');
     });
+
+    it('(h) two same-named transfers failing before their starts keep separate finalized lines; both late starts adopt their own', async () => {
+        const { entries } = await mount('/', '/home/u');
+        // A and B fail before their starts, same filename.
+        await emit({ event_type: 'error', transfer_id: 't-a', filename: 'dup.bin', direction: 'upload', message: 'err-a' });
+        await emit({ event_type: 'error', transfer_id: 't-b', filename: 'dup.bin', direction: 'upload', message: 'err-b' });
+        expect(entries.filter(e => e.status === 'error')).toHaveLength(2);
+
+        // Both late starts arrive: each adopts its own finalized line, no new
+        // running entry is opened.
+        await emit({ event_type: 'start', transfer_id: 't-a', filename: 'dup.bin', direction: 'upload' });
+        await emit({ event_type: 'start', transfer_id: 't-b', filename: 'dup.bin', direction: 'upload' });
+        expect(entries).toHaveLength(2);
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(2);
+        expect(errorEntries[0].message).toContain('err-a');
+        expect(errorEntries[0].message).not.toContain('err-b');
+        expect(errorEntries[1].message).toContain('err-b');
+    });
+
+    it('(i) a late start adopts its finalized line BEFORE consuming pending registrations (error A, register B, start A, start B)', async () => {
+        const { entries, controls } = await mount('/', '/home/u');
+        const logA = 'log_i_a';
+        entries.push({ id: logA, operation: 'UPLOAD', status: 'running', message: 'UPLOAD f.bin' });
+        controls.pendingFileLogIds.current.set('f.bin', [logA]);
+        controls.pendingFileTargetPaths.current.set('f.bin', ['/a/f.bin']);
+
+        // A fails before its start: the failure line is finalized.
+        await emit({ event_type: 'error', transfer_id: 't-a', filename: 'f.bin', direction: 'upload', message: 'err-a' });
+        expect(entries.find(e => e.id === logA)?.status).toBe('error');
+
+        // B registers the same filename afterwards.
+        const logB = 'log_i_b';
+        entries.push({ id: logB, operation: 'UPLOAD', status: 'running', message: 'UPLOAD f.bin' });
+        controls.pendingFileLogIds.current.set('f.bin', [logB]);
+        controls.pendingFileTargetPaths.current.set('f.bin', ['/b/f.bin']);
+
+        // A's late start adopts A's finalized line and must NOT consume B's
+        // pending registrations.
+        await emit({ event_type: 'start', transfer_id: 't-a', filename: 'f.bin', direction: 'upload' });
+        expect(entries).toHaveLength(2); // no new line for A
+        expect(controls.pendingFileLogIds.current.get('f.bin')).toEqual([logB]);
+        expect(controls.pendingFileTargetPaths.current.get('f.bin')).toEqual(['/b/f.bin']);
+
+        // B's start then consumes exactly its own entries.
+        await emit({ event_type: 'start', transfer_id: 't-b', filename: 'f.bin', direction: 'upload' });
+        expect(controls.pendingFileLogIds.current.get('f.bin')).toBeUndefined();
+        expect(controls.pendingFileTargetPaths.current.get('f.bin')).toBeUndefined();
+        // B's terminal event names B's own bound target, not A's.
+        await emit({ event_type: 'error', transfer_id: 't-b', filename: 'f.bin', direction: 'upload', message: 'err-b' });
+        const bLine = entries.find(e => e.id === logB);
+        expect(bLine?.status).toBe('error');
+        expect(bLine?.message).toContain('/b/f.bin');
+        expect(bLine?.message).not.toContain('/a/f.bin');
+    });
+
+    it('(j) a folder child\'s file_error keeps the event path and does not consume another same-named transfer\'s pending target', async () => {
+        const { entries, controls } = await mount('/', '/home/u');
+        // The folder starts (aggregate id), a child gets file_start.
+        await emit({ event_type: 'start', transfer_id: 'ul-folder-1', filename: 'docs', direction: 'upload' });
+        // Another same-named transfer waits for its start with a pending target.
+        controls.pendingFileTargetPaths.current.set('x.bin', ['/other/x.bin']);
+
+        await emit({ event_type: 'file_start', transfer_id: 'ul-folder-1-0', filename: 'x.bin', path: '/src/x.bin', direction: 'upload' });
+        await emit({ event_type: 'file_error', transfer_id: 'ul-folder-1-0', filename: 'x.bin', path: '/src/x.bin', direction: 'upload', message: 'boom' });
+
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(1);
+        expect(errorEntries[0].message).toContain('/src/x.bin'); // the event path
+        expect(errorEntries[0].message).not.toContain('/other/x.bin');
+        // The other transfer's pending target was not consumed.
+        expect(controls.pendingFileTargetPaths.current.get('x.bin')).toEqual(['/other/x.bin']);
+    });
+
+    it('(k) a folder download failure names the registered local destination, not the remote source of start.path', async () => {
+        const { entries, controls } = await mount('/remote', '/home/u');
+        // The caller registered the folder's local destination.
+        controls.pendingFileTargetPaths.current.set('docs', ['/home/u/Downloads/docs']);
+
+        // The backend sets the folder download's start.path to the remote source.
+        await emit({ event_type: 'start', transfer_id: 'dl-folder-1', filename: 'docs', direction: 'download', path: '/remote/docs' });
+        await emit({ event_type: 'error', transfer_id: 'dl-folder-1', filename: 'docs', direction: 'download', path: '/remote/docs', message: 'io error' });
+
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(1);
+        expect(errorEntries[0].message).toContain('/home/u/Downloads/docs');
+        expect(errorEntries[0].message).not.toContain('/remote/docs');
+    });
 });
 
 describe('transfer.resumeConnectConfirm plural', () => {

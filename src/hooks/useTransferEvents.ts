@@ -179,12 +179,12 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
   // consumed it: a terminal handler reuses this binding instead of consuming
   // another same-named transfer's pending entry. Bounded like the maps below.
   const transferIdToBoundTarget = useRef<Map<string, string>>(new Map());
-  // filename -> { logId, transferId } of the latest failure line finalized for
-  // that file, bounded: a `start` that arrives after the invoke already
-  // rejected adopts the finalized line only when it is the same transfer's
-  // own (invoke-reject-before-start race). A different transfer of the same
-  // filename opens its own line instead of absorbing the earlier failure.
-  const finalizedFileLogIds = useRef<Map<string, { logId: string; transferId: string }>>(new Map());
+  // transfer_id -> logId of the failure line finalized for that transfer when
+  // its invoke rejected before its `start` arrived (invoke-reject-before-start
+  // race). Keyed by transfer ID so a same-named other transfer cannot
+  // overwrite the record; a late `start` of the same transfer adopts the
+  // line instead of opening a second one. Bounded.
+  const finalizedFileLogIds = useRef<Map<string, string>>(new Map());
   const pendingDeleteLogIds = useRef<Map<string, string>>(new Map());
   const transferIdToDisplayPath = useRef<Map<string, string>>(new Map());
   const detailedDeleteCompletedIds = useRef<Set<string>>(new Set());
@@ -590,13 +590,21 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         // Clean up completed set and reset speed tracking for this new transfer
         completedTransferIds.current.delete(data.transfer_id);
         lastFileSpeedRef.current = 0;
-        // The real target the caller registered wins over a path rebuilt from
-        // the current folder, which is wrong for a resume/retry started while
-        // the panel shows another folder.
-        const knownTarget = peekPendingFileEntry(pendingFileTargetPaths.current, data.filename);
-        const displayName = (data.path && data.path.trim().length > 0)
+        // Resolve a late `start` of a transfer whose failure was already
+        // finalized (the invoke rejected first) BEFORE consuming any pending
+        // registration: another same-named transfer's target and log entries
+        // stay in their queues for its own `start`.
+        const finalized = finalizedFileLogIds.current.get(data.transfer_id);
+        const adoptFinalized = finalized !== undefined;
+        const knownTarget = adoptFinalized ? undefined : peekPendingFileEntry(pendingFileTargetPaths.current, data.filename);
+        // The real target the caller registered wins over the event's own
+        // path and over a path rebuilt from the current folder: on a folder
+        // download the backend's `start.path` is the remote source, not the
+        // local destination written to, and a resume/retry started while the
+        // panel shows another folder would guess wrong.
+        const displayName = knownTarget ?? ((data.path && data.path.trim().length > 0)
           ? data.path
-          : knownTarget ?? resolveTransferDisplayPath(data, optRef.current.currentLocalPath, optRef.current.currentRemotePath);
+          : resolveTransferDisplayPath(data, optRef.current.currentLocalPath, optRef.current.currentRemotePath));
         transferIdToDisplayPath.current.set(data.transfer_id, displayName);
         if (knownTarget !== undefined) {
           takePendingFileEntry(pendingFileTargetPaths.current, data.filename);
@@ -610,21 +618,15 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         }
         let logId = '';
         // Check if we have a pending manual log for this file (deduplication)
-        if (data.filename !== undefined && pendingFileLogIds.current.has(data.filename)) {
+        if (!adoptFinalized && data.filename !== undefined && pendingFileLogIds.current.has(data.filename)) {
           logId = takePendingFileEntry(pendingFileLogIds.current, data.filename)!;
-          finalizedFileLogIds.current.delete(data.filename);
-        } else if (data.filename !== undefined) {
+          finalizedFileLogIds.current.delete(data.transfer_id);
+        } else if (adoptFinalized) {
           // A `start` that arrives after the invoke already rejected: the
-          // failure line was written then, adopt it only when it is this
-          // transfer's own; another transfer of the same filename opens its
-          // own line and leaves the earlier failure untouched.
-          const finalized = finalizedFileLogIds.current.get(data.filename);
-          if (finalized && finalized.transferId === data.transfer_id) {
-            logId = finalized.logId;
-            finalizedFileLogIds.current.delete(data.filename);
-          } else {
-            logId = humanLog.logStart(data.direction === 'download' ? 'DOWNLOAD' : 'UPLOAD', { filename: displayName });
-          }
+          // failure line was written then, adopt it instead of opening a
+          // second one for the same transfer.
+          logId = finalized!;
+          finalizedFileLogIds.current.delete(data.transfer_id);
         } else {
           logId = humanLog.logStart(data.direction === 'download' ? 'DOWNLOAD' : 'UPLOAD', { filename: displayName });
         }
@@ -801,18 +803,25 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         emitToastState();
       } else if (data.event_type === 'file_error') {
         const loc = data.direction === 'remote' ? t('browser.remote') : t('browser.local');
-        // The target bound to this transfer at its `start` wins, and only an
-        // error that arrived before any `start` falls back to the filename
-        // queue: a terminal handler never consumes another transfer's pending
-        // target. The caller's registered target is the real one, so it also
-        // wins over the event's own path.
+        // A folder/batch child gets `file_start`, not `start`: no target is
+        // ever bound to it, and its event path is the file's real path. Keep
+        // that path and leave any same-named pending entry in the queue.
+        const startedChild = [...startedAggregateIds.current].some(id => data.transfer_id.startsWith(`${id}-`));
+        const aggregateChild = startedChild
+          || ((data.transfer_id.includes('-folder-') || data.transfer_id.includes('-files-'))
+            && !singleFileTransferIds.current.has(data.transfer_id));
+        // Otherwise the target bound to this transfer at its `start` wins, and
+        // only an error before any `start` falls back to the filename queue:
+        // a terminal handler never consumes another transfer's pending target.
         const boundTarget = transferIdToBoundTarget.current.get(data.transfer_id);
         if (boundTarget !== undefined) transferIdToBoundTarget.current.delete(data.transfer_id);
-        const knownTarget = boundTarget ?? peekPendingFileEntry(pendingFileTargetPaths.current, data.filename);
-        const displayName = knownTarget || data.path || data.filename;
+        const queuedTarget = aggregateChild || boundTarget !== undefined
+          ? undefined
+          : peekPendingFileEntry(pendingFileTargetPaths.current, data.filename);
+        const displayName = boundTarget || queuedTarget || data.path || data.filename;
         // Consume the pending target here too: the caller's cleanup must not
         // be the only place the entry leaves the queue.
-        if (boundTarget === undefined && knownTarget !== undefined) takePendingFileEntry(pendingFileTargetPaths.current, data.filename);
+        if (queuedTarget !== undefined) takePendingFileEntry(pendingFileTargetPaths.current, data.filename);
         const errorKey = data.direction === 'download' ? 'activity.download_error' : 'activity.upload_error';
         // Close the file's own "Downloading..." entry, as file_complete does:
         // logging a second line and leaving the first one running kept the
@@ -1123,14 +1132,14 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
             : { filename: displayName, location: loc };
           logId = humanLog.logRaw(logKey, 'ERROR', logParams, 'error');
         }
-        if (data.filename) {
-          // Bounded: a late `start` (invoke rejected before it) of the same
-          // transfer adopts this line instead of opening a second one.
-          finalizedFileLogIds.current.set(data.filename, { logId, transferId: data.transfer_id });
-          if (finalizedFileLogIds.current.size > 100) {
-            const oldest = finalizedFileLogIds.current.keys().next().value;
-            if (oldest !== undefined) finalizedFileLogIds.current.delete(oldest);
-          }
+        // Bounded: a late `start` (invoke rejected before it) of the same
+        // transfer adopts this line instead of opening a second one. Keyed by
+        // transfer ID, so another same-named transfer's error cannot overwrite
+        // this record.
+        finalizedFileLogIds.current.set(data.transfer_id, logId);
+        if (finalizedFileLogIds.current.size > 100) {
+          const oldest = finalizedFileLogIds.current.keys().next().value;
+          if (oldest !== undefined) finalizedFileLogIds.current.delete(oldest);
         }
 
         const queueId = transferIdToQueueId.current.get(data.transfer_id);
