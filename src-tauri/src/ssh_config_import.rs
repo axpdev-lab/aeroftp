@@ -1297,12 +1297,14 @@ impl Parser<'_> {
                 }
             };
             // readconf.c: a `~` path in the system's config is a "bad include
-            // path"; ssh stops reading that file there.
+            // path", counted as a bad option, even in a block that does not
+            // apply; ssh then exits ("terminating, N bad configuration
+            // options") and connects to no host.
             if self.system && pattern.starts_with('~') {
-                self.error.get_or_insert(format!(
-                    "{at} includes a path starting with `~`, which ssh refuses in the system's ssh config (\"bad include path\") and stops reading that file there, so the values it gives the host are not known here"
-                ));
-                return;
+                return refuse(
+                    self,
+                    "includes a path starting with `~`, which ssh refuses in the system's ssh config (\"bad include path\")",
+                );
             }
             let resolved = self.resolve(&pattern);
             if self.cost > MAX_MATCH_STEPS {
@@ -8086,8 +8088,10 @@ Host roundtrip
     }
 
     /// ssh refuses an `Include` starting with `~` in the system's config
-    /// ("bad include path") and stops reading it there; the account's
-    /// config takes one, and a relative system include is under `/etc/ssh`.
+    /// ("bad include path"), even in a block that does not apply, and exits
+    /// with "terminating, 1 bad configuration options" (OpenSSH 10.2); the
+    /// account's config takes one, and a relative system include is under
+    /// `/etc/ssh`.
     #[test]
     fn a_tilde_include_is_refused_only_in_the_system_config() {
         let dir = tempfile::tempdir().unwrap();
@@ -8104,6 +8108,10 @@ Host roundtrip
                 true,
             ),
             (
+                "Host other\n  Include ~/aeroftp-test-absent.conf\nHost h\n  Port 2222\n",
+                true,
+            ),
+            (
                 "Include aeroftp-test-absent-*.conf\nHost h\n  User x\n",
                 false,
             ),
@@ -8115,6 +8123,8 @@ Host roundtrip
                 Err(reason) => {
                     assert!(refused, "{reason}");
                     assert!(reason.contains("bad include path"), "{reason}");
+                    assert!(reason.contains("reads none of its hosts"), "{reason}");
+                    assert!(!reason.contains("stops reading"), "{reason}");
                 }
                 Ok(p) => {
                     assert!(!refused, "{system_text}");
