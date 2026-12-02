@@ -1271,18 +1271,29 @@ impl Parser<'_> {
         // path", counted as a bad option, even in a block that does not
         // apply; ssh then exits ("terminating, N bad configuration
         // options") and connects to no host. ssh tests the word after its
-        // `%` tokens and `${}` variables, which leave a leading `~` in
-        // place (`Include ~/%h.conf` exits too), so the raw word is tested
-        // here, whatever the import reads of the rest, and the expanded one
-        // below.
+        // `%` tokens and `${}` variables, which keep a leading `~` in place
+        // (`Include ~/%h.conf` exits too), and skips a word whose variable
+        // has no value ("Unable to expand") without exiting: the words are
+        // tested as [`include_pattern`] reads them, in both branches.
         const TILDE_IN_SYSTEM: &str = "includes a path starting with `~`, which ssh refuses in the system's ssh config (\"bad include path\")";
-        if self.system && words.iter().any(|word| word.starts_with('~')) {
-            return refuse(self, TILDE_IN_SYSTEM);
-        }
+        let tilde_maybe = |parser: &mut Self| {
+            parser.error.get_or_insert(format!(
+                "{at} includes a path starting with `~` that holds an environment variable the import does not read: when it is set, ssh refuses the system's ssh config (\"bad include path\") and connects to no host, so the hosts are not known here"
+            ));
+        };
         if !self.includes || cfg!(not(unix)) {
             for word in words {
-                if let Err(Unread::Refused(why)) = include_pattern(word) {
-                    return refuse(self, why);
+                match include_pattern(word) {
+                    Err(Unread::Refused(why)) => return refuse(self, why),
+                    // A `${}` variable whose value starts with `~` (see above).
+                    Ok(Some(pattern)) if self.system && pattern.starts_with('~') => {
+                        return refuse(self, TILDE_IN_SYSTEM);
+                    }
+                    Err(Unread::TildeFirst(_)) if self.system => {
+                        return refuse(self, TILDE_IN_SYSTEM);
+                    }
+                    Err(Unread::TildeMaybe(_)) if self.system => return tilde_maybe(self),
+                    _ => {}
                 }
             }
             let why = if self.includes {
@@ -1301,7 +1312,11 @@ impl Parser<'_> {
                 Ok(Some(pattern)) => pattern,
                 Ok(None) => continue,
                 Err(Unread::Refused(why)) => return refuse(self, why),
-                Err(Unread::Unknown(why)) => {
+                Err(Unread::TildeFirst(_)) if self.system => {
+                    return refuse(self, TILDE_IN_SYSTEM);
+                }
+                Err(Unread::TildeMaybe(_)) if self.system => return tilde_maybe(self),
+                Err(Unread::Unknown(why) | Unread::TildeFirst(why) | Unread::TildeMaybe(why)) => {
                     self.blocks[gate]
                         .unread
                         .get_or_insert_with(|| (at.to_string(), why));
@@ -1470,6 +1485,14 @@ fn include_home() -> Option<String> {
 enum Unread {
     Refused(&'static str),
     Unknown(Unknown),
+    /// Unknown, but the expanded word starts with `~` whatever the unknown
+    /// parts give (`${HOME}/%h.conf` with a `HOME` that starts with `~`):
+    /// in the system's ssh config ssh refuses it.
+    TildeFirst(Unknown),
+    /// Unknown, starting with `~`, with a variable the import does not
+    /// read: ssh refuses it in the system's config when that variable is
+    /// set, and skips the word when it is not.
+    TildeMaybe(Unknown),
 }
 
 /// Why the import cannot know the files of an `Include` ([`include_reason`]).
@@ -1529,6 +1552,10 @@ fn include_pattern(word: &str) -> Result<Option<String>, Unread> {
     }
     let mut out = String::new();
     let (mut unknown, mut nothing) = (None, false);
+    // Whether a part the import does not know comes first (so the word's
+    // first character is not known), and whether a variable it does not
+    // read is in it (ssh skips the word when that variable is not set).
+    let (mut lead_unknown, mut unread_variable) = (false, false);
     let mut chars = word.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -1536,6 +1563,7 @@ fn include_pattern(word: &str) -> Result<Option<String>, Unread> {
                 Some('%') => out.push('%'),
                 Some(t) if INCLUDE_TOKENS.contains(t) => {
                     unknown.get_or_insert(Unknown::ByHost);
+                    lead_unknown |= out.is_empty();
                 }
                 _ => {
                     return Err(Unread::Refused(
@@ -1557,6 +1585,8 @@ fn include_pattern(word: &str) -> Result<Option<String>, Unread> {
                 }
                 if !SSH_IMPORT_ENV.contains(&name.as_str()) {
                     unknown.get_or_insert(Unknown::NotRead);
+                    lead_unknown |= out.is_empty();
+                    unread_variable = true;
                     continue;
                 }
                 match std::env::var(&name) {
@@ -1571,6 +1601,12 @@ fn include_pattern(word: &str) -> Result<Option<String>, Unread> {
         }
     }
     if let Some(why) = unknown {
+        if !lead_unknown && !nothing && out.starts_with('~') {
+            return Err(match unread_variable {
+                false => Unread::TildeFirst(why),
+                true => Unread::TildeMaybe(why),
+            });
+        }
         return Err(Unread::Unknown(why));
     }
     if nothing {
@@ -8130,6 +8166,13 @@ Host roundtrip
             let got = SshDestinations::from_files(Some(&user), Some(&system), true)
                 .resolve("h", None, None);
             match got {
+                // OpenSSH for Windows reads an `Include` with rules the import
+                // does not check there, so the hosts a line that is not
+                // refused applies to are skipped, not read.
+                Err(reason) if !refused && cfg!(not(unix)) => {
+                    assert!(reason.contains("OpenSSH for Windows"), "{reason}");
+                    assert!(!reason.contains("bad include path"), "{reason}");
+                }
                 Err(reason) => {
                     assert!(refused, "{reason}");
                     assert!(reason.contains("bad include path"), "{reason}");
@@ -8145,9 +8188,26 @@ Host roundtrip
                 }
                 Ok(p) => {
                     assert!(!refused, "{system_text}");
+                    if cfg!(not(unix)) {
+                        panic!("read where OpenSSH for Windows rules apply: {system_text}");
+                    }
                     assert_eq!((p.port, p.username.as_str()), (2200, "x"));
                 }
             }
+        }
+        // A variable the import does not read decides whether ssh refuses
+        // the file (set) or skips the word (not set): not known here.
+        std::fs::write(
+            &system,
+            "Host other\n  Include ~/${AEROFTP_TEST_UNREAD_VARIABLE}/x.conf\nHost h\n  Port 2222\n",
+        )
+        .unwrap();
+        for includes in [true, false] {
+            let reason = SshDestinations::from_files(None, Some(&system), includes)
+                .resolve("h", None, None)
+                .map(|p| p.port)
+                .unwrap_err();
+            assert!(reason.contains("not known here"), "{includes}: {reason}");
         }
     }
 
@@ -8161,27 +8221,61 @@ Host roundtrip
     fn a_system_include_whose_variable_starts_with_tilde_is_refused() {
         const CHILD: &str = "AEROFTP_TEST_TILDE_VARIABLE_CHILD";
         let dir = tempfile::tempdir().unwrap();
-        let system = dir.path().join("ssh_config");
-        std::fs::write(
-            &system,
+        // The second word also holds a token the import does not know:
+        // the `~` its variable gives is still its first character.
+        let systems: Vec<_> = [
             "Host other\n  Include ${LOGNAME}/aeroftp-test-absent.conf\nHost h\n  Port 2222\n",
-        )
-        .unwrap();
-        let resolve = || {
-            SshDestinations::from_files(None, Some(&system), true)
+            "Host other\n  Include ${LOGNAME}/aeroftp-test-absent-%h.conf\nHost h\n  Port 2222\n",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let path = dir.path().join(format!("ssh_config_{i}"));
+            std::fs::write(&path, text).unwrap();
+            path
+        })
+        .collect();
+        // With included files opened, and not opened (the import's branch
+        // on Windows, where `includes` changes nothing).
+        let resolve = |system: &Path, includes: bool| {
+            SshDestinations::from_files(None, Some(system), includes)
                 .resolve("h", None, None)
                 .map(|p| p.port)
         };
         if std::env::var_os(CHILD).is_some() {
-            let reason = resolve().unwrap_err();
-            assert!(reason.contains("bad include path"), "{reason}");
+            // A word whose variable has no value is skipped ("Unable to
+            // expand"), and ssh goes on: nothing is refused.
+            let unset = dir.path().join("ssh_config_unset");
+            std::fs::write(
+                &unset,
+                "Host other\n  Include ~/${USERNAME}/aeroftp-test-absent.conf\nHost h\n  Port 2222\n",
+            )
+            .unwrap();
+            for includes in [true, false] {
+                assert_eq!(resolve(&unset, includes), Ok(2222), "unset, {includes}");
+            }
+            for (system, includes) in systems.iter().flat_map(|s| [(s, true), (s, false)]) {
+                let reason = resolve(system, includes).unwrap_err();
+                assert!(
+                    reason.contains("bad include path"),
+                    "{}, {includes}: {reason}",
+                    system.display()
+                );
+            }
             return;
         }
         if !std::env::var("LOGNAME")
             .unwrap_or_default()
             .starts_with('~')
         {
-            assert_eq!(resolve(), Ok(2222));
+            for (system, includes) in systems.iter().flat_map(|s| [(s, true), (s, false)]) {
+                assert_eq!(
+                    resolve(system, includes),
+                    Ok(2222),
+                    "{}, {includes}",
+                    system.display()
+                );
+            }
         }
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -8191,6 +8285,7 @@ Host roundtrip
             ])
             .env(CHILD, "1")
             .env("LOGNAME", "~aeroftp")
+            .env_remove("USERNAME")
             .status()
             .unwrap();
         assert!(status.success(), "{status:?}");
