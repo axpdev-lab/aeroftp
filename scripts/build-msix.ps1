@@ -289,16 +289,26 @@ try {
   # Square44x44Logo.png NamedResource; a plain substring search could match
   # file names anywhere in the dump instead of real qualifiers
   $priDump = Join-Path $runTemp 'resources.pri.xml'
-  & $makepri dump /if $priPath /of $priDump /dt Detailed
+  # Basic (the default) is the documented form: <Candidate qualifiers="Scale-200" ...>;
+  # the Detailed format does not expose qualifiers as that attribute (NAS 3773)
+  & $makepri dump /if $priPath /of $priDump /dt Basic
   if ($LASTEXITCODE -ne 0) { throw "makepri dump failed ($LASTEXITCODE)" }
   [xml]$dumpDoc = Get-Content $priDump -Raw
   $logoResources = @($dumpDoc.SelectNodes('//*[local-name()="NamedResource"]') |
     Where-Object { $_.name -and $_.name.ToLowerInvariant().EndsWith('square44x44logo.png') })
   if ($logoResources.Count -eq 0) { throw 'resources.pri dump has no NamedResource for Square44x44Logo.png' }
+  # print the matched resources so a future red shows the real dump shape
+  foreach ($nr in $logoResources) { Write-Host "  dump NamedResource: $($nr.OuterXml)" }
   $quals = @()
   foreach ($nr in $logoResources) {
-    foreach ($c in @($nr.Candidate)) { if ($c.qualifiers) { $quals += $c.qualifiers.ToLowerInvariant() } }
+    foreach ($c in @($nr.Candidate)) {
+      # read the attribute explicitly (Sirio 3776): adapter property access is
+      # what silently yields null when the format changes
+      $q = $c.GetAttribute('qualifiers')
+      if ($q) { $quals += $q.ToLowerInvariant() }
+    }
   }
+  Write-Host "  Square44x44Logo.png candidate qualifiers: $($quals -join '; ')"
   if (-not ($quals | Where-Object { $_ -match 'scale-200' })) {
     throw 'resources.pri: Square44x44Logo.png has no Scale-200 candidate'
   }
