@@ -350,7 +350,8 @@ windows = { version = "0.58", features = [
     # RequestEnableAsync / Disable / State, and GetTickCount64 for the
     # packaged launch detection in lib.rs.
     "ApplicationModel",
-    "Win32_System_SystemInformation",
+    "ApplicationModel_Activation",
+    "Foundation",
     # Vault file hardening (windows_acl.rs): SetNamedSecurityInfoW +
     # SetEntriesInAclW build the DACL from the process token's user SID.
     # Replaces the old `icacls %USERNAME%` shell-out, which could lock a

@@ -6,51 +6,60 @@
 //! `--autostart` in the launch args). A packaged app cannot write a Run key it
 //! is not honored from, so the Store build declares `desktop:StartupTask
 //! TaskId="AeroFTPStartup"` in the manifest (src-tauri/msix/AppxManifest.xml.in)
-//! and drives it through these three commands. The manifest schema has no
-//! Arguments attribute before uap11 (Windows 11 22H2+), so on 1809+ the task
-//! launches AeroFTP.exe with no arguments and the launch detection is the
-//! heuristic in [`classify_autostart_launch`], verified on W0/W2 in phase 4.
+//! and drives it through these three commands.
+//!
+//! Launch detection is deterministic (NAS 3765/3767, no boot-uptime heuristic):
+//! from Windows 10 1809 packaged apps can call
+//! `AppInstance::GetActivatedEventArgs()` once at startup, and the StartupTask
+//! extension maps to `ActivationKind::StartupTask`. The answer is cached in a
+//! `OnceLock` at the very top of `run()` because the API returns its arguments
+//! only on the first call of the process.
 
 use serde::Serialize;
+#[cfg(windows)]
+use std::sync::OnceLock;
 
 /// TaskId declared as `desktop:StartupTask` in the MSIX manifest. Must match
 /// src-tauri/msix/AppxManifest.xml.in (pinned by a test below).
 #[cfg(any(windows, test))]
 pub(crate) const STARTUP_TASK_ID: &str = "AeroFTPStartup";
 
-/// How long after boot a launch is still considered a StartupTask launch.
-/// Windows starts enabled StartupTasks right at logon; a manual cold start
-/// minutes later must NOT be mistaken for one.
+/// `ActivationKind::StartupTask` discriminant (fixed by the WinRT API
+/// contract). A plain Start-menu launch is `Launch` (0).
 #[cfg(any(windows, test))]
-pub(crate) const STARTUP_TASK_LAUNCH_WINDOW_MS: u64 = 90_000;
+pub(crate) const ACTIVATION_KIND_STARTUP_TASK: i32 = 1020;
 
-/// What kind of launch the process is, for splash / start-minimized decisions.
+/// Pure mapping from the WinRT `ActivationKind` discriminant to "was this
+/// process launched by the StartupTask". Unit-tested off Windows; `Err`/unknown
+/// codes mean a normal launch.
 #[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AutostartLaunch {
-    No,
-    /// `--autostart` in argv: the unpackaged autostart plugin passed it.
-    Arg,
-    /// Packaged build launched by the StartupTask (heuristic, see above).
-    StartupTask,
+pub(crate) fn activation_kind_is_startup_task(kind: i32) -> bool {
+    kind == ACTIVATION_KIND_STARTUP_TASK
 }
 
-/// Pure launch classifier, unit-tested off Windows. `ms_since_boot` comes from
-/// GetTickCount64 on Windows; the task state from StartupTask::GetAsync.
-#[cfg(any(windows, test))]
-pub(crate) fn classify_autostart_launch(
-    args_flag: bool,
-    packaged: bool,
-    task_enabled: bool,
-    ms_since_boot: u64,
-) -> AutostartLaunch {
-    if args_flag {
-        return AutostartLaunch::Arg;
-    }
-    if packaged && task_enabled && ms_since_boot <= STARTUP_TASK_LAUNCH_WINDOW_MS {
-        return AutostartLaunch::StartupTask;
-    }
-    AutostartLaunch::No
+/// Cached once-per-process answer of `AppInstance::GetActivatedEventArgs`.
+/// Written by [`record_activation_kind_early`] at the top of `run()`; read by
+/// `is_autostart_launch` in lib.rs.
+#[cfg(windows)]
+static STARTUP_TASK_ACTIVATION: OnceLock<bool> = OnceLock::new();
+
+/// Call ONCE, as early as possible in a packaged Windows process: the WinRT API
+/// returns activation arguments only on the first call. Err or missing data
+/// means a normal launch, never a startup-task one.
+#[cfg(windows)]
+pub(crate) fn record_activation_kind_early() {
+    use windows::ApplicationModel::AppInstance;
+    let kind = AppInstance::GetActivatedEventArgs()
+        .and_then(|args| args.Kind())
+        .map(|k| k.0)
+        .unwrap_or(-1);
+    let _ = STARTUP_TASK_ACTIVATION.set(activation_kind_is_startup_task(kind));
+}
+
+/// The cached activation answer. False when never recorded (tests, unpackaged).
+#[cfg(windows)]
+pub(crate) fn startup_task_activation_cached() -> bool {
+    crate::windows_packaging::is_packaged() && STARTUP_TASK_ACTIVATION.get().copied().unwrap_or(false)
 }
 
 /// Map the WinRT `StartupTaskState` discriminant to the stable string the
@@ -80,12 +89,14 @@ pub struct StoreStartupTaskInfo {
     pub can_enable: bool,
 }
 
+/// Resolve the manifest StartupTask. On a blocking worker: `GetAsync` returns
+/// `Result<IAsyncOperation<StartupTask>>` (not a Future), so unwrap the Result
+/// and block on the operation with `IAsyncOperation::get()` (Foundation).
 #[cfg(windows)]
 fn startup_task() -> windows::core::Result<windows::ApplicationModel::StartupTask> {
     use windows::core::HSTRING;
-    tauri::async_runtime::block_on(windows::ApplicationModel::StartupTask::GetAsync(
-        &HSTRING::from(STARTUP_TASK_ID),
-    ))
+    let op = windows::ApplicationModel::StartupTask::GetAsync(&HSTRING::from(STARTUP_TASK_ID))?;
+    op.get()
 }
 
 #[cfg(windows)]
@@ -123,12 +134,16 @@ pub async fn store_startup_task_enable() -> Result<StoreStartupTaskInfo, String>
             tauri::async_runtime::spawn_blocking(|| startup_task().map_err(|e| e.to_string()))
                 .await
                 .map_err(|e| e.to_string())??;
+        // RequestEnableAsync is also Result<IAsyncOperation<_>>: unwrap, then get().
         let requested = tauri::async_runtime::spawn_blocking(move || {
-            tauri::async_runtime::block_on(task.RequestEnableAsync()).map(|s| s.0)
+            task.RequestEnableAsync()
+                .map_err(|e| e.to_string())?
+                .get()
+                .map(|s| s.0)
+                .map_err(|e| e.to_string())
         })
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())??;
         let name = startup_task_state_name(requested);
         Ok(StoreStartupTaskInfo {
             task_id: STARTUP_TASK_ID.to_string(),
@@ -150,30 +165,16 @@ pub async fn store_startup_task_disable() -> Result<(), String> {
             tauri::async_runtime::spawn_blocking(|| startup_task().map_err(|e| e.to_string()))
                 .await
                 .map_err(|e| e.to_string())??;
-        tauri::async_runtime::spawn_blocking(move || task.Disable())
+        // Disable returns Result<()>: propagate the inner error, do not drop it.
+        tauri::async_runtime::spawn_blocking(move || task.Disable().map_err(|e| e.to_string()))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())??;
         Ok(())
     }
     #[cfg(not(windows))]
     {
         Err("StartupTask is only available in the packaged Windows build".into())
     }
-}
-
-/// Live packaged-build launch detection used by `is_autostart_launch` in
-/// lib.rs: packaged, the task is enabled, and the machine booted recently.
-#[cfg(windows)]
-pub(crate) fn packaged_startup_launch_suspected() -> bool {
-    if !crate::windows_packaging::is_packaged() {
-        return false;
-    }
-    let task_enabled = startup_task()
-        .map(|t| t.State().map(|s| s.0) == Ok(2))
-        .unwrap_or(false);
-    let ms_since_boot = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
-    classify_autostart_launch(false, true, task_enabled, ms_since_boot)
-        == AutostartLaunch::StartupTask
 }
 
 #[cfg(test)]
@@ -199,33 +200,14 @@ mod tests {
     }
 
     #[test]
-    fn arg_wins_over_everything() {
-        assert_eq!(
-            classify_autostart_launch(true, false, false, u64::MAX),
-            AutostartLaunch::Arg
-        );
-    }
-
-    #[test]
-    fn packaged_task_launch_needs_recent_boot() {
-        assert_eq!(
-            classify_autostart_launch(false, true, true, STARTUP_TASK_LAUNCH_WINDOW_MS),
-            AutostartLaunch::StartupTask
-        );
-        // a manual cold start long after boot must not be minimized
-        assert_eq!(
-            classify_autostart_launch(false, true, true, STARTUP_TASK_LAUNCH_WINDOW_MS + 1),
-            AutostartLaunch::No
-        );
-        // unpackaged never classifies as StartupTask
-        assert_eq!(
-            classify_autostart_launch(false, false, true, 0),
-            AutostartLaunch::No
-        );
-        // task disabled: no
-        assert_eq!(
-            classify_autostart_launch(false, true, false, 0),
-            AutostartLaunch::No
-        );
+    fn only_activation_kind_1020_is_a_startup_task_launch() {
+        // ActivationKind::StartupTask = 1020 on 1809+; Launch = 0 is a normal
+        // start, and Err/unknown (-1) must never be classified as autostart.
+        assert!(activation_kind_is_startup_task(
+            ACTIVATION_KIND_STARTUP_TASK
+        ));
+        assert!(!activation_kind_is_startup_task(0));
+        assert!(!activation_kind_is_startup_task(-1));
+        assert!(!activation_kind_is_startup_task(1024));
     }
 }

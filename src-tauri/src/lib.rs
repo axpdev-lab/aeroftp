@@ -17199,14 +17199,13 @@ fn is_autostart_launch() -> bool {
     if std::env::args().any(|a| a == "--autostart") {
         return true;
     }
-    // Packaged (MSIX) builds: the manifest StartupTask launches the app with no
-    // arguments (the schema has none before uap11), so detect the launch by
-    // package identity + enabled task + recent boot. Verified on W0/W2 in
-    // phase 4; if it cannot be proven there, the owner-approved fallback hides
-    // the toggle in the Store build.
+    // Packaged (MSIX) builds: the manifest StartupTask maps to
+    // ActivationKind::StartupTask, read once via AppInstance::GetActivatedEventArgs
+    // at the top of run() (deterministic on 1809+, NAS 3765/3767; no boot-uptime
+    // heuristic). The classic --autostart arg above covers unpackaged builds.
     #[cfg(windows)]
     {
-        store_startup_task::packaged_startup_launch_suspected()
+        store_startup_task::startup_task_activation_cached()
     }
     #[cfg(not(windows))]
     {
@@ -28748,6 +28747,15 @@ mod linux_renderer_tests {
 // The self-test build exits before the app: the rest of `run` is not reached.
 #[cfg_attr(feature = "page-load-selftest", allow(unreachable_code))]
 pub fn run() {
+    // WinRT activation arguments are returned only on the FIRST call of the
+    // process, so record the StartupTask activation kind before anything else
+    // (single-instance plugin, window builder, any other WinRT activation code).
+    #[cfg(windows)]
+    if crate::windows_packaging::is_packaged() {
+        // is_packaged is a cached GetCurrentPackageFullName size query (no
+        // WinRT): classic MSI/NSIS/portable launches never touch AppInstance.
+        store_startup_task::record_activation_kind_early();
+    }
     // The WKWebView page-load self-test (U11): a build made with this
     // feature (CI, on demand) runs it on the main thread and exits. Never in
     // a release build.

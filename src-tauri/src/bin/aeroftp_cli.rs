@@ -7731,20 +7731,23 @@ fn render_pending_warnings(format: OutputFormat) {
     }
 }
 
+/// The exact JSON error payload `print_error` writes to stderr in --json mode.
+/// Pure so tests can assert the wire contract without capturing stderr.
+fn cli_error_json(msg: &str, code: i32) -> String {
+    serde_json::to_string(&CliError {
+        status: "error",
+        error: msg.to_string(),
+        code,
+    })
+    .unwrap()
+}
+
 fn print_error(format: OutputFormat, msg: &str, code: i32) {
     match format {
         OutputFormat::Text => eprintln!("Error: {}", sanitize_filename(msg)),
         OutputFormat::Json => {
             // JSON errors go to stderr so stdout remains clean for piping
-            eprintln!(
-                "{}",
-                serde_json::to_string(&CliError {
-                    status: "error",
-                    error: msg.to_string(),
-                    code,
-                })
-                .unwrap()
-            );
+            eprintln!("{}", cli_error_json(msg, code));
         }
     }
 }
@@ -84934,6 +84937,18 @@ mod tests {
         }
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_toggle_packaged_refusal_json_payload_is_the_error_contract() {
+        // R19: in --json mode the refusal reaches stderr as the standard CLI
+        // error object; prove the exact payload, not just the exit code.
+        let msg = super::alias_toggle_packaged_refusal(true, "aero").expect("packaged refusal");
+        let payload = super::cli_error_json(&msg, 7);
+        let v: serde_json::Value = serde_json::from_str(&payload).expect("valid JSON");
+        assert_eq!(v["status"], "error");
+        assert_eq!(v["code"], 7);
+        assert_eq!(v["error"], msg);
     }
 
     /// A relocation whose discard of the source's Proton session failed after
