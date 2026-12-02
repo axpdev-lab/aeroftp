@@ -268,8 +268,21 @@ fn parse_bookmark_url(url: &str) -> Result<MappedProfile, String> {
     };
 
     // The folder as written (#1449): its spaces are part of its name, and the
-    // exporter writes them encoded, so nothing here trims them.
-    let initial_path = {
+    // exporter writes them encoded, so nothing here trims them. lftp reads a
+    // raw `/~` that starts the path (not `/%7E`) as the home folder, `~` or
+    // `~/...` (url.cc: `if(scan[1]=='~') path.set(scan+1)`, before decoding),
+    // which the SFTP and FTP connections place under the login folder as
+    // lftp does; `/%7E/x` decodes to the absolute folder `/~/x`.
+    let initial_path = if let Some(home_relative) = path_part.strip_prefix("/~") {
+        if !(home_relative.is_empty() || home_relative.starts_with('/')) {
+            return Err("its folder starts with `~name`, another account's home folder, which lftp asks the server for and a profile cannot name; correct the bookmark and import again".to_string());
+        }
+        if protocol == "webdav" {
+            return Err("its folder starts with `~`, the home folder, which lftp reads from the server and a WebDAV profile cannot name; correct the bookmark and import again".to_string());
+        }
+        let p = url_decode(home_relative);
+        (!p.is_empty() && p != "/").then(|| format!("~{p}"))
+    } else {
         let p = url_decode(path_part);
         if p.is_empty() || p == "/" {
             None
@@ -767,7 +780,12 @@ pub fn export_lftp(
             url.push_str(&ep.path);
             url.push('/');
             if let Some(path) = start {
-                url.push_str(&url_encode_path(path.trim_start_matches('/')));
+                let encoded = url_encode_path(path.trim_start_matches('/'));
+                // A `~` right after the first `/` would be lftp's home folder.
+                match encoded.strip_prefix('~').filter(|_| ep.path.is_empty()) {
+                    Some(rest) => url.push_str(&format!("%7E{rest}")),
+                    None => url.push_str(&encoded),
+                }
             }
         } else {
             url.push_str(&host);
@@ -790,11 +808,25 @@ pub fn export_lftp(
                 url.push_str(&format!(":{}", server.port));
             }
 
+            // lftp reads a raw `/~` that starts the path as the home folder:
+            // a start folder under the login folder (`~/x`, or relative `x`)
+            // is written so, and an absolute folder named `~` is escaped
+            // (`/%7E/x`), which lftp decodes to the folder itself.
             if let Some(path) = server.initial_path.as_deref().filter(|p| !p.is_empty()) {
-                if !path.starts_with('/') {
+                if let Some(absolute) = path.strip_prefix('/') {
                     url.push('/');
+                    let encoded = url_encode_path(absolute);
+                    match encoded.strip_prefix('~') {
+                        Some(rest) => url.push_str(&format!("%7E{rest}")),
+                        None => url.push_str(&encoded),
+                    }
+                } else if path == "~" || path.starts_with("~/") {
+                    url.push_str("/~");
+                    url.push_str(&url_encode_path(&path[1..]));
+                } else {
+                    url.push_str("/~/");
+                    url.push_str(&url_encode_path(path));
                 }
-                url.push_str(&url_encode_path(path));
             }
         }
 
@@ -949,6 +981,82 @@ mystery gopher://old.example.com/0/
     /// kept, and the importer decodes it: a folder whose name holds `%2F`,
     /// `%25`, a space or `#`, or starts or ends in a space, reopens as itself,
     /// on FTP and on WebDAV.
+    /// lftp reads a raw `/~` that starts the path as the home folder and
+    /// `/%7E` as the folder named `~`: the import keeps each as lftp reads it,
+    /// and the export writes each so lftp reads the folder the profile names.
+    #[test]
+    fn a_home_folder_bookmark_is_read_and_written_as_lftp_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks");
+        std::fs::write(
+            &path,
+            "a sftp://u@nas.example/~/repo\nb sftp://u@nas.example/%7E/repo\nc ftp://u@ftp.example/~\nd sftp://u@nas.example/~bob/x\ne https://dav.example/~/x\nf ftp://u@ftp.example/~/my%20docs\n",
+        )
+        .unwrap();
+        let result = import_lftp(&path).unwrap();
+        let folder = |name: &str| {
+            result
+                .servers
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.initial_path.clone())
+        };
+        assert_eq!(folder("a"), Some(Some("~/repo".to_string())));
+        assert_eq!(folder("b"), Some(Some("/~/repo".to_string())));
+        assert_eq!(folder("c"), Some(None));
+        assert_eq!(folder("f"), Some(Some("~/my docs".to_string())));
+        for (name, why) in [("d", "`~name`"), ("e", "a WebDAV profile cannot name")] {
+            let skip = result.skipped.iter().find(|s| s.name == name).unwrap();
+            assert!(skip.reason.contains(why), "{}", skip.reason);
+        }
+        // Export: home-relative and relative folders as `/~/...`, an
+        // absolute `~` folder escaped, and each read back as it was.
+        let server = |id: &str, protocol: &str, host: &str, folder: &str| LftpExportServer {
+            id: id.to_string(),
+            name: id.to_string(),
+            host: host.to_string(),
+            port: 0,
+            username: "u".to_string(),
+            protocol: Some(protocol.to_string()),
+            options: None,
+            provider_id: None,
+            initial_path: Some(folder.to_string()),
+        };
+        let servers = vec![
+            server("home", "sftp", "nas.example", "~/repo"),
+            server("rel", "ftp", "ftp.example", "repo"),
+            server("abs", "sftp", "nas.example", "/~/repo"),
+            server("tilde", "ftp", "ftp.example", "~"),
+            server("dav", "webdav", "https://dav.example", "~x"),
+        ];
+        let out = dir.path().join("exported");
+        let exported = export_lftp(&servers, &HashMap::new(), &out).unwrap();
+        assert_eq!(exported.exported, 5, "{:?}", exported.skipped);
+        let written = std::fs::read_to_string(&out).unwrap();
+        for line in [
+            "home sftp://u@nas.example/~/repo\n",
+            "rel ftp://u@ftp.example/~/repo\n",
+            "abs sftp://u@nas.example/%7E/repo\n",
+            "tilde ftp://u@ftp.example/~\n",
+            "dav https://u@dav.example/%7Ex\n",
+        ] {
+            assert!(written.contains(line), "{line:?} in\n{written}");
+        }
+        let back = import_lftp(&out).unwrap();
+        let folder = |name: &str| {
+            back.servers
+                .iter()
+                .find(|s| s.name == name)
+                .and_then(|s| s.initial_path.clone())
+        };
+        assert_eq!(folder("home").as_deref(), Some("~/repo"));
+        assert_eq!(folder("rel").as_deref(), Some("~/repo"));
+        assert_eq!(folder("abs").as_deref(), Some("/~/repo"));
+        assert_eq!(folder("tilde"), None);
+        // WebDAV reads a start folder under its root with or without its `/`.
+        assert_eq!(folder("dav").as_deref(), Some("/~x"));
+    }
+
     #[test]
     fn a_start_folder_round_trips_through_its_percent_encoding() {
         for folder in ["/a%2Fb/50% off/c d#1", "/ docs ", "/docs /x"] {

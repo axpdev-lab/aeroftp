@@ -3025,7 +3025,19 @@ impl SshDestinations {
             Some(Ok(content)) => Ok(Some(content)),
         }
         };
-        let config = read(user, "the account's").and_then(|user| {
+        // ssh checks the account's config as it opens it
+        // (`SSHCONF_CHECKPERM`): one another account owns or can write is a
+        // fatal error, and ssh connects nowhere.
+        let trusted = |path: Option<&Path>| {
+            match path.map(std::fs::File::open) {
+            Some(Ok(file)) => match file.metadata() {
+                Ok(meta) if !include_trusted(&meta) => Err("the account's ssh config is owned or writable by another account, so ssh refuses it (\"Bad owner or permissions\") and connects nowhere; make it the account's own and writable by it alone (`chmod go-w`)".to_string()),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }
+        };
+        let config = trusted(user).and_then(|()| read(user, "the account's")).and_then(|user| {
             let system = read(system, "the system's")?;
             let services = Services::default();
             let (blocks, error, cost) = parse_ssh_configs(
@@ -3074,6 +3086,11 @@ impl SshDestinations {
             .config
             .as_ref()
             .map_err(|reason| without_import_advice(reason))?;
+        // An import that spent the budget on an earlier destination does no
+        // more work for this one.
+        if let Some(reason) = config.over_budget() {
+            return Err(without_import_advice(&reason));
+        }
         let profile = map_destination(config, host.to_string(), user, port)
             .map_err(|reason| without_import_advice(&reason))?;
         match config.over_budget() {
@@ -7911,6 +7928,48 @@ Host roundtrip
             ssh.resolve("h7", Some("u"), None).map(|p| p.port),
             Ok(10007)
         );
+    }
+
+    /// Once an import has spent its budget, a further destination is
+    /// refused before any matching: the steps spent do not grow.
+    #[test]
+    fn a_spent_budget_does_no_further_destination_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let mut text = String::new();
+        for i in 0..500 {
+            text.push_str(&format!("Host h{i}\n  Port 1{i:04}\n"));
+        }
+        std::fs::write(&path, text).unwrap();
+        let ssh = SshDestinations::from_files(Some(&path), None, false);
+        assert_eq!(ssh.resolve("h7", None, None).map(|p| p.port), Ok(10007));
+        let steps = &ssh.config.as_ref().unwrap().steps;
+        steps.charge(MAX_MATCH_STEPS);
+        let spent = steps.0.get();
+        let reason = ssh.resolve("h8", None, None).err().unwrap_or_default();
+        assert!(reason.starts_with("matching the file's hosts"), "{reason}");
+        assert_eq!(steps.0.get(), spent);
+    }
+
+    /// ssh refuses the account's config when another account owns it or can
+    /// write it (`Bad owner or permissions`), and connects nowhere: no
+    /// destination is read from it.
+    #[cfg(unix)]
+    #[test]
+    fn an_account_config_others_can_write_gives_no_destination() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, "Host nas\n  HostName 10.0.0.5\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o602)).unwrap();
+        let reason = SshDestinations::from_files(Some(&path), None, false)
+            .resolve("nas", None, None)
+            .err()
+            .unwrap_or_default();
+        assert!(reason.contains("Bad owner or permissions"), "{reason}");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let ok = SshDestinations::from_files(Some(&path), None, false).resolve("nas", None, None);
+        assert_eq!(ok.map(|p| p.host), Ok("10.0.0.5".to_string()));
     }
 
     /// A reason [`SshDestinations::resolve`] gives names its cause and no
