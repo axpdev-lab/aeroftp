@@ -5612,7 +5612,7 @@
             "modeAuthorize": "Autoriziraj",
             "modePat": "Pristupni token",
             "modeApp": "App (.pem)",
-            "oauthHint": "Za autentifikaciju putem Device Flow upotrijebite „Autoriziraj s GitHub” na zaslonu za povezivanje. Token se sigurno pohranjuje u trezor.",
+            "oauthHint": "Za autentifikaciju putem Device Flow upotrijebite „Autoriziraj putem GitHuba” na zaslonu za povezivanje. Token se sigurno pohranjuje u trezor.",
             "notAuthorized": "Još nije autorizirano. Prvo se povežite za autorizaciju.",
             "accessToken": "Osobni pristupni token",
             "patHint": "Fino podešen PAT s pristupom repozitoriju",
