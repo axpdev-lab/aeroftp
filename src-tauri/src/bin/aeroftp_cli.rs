@@ -48274,7 +48274,47 @@ fn path_dir_is_in_env(target: &Path) -> bool {
     std::env::split_paths(&raw_path).any(|entry| entry == target)
 }
 
+/// R19: in the Microsoft Store (MSIX) build the CLI aliases are declared in
+/// the package manifest, so `alias-toggle` has nothing to install. The shim
+/// path is unusable there: a file written outside the package would break on
+/// the first Store update (the WindowsApps install folder is versioned) and
+/// would be invisible to shells outside the package (AppData virtualization).
+/// Returns the refusal message when packaged, `None` to keep the opt-in toggle
+/// on MSI / NSIS / portable installs.
+fn alias_toggle_packaged_refusal(packaged: bool, name: &str) -> Option<String> {
+    if packaged {
+        Some(format!(
+            "alias-toggle is not supported in the Microsoft Store (MSIX) build; the package already provides the 'aeroftp-cli' and 'aftp' aliases. To define your own short name, add a PowerShell profile function, e.g. `function aero {{ aeroftp-cli @args }}`. No shim was created or changed for '{name}'."
+        ))
+    } else {
+        None
+    }
+}
+
 fn cmd_alias_toggle(name: &str, bin_dir: Option<&Path>, format: OutputFormat) -> i32 {
+    alias_toggle_impl(
+        name,
+        bin_dir,
+        format,
+        ftp_client_gui_lib::windows_packaging::is_packaged(),
+    )
+}
+
+/// `cmd_alias_toggle` with the packaged answer injected, so the Store refusal
+/// is testable off Windows.
+fn alias_toggle_impl(
+    name: &str,
+    bin_dir: Option<&Path>,
+    format: OutputFormat,
+    packaged: bool,
+) -> i32 {
+    // Store build (R19): refuse before any shim access or write, even with an
+    // explicit --bin-dir, and before the name check so no path is resolved.
+    if let Some(msg) = alias_toggle_packaged_refusal(packaged, name) {
+        print_error(format, &msg, 7);
+        return 7;
+    }
+
     if !is_valid_opt_in_alias_name(name) {
         print_error(
             format,
@@ -84859,6 +84899,41 @@ mod tests {
             super::update_notice_message(false, "4.2.8", "4.3.0"),
             "Update available: v4.2.8 -> v4.3.0 (download the latest release from GitHub)"
         );
+    }
+
+    #[test]
+    fn alias_toggle_refuses_in_the_store_build_and_keeps_opt_in_elsewhere() {
+        // MSI / NSIS / portable installs keep the opt-in `aero` toggle.
+        assert_eq!(super::alias_toggle_packaged_refusal(false, "aero"), None);
+        // Packaged build: a refusal that names the manifest aliases, the Store
+        // build, and the requested alias, and never promises a shim file.
+        let msg = super::alias_toggle_packaged_refusal(true, "aero").expect("packaged refusal");
+        assert!(msg.contains("not supported"));
+        assert!(msg.contains("Microsoft Store (MSIX)"));
+        assert!(msg.contains("'aeroftp-cli'"));
+        assert!(msg.contains("'aftp'"));
+        // the self-made route is offered in the same message (and so in JSON)
+        assert!(msg.contains("function aero { aeroftp-cli @args }"));
+        assert!(msg.contains("'aero'"));
+        assert!(!msg.contains(".cmd"));
+    }
+
+    #[test]
+    fn alias_toggle_packaged_refusal_exits_7_and_writes_nothing() {
+        // R19: in the Store build the refusal happens before any filesystem
+        // access, for both output formats and even with an explicit --bin-dir.
+        let dir = std::env::temp_dir().join(format!(
+            "aeroftp-alias-toggle-packaged-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for format in [super::OutputFormat::Text, super::OutputFormat::Json] {
+            let rc = super::alias_toggle_impl("aero", Some(dir.as_path()), format, true);
+            assert_eq!(rc, 7);
+        }
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A relocation whose discard of the source's Proton session failed after
