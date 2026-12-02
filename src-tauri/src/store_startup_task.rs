@@ -59,7 +59,8 @@ pub(crate) fn record_activation_kind_early() {
 /// The cached activation answer. False when never recorded (tests, unpackaged).
 #[cfg(windows)]
 pub(crate) fn startup_task_activation_cached() -> bool {
-    crate::windows_packaging::is_packaged() && STARTUP_TASK_ACTIVATION.get().copied().unwrap_or(false)
+    crate::windows_packaging::is_packaged()
+        && STARTUP_TASK_ACTIVATION.get().copied().unwrap_or(false)
 }
 
 /// Map the WinRT `StartupTaskState` discriminant to the stable string the
