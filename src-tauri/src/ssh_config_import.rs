@@ -1267,6 +1267,18 @@ impl Parser<'_> {
         // there the words are checked the same way (the checks are in the
         // `readconf.c` both builds share), and the hosts the line applies
         // to skipped, not read with other rules.
+        // readconf.c: a `~` path in the system's config is a "bad include
+        // path", counted as a bad option, even in a block that does not
+        // apply; ssh then exits ("terminating, N bad configuration
+        // options") and connects to no host. ssh tests the word after its
+        // `%` tokens and `${}` variables, which leave a leading `~` in
+        // place (`Include ~/%h.conf` exits too), so the raw word is tested
+        // here, whatever the import reads of the rest, and the expanded one
+        // below.
+        const TILDE_IN_SYSTEM: &str = "includes a path starting with `~`, which ssh refuses in the system's ssh config (\"bad include path\")";
+        if self.system && words.iter().any(|word| word.starts_with('~')) {
+            return refuse(self, TILDE_IN_SYSTEM);
+        }
         if !self.includes || cfg!(not(unix)) {
             for word in words {
                 if let Err(Unread::Refused(why)) = include_pattern(word) {
@@ -1296,15 +1308,9 @@ impl Parser<'_> {
                     continue;
                 }
             };
-            // readconf.c: a `~` path in the system's config is a "bad include
-            // path", counted as a bad option, even in a block that does not
-            // apply; ssh then exits ("terminating, N bad configuration
-            // options") and connects to no host.
+            // A `${}` variable whose value starts with `~` (see above).
             if self.system && pattern.starts_with('~') {
-                return refuse(
-                    self,
-                    "includes a path starting with `~`, which ssh refuses in the system's ssh config (\"bad include path\")",
-                );
+                return refuse(self, TILDE_IN_SYSTEM);
             }
             let resolved = self.resolve(&pattern);
             if self.cost > MAX_MATCH_STEPS {
@@ -8112,6 +8118,10 @@ Host roundtrip
                 true,
             ),
             (
+                "Host other\n  Include ~/aeroftp-test-absent-%h.conf\nHost h\n  Port 2222\n",
+                true,
+            ),
+            (
                 "Include aeroftp-test-absent-*.conf\nHost h\n  User x\n",
                 false,
             ),
@@ -8125,6 +8135,13 @@ Host roundtrip
                     assert!(reason.contains("bad include path"), "{reason}");
                     assert!(reason.contains("reads none of its hosts"), "{reason}");
                     assert!(!reason.contains("stops reading"), "{reason}");
+                    // Where the import does not open included files (its
+                    // branch on Windows), the word is refused all the same.
+                    let unopened = SshDestinations::from_files(None, Some(&system), false)
+                        .resolve("h", None, None)
+                        .map(|p| p.port)
+                        .unwrap_err();
+                    assert!(unopened.contains("bad include path"), "{unopened}");
                 }
                 Ok(p) => {
                     assert!(!refused, "{system_text}");
@@ -8132,6 +8149,51 @@ Host roundtrip
                 }
             }
         }
+    }
+
+    /// ssh tests an `Include` word for a leading `~` after its `${}`
+    /// variables: with `LOGNAME=~aeroftp`, `Include ${LOGNAME}/x.conf` in the
+    /// system's config, under a block that does not apply, makes ssh exit
+    /// ("bad include path ~aeroftp/x.conf", OpenSSH 10.2), and with the
+    /// account's own name it reads the file. The variable is set in a child
+    /// run of this test, so no other test sees it.
+    #[test]
+    fn a_system_include_whose_variable_starts_with_tilde_is_refused() {
+        const CHILD: &str = "AEROFTP_TEST_TILDE_VARIABLE_CHILD";
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("ssh_config");
+        std::fs::write(
+            &system,
+            "Host other\n  Include ${LOGNAME}/aeroftp-test-absent.conf\nHost h\n  Port 2222\n",
+        )
+        .unwrap();
+        let resolve = || {
+            SshDestinations::from_files(None, Some(&system), true)
+                .resolve("h", None, None)
+                .map(|p| p.port)
+        };
+        if std::env::var_os(CHILD).is_some() {
+            let reason = resolve().unwrap_err();
+            assert!(reason.contains("bad include path"), "{reason}");
+            return;
+        }
+        if !std::env::var("LOGNAME")
+            .unwrap_or_default()
+            .starts_with('~')
+        {
+            assert_eq!(resolve(), Ok(2222));
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ssh_config_import::tests::a_system_include_whose_variable_starts_with_tilde_is_refused",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("LOGNAME", "~aeroftp")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status:?}");
     }
 
     /// An ssh config that is not a regular file (a FIFO) is refused without
