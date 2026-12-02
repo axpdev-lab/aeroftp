@@ -111,6 +111,8 @@ run-clean.sh
 # parent directory is excluded outright.
 /scripts/*
 !/scripts/generate-windows-associations.mjs
+# Exception: Store packaging check (Invoke-Magick exit-code behavior)
+!/scripts/check-msix-packaging.mjs
 # Exception: CI-required scripts
 !/scripts/apply-i18n-batch.py
 !/scripts/aerorsync-emit-guard-tests.sh

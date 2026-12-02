@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
@@ -175,6 +175,34 @@ describe('Windows installer / Settings registration contract', () => {
       expect([buf.readUInt32BE(16), buf.readUInt32BE(20)], `${name} is ${w}x${h}`).toEqual([w, h]);
     }
   });
+  it('ships every association icon the manifest references, and the build script requires them', () => {
+    // mirrors the mimetypes entries $requiredAssets gains in build-msix.ps1:
+    // each FileTypeAssociation logo is Assets\mimetypes\<mime>-256.png
+    const buildScript = read('scripts/build-msix.ps1');
+    expect(buildScript).toContain("Get-ChildItem (Join-Path $icons 'mimetypes') -Filter 'application-x-*-256.png'");
+    const iconDir = 'src-tauri/icons/mimetypes';
+    const names = readdirSync(iconDir).filter(n => /^application-x-.*-256\.png$/.test(n));
+    expect(names.length).toBeGreaterThan(0);
+    for (const name of names) {
+      const p = `src-tauri/msix/Assets/mimetypes/${name}`;
+      expect(fsExists(p), `association icon exists: ${p}`).toBe(true);
+    }
+  });
+  it('routes every ImageMagick call in build-msix.ps1 through the $LASTEXITCODE check', () => {
+    const buildScript = read('scripts/build-msix.ps1');
+    const helper = buildScript.match(/function Invoke-Magick[\s\S]*?\n}/);
+    expect(helper, 'Invoke-Magick helper exists').toBeTruthy();
+    expect(helper![0]).toContain('$LASTEXITCODE -ne 0');
+    expect(helper![0]).toContain('throw');
+    // no bare magick invocation may survive outside the helper body
+    // (case-insensitive: PowerShell is case-insensitive too)
+    const withoutHelper = buildScript.replace(helper![0], '');
+    const bare = withoutHelper.split('\n').filter(l => /&\s*\$magick\b/i.test(l));
+    expect(bare).toEqual([]);
+  });
+  // The behavioral check of Invoke-Magick (child exit code -> throw) needs
+  // pwsh to execute the helper, so it lives in the dedicated packaging check
+  // scripts/check-msix-packaging.mjs and must not gate this Node suite.
   it('covers every bundled AeroFTP type and never sets an extension default', () => {
     const config = JSON.parse(read('src-tauri/tauri.conf.json'));
     expect(catalog.owned.map(t => t.extension).sort()).toEqual(config.bundle.fileAssociations.flatMap((item: { ext: string[] }) => item.ext).sort());

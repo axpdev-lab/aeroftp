@@ -73,6 +73,14 @@ function Find-SdkTool([string]$Tool) {
   return $tool
 }
 
+# ImageMagick exits non-zero on failure without throwing (unless
+# $PSNativeCommandUseErrorActionPreference is set), so every call goes
+# through here and checks $LASTEXITCODE explicitly.
+function Invoke-Magick([string]$Magick, [string[]]$MagickArgs) {
+  & $Magick @MagickArgs
+  if ($LASTEXITCODE -ne 0) { throw "magick failed ($LASTEXITCODE): $($MagickArgs -join ' ')" }
+}
+
 function Invoke-TestSign([string]$MsixPath, [string]$OutDir) {
   $signtool = Find-SdkTool 'signtool.exe'
   $cerPath = $null
@@ -191,6 +199,7 @@ try {
 
   # --- Store assets (committed under src-tauri/msix/Assets) ---
   $assetsSrc = Join-Path $RepoRoot 'src-tauri/msix/Assets'
+  $icons = Join-Path $RepoRoot 'src-tauri/icons'
   $requiredAssets = @(
     'StoreLogo.png', 'Square44x44Logo.png', 'Square150x150Logo.png',
     'Wide310x150Logo.png', 'Square310x310Logo.png', 'SplashScreen.png',
@@ -204,7 +213,12 @@ try {
       'Square44x44Logo.targetsize-24_altform-unplated.png',
       'Square44x44Logo.targetsize-32_altform-unplated.png',
       'Square44x44Logo.targetsize-48_altform-unplated.png',
-      'Square44x44Logo.targetsize-256_altform-unplated.png')
+      'Square44x44Logo.targetsize-256_altform-unplated.png') +
+    # association icons: the manifest points each FileTypeAssociation at
+    # Assets\mimetypes\<mime>-256.png, so a missing one must trigger the same
+    # -GenerateAssets regeneration as the base logos
+    @(Get-ChildItem (Join-Path $icons 'mimetypes') -Filter 'application-x-*-256.png' -ErrorAction SilentlyContinue |
+      ForEach-Object { "mimetypes/$($_.Name)" })
   $missing = @($requiredAssets | Where-Object { -not (Test-Path (Join-Path $assetsSrc $_)) })
   if ($missing.Count -gt 0) {
     if (-not $GenerateAssets) {
@@ -212,25 +226,24 @@ try {
     }
     $magick = Get-Command magick -ErrorAction SilentlyContinue
     if (-not $magick) { throw 'ImageMagick (magick) not found; generate src-tauri/msix/Assets once and commit it' }
-    $icons = Join-Path $RepoRoot 'src-tauri/icons'
     New-Item -ItemType Directory -Path $assetsSrc -Force | Out-Null
     foreach ($f in @('Square44x44Logo.png','Square150x150Logo.png','Square310x310Logo.png','StoreLogo.png')) {
       Copy-Item (Join-Path $icons $f) (Join-Path $assetsSrc $f) -Force
     }
-    & $magick (Join-Path $assetsSrc 'Square44x44Logo.png')   -resize 88x88   (Join-Path $assetsSrc 'Square44x44Logo.scale-200.png')
-    & $magick (Join-Path $assetsSrc 'Square150x150Logo.png') -resize 300x300 (Join-Path $assetsSrc 'Square150x150Logo.scale-200.png')
-    & $magick (Join-Path $assetsSrc 'Square310x310Logo.png') -resize 620x620 (Join-Path $assetsSrc 'Square310x310Logo.scale-200.png')
-    & $magick (Join-Path $assetsSrc 'StoreLogo.png')         -resize 100x100 (Join-Path $assetsSrc 'StoreLogo.scale-200.png')
+    Invoke-Magick $magick.Source @((Join-Path $assetsSrc 'Square44x44Logo.png'),   '-resize', '88x88',   (Join-Path $assetsSrc 'Square44x44Logo.scale-200.png'))
+    Invoke-Magick $magick.Source @((Join-Path $assetsSrc 'Square150x150Logo.png'), '-resize', '300x300', (Join-Path $assetsSrc 'Square150x150Logo.scale-200.png'))
+    Invoke-Magick $magick.Source @((Join-Path $assetsSrc 'Square310x310Logo.png'), '-resize', '620x620', (Join-Path $assetsSrc 'Square310x310Logo.scale-200.png'))
+    Invoke-Magick $magick.Source @((Join-Path $assetsSrc 'StoreLogo.png'),         '-resize', '100x100', (Join-Path $assetsSrc 'StoreLogo.scale-200.png'))
     foreach ($n in @(16, 24, 32, 48, 256)) {
-      & $magick (Join-Path $icons 'icon.png') -resize "${n}x${n}" (Join-Path $assetsSrc "Square44x44Logo.targetsize-$n.png")
+      Invoke-Magick $magick.Source @((Join-Path $icons 'icon.png'), '-resize', "${n}x${n}", (Join-Path $assetsSrc "Square44x44Logo.targetsize-$n.png"))
       # unplated variants: same pixels, no background plate, so taskbar/Start
       # show the icon without a boxed background at these target sizes
-      & $magick (Join-Path $icons 'icon.png') -resize "${n}x${n}" (Join-Path $assetsSrc "Square44x44Logo.targetsize-${n}_altform-unplated.png")
+      Invoke-Magick $magick.Source @((Join-Path $icons 'icon.png'), '-resize', "${n}x${n}", (Join-Path $assetsSrc "Square44x44Logo.targetsize-${n}_altform-unplated.png"))
     }
-    & $magick (Join-Path $icons 'icon.png') -resize 130x130 -background none -gravity center -extent 310x150  (Join-Path $assetsSrc 'Wide310x150Logo.png')
-    & $magick (Join-Path $icons 'icon.png') -resize 260x260 -background none -gravity center -extent 620x300  (Join-Path $assetsSrc 'Wide310x150Logo.scale-200.png')
-    & $magick (Join-Path $icons 'icon.png') -resize 240x240 -background none -gravity center -extent 620x300  (Join-Path $assetsSrc 'SplashScreen.png')
-    & $magick (Join-Path $icons 'icon.png') -resize 480x480 -background none -gravity center -extent 1240x600 (Join-Path $assetsSrc 'SplashScreen.scale-200.png')
+    Invoke-Magick $magick.Source @((Join-Path $icons 'icon.png'), '-resize', '130x130', '-background', 'none', '-gravity', 'center', '-extent', '310x150',  (Join-Path $assetsSrc 'Wide310x150Logo.png'))
+    Invoke-Magick $magick.Source @((Join-Path $icons 'icon.png'), '-resize', '260x260', '-background', 'none', '-gravity', 'center', '-extent', '620x300',  (Join-Path $assetsSrc 'Wide310x150Logo.scale-200.png'))
+    Invoke-Magick $magick.Source @((Join-Path $icons 'icon.png'), '-resize', '240x240', '-background', 'none', '-gravity', 'center', '-extent', '620x300',  (Join-Path $assetsSrc 'SplashScreen.png'))
+    Invoke-Magick $magick.Source @((Join-Path $icons 'icon.png'), '-resize', '480x480', '-background', 'none', '-gravity', 'center', '-extent', '1240x600', (Join-Path $assetsSrc 'SplashScreen.scale-200.png'))
     New-Item -ItemType Directory -Path (Join-Path $assetsSrc 'mimetypes') -Force | Out-Null
     foreach ($png in Get-ChildItem (Join-Path $icons 'mimetypes') -Filter 'application-x-*-256.png') {
       Copy-Item $png.FullName (Join-Path $assetsSrc 'mimetypes' $png.Name) -Force
