@@ -301,6 +301,21 @@ describe('saved profile write rejection in production handlers', () => {
         expect(f.context.setSettings).toHaveBeenCalledWith(expect.any(Function));
     });
 
+    it('MSIX Settings save uses the generic Store description when a refusal has no specific hint', async () => {
+        // Disabling while a policy keeps the task on: enabledByPolicy, no hint key.
+        const f = settingsSaveFixture(false, true, false);
+        f.context.installFormat = 'msix';
+        f.context.storeStartupTaskSet = vi.fn(async () => 'enabledByPolicy');
+        const fn = await execute(settingsSource, ['handleSave'], f.context);
+        await fn.handleSave();
+        const toast = f.events.find(e => e.type === 'aeroftp-toast' && e.detail?.type === 'error');
+        expect(toast).toBeTruthy();
+        expect(toast!.detail.title).toBe('toast.saveFailed');
+        expect(toast!.detail.message).toBe('settings.autostartStoreDesc');
+        expect(f.context.setSaveState).not.toHaveBeenCalledWith('saved');
+        expect(f.context.setTimeout).not.toHaveBeenCalled();
+    });
+
     it('MSIX Settings save treats an out-of-range StartupTask state as unavailable, not disabled', async () => {
         const f = settingsSaveFixture(true, false, false);
         f.context.installFormat = 'msix';

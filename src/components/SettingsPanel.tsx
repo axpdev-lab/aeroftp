@@ -946,7 +946,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                         if (enabled !== captured.launchOnStartup) {
                             autostartFailed = true;
                             const hintKey = startupTaskHintKey(state);
-                            autostartFailureMessage = hintKey ? t(hintKey) : `StartupTask state is "${state}"`;
+                            // Specific hint when one exists; otherwise the generic
+                            // Store autostart description with the existing
+                            // saveFailed title. The raw state goes to the debug log.
+                            autostartFailureMessage = hintKey ? t(hintKey) : t('settings.autostartStoreDesc');
+                            logger.debug('Autostart refused by the OS, state:', state);
                         }
                     } else {
                         if (captured.launchOnStartup) {
