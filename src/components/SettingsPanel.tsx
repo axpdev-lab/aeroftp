@@ -18,7 +18,7 @@ import { AppearanceModeControls } from './settings/AppearanceModeControls';
 import { useIconTheme } from '../hooks/useIconTheme';
 import { getIconThemeProvider, type IconTheme } from '../utils/iconThemes';
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
-import { isMsixInstall, startupTaskEnabled, startupTaskHintKey, storeStartupTaskSet, storeStartupTaskState } from '../utils/storeAutostart';
+import { isKnownStartupTaskState, isMsixInstall, startupTaskEnabled, startupTaskHintKey, storeStartupTaskSet, storeStartupTaskState } from '../utils/storeAutostart';
 import { ServerProfile } from '../types';
 import { LanguageSelector } from './LanguageSelector';
 import { PROVIDER_LOGOS } from './ProviderLogos';
@@ -810,8 +810,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
         const msix = isMsixInstall(installFormat);
         const read = msix
             ? storeStartupTaskState().then(info => {
-                if (info) setAutostartHintKey(startupTaskHintKey(info.state));
-                return info ? startupTaskEnabled(info.state) : null;
+                // An unreadable or out-of-range ("unknown") state is not
+                // "disabled": leave the checkbox untouched.
+                const known = !!info && isKnownStartupTaskState(info.state);
+                if (known) setAutostartHintKey(startupTaskHintKey(info!.state));
+                return known ? startupTaskEnabled(info!.state) : null;
               })
             : isAutostartEnabled().then(enabled => enabled as boolean | null).catch(() => null);
         read
@@ -916,6 +919,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
             // Only a checkbox edit writes the OS state, and only when it differs
             // from the state read at open; with no state read (the read failed)
             // the edit is applied as it is.
+            // A failed or OS-refused autostart change must not be reported
+            // as a successful save: the other preferences stay persisted,
+            // but the panel stays open with the error feedback.
+            let autostartFailed = false;
+            let autostartFailureMessage: string | null = null;
             if (portableMode === false && autostartTouched.current && captured.launchOnStartup !== autostartAtOpen.current) {
                 const revision = autostartEditRevision.current;
                 try {
@@ -925,11 +933,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                         // A failed command throws: the catch below re-reads the
                         // real OS state instead of reporting "disabled".
                         const state = await storeStartupTaskSet(captured.launchOnStartup);
+                        if (!isKnownStartupTaskState(state)) throw new Error(`unknown StartupTask state "${state}"`);
                         const enabled = startupTaskEnabled(state);
                         autostartAtOpen.current = enabled;
                         if (autostartEditRevision.current === revision) {
                             setAutostartHintKey(startupTaskHintKey(state));
                             setSettings((prev) => ({ ...prev, launchOnStartup: enabled }));
+                        }
+                        // The OS answered but with a different state than
+                        // requested: a refusal of this single choice, not a
+                        // successful toggle.
+                        if (enabled !== captured.launchOnStartup) {
+                            autostartFailed = true;
+                            const hintKey = startupTaskHintKey(state);
+                            autostartFailureMessage = hintKey ? t(hintKey) : `StartupTask state is "${state}"`;
                         }
                     } else {
                         if (captured.launchOnStartup) {
@@ -941,17 +958,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                     }
                 } catch (e) {
                     logger.debug('Autostart toggle failed:', e);
+                    autostartFailed = true;
+                    autostartFailureMessage = e instanceof Error ? e.message : String(e);
                     // Re-read the OS state after a failure, but keep an
                     // unreadable state distinct from "disabled": never
                     // overwrite a known state with a default.
                     const msix = isMsixInstall(installFormat);
                     const info = msix ? await storeStartupTaskState() : null;
+                    const known = msix && !!info && isKnownStartupTaskState(info!.state);
                     const actual = msix
-                        ? info === null ? null : startupTaskEnabled(info.state)
+                        ? known ? startupTaskEnabled(info!.state) : null
                         : await isAutostartEnabled().catch(() => null);
                     autostartAtOpen.current = actual;
                     if (autostartEditRevision.current === revision) {
-                        if (msix) setAutostartHintKey(startupTaskHintKey(info?.state ?? null));
+                        if (msix) setAutostartHintKey(startupTaskHintKey(known ? info!.state : null));
                         if (actual !== null) {
                             setSettings((prev) => ({ ...prev, launchOnStartup: actual }));
                         }
@@ -961,12 +981,21 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
             // Keep edits made while saving; only the captured draft has been persisted.
             const stillEdited = JSON.stringify(settingsDraft.current) !== JSON.stringify(committed);
             setHasChanges(stillEdited);
-            setSaveState('saved');
-            // Brief "saved" feedback then close
-            setTimeout(() => {
+            if (autostartFailed) {
+                // Same feedback path as a failed save, but the preferences
+                // already committed stay saved and the panel stays open.
+                window.dispatchEvent(new CustomEvent('aeroftp-toast', {
+                    detail: { type: 'error', title: t('toast.saveFailed'), message: autostartFailureMessage ?? '', important: true },
+                }));
                 setSaveState('idle');
-                if (!stillEdited) onClose();
-            }, 600);
+            } else {
+                setSaveState('saved');
+                // Brief "saved" feedback then close
+                setTimeout(() => {
+                    setSaveState('idle');
+                    if (!stillEdited) onClose();
+                }, 600);
+            }
         } catch (e) {
             logger.warn('Settings save failed:', e);
             window.dispatchEvent(new CustomEvent('aeroftp-toast', {
@@ -3881,12 +3910,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                                                                                         // autostart plugin when the StartupTask read
                                                                                         // fails: the toggle keeps its current value
                                                                                         // instead of showing a wrong one.
+                                                                                        const known = msix && !!info && isKnownStartupTaskState(info.state);
                                                                                         const enabled = msix
-                                                                                            ? info === null ? null : startupTaskEnabled(info.state)
+                                                                                            ? known ? startupTaskEnabled(info!.state) : null
                                                                                             : await isAutostartEnabled().catch(() => null);
                                                                                         if (enabled !== null) {
                                                                                             autostartAtOpen.current = enabled;
-                                                                                            if (msix && info) setAutostartHintKey(startupTaskHintKey(info.state));
+                                                                                            if (msix && known) setAutostartHintKey(startupTaskHintKey(info!.state));
                                                                                             if (autostartEditRevision.current === revision) {
                                                                                                 autostartEditRevision.current++;
                                                                                                 setSettings(prev => ({ ...prev, launchOnStartup: enabled }));

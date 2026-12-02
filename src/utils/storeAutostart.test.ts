@@ -12,6 +12,7 @@ vi.mock('@tauri-apps/api/core', () => core);
 vi.mock('@tauri-apps/plugin-autostart', () => autostart);
 
 import {
+  isKnownStartupTaskState,
   isMsixInstall,
   readSystemAutostart,
   startupTaskEnabled,
@@ -146,6 +147,25 @@ describe('system autostart backend selection', () => {
       store_startup_task_disable: new Error('access denied'),
     });
     await expect(writeSystemAutostart(false)).rejects.toThrow('access denied');
+  });
+
+  it('treats an out-of-range StartupTask state as unavailable, never as disabled', async () => {
+    expect(isKnownStartupTaskState('enabled')).toBe(true);
+    expect(isKnownStartupTaskState('enabledByPolicy')).toBe(true);
+    expect(isKnownStartupTaskState('disabledByUser')).toBe(true);
+    expect(isKnownStartupTaskState('unknown')).toBe(false);
+    expect(isKnownStartupTaskState('')).toBe(false);
+    expect(isKnownStartupTaskState(null)).toBe(false);
+
+    mockBackend({ is_portable: false, install_format: 'msix' }, {
+      store_startup_task_state: { taskId: 'AeroFTPStartup', state: 'unknown', canEnable: false },
+    });
+    await expect(readSystemAutostart()).resolves.toBeNull();
+
+    mockBackend({ is_portable: false, install_format: 'msix' }, {
+      store_startup_task_enable: { taskId: 'AeroFTPStartup', state: 'unknown', canEnable: false },
+    });
+    await expect(writeSystemAutostart(true)).rejects.toThrow('unknown StartupTask state');
   });
 
   it('writes through the plugin on a classic install and skips portable', async () => {

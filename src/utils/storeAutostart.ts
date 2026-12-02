@@ -19,6 +19,20 @@ export const isMsixInstall = (installFormat: string | null | undefined): boolean
 export const startupTaskEnabled = (state: string | null | undefined): boolean =>
   state === 'enabled' || state === 'enabledByPolicy';
 
+/// The states the backend contract defines. Anything else (an out-of-range
+/// enum value reported as "unknown") means the OS answer cannot be trusted:
+/// callers must treat it as "state unavailable", never as "disabled".
+const KNOWN_STARTUP_TASK_STATES = new Set([
+  'disabled',
+  'disabledByUser',
+  'enabled',
+  'disabledByPolicy',
+  'enabledByPolicy',
+]);
+
+export const isKnownStartupTaskState = (state: string | null | undefined): boolean =>
+  state != null && KNOWN_STARTUP_TASK_STATES.has(state);
+
 export async function storeStartupTaskState(): Promise<StoreStartupTaskInfo | null> {
   try {
     return await invoke<StoreStartupTaskInfo>('store_startup_task_state');
@@ -71,7 +85,9 @@ export async function readSystemAutostart(): Promise<SystemAutostartState | null
   if (probe.is_portable) return null;
   if (isMsixInstall(probe.install_format)) {
     const info = await storeStartupTaskState();
-    if (!info) return null;
+    // A failed command or an out-of-range enum ("unknown") is "state
+    // unavailable", not "disabled": leave the caller's state untouched.
+    if (!info || !isKnownStartupTaskState(info.state)) return null;
     return { enabled: startupTaskEnabled(info.state), storeState: info.state };
   }
   try {
@@ -91,6 +107,10 @@ export async function writeSystemAutostart(enabled: boolean): Promise<boolean | 
   if (probe.is_portable) return null;
   if (isMsixInstall(probe.install_format)) {
     const state = await storeStartupTaskSet(enabled);
+    // An out-of-range enum after the write means the OS answer is
+    // untrustworthy: fail loudly so the caller reports "unavailable"
+    // instead of mutating to a wrong state.
+    if (!isKnownStartupTaskState(state)) throw new Error(`unknown StartupTask state "${state}"`);
     return startupTaskEnabled(state);
   }
   const { enable, disable } = await import('@tauri-apps/plugin-autostart');
