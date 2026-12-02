@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "Etsitään InfiniCloud-solmupalvelinta...",
             "rebexDemoDisclaimer": "Rebexin tarjoama vain luku -demopäläin. Rebex kehittää .NET-kirjastoja ja palvelimia tietoturvalliseen tiedostonsiirtoon (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Yhdistä mihin tahansa S3-yhteensopivaan tallennuspalveluun",
+            "discoverSwiftGeneric": "Itse isännöity OpenStack Swift -objektitallennus (Keystone v2 tai TempAuth)",
             "discoverCustomWebdav": "Yhdistä mihin tahansa WebDAV-yhteensopivaan palvelimeen",
             "discoverAmazonS3": "Amazon Web Services S3 pilviobjektitallennus",
             "discoverGoogleCloudStorage": "Google Cloud S3-yhteensopiva objektitallennus (5 GB ilmaiseksi)",

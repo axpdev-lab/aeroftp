@@ -3664,6 +3664,7 @@
             "devicesInfoLine2": "MTP is exclusive and on-demand: Connect claims the device for the session; disconnect returns it. Transfers are whole-file only (no resume, no drive letter).",
             "discoverMtpPortable": "Phone, camera, or tablet over USB MTP",
             "discoverCustomS3": "Connect to any S3-compatible storage service",
+            "discoverSwiftGeneric": "Self-hosted OpenStack Swift object storage (Keystone v2 or TempAuth)",
             "discoverCustomWebdav": "Connect to any WebDAV-compatible server",
             "discoverAmazonS3": "Amazon Web Services S3 cloud object storage",
             "discoverGoogleCloudStorage": "Google Cloud S3-compatible object storage (5 GB free)",

@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "Darganfod gweinydd nod InfiniCloud...",
             "rebexDemoDisclaimer": "Gweinydd demo darllen yn unig gan Rebex. Mae Rebex yn datblygu llyfrgelloedd a gweinyddion .NET ar gyfer trosglwyddo ffeiliau yn ddiogel (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Cysylltu ag unrhyw wasanaeth storio cydnaws ag S3",
+            "discoverSwiftGeneric": "Storfa gwrthrychau OpenStack Swift hunan-letyol (Keystone v2 neu TempAuth)",
             "discoverCustomWebdav": "Cysylltu ag unrhyw weinydd cydnaws a WebDAV",
             "discoverAmazonS3": "Storfa gwrthrychau cwmwl Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Storfa gwrthrychau cydnaws ag S3 Google Cloud (5 GB am ddim)",

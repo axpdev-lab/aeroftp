@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "Откривање јазол сервер на InfiniCloud...",
             "rebexDemoDisclaimer": "Демо сервер само за читање обезбеден од Rebex. Rebex развива .NET библиотеки и сервери за безбеден пренос на датотеки (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Поврзете се со било кој S3-компатибилен сервис за складирање",
+            "discoverSwiftGeneric": "Самохостирано складирање на објекти OpenStack Swift (Keystone v2 или TempAuth)",
             "discoverCustomWebdav": "Поврзете се со било кој WebDAV-компатибилен сервер",
             "discoverAmazonS3": "Amazon Web Services S3 облак за складирање објекти",
             "discoverGoogleCloudStorage": "Google Cloud S3-компатибилно складирање објекти (5 GB бесплатно)",

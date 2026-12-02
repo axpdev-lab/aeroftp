@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "InfiniCloud csomópontszerver felfedezése...",
             "rebexDemoDisclaimer": "Csak olvasható demókiszolgáló a Rebex-től. A Rebex .NET könyvtárakat és kiszolgálókat fejleszt biztonságos fájlátvitelhez (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Csatlakozás bármely S3-kompatibilis tárolószolgáltatáshoz",
+            "discoverSwiftGeneric": "Saját üzemeltetésű OpenStack Swift objektumtároló (Keystone v2 vagy TempAuth)",
             "discoverCustomWebdav": "Csatlakozás bármely WebDAV-kompatibilis szerverhez",
             "discoverAmazonS3": "Amazon Web Services S3 felhőalapú objektumtárolás",
             "discoverGoogleCloudStorage": "Google Cloud S3-kompatibilis objektumtárolás (5 GB ingyenes)",

@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "Търсене на сървъра на InfiniCloud...",
             "rebexDemoDisclaimer": "Сървър само за четене, предоставен от Rebex. Rebex разработва .NET библиотеки и сървъри за сигурен трансфер на файлове (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Свързване с всяка S3-съвместима услуга за съхранение",
+            "discoverSwiftGeneric": "Самостоятелно обектно съхранение OpenStack Swift (Keystone v2 или TempAuth)",
             "discoverCustomWebdav": "Свързване с всеки WebDAV-съвместим сървър",
             "discoverAmazonS3": "Amazon Web Services S3 облачно обектно съхранение",
             "discoverGoogleCloudStorage": "Google Cloud S3-съвместимо обектно съхранение (5 GB безплатно)",

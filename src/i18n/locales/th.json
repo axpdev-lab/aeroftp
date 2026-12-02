@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "กำลังค้นหาเซิร์ฟเวอร์โหนด InfiniCloud...",
             "rebexDemoDisclaimer": "เซิร์ฟเวอร์สาธิตแบบอ่านอย่างเดียวจาก Rebex Rebex พัฒนาไลบรารีและเซิร์ฟเวอร์ .NET สำหรับการถ่ายโอนไฟล์ที่ปลอดภัย (SFTP, FTP/S, SSH)",
             "discoverCustomS3": "เชื่อมต่อบริการจัดเก็บข้อมูลที่รองรับ S3 ใดๆ",
+            "discoverSwiftGeneric": "ที่เก็บออบเจกต์ OpenStack Swift แบบโฮสต์เอง (Keystone v2 หรือ TempAuth)",
             "discoverCustomWebdav": "เชื่อมต่อเซิร์ฟเวอร์ที่รองรับ WebDAV ใดๆ",
             "discoverAmazonS3": "พื้นที่จัดเก็บออบเจกต์บนคลาวด์ Amazon Web Services S3",
             "discoverGoogleCloudStorage": "พื้นที่จัดเก็บออบเจกต์ Google Cloud รองรับ S3 (5 GB ฟรี)",

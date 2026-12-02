@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "Aptinkamas InfiniCloud mazgo serveris...",
             "rebexDemoDisclaimer": "Tik skaitymo demonstracinė serveris, kurį teikia Rebex. Rebex kuria .NET bibliotekas ir serverius saugiam failų perdavimui (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Prisijunkite prie bet kurios S3 suderinamos saugyklos paslaugos",
+            "discoverSwiftGeneric": "Savos talpybos OpenStack Swift objektų saugykla (Keystone v2 arba TempAuth)",
             "discoverCustomWebdav": "Prisijunkite prie bet kurio WebDAV suderinamo serverio",
             "discoverAmazonS3": "Amazon Web Services S3 debesies objektų saugykla",
             "discoverGoogleCloudStorage": "Google Cloud S3 suderinama objektų saugykla (5 GB nemokamai)",

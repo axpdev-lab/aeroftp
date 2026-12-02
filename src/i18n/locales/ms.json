@@ -2295,6 +2295,7 @@
             "infinicloudDiscovering": "Mencari pelayan nod InfiniCloud...",
             "rebexDemoDisclaimer": "Pelayan demo baca sahaja yang disediakan oleh Rebex. Rebex membangunkan pustaka dan pelayan .NET untuk pemindahan fail yang selamat (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Sambung ke mana-mana perkhidmatan storan serasi S3",
+            "discoverSwiftGeneric": "Storan objek OpenStack Swift hos sendiri (Keystone v2 atau TempAuth)",
             "discoverCustomWebdav": "Sambung ke mana-mana pelayan serasi WebDAV",
             "discoverAmazonS3": "Amazon Web Services S3 storan objek awan",
             "discoverGoogleCloudStorage": "Google Cloud storan objek serasi S3 (5 GB percuma)",
