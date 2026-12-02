@@ -161,6 +161,23 @@ describe('applyLocalStorage', () => {
         expect(storage.items.get('aeroftp-theme')).toBe('dark');
     });
 
+    it('reports an OS-refused autostart restore instead of counting it as applied', async () => {
+        const storage = storageWithCapacity(10);
+        vi.stubGlobal('localStorage', storage);
+        mockBackend({ is_portable: false, install_format: 'msix' }, {
+            // The OS refuses (user disabled the task): the command succeeds
+            // but the state stays disabledByUser.
+            store_startup_task_enable: { taskId: 'AeroFTPStartup', state: 'disabledByUser', canEnable: false },
+        });
+
+        const result = await applyLocalStorage({ _aeroftp_system_autostart: 'true', 'aeroftp-theme': 'dark' });
+
+        expect(result.applied).toBe(1); // only the theme
+        expect(result.error).toContain('refused by the OS');
+        expect(autostart.enable).not.toHaveBeenCalled();
+        expect(storage.items.get('aeroftp-theme')).toBe('dark');
+    });
+
     it('keeps the classic plugin path for export and restore', async () => {
         const storage = storageWithCapacity(10);
         vi.stubGlobal('localStorage', storage);

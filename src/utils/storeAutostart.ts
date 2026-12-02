@@ -36,7 +36,12 @@ export async function storeStartupTaskSet(enabled: boolean): Promise<string> {
     return result.state;
   }
   await invoke('store_startup_task_disable');
-  return 'disabled';
+  // Disable() does not error when a policy keeps the task on
+  // (EnabledByPolicy): report the real state after the call, and fail
+  // loudly when even that re-read fails instead of claiming "disabled".
+  const info = await storeStartupTaskState();
+  if (!info) throw new Error('store_startup_task_state failed after disable');
+  return info.state;
 }
 
 interface InstallProbe {

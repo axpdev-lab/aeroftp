@@ -70,6 +70,7 @@ describe('storeStartupTaskSet', () => {
     core.invoke.mockImplementation(async (cmd: string) => {
       if (cmd === 'store_startup_task_enable') return { taskId: 'AeroFTPStartup', state: 'enabled', canEnable: true };
       if (cmd === 'store_startup_task_disable') return undefined;
+      if (cmd === 'store_startup_task_state') return { taskId: 'AeroFTPStartup', state: 'disabled', canEnable: true };
       throw new Error(`unexpected command ${cmd}`);
     });
     await expect(storeStartupTaskSet(true)).resolves.toBe('enabled');
@@ -77,6 +78,25 @@ describe('storeStartupTaskSet', () => {
 
     core.invoke.mockRejectedValue(new Error('command unavailable'));
     await expect(storeStartupTaskSet(true)).rejects.toThrow('command unavailable');
+  });
+
+  it('reports the real state after disable when a policy keeps the task on', async () => {
+    mockBackend({}, {
+      store_startup_task_disable: undefined,
+      store_startup_task_state: { taskId: 'AeroFTPStartup', state: 'enabledByPolicy', canEnable: false },
+    });
+    // The OS keeps the task enabled (policy wins, no error): the caller
+    // must see "enabled", not a hardcoded "disabled".
+    await expect(storeStartupTaskSet(false)).resolves.toBe('enabledByPolicy');
+    expect(startupTaskEnabled(await storeStartupTaskSet(false))).toBe(true);
+  });
+
+  it('throws when the state re-read after disable fails', async () => {
+    mockBackend({}, {
+      store_startup_task_disable: undefined,
+      store_startup_task_state: new Error('winrt unavailable'),
+    });
+    await expect(storeStartupTaskSet(false)).rejects.toThrow('store_startup_task_state failed after disable');
   });
 });
 

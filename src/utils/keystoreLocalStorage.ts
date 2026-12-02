@@ -197,8 +197,20 @@ export const applyLocalStorage = async (
                 // StartupTask commands on MSIX, the plugin elsewhere.
                 // A portable install skips (null), a failed write throws
                 // and is reported without aborting the other keys.
-                const resulting = await writeSystemAutostart(value === 'true');
-                if (resulting !== null) applied++;
+                const wanted = value === 'true';
+                const resulting = await writeSystemAutostart(wanted);
+                if (resulting === null) continue;
+                if (resulting !== wanted) {
+                    // The OS refused the change (e.g. DisabledByUser or
+                    // DisabledByPolicy on a Store build): report it instead
+                    // of counting the toggle as restored.
+                    errors.push(
+                        `autostart ${wanted ? 'enable' : 'disable'} refused by the OS ` +
+                        `(state is now ${resulting ? 'enabled' : 'disabled'})`,
+                    );
+                } else {
+                    applied++;
+                }
             } catch (e) {
                 // Report it, but keep restoring the other preferences.
                 errors.push(describeError(e));
