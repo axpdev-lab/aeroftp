@@ -13680,8 +13680,11 @@ pub(crate) fn is_safe_archive_entry(entry_name: &str) -> bool {
 /// file and reported success. sevenz-rust2 (0.25 and later) refuses an early end
 /// itself, with a bare `UnexpectedEof` read error, for a corrupt entry and for a 7z
 /// opened with a wrong password whose decrypted stream decodes to an early end; a
-/// read error of that kind is reported here in the same words, with the bytes
-/// received so far, so every extractor names the early end the same way. The message
+/// read error of that kind that arrives before the declared size is reached is
+/// reported here in the same words, with the bytes received so far, so every
+/// extractor names the early end the same way. Once the declared size has been
+/// read, the same error is passed on unchanged: the byte count alone does not
+/// prove the decoder finished cleanly, so the entry is not accepted. The message
 /// names no password: a caller that holds one words the error for it (7z maps it
 /// to "Wrong password"). Shared by every extractor that knows an entry's size,
 /// whole-archive and single-entry alike.
@@ -13697,7 +13700,7 @@ pub(crate) fn copy_entry_bounded<R: std::io::Read + ?Sized, W: std::io::Write>(
     };
     let written = match std::io::copy(&mut counted, writer) {
         Ok(written) => written,
-        Err(_) if counted.ended_early => counted.read,
+        Err(_) if counted.ended_early && counted.read < declared => counted.read,
         Err(e) => return Err(e),
     };
     if written > declared {
@@ -13721,7 +13724,8 @@ pub(crate) fn copy_entry_bounded<R: std::io::Read + ?Sized, W: std::io::Write>(
 /// The reading side of `copy_entry_bounded`: counts the bytes read and records
 /// a read error of kind `UnexpectedEof`, the form an early end takes when the
 /// decoder itself refuses it. A write error leaves `ended_early` false, so a
-/// destination error is never reported as a short entry.
+/// destination error is never reported as a short entry, and `copy_entry_bounded`
+/// rewords the read error only while fewer than the declared bytes have arrived.
 struct EarlyEndReader<R> {
     inner: R,
     read: u64,
@@ -33102,8 +33106,10 @@ mod standalone_stream_tests {
 
     /// A decoder that refuses an early end itself (sevenz-rust2 0.25 and later)
     /// hands back an `UnexpectedEof` read error instead of a short stream: it is
-    /// worded like the short stream, with the bytes received before it. A write
-    /// error, even one of the same kind, stays the error it is.
+    /// worded like the short stream, with the bytes received before it. The same
+    /// error after the full declared payload is not an early end and is passed on
+    /// unchanged, so the entry still fails. A write error, even one of the same
+    /// kind, stays the error it is.
     #[test]
     fn copy_entry_bounded_words_a_decoder_early_end_and_leaves_write_errors_alone() {
         struct EndsEarly(u8);
@@ -33129,6 +33135,18 @@ mod standalone_stream_tests {
             "archive entry ended before its declared size (3 of 64 bytes): \
              the archive is truncated or corrupt"
         );
+
+        // The full declared payload, then the same read error on the next read:
+        // the error is kept as it is, never turned into a successful copy.
+        let mut out = Vec::new();
+        let err = crate::copy_entry_bounded(&mut EndsEarly(64), &mut out, 64)
+            .expect_err("a read error after the declared payload must fail the copy");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            err.to_string(),
+            "decoded data shorter than declared CRC size"
+        );
+        assert_eq!(out.len(), 64);
 
         struct RefusesWrites;
         impl std::io::Write for RefusesWrites {
