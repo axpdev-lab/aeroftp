@@ -567,7 +567,7 @@
             "ftpDesc": "File Transfer Protocol",
             "ftpsDesc": "FTP su TLS/SSL",
             "sftpDesc": "SSH File Transfer",
-            "webdavDesc": "Nextcloud, Synology, Koofr",
+            "webdavDesc": "Nextcloud, CloudMe, Koofr",
             "minioDesc": "Object storage S3-compatibile self-hosted",
             "s3Desc": "AWS S3, MEGA S4, R2, B2",
             "aerocloudDesc": "Cloud personale con sincronizzazione (21 protocolli)",
