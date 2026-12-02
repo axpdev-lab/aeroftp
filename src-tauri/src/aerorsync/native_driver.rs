@@ -1214,6 +1214,17 @@ fn validate_command_metadata_flags(
     Ok(())
 }
 
+/// One frame from the sender's stream, as the tree driver sees it:
+/// either a `MSG_DATA` payload or a `MSG_NO_SEND` notice for one index
+/// (sender.c:366: the sender could not open the file, writes nothing
+/// on the data stream for it and moves to the next request). The index
+/// is the raw `u32` of the event, so the single-file refusal text stays
+/// the same; the tree driver compares it against its `i32` ndx.
+pub(super) enum TreeFrame {
+    Data(Vec<u8>),
+    NoSend(u32),
+}
+
 /// Real-wire rsync session driver. Parameterised on the raw-capable
 /// remote-shell transport so both mock and SSH paths share the machinery.
 pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
@@ -2855,14 +2866,18 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         Ok(())
     }
 
-    /// Drive the `MuxStreamReader` until a `MSG_DATA` frame pops out.
-    /// Non-terminal OOB frames are routed to `bridge`; the first
-    /// terminal OOB bails with a typed error (and is also forwarded to
-    /// the bridge so it can capture `first_terminal()` for post-mortem).
-    pub(super) async fn next_data_frame(
+    /// Frame pump shared by every read path: drive the `MuxStreamReader`
+    /// until one frame from the sender's stream pops out, either a
+    /// `MSG_DATA` payload or a `MSG_NO_SEND` notice. Non-terminal OOB
+    /// frames are routed to `bridge`; the first terminal OOB bails with a
+    /// typed error (and is also forwarded to the bridge so it can capture
+    /// `first_terminal()` for post-mortem). Never refuses on `MSG_NO_SEND`:
+    /// the single-file wrapper below turns it into the refusal, the tree
+    /// walk turns it into a per-entry skip.
+    pub(super) async fn next_tree_data_frame(
         &mut self,
         bridge: &mut dyn EventSink,
-    ) -> Result<Vec<u8>, AerorsyncError> {
+    ) -> Result<TreeFrame, AerorsyncError> {
         loop {
             // Poll-first policy: a full frame may already be buffered
             // from a previous chunk. Without this we would deadlock when
@@ -2875,28 +2890,19 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         // `emit_summary_phase` to populate `total_read`
                         // in upload finishes.
                         self.received_raw_bytes += bytes.len() as u64;
-                        return Ok(bytes);
+                        return Ok(TreeFrame::Data(bytes));
                     }
                     MuxPoll::Oob(event) => {
-                        // On a download `MSG_NO_SEND` means the sender
-                        // could not open the one file this session asked
-                        // for (`sender.c::send_files`): it writes nothing
-                        // on the data stream and waits for the next index.
-                        // Waiting for the file header would block until
-                        // the transport times out, so fail before any
-                        // local byte is written.
-                        let refused = match (&event, self.session_role) {
-                            (
-                                AerorsyncEvent::NoSend { flist_index },
-                                Some(SessionRole::Receiver),
-                            ) => Some(*flist_index),
+                        // `MSG_NO_SEND` goes back to the caller after the
+                        // bridge has seen it, so the bridge record does not
+                        // change between the two paths.
+                        let no_send = match &event {
+                            AerorsyncEvent::NoSend { flist_index } => Some(*flist_index),
                             _ => None,
                         };
                         bridge.handle(event);
-                        if let Some(flist_index) = refused {
-                            return Err(sender_refused_file_error(format!(
-                                "MSG_NO_SEND for file index {flist_index}"
-                            )));
+                        if let Some(flist_index) = no_send {
+                            return Ok(TreeFrame::NoSend(flist_index));
                         }
                         continue;
                     }
@@ -2939,6 +2945,27 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 ));
             }
             self.mux_reader.feed(&chunk);
+        }
+    }
+
+    /// Single-file frame read, unchanged in behaviour: in the Receiver
+    /// role a `MSG_NO_SEND` is a refusal before any local byte is written
+    /// (sender.c:366); in every other role the frame loop continues.
+    pub(super) async fn next_data_frame(
+        &mut self,
+        bridge: &mut dyn EventSink,
+    ) -> Result<Vec<u8>, AerorsyncError> {
+        loop {
+            match self.next_tree_data_frame(bridge).await? {
+                TreeFrame::Data(bytes) => return Ok(bytes),
+                TreeFrame::NoSend(flist_index) => {
+                    if self.session_role == Some(SessionRole::Receiver) {
+                        return Err(sender_refused_file_error(format!(
+                            "MSG_NO_SEND for file index {flist_index}"
+                        )));
+                    }
+                }
+            }
         }
     }
 

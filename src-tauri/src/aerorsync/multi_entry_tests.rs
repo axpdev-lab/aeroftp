@@ -2769,7 +2769,7 @@ mod b3_2_reactive {
         RemoteCommandOutput, RemoteExecRequest, RemoteShellTransport, TransportProbe,
     };
     use crate::aerorsync::tree_driver::{TreeDownloadOptions, DEFAULT_MAX_TREE_ENTRIES};
-    use crate::aerorsync::types::{AerorsyncError, SessionRole};
+    use crate::aerorsync::types::AerorsyncError;
     use async_trait::async_trait;
     use std::collections::{HashSet, VecDeque};
     use std::sync::{Arc, Mutex};
@@ -2823,6 +2823,10 @@ mod b3_2_reactive {
         /// The sender's answer to the generator's request for ndx: released
         /// only after our outbound carries that request.
         ItemAnswer(i32, Vec<u8>),
+        /// An out-of-band frame (e.g. MSG_NO_SEND) sent as the answer to the
+        /// request for ndx: waits like ItemAnswer, but goes out raw (no
+        /// MSG_DATA header) like Oob.
+        OobAnswer(i32, Vec<u8>),
         /// One NDX_DONE echo: released after the k-th NDX_DONE we sent, never
         /// at the capture's offset (NAS 3282).
         Echo(Vec<u8>),
@@ -2830,6 +2834,9 @@ mod b3_2_reactive {
         Stats(Vec<u8>),
         /// Final NDX_DONE: released after our ACK (the 5th phase marker).
         FinalDone(Vec<u8>),
+        /// One raw out-of-band mux frame (e.g. MSG_NO_SEND), released
+        /// eagerly in event order, for hand-built fixtures.
+        Oob(Vec<u8>),
     }
 
     /// The client's (generator's) app stream from `capture_in.bin`.
@@ -3401,6 +3408,9 @@ mod b3_2_reactive {
                 ReplayEvent::List(bytes) | ReplayEvent::Marker(bytes) => {
                     let _ = tx.send(mux_frame_pub(&bytes)).await;
                 }
+                ReplayEvent::Oob(bytes) => {
+                    let _ = tx.send(bytes).await;
+                }
                 ReplayEvent::Segment(bytes) => {
                     let need = echo_before[i];
                     wait_for(&outbound, run, |_, dones| dones >= need as i32).await;
@@ -3409,6 +3419,10 @@ mod b3_2_reactive {
                 ReplayEvent::ItemAnswer(n, bytes) => {
                     wait_for(&outbound, run, |req, _| req.contains(&n)).await;
                     let _ = tx.send(mux_frame_pub(&bytes)).await;
+                }
+                ReplayEvent::OobAnswer(n, bytes) => {
+                    wait_for(&outbound, run, |req, _| req.contains(&n)).await;
+                    let _ = tx.send(bytes).await;
                 }
                 ReplayEvent::Echo(bytes) => {
                     echo_idx += 1;
@@ -3734,9 +3748,11 @@ mod b3_2_reactive {
                 ReplayEvent::Marker(b) => format!("Marker({})", b.len()),
                 ReplayEvent::Segment(b) => format!("Segment({})", b.len()),
                 ReplayEvent::ItemAnswer(n, b) => format!("Item({n},{})", b.len()),
+                ReplayEvent::OobAnswer(n, b) => format!("OobItem({n},{})", b.len()),
                 ReplayEvent::Echo(_) => "Echo".to_string(),
                 ReplayEvent::Stats(b) => format!("Stats({})", b.len()),
                 ReplayEvent::FinalDone(_) => "FinalDone".to_string(),
+                ReplayEvent::Oob(b) => format!("Oob({})", b.len()),
             })
             .collect()
     }
@@ -3783,7 +3799,6 @@ mod b3_2_reactive {
             outbound: outbound.clone(),
         };
         let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
-        d.session_role = Some(SessionRole::Receiver);
         d.open_raw_stream_internal(&RemoteCommandSpec::capture_download("/remote/target"))
             .await
             .unwrap();
@@ -3857,5 +3872,481 @@ mod b3_2_reactive {
         let mut served = std::collections::BTreeMap::new();
         collect_files(dest.path(), PathBuf::new(), &mut served);
         served
+    }
+
+    // -----------------------------------------------------------------------
+    // T3: MSG_NO_SEND in the tree download (synthetic fixtures, no capture
+    // carries a NO_SEND). All tests drive the public drive_download_tree
+    // entry with a bounded timeout; the role is set by the entry point.
+    // -----------------------------------------------------------------------
+    mod t3_no_send {
+        use super::*;
+        use crate::aerorsync::events::AerorsyncEvent;
+        use crate::aerorsync::native_driver::xxh128_wire_bytes;
+        use crate::aerorsync::real_wire::{
+            encode_item_flags, encode_ndx, encode_summary_frame, SummaryFrame, NDX_FLIST_EOF,
+            NDX_FLIST_OFFSET,
+        };
+        use crate::aerorsync::tree_driver::{EntryFailure, EntryResult, TreeDownloadOutcome};
+        use xxhash_rust::xxh3::xxh3_128;
+
+        /// sender.c: the transfer echo carries ITEM_TRANSFER | ITEM_REPORT_CHANGE.
+        const TRANSFER_IFLAGS: u16 = 0x8002;
+        /// Q4 dir item request iflags (tree_driver TREE_DIR_ITEM_IFLAGS).
+        const DIR_ITEM_IFLAGS: u16 = 0x6000;
+
+        fn file_entry(path: &str, content: &[u8]) -> FileListEntry {
+            FileListEntry {
+                flags: XMIT_LONG_NAME | XMIT_SAME_UID | XMIT_SAME_GID | XMIT_SAME_TIME,
+                path: path.as_bytes().to_vec(),
+                size: content.len() as i64,
+                mtime: 0,
+                mtime_nsec: None,
+                mode: FILE_MODE,
+                uid: None,
+                uid_name: None,
+                gid: None,
+                gid_name: None,
+                // capture_download negotiates always_checksum (the Capture
+                // bundle carries no -c, so always_checksum_from_args falls
+                // back to true, native_driver.rs:2202-2210): regular files
+                // carry a 16-byte xxh128 in the list.
+                checksum: xxh128_wire_bytes(xxh3_128(content)),
+                symlink_target: None,
+                rdev: None,
+                xattrs: None,
+                acls: None,
+            }
+        }
+
+        fn dir_entry(path: &str) -> FileListEntry {
+            let mut e = file_entry(path, b"");
+            e.mode = DIR_MODE;
+            e.checksum = Vec::new();
+            e
+        }
+
+        fn list_bytes(entries: &[FileListEntry]) -> Vec<u8> {
+            // options(true, true) is the Capture profile's build_flist_options
+            // (native_driver.rs:2551-2574 under remote_command.rs:95-104):
+            // uid/gid/links/devices on, acls/xattrs off, varint flags (the
+            // preamble sets CF_VARINT_FLIST_FLAGS), xxh128 csum_len 16.
+            let opts = options(true, true);
+            let mut codec = FileListCodecState::new();
+            let mut out = Vec::new();
+            for e in entries {
+                out.extend_from_slice(&encode_file_list_entry(e, &opts, &mut codec));
+            }
+            out.extend_from_slice(&encode_file_list_terminator(&opts, 0));
+            out
+        }
+
+        /// One noinc initial list: file list plus the uid and gid id lists
+        /// (tree_driver.rs:483-511 reads both under the Capture flags;
+        /// id0_names is false, the preamble sets no CF_ID0_NAMES).
+        fn noinc_list_bytes(entries: &[FileListEntry]) -> Vec<u8> {
+            let mut out = list_bytes(entries);
+            out.extend_from_slice(&encode_id_list(&IdNameList::default(), false));
+            out.extend_from_slice(&encode_id_list(&IdNameList::default(), false));
+            out
+        }
+
+        /// Just the two trailing id lists, for a fixture that splits them
+        /// into their own MSG_DATA frame.
+        fn id_lists_bytes() -> Vec<u8> {
+            let mut out = encode_id_list(&IdNameList::default(), false);
+            out.extend_from_slice(&encode_id_list(&IdNameList::default(), false));
+            out
+        }
+
+        /// One raw OOB mux frame carrying MSG_NO_SEND(ndx): tag 102 plus a
+        /// raw u32 LE payload (io.c send_msg_int, not ndx-encoded).
+        fn oob_no_send(ndx: i32) -> Vec<u8> {
+            let header = MuxHeader {
+                tag: MuxTag::NoSend,
+                length: 4,
+            };
+            let mut out = header.encode().to_vec();
+            out.extend_from_slice(&ndx.to_le_bytes());
+            out
+        }
+
+        fn echo(ndx: i32, iflags: u16, ndx_state: &mut NdxState) -> Vec<u8> {
+            let mut out = encode_ndx(ndx, ndx_state);
+            out.extend_from_slice(&encode_item_flags(iflags));
+            out
+        }
+
+        /// A full transfer answer for one regular file: echo ndx + iflags,
+        /// an empty sender sum_head (new file, no basis), the raw-grammar
+        /// delta (one int32 LE literal token, the 0 end token, then the
+        /// whole-file xxh128 trailer in xxh128_wire_bytes layout;
+        /// `simple_send_token` shape).
+        fn file_answer(ndx: i32, content: &[u8], ndx_state: &mut NdxState) -> Vec<u8> {
+            let mut delta = (content.len() as i32).to_le_bytes().to_vec();
+            delta.extend_from_slice(content);
+            delta.extend_from_slice(&0i32.to_le_bytes());
+            delta.extend_from_slice(&xxh128_wire_bytes(xxh3_128(content)));
+            let mut out = echo(ndx, TRANSFER_IFLAGS, ndx_state);
+            out.extend_from_slice(&[0u8; 16]);
+            out.extend_from_slice(&delta);
+            out
+        }
+
+        fn preamble(inc: bool) -> Vec<u8> {
+            // CF_VARINT_FLIST_FLAGS and CF_INC_RECURSE are both i64 here;
+            // the preamble field is i32.
+            let mut compat = CF_VARINT_FLIST_FLAGS;
+            if inc {
+                compat |= CF_INC_RECURSE;
+            }
+            encode_server_preamble(&ServerPreamble {
+                protocol_version: 31,
+                compat_flags: compat as i32,
+                checksum_algos: "xxh128".to_string(),
+                compression_algos: "none".to_string(),
+                checksum_seed: 0,
+                consumed: 0,
+            })
+        }
+
+        fn summary_bytes(total_size: i64) -> Vec<u8> {
+            encode_summary_frame(
+                &SummaryFrame {
+                    total_read: 0,
+                    total_written: 0,
+                    total_size,
+                    flist_buildtime: Some(0),
+                    flist_xfertime: Some(0),
+                },
+                31,
+            )
+        }
+
+        struct Session {
+            outcome: Result<TreeDownloadOutcome, AerorsyncError>,
+            sink: CollectingSink,
+            dest: tempfile::TempDir,
+        }
+
+        async fn run_session(inc: bool, events: Vec<ReplayEvent>, echo_total: usize) -> Session {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            let outbound: SharedOutbound = Arc::new(Mutex::new(Vec::new()));
+            let feeder_outbound = outbound.clone();
+            let pre = preamble(inc);
+            tokio::spawn(async move {
+                run_feeder(tx, pre, events, echo_total, feeder_outbound, "t3").await;
+            });
+            let transport = ReactiveTransport {
+                rx: Arc::new(Mutex::new(Some(rx))),
+                outbound,
+            };
+            let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
+            d.open_raw_stream_internal(&RemoteCommandSpec::capture_download("/remote/target"))
+                .await
+                .unwrap();
+            d.perform_preamble_exchange(31, "xxh128", "none")
+                .await
+                .unwrap();
+            let dest = tempfile::tempdir().unwrap();
+            let dl_opts = TreeDownloadOptions::default();
+            let mut sink = CollectingSink::default();
+            let res = tokio::time::timeout(
+                STALL,
+                d.drive_download_tree(dest.path(), dl_opts, &CurrentDeltaSyncBridge, &mut sink),
+            )
+            .await
+            .expect("tree download stalled past the bounded timeout");
+            Session {
+                outcome: res,
+                sink,
+                dest,
+            }
+        }
+
+        fn ndx_done_bytes(ndx_state: &mut NdxState) -> Vec<u8> {
+            encode_ndx(NDX_DONE, ndx_state)
+        }
+
+        #[tokio::test]
+        async fn no_send_vanished_entry_is_failed_and_the_walk_continues() {
+            // Lock-step, noinc: A (ndx 0) is answered with MSG_NO_SEND,
+            // B (ndx 1) transfers normally. B's answer is released eagerly
+            // so that before the fix the red is exactly
+            // "item ndx 1 echoed while waiting for 0".
+            let content_a = b"vanished file content".to_vec();
+            let content_b = b"present file content, a bit longer".to_vec();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                file_entry("a.bin", &content_a),
+                file_entry("b.bin", &content_b),
+            ]))];
+            events.push(ReplayEvent::OobAnswer(0, oob_no_send(0)));
+            events.push(ReplayEvent::Marker(file_answer(1, &content_b, &mut ns)));
+            for _ in 0..3 {
+                events.push(ReplayEvent::Echo(ndx_done_bytes(&mut ns)));
+            }
+            events.push(ReplayEvent::Stats(summary_bytes(
+                (content_a.len() + content_b.len()) as i64,
+            )));
+            events.push(ReplayEvent::FinalDone(ndx_done_bytes(&mut ns)));
+
+            let s = run_session(false, events, 3).await;
+            let outcome = s.outcome.expect("session must complete");
+            let row_a = outcome
+                .results
+                .iter()
+                .find(|(n, _)| *n == 0)
+                .expect("row for ndx 0");
+            assert!(
+                matches!(row_a.1, EntryResult::Failed(EntryFailure::NotSentBySender)),
+                "ndx 0 must be Failed(NotSentBySender), got {:?}",
+                row_a.1
+            );
+            let row_b = outcome
+                .results
+                .iter()
+                .find(|(n, _)| *n == 1)
+                .expect("row for ndx 1");
+            assert!(matches!(row_b.1, EntryResult::Committed));
+            assert!(!s.dest.path().join("a.bin").exists());
+            assert_eq!(
+                std::fs::read(s.dest.path().join("b.bin")).unwrap(),
+                content_b
+            );
+            assert!(s
+                .sink
+                .events
+                .iter()
+                .any(|e| matches!(e, AerorsyncEvent::NoSend { flist_index: 0 })));
+        }
+
+        // Shared inc fixture for tests 2 and 3d. seg0 holds the directory
+        // "sub" and the file "a.bin" in wire order; the per-segment sort
+        // (tree_driver.rs:126-129, tree_entry_cmp: a t_ITEM beats a t_PATH at
+        // the same level, tree_driver.rs:115-126) makes a.bin ndx 1 and sub
+        // ndx 2 (ndx_start is 1 in inc, TreeListState::new). The segment
+        // marker value is arbitrary here: the driver stores
+        // dir_ndx = NDX_FLIST_OFFSET - marker (receive_tree_segment,
+        // tree_driver.rs:525-527) but never reads it. seg1
+        // starts at ndx_start 4 (next_ndx = 1 + 2 entries + 1 gap,
+        // tree_driver.rs:609-630), so b.bin is ndx 4 and the gap request is
+        // ndx 3.
+        fn inc_fixture_events(
+            content_a: &[u8],
+            content_b: &[u8],
+            extra_no_send: bool,
+        ) -> (Vec<ReplayEvent>, usize) {
+            let mut ns = NdxState::default();
+            let seg0 = list_bytes(&[dir_entry("sub"), file_entry("a.bin", content_a)]);
+            let marker = encode_ndx(NDX_FLIST_OFFSET - 2, &mut ns);
+            let seg1 = list_bytes(&[file_entry("sub/b.bin", content_b)]);
+            let mut events = vec![ReplayEvent::List(seg0)];
+            events.push(ReplayEvent::Segment(marker.clone()));
+            events.push(ReplayEvent::Oob(oob_no_send(1)));
+            if extra_no_send {
+                events.push(ReplayEvent::Oob(oob_no_send(1)));
+            }
+            events.push(ReplayEvent::Segment(seg1));
+            events.push(ReplayEvent::ItemAnswer(
+                3,
+                echo(3, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.push(ReplayEvent::Marker(file_answer(4, content_b, &mut ns)));
+            events.push(ReplayEvent::Marker(encode_ndx(NDX_FLIST_EOF, &mut ns)));
+            for _ in 0..4 {
+                events.push(ReplayEvent::Echo(ndx_done_bytes(&mut ns)));
+            }
+            events.push(ReplayEvent::Stats(summary_bytes(
+                (content_a.len() + content_b.len()) as i64,
+            )));
+            events.push(ReplayEvent::FinalDone(ndx_done_bytes(&mut ns)));
+            (events, 4)
+        }
+
+        #[tokio::test]
+        async fn no_send_overtaking_a_segment_is_recorded_and_skips_the_file() {
+            // inc_recurse: while the driver waits for A's echo (ndx 1), the
+            // segment announcing sub arrives split in two MSG_DATA frames
+            // with MSG_NO_SEND(1) between them (io.c:679 flushes data only
+            // when no message is pending).
+            let content_a = b"vanished".to_vec();
+            let content_b = b"second segment file".to_vec();
+            let (events, echo_total) = inc_fixture_events(&content_a, &content_b, false);
+
+            let s = run_session(true, events, echo_total).await;
+            let outcome = s.outcome.expect("session must complete");
+            let row_a = outcome
+                .results
+                .iter()
+                .find(|(n, _)| *n == 1)
+                .expect("row for ndx 1");
+            assert!(
+                matches!(row_a.1, EntryResult::Failed(EntryFailure::NotSentBySender)),
+                "ndx 1 must be Failed(NotSentBySender), got {:?}",
+                row_a.1
+            );
+            let row_b = outcome
+                .results
+                .iter()
+                .find(|(n, _)| *n == 4)
+                .expect("row for ndx 4");
+            assert!(matches!(row_b.1, EntryResult::Committed));
+            assert!(!s.dest.path().join("a.bin").exists());
+            assert_eq!(
+                std::fs::read(s.dest.path().join("sub/b.bin")).unwrap(),
+                content_b
+            );
+            assert!(s
+                .sink
+                .events
+                .iter()
+                .any(|e| matches!(e, AerorsyncEvent::NoSend { flist_index: 1 })));
+        }
+
+        #[tokio::test]
+        async fn no_send_after_the_echo_fails_inside_serve_tree_file() {
+            // Guard 3a: the echo for A arrived, so the sender is past
+            // sender.c:409; a NO_SEND while serve_tree_file reads the
+            // sum_head is a protocol violation and fails the session.
+            let content_a = b"file a".to_vec();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[file_entry(
+                "a.bin", &content_a,
+            )]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, TRANSFER_IFLAGS, &mut ns),
+            ));
+            events.push(ReplayEvent::Oob(oob_no_send(0)));
+            for _ in 0..3 {
+                events.push(ReplayEvent::Echo(ndx_done_bytes(&mut ns)));
+            }
+            events.push(ReplayEvent::Stats(summary_bytes(content_a.len() as i64)));
+            events.push(ReplayEvent::FinalDone(ndx_done_bytes(&mut ns)));
+
+            let s = run_session(false, events, 3).await;
+            let err = s
+                .outcome
+                .expect_err("a NO_SEND after the echo must fail the session");
+            assert!(
+                err.detail.contains("MSG_NO_SEND"),
+                "expected the refusal, got {err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn no_send_for_an_unrequested_index_is_invalid_frame() {
+            // Guard 3b: MSG_NO_SEND(7) names no outstanding request. It is
+            // first polled while the driver waits for the echo of request 0
+            // (read_tree_ndx), so the slot holds 0 and 7 mismatches.
+            let content_a = b"file a".to_vec();
+            let content_b = b"file b".to_vec();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                file_entry("a.bin", &content_a),
+                file_entry("b.bin", &content_b),
+            ]))];
+            events.push(ReplayEvent::Oob(oob_no_send(7)));
+            events.push(ReplayEvent::Marker(file_answer(0, &content_a, &mut ns)));
+            events.push(ReplayEvent::Marker(file_answer(1, &content_b, &mut ns)));
+            for _ in 0..3 {
+                events.push(ReplayEvent::Echo(ndx_done_bytes(&mut ns)));
+            }
+            events.push(ReplayEvent::Stats(summary_bytes(
+                (content_a.len() + content_b.len()) as i64,
+            )));
+            events.push(ReplayEvent::FinalDone(ndx_done_bytes(&mut ns)));
+
+            let s = run_session(false, events, 3).await;
+            let err = s
+                .outcome
+                .expect_err("a NO_SEND for an unrequested index must fail");
+            assert!(
+                err.detail.contains("no such request outstanding"),
+                "got {err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn no_send_for_a_directory_item_request_is_invalid_frame() {
+            // Guard 3c: the list holds only the directory "d" (sorted ndx 0),
+            // so the first request is a directory item request, which carries
+            // no ITEM_TRANSFER and is always echoed (sender.c:284-286). The
+            // NO_SEND is rejected in read_tree_ndx before the dir arm runs:
+            // a directory request never sets awaiting_file_echo. The
+            // file_answer(1) bytes and the content_b in the stats are not for
+            // a missing list entry: they are eager filler that, before the
+            // fix, turn the swallowed NO_SEND into an immediate InvalidFrame
+            // instead of a stall; after the fix they are never read.
+            let content_b = b"file b".to_vec();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[dir_entry("d")]))];
+            events.push(ReplayEvent::OobAnswer(0, oob_no_send(0)));
+            events.push(ReplayEvent::Marker(file_answer(1, &content_b, &mut ns)));
+            for _ in 0..3 {
+                events.push(ReplayEvent::Echo(ndx_done_bytes(&mut ns)));
+            }
+            events.push(ReplayEvent::Stats(summary_bytes(content_b.len() as i64)));
+            events.push(ReplayEvent::FinalDone(ndx_done_bytes(&mut ns)));
+
+            let s = run_session(false, events, 3).await;
+            let err = s
+                .outcome
+                .expect_err("a NO_SEND for a directory item request must fail the session");
+            assert!(
+                err.detail.contains("no such request outstanding"),
+                "got {err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn duplicate_no_send_inside_one_segment_is_invalid_frame() {
+            // Guard 3d: the C1 duplicate rule on the segment path. Same inc
+            // shape as test 2, with a second MSG_NO_SEND(1) right after the
+            // first, both inside the segment read.
+            let content_a = b"vanished".to_vec();
+            let content_b = b"second segment file".to_vec();
+            let (events, echo_total) = inc_fixture_events(&content_a, &content_b, true);
+
+            let s = run_session(true, events, echo_total).await;
+            let err = s
+                .outcome
+                .expect_err("a duplicate MSG_NO_SEND in one segment read must fail");
+            assert!(
+                err.detail
+                    .contains("duplicate MSG_NO_SEND for file index 1"),
+                "got {err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn no_send_while_reading_an_id_list_is_invalid_frame() {
+            // Guard 3e: noinc, but the initial list frame ends at the file
+            // list terminator; the uid id list read then meets MSG_NO_SEND(7)
+            // before any request was sent.
+            let content_a = b"file a".to_vec();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(list_bytes(&[file_entry(
+                "a.bin", &content_a,
+            )]))];
+            events.push(ReplayEvent::Oob(oob_no_send(7)));
+            events.push(ReplayEvent::Marker(id_lists_bytes()));
+            events.push(ReplayEvent::Marker(file_answer(0, &content_a, &mut ns)));
+            for _ in 0..3 {
+                events.push(ReplayEvent::Echo(ndx_done_bytes(&mut ns)));
+            }
+            events.push(ReplayEvent::Stats(summary_bytes(content_a.len() as i64)));
+            events.push(ReplayEvent::FinalDone(ndx_done_bytes(&mut ns)));
+
+            let s = run_session(false, events, 3).await;
+            let err = s
+                .outcome
+                .expect_err("a NO_SEND during the id list read must fail");
+            assert!(
+                err.detail.contains("with no request outstanding"),
+                "got {err:?}"
+            );
+        }
     }
 }

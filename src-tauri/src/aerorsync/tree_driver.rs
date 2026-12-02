@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 
 use crate::aerorsync::events::EventSink;
 use crate::aerorsync::native_driver::{
-    map_realwire_error, AerorsyncDriver, AerorsyncSessionPhase, LiteralCompression,
+    map_realwire_error, AerorsyncDriver, AerorsyncSessionPhase, LiteralCompression, TreeFrame,
     ITEM_REPORT_XATTR,
 };
 use crate::aerorsync::real_wire::{
@@ -51,7 +51,7 @@ use crate::aerorsync::real_wire::{
 };
 use crate::aerorsync::session_state::{ResolvedMetadata, SessionTables};
 use crate::aerorsync::transport::RawRemoteShellTransport;
-use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind};
+use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, SessionRole};
 
 /// `CF_INC_RECURSE` from rsync `compat.c`/`rsync.h`: the peer negotiated
 /// incremental recursion, so segments arrive interleaved with the items
@@ -225,6 +225,10 @@ pub enum EntryFailure {
     /// The peer chose a symlink whose target escapes the download root:
     /// Failed(UnsafeSymlink) and the walk continues.
     UnsafeSymlink,
+    /// The sender answered this entry's request with `MSG_NO_SEND`
+    /// (sender.c:366: it could not open the file): nothing is created
+    /// locally and the walk continues with the next entry.
+    NotSentBySender,
 }
 
 /// What a decoded ndx means for the B3.2 event loop. Pure function:
@@ -244,6 +248,15 @@ pub enum TreeNdx {
     /// `FlistEof` with `--delete`, kept total so the classifier never
     /// panics on a sentinel it does not handle.
     DelStats,
+}
+
+/// What [`AerorsyncDriver::read_tree_ndx`] popped off the wire.
+pub(super) enum TreeNdxRead {
+    /// A decoded ndx (item, segment marker, or done/eof sentinel).
+    Ndx(i32),
+    /// `MSG_NO_SEND` for the awaited file index (already validated
+    /// against `TreeListState::awaiting_file_echo`).
+    NoSend(i32),
 }
 
 /// Classify one decoded ndx for the B3.2 event loop.
@@ -286,6 +299,13 @@ pub struct TreeListState {
     /// sends ONE zstd frame for the whole session, split across the
     /// files' DEFLATED_DATA records, so the DCtx must outlive each file.
     pub(crate) zstd_rx: Option<crate::aerorsync::real_wire::ZstdSessionDecoder>,
+    /// The file ndx whose echo is currently awaited (`Some` only while
+    /// `wait_tree_echo` runs for a regular-file request). A `MSG_NO_SEND`
+    /// is accepted only for this index; anything else is invalid_frame.
+    pub(crate) awaiting_file_echo: Option<i32>,
+    /// Set when an accepted `MSG_NO_SEND` overtook a segment mid-read:
+    /// the echo for `awaiting_file_echo` will never arrive.
+    pub(crate) not_sent: bool,
 }
 
 impl TreeListState {
@@ -301,6 +321,8 @@ impl TreeListState {
             io_error: 0,
             buffered: Vec::new(),
             zstd_rx: None,
+            awaiting_file_echo: None,
+            not_sent: false,
         }
     }
 }
@@ -586,8 +608,31 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 }
                 Ok(Some(FileListDecodeOutcome::EndOfList { io_error })) => break io_error,
                 Ok(None) => {
-                    let payload = self.next_data_frame(bridge).await?;
-                    decoder.feed(&payload);
+                    // A `MSG_NO_SEND` may overtake the tail of this segment
+                    // (io.c:679 flushes data only when no message is
+                    // pending): accept it only for the awaited index and
+                    // keep reading, the rest of the segment is still coming.
+                    match self.next_tree_data_frame(bridge).await? {
+                        TreeFrame::Data(payload) => decoder.feed(&payload),
+                        TreeFrame::NoSend(n) => {
+                            match state.awaiting_file_echo {
+                                // One MSG_NO_SEND per segment read; a
+                                // second one for the same index is a
+                                // protocol violation.
+                                Some(w) if u32::try_from(w) == Ok(n) && state.not_sent => {
+                                    return Err(AerorsyncError::invalid_frame(format!(
+                                        "duplicate MSG_NO_SEND for file index {n} in one segment read"
+                                    )))
+                                }
+                                Some(w) if u32::try_from(w) == Ok(n) => state.not_sent = true,
+                                _ => {
+                                    return Err(AerorsyncError::invalid_frame(format!(
+                                        "MSG_NO_SEND for file index {n} inside a segment with no such request outstanding"
+                                    )))
+                                }
+                            }
+                        }
+                    }
                 }
                 Err(RealWireError::FileListTooManyEntries { limit }) => {
                     return Err(TreeListError::TooManyEntries { limit }.into());
@@ -652,8 +697,16 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     Err(other) => return Err(map_realwire_error(other, context)),
                 }
             }
-            let payload = self.next_data_frame(bridge).await?;
-            state.buffered.extend_from_slice(&payload);
+            match self.next_tree_data_frame(bridge).await? {
+                TreeFrame::Data(payload) => state.buffered.extend_from_slice(&payload),
+                // No request is outstanding while the id lists are read, so
+                // a MSG_NO_SEND here is always a protocol violation.
+                TreeFrame::NoSend(n) => {
+                    return Err(AerorsyncError::invalid_frame(format!(
+                        "MSG_NO_SEND for file index {n} with no request outstanding"
+                    )))
+                }
+            }
         }
     }
 }
@@ -774,6 +827,11 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         adapter: &dyn crate::aerorsync::engine_adapter::DeltaEngineAdapter,
         sink: &mut dyn EventSink,
     ) -> Result<TreeDownloadOutcome, AerorsyncError> {
+        // The tree download is a receiver session, like the single-file
+        // download: `next_data_frame` refuses a `MSG_NO_SEND` here, and
+        // the tree walk below routes the sibling's `NoSend` into a
+        // per-entry skip.
+        self.session_role = Some(SessionRole::Receiver);
         let inc_recurse = self.compat_flags & CF_INC_RECURSE != 0;
         let start = self.receive_initial_tree_list(options.limits, sink).await?;
         let mut state = start.state;
@@ -797,7 +855,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 need_gap_req = false;
                 let gap = segments[seg_idx].gap_ndx;
                 self.send_tree_dir_item_request(gap).await?;
-                let _ = self
+                if self
                     .wait_tree_echo(
                         gap,
                         &mut state,
@@ -809,7 +867,17 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         &options,
                         sink,
                     )
-                    .await?;
+                    .await?
+                    .is_none()
+                {
+                    // Cannot fire: a directory request never sets
+                    // awaiting_file_echo, so read_tree_ndx already rejected
+                    // the MSG_NO_SEND with "no such request outstanding".
+                    // Kept because the Option forces the arm.
+                    return Err(AerorsyncError::invalid_frame(
+                        "MSG_NO_SEND for a directory item request",
+                    ));
+                }
             }
             if entry_idx >= segments[seg_idx].entries.len() {
                 // The cursor leaves this dir_flist.
@@ -829,7 +897,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     break 'outer;
                 }
                 // read more of the list (lookahead)
-                let ndx = self.read_tree_ndx(&mut state, sink).await?;
+                let ndx = match self.read_tree_ndx(&mut state, sink).await? {
+                    TreeNdxRead::Ndx(n) => n,
+                    TreeNdxRead::NoSend(n) => {
+                        return Err(AerorsyncError::invalid_frame(format!(
+                            "MSG_NO_SEND for file index {n} with no request outstanding"
+                        )))
+                    }
+                };
                 match classify_tree_ndx(ndx) {
                     TreeNdx::Segment { .. } => {
                         let seg = self
@@ -869,7 +944,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     // ndx, in list order (p9-dl-noinc: 0, 2, 5, 7, 9). In inc
                     // only the segment gap item is sent (Q4).
                     self.send_tree_dir_item_request(entry.ndx).await?;
-                    let _ = self
+                    if self
                         .wait_tree_echo(
                             entry.ndx,
                             &mut state,
@@ -881,7 +956,17 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                             &options,
                             sink,
                         )
-                        .await?;
+                        .await?
+                        .is_none()
+                    {
+                        // Cannot fire: a directory request never sets
+                        // awaiting_file_echo, so read_tree_ndx already
+                        // rejected the MSG_NO_SEND with "no such request
+                        // outstanding". Kept because the Option forces it.
+                        return Err(AerorsyncError::invalid_frame(
+                            "MSG_NO_SEND for a directory item request",
+                        ));
+                    }
                 }
                 let result = self
                     .serve_tree_dir(dest_root, &entry, &mut pending_dirs)
@@ -910,7 +995,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 .send_tree_file_request(dest_root, &entry, adapter)
                 .await?;
             let want = entry.ndx;
-            let echo_iflags = self
+            state.awaiting_file_echo = Some(want);
+            let echo = self
                 .wait_tree_echo(
                     want,
                     &mut state,
@@ -922,7 +1008,17 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     &options,
                     sink,
                 )
-                .await?;
+                .await;
+            state.awaiting_file_echo = None;
+            let echo_iflags = match echo? {
+                Some(f) => f,
+                None => {
+                    // The sender answered MSG_NO_SEND (sender.c:366):
+                    // record the entry as failed and walk on.
+                    results.push((want, EntryResult::Failed(EntryFailure::NotSentBySender)));
+                    continue 'outer;
+                }
+            };
             let result = self
                 .serve_tree_file(
                     dest_root,
@@ -949,7 +1045,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         // Then exactly the echoes still owed: S + 3 minus the counted ones.
         let segments_extra = (segments.len() - 1) as i32;
         while done_echoes < segments_extra + TREE_SENDER_ECHO_EXTRA {
-            let ndx = self.read_tree_ndx(&mut state, sink).await?;
+            let ndx = match self.read_tree_ndx(&mut state, sink).await? {
+                TreeNdxRead::Ndx(n) => n,
+                TreeNdxRead::NoSend(n) => {
+                    return Err(AerorsyncError::invalid_frame(format!(
+                        "MSG_NO_SEND for file index {n} with no request outstanding"
+                    )))
+                }
+            };
             match classify_tree_ndx(ndx) {
                 TreeNdx::Done => done_echoes += 1,
                 other => {
@@ -1104,10 +1207,23 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         list_done: &mut bool,
         options: &TreeDownloadOptions,
         sink: &mut dyn EventSink,
-    ) -> Result<u16, AerorsyncError> {
+    ) -> Result<Option<u16>, AerorsyncError> {
         use crate::aerorsync::real_wire::decode_item_flags;
         loop {
-            let ndx = self.read_tree_ndx(state, sink).await?;
+            // A `MSG_NO_SEND` accepted mid-segment: the echo for `want`
+            // never arrives, the sender moved to the next request.
+            if state.not_sent {
+                state.not_sent = false;
+                state.awaiting_file_echo = None;
+                return Ok(None);
+            }
+            let ndx = match self.read_tree_ndx(state, sink).await? {
+                TreeNdxRead::Ndx(n) => n,
+                TreeNdxRead::NoSend(_) => {
+                    state.awaiting_file_echo = None;
+                    return Ok(None);
+                }
+            };
             match classify_tree_ndx(ndx) {
                 TreeNdx::Item(n) if n == want => {
                     // consume the echo's iflags too
@@ -1117,7 +1233,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                             match decode_item_flags(&state.buffered) {
                                 Ok((iflags, c)) => {
                                     state.buffered.drain(..c);
-                                    return Ok(iflags);
+                                    return Ok(Some(iflags));
                                 }
                                 Err(e) => return Err(map_realwire_error(e, "tree echo iflags")),
                             }
@@ -1149,25 +1265,37 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     }
 
     /// Read the next ndx off the wire into `state.buffered` first.
+    /// A `MSG_NO_SEND` is returned to the caller when it names the index
+    /// whose echo is awaited (`state.awaiting_file_echo`); with no request
+    /// outstanding, or for any other index, it is a protocol violation.
     async fn read_tree_ndx(
         &mut self,
         state: &mut TreeListState,
         sink: &mut dyn EventSink,
-    ) -> Result<i32, AerorsyncError> {
+    ) -> Result<TreeNdxRead, AerorsyncError> {
         loop {
             self.check_cancel("tree download ndx")?;
             if !state.buffered.is_empty() {
                 match decode_ndx(&state.buffered, &mut self.inbound_ndx_state) {
                     Ok((n, consumed)) => {
                         state.buffered.drain(..consumed);
-                        return Ok(n);
+                        return Ok(TreeNdxRead::Ndx(n));
                     }
                     Err(RealWireError::NdxTruncated { .. }) => {}
                     Err(other) => return Err(map_realwire_error(other, "tree download ndx")),
                 }
             }
-            let payload = self.next_data_frame(sink).await?;
-            state.buffered.extend_from_slice(&payload);
+            match self.next_tree_data_frame(sink).await? {
+                TreeFrame::Data(payload) => state.buffered.extend_from_slice(&payload),
+                TreeFrame::NoSend(n) => {
+                    return match state.awaiting_file_echo {
+                        Some(w) if u32::try_from(w) == Ok(n) => Ok(TreeNdxRead::NoSend(w)),
+                        _ => Err(AerorsyncError::invalid_frame(format!(
+                            "MSG_NO_SEND for file index {n} with no such request outstanding"
+                        ))),
+                    };
+                }
+            }
         }
     }
 
