@@ -1296,6 +1296,14 @@ impl Parser<'_> {
                     continue;
                 }
             };
+            // readconf.c: a `~` path in the system's config is a "bad include
+            // path"; ssh stops reading that file there.
+            if self.system && pattern.starts_with('~') {
+                self.error.get_or_insert(format!(
+                    "{at} includes a path starting with `~`, which ssh refuses in the system's ssh config (\"bad include path\") and stops reading that file there, so the values it gives the host are not known here"
+                ));
+                return;
+            }
             let resolved = self.resolve(&pattern);
             if self.cost > MAX_MATCH_STEPS {
                 return over_budget(self);
@@ -2767,18 +2775,21 @@ fn profile_alias(block: &HostBlock, steps: &Steps) -> Result<String, String> {
 /// that cannot be imported.
 fn map_host_block(config: &SshConfig, index: usize) -> Result<ServerProfileExport, String> {
     let alias = profile_alias(&config.blocks[index], &config.steps)?;
-    map_destination(config, alias, None, None)
+    map_destination(config, alias, None, None, true)
 }
 
 /// The profile of what `ssh alias` connects to, with the values ssh reads
 /// for it from every block ([`host_values`]). A `user` or `port` given is
 /// the one ssh takes from its command line (`-l`, `-p`), which wins over the
-/// file's `User` and `Port`, and expands as `%r` and `%p`.
+/// file's `User` and `Port`, and expands as `%r` and `%p`. Without
+/// `with_key` the key file is neither read nor expanded: a profile that
+/// signs in with a password does not use it.
 fn map_destination(
     config: &SshConfig,
     alias: String,
     user: Option<&str>,
     port: Option<u32>,
+    with_key: bool,
 ) -> Result<ServerProfileExport, String> {
     let mut seed = HashMap::new();
     if let Some(user) = user {
@@ -2829,7 +2840,7 @@ fn map_destination(
         .then_some(username.as_str());
 
     let mut options = serde_json::Map::new();
-    if let Some(identity) = kv.get("identityfile").filter(|s| !s.is_empty()) {
+    if let Some(identity) = kv.get("identityfile").filter(|s| with_key && !s.is_empty()) {
         // The `~` first, then the tokens, in ssh's order: a `~` a token or a
         // variable gives is not a home folder to ssh (`USER=~` with
         // `IdentityFile ${USER}/k` loads `~/k`, a folder called `~`).
@@ -3015,30 +3026,45 @@ impl SshDestinations {
     /// a file that does not exist: no file), opening the paths of an
     /// `Include` when `includes`.
     pub(crate) fn from_files(user: Option<&Path>, system: Option<&Path>, includes: bool) -> Self {
-        let read = |path: Option<&Path>, which: &str| {
-            match path.map(std::fs::read_to_string) {
-            None => Ok(None),
-            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Some(Err(e)) => Err(format!(
-                "{which} ssh config, which ssh reads for the host, port and user it connects with, cannot be read ({e})"
-            )),
-            Some(Ok(content)) => Ok(Some(content)),
-        }
+        // Each file is opened once, without waiting for a writer, and its
+        // owner, mode and kind are checked on the open file, so what is read
+        // is what was checked (as for an `Include`). ssh checks the account's
+        // config as it opens it (`SSHCONF_CHECKPERM`): one another account
+        // owns or can write is a fatal error, and ssh connects nowhere.
+        let read = |path: Option<&Path>, which: &str, checkperm: bool| {
+            let Some(path) = path else {
+                return Ok(None);
+            };
+            let unreadable = |e: &dyn std::fmt::Display| {
+                format!("{which} ssh config, which ssh reads for the host, port and user it connects with, cannot be read ({e})")
+            };
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NONBLOCK);
+            }
+            let mut file = match options.open(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(unreadable(&e)),
+                Ok(file) => file,
+            };
+            let meta = file.metadata().map_err(|e| unreadable(&e))?;
+            if !meta.is_file() {
+                return Err(unreadable(&"it is not a regular file"));
+            }
+            if checkperm && !include_trusted(&meta) {
+                return Err("the account's ssh config is owned or writable by another account, so ssh refuses it (\"Bad owner or permissions\") and connects nowhere; make it the account's own and writable by it alone (`chmod go-w`)".to_string());
+            }
+            let mut content = String::new();
+            use std::io::Read;
+            file.read_to_string(&mut content)
+                .map_err(|e| unreadable(&e))?;
+            Ok(Some(content))
         };
-        // ssh checks the account's config as it opens it
-        // (`SSHCONF_CHECKPERM`): one another account owns or can write is a
-        // fatal error, and ssh connects nowhere.
-        let trusted = |path: Option<&Path>| {
-            match path.map(std::fs::File::open) {
-            Some(Ok(file)) => match file.metadata() {
-                Ok(meta) if !include_trusted(&meta) => Err("the account's ssh config is owned or writable by another account, so ssh refuses it (\"Bad owner or permissions\") and connects nowhere; make it the account's own and writable by it alone (`chmod go-w`)".to_string()),
-                _ => Ok(()),
-            },
-            _ => Ok(()),
-        }
-        };
-        let config = trusted(user).and_then(|()| read(user, "the account's")).and_then(|user| {
-            let system = read(system, "the system's")?;
+        let config = read(user, "the account's", true).and_then(|user| {
+            let system = read(system, "the system's", false)?;
             let services = Services::default();
             let (blocks, error, cost) = parse_ssh_configs(
                 user.as_deref().unwrap_or_default(),
@@ -3073,6 +3099,27 @@ impl SshDestinations {
         user: Option<&str>,
         port: Option<u32>,
     ) -> Result<ServerProfileExport, String> {
+        self.destination(host, user, port, true)
+    }
+
+    /// [`Self::resolve`] for a profile that signs in with a password: the
+    /// key file is not read, so one AeroFTP cannot expand does not skip it.
+    pub fn resolve_without_key(
+        &self,
+        host: &str,
+        user: Option<&str>,
+        port: Option<u32>,
+    ) -> Result<ServerProfileExport, String> {
+        self.destination(host, user, port, false)
+    }
+
+    fn destination(
+        &self,
+        host: &str,
+        user: Option<&str>,
+        port: Option<u32>,
+        with_key: bool,
+    ) -> Result<ServerProfileExport, String> {
         if !ssh_takes_host(host) {
             return Err("its host holds a character ssh refuses in a host name (a leading `-`, a space or a control character, or one of ' ` \" $ \\ ; & < > | ( ) { } ,), so ssh does not connect".to_string());
         }
@@ -3091,7 +3138,7 @@ impl SshDestinations {
         if let Some(reason) = config.over_budget() {
             return Err(without_import_advice(&reason));
         }
-        let profile = map_destination(config, host.to_string(), user, port)
+        let profile = map_destination(config, host.to_string(), user, port, with_key)
             .map_err(|reason| without_import_advice(&reason))?;
         match config.over_budget() {
             Some(reason) => Err(without_import_advice(&reason)),
@@ -7928,6 +7975,68 @@ Host roundtrip
             ssh.resolve("h7", Some("u"), None).map(|p| p.port),
             Ok(10007)
         );
+    }
+
+    /// ssh refuses an `Include` starting with `~` in the system's config
+    /// ("bad include path") and stops reading it there; the account's
+    /// config takes one, and a relative system include is under `/etc/ssh`.
+    #[test]
+    fn a_tilde_include_is_refused_only_in_the_system_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config");
+        let system = dir.path().join("ssh_config");
+        std::fs::write(
+            &user,
+            "Include ~/.ssh/aeroftp-test-absent-*.conf\nHost h\n  Port 2200\n",
+        )
+        .unwrap();
+        for (system_text, refused) in [
+            (
+                "Include ~/aeroftp-test-absent.conf\nHost h\n  Port 2222\n",
+                true,
+            ),
+            (
+                "Include aeroftp-test-absent-*.conf\nHost h\n  User x\n",
+                false,
+            ),
+        ] {
+            std::fs::write(&system, system_text).unwrap();
+            let got = SshDestinations::from_files(Some(&user), Some(&system), true)
+                .resolve("h", None, None);
+            match got {
+                Err(reason) => {
+                    assert!(refused, "{reason}");
+                    assert!(reason.contains("bad include path"), "{reason}");
+                }
+                Ok(p) => {
+                    assert!(!refused, "{system_text}");
+                    assert_eq!((p.port, p.username.as_str()), (2200, "x"));
+                }
+            }
+        }
+    }
+
+    /// An ssh config that is not a regular file (a FIFO) is refused without
+    /// waiting for a writer; a regular file is read.
+    #[cfg(unix)]
+    #[test]
+    fn an_ssh_config_that_is_not_a_regular_file_is_refused_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("config");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        for (user, system) in [(Some(fifo.as_path()), None), (None, Some(fifo.as_path()))] {
+            let reason = SshDestinations::from_files(user, system, false)
+                .resolve("h", None, None)
+                .err()
+                .unwrap_or_default();
+            assert!(reason.contains("it is not a regular file"), "{reason}");
+        }
+        let file = dir.path().join("regular");
+        std::fs::write(&file, "Host h\n  Port 2222\n").unwrap();
+        let got = SshDestinations::from_files(Some(&file), None, false).resolve("h", None, None);
+        assert_eq!(got.map(|p| p.port), Ok(2222));
     }
 
     /// Once an import has spent its budget, a further destination is

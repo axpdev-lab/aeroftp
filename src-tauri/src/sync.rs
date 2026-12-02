@@ -8808,9 +8808,12 @@ mod sync_script_tests {
     /// Windows PowerShell 5.1 applies its legacy argument passing: on Unix
     /// a command on `PATH`, on Windows Python (`aeroftp-cli` a function
     /// handing its arguments on to it, since a test cannot build an `.exe`).
-    /// `None` when the command was not reached; `Some(None)` when this
-    /// machine has no native probe.
-    fn run_pwsh_with_native_probe(shell: &str, script: &str) -> Option<Option<Vec<String>>> {
+    /// `None` when this machine has no native probe; otherwise the process's
+    /// result and the arguments, `None` when the command was not reached.
+    fn run_pwsh_with_native_probe(
+        shell: &str,
+        script: &str,
+    ) -> Option<(std::process::Output, Option<Vec<String>>)> {
         let dir = tempfile::tempdir().unwrap();
         let script_path = dir.path().join("sync.ps1");
         std::fs::write(&script_path, script.as_bytes()).unwrap();
@@ -8834,7 +8837,7 @@ mod sync_script_tests {
                     std::env::var_os("GITHUB_ACTIONS").is_none(),
                     "python not found on the Windows runner"
                 );
-                return Some(None);
+                return None;
             }
             let probe_py = dir.path().join("argv.py");
             std::fs::write(
@@ -8868,16 +8871,18 @@ mod sync_script_tests {
                 run.arg(&script_path).env("PATH", path);
             }
         }
-        run.output().unwrap();
-        let recorded = std::fs::read_to_string(&out).ok()?;
-        Some(Some(if cfg!(windows) {
-            serde_json::from_str(&recorded).unwrap()
-        } else {
-            recorded
-                .strip_suffix('\0')
-                .map(|r| r.split('\0').map(str::to_string).collect())
-                .unwrap_or_default()
-        }))
+        let output = run.output().unwrap();
+        let args = std::fs::read_to_string(&out).ok().map(|recorded| {
+            if cfg!(windows) {
+                serde_json::from_str(&recorded).unwrap()
+            } else {
+                recorded
+                    .strip_suffix('\0')
+                    .map(|r| r.split('\0').map(str::to_string).collect())
+                    .unwrap_or_default()
+            }
+        });
+        Some((output, args))
     }
 
     /// Every PowerShell here hands the values to a native `aeroftp-cli` as
@@ -8952,19 +8957,31 @@ mod sync_script_tests {
                 for pattern in exclude {
                     expected.extend(["--exclude", pattern.as_str()]);
                 }
-                match run_pwsh_with_native_probe(shell, &script) {
-                    Some(None) => return,
-                    Some(Some(args)) => {
-                        assert!(
-                            !*gated || modern,
-                            "{shell} below 7.3 ran a gated script: {args:?}"
-                        );
-                        assert_eq!(args, expected, "{shell}\n{script}");
-                    }
-                    None => assert!(
-                        *gated && !modern,
-                        "{shell}: the command was not reached\n{script}"
-                    ),
+                let Some((output, args)) = run_pwsh_with_native_probe(shell, &script) else {
+                    return;
+                };
+                if *gated && !modern {
+                    // The script stops before the command, says why, and
+                    // fails.
+                    assert!(
+                        args.is_none(),
+                        "{shell} below 7.3 ran a gated script: {args:?}"
+                    );
+                    assert!(!output.status.success(), "{shell}: {output:?}");
+                    let said = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    // The console may wrap the message: read it without
+                    // whitespace.
+                    let said: String = said.split_whitespace().collect();
+                    assert!(said.contains("PowerShell7.3orlater"), "{shell}: {said}");
+                } else {
+                    let args: Option<Vec<&str>> = args
+                        .as_ref()
+                        .map(|a| a.iter().map(String::as_str).collect());
+                    assert_eq!(args, Some(expected), "{shell}\n{script}\n{output:?}");
                 }
             }
         }

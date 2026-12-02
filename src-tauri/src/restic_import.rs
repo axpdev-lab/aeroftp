@@ -192,6 +192,13 @@ fn go_url_valid_userinfo(s: &str) -> bool {
     })
 }
 
+/// Whether Go's `net/url` takes `c` raw in a URL host (`shouldEscape` with
+/// `encodeHost`): any non-ASCII character, ASCII letters and digits, and
+/// `-._~!$&'()*+,;=:[]<>"`.
+fn go_url_host_char(c: char) -> bool {
+    !c.is_ascii() || c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:[]<>\"".contains(c)
+}
+
 /// Whether Go's `net/url` refuses this raw URL host: in a host it accepts a
 /// `%XX` escape only for a byte of `0x80` or more, or `%25`. An IPv6 zone
 /// (after `%25` inside brackets) follows other rules and is not checked.
@@ -269,6 +276,14 @@ fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, Option<u32>,
         {
             return None;
         }
+        // `net/url` keeps an IPv6 literal as written, and ssh matches its
+        // config's `Host` against that spelling: `url::Url` would shorten
+        // `[2001:0db8::0005]` to `[2001:db8::5]`.
+        let raw_host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let raw_ipv6 = match raw_host.find(']') {
+            Some(close) if raw_host.starts_with('[') => Some(&raw_host[..=close]),
+            _ => None,
+        };
         // `url::Url` refuses an IPv6 zone (`[fe80::1%25eth0]`), which
         // `net/url` decodes: it parses the authority without it.
         // The zone is the `%25` after the last `[`: a user may hold `%25` too.
@@ -290,9 +305,10 @@ fn parse_restic_sftp_any_host(url: &str) -> Option<(String, String, Option<u32>,
         let host = parsed.host_str().filter(|h| !h.is_empty())?;
         // An `sftp` URL's host stays percent-encoded in `url::Url`; `net/url`
         // decodes it.
-        let host = match zone {
-            Some(zone) => format!("{}%{zone}]", host.strip_suffix(']')?),
-            None => urlencoding::decode(host).ok()?.into_owned(),
+        let host = match (raw_ipv6, zone) {
+            (Some(raw), _) => urlencoding::decode(raw).ok()?.into_owned(),
+            (None, Some(zone)) => format!("{}%{zone}]", host.strip_suffix(']')?),
+            (None, None) => urlencoding::decode(host).ok()?.into_owned(),
         };
         crate::bridge_shared::url_authority_host(&host).ok()?;
         let port = parsed.port().map(u32::from);
@@ -338,7 +354,15 @@ pub fn parse_restic_repo(url: &str) -> Option<ResticRepoTarget> {
             return None;
         }
         let provider_id = crate::bridge_shared::map_s3_provider_from_endpoint(host).to_string();
-        let initial_path = (!path.is_empty()).then(|| path.to_string());
+        // restic reads an endpoint URL's path decoded (`url.Path`), without
+        // its query and fragment; a bare endpoint is read as written.
+        let path = if has_scheme {
+            let raw = path.split(['?', '#']).next().unwrap_or_default();
+            urlencoding::decode(raw).ok()?.into_owned()
+        } else {
+            path.to_string()
+        };
+        let initial_path = (!path.is_empty()).then_some(path);
         // A cleartext endpoint keeps its scheme in `host` (the S3 connection
         // reads a URL there); a bare host would come back as HTTPS.
         let (host, port) = if cleartext {
@@ -388,19 +412,29 @@ pub fn parse_restic_repo(url: &str) -> Option<ResticRepoTarget> {
     None
 }
 
-/// `url` without the password of a `scheme://user:password@host` form (a
-/// `rest:` server's, an `s3:` endpoint's) or of a backend written without
-/// `//` (`s3:user:password@host/bucket`): the user stays, so the result
-/// still names the account. When the user information cannot be told apart
-/// (an `@` after the first `/`, `?` or `#`, with a `:` before it, so a
-/// password may hold a raw `/` or an `@`), the URL is withheld.
+/// `url` as a report shows it: without the password of a
+/// `scheme://user:password@host` form (a `rest:` server's, an `s3:`
+/// endpoint's) or of a backend written without `//`
+/// (`s3:user:password@host/bucket`), and without the query and fragment of a
+/// URL form, which may carry a token. The user stays, so the result still
+/// names the account. The backend and its scheme are read only at the start:
+/// a `://` inside a password is not one. When the user information cannot be
+/// told apart (an `@` after the first `/`, `?` or `#`, with a `:` before it,
+/// so a password may hold a raw `/` or an `@`), the address is withheld.
 fn restic_url_without_password(url: &str) -> String {
-    let Some(at) = url
-        .find("://")
-        .map(|i| i + 3)
-        .or_else(|| url.find(':').map(|i| i + 1))
-    else {
+    let Some(colon) = url.find(':') else {
         return url.to_string();
+    };
+    let rest = &url[colon + 1..];
+    let scheme = rest
+        .find("://")
+        .filter(|&i| i > 0 && rest[..i].chars().all(|c| c.is_ascii_alphabetic()));
+    let (at, url_form) = if rest.starts_with("//") {
+        (colon + 3, true)
+    } else if let Some(i) = scheme {
+        (colon + 1 + i + 3, true)
+    } else {
+        (colon + 1, false)
     };
     let end = url[at..]
         .find(['/', '?', '#'])
@@ -411,13 +445,18 @@ fn restic_url_without_password(url: &str) -> String {
             return format!("{}(address withheld: it may hold a password)", &url[..at]);
         }
     }
-    match url[at..end].rsplit_once('@') {
+    let tail = if url_form {
+        url[end..].split(['?', '#']).next().unwrap_or_default()
+    } else {
+        &url[end..]
+    };
+    let authority = match url[at..end].rsplit_once('@') {
         Some((userinfo, host)) if userinfo.contains(':') => {
-            let user = userinfo.split(':').next().unwrap_or_default();
-            format!("{}{user}@{host}{}", &url[..at], &url[end..])
+            format!("{}@{host}", userinfo.split(':').next().unwrap_or_default())
         }
-        _ => url.to_string(),
-    }
+        _ => url[at..end].to_string(),
+    };
+    format!("{}{authority}{tail}", &url[..at])
 }
 
 /// Classify a non-bridgeable URL for a precise skipped-reason message.
@@ -834,6 +873,14 @@ fn restic_repo_for(p: &ResticExportServer, secret: &str) -> Result<ResticEnv, St
                 }
                 host => {
                     let host = match host {
+                        // `net/url` refuses an ASCII character outside its
+                        // host set (`lab^backup`), escaped or not, so restic
+                        // would refuse the URL.
+                        crate::bridge_shared::UrlAuthorityHost::Name(name)
+                            if name.chars().any(|c| !go_url_host_char(c)) =>
+                        {
+                            return Err("its host holds a character restic's URL parser refuses in a host (one outside letters, digits and - . _ ~ ! $ & ' ( ) * + , ; = :), and its port or user needs the URL form; correct the profile and export again".into());
+                        }
                         crate::bridge_shared::UrlAuthorityHost::Name(name) => name,
                         crate::bridge_shared::UrlAuthorityHost::Ipv6(addr) => {
                             format!("[{}]", addr.replace('%', "%25"))
@@ -1755,7 +1802,7 @@ mod tests {
         }
         assert_eq!(
             restic_url_without_password("rest:https://u:p@h.example:8000/r?x#y"),
-            "rest:https://u@h.example:8000/r?x#y"
+            "rest:https://u@h.example:8000/r"
         );
         assert_eq!(
             restic_url_without_password("sftp:u@h.example:/srv"),
@@ -1811,6 +1858,64 @@ mod tests {
         assert!(!all.contains("synthpw77"), "{all}");
         let r = import_restic_repo_url("s3:https://storage.example/bucket", &env).unwrap();
         assert_eq!(r.servers[0].host, "storage.example");
+    }
+
+    /// ssh matches its config's `Host` against the IPv6 literal as restic
+    /// gives it, spelled as written: `[2001:0db8::0005]` is not shortened.
+    #[test]
+    fn an_ipv6_repository_keeps_the_spelling_ssh_matches() {
+        let env = |_: &str| -> Option<String> { None };
+        let r = crate::ssh_config_import::test_ssh_config::with(
+            "Host 2001:0db8::0005\n  Port 2222\n",
+            || import_restic_repo_url("sftp://u@[2001:0db8::0005]//srv/restic", &env).unwrap(),
+        );
+        assert_eq!(
+            r.servers[0].port,
+            2222,
+            "{}",
+            r.skipped
+                .iter()
+                .map(|s| s.reason.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+        assert_eq!(
+            parse_restic_sftp("sftp://u@[2001:0db8::0005]//r")
+                .unwrap()
+                .1,
+            "[2001:0db8::0005]"
+        );
+    }
+
+    /// restic reads an S3 endpoint URL's path decoded and without its query
+    /// and fragment, which the report leaves out too; a `://` inside a
+    /// password is not the backend's scheme.
+    #[test]
+    fn an_s3_endpoint_path_is_read_as_restic_reads_it() {
+        let env = |_: &str| -> Option<String> { None };
+        for (url, bucket) in [
+            (
+                "s3:https://storage.example/my%20bucket/restic",
+                "my bucket/restic",
+            ),
+            (
+                "s3:https://storage.example/bucket?token=synthtok77#frag",
+                "bucket",
+            ),
+            ("s3:https://storage.example/bucket", "bucket"),
+        ] {
+            let r = import_restic_repo_url(url, &env).unwrap();
+            assert_eq!(r.servers[0].initial_path.as_deref(), Some(bucket), "{url}");
+            let all = serde_json::to_string(&r).unwrap();
+            assert!(!all.contains("synthtok77"), "{all}");
+        }
+        assert_eq!(
+            restic_url_without_password("s3:u:pa://synthpw77@h.example/b"),
+            "s3:(address withheld: it may hold a password)"
+        );
+        let r = import_restic_repo_url("rest:https://u:pa://synthpw77@h.example/r", &env).unwrap();
+        let all = serde_json::to_string(&r).unwrap();
+        assert!(!all.contains("synthpw77"), "{all}");
     }
 
     /// Go's `net/url` refuses user information holding a raw space before it
@@ -1887,6 +1992,17 @@ mod tests {
             assert!(reason.starts_with(why), "{host} {port} {user}: {reason}");
         }
         assert!(repo("nas", 65535, "u").is_ok());
+        // `net/url` refuses `^` in a host: the URL form a port needs has no
+        // repository for it, the short form keeps it as ssh reads it.
+        let reason = repo("lab^backup", 22, "u").unwrap_err();
+        assert!(
+            reason.starts_with("its host holds a character restic's URL parser refuses"),
+            "{reason}"
+        );
+        assert_eq!(
+            repo("lab^backup", 0, "u").unwrap(),
+            "sftp:u@lab^backup:/srv/restic"
+        );
         let env = |_: &str| -> Option<String> { None };
         for url in [
             "sftp://u@nas.example.com:0//srv",

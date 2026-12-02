@@ -282,6 +282,30 @@ fn parse_bookmark_url(url: &str) -> Result<MappedProfile, String> {
         }
         let p = url_decode(home_relative);
         (!p.is_empty() && p != "/").then(|| format!("~{p}"))
+    } else if matches!(protocol, "ftp" | "ftps")
+        && !path_part.is_empty()
+        && !path_part
+            .get(1..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("%2F"))
+        && !(path_part
+            .as_bytes()
+            .get(1)
+            .is_some_and(u8::is_ascii_alphabetic)
+            && path_part.get(2..4) == Some(":/"))
+    {
+        // An FTP URL path is under the login folder (RFC 1738, which lftp
+        // reads by default: url.cc puts `~` in front of it), and only
+        // `/%2F...` is absolute; a Windows drive (`/C:/x`) is kept as it is.
+        let p = url_decode(path_part);
+        (p != "/").then(|| format!("~{p}"))
+    } else if matches!(protocol, "ftp" | "ftps")
+        && path_part
+            .get(1..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("%2F"))
+    {
+        // `/%2F...`: lftp takes the path after the first `/` (url.cc
+        // `path.set(scan+1)`), which decodes to the absolute folder.
+        Some(url_decode(&path_part[1..]))
     } else {
         let p = url_decode(path_part);
         if p.is_empty() || p == "/" {
@@ -328,7 +352,14 @@ fn through_ssh(
         .unwrap_or(&mapped.host);
     let user = (!mapped.username.is_empty()).then_some(mapped.username.as_str());
     let named = mapped.port_named.then_some(mapped.port);
-    let dest = ssh.resolve(alias, user, named).map_err(|reason| {
+    // A bookmark with a password signs in with it: the key file is not
+    // read, so one AeroFTP cannot expand does not skip it.
+    let dest = if mapped.password.is_some() {
+        ssh.resolve_without_key(alias, user, named)
+    } else {
+        ssh.resolve(alias, user, named)
+    }
+    .map_err(|reason| {
         format!("lftp opens it through ssh, which reads the account's ssh config, and {reason}")
     })?;
     let key_file = dest
@@ -813,7 +844,12 @@ pub fn export_lftp(
             // is written so, and an absolute folder named `~` is escaped
             // (`/%7E/x`), which lftp decodes to the folder itself.
             if let Some(path) = server.initial_path.as_deref().filter(|p| !p.is_empty()) {
-                if let Some(absolute) = path.strip_prefix('/') {
+                if let (Some(absolute), "ftp" | "ftps") = (path.strip_prefix('/'), scheme) {
+                    // An FTP URL path is under the login folder for lftp
+                    // (RFC 1738): an absolute folder is `/%2F...`.
+                    url.push_str("/%2F");
+                    url.push_str(&url_encode_path(absolute));
+                } else if let Some(absolute) = path.strip_prefix('/') {
                     url.push('/');
                     let encoded = url_encode_path(absolute);
                     match encoded.strip_prefix('~') {
@@ -875,7 +911,7 @@ mystery gopher://old.example.com/0/
         assert_eq!(m.username, "deploy");
         // %40 percent-decodes to '@' inside the password
         assert_eq!(m.password.as_deref(), Some("s3cr@t"));
-        assert_eq!(m.initial_path.as_deref(), Some("/var/www"));
+        assert_eq!(m.initial_path.as_deref(), Some("~/var/www"));
     }
 
     #[test]
@@ -1057,6 +1093,89 @@ mystery gopher://old.example.com/0/
         assert_eq!(folder("dav").as_deref(), Some("/~x"));
     }
 
+    /// lftp reads an FTP URL path under the login folder (RFC 1738, its
+    /// default) and only `/%2F...` as absolute; the import reads each so and
+    /// the export writes an absolute folder as `/%2F...`. SFTP keeps `/x`.
+    #[test]
+    fn an_ftp_bookmark_folder_is_read_under_the_login_folder_as_lftp_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks");
+        std::fs::write(
+            &path,
+            "a ftp://u@ftp.example/docs\nb ftp://u@ftp.example/%2Fdocs\nc ftps://u@ftp.example/%2fsrv/x\nd ftp://u@ftp.example/\ne sftp://u@nas.example/docs\n",
+        )
+        .unwrap();
+        let result = import_lftp(&path).unwrap();
+        let folder = |name: &str| {
+            result
+                .servers
+                .iter()
+                .find(|s| s.name == name)
+                .and_then(|s| s.initial_path.clone())
+        };
+        assert_eq!(folder("a").as_deref(), Some("~/docs"));
+        assert_eq!(folder("b").as_deref(), Some("/docs"));
+        assert_eq!(folder("c").as_deref(), Some("/srv/x"));
+        assert_eq!(folder("d"), None);
+        assert_eq!(folder("e").as_deref(), Some("/docs"));
+        let server = |id: &str, protocol: &str, folder: &str| LftpExportServer {
+            id: id.to_string(),
+            name: id.to_string(),
+            host: "ftp.example".to_string(),
+            port: 0,
+            username: "u".to_string(),
+            protocol: Some(protocol.to_string()),
+            options: None,
+            provider_id: None,
+            initial_path: Some(folder.to_string()),
+        };
+        let out = dir.path().join("exported");
+        export_lftp(
+            &[
+                server("abs", "ftp", "/docs"),
+                server("home", "ftp", "~/docs"),
+                server("s", "sftp", "/docs"),
+            ],
+            &HashMap::new(),
+            &out,
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(&out).unwrap();
+        for line in [
+            "abs ftp://u@ftp.example/%2Fdocs\n",
+            "home ftp://u@ftp.example/~/docs\n",
+            "s sftp://u@ftp.example/docs\n",
+        ] {
+            assert!(written.contains(line), "{line:?} in\n{written}");
+        }
+    }
+
+    /// A bookmark with a password signs in with it, so a key file AeroFTP
+    /// cannot expand (`%C`) does not skip it; without a password the key is
+    /// what the profile signs in with, and the bookmark is skipped.
+    #[test]
+    fn a_password_bookmark_is_not_held_to_a_key_file_it_does_not_use() {
+        let config = "Host nas\n  HostName 10.0.0.5\n  IdentityFile /k/id_%C\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks");
+        std::fs::write(&path, "pw sftp://u:synthpw@nas/srv\nkey sftp://u@nas/srv\n").unwrap();
+        let result =
+            crate::ssh_config_import::test_ssh_config::with(config, || import_lftp(&path).unwrap());
+        let pw = result.servers.iter().find(|s| s.name == "pw").unwrap();
+        assert_eq!(pw.host, "10.0.0.5");
+        assert!(pw.options.is_none());
+        assert!(
+            result.skipped.iter().any(|s| s.name == "key"),
+            "{}",
+            result
+                .skipped
+                .iter()
+                .map(|s| s.reason.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+    }
+
     #[test]
     fn a_start_folder_round_trips_through_its_percent_encoding() {
         for folder in ["/a%2Fb/50% off/c d#1", "/ docs ", "/docs /x"] {
@@ -1206,9 +1325,11 @@ mystery gopher://old.example.com/0/
     #[test]
     fn raw_whitespace_around_a_bookmark_never_reaches_the_folder() {
         for (content, folder) in [
-            ("nas ftp://u@ftp.example.com/docs   \n", "/docs"),
-            ("nas ftp://u@ftp.example.com/docs\r\n", "/docs"),
-            ("nas ftp://u@ftp.example.com/%20docs%20\r\n", "/ docs "),
+            // An FTP URL path is under the login folder (RFC 1738).
+            ("nas ftp://u@ftp.example.com/docs   \n", "~/docs"),
+            ("nas ftp://u@ftp.example.com/docs\r\n", "~/docs"),
+            ("nas ftp://u@ftp.example.com/%20docs%20\r\n", "~/ docs "),
+            ("nas ftp://u@ftp.example.com/%2Fdocs\r\n", "/docs"),
         ] {
             let tmp = std::env::temp_dir().join(format!(
                 "aeroftp-test-lftp-raw-space-{}.bookmarks",
