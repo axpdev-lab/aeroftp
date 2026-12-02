@@ -2298,6 +2298,7 @@
             "infinicloudDiscovering": "InfiniCloud 노드 서버를 검색하는 중...",
             "rebexDemoDisclaimer": "Rebex가 제공하는 읽기 전용 데모 서버입니다. Rebex는 안전한 파일 전송(SFTP, FTP/S, SSH)을 위한 .NET 라이브러리와 서버를 개발합니다.",
             "discoverCustomS3": "S3 호환 스토리지 서비스에 연결",
+            "discoverSwiftGeneric": "자체 호스팅 OpenStack Swift 객체 스토리지 (Keystone v2 또는 TempAuth)",
             "discoverCustomWebdav": "WebDAV 호환 서버에 연결",
             "discoverAmazonS3": "Amazon Web Services S3 클라우드 오브젝트 스토리지",
             "discoverGoogleCloudStorage": "Google Cloud S3 호환 오브젝트 스토리지 (5 GB 무료)",

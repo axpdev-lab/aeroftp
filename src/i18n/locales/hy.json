@@ -2291,6 +2291,7 @@
             "infinicloudDiscovering": "InfiniCloud հանգույցի սերվերի հայտնաբերում...",
             "rebexDemoDisclaimer": "Միայն կարդալու դեմո սերվեր՝ տրամադրված Rebex-ի կողմից։ Rebex-ը մշակում է .NET գրադարաններ և սերվերներ՝ ֆայլերի անվտանգ փոխանցման համար (SFTP, FTP/S, SSH)։",
             "discoverCustomS3": "Միանալ ցանկացած S3-համատեղելի պահեստավորման ծառայության",
+            "discoverSwiftGeneric": "ինքնահոսթինգ OpenStack Swift օբյեկտների պահեստավորում (Keystone v2/TempAuth)",
             "discoverCustomWebdav": "Միանալ ցանկացած WebDAV-համատեղելի սերվերի",
             "discoverAmazonS3": "Amazon Web Services S3 ամպային օբյեկտների պահեստավորում",
             "discoverGoogleCloudStorage": "Google Cloud S3-համատեղելի օբյեկտների պահեստավորում (5 GB անվճար)",

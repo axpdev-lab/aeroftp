@@ -2298,6 +2298,7 @@
             "infinicloudDiscovering": "Se descoperă serverul de nod InfiniCloud...",
             "rebexDemoDisclaimer": "Server de demonstrație numai în citire furnizat de Rebex. Rebex dezvoltă biblioteci și servere .NET pentru transfer securizat de fișiere (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Conectare la orice serviciu de stocare compatibil S3",
+            "discoverSwiftGeneric": "Stocare de obiecte OpenStack Swift auto-găzduită (Keystone v2 sau TempAuth)",
             "discoverCustomWebdav": "Conectare la orice server compatibil WebDAV",
             "discoverAmazonS3": "Stocare obiecte în cloud Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Stocare obiecte Google Cloud compatibilă S3 (5 GB gratuit)",

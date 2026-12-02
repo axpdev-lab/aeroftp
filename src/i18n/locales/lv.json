@@ -2298,6 +2298,7 @@
             "infinicloudDiscovering": "Tiek meklēts InfiniCloud mezgla serveris...",
             "rebexDemoDisclaimer": "Tikai lasīšanas demonstrācijas serveris, ko nodrošina Rebex. Rebex izstrādā .NET bibliotēkas un serverus drošai failu pārsūtīšanai (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Savienojieties ar jebkuru S3 saderīgu krātuves pakalpojumu",
+            "discoverSwiftGeneric": "Pašmitināta OpenStack Swift objektu krātuve (Keystone v2 vai TempAuth)",
             "discoverCustomWebdav": "Savienojieties ar jebkuru WebDAV saderīgu serveri",
             "discoverAmazonS3": "Amazon Web Services S3 mākoņa objektu krātuve",
             "discoverGoogleCloudStorage": "Google Cloud S3 saderīga objektu krātuve (5 GB bez maksas)",

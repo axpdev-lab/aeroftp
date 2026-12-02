@@ -2298,6 +2298,7 @@
             "infinicloudDiscovering": "InfiniCloud ノードサーバーを検出中...",
             "rebexDemoDisclaimer": "Rebex が提供する読み取り専用のデモサーバーです。Rebex は安全なファイル転送（SFTP、FTP/S、SSH）向けの .NET ライブラリとサーバーを開発しています。",
             "discoverCustomS3": "任意のS3互換ストレージサービスに接続",
+            "discoverSwiftGeneric": "セルフホスト型 OpenStack Swift オブジェクトストレージ（Keystone v2 または TempAuth）",
             "discoverCustomWebdav": "任意のWebDAV互換サーバーに接続",
             "discoverAmazonS3": "Amazon Web Services S3 クラウドオブジェクトストレージ",
             "discoverGoogleCloudStorage": "Google Cloud S3互換オブジェクトストレージ (5 GB無料)",

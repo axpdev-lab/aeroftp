@@ -2298,6 +2298,7 @@
             "infinicloudDiscovering": "Opdager InfiniCloud-nodeserver...",
             "rebexDemoDisclaimer": "Skrivebeskyttet demoserver leveret af Rebex. Rebex udvikler .NET-biblioteker og servere til sikker filoverførsel (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Opret forbindelse til enhver S3-kompatibel lagringstjeneste",
+            "discoverSwiftGeneric": "Selvhostet OpenStack Swift-objektlagring (Keystone v2 eller TempAuth)",
             "discoverCustomWebdav": "Opret forbindelse til enhver WebDAV-kompatibel server",
             "discoverAmazonS3": "Amazon Web Services S3 cloud-objektlagring",
             "discoverGoogleCloudStorage": "Google Cloud S3-kompatibel objektlagring (5 GB gratis)",

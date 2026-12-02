@@ -2298,6 +2298,7 @@
             "infinicloudDiscovering": "Zjišťování uzlového serveru InfiniCloud...",
             "rebexDemoDisclaimer": "Ukázkový server pouze pro čtení od Rebex. Rebex vyvíjí .NET knihovny a servery pro bezpečný přenos souborů (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Připojení k jakékoli S3-kompatibilní úložné službě",
+            "discoverSwiftGeneric": "Objektové úložiště OpenStack Swift ve vlastním hostingu (Keystone v2 nebo TempAuth)",
             "discoverCustomWebdav": "Připojení k jakémukoli WebDAV-kompatibilnímu serveru",
             "discoverAmazonS3": "Amazon Web Services S3 cloudové objektové úložiště",
             "discoverGoogleCloudStorage": "Google Cloud S3-kompatibilní objektové úložiště (5 GB zdarma)",

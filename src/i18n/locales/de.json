@@ -2298,6 +2298,7 @@
             "infinicloudDiscovering": "InfiniCloud-Knotenserver wird erkannt...",
             "rebexDemoDisclaimer": "Schreibgeschützter Demoserver von Rebex. Rebex entwickelt .NET-Bibliotheken und Server für sichere Dateiübertragung (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Verbindung zu jedem S3-kompatiblen Speicherdienst",
+            "discoverSwiftGeneric": "OpenStack-Swift-Objektspeicher zum Selbsthosten (Keystone v2 oder TempAuth)",
             "discoverCustomWebdav": "Verbindung zu jedem WebDAV-kompatiblen Server",
             "discoverAmazonS3": "Amazon Web Services S3 Cloud-Objektspeicher",
             "discoverGoogleCloudStorage": "Google Cloud S3-kompatibler Objektspeicher (5 GB kostenlos)",

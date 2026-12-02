@@ -2298,6 +2298,7 @@
             "infinicloudDiscovering": "InfiniCloud-knoopserver ontdekken...",
             "rebexDemoDisclaimer": "Alleen-lezen demoserver aangeboden door Rebex. Rebex ontwikkelt .NET-bibliotheken en servers voor veilige bestandsoverdracht (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Verbind met elke S3-compatibele opslagdienst",
+            "discoverSwiftGeneric": "Zelfgehoste OpenStack Swift-objectopslag (Keystone v2 of TempAuth)",
             "discoverCustomWebdav": "Verbind met elke WebDAV-compatibele server",
             "discoverAmazonS3": "Amazon Web Services S3 cloudobjectopslag",
             "discoverGoogleCloudStorage": "Google Cloud S3-compatibele objectopslag (5 GB gratis)",

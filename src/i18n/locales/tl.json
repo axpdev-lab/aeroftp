@@ -2298,6 +2298,7 @@
             "infinicloudDiscovering": "Naghahanap ng InfiniCloud node server...",
             "rebexDemoDisclaimer": "Read-only na demo server na ibinibigay ng Rebex. Ang Rebex ay nagde-develop ng mga .NET library at server para sa ligtas na paglipat ng file (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Kumonekta sa anumang serbisyo ng storage na katugma sa S3",
+            "discoverSwiftGeneric": "Self-hosted na object storage ng OpenStack Swift (Keystone v2 o TempAuth)",
             "discoverCustomWebdav": "Kumonekta sa anumang server na katugma sa WebDAV",
             "discoverAmazonS3": "Amazon Web Services S3 cloud object storage",
             "discoverGoogleCloudStorage": "Google Cloud object storage na katugma sa S3 (5 GB libre)",
