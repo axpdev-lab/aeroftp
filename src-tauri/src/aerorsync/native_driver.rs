@@ -4261,7 +4261,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             let remote_name = self
                 .file_list
                 .first()
-                .map(|e| e.path.clone())
+                .map(|e| e.path_lossy().into_owned())
                 .unwrap_or_else(|| "<unknown>".to_string());
             return Err(AerorsyncError::new(
                 AerorsyncErrorKind::RemoteError,
@@ -5226,12 +5226,18 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
-        let term_bytes = encode_file_list_terminator(&opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
+        let term_bytes = encode_file_list_terminator(&opts, 0);
 
         let mut answer = encode_ndx(A2_2_FIRST_FILE_NDX, &mut NdxState::new());
         answer.extend_from_slice(&encode_item_flags(0x0000));
@@ -10441,10 +10447,16 @@ mod tests {
             preserve_gid: true,
             preserve_acls: false,
             preserve_xattrs: false,
-            previous_name: None,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
-        let term_bytes = encode_file_list_terminator(&opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
+        let term_bytes = encode_file_list_terminator(&opts, 0);
 
         let mut head = canonical_server_preamble_bytes();
         head.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
@@ -10948,10 +10960,16 @@ mod tests {
             preserve_gid: true,
             preserve_acls: false,
             preserve_xattrs: false,
-            previous_name: None,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
-        let term_bytes = encode_file_list_terminator(&opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
+        let term_bytes = encode_file_list_terminator(&opts, 0);
         let mut inbound = encode_server_preamble(&ServerPreamble {
             protocol_version: 31,
             compat_flags: 0x87,
