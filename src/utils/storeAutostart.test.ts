@@ -1,7 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
-import { describe, expect, it } from 'vitest';
-import { isMsixInstall, startupTaskEnabled, startupTaskHintKey } from './storeAutostart';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const core = vi.hoisted(() => ({ invoke: vi.fn() }));
+const autostart = vi.hoisted(() => ({
+  isEnabled: vi.fn(),
+  enable: vi.fn(),
+  disable: vi.fn(),
+}));
+vi.mock('@tauri-apps/api/core', () => core);
+vi.mock('@tauri-apps/plugin-autostart', () => autostart);
+
+import {
+  isMsixInstall,
+  readSystemAutostart,
+  startupTaskEnabled,
+  startupTaskHintKey,
+  storeStartupTaskSet,
+  writeSystemAutostart,
+} from './storeAutostart';
+
+/** Routes the mocked invoke by command name, like the real backend. */
+const mockBackend = (probe: unknown, storeCommands: Record<string, unknown> = {}) => {
+  core.invoke.mockImplementation(async (cmd: string) => {
+    if (cmd === 'portable_info') return probe;
+    if (cmd in storeCommands) {
+      const v = storeCommands[cmd];
+      if (v instanceof Error) throw v;
+      return v;
+    }
+    throw new Error(`unexpected command ${cmd}`);
+  });
+};
 
 describe('storeAutostart helpers', () => {
   it('detects the msix install format case-insensitively', () => {
@@ -28,5 +58,86 @@ describe('storeAutostart helpers', () => {
     expect(startupTaskHintKey('enabled')).toBeNull();
     expect(startupTaskHintKey('disabled')).toBeNull();
     expect(startupTaskHintKey(null)).toBeNull();
+  });
+});
+
+describe('storeStartupTaskSet', () => {
+  beforeEach(() => {
+    core.invoke.mockReset();
+  });
+
+  it('returns the resulting state name and throws when the command fails', async () => {
+    core.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'store_startup_task_enable') return { taskId: 'AeroFTPStartup', state: 'enabled', canEnable: true };
+      if (cmd === 'store_startup_task_disable') return undefined;
+      throw new Error(`unexpected command ${cmd}`);
+    });
+    await expect(storeStartupTaskSet(true)).resolves.toBe('enabled');
+    await expect(storeStartupTaskSet(false)).resolves.toBe('disabled');
+
+    core.invoke.mockRejectedValue(new Error('command unavailable'));
+    await expect(storeStartupTaskSet(true)).rejects.toThrow('command unavailable');
+  });
+});
+
+describe('system autostart backend selection', () => {
+  beforeEach(() => {
+    core.invoke.mockReset();
+    autostart.isEnabled.mockReset().mockResolvedValue(true);
+    autostart.enable.mockReset().mockResolvedValue(undefined);
+    autostart.disable.mockReset().mockResolvedValue(undefined);
+  });
+
+  it('reads the StartupTask state on MSIX without touching the plugin', async () => {
+    mockBackend({ is_portable: false, install_format: 'msix' }, {
+      store_startup_task_state: { taskId: 'AeroFTPStartup', state: 'enabledByPolicy', canEnable: false },
+    });
+    await expect(readSystemAutostart()).resolves.toEqual({ enabled: true, storeState: 'enabledByPolicy' });
+    expect(autostart.isEnabled).not.toHaveBeenCalled();
+  });
+
+  it('never falls back to the plugin on MSIX when the StartupTask read fails', async () => {
+    mockBackend({ is_portable: false, install_format: 'MSIX' }, {
+      store_startup_task_state: new Error('winrt unavailable'),
+    });
+    await expect(readSystemAutostart()).resolves.toBeNull();
+    expect(autostart.isEnabled).not.toHaveBeenCalled();
+  });
+
+  it('uses the plugin on a classic install and returns null on portable', async () => {
+    mockBackend({ is_portable: false, install_format: 'msi' });
+    await expect(readSystemAutostart()).resolves.toEqual({ enabled: true, storeState: null });
+    expect(autostart.isEnabled).toHaveBeenCalledTimes(1);
+
+    mockBackend({ is_portable: true });
+    await expect(readSystemAutostart()).resolves.toBeNull();
+    expect(autostart.isEnabled).toHaveBeenCalledTimes(1);
+  });
+
+  it('writes through the StartupTask commands on MSIX and throws on failure', async () => {
+    mockBackend({ is_portable: false, install_format: 'msix' }, {
+      store_startup_task_enable: { taskId: 'AeroFTPStartup', state: 'enabled', canEnable: true },
+    });
+    await expect(writeSystemAutostart(true)).resolves.toBe(true);
+    expect(core.invoke).toHaveBeenCalledWith('store_startup_task_enable');
+    expect(autostart.enable).not.toHaveBeenCalled();
+
+    mockBackend({ is_portable: false, install_format: 'msix' }, {
+      store_startup_task_disable: new Error('access denied'),
+    });
+    await expect(writeSystemAutostart(false)).rejects.toThrow('access denied');
+  });
+
+  it('writes through the plugin on a classic install and skips portable', async () => {
+    mockBackend({ is_portable: false, install_format: 'nsis' });
+    await expect(writeSystemAutostart(false)).resolves.toBe(false);
+    expect(autostart.disable).toHaveBeenCalledTimes(1);
+    expect(autostart.enable).not.toHaveBeenCalled();
+
+    core.invoke.mockClear();
+    mockBackend({ is_portable: true });
+    await expect(writeSystemAutostart(true)).resolves.toBeNull();
+    expect(core.invoke).toHaveBeenCalledTimes(1); // portable_info only
+    expect(autostart.enable).not.toHaveBeenCalled();
   });
 });

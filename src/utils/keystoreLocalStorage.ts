@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
 
-import { invoke } from '@tauri-apps/api/core';
+import { readSystemAutostart, writeSystemAutostart } from './storeAutostart';
 
 /**
  * Whitelist of `localStorage` keys included in a full keystore export.
@@ -83,14 +83,15 @@ export const KEYSTORE_LS_WHITELIST: string[] = [
 /**
  * Synthetic key carrying OS-level "launch on system startup" state in
  * the keystore payload. The setting itself lives outside the WebView
- * (LaunchAgent on macOS, .desktop file on Linux, Registry on Windows)
- * via `tauri-plugin-autostart`, so the regular localStorage whitelist
- * cannot capture it. We piggyback on the `local_storage` map in the
- * keystore envelope: `collectLocalStorage` populates this key from the
- * plugin at export time, `applyLocalStorage` translates it back into a
- * plugin enable/disable call at import time and never writes it to
- * `window.localStorage`. Older backups without the key simply leave
- * the OS state untouched on import (issue #214 C3 pt.E1).
+ * (LaunchAgent on macOS, .desktop file on Linux, Registry on Windows or
+ * the manifest StartupTask on a Store build), so the regular
+ * localStorage whitelist cannot capture it. We piggyback on the
+ * `local_storage` map in the keystore envelope: `collectLocalStorage`
+ * populates this key from the install's own backend at export time,
+ * `applyLocalStorage` translates it back through the same backend at
+ * import time and never writes it to `window.localStorage`. Older
+ * backups without the key simply leave the OS state untouched on
+ * import (issue #214 C3 pt.E1).
  */
 const AUTOSTART_KEY = '_aeroftp_system_autostart';
 
@@ -123,15 +124,14 @@ export const collectLocalStorage = async (): Promise<Record<string, string>> => 
             // Storage quota or disabled storage: skip silently.
         }
     }
-    // OS-level autostart state. Plugin import is dynamic so the helper
-    // stays usable in a browser preview where the Tauri plugin is
-    // unavailable.
+    // OS-level autostart state, read through the backend that owns the
+    // current install (manifest StartupTask on MSIX, autostart plugin
+    // otherwise) so a Store build never reports the plugin's registry key.
     try {
-        const { isEnabled } = await import('@tauri-apps/plugin-autostart');
-        const enabled = await isEnabled();
-        out[AUTOSTART_KEY] = enabled ? 'true' : 'false';
+        const state = await readSystemAutostart();
+        if (state) out[AUTOSTART_KEY] = state.enabled ? 'true' : 'false';
     } catch {
-        // Plugin unavailable (web preview, dev): skip silently.
+        // Backend unavailable (web preview, dev): skip silently.
     }
     return out;
 };
@@ -163,9 +163,10 @@ const describeError = (e: unknown): string => {
  * backup remains valid, the user just won't see ghosts of removed
  * features).
  *
- * The synthetic `AUTOSTART_KEY` is intercepted and translated into a
- * `tauri-plugin-autostart` enable/disable call instead of being
- * written to `window.localStorage`.
+ * The synthetic `AUTOSTART_KEY` is intercepted and translated into an
+ * OS-level enable/disable call through the install's own backend
+ * (StartupTask commands on MSIX, autostart plugin otherwise) instead of
+ * being written to `window.localStorage`.
  *
  * After the map has been applied, dispatches `KEYSTORE_RESTORED_EVENT`
  * on `window` so hooks that snapshot localStorage once on mount can
@@ -192,15 +193,12 @@ export const applyLocalStorage = async (
     for (const [key, value] of Object.entries(map)) {
         if (key === AUTOSTART_KEY) {
             try {
-                const portable = await invoke<{ is_portable: boolean }>('portable_info');
-                if (portable.is_portable) continue;
-                const { enable, disable } = await import('@tauri-apps/plugin-autostart');
-                if (value === 'true') {
-                    await enable();
-                } else {
-                    await disable();
-                }
-                applied++;
+                // Same backend selection as the Settings toggle: the
+                // StartupTask commands on MSIX, the plugin elsewhere.
+                // A portable install skips (null), a failed write throws
+                // and is reported without aborting the other keys.
+                const resulting = await writeSystemAutostart(value === 'true');
+                if (resulting !== null) applied++;
             } catch (e) {
                 // Report it, but keep restoring the other preferences.
                 errors.push(describeError(e));

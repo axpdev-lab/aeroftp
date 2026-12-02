@@ -922,11 +922,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                     if (isMsixInstall(installFormat)) {
                         // Store build: drive the manifest StartupTask; the OS may
                         // refuse (DisabledByUser/Policy), which the hint shows.
+                        // A failed command throws: the catch below re-reads the
+                        // real OS state instead of reporting "disabled".
                         const state = await storeStartupTaskSet(captured.launchOnStartup);
                         const enabled = startupTaskEnabled(state);
                         autostartAtOpen.current = enabled;
-                        setAutostartHintKey(startupTaskHintKey(state));
                         if (autostartEditRevision.current === revision) {
+                            setAutostartHintKey(startupTaskHintKey(state));
                             setSettings((prev) => ({ ...prev, launchOnStartup: enabled }));
                         }
                     } else {
@@ -939,12 +941,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                     }
                 } catch (e) {
                     logger.debug('Autostart toggle failed:', e);
-                    const actual = isMsixInstall(installFormat)
-                        ? startupTaskEnabled((await storeStartupTaskState())?.state ?? null)
+                    // Re-read the OS state after a failure, but keep an
+                    // unreadable state distinct from "disabled": never
+                    // overwrite a known state with a default.
+                    const msix = isMsixInstall(installFormat);
+                    const info = msix ? await storeStartupTaskState() : null;
+                    const actual = msix
+                        ? info === null ? null : startupTaskEnabled(info.state)
                         : await isAutostartEnabled().catch(() => null);
                     autostartAtOpen.current = actual;
-                    if (actual !== null && autostartEditRevision.current === revision) {
-                        setSettings((prev) => ({ ...prev, launchOnStartup: actual }));
+                    if (autostartEditRevision.current === revision) {
+                        if (msix) setAutostartHintKey(startupTaskHintKey(info?.state ?? null));
+                        if (actual !== null) {
+                            setSettings((prev) => ({ ...prev, launchOnStartup: actual }));
+                        }
                     }
                 }
             }
@@ -3865,17 +3875,22 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                                                                                 if (portableMode === false) {
                                                                                     try {
                                                                                         const revision = autostartEditRevision.current;
-                                                                                        const info = isMsixInstall(installFormat)
-                                                                                            ? await storeStartupTaskState()
-                                                                                            : null;
-                                                                                        const enabled = info
-                                                                                            ? startupTaskEnabled(info.state)
-                                                                                            : await isAutostartEnabled();
-                                                                                        autostartAtOpen.current = enabled;
-                                                                                        if (info) setAutostartHintKey(startupTaskHintKey(info.state));
-                                                                                        if (autostartEditRevision.current === revision) {
-                                                                                            autostartEditRevision.current++;
-                                                                                            setSettings(prev => ({ ...prev, launchOnStartup: enabled }));
+                                                                                        const msix = isMsixInstall(installFormat);
+                                                                                        const info = msix ? await storeStartupTaskState() : null;
+                                                                                        // A packaged build never falls back to the
+                                                                                        // autostart plugin when the StartupTask read
+                                                                                        // fails: the toggle keeps its current value
+                                                                                        // instead of showing a wrong one.
+                                                                                        const enabled = msix
+                                                                                            ? info === null ? null : startupTaskEnabled(info.state)
+                                                                                            : await isAutostartEnabled().catch(() => null);
+                                                                                        if (enabled !== null) {
+                                                                                            autostartAtOpen.current = enabled;
+                                                                                            if (msix && info) setAutostartHintKey(startupTaskHintKey(info.state));
+                                                                                            if (autostartEditRevision.current === revision) {
+                                                                                                autostartEditRevision.current++;
+                                                                                                setSettings(prev => ({ ...prev, launchOnStartup: enabled }));
+                                                                                            }
                                                                                         }
                                                                                     } catch {
                                                                                         /* plugin unavailable: ignore */
