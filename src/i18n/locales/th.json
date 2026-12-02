@@ -1439,7 +1439,10 @@
             "templateLogImported": "นำเข้าเทมเพลตการกำหนดค่าแล้ว: นำเข้า {imported}, ข้าม {skipped}, ไม่ถูกต้อง {invalid}",
             "templateLogBlocks": "บล็อก: {blocks}",
             "templateDuplicateInTemplate": "ซ้ำกันในเทมเพลต",
-            "templateSelectProfile": "นำเข้า {name}"
+            "templateSelectProfile": "นำเข้า {name}",
+            "exportAccountUnbound": "รายการโปรไฟล์ไม่ได้เชื่อมโยงกับบัญชี จึงไม่มีการส่งออก",
+            "exportAccountChanged": "บัญชีที่ใช้งานอยู่ถูกเปลี่ยนแปลง จึงไม่มีการส่งออก",
+            "exportAccountChangedDuringSave": "บัญชีที่ใช้งานอยู่ถูกเปลี่ยนแปลงขณะกล่องโต้ตอบการบันทึกเปิดอยู่ จึงไม่มีการส่งออก"
         },
         "devtools": {
             "title": "AeroTools",
@@ -2292,6 +2295,7 @@
             "infinicloudDiscovering": "กำลังค้นหาเซิร์ฟเวอร์โหนด InfiniCloud...",
             "rebexDemoDisclaimer": "เซิร์ฟเวอร์สาธิตแบบอ่านอย่างเดียวจาก Rebex Rebex พัฒนาไลบรารีและเซิร์ฟเวอร์ .NET สำหรับการถ่ายโอนไฟล์ที่ปลอดภัย (SFTP, FTP/S, SSH)",
             "discoverCustomS3": "เชื่อมต่อบริการจัดเก็บข้อมูลที่รองรับ S3 ใดๆ",
+            "discoverSwiftGeneric": "ที่เก็บออบเจกต์ OpenStack Swift แบบโฮสต์เอง (Keystone v2 หรือ TempAuth)",
             "discoverCustomWebdav": "เชื่อมต่อเซิร์ฟเวอร์ที่รองรับ WebDAV ใดๆ",
             "discoverAmazonS3": "พื้นที่จัดเก็บออบเจกต์บนคลาวด์ Amazon Web Services S3",
             "discoverGoogleCloudStorage": "พื้นที่จัดเก็บออบเจกต์ Google Cloud รองรับ S3 (5 GB ฟรี)",
@@ -4962,7 +4966,8 @@
             "relocateAlreadyPresent": "\"{name}\" ถูกบันทึกใน {user} อยู่แล้ว",
             "relocateError": "ไม่สามารถถ่ายโอนเซิร์ฟเวอร์ได้: {error}",
             "relocateWrongPassword": "รหัสผ่านไม่ถูกต้องสำหรับ {user}",
-            "relocateSecretsNotCopied": "\"{name}\" ไปถึง {user} แล้ว แต่รหัสผ่านหรือโทเค็นที่บันทึกไว้ไม่ได้ตามไปด้วย จึงจะขอใหม่อีกครั้งที่นั่น"
+            "relocateSecretsNotCopied": "\"{name}\" ไปถึง {user} แล้ว แต่รหัสผ่านหรือโทเค็นที่บันทึกไว้ไม่ได้ตามไปด้วย จึงจะขอใหม่อีกครั้งที่นั่น",
+            "relocateMovedCleanupFailed": "ย้าย \"{name}\" ไปให้ {user} แล้ว แต่ไม่สามารถลบเซสชัน Proton Drive ของรายการนี้ออกจากบัญชีต้นทางได้"
         },
         "cyberTools": {
             "title": "เครื่องมือความปลอดภัย",
@@ -5923,7 +5928,9 @@
                 "months": "{count} เดือน"
             },
             "demoTabLabel": "สาธิต: {protocol}",
-            "newTabLabel": "ใหม่: {name}"
+            "newTabLabel": "ใหม่: {name}",
+            "protonSessionEndsAtUnlock": "เซสชัน Proton ของโปรไฟล์นี้จะสิ้นสุดเมื่อปลดล็อกบัญชีนี้ครั้งถัดไป เว้นแต่บัญชีอื่นในคอมพิวเตอร์เครื่องนี้ใช้งานอยู่",
+            "profileSecretsNotRemoved": "ลบโปรไฟล์แล้ว แต่ไม่สามารถลบข้อมูลรับรองที่บันทึกไว้บางส่วนออกจากตู้นิรภัยได้."
         },
         "gitlab": {
             "projectPath": "เส้นทางโปรเจกต์",

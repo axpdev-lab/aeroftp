@@ -13,6 +13,15 @@ updates:
     labels:
       - "dependencies"
       - "rust"
+    groups:
+      # notify-debouncer-full pins the notify major it accepts (0.8 needs
+      # notify 9), so a lone notify bump cannot resolve the lockfile. Both
+      # crates arrive in one PR. Explicit names: a `notify-*` pattern would
+      # also catch notify-rust, which moves with tauri-plugin-notification.
+      notify:
+        patterns:
+          - "notify"
+          - "notify-debouncer-full"
     ignore:
       # DO NOT allow tauri 2.11.x. Dependabot PR #201 bumped tauri
       # =2.11.0 -> =2.11.1; 2.11.1's is_local_url() classifies the Linux
@@ -58,8 +67,6 @@ updates:
       - dependency-name: "portable-pty"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "indicatif"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "notify-debouncer-full"
         update-types: ["version-update:semver-major"]
       # zbus 6 removes the blocking connection the Linux UDisks2 client uses
       # (filesystem.rs: blocking::Connection, Guid::generate, p2p). An fdo

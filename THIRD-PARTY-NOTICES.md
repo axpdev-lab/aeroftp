@@ -31,8 +31,8 @@ source version and its SHA-256.
 ## Summary of Components
 
 - **Rust (Cargo) Production Crates:** 1165
-- **Node.js / Web (npm) Production Packages:** 131
-- **Total Listed Components:** 1296
+- **Node.js / Web (npm) Production Packages:** 132
+- **Total Listed Components:** 1297
 
 ---
 
@@ -68,7 +68,7 @@ source version and its SHA-256.
 | anstyle-parse | 1.0.0 | MIT OR Apache-2.0 | [Link](https://github.com/rust-cli/anstyle.git) |
 | anstyle-query | 1.1.5 | MIT OR Apache-2.0 | [Link](https://github.com/rust-cli/anstyle.git) |
 | anstyle-wincon | 3.0.11 | MIT OR Apache-2.0 | [Link](https://github.com/rust-cli/anstyle.git) |
-| anyhow | 1.0.104 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/anyhow) |
+| anyhow | 1.0.105 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/anyhow) |
 | arboard | 3.7.0 | MIT OR Apache-2.0 | [Link](https://github.com/1Password/arboard) |
 | arc-swap | 1.9.2 | MIT OR Apache-2.0 | [Link](https://github.com/vorner/arc-swap) |
 | argon2 | 0.5.3 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/password-hashes/tree/master/argon2) |
@@ -169,8 +169,8 @@ source version and its SHA-256.
 | cipher | 0.4.4 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/traits) |
 | cipher | 0.5.2 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/traits) |
 | clang-sys | 1.9.1 | Apache-2.0 | [Link](https://github.com/KyleMayes/clang-sys) |
-| clap | 4.6.9 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
-| clap_builder | 4.6.7 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
+| clap | 4.6.10 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
+| clap_builder | 4.6.10 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
 | clap_complete | 4.6.12 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
 | clap_derive | 4.6.9 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
 | clap_lex | 1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/clap-rs/clap) |
@@ -228,7 +228,7 @@ source version and its SHA-256.
 | ctrlc | 3.5.3 | MIT/Apache-2.0 | [Link](https://github.com/Detegr/rust-ctrlc.git) |
 | ctutils | 0.4.8 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/utils) |
 | curve25519-dalek | 4.1.3 | BSD-3-Clause | [Link](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek) |
-| curve25519-dalek | 5.0.0 | BSD-3-Clause | [Link](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek) |
+| curve25519-dalek | 5.1.0 | BSD-3-Clause | [Link](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek) |
 | curve25519-dalek-derive | 0.1.1 | MIT/Apache-2.0 | [Link](https://github.com/dalek-cryptography/curve25519-dalek) |
 | cx448 | 0.1.1 | BSD-3-Clause | [Link](https://github.com/dignifiedquire/cx448) |
 | darling | 0.20.11 | MIT | [Link](https://github.com/TedDriggs/darling) |
@@ -415,7 +415,7 @@ source version and its SHA-256.
 | httparse | 1.10.1 | MIT OR Apache-2.0 | [Link](https://github.com/seanmonstar/httparse) |
 | httpdate | 1.0.3 | MIT OR Apache-2.0 | [Link](https://github.com/pyfisch/httpdate) |
 | hybrid-array | 0.4.15 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/hybrid-array) |
-| hyper | 1.12.0 | MIT | [Link](https://github.com/hyperium/hyper) |
+| hyper | 1.13.0 | MIT | [Link](https://github.com/hyperium/hyper) |
 | hyper-rustls | 0.27.9 | Apache-2.0 OR ISC OR MIT | [Link](https://github.com/rustls/hyper-rustls) |
 | hyper-tls | 0.6.0 | MIT/Apache-2.0 | [Link](https://github.com/hyperium/hyper-tls) |
 | hyper-util | 0.1.21 | MIT | [Link](https://github.com/hyperium/hyper-util) |
@@ -588,10 +588,10 @@ source version and its SHA-256.
 | noq | 1.3.0 | MIT OR Apache-2.0 | [Link](https://github.com/n0-computer/noq) |
 | noq-proto | 1.3.0 | MIT OR Apache-2.0 | [Link](https://github.com/n0-computer/noq) |
 | noq-udp | 1.3.0 | MIT OR Apache-2.0 | [Link](https://github.com/n0-computer/noq) |
-| notify | 8.2.2 | CC0-1.0 | [Link](https://github.com/notify-rs/notify.git) |
-| notify-debouncer-full | 0.6.0 | MIT OR Apache-2.0 | [Link](https://github.com/notify-rs/notify.git) |
+| notify | 9.0.0 | CC0-1.0 | [Link](https://github.com/notify-rs/notify.git) |
+| notify-debouncer-full | 0.8.0 | MIT OR Apache-2.0 | [Link](https://github.com/notify-rs/notify.git) |
 | notify-rust | 4.18.0 | MIT OR Apache-2.0 | [Link](https://github.com/hoodie/notify-rust) |
-| notify-types | 2.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/notify-rs/notify.git) |
+| notify-types | 2.3.1 | MIT OR Apache-2.0 | [Link](https://github.com/notify-rs/notify.git) |
 | nu-ansi-term | 0.50.3 | MIT | [Link](https://github.com/nushell/nu-ansi-term) |
 | num | 0.4.3 | MIT OR Apache-2.0 | [Link](https://github.com/rust-num/num) |
 | num-bigint | 0.4.8 | MIT OR Apache-2.0 | [Link](https://github.com/rust-num/num-bigint) |
@@ -990,14 +990,14 @@ source version and its SHA-256.
 | tokio-websockets | 0.13.3 | MIT | [Link](https://github.com/Gelbpunkt/tokio-websockets/) |
 | toml | 0.8.2 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml | 0.9.12+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
-| toml | 1.2.1+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
+| toml | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_datetime | 0.6.3 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_datetime | 0.7.5+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_edit | 0.19.15 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_edit | 0.20.2 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_edit | 0.25.13+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
-| toml_parser | 1.1.5+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
+| toml_parser | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_writer | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | totp-rs | 5.7.2 | MIT | [Link](https://github.com/constantoine/totp-rs) |
 | tough | 0.22.0 | MIT OR Apache-2.0 | [Link](https://github.com/awslabs/tough) |
@@ -1233,6 +1233,7 @@ source version and its SHA-256.
 | @types/unist | 2.0.11 | MIT | n/a |
 | @types/unist | 3.0.3 | MIT | n/a |
 | @ungap/structured-clone | 1.3.1 | ISC | n/a |
+| @vscode/diff | 0.0.2-145 | MIT | n/a |
 | @xterm/addon-fit | 0.11.0 | MIT | n/a |
 | @xterm/addon-web-links | 0.12.0 | MIT | n/a |
 | @xterm/xterm | 5.5.0 | MIT | n/a |
@@ -1249,7 +1250,7 @@ source version and its SHA-256.
 | decode-named-character-reference | 1.3.0 | MIT | n/a |
 | dequal | 2.0.3 | MIT | n/a |
 | devlop | 1.1.0 | MIT | n/a |
-| dompurify | 3.4.18 | (MPL-2.0 OR Apache-2.0) | n/a |
+| dompurify | 3.5.0 | (MPL-2.0 OR Apache-2.0) | n/a |
 | escape-string-regexp | 5.0.0 | MIT | n/a |
 | estree-util-is-identifier-name | 3.0.0 | MIT | n/a |
 | extend | 3.0.2 | MIT | n/a |
@@ -1311,7 +1312,7 @@ source version and its SHA-256.
 | micromark-util-subtokenize | 2.1.0 | MIT | n/a |
 | micromark-util-symbol | 2.0.1 | MIT | n/a |
 | micromark-util-types | 2.0.2 | MIT | n/a |
-| monaco-editor | 0.57.0 | MIT | n/a |
+| monaco-editor | 0.58.0 | MIT | n/a |
 | ms | 2.1.3 | MIT | n/a |
 | parse-entities | 4.0.2 | MIT | n/a |
 | prismjs | 1.30.0 | MIT | n/a |
@@ -1832,6 +1833,7 @@ Creator: Person: Daniel Thompson-Yvetot
 <a id="notice-@types/react"></a>
 <a id="notice-@types/trusted-types"></a>
 <a id="notice-@types/unist"></a>
+<a id="notice-@vscode/diff"></a>
 <a id="notice-windows"></a>
 <a id="notice-windows-collections"></a>
 <a id="notice-windows-core"></a>
@@ -1870,6 +1872,8 @@ Creator: Person: Daniel Thompson-Yvetot
 - `@types/trusted-types@2.0.7` (npm, file: `LICENSE`)
 - `@types/unist@2.0.11` (npm, file: `LICENSE`)
 - `@types/unist@3.0.3` (npm, file: `LICENSE`)
+- `@vscode/diff@0.0.2-145` (npm, file: `LICENSE`)
+  - Copyright (c) Microsoft Corporation. All rights reserved. (dist/api.js)
 - `windows@0.58.0` (cargo, file: `license-mit`)
 - `windows@0.61.3` (cargo, file: `license-mit`)
 - `windows@0.62.2` (cargo, file: `license-mit`)
@@ -2987,7 +2991,7 @@ limitations under the License.
 - `allocator-api2@0.2.21` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
 - `ambient-authority@0.0.2` (cargo, file: `LICENSE-MIT`)
-- `anyhow@1.0.104` (cargo, file: `LICENSE-MIT`)
+- `anyhow@1.0.105` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
 - `async-channel@2.5.0` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
@@ -5258,7 +5262,7 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 **Used by component(s):**
 - `allocator-api2@0.2.21` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
-- `anyhow@1.0.104` (cargo, file: `LICENSE-APACHE`)
+- `anyhow@1.0.105` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
 - `async-trait@0.1.92` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
@@ -6663,8 +6667,8 @@ Apache License
 - `anstyle-parse@1.0.0` (cargo, file: `LICENSE-MIT`)
 - `anstyle-query@1.1.5` (cargo, file: `LICENSE-MIT`)
 - `anstyle-wincon@3.0.11` (cargo, file: `LICENSE-MIT`)
-- `clap@4.6.9` (cargo, file: `LICENSE-MIT`)
-- `clap_builder@4.6.7` (cargo, file: `LICENSE-MIT`)
+- `clap@4.6.10` (cargo, file: `LICENSE-MIT`)
+- `clap_builder@4.6.10` (cargo, file: `LICENSE-MIT`)
   - Copyright (c) 2015 The Rust Project Developers (src/parser/matches/arg_matches.rs)
 - `clap_complete@4.6.12` (cargo, file: `LICENSE-MIT`)
 - `clap_derive@4.6.9` (cargo, file: `LICENSE-MIT`)
@@ -6678,14 +6682,14 @@ Apache License
 - `serde_spanned@1.1.3` (cargo, file: `LICENSE-MIT`)
 - `toml@0.8.2` (cargo, file: `LICENSE-MIT`)
 - `toml@0.9.12+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
-- `toml@1.2.1+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
+- `toml@1.2.3+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
   - Copyright 2017 Serde Developers (src/map.rs)
 - `toml_datetime@0.7.5+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
 - `toml_datetime@1.1.3+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
 - `toml_edit@0.19.15` (cargo, file: `LICENSE-MIT`)
 - `toml_edit@0.20.2` (cargo, file: `LICENSE-MIT`)
 - `toml_edit@0.25.13+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
-- `toml_parser@1.1.5+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
+- `toml_parser@1.1.7+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
 - `toml_writer@1.2.0+spec-1.1.0` (cargo, file: `LICENSE-MIT`)
 
 ```text
@@ -12627,7 +12631,7 @@ DEALINGS IN THE SOFTWARE.
 - `crypto-primes@0.7.2` (cargo, file: `LICENSE-APACHE`)
   - Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. (src/hazmat/libm.rs)
 - `ctutils@0.4.8` (cargo, file: `LICENSE-APACHE`)
-- `dompurify@3.4.18` (npm, file: `LICENSE`)
+- `dompurify@3.5.0` (npm, file: `LICENSE`)
   - Copyright (c) 2014-present, Facebook, Inc. -- license (MIT): https://github.com/babel/babel/blob/main/packages/babel-helpers/LICENSE (dist/purify.cjs.js)
 - `embed_plist@1.2.2` (cargo, file: `LICENSE-APACHE`)
 - `encode_unicode@1.0.0` (cargo, file: `LICENSE-APACHE`)
@@ -12910,14 +12914,14 @@ Apache License
 ### Notice Entry 118
 
 **Used by component(s):**
-- `clap@4.6.9` (cargo, file: `LICENSE-APACHE`)
-- `clap_builder@4.6.7` (cargo, file: `LICENSE-APACHE`)
+- `clap@4.6.10` (cargo, file: `LICENSE-APACHE`)
+- `clap_builder@4.6.10` (cargo, file: `LICENSE-APACHE`)
 - `clap_complete@4.6.12` (cargo, file: `LICENSE-APACHE`)
 - `clap_derive@4.6.9` (cargo, file: `LICENSE-APACHE`)
 - `serde_spanned@1.1.3` (cargo, file: `LICENSE-APACHE`)
-- `toml@1.2.1+spec-1.1.0` (cargo, file: `LICENSE-APACHE`)
+- `toml@1.2.3+spec-1.1.0` (cargo, file: `LICENSE-APACHE`)
 - `toml_datetime@1.1.3+spec-1.1.0` (cargo, file: `LICENSE-APACHE`)
-- `toml_parser@1.1.5+spec-1.1.0` (cargo, file: `LICENSE-APACHE`)
+- `toml_parser@1.1.7+spec-1.1.0` (cargo, file: `LICENSE-APACHE`)
 - `toml_writer@1.2.0+spec-1.1.0` (cargo, file: `LICENSE-APACHE`)
 
 ```text
@@ -15397,7 +15401,7 @@ DEALINGS IN THE SOFTWARE.
   - No copyright notice is shipped in the package
 - `cssparser-macros@0.6.1` (cargo, file: `LICENSE`)
   - No copyright notice is shipped in the package
-- `dompurify@3.4.18` (npm, file: `LICENSE-MPL`)
+- `dompurify@3.5.0` (npm, file: `LICENSE-MPL`)
   - Copyright (c) 2014-present, Facebook, Inc. -- license (MIT): https://github.com/babel/babel/blob/main/packages/babel-helpers/LICENSE (dist/purify.cjs.js)
 - `slog@2.8.2` (cargo, file: `LICENSE-MPL2`)
 - `slog-scope@4.4.1` (cargo, file: `LICENSE-MPL2`)
@@ -16155,7 +16159,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### Notice Entry 161
 
 **Used by component(s):**
-- `curve25519-dalek@5.0.0` (cargo, file: `LICENSE`)
+- `curve25519-dalek@5.1.0` (cargo, file: `LICENSE`)
   - Copyright (c) 2012 The Go Authors. All rights reserved. (ACKNOWLEDGEMENTS.md)
   - Copyright (c) 2016-2018 Henry de Valence (src/backend/serial/u64.rs)
   - Copyright (c) 2016-2018 Isis Lovecruft, Henry de Valence (src/backend/serial/fiat_u32.rs)
@@ -16172,6 +16176,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```text
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -19821,8 +19826,8 @@ SOFTWARE.
 
 **Used by component(s):**
 - `file-id@0.2.3` (cargo, file: `LICENSE-APACHE`)
-- `notify-debouncer-full@0.6.0` (cargo, file: `LICENSE-APACHE`)
-- `notify-types@2.1.0` (cargo, file: `LICENSE-APACHE`)
+- `notify-debouncer-full@0.8.0` (cargo, file: `LICENSE-APACHE`)
+- `notify-types@2.3.1` (cargo, file: `LICENSE-APACHE`)
 
 ```text
 Apache License
@@ -20032,8 +20037,8 @@ limitations under the License.
 
 **Used by component(s):**
 - `file-id@0.2.3` (cargo, file: `LICENSE-MIT`)
-- `notify-debouncer-full@0.6.0` (cargo, file: `LICENSE-MIT`)
-- `notify-types@2.1.0` (cargo, file: `LICENSE-MIT`)
+- `notify-debouncer-full@0.8.0` (cargo, file: `LICENSE-MIT`)
+- `notify-types@2.3.1` (cargo, file: `LICENSE-MIT`)
 
 ```text
 Copyright (c) 2023 Notify Contributors
@@ -22851,7 +22856,7 @@ THE SOFTWARE.
 ### Notice Entry 280
 
 **Used by component(s):**
-- `hyper@1.12.0` (cargo, file: `LICENSE`)
+- `hyper@1.13.0` (cargo, file: `LICENSE`)
 - `unicase@2.9.0` (cargo, file: `LICENSE-MIT`)
 
 ```text
@@ -30338,12 +30343,13 @@ Please refer to the LICENSE-APACHE file for more details on the Apache License 2
 ### Notice Entry 397
 
 **Used by component(s):**
-- `monaco-editor@0.57.0` (npm, file: `LICENSE`)
+- `monaco-editor@0.58.0` (npm, file: `LICENSE`)
   - Copyright (C) David Owens II, owensd.io. All rights reserved. (esm/vs/languages/definitions/swift/swift.js)
   - Copyright (c) 2007-2018 Einar Lielmanis, Liam Newman, and contributors. (esm/external/vscode-css-languageservice/lib/esm/beautify/beautify-css.js)
   - Copyright (c) 2011-2024, Christopher Jeffrey. (MIT Licensed) (esm/vs/base/common/marked/marked.js)
   - Copyright (c) 2013, Nick Fitzgerald (esm/external/vscode-json-languageservice/lib/esm/utils/glob.js)
-  - Copyright (c) Microsoft Corporation. All rights reserved. (dev/vs/assets/ts.worker-C2JmUdEW.js)
+  - Copyright (c) 2014-present, Facebook, Inc. -- license (MIT): https://github.com/babel/babel/blob/main/packages/babel-helpers/LICENSE (esm/vs/base/browser/dompurify/dompurify.js)
+  - Copyright (c) Microsoft Corporation. All rights reserved. (dev/vs/assets/ts.worker-DxbAI51J.js)
   - Copyright Joyent, Inc. and other Node contributors. (esm/vs/base/common/path.js)
 
 ```text
@@ -30373,7 +30379,7 @@ SOFTWARE.
 ### Notice Entry 398
 
 **Used by component(s):**
-- `monaco-editor@0.57.0` (npm, file: `ThirdPartyNotices.txt`)
+- `monaco-editor@0.58.0` (npm, file: `ThirdPartyNotices.txt`)
 
 ```text
 THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
@@ -31736,7 +31742,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ### Notice Entry 417
 
 **Used by component(s):**
-- `notify@8.2.2` (cargo, file: `LICENSE-CC0`)
+- `notify@9.0.0` (cargo, file: `LICENSE-CC0`)
   - No copyright notice is shipped in the package
 
 ```text
@@ -46528,7 +46534,7 @@ DEALINGS IN THE SOFTWARE.
 ### Standard License: CC0-1.0
 
 Authors for the following components as listed in package manifests or reviewed attributions:
-- `notify@8.2.2` - SPDX: `CC0-1.0` (authors: Félix Saparelli <me@passcod.name>, Daniel Faust <hessijames@gmail.com>, Aron Heinecke <Ox0p54r36@t-online.de>)
+- `notify@9.0.0` - SPDX: `CC0-1.0` (authors: Félix Saparelli <me@passcod.name>, Daniel Faust <hessijames@gmail.com>, Aron Heinecke <Ox0p54r36@t-online.de>)
   - No copyright notice is shipped in the package
 
 ```text

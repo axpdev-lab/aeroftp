@@ -2290,10 +2290,44 @@ mod tests {
     ) -> Vec<u8> {
         use crate::aerorsync::real_wire::{
             compress_deflate_literal_stream, compress_zstd_literal_stream, encode_delta_stream,
+            DeltaOp, DeltaStreamReport,
+        };
+
+        let legacy = peer_algos.is_none();
+        let checksum_len = trailer.len();
+        let compressed = if legacy {
+            compress_deflate_literal_stream(&[content]).expect("zlibx compress fixture literal")
+        } else {
+            compress_zstd_literal_stream(&[content]).expect("zstd compress fixture literal")
+        };
+        let delta_bytes = encode_delta_stream(&DeltaStreamReport {
+            ops: vec![DeltaOp::Literal {
+                compressed_payload: compressed[0].clone(),
+            }],
+            file_checksum: trailer,
+        });
+        download_session_inbound_with_delta(
+            content.len() as i64,
+            peer_algos,
+            checksum_len,
+            delta_bytes,
+        )
+    }
+
+    /// Same session shape as [`download_session_inbound_shaped`] but
+    /// with caller-supplied delta-stream bytes, so tests can inject a
+    /// malformed token mid-stream (MRSYNC01 condition 7).
+    fn download_session_inbound_with_delta(
+        size: i64,
+        peer_algos: Option<&str>,
+        checksum_len: usize,
+        delta_bytes: Vec<u8>,
+    ) -> Vec<u8> {
+        use crate::aerorsync::real_wire::{
             encode_file_list_entry, encode_file_list_terminator, encode_item_flags, encode_ndx,
-            encode_server_preamble, encode_sum_head, encode_summary_frame, DeltaOp,
-            DeltaStreamReport, FileListCodecState, FileListDecodeOptions, FileListEntry, MuxHeader,
-            MuxTag, NdxState, ServerPreamble, SumHead, SummaryFrame,
+            encode_server_preamble, encode_sum_head, encode_summary_frame, FileListCodecState,
+            FileListDecodeOptions, FileListEntry, MuxHeader, MuxTag, NdxState, ServerPreamble,
+            SumHead, SummaryFrame,
         };
 
         fn mux(payload: &[u8]) -> Vec<u8> {
@@ -2320,11 +2354,10 @@ mod tests {
         // CLAUDE-AV-B3-18: the delta trailer uses the negotiated checksum
         // width. Product sessions deliberately omit the optional file-list
         // checksum (`-I`, not `-c`), so no digest belongs in this entry.
-        let checksum_len = trailer.len();
         let entry = FileListEntry {
             flags: XMIT_LONG_NAME | XMIT_SAME_UID | XMIT_SAME_GID | XMIT_SAME_TIME,
             path: b"target.bin".to_vec(),
-            size: content.len() as i64,
+            size,
             mtime: 0,
             mtime_nsec: None,
             mode: 0o100_644,
@@ -2365,18 +2398,6 @@ mod tests {
             remainder_length: 0,
         }));
 
-        let compressed = if legacy {
-            compress_deflate_literal_stream(&[content]).expect("zlibx compress fixture literal")
-        } else {
-            compress_zstd_literal_stream(&[content]).expect("zstd compress fixture literal")
-        };
-        let delta_bytes = encode_delta_stream(&DeltaStreamReport {
-            ops: vec![DeltaOp::Literal {
-                compressed_payload: compressed[0].clone(),
-            }],
-            file_checksum: trailer,
-        });
-
         // The real download tail: `PRE_SUMMARY_NDX_DONE_COUNT_DOWNLOAD`
         // (3) NDX_DONE markers ahead of the summary, which is what
         // `drain_leading_ndx_done_download` expects from rsync.
@@ -2384,8 +2405,8 @@ mod tests {
         summary.extend_from_slice(&encode_summary_frame(
             &SummaryFrame {
                 total_read: 12_345,
-                total_written: content.len() as i64,
-                total_size: content.len() as i64,
+                total_written: size,
+                total_size: size,
                 flist_buildtime: Some(1),
                 flist_xfertime: Some(0),
             },
@@ -2481,13 +2502,27 @@ mod tests {
         .await;
 
         match result {
-            Err(TransferError::Soft { detail }) => {
+            // MRSYNC01 cond. 4: the driver now verifies the trailer
+            // itself and reports a typed RemoteError; pre-commit it
+            // classifies as AttemptClassicSftpFallback, the same
+            // outcome the transport-layer Soft produced.
+            Err(TransferError::Native { error, committed }) => {
+                assert!(!committed, "the refusal happens before any commit");
+                assert_eq!(
+                    error.kind,
+                    crate::aerorsync::types::AerorsyncErrorKind::RemoteError,
+                    "checksum mismatch must stay fallback-eligible: {error:?}"
+                );
                 assert!(
-                    detail.contains("checksum mismatch") && detail.contains("/remote/target.bin"),
-                    "detail must name the failure and the file: {detail}"
+                    error.detail.contains("checksum mismatch")
+                        && error.detail.contains("target.bin"),
+                    "detail must name the failure and the file: {}",
+                    error.detail
                 );
             }
-            other => panic!("expected a soft error on checksum mismatch, got {other:?}"),
+            other => {
+                panic!("expected a fallback-eligible error on checksum mismatch, got {other:?}")
+            }
         }
         assert!(
             !local_path.exists(),
@@ -2504,6 +2539,291 @@ mod tests {
             !streaming_temp.exists(),
             "temp must be discarded so the classic fallback can re-open it with create_new(true)"
         );
+    }
+
+    /// MRSYNC01 condition 7: a malformed delta token arriving mid-stream
+    /// must fail the transfer immediately (the decoder reports
+    /// `DeltaTokenMalformed`, not `Truncated`, so no more frames are
+    /// pulled) and the partially reconstructed file must never be
+    /// committed at the target path. The frame after the malformed one
+    /// is a sentinel `MSG_ERROR`: reading it would turn the failure into
+    /// a remote error, so the pin also proves no further frame was read.
+    #[tokio::test]
+    async fn download_fails_mid_stream_on_malformed_delta_token_without_committing() {
+        use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
+        use crate::aerorsync::real_wire::{compress_zstd_literal_stream, MuxHeader, MuxTag};
+
+        let dir = fresh_tempdir();
+        let content = b"payload written before the malformed token".to_vec();
+        let compressed =
+            compress_zstd_literal_stream(&[content.as_slice()]).expect("zstd fixture literal");
+        let payload = &compressed[0];
+        assert!(payload.len() < 256, "fixture assumes a one-byte length");
+
+        // One valid DEFLATED_DATA literal record, then an unknown tag
+        // byte (0x01 belongs to no token class).
+        let mut delta_bytes = vec![0x40u8, payload.len() as u8];
+        delta_bytes.extend_from_slice(payload);
+        delta_bytes.push(0x01);
+
+        let frame = |tag: MuxTag, body: &[u8]| {
+            let mut out = MuxHeader {
+                tag,
+                length: body.len() as u32,
+            }
+            .encode()
+            .to_vec();
+            out.extend_from_slice(body);
+            out
+        };
+        let delta_frame = frame(MuxTag::Data, &delta_bytes);
+        let mut inbound =
+            download_session_inbound_with_delta(content.len() as i64, Some("md5"), 16, delta_bytes);
+        // Everything after the delta frame (the summary) is replaced by
+        // the sentinel.
+        let delta_end = inbound
+            .windows(delta_frame.len())
+            .position(|w| w == delta_frame.as_slice())
+            .expect("delta frame in the scripted inbound")
+            + delta_frame.len();
+        inbound.truncate(delta_end);
+        inbound.extend_from_slice(&frame(
+            MuxTag::Error,
+            b"SENTINEL: the driver read past the malformed token",
+        ));
+        let local_path = dir.path().join("target.bin");
+        let transport = MockRemoteShellTransport::new(
+            MockTransportConfig::healthy_upload().with_raw_inbound(inbound),
+        );
+        let result = do_download(
+            transport,
+            CancelHandle::inert(),
+            "/remote/target.bin",
+            &local_path,
+            PreambleProfile::default(),
+            None,
+            false,
+            false,
+            false,
+        )
+        .await;
+
+        match &result {
+            // Before D-DL-QUAD the token read as "truncated" and the
+            // transfer only failed once the transport ran dry, with an
+            // unrelated error; the typed malformed error is the pin.
+            Err(TransferError::Native { error, committed }) => {
+                assert!(!committed, "the refusal happens before any commit");
+                assert_eq!(
+                    error.kind,
+                    crate::aerorsync::types::AerorsyncErrorKind::InvalidFrame,
+                    "a malformed token is a protocol violation, not a remote refusal"
+                );
+                // A broken token stream is not something the classic
+                // path should paper over: the error reaches the user.
+                assert_eq!(
+                    crate::aerorsync::fallback_policy::classify_fallback(error, *committed),
+                    crate::aerorsync::fallback_policy::FallbackVerdict::HardError
+                );
+                assert!(
+                    error.detail.contains("malformed") && !error.detail.contains("SENTINEL"),
+                    "the error must name the malformed token, before the next frame: {}",
+                    error.detail
+                );
+            }
+            other => panic!("malformed mid-stream token must fail natively, got {other:?}"),
+        }
+        assert!(
+            !local_path.exists(),
+            "partial reconstruction must never reach the target path"
+        );
+        let streaming_temp = {
+            let mut os = local_path.as_os_str().to_os_string();
+            os.push(".aerotmp");
+            PathBuf::from(os)
+        };
+        assert!(
+            !streaming_temp.exists(),
+            "temp must be discarded on the mid-stream error path"
+        );
+    }
+
+    /// CodeRabbit on #1667, end to end: the file list announces fewer
+    /// bytes than the sender then delivers (a source that grew, or a
+    /// wrong sender). The pump refuses the write that would cross the
+    /// announced size, so the temp never grows past it; the refusal is
+    /// pre-commit and falls back to classic SFTP, as the size guard did
+    /// for this case before, after the whole stream had been written.
+    #[tokio::test]
+    async fn download_refuses_output_past_the_announced_size_and_falls_back() {
+        use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
+        use crate::aerorsync::real_wire::{
+            compress_zstd_literal_stream, encode_delta_stream, DeltaOp, DeltaStreamReport,
+        };
+        use md5::{Digest, Md5};
+
+        let dir = fresh_tempdir();
+        let content = b"the source grew after the file list was sent".to_vec();
+        let announced = 8i64;
+        let compressed =
+            compress_zstd_literal_stream(&[content.as_slice()]).expect("zstd fixture literal");
+        let delta_bytes = encode_delta_stream(&DeltaStreamReport {
+            ops: vec![DeltaOp::Literal {
+                compressed_payload: compressed[0].clone(),
+            }],
+            file_checksum: Md5::digest(&content).to_vec(),
+        });
+        let inbound = download_session_inbound_with_delta(announced, Some("md5"), 16, delta_bytes);
+        let local_path = dir.path().join("target.bin");
+        let transport = MockRemoteShellTransport::new(
+            MockTransportConfig::healthy_upload().with_raw_inbound(inbound),
+        );
+        let result = do_download(
+            transport,
+            CancelHandle::inert(),
+            "/remote/target.bin",
+            &local_path,
+            PreambleProfile::default(),
+            None,
+            false,
+            false,
+            false,
+        )
+        .await;
+
+        match &result {
+            Err(TransferError::Native { error, committed }) => {
+                assert!(!committed, "the refusal happens before any commit");
+                assert_eq!(
+                    error.kind,
+                    crate::aerorsync::types::AerorsyncErrorKind::RemoteError,
+                    "{}",
+                    error.detail
+                );
+                assert_eq!(
+                    crate::aerorsync::fallback_policy::classify_fallback(error, *committed),
+                    crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback
+                );
+                assert!(
+                    error.detail.contains("exceeds the 8 bytes"),
+                    "the error must name the announced size: {}",
+                    error.detail
+                );
+            }
+            other => panic!("oversized output must fail natively, got {other:?}"),
+        }
+        assert!(!local_path.exists(), "nothing may reach the target path");
+        let streaming_temp = {
+            let mut os = local_path.as_os_str().to_os_string();
+            os.push(".aerotmp");
+            PathBuf::from(os)
+        };
+        assert!(
+            !streaming_temp.exists(),
+            "temp must be discarded so the classic fallback can reopen it"
+        );
+    }
+
+    /// Codex L2 reviews 3524 and 3526, finding 2, end to end: the remote
+    /// file has the same length as the stale local copy, so the size
+    /// guard passes, and no trailer arrives to compare. The channel
+    /// closes cleanly after the complete file header, inside its mux
+    /// frame, inside its mux header, or before any byte of the file
+    /// (owner decision 2026-11-30: no longer the identical-baseline
+    /// no-op). Each case must fail without touching the existing target
+    /// or leaving a temporary file. Before the fix every case committed
+    /// the old bytes as the update.
+    #[tokio::test]
+    async fn download_clean_eof_after_the_file_announce_keeps_the_old_target() {
+        use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
+        use crate::aerorsync::real_wire::{
+            encode_item_flags, encode_ndx, encode_sum_head, MuxHeader, MuxTag, NdxState, SumHead,
+        };
+
+        let old = b"OLD1OLD2".to_vec();
+        let full =
+            download_session_inbound_with_delta(old.len() as i64, Some("md5"), 16, Vec::new());
+        // The sender's file header, framed exactly as the helper frames it.
+        let mut ndx_state = NdxState::default();
+        let mut prefix = encode_ndx(1, &mut ndx_state);
+        prefix.extend_from_slice(&encode_item_flags(0x8002));
+        prefix.extend_from_slice(&encode_sum_head(&SumHead {
+            count: 0,
+            block_length: 512,
+            checksum_length: 2,
+            remainder_length: 0,
+        }));
+        let mut prefix_frame = MuxHeader {
+            tag: MuxTag::Data,
+            length: prefix.len() as u32,
+        }
+        .encode()
+        .to_vec();
+        prefix_frame.extend_from_slice(&prefix);
+        let at = full
+            .windows(prefix_frame.len())
+            .position(|w| w == prefix_frame.as_slice())
+            .expect("file header frame in the scripted inbound");
+
+        // Every cut is checked and every violation collected, so one run
+        // shows each case that fails (Codex L2 3528).
+        let mut violations = Vec::new();
+        for cut in [prefix_frame.len(), 5, 2, 0] {
+            let dir = fresh_tempdir();
+            let local_path = dir.path().join("target.bin");
+            std::fs::write(&local_path, &old).expect("seed the stale local copy");
+            let transport = MockRemoteShellTransport::new(
+                MockTransportConfig::healthy_upload().with_raw_inbound(full[..at + cut].to_vec()),
+            );
+            let result = do_download(
+                transport,
+                CancelHandle::inert(),
+                "/remote/target.bin",
+                &local_path,
+                PreambleProfile::default(),
+                None,
+                false,
+                false,
+                false,
+            )
+            .await;
+            // Err alone would also accept a hard error: the close must
+            // reach the caller as a pre-commit native failure that falls
+            // back to classic SFTP.
+            match result {
+                Err(TransferError::Native { error, committed }) => {
+                    if committed {
+                        violations.push(format!("cut {cut}: committed before the close: {error:?}"));
+                    }
+                    let verdict =
+                        crate::aerorsync::fallback_policy::classify_fallback(&error, committed);
+                    if verdict
+                        != crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback
+                    {
+                        violations.push(format!(
+                            "cut {cut}: expected the classic SFTP fallback, got {verdict:?}: {error:?}"
+                        ));
+                    }
+                }
+                other => violations.push(format!(
+                    "cut {cut}: a truncated download must fail pre-commit and fall back, got {other:?}"
+                )),
+            }
+            if std::fs::read(&local_path).expect("target still readable") != old {
+                violations.push(format!(
+                    "cut {cut}: the existing target must survive untouched"
+                ));
+            }
+            let streaming_temp = {
+                let mut os = local_path.as_os_str().to_os_string();
+                os.push(".aerotmp");
+                PathBuf::from(os)
+            };
+            if streaming_temp.exists() {
+                violations.push(format!("cut {cut}: no temporary file may be left behind"));
+            }
+        }
+        assert!(violations.is_empty(), "{violations:#?}");
     }
 
     /// Named unsupported checksum winners are rejected at preamble time.
@@ -2615,10 +2935,23 @@ mod tests {
                 assert_eq!(tokio::fs::read(&local_path).await.unwrap(), content);
             } else {
                 match result {
-                    Err(TransferError::Soft { detail }) => assert!(
-                        detail.contains("checksum mismatch") && detail.contains("md5"),
-                        "{detail}"
-                    ),
+                    // MRSYNC01 cond. 4: driver-verified trailer now
+                    // surfaces as Native(RemoteError), still
+                    // fallback-eligible pre-commit.
+                    Err(TransferError::Native { error, committed }) => {
+                        assert!(!committed);
+                        assert_eq!(
+                            error.kind,
+                            crate::aerorsync::types::AerorsyncErrorKind::RemoteError,
+                            "{error:?}"
+                        );
+                        assert!(
+                            error.detail.contains("checksum mismatch")
+                                && error.detail.contains("md5"),
+                            "{}",
+                            error.detail
+                        );
+                    }
                     other => panic!("a wrong MD5 trailer must be refused, got {other:?}"),
                 }
                 assert!(!local_path.exists());
@@ -2661,15 +2994,26 @@ mod tests {
             run_download_fixture(&dir, &content, "md5", vec![0xCC; 16]).await;
 
         match result {
-            Err(TransferError::Soft { detail: stderr }) => {
+            // MRSYNC01 cond. 4: driver-verified trailer surfaces as
+            // Native(RemoteError), still fallback-eligible pre-commit.
+            Err(TransferError::Native { error, committed }) => {
+                assert!(!committed);
+                assert_eq!(
+                    error.kind,
+                    crate::aerorsync::types::AerorsyncErrorKind::RemoteError,
+                    "{error:?}"
+                );
                 assert!(
-                    stderr.contains("checksum mismatch")
-                        && stderr.contains("md5")
-                        && stderr.contains("/remote/target.bin"),
-                    "stderr must name the failure, the algo, and the file: {stderr}"
+                    error.detail.contains("checksum mismatch")
+                        && error.detail.contains("md5")
+                        && error.detail.contains("target.bin"),
+                    "detail must name the failure, the algo, and the file: {}",
+                    error.detail
                 );
             }
-            other => panic!("expected TransferFailed on md5 checksum mismatch, got {other:?}"),
+            other => {
+                panic!("expected fallback-eligible error on md5 checksum mismatch, got {other:?}")
+            }
         }
         assert!(
             !local_path.exists(),
@@ -2720,15 +3064,26 @@ mod tests {
             run_download_fixture(&dir, &content, "md4", vec![0xCC; 16]).await;
 
         match result {
-            Err(TransferError::Soft { detail: stderr }) => {
+            // MRSYNC01 cond. 4: driver-verified trailer surfaces as
+            // Native(RemoteError), still fallback-eligible pre-commit.
+            Err(TransferError::Native { error, committed }) => {
+                assert!(!committed);
+                assert_eq!(
+                    error.kind,
+                    crate::aerorsync::types::AerorsyncErrorKind::RemoteError,
+                    "{error:?}"
+                );
                 assert!(
-                    stderr.contains("checksum mismatch")
-                        && stderr.contains("md4")
-                        && stderr.contains("/remote/target.bin"),
-                    "stderr must name the failure, the algo, and the file: {stderr}"
+                    error.detail.contains("checksum mismatch")
+                        && error.detail.contains("md4")
+                        && error.detail.contains("target.bin"),
+                    "detail must name the failure, the algo, and the file: {}",
+                    error.detail
                 );
             }
-            other => panic!("expected TransferFailed on md4 checksum mismatch, got {other:?}"),
+            other => {
+                panic!("expected fallback-eligible error on md4 checksum mismatch, got {other:?}")
+            }
         }
         assert!(
             !local_path.exists(),
@@ -2784,15 +3139,26 @@ mod tests {
         .await;
 
         match result {
-            Err(TransferError::Soft { detail: stderr }) => {
+            // MRSYNC01 cond. 4: driver-verified trailer surfaces as
+            // Native(RemoteError), still fallback-eligible pre-commit.
+            Err(TransferError::Native { error, committed }) => {
+                assert!(!committed);
+                assert_eq!(
+                    error.kind,
+                    crate::aerorsync::types::AerorsyncErrorKind::RemoteError,
+                    "{error:?}"
+                );
                 assert!(
-                    stderr.contains("checksum mismatch")
-                        && stderr.contains("sha1")
-                        && stderr.contains("/remote/target.bin"),
-                    "stderr must name the failure, the algo, and the file: {stderr}"
+                    error.detail.contains("checksum mismatch")
+                        && error.detail.contains("sha1")
+                        && error.detail.contains("target.bin"),
+                    "detail must name the failure, the algo, and the file: {}",
+                    error.detail
                 );
             }
-            other => panic!("expected TransferFailed on sha1 checksum mismatch, got {other:?}"),
+            other => {
+                panic!("expected fallback-eligible error on sha1 checksum mismatch, got {other:?}")
+            }
         }
         assert!(
             !local_path.exists(),
@@ -2848,12 +3214,21 @@ mod tests {
             let (result, local_path) =
                 run_download_fixture(&dir, &content, algorithm, vec![0xCC; 8]).await;
             match result {
-                Err(TransferError::Soft { detail: stderr }) => {
+                // MRSYNC01 cond. 4: driver-verified trailer surfaces
+                // as Native(RemoteError), still fallback-eligible.
+                Err(TransferError::Native { error, committed }) => {
+                    assert!(!committed);
+                    assert_eq!(
+                        error.kind,
+                        crate::aerorsync::types::AerorsyncErrorKind::RemoteError,
+                        "{error:?}"
+                    );
                     assert!(
-                        stderr.contains("checksum mismatch")
-                            && stderr.contains(algorithm)
-                            && stderr.contains("/remote/target.bin"),
-                        "stderr must identify the algorithm and target: {stderr}"
+                        error.detail.contains("checksum mismatch")
+                            && error.detail.contains(algorithm)
+                            && error.detail.contains("target.bin"),
+                        "detail must identify the algorithm and target: {}",
+                        error.detail
                     );
                 }
                 other => {

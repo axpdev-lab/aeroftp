@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { useRemoteSearchRequest } from './hooks/useRemoteSearchRequest';
+import { swiftServerOrPresetDefault } from './components/swiftAuthUrl';
 import { ConnectScope, type ProfileConnector, type RegisterProfileConnector } from './gui/connectScope';
 import { runOwnedConnectionCleanup } from './gui/connectionCleanup';
 import { buildGeneralProjection, type AiSettingsProjection } from './gui/settingsSchema';
@@ -41,7 +42,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import {
   FileListResponse, ConnectionParams, DownloadParams, UploadParams,
   LocalFile, TransferEvent, TransferProgress, RemoteFile, FtpSession, ServerProfile,
-  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3PresetOffersTrash, supportsNativeShareLink,
+  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3PresetOffersTrash, supportsNativeShareLink, sharesFoldersByLink,
   resolveEffectiveQuota, effectiveManualCap,
   AeroVaultOverlaySession,
   DeltaEligibilityProbeResult,
@@ -616,6 +617,7 @@ import { QueuedTargetChangedError, type QueuedTarget } from './utils/queuedTarge
 import { countedOAuthLogin, oauthLoginCount, oauthLoginKey } from './utils/oauthLogins';
 import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } from './utils/remoteFolderSizes';
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
+import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 
@@ -1645,7 +1647,7 @@ const App: React.FC = () => {
   // another sessionless connection, has another one).
   const [nextcloudTrashOwner, setNextcloudTrashOwner] = useState<{ sessionId: string | null; generation: number } | null>(null);
   const nextcloudTrashOpenSeqRef = useRef(0);
-  const [shareLinkDialog, setShareLinkDialog] = useState<{ path: string; fileName: string; providerName: string; providerIcon?: React.ReactNode } | null>(null);
+  const [shareLinkDialog, setShareLinkDialog] = useState<{ path: string; isDir: boolean; fileName: string; providerName: string; providerIcon?: React.ReactNode } | null>(null);
   const [fileLuFolderSettingsDialog, setFileLuFolderSettingsDialog] = useState<{
     path: string; name: string; filedrop: boolean; isPublic: boolean;
     target: QueuedTarget; preparedTarget: ReturnType<typeof prepareGuiTarget>;
@@ -7854,7 +7856,10 @@ const App: React.FC = () => {
     if (protocol === 'swift') {
       return {
         ...params,
-        server: params.server || 'https://authenticate.blomp.com',
+        // The Blomp auth URL belongs to the Blomp preset only. A generic Swift
+        // profile must name its own auth URL: defaulting an empty host here
+        // would send that cloud's credentials to Blomp's Keystone.
+        server: swiftServerOrPresetDefault(params.server, params.providerId),
         port: params.port || 443,
       };
     }
@@ -9073,7 +9078,14 @@ const App: React.FC = () => {
       // blank endpoint: buildProviderParams runs `mega-webdav /` to fill it, so
       // neither field is required here (#215).
       const isAnonymousBridge = !!effectiveParams.options?.anonymous;
-      if ((!effectiveParams.server && !infinicloudWithApiKey && !isAnonymousBridge && protocol !== 'ftp' && protocol !== 'ftps' && protocol !== 'mega' && protocol !== 'proton' && protocol !== 'internxt' && protocol !== 'filen' && protocol !== 'kdrive' && protocol !== 'jottacloud' && protocol !== 'drime' && protocol !== 'azure' && protocol !== 'opendrive' && protocol !== 'yandexdisk' && protocol !== 'github' && protocol !== 'swift') || (!effectiveParams.username && protocol !== 'github' && protocol !== 'proton' && !isAnonymousBridge)) {
+      if ((!effectiveParams.server && !infinicloudWithApiKey && !isAnonymousBridge && protocol !== 'ftp' && protocol !== 'ftps' && protocol !== 'mega' && protocol !== 'proton' && protocol !== 'internxt' && protocol !== 'filen' && protocol !== 'kdrive' && protocol !== 'jottacloud' && protocol !== 'drime' && protocol !== 'azure' && protocol !== 'opendrive' && protocol !== 'yandexdisk' && protocol !== 'github') || (!effectiveParams.username && protocol !== 'github' && protocol !== 'proton' && !isAnonymousBridge)) {
+        notify.error(t('toast.missingFields'), t('toast.fillEndpointCreds'));
+        return;
+      }
+      // A blank (empty or whitespace-only) Swift endpoint is refused here too,
+      // matching the saved-profile path: otherwise the active session is parked
+      // and disconnected below before the connect fails on the blank host.
+      if (protocol === 'swift' && !effectiveParams.server?.trim()) {
         notify.error(t('toast.missingFields'), t('toast.fillEndpointCreds'));
         return;
       }
@@ -9182,7 +9194,9 @@ const App: React.FC = () => {
               : protocol === 'mega' || protocol === 'internxt' || protocol === 'filen'
                 ? effectiveParams.username
                 : protocol === 'swift'
-                  ? `Blomp ${effectiveParams.username}`
+                  ? (effectiveParams.providerId === 'blomp'
+                    ? `Blomp ${effectiveParams.username}`
+                    : serverHost(effectiveParams.server))
                   : effectiveParams.providerId === 'felicloud'
                     ? `Felicloud ${effectiveParams.username}`
                     : effectiveParams.providerId === 'infinicloud'
@@ -14956,7 +14970,11 @@ const App: React.FC = () => {
                   toPath: finalDest,
                 });
               } else {
-                await invoke('provider_server_copy', { from, to: finalDest, expectedGuiTarget });
+                await invoke('provider_server_copy', {
+                  from: serverCopySource(from, !!file.is_dir, liveConnectionParams.protocol, isCryptOverlayActive()),
+                  to: finalDest,
+                  expectedGuiTarget,
+                });
               }
             } catch (e) {
               notify.error(t('toast.copyFailed'), `${file.name}: ${String(e)}`);
@@ -17701,7 +17719,8 @@ const App: React.FC = () => {
     }
 
     // Add native Share Link for providers that support it (OAuth + S3 pre-signed URLs + MEGA)
-    const hasNativeShareLink = currentProtocol && supportsNativeShareLink(currentProtocol);
+    const hasNativeShareLink = currentProtocol && supportsNativeShareLink(currentProtocol)
+      && (!file.is_dir || sharesFoldersByLink(currentProtocol));
     if (hasNativeShareLink) {
       // Resolve share link icon from provider logo map (supports S3/WebDAV sub-providers)
       const shareProviderId = liveConnectionParams.providerId;
@@ -17739,7 +17758,7 @@ const App: React.FC = () => {
                 checkMenuTarget();
                 setRemoteFiles(prev => prev.map(r => r.path === file.path ? { ...r, permissions: 'public' } : r));
                 notify.info(t('contextMenu.creatingShareLink'), t('contextMenu.shareLinkMoment'));
-                const result = await invoke<{ url: string; password: string | null }>('provider_create_share_link', { path: file.path, expectedGuiTarget });
+                const result = await invoke<{ url: string; password: string | null }>('provider_create_share_link', { path: file.path, isDir: false, expectedGuiTarget });
                 checkMenuTarget();
                 await copyText(result.url);
                 notify.success(t('contextMenu.shareLinkCopied'), result.url);
@@ -17783,7 +17802,7 @@ const App: React.FC = () => {
               default: return currentProtocol?.toUpperCase() || 'Provider';
             }
           })();
-          setShareLinkDialog({ path: file.path, fileName: file.name, providerName: providerLabel, providerIcon: shareIcon });
+          setShareLinkDialog({ path: file.path, isDir: file.is_dir, fileName: file.name, providerName: providerLabel, providerIcon: shareIcon });
         }
       });
       }
@@ -20870,6 +20889,7 @@ const App: React.FC = () => {
               setShowExportImport(false);
               setExportImportInitialMode(undefined);
               setExportImportBridgeFile(null);
+              setExportImportAccountId(null);
             }}
           />
         )}
@@ -21371,6 +21391,7 @@ const App: React.FC = () => {
         {shareLinkDialog && (
           <ShareLinkModal
             path={shareLinkDialog.path}
+            isDir={shareLinkDialog.isDir}
             fileName={shareLinkDialog.fileName}
             providerName={shareLinkDialog.providerName}
             providerIcon={shareLinkDialog.providerIcon}
@@ -21616,6 +21637,14 @@ const App: React.FC = () => {
                 // The form should only appear when clicking Edit, not when connecting
 
                 const normalizedParams = normalizeProviderConnectionParams(params);
+                // A saved generic Swift profile must name its auth URL. Without
+                // this check the saved-connect path would park/disconnect the
+                // current session and only then fail on the empty host (the
+                // Blomp preset is unaffected: its default is applied above).
+                if (normalizedParams.protocol === 'swift' && !normalizedParams.server?.trim()) {
+                  notify.error(t('toast.missingFields'), t('toast.fillEndpointCreds'));
+                  return 'failed' as const;
+                }
                 // See connectToFtpImpl: the branches that swallow a failed
                 // listing need the epoch to tell an abort from a soft failure.
                 const connectEpoch = connectAbortEpochRef.current;

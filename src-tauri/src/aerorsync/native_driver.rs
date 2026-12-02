@@ -59,21 +59,21 @@ use crate::aerorsync::engine_adapter::{
     apply_delta_streaming, BaselineSource, BlockStrongAlgo, DeltaEngineAdapter, DeltaPlanProducer,
     EngineDeltaOp, EngineSignatureBlock, RollingDeltaPlanProducer,
 };
-use crate::aerorsync::events::EventSink;
+use crate::aerorsync::events::{AerorsyncEvent, EventSink};
 use crate::aerorsync::real_wire::{
-    compress_zstd_literal_stream, decode_delta_stream, decode_file_list_entry, decode_item_flags,
-    decode_ndx, decode_server_hello, decode_server_preamble, decode_server_preamble_with,
-    decode_sum_block, decode_sum_head, decode_summary_frame, decode_varint,
-    decompress_zstd_literal_stream_boundaries, encode_client_negotiated_strings,
+    compress_zstd_literal_stream, decode_file_list_entry, decode_item_flags, decode_ndx,
+    decode_server_hello, decode_server_preamble, decode_server_preamble_with, decode_sum_block,
+    decode_sum_head, decode_summary_frame, decode_varint, encode_client_negotiated_strings,
     encode_client_preamble, encode_delta_op, encode_delta_stream, encode_file_list_entry,
     encode_file_list_terminator, encode_item_flags, encode_ndx, encode_protocol_version,
     encode_sum_block, encode_sum_head, encode_summary_frame, encode_xattr_datum_section,
-    is_symlink_mode, resolve_xattr_datum_section, ClientPreamble, DeflateLiteralStreamEncoder,
-    DeltaOp, DeltaStreamReport, DeltaStreamState, FileListCodecState, FileListDecodeOptions,
+    is_symlink_mode, resolve_xattr_datum_section, ClientPreamble, DeflateLiteralDecoder,
+    DeflateLiteralStreamEncoder, DeltaOp, DeltaStreamDecoder, DeltaStreamGrammar,
+    DeltaStreamReport, DeltaStreamState, FileListCodecState, FileListDecodeOptions,
     FileListDecodeOutcome, FileListEntry, MuxHeader, MuxPoll, MuxStreamReader, MuxTag, NdxState,
     PreambleCompression, RealWireError, SumBlock, SumHead, SummaryFrame, XattrWireEntry,
-    ZstdLiteralStreamEncoder, CF_VARINT_FLIST_FLAGS, MAX_DELTA_LITERAL_LEN, NDX_DONE,
-    NDX_FLIST_EOF, TOKEN_END_FLAG,
+    ZstdLiteralStreamEncoder, ZstdSessionDecoder, CF_VARINT_FLIST_FLAGS, DEFLATE_SYNC_FLUSH_TAIL,
+    MAX_DELTA_LITERAL_LEN, NDX_DONE, NDX_FLIST_EOF, TOKEN_END_FLAG,
 };
 use crate::aerorsync::remote_command::{
     always_checksum_from_args, metadata_flags_from_args, preamble_compression_from_args,
@@ -580,6 +580,413 @@ impl StreamingLiteralEncoder {
     }
 }
 
+/// Literal bytes [`AerorsyncDriver::pump_delta_stream`] collects into
+/// one `apply_delta_streaming` call before writing them out. Together
+/// with the step size of the literal decoders this caps the plaintext
+/// the receive loop holds at any moment, whatever the file size.
+const RECEIVE_APPLY_BATCH_BYTES: usize = 256 * 1024;
+
+/// Upper bound on queued engine ops per apply call, so a long run of
+/// copied blocks is applied in slices too.
+const RECEIVE_APPLY_BATCH_OPS: usize = 4096;
+
+/// One unit of pending work inside [`DeltaReceiveDecoder`].
+#[derive(Debug)]
+enum ReceiveWork {
+    /// One wire literal record, still compressed (or raw bytes when no
+    /// compressor was negotiated).
+    Record(Vec<u8>),
+    /// The literal run closed (a `CopyRun` or the end of the stream
+    /// followed): deflate re-attaches the stripped sync-flush tail and
+    /// drains what is still pending.
+    RunEnd,
+    /// The next `remaining` blocks of a `CopyRun`, starting at `next`.
+    Copy { next: u32, remaining: u32 },
+}
+
+/// Per-file literal decompression state for the fused delta receive
+/// loop ([`AerorsyncDriver::pump_delta_stream`]), the step-by-step
+/// form of rsync's `recv_deflated_token` / `recv_zstd_token`.
+///
+/// Wire ops go in through [`Self::push`]; engine ops come out of
+/// [`Self::next_engine_op`] one at a time, and a literal never comes
+/// out larger than one decoder step (the zstd or inflate staging
+/// buffer). Nothing is held per literal run: a file whose content
+/// changed entirely is one long run, and it streams through in
+/// bounded pieces instead of being decompressed into one buffer
+/// (MRSYNC01 D-DL-QUAD, review R1).
+///
+/// The zstd context lives as long as this decoder, which is one file
+/// of a single-file session, so it IS the session context. Deflate is
+/// per file as in rsync (`inflateReset` at `token.c:520-521`): the
+/// inflater is created lazily on the first literal record and dropped
+/// with the decoder.
+///
+/// Splitting a run into many `EngineDeltaOp::Literal` pieces changes
+/// nothing downstream: `apply_delta_streaming` writes literal bytes in
+/// order, and the receive statistics count copied blocks only.
+struct DeltaReceiveDecoder {
+    compression: LiteralCompression,
+    zstd_rx: Option<ZstdSessionDecoder>,
+    deflate_rx: Option<DeflateLiteralDecoder>,
+    /// True between the first `Literal` of a run and the op that
+    /// closes it.
+    run_open: bool,
+    queue: std::collections::VecDeque<ReceiveWork>,
+    /// Read position inside the input of the front `Record` / `RunEnd`.
+    input_pos: usize,
+}
+
+impl DeltaReceiveDecoder {
+    fn new(compression: LiteralCompression) -> Self {
+        Self {
+            compression,
+            zstd_rx: None,
+            deflate_rx: None,
+            run_open: false,
+            queue: std::collections::VecDeque::new(),
+            input_pos: 0,
+        }
+    }
+
+    /// Queue one decoded wire op. An unsupported compressor fails on
+    /// the first literal, before any byte of it is applied.
+    fn push(&mut self, op: DeltaOp) -> Result<(), AerorsyncError> {
+        match op {
+            DeltaOp::Literal { compressed_payload } => {
+                if let LiteralCompression::Unsupported(name) = &self.compression {
+                    return Err(unsupported_compressor_error(name));
+                }
+                // An empty record carries no bytes and must not open a
+                // run: a deflate tail on a run that never fed the
+                // inflater would be spurious.
+                if !compressed_payload.is_empty() {
+                    self.run_open = true;
+                    self.queue
+                        .push_back(ReceiveWork::Record(compressed_payload));
+                }
+            }
+            DeltaOp::CopyRun {
+                start_token_index,
+                run_length,
+            } => {
+                self.close_run();
+                if start_token_index < 0 {
+                    return Err(AerorsyncError::invalid_frame(format!(
+                        "negative block index {start_token_index} in delta CopyRun"
+                    )));
+                }
+                if run_length > 0 {
+                    self.queue.push_back(ReceiveWork::Copy {
+                        next: start_token_index as u32,
+                        remaining: run_length,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Close the trailing literal run once the delta stream is
+    /// finished. Drain [`Self::next_engine_op`] afterwards.
+    fn finish(&mut self) {
+        self.close_run();
+    }
+
+    fn close_run(&mut self) {
+        if !self.run_open {
+            return;
+        }
+        self.run_open = false;
+        if matches!(self.compression, LiteralCompression::Deflate) {
+            self.queue.push_back(ReceiveWork::RunEnd);
+        }
+    }
+
+    /// The next engine op, or `None` when everything queued so far has
+    /// been handed out. Each call does at most a bounded amount of
+    /// decompression work per output op.
+    fn next_engine_op(&mut self) -> Result<Option<EngineDeltaOp>, AerorsyncError> {
+        loop {
+            let Some(front) = self.queue.front_mut() else {
+                return Ok(None);
+            };
+            let (out, done) = match front {
+                ReceiveWork::Copy { next, remaining } => {
+                    let idx = *next;
+                    *next = next.wrapping_add(1);
+                    *remaining -= 1;
+                    (Some(EngineDeltaOp::CopyBlock(idx)), *remaining == 0)
+                }
+                ReceiveWork::Record(payload) => match &self.compression {
+                    LiteralCompression::None => {
+                        (Some(EngineDeltaOp::Literal(std::mem::take(payload))), true)
+                    }
+                    LiteralCompression::Zstd => {
+                        let (chunk, more) = self
+                            .zstd_rx
+                            .get_or_insert_with(ZstdSessionDecoder::new)
+                            .decompress_step(payload, &mut self.input_pos)
+                            .map_err(|e| map_realwire_error(e, "zstd decompress delta literal"))?;
+                        (non_empty_literal(chunk), !more)
+                    }
+                    LiteralCompression::Deflate => {
+                        let (chunk, more) = self
+                            .deflate_rx
+                            .get_or_insert_with(DeflateLiteralDecoder::new)
+                            .inflate_step(payload, &mut self.input_pos, false)
+                            .map_err(|e| {
+                                map_realwire_error(e, "deflate decompress delta literal")
+                            })?;
+                        (non_empty_literal(chunk), !more)
+                    }
+                    LiteralCompression::Unsupported(name) => {
+                        return Err(unsupported_compressor_error(name));
+                    }
+                },
+                ReceiveWork::RunEnd => {
+                    let (chunk, more) = self
+                        .deflate_rx
+                        .get_or_insert_with(DeflateLiteralDecoder::new)
+                        .inflate_step(&DEFLATE_SYNC_FLUSH_TAIL, &mut self.input_pos, true)
+                        .map_err(|e| map_realwire_error(e, "deflate decompress delta literal"))?;
+                    (non_empty_literal(chunk), !more)
+                }
+            };
+            if done {
+                self.queue.pop_front();
+                self.input_pos = 0;
+            }
+            if out.is_some() {
+                return Ok(out);
+            }
+        }
+    }
+}
+
+/// A decoder step's output as an engine literal, or `None` when the
+/// step produced nothing (it only consumed input).
+fn non_empty_literal(chunk: &[u8]) -> Option<EngineDeltaOp> {
+    (!chunk.is_empty()).then(|| EngineDeltaOp::Literal(chunk.to_vec()))
+}
+
+/// Hand every engine op [`DeltaReceiveDecoder`] can produce right now
+/// to `apply_delta_streaming`, in slices of at most
+/// [`RECEIVE_APPLY_BATCH_BYTES`] literal bytes or
+/// [`RECEIVE_APPLY_BATCH_OPS`] ops. Every literal byte handed over is
+/// added to `literal_bytes`, as plaintext.
+async fn apply_decoded_ops(
+    literals: &mut DeltaReceiveDecoder,
+    baseline: &mut dyn BaselineSource,
+    writer: &mut HashingAsyncWriter<'_>,
+    block_size: usize,
+    literal_bytes: &mut u64,
+) -> Result<(), AerorsyncError> {
+    let mut batch: Vec<EngineDeltaOp> = Vec::new();
+    let mut batch_literal_bytes = 0usize;
+    loop {
+        let next = literals.next_engine_op()?;
+        let incoming = match &next {
+            Some(EngineDeltaOp::Literal(bytes)) => bytes.len(),
+            _ => 0,
+        };
+        // Flush BEFORE a literal would push the batch past the byte
+        // bound: a batch exceeds the bound only when it is one single
+        // piece larger than the bound.
+        let would_overflow = !batch.is_empty()
+            && (batch_literal_bytes + incoming > RECEIVE_APPLY_BATCH_BYTES
+                || batch.len() >= RECEIVE_APPLY_BATCH_OPS);
+        if would_overflow || (next.is_none() && !batch.is_empty()) {
+            if let Err(e) =
+                apply_delta_streaming(baseline, batch.drain(..), block_size, writer).await
+            {
+                return Err(match writer.refused_at_limit() {
+                    Some(limit) => oversized_download_error(limit),
+                    None => AerorsyncError::invalid_frame(format!("apply_delta_streaming: {e}")),
+                });
+            }
+            batch_literal_bytes = 0;
+        }
+        match next {
+            Some(op) => {
+                batch_literal_bytes += incoming;
+                *literal_bytes = literal_bytes.saturating_add(incoming as u64);
+                batch.push(op);
+            }
+            None => return Ok(()),
+        }
+    }
+}
+
+/// In-memory `AsyncWrite` sink for the bulk download path: the fused
+/// receive loop applies reconstructed bytes here instead of building
+/// one `Vec<EngineDeltaOp>` per file first. `into_inner` returns the
+/// buffer once the loop finishes.
+struct VecAsyncWriter {
+    buf: Vec<u8>,
+}
+
+impl VecAsyncWriter {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl AsyncWrite for VecAsyncWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.buf.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// `AsyncWrite` wrapper that feeds every accepted byte through the
+/// negotiated whole-file checksum hasher, so the trailer comparison at
+/// END costs no second pass over the reconstructed file (MRSYNC01
+/// condition 4). Hashing happens in `poll_write` AFTER the inner sink
+/// reports how many bytes it took, so a partial write hashes exactly
+/// the accepted prefix. `written` counts that prefix too: the length of
+/// the reconstructed file.
+///
+/// `limit` is the size the file list announced for this file. A write
+/// that would carry `written` past it is refused whole, before the
+/// inner sink sees a byte of it, so a sender cannot grow the temporary
+/// file beyond the announced size while the checksum trailer is still
+/// outstanding. `None` applies no bound.
+struct HashingAsyncWriter<'a> {
+    inner: &'a mut (dyn AsyncWrite + Send + Unpin),
+    hasher: FileChecksumHasher,
+    written: u64,
+    limit: Option<u64>,
+    limit_refused: bool,
+}
+
+impl HashingAsyncWriter<'_> {
+    /// The limit, when a write was refused for crossing it.
+    fn refused_at_limit(&self) -> Option<u64> {
+        self.limit.filter(|_| self.limit_refused)
+    }
+
+    /// Consume the wrapper and return the digest of every byte the
+    /// inner sink accepted. Ends the borrow on `inner`.
+    fn into_digest(self) -> Vec<u8> {
+        self.hasher.finish()
+    }
+}
+
+impl Unpin for HashingAsyncWriter<'_> {}
+
+impl AsyncWrite for HashingAsyncWriter<'_> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        if let Some(limit) = this.limit {
+            if this.written.saturating_add(buf.len() as u64) > limit {
+                this.limit_refused = true;
+                return std::task::Poll::Ready(Err(std::io::Error::other(format!(
+                    "write past the {limit} bytes the file list announced"
+                ))));
+            }
+        }
+        match std::pin::Pin::new(&mut *this.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(Ok(n)) => {
+                this.hasher.update(&buf[..n]);
+                this.written = this.written.saturating_add(n as u64);
+                std::task::Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        std::pin::Pin::new(&mut *this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        std::pin::Pin::new(&mut *this.inner).poll_shutdown(cx)
+    }
+}
+
+/// Turn a clean transport EOF on the download receive path into a plain
+/// transport failure. The download never treats a close as a success: a
+/// clean exit status says nothing about the local copy (libssh2 reports
+/// 0 also when no exit-status message arrived). Nothing else on these
+/// paths stands in for a verified transfer either: `NDX_DONE` and an
+/// answer without `ITEM_TRANSFER` are refused as `RemoteError`. The
+/// failure is pre-commit, so the transport falls back to classic SFTP;
+/// dropping the clean class keeps any consumer from reading it as an
+/// orderly end.
+/// The reconstruction would exceed the size the file list announced.
+/// The usual cause is a source that grew between the file list and the
+/// transfer; a wrong or hostile sender looks the same. `RemoteError`,
+/// pre-commit: the transport falls back to classic SFTP, the same
+/// outcome the size guard of the transport layer gives a reconstruction
+/// that ended short.
+fn oversized_download_error(limit: u64) -> AerorsyncError {
+    AerorsyncError::new(
+        AerorsyncErrorKind::RemoteError,
+        format!(
+            "delta download exceeds the {limit} bytes the file list announced \
+             (the source changed during the transfer or the sender is wrong)"
+        ),
+    )
+}
+
+fn truncated_download_error(err: AerorsyncError, context: &str) -> AerorsyncError {
+    if !err.is_clean_transport_eof() {
+        return err;
+    }
+    AerorsyncError::new(
+        AerorsyncErrorKind::TransportFailure,
+        format!("{context}: {}", err.detail),
+    )
+}
+
+/// A download whose sender did not send the requested file. This client
+/// always asks for the file with `ITEM_TRANSFER`, so no answer other than
+/// the file header means "the local baseline is current": a missing
+/// header is a file the sender skipped or could not open. The error is
+/// raised before any local byte is written, so the transport can fall
+/// back to classic SFTP, which reports the real cause.
+fn sender_refused_file_error(what: impl std::fmt::Display) -> AerorsyncError {
+    AerorsyncError::new(
+        AerorsyncErrorKind::RemoteError,
+        format!("delta download: the sender did not send the requested file ({what})"),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SignatureHeader {
     Transfer {
@@ -979,11 +1386,6 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// that belong to the following `SummaryFrame`. `receive_summary_phase`
     /// prepends them to its decode buffer.
     summary_seed: Vec<u8>,
-    /// Download path: stock rsync can close cleanly after receiving
-    /// receiver signatures when the local baseline is already identical.
-    /// In that case no delta or summary bytes follow; `finish_session`
-    /// completes from local counters.
-    download_clean_eof_noop: bool,
     /// Remote command family currently being driven. WrapperParity is the
     /// ONLY flavor used in production (`AerorsyncDeltaTransport::upload` /
     /// `::download` pin it via `RemoteCommandSpec::upload` / `download`,
@@ -1053,7 +1455,6 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             session_role: None,
             received_raw_bytes: 0,
             summary_seed: Vec::new(),
-            download_clean_eof_noop: false,
             remote_command_flavor: RemoteCommandFlavor::WrapperParity,
             progress_sink: None,
             progress_throttle: Default::default(),
@@ -1568,9 +1969,12 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ///
     /// Both the signature phase and the reconstruction phase stream from
     /// `baseline` (`BaselineSource::read_block`): there is no bulk
-    /// `destination_data: &[u8]` argument anymore. Peak RAM is
-    /// `O(block_size + writer buffer)`, independent of baseline size
-    /// (Y-RSC.5 closes the signature-phase bulk-read left open by W2.5).
+    /// `destination_data: &[u8]` argument anymore, so no phase holds the
+    /// baseline or the reconstructed file (Y-RSC.5 closes the
+    /// signature-phase bulk-read left open by W2.5). The receive loop
+    /// adds a bounded amount of memory whatever the file size; the
+    /// signature table of the signature phase is O(blocks), a few dozen
+    /// bytes per block.
     ///
     /// The reconstructed bytes do not materialise as a `Vec<u8>`: they
     /// flow into the caller-supplied `writer` (typically a
@@ -2473,7 +2877,26 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         return Ok(bytes);
                     }
                     MuxPoll::Oob(event) => {
+                        // On a download `MSG_NO_SEND` means the sender
+                        // could not open the one file this session asked
+                        // for (`sender.c::send_files`): it writes nothing
+                        // on the data stream and waits for the next index.
+                        // Waiting for the file header would block until
+                        // the transport times out, so fail before any
+                        // local byte is written.
+                        let refused = match (&event, self.session_role) {
+                            (
+                                AerorsyncEvent::NoSend { flist_index },
+                                Some(SessionRole::Receiver),
+                            ) => Some(*flist_index),
+                            _ => None,
+                        };
                         bridge.handle(event);
+                        if let Some(flist_index) = refused {
+                            return Err(sender_refused_file_error(format!(
+                                "MSG_NO_SEND for file index {flist_index}"
+                            )));
+                        }
                         continue;
                     }
                     MuxPoll::Terminal(event) => {
@@ -2490,7 +2913,25 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 .stream
                 .as_mut()
                 .ok_or_else(|| AerorsyncError::transport("next_data_frame: stream not open"))?;
-            let chunk = stream.read_bytes(RAW_READ_CHUNK).await?;
+            let chunk = match stream.read_bytes(RAW_READ_CHUNK).await {
+                Ok(chunk) => chunk,
+                // A clean close while the mux reader still holds part of
+                // a frame (a partial header, or a header whose payload
+                // never fully arrived) is a truncation, not a clean end:
+                // the peer stopped inside a frame it had started. Drop
+                // the clean class so no caller maps it onto a no-op.
+                Err(e) if e.is_clean_transport_eof() && self.mux_reader.buffered() > 0 => {
+                    return Err(AerorsyncError::new(
+                        AerorsyncErrorKind::TransportFailure,
+                        format!(
+                            "remote closed inside a mux frame ({} bytes pending): {}",
+                            self.mux_reader.buffered(),
+                            e.detail
+                        ),
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
             if chunk.is_empty() {
                 return Err(AerorsyncError::transport(
                     "next_data_frame: remote closed mid file list",
@@ -3208,12 +3649,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             }
         }
 
+        // As rsync's sender counts them (`match.c:121`, `:433`): the plan
+        // covers the source with literal runs and matched blocks, a matched
+        // last block at its own length, so the matched share is what the
+        // literals leave.
         self.session_stats.copy_blocks = u64::from(plan.copy_blocks);
-        self.session_stats.matched_bytes = self
-            .session_stats
-            .copy_blocks
-            .saturating_mul(block_size as u64);
         self.session_stats.literal_bytes = plan.literal_bytes;
+        self.session_stats.matched_bytes =
+            (source_data.len() as u64).saturating_sub(plan.literal_bytes);
 
         // File-level trailers are unseeded even though per-block strong
         // digests use the negotiated checksum seed.
@@ -3538,10 +3981,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 "send_delta_phase_streaming: declared source_len {source_len} != bytes read {total_source_bytes}"
             )));
         }
-        self.session_stats.matched_bytes = self
-            .session_stats
-            .copy_blocks
-            .saturating_mul(block_size as u64);
+        // Same accounting as the bulk sender: the source is literal runs
+        // plus matched blocks, each at its own length.
+        self.session_stats.matched_bytes =
+            total_source_bytes.saturating_sub(self.session_stats.literal_bytes);
         let file_checksum = file_hasher.finish();
         payload.push(TOKEN_END_FLAG);
         payload.extend_from_slice(&file_checksum);
@@ -3553,11 +3996,11 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         Ok(())
     }
 
-    /// Download path: drain delta stream bytes from MSG_DATA frames,
-    /// decode ops + trailer, decompress literals, convert to engine ops,
-    /// and apply via `adapter.apply_delta`. The reconstructed bytes are
-    /// stashed in `self.reconstructed` for the A4 adapter to flush to
-    /// disk via temp+rename.
+    /// Download path: drain delta stream bytes from MSG_DATA frames and
+    /// run the fused decode→decompress→apply loop
+    /// ([`Self::pump_delta_stream`]). The reconstructed bytes are stashed
+    /// in `self.reconstructed` for the A4 adapter to flush to disk via
+    /// temp+rename.
     ///
     /// `committed` stays `false` throughout: A2.3 download never writes
     /// to disk. A4 will flip committed when it opens the temp file.
@@ -3566,143 +4009,151 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     async fn receive_delta_phase_single_file(
         &mut self,
         destination_data: &[u8],
-        adapter: &dyn DeltaEngineAdapter,
+        _adapter: &dyn DeltaEngineAdapter,
         bridge: &mut dyn EventSink,
     ) -> Result<(), AerorsyncError> {
         self.phase = AerorsyncSessionPhase::DeltaReceiving;
-        let sum_head_count = self.sent_sum_head.as_ref().map(|h| h.count);
-        // CLAUDE-AV-B3-18: like the file-list checksum, the delta trailer
-        // has no length prefix and must follow the negotiated winner.
-        let file_checksum_len = self.negotiated_file_checksum_len()?;
 
         // Stock rsync's sender frames every file transfer as
         // `write_ndx_and_attrs` (ndx + iflags) + `write_sum_head`
         // BEFORE the token stream (`sender.c::send_files`), mirroring
         // exactly what our upload `send_delta_phase_single_file` emits.
         // Consume that prefix with the same decoder the upload-receive
-        // path uses (`read_signature_header`). A leading `NDX_DONE` is
-        // the genuine identical-baseline no-op: the sender skipped the
-        // file, so copy the local baseline through unchanged.
-        let mut buf = match self.read_signature_header(bridge).await {
+        // path uses (`read_signature_header`). Anything else in its
+        // place (a leading `NDX_DONE`, a skip notice, a close before or
+        // inside the header) is never an identical-baseline no-op: the
+        // file was requested with `ITEM_TRANSFER`, so it fails pre-commit
+        // and the transport falls back to classic SFTP.
+        let seed = match self.read_signature_header(bridge).await {
             Ok(SignatureHeader::Transfer { .. }) => {
                 std::mem::take(&mut self.sig_residual_after_header)
             }
             Ok(SignatureHeader::NoopDone) => {
-                // residual already stashed into `summary_seed`.
-                self.install_download_noop_reconstructed(destination_data);
-                return Ok(());
+                return Err(sender_refused_file_error("NDX_DONE before the header"));
             }
-            Ok(SignatureHeader::Skipped { .. }) => {
-                // Sender-side skip notice (iflags without ITEM_TRANSFER):
-                // same semantics as NoopDone, the baseline is current.
-                self.install_download_noop_reconstructed(destination_data);
-                return Ok(());
+            Ok(SignatureHeader::Skipped { ndx, iflags }) => {
+                return Err(sender_refused_file_error(format!(
+                    "index {ndx} answered without ITEM_TRANSFER, iflags {iflags:#06x}"
+                )));
             }
-            Err(e) if e.is_clean_transport_eof() => {
-                // Server closed before sending any ndx: a no-payload
-                // identical no-op (nothing to reconstruct, keep local).
-                self.download_clean_eof_noop = true;
-                self.install_download_noop_reconstructed(destination_data);
-                return Ok(());
+            Err(e) => {
+                return Err(truncated_download_error(
+                    e,
+                    "delta download ended before the file data",
+                ))
             }
-            Err(e) => return Err(e),
         };
 
-        // Accumulate token-stream bytes until `decode_delta_stream`
-        // succeeds. `buf` is seeded with the residual the prefix
-        // decoder over-read from the same MSG_DATA frame(s).
-        loop {
-            self.check_cancel("receive_delta_phase")?;
-            if !buf.is_empty() {
-                match decode_delta_stream(&buf, file_checksum_len, sum_head_count) {
-                    Ok((report, consumed)) => {
-                        self.stash_post_delta_into_summary_seed(&buf[consumed..]);
-                        self.received_file_checksum = Some(report.file_checksum.clone());
-                        self.install_reconstructed_from_wire(
-                            destination_data,
-                            adapter,
-                            report.ops,
-                        )?;
-                        self.phase = AerorsyncSessionPhase::DeltaReceived;
-                        return Ok(());
-                    }
-                    Err(RealWireError::DeltaTokenTruncated { .. }) => {
-                        // need more bytes
-                    }
-                    Err(other) => {
-                        return Err(map_realwire_error(other, "delta stream"));
-                    }
-                }
-            }
-            match self.next_data_frame(bridge).await {
-                Ok(payload) => {
-                    buf.extend_from_slice(&payload);
-                    // Fix A: report wire-byte download progress to the GUI sink
-                    // (no-op without one). received_raw_bytes is the compressed
-                    // delta on the wire; on a real delta hit it is fewer bytes
-                    // than the file, so the bar under-fills and completes at
-                    // reconstruction (the end card shows the delta savings).
-                    let received = self.received_raw_bytes;
-                    let total_hint = self
-                        .file_list
-                        .first()
-                        .map(|e| e.size.max(0) as u64)
-                        .unwrap_or(0);
-                    self.report_wire_progress(received, total_hint);
-                }
-                Err(e) if e.is_clean_transport_eof() => {
-                    // A clean transport EOF (structured class stamped by
-                    // the producing transport, Y-RSC.2) terminates a
-                    // complete full/delta stream the loop-top decode
-                    // could not consume earlier solely because it was
-                    // still truncated: decode it now, exactly as the
-                    // loop-top would. An empty `buf` here is a genuine
-                    // no-payload no-op (keep the local baseline).
-                    if !buf.is_empty() {
-                        match decode_delta_stream(&buf, file_checksum_len, sum_head_count) {
-                            Ok((report, consumed)) => {
-                                self.stash_post_delta_into_summary_seed(&buf[consumed..]);
-                                self.received_file_checksum = Some(report.file_checksum.clone());
-                                self.install_reconstructed_from_wire(
-                                    destination_data,
-                                    adapter,
-                                    report.ops,
-                                )?;
-                                self.phase = AerorsyncSessionPhase::DeltaReceived;
-                                return Ok(());
-                            }
-                            Err(RealWireError::DeltaTokenTruncated { .. }) => {
-                                return Err(e);
-                            }
-                            Err(other) => {
-                                return Err(map_realwire_error(other, "delta stream"));
-                            }
-                        }
-                    }
-                    self.download_clean_eof_noop = true;
-                    self.install_download_noop_reconstructed(destination_data);
-                    return Ok(());
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        // Fused loop over an in-memory baseline slice and a Vec sink:
+        // same wire handling as the streaming twin, the only difference
+        // is where the reconstructed bytes land.
+        let mut baseline: &[u8] = destination_data;
+        let mut sink = VecAsyncWriter::new();
+        self.pump_delta_stream(&seed, &mut baseline, &mut sink, bridge)
+            .await?;
+        self.reconstructed = Some(sink.into_inner());
+        Ok(())
     }
 
-    fn install_reconstructed_from_wire(
+    /// P3-T01 W2.4: streaming sibling of [`receive_delta_phase_single_file`].
+    /// Identical wire-handling loop (drain MSG_DATA frames through the
+    /// fused [`Self::pump_delta_stream`]); the only difference is the
+    /// apply sink: ops are applied via `apply_delta_streaming` against
+    /// the caller-supplied baseline + caller-supplied writer.
+    ///
+    /// `committed` stays `false` throughout: the W2.5 caller flips its
+    /// own `local_committed` flag on the first byte successfully written
+    /// to the `StreamingAtomicWriter` temp.
+    async fn receive_delta_phase_streaming(
         &mut self,
-        destination_data: &[u8],
-        adapter: &dyn DeltaEngineAdapter,
-        wire_ops: Vec<DeltaOp>,
+        baseline: &mut dyn BaselineSource,
+        writer: &mut (dyn AsyncWrite + Send + Unpin),
+        _adapter: &dyn DeltaEngineAdapter,
+        bridge: &mut dyn EventSink,
     ) -> Result<(), AerorsyncError> {
-        let copy_blocks: u64 = wire_ops
-            .iter()
-            .filter_map(|op| match op {
-                DeltaOp::CopyRun { run_length, .. } => Some(u64::from(*run_length)),
-                DeltaOp::Literal { .. } => None,
-            })
-            .sum();
-        let compression = self.literal_compression();
-        let engine_ops = self.delta_wire_to_engine_ops(&wire_ops, &compression)?;
+        self.phase = AerorsyncSessionPhase::DeltaReceiving;
+
+        // Consume the sender's `write_ndx_and_attrs` + `write_sum_head`
+        // prefix (ndx + iflags + sum_head) that precedes the token
+        // stream. See `receive_delta_phase_single_file` for the full
+        // rationale; this is the streaming sink twin.
+        let seed = match self.read_signature_header(bridge).await {
+            Ok(SignatureHeader::Transfer { .. }) => {
+                std::mem::take(&mut self.sig_residual_after_header)
+            }
+            Ok(SignatureHeader::NoopDone) => {
+                return Err(sender_refused_file_error("NDX_DONE before the header"));
+            }
+            Ok(SignatureHeader::Skipped { ndx, iflags }) => {
+                return Err(sender_refused_file_error(format!(
+                    "index {ndx} answered without ITEM_TRANSFER, iflags {iflags:#06x}"
+                )));
+            }
+            Err(e) => {
+                return Err(truncated_download_error(
+                    e,
+                    "delta download ended before the file data",
+                ))
+            }
+        };
+
+        self.pump_delta_stream(&seed, baseline, writer, bridge)
+            .await
+    }
+
+    /// Fused decode→decompress→apply loop for ONE file's compressed
+    /// delta stream (MRSYNC01 D-DL-QUAD, Design B). This is the
+    /// cursor-based replacement for the old accumulate-then-reparse
+    /// loop, which rescanned the whole buffered stream on every
+    /// MSG_DATA frame and was quadratic in stream size.
+    ///
+    /// `seed` is whatever `read_signature_header` over-read past the
+    /// sum_head (usually empty or the head of the first data frame).
+    /// `baseline`/`writer` are the apply sinks: the bulk path passes an
+    /// in-memory slice baseline + `VecAsyncWriter`; the streaming path
+    /// passes the caller's `BaselineSource` + `AsyncWrite`.
+    ///
+    /// The sender already announced this file (the header was read), so
+    /// any end of the stream before the checksum trailer is a
+    /// truncation, including a clean EOF before the first token: it is
+    /// returned as a plain transport failure, never as the
+    /// identical-baseline no-op.
+    ///
+    /// On success: ops were applied in wire
+    /// order through `apply_delta_streaming`, the whole-file checksum
+    /// trailer was verified against the negotiated digest of the
+    /// reconstructed bytes (a mismatch is a typed `RemoteError`,
+    /// still fallback-eligible pre-commit, condition 4),
+    /// `session_stats.copy_blocks`/`matched_bytes`,
+    /// `received_file_checksum` and the progress/cancel cadence match
+    /// the retired loop, bytes past the trailer were stashed into
+    /// `summary_seed`, and the phase is `DeltaReceived`.
+    ///
+    /// Memory: the loop holds at most one wire record, one decompression
+    /// staging buffer and one apply batch, whatever the file size. The
+    /// signature table built before it, in the signature phase, is
+    /// O(blocks) and is not part of this bound.
+    ///
+    /// Disk: the file list announced the file's size, and no write past
+    /// it reaches `writer`. The transport layer still checks the final
+    /// size, which is what catches a reconstruction that ended short.
+    ///
+    /// Wire-byte progress is still reported once per MSG_DATA frame
+    /// (condition 9). `check_cancel` runs before every record, so a
+    /// cancel requested while one record is being applied stops the
+    /// remaining records of the same frame.
+    async fn pump_delta_stream(
+        &mut self,
+        seed: &[u8],
+        baseline: &mut dyn BaselineSource,
+        writer: &mut (dyn AsyncWrite + Send + Unpin),
+        bridge: &mut dyn EventSink,
+    ) -> Result<(), AerorsyncError> {
+        let sum_head_count = self.sent_sum_head.as_ref().map(|h| h.count);
+        // CLAUDE-AV-B3-18: like the file-list checksum, the delta trailer
+        // has no length prefix and must follow the negotiated winner.
+        let checksum_kind = self.file_checksum_kind()?;
+        let file_checksum_len = checksum_kind.wire_len();
         let block_size = self
             .sent_sum_head
             .as_ref()
@@ -3713,93 +4164,89 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 "receive_delta_phase: block_size is zero (missing local sum_head)",
             ));
         }
-        self.session_stats.copy_blocks = copy_blocks;
-        self.session_stats.matched_bytes = copy_blocks.saturating_mul(block_size as u64);
-        let reconstructed = adapter
-            .apply_delta(destination_data, &engine_ops, block_size)
-            .map_err(|e| AerorsyncError::invalid_frame(format!("apply_delta: {e}")))?;
-        self.reconstructed = Some(reconstructed);
-        Ok(())
-    }
 
-    /// P3-T01 W2.4: streaming sibling of [`receive_delta_phase_single_file`].
-    /// Identical wire-handling loop (drain MSG_DATA frames, decode delta
-    /// stream, decompress literals, convert to engine ops); the only
-    /// difference is the install step calls
-    /// [`install_reconstructed_from_wire_streaming`] to apply the ops via
-    /// `apply_delta_streaming(baseline, ops, block_size, writer)` instead
-    /// of stashing a `Vec<u8>` in `self.reconstructed`.
-    ///
-    /// `committed` stays `false` throughout: the W2.5 caller flips its
-    /// own `local_committed` flag on the first byte successfully written
-    /// to the `StreamingAtomicWriter` temp.
-    async fn receive_delta_phase_streaming(
-        &mut self,
-        baseline: &mut dyn BaselineSource,
-        writer: &mut (dyn AsyncWrite + Send + Unpin),
-        adapter: &dyn DeltaEngineAdapter,
-        bridge: &mut dyn EventSink,
-    ) -> Result<(), AerorsyncError> {
-        self.phase = AerorsyncSessionPhase::DeltaReceiving;
-        let sum_head_count = self.sent_sum_head.as_ref().map(|h| h.count);
-        // CLAUDE-AV-B3-18: streaming and bulk receive paths must decode
-        // the same negotiated-width trailer.
-        let file_checksum_len = self.negotiated_file_checksum_len()?;
-
-        // Consume the sender's `write_ndx_and_attrs` + `write_sum_head`
-        // prefix (ndx + iflags + sum_head) that precedes the token
-        // stream. See `receive_delta_phase_single_file` for the full
-        // rationale; this is the streaming sink twin.
-        let mut buf = match self.read_signature_header(bridge).await {
-            Ok(SignatureHeader::Transfer { .. }) => {
-                std::mem::take(&mut self.sig_residual_after_header)
-            }
-            Ok(SignatureHeader::NoopDone) => {
-                self.install_download_noop_streaming(baseline, writer)
-                    .await?;
-                return Ok(());
-            }
-            Ok(SignatureHeader::Skipped { .. }) => {
-                // Sender-side skip notice (iflags without ITEM_TRANSFER):
-                // same semantics as NoopDone, the baseline is current.
-                self.install_download_noop_streaming(baseline, writer)
-                    .await?;
-                return Ok(());
-            }
-            Err(e) if e.is_clean_transport_eof() => {
-                self.download_clean_eof_noop = true;
-                self.install_download_noop_streaming(baseline, writer)
-                    .await?;
-                return Ok(());
-            }
-            Err(e) => return Err(e),
+        // The token grammar follows the negotiated compression: with
+        // `none` the stock sender writes raw int32 tokens
+        // (`simple_send_token`); every compressor, including the ones this
+        // client cannot decode, uses the compressed grammar, so an
+        // unsupported one still fails on its first literal with a named
+        // error instead of a misparse.
+        let compression = self.literal_compression();
+        let grammar = match compression {
+            LiteralCompression::None => DeltaStreamGrammar::Raw,
+            _ => DeltaStreamGrammar::Compressed,
         };
+        let mut decoder = DeltaStreamDecoder::new(grammar, file_checksum_len, sum_head_count);
+        decoder.feed(seed);
+        let mut literals = DeltaReceiveDecoder::new(compression);
+        // A negative announced size bounds the output at zero; the
+        // transport layer refuses such an entry anyway.
+        let announced_size = self.file_list.first().map(|e| e.size.max(0) as u64);
+        let mut hashing = HashingAsyncWriter {
+            inner: writer,
+            hasher: checksum_kind.streaming_hasher(),
+            written: 0,
+            limit: announced_size,
+            limit_refused: false,
+        };
+        let mut copy_blocks: u64 = 0;
+        let mut literal_bytes: u64 = 0;
+        let phase_started = std::time::Instant::now();
+        let mut wire_bytes = seed.len() as u64;
 
-        loop {
-            self.check_cancel("receive_delta_phase")?;
-            if !buf.is_empty() {
-                match decode_delta_stream(&buf, file_checksum_len, sum_head_count) {
-                    Ok((report, consumed)) => {
-                        self.stash_post_delta_into_summary_seed(&buf[consumed..]);
-                        self.received_file_checksum = Some(report.file_checksum.clone());
-                        self.install_reconstructed_from_wire_streaming(
-                            baseline, writer, adapter, report.ops,
+        'outer: loop {
+            // Decode every complete record currently buffered and apply
+            // its output right away, in bounded slices: a literal record
+            // is decompressed step by step, never as a whole run. A
+            // `DeltaTokenTruncated` tail stays inside the decoder until
+            // the next feed.
+            let mut finished = false;
+            loop {
+                self.check_cancel("receive_delta_phase")?;
+                match decoder.next_op() {
+                    Ok(Some(op)) => {
+                        if let DeltaOp::CopyRun { run_length, .. } = op {
+                            copy_blocks += u64::from(run_length);
+                        }
+                        literals.push(op)?;
+                        apply_decoded_ops(
+                            &mut literals,
+                            baseline,
+                            &mut hashing,
+                            block_size,
+                            &mut literal_bytes,
                         )
                         .await?;
-                        self.phase = AerorsyncSessionPhase::DeltaReceived;
-                        return Ok(());
                     }
-                    Err(RealWireError::DeltaTokenTruncated { .. }) => {
-                        // need more bytes
+                    Ok(None) => {
+                        finished = true;
+                        break;
                     }
-                    Err(other) => {
-                        return Err(map_realwire_error(other, "delta stream"));
-                    }
+                    Err(RealWireError::DeltaTokenTruncated { .. }) => break,
+                    // Malformed / out-of-range / decompression failures
+                    // are structural: fail now, no more frame pulls
+                    // (condition 5).
+                    Err(e) => return Err(map_realwire_error(e, "delta stream")),
                 }
+            }
+            if finished {
+                // Close the trailing literal run so its plaintext is
+                // applied before the checksum compare.
+                literals.finish();
+                apply_decoded_ops(
+                    &mut literals,
+                    baseline,
+                    &mut hashing,
+                    block_size,
+                    &mut literal_bytes,
+                )
+                .await?;
+                break 'outer;
             }
             match self.next_data_frame(bridge).await {
                 Ok(payload) => {
-                    buf.extend_from_slice(&payload);
+                    wire_bytes += payload.len() as u64;
+                    decoder.feed(&payload);
                     // Fix A: report wire-byte download progress to the GUI sink
                     // (no-op without one). received_raw_bytes is the compressed
                     // delta on the wire; on a real delta hit it is fewer bytes
@@ -3813,45 +4260,65 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         .unwrap_or(0);
                     self.report_wire_progress(received, total_hint);
                 }
-                Err(e) if e.is_clean_transport_eof() => {
-                    // A clean transport EOF (structured class stamped by
-                    // the producing transport, Y-RSC.2) terminates a
-                    // complete full/delta stream the loop-top decode
-                    // could not consume earlier solely because it was
-                    // still truncated: decode it now, exactly as the
-                    // loop-top would. An empty `buf` here is a genuine
-                    // no-payload no-op (keep the local baseline).
-                    if !buf.is_empty() {
-                        match decode_delta_stream(&buf, file_checksum_len, sum_head_count) {
-                            Ok((report, consumed)) => {
-                                self.stash_post_delta_into_summary_seed(&buf[consumed..]);
-                                self.received_file_checksum = Some(report.file_checksum.clone());
-                                self.install_reconstructed_from_wire_streaming(
-                                    baseline, writer, adapter, report.ops,
-                                )
-                                .await?;
-                                self.phase = AerorsyncSessionPhase::DeltaReceived;
-                                return Ok(());
-                            }
-                            Err(RealWireError::DeltaTokenTruncated { .. }) => {
-                                // Stream genuinely incomplete at EOF: a
-                                // real truncation, not a no-op. Surface
-                                // the original clean-EOF error.
-                                return Err(e);
-                            }
-                            Err(other) => {
-                                return Err(map_realwire_error(other, "delta stream"));
-                            }
-                        }
-                    }
-                    self.download_clean_eof_noop = true;
-                    self.install_download_noop_streaming(baseline, writer)
-                        .await?;
-                    return Ok(());
+                Err(e) => {
+                    return Err(truncated_download_error(
+                        e,
+                        "delta stream ended before the file checksum trailer",
+                    ))
                 }
-                Err(e) => return Err(e),
             }
         }
+
+        // The stream completed: stash the bytes the last frame carried
+        // past the checksum trailer (interleaved NDX_DONE markers +
+        // SummaryFrame), verify the reconstructed whole-file digest
+        // against the trailer, and publish stats.
+        let leftover = decoder.take_leftover();
+        self.stash_post_delta_into_summary_seed(&leftover);
+        self.received_file_checksum = Some(decoder.file_checksum().to_vec());
+        let reconstructed_len = hashing.written;
+        let actual = hashing.into_digest();
+        if actual.as_slice() != decoder.file_checksum() {
+            // RemoteError, not InvalidFrame: the trailer is the SENDER's
+            // claim about the file (rsync even signals a source read
+            // error with an all-zero sum), so the fault reads as
+            // remote-side. Pre-commit it still classifies as
+            // AttemptClassicSftpFallback, which is exactly the outcome
+            // the retired transport-layer verify produced through
+            // `TransferError::Soft`: no AeroFTP behaviour change
+            // (condition 4).
+            let remote_name = self
+                .file_list
+                .first()
+                .map(|e| e.path_lossy().into_owned())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            return Err(AerorsyncError::new(
+                AerorsyncErrorKind::RemoteError,
+                format!(
+                    "delta whole-file checksum mismatch for {remote_name} ({}): \
+                     reconstructed digest differs from the sender trailer",
+                    self.effective_checksum_algo().unwrap_or("unknown")
+                ),
+            ));
+        }
+        // Counted as rsync counts what it reconstructs
+        // (`receiver.c::receive_data`): every literal byte as plaintext
+        // (`:327`), and every matched block at its own length, the last
+        // one at the remainder (`:340-344`). The file is exactly those two
+        // parts, so the matched share is what the literals leave.
+        self.session_stats.copy_blocks = copy_blocks;
+        self.session_stats.literal_bytes = literal_bytes;
+        self.session_stats.matched_bytes = reconstructed_len.saturating_sub(literal_bytes);
+        tracing::debug!(
+            "aerorsync delta receive: wire_bytes={} copy_blocks={} matched_bytes={} \
+             phase_ms={}",
+            wire_bytes,
+            copy_blocks,
+            self.session_stats.matched_bytes,
+            phase_started.elapsed().as_millis(),
+        );
+        self.phase = AerorsyncSessionPhase::DeltaReceived;
+        Ok(())
     }
 
     /// Prepend the wire bytes the sender wrote AFTER the file checksum
@@ -3869,98 +4336,6 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         seeded.extend_from_slice(leftover);
         seeded.extend_from_slice(&self.summary_seed);
         self.summary_seed = seeded;
-    }
-
-    fn install_download_noop_reconstructed(&mut self, destination_data: &[u8]) {
-        self.reconstructed = Some(destination_data.to_vec());
-        self.received_file_checksum = None;
-        self.phase = AerorsyncSessionPhase::DeltaReceived;
-    }
-
-    async fn install_download_noop_streaming(
-        &mut self,
-        baseline: &mut dyn BaselineSource,
-        writer: &mut (dyn AsyncWrite + Send + Unpin),
-    ) -> Result<(), AerorsyncError> {
-        let (ops, block_size) = self.download_noop_copy_ops()?;
-        apply_delta_streaming(baseline, ops, block_size, writer)
-            .await
-            .map_err(|e| AerorsyncError::invalid_frame(format!("apply_delta_streaming: {e}")))?;
-        self.received_file_checksum = None;
-        self.phase = AerorsyncSessionPhase::DeltaReceived;
-        Ok(())
-    }
-
-    fn download_noop_copy_ops(&self) -> Result<(Vec<EngineDeltaOp>, usize), AerorsyncError> {
-        let head = self.sent_sum_head.as_ref().ok_or_else(|| {
-            AerorsyncError::invalid_frame(
-                "receive_delta_phase: missing local sum_head for no-op download",
-            )
-        })?;
-        let block_size = head.block_length as usize;
-        if block_size == 0 && head.count > 0 {
-            return Err(AerorsyncError::invalid_frame(
-                "receive_delta_phase: block_size is zero (missing local sum_head)",
-            ));
-        }
-        let ops = (0..head.count)
-            .map(|idx| EngineDeltaOp::CopyBlock(idx as u32))
-            .collect();
-        Ok((ops, block_size))
-    }
-
-    /// P3-T01 W2.4/W2.5: streaming sibling of
-    /// [`install_reconstructed_from_wire`]. Decodes the wire ops to
-    /// engine ops (same conversion as the bulk path) and dispatches to
-    /// [`apply_delta_streaming`] against the caller-supplied baseline +
-    /// caller-supplied writer.
-    ///
-    /// Errors:
-    /// - `InvalidFrame` if `block_size == 0` (no `sent_sum_head` from the
-    ///   signature phase: a wire-level invariant violation, identical
-    ///   to the bulk path).
-    /// - `InvalidFrame` from `apply_delta_streaming` (baseline read errors,
-    ///   writer poll_write errors, oversized block_size).
-    async fn install_reconstructed_from_wire_streaming(
-        &mut self,
-        baseline: &mut dyn BaselineSource,
-        writer: &mut (dyn AsyncWrite + Send + Unpin),
-        adapter: &dyn DeltaEngineAdapter,
-        wire_ops: Vec<DeltaOp>,
-    ) -> Result<(), AerorsyncError> {
-        let copy_blocks: u64 = wire_ops
-            .iter()
-            .filter_map(|op| match op {
-                DeltaOp::CopyRun { run_length, .. } => Some(u64::from(*run_length)),
-                DeltaOp::Literal { .. } => None,
-            })
-            .sum();
-        let compression = self.literal_compression();
-        let engine_ops = self.delta_wire_to_engine_ops(&wire_ops, &compression)?;
-        let _ = adapter; // adapter is unused on the streaming path -
-                         // engine ops carry everything apply_delta_streaming needs.
-                         // Kept in the signature for parity with the bulk twin and
-                         // to leave room for future adapter-driven dispatch.
-        let block_size = self
-            .sent_sum_head
-            .as_ref()
-            .map(|h| h.block_length as usize)
-            .unwrap_or(0);
-        if block_size == 0 {
-            return Err(AerorsyncError::invalid_frame(
-                "receive_delta_phase: block_size is zero (missing local sum_head)",
-            ));
-        }
-        self.session_stats.copy_blocks = copy_blocks;
-        self.session_stats.matched_bytes = copy_blocks.saturating_mul(block_size as u64);
-        apply_delta_streaming(baseline, engine_ops, block_size, writer)
-            .await
-            .map_err(|e| AerorsyncError::invalid_frame(format!("apply_delta_streaming: {e}")))?;
-        // self.reconstructed intentionally stays None: the bytes flowed
-        // through the writer and reading them back from RAM would defeat
-        // the purpose of the streaming path. W2.4 acceptance test 4
-        // pins this.
-        Ok(())
     }
 
     /// Rebuild an `EngineSignatureBlock` vec from the driver's received
@@ -4003,6 +4378,11 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// DCtx. Pre-S8j this helper assumed 1 wire Literal = 1 logical
     /// literal, which silently mis-scaled the engine plan whenever the
     /// server split (for anything > ~16 KiB of compressed payload).
+    ///
+    /// Test-only: the receive paths go through the fused
+    /// [`Self::pump_delta_stream`]; this batch form stays as the oracle
+    /// the equivalence tests compare it against.
+    #[cfg(test)]
     fn delta_wire_to_engine_ops(
         &self,
         wire_ops: &[DeltaOp],
@@ -4038,7 +4418,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             literal_run_blobs
         } else {
             match compression {
-                LiteralCompression::Zstd => decompress_zstd_literal_stream_boundaries(&run_slices)
+                LiteralCompression::Zstd => ZstdSessionDecoder::new()
+                    .decompress_boundaries(&run_slices)
                     .map_err(|e| map_realwire_error(e, "zstd decompress delta literals"))?,
                 LiteralCompression::Deflate => {
                     crate::aerorsync::real_wire::decompress_deflate_literal_stream_boundaries(
@@ -4076,13 +4457,13 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 } => {
                     in_literal_run = false;
                     for k in 0..*run_length {
-                        let block_idx = *start_token_index + i32::from(k);
-                        if block_idx < 0 {
+                        let block_idx = i64::from(*start_token_index) + i64::from(k);
+                        let Ok(block_idx) = u32::try_from(block_idx) else {
                             return Err(AerorsyncError::invalid_frame(format!(
-                                "negative block index {block_idx} in delta CopyRun"
+                                "block index {block_idx} out of range in delta CopyRun"
                             )));
-                        }
-                        out.push(EngineDeltaOp::CopyBlock(block_idx as u32));
+                        };
+                        out.push(EngineDeltaOp::CopyBlock(block_idx));
                     }
                 }
             }
@@ -4193,11 +4574,6 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         //   as a marker.
         match self.session_role {
             Some(SessionRole::Receiver) => {
-                if self.download_clean_eof_noop {
-                    self.session_stats.bytes_sent = self.sent_data_bytes;
-                    self.session_stats.bytes_received = self.received_raw_bytes;
-                    return Ok(());
-                }
                 // Download against real rsync: drain the 3 leading
                 // NDX_DONE markers, decode the summary the server
                 // emitted, send our own NDX_DONE ACK, and consume the
@@ -4561,14 +4937,25 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
 
     /// Read the final `NDX_DONE` (1 byte `0x00`) the rsync receiver
     /// writes back in `read_final_goodbye` line 887 after consuming
-    /// the sender's `NDX_DONE + SummaryFrame`. Tolerates clean EOF
-    /// (some rsync builds close the channel before the byte flushes).
-    async fn read_trailing_ndx_done(
+    /// the sender's `NDX_DONE + SummaryFrame`.
+    ///
+    /// Any `TransportFailure` here is accepted as the end of the session,
+    /// not only a clean EOF: a dirty close, a partial final frame or an
+    /// SSH error included. This is deliberate: it runs only at the end
+    /// of the session, after the file data and the session summary were
+    /// exchanged (on a single-file download, after the trailer checksum
+    /// and the summary were verified), so it never accepts file bytes.
+    /// Some servers close the channel before the marker flushes (WD
+    /// MyCloud, proto 31, see `delta_transport_impl::do_download`), and
+    /// the SSH worker does not always report such a close as clean.
+    /// Narrowing this to `is_clean_transport_eof` would turn those
+    /// verified transfers into failures (Codex L2 3528 minor, kept as is).
+    pub(super) async fn read_trailing_ndx_done(
         &mut self,
         bridge: &mut dyn EventSink,
     ) -> Result<(), AerorsyncError> {
         // Best-effort read: if the stream is already closed, or the
-        // next frame is empty, treat as clean completion.
+        // next frame is empty, treat the session as complete.
         match self.next_data_frame(bridge).await {
             Ok(bytes) => {
                 if let Some(&b) = bytes.first() {
@@ -4700,14 +5087,14 @@ mod tests {
         CurrentDeltaSyncBridge, DeltaEngineAdapter, EngineDeltaOp, EngineDeltaPlan,
         EngineSignatureBlock,
     };
-    use crate::aerorsync::events::{classify_oob_frame, AerorsyncEvent, CollectingSink};
+    use crate::aerorsync::events::{classify_oob_frame, CollectingSink};
     use crate::aerorsync::fixtures::RealRsyncBaselineByteTranscript;
     use crate::aerorsync::mock::{
         MockRemoteShellTransport, MockTransportConfig, OpenRawStreamBehavior,
     };
     use crate::aerorsync::real_wire::{
-        decode_client_preamble, encode_client_preamble, encode_server_preamble,
-        reassemble_msg_data, ClientPreamble, ServerPreamble,
+        decode_client_preamble, decode_delta_stream, encode_client_preamble,
+        encode_server_preamble, reassemble_msg_data, ClientPreamble, ServerPreamble,
     };
 
     /// Mock adapter used by A2.2/A2.3 tests. Returns a configurable
@@ -4851,6 +5238,46 @@ mod tests {
             },
             &[],
         )
+    }
+
+    /// Inbound of a single-file download whose sender answers the
+    /// requested index with `iflags = 0`: the file is named, never sent.
+    /// The answer is followed by what a real sender writes next (the
+    /// phase markers and the summary), so a driver that mistook it for a
+    /// transfer would find bytes to read instead of a dry transport.
+    fn download_inbound_answered_without_item_transfer() -> Vec<u8> {
+        use crate::aerorsync::real_wire::{encode_item_flags, encode_ndx, NdxState};
+
+        let opts = FileListDecodeOptions {
+            protocol: 31,
+            xfer_flags_as_varint: true,
+            always_checksum: true,
+            csum_len: 16,
+            preserve_uid: true,
+            preserve_gid: true,
+            preserve_acls: false,
+            preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+        };
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
+        let term_bytes = encode_file_list_terminator(&opts, 0);
+
+        let mut answer = encode_ndx(A2_2_FIRST_FILE_NDX, &mut NdxState::new());
+        answer.extend_from_slice(&encode_item_flags(0x0000));
+        answer.extend_from_slice(&[0x00; PRE_SUMMARY_NDX_DONE_COUNT_DOWNLOAD]);
+        answer.extend_from_slice(&build_summary_frame_bytes(31));
+
+        let mut inbound = canonical_server_preamble_bytes();
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &answer));
+        inbound
     }
 
     fn make_sig_block(rolling: u32, strong_first_byte: u8, s2length: usize) -> SumBlock {
@@ -7392,16 +7819,20 @@ mod tests {
         let term_bytes = encode_file_list_terminator(&opts, 0);
 
         // A2.3: drive_download now proceeds into the delta phase. Append
-        // an empty delta stream (END_FLAG + 16-byte zero checksum) so the
+        // an empty delta stream (END_FLAG + checksum trailer) so the
         // driver reaches the stub frontier instead of stalling on an
-        // empty inbound stream.
+        // empty inbound stream. MRSYNC01 cond. 4: the trailer is verified
+        // against the negotiated digest of the (empty) reconstruction.
         let empty_delta = encode_delta_stream(&DeltaStreamReport {
             ops: Vec::new(),
-            file_checksum: vec![0u8; A2_3_FILE_CHECKSUM_LEN],
+            file_checksum: FileChecksumKind::Md5.digest(&[]),
         });
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
+        // The sender announces the file (ndx + iflags + sum_head) before
+        // its tokens; without it the stream is not a transfer at all.
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &empty_delta));
 
         let transport = mock_transport_with_raw_inbound(inbound);
@@ -8320,10 +8751,11 @@ mod tests {
         let term_bytes = encode_file_list_terminator(&opts, 0);
 
         // A2.3: append an empty delta stream to let the driver reach
-        // the stub frontier.
+        // the stub frontier. MRSYNC01 cond. 4: the trailer is verified
+        // against the negotiated digest of the (empty) reconstruction.
         let empty_delta = encode_delta_stream(&DeltaStreamReport {
             ops: Vec::new(),
-            file_checksum: vec![0u8; A2_3_FILE_CHECKSUM_LEN],
+            file_checksum: FileChecksumKind::Xxh128.digest(&[]),
         });
         // CLAUDE-AV-B3-18: this test pins xxh128 signature bytes, so use an
         // explicit xxh128 winner instead of the shared 16-byte md5 fixture.
@@ -8337,6 +8769,9 @@ mod tests {
         });
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
+        // The sender announces the file (ndx + iflags + sum_head) before
+        // its tokens; without it the stream is not a transfer at all.
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &empty_delta));
 
         let transport = mock_transport_with_raw_inbound(inbound);
@@ -9382,9 +9817,15 @@ mod tests {
                 compressed_payload: compressed[0].clone(),
             },
         ];
+        // MRSYNC01 cond. 4: the trailer is verified against the md5
+        // digest (canonical preamble winner) of the reconstruction
+        // BLK1 + BLK2 + raw_literal.
+        let mut expected_recon = b"BLK1BLK2".to_vec();
+        expected_recon.extend_from_slice(raw_literal);
+        let expected_checksum = FileChecksumKind::Md5.digest(&expected_recon);
         let report = DeltaStreamReport {
             ops: wire_ops.clone(),
-            file_checksum: vec![0xCC; A2_3_FILE_CHECKSUM_LEN],
+            file_checksum: expected_checksum.clone(),
         };
         let delta_bytes = encode_delta_stream(&report);
 
@@ -9452,7 +9893,10 @@ mod tests {
         assert_eq!(&reconstructed[4..8], b"BLK2");
         assert_eq!(&reconstructed[8..], raw_literal.as_slice());
         // File checksum trailer exposed.
-        assert_eq!(d.received_file_checksum(), Some(vec![0xCC; 16].as_slice()),);
+        assert_eq!(
+            d.received_file_checksum(),
+            Some(expected_checksum.as_slice()),
+        );
     }
 
     /// S8j download-side pin: a logical literal split by the server
@@ -9518,9 +9962,13 @@ mod tests {
             run_length: 1,
         });
 
+        // MRSYNC01 cond. 4: trailer = md5 of BLK1 + logical_literal + BLK2.
+        let mut expected_recon = b"BLK1".to_vec();
+        expected_recon.extend_from_slice(&logical_literal);
+        expected_recon.extend_from_slice(b"BLK2");
         let report = DeltaStreamReport {
             ops: wire_ops.clone(),
-            file_checksum: vec![0xDD; A2_3_FILE_CHECKSUM_LEN],
+            file_checksum: FileChecksumKind::Md5.digest(&expected_recon),
         };
         let delta_bytes = encode_delta_stream(&report);
 
@@ -9537,11 +9985,13 @@ mod tests {
             preserve_devices: false,
             preserve_specials: false,
         };
-        let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
-            &opts,
-            &mut FileListCodecState::new(),
-        );
+        // The file list announces the real size, as a sender does: the
+        // receive pump refuses output past it.
+        let entry = FileListEntry {
+            size: expected_recon.len() as i64,
+            ..sample_file_list_entry("target.bin")
+        };
+        let entry_bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
         let term_bytes = encode_file_list_terminator(&opts, 0);
 
         let mut inbound = canonical_server_preamble_bytes();
@@ -9599,7 +10049,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn driver_download_delta_treats_ndx_done_as_noop_and_finishes() {
+    async fn driver_download_delta_rejects_ndx_done_in_place_of_the_header() {
         let opts = FileListDecodeOptions {
             protocol: 31,
             xfer_flags_as_varint: true,
@@ -9643,31 +10093,36 @@ mod tests {
         let mut d = make_driver(transport);
         let mut sink = CollectingSink::default();
 
-        d.drive_download_through_delta(
-            RemoteCommandSpec::capture_download("/remote/target.bin"),
-            &destination_data,
-            &adapter,
-            &mut sink,
-        )
-        .await
-        .expect("download no-op delta succeeds");
-
-        assert_eq!(d.reconstructed(), Some(destination_data.as_slice()));
-        assert!(
-            d.received_file_checksum().is_none(),
-            "NDX_DONE no-op carries no file checksum trailer"
-        );
-        assert_eq!(d.phase(), AerorsyncSessionPhase::DeltaReceived);
-
-        d.finish_session(&mut sink)
+        let err = d
+            .drive_download_through_delta(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &destination_data,
+                &adapter,
+                &mut sink,
+            )
             .await
-            .expect("summary tail after no-op delta is preserved");
-        assert_eq!(d.phase(), AerorsyncSessionPhase::Complete);
-        assert!(d.received_summary().is_some());
+            .expect_err("a download answered without the file header must fail");
+
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError);
+        assert!(err.detail.contains("NDX_DONE before the header"), "{err:?}");
+        assert!(
+            d.reconstructed().is_none(),
+            "the local baseline must never be passed off as the remote file"
+        );
+        assert!(!d.committed());
+        assert_eq!(
+            crate::aerorsync::fallback_policy::classify_fallback(&err, d.committed()),
+            crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback,
+            "a refusal before any byte is committed leaves the classic path open"
+        );
     }
 
+    /// The stock sender that cannot open the requested file writes
+    /// nothing on the data stream: it sends `MSG_NO_SEND` and waits
+    /// (`sender.c::send_files`). The driver must fail on that message
+    /// instead of blocking on a header that never comes.
     #[tokio::test]
-    async fn driver_download_delta_treats_clean_eof_as_noop_and_finishes() {
+    async fn driver_download_fails_on_msg_no_send_instead_of_waiting() {
         let opts = FileListDecodeOptions {
             protocol: 31,
             xfer_flags_as_varint: true,
@@ -9691,6 +10146,7 @@ mod tests {
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
+        inbound.extend_from_slice(&mux_frame(MuxTag::NoSend, &1u32.to_le_bytes()));
 
         let transport = mock_transport_with_raw_inbound(inbound);
         let adapter = MockSigAdapter::with_fixed_signatures(
@@ -9704,65 +10160,37 @@ mod tests {
         let mut d = make_driver(transport);
         let mut sink = CollectingSink::default();
 
-        d.drive_download_through_delta(
-            RemoteCommandSpec::capture_download("/remote/target.bin"),
-            &destination_data,
-            &adapter,
-            &mut sink,
-        )
-        .await
-        .expect("clean EOF after signatures is a no-op download");
-
-        assert_eq!(d.reconstructed(), Some(destination_data.as_slice()));
-        assert!(d.received_file_checksum().is_none());
-
-        d.finish_session(&mut sink)
+        let err = d
+            .drive_download_through_delta(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &destination_data,
+                &adapter,
+                &mut sink,
+            )
             .await
-            .expect("clean EOF no-op has no summary tail to drain");
-        assert_eq!(d.phase(), AerorsyncSessionPhase::Complete);
-        assert!(d.received_summary().is_none());
-        assert!(d.session_stats().bytes_sent > 0);
+            .expect_err("MSG_NO_SEND must fail the download");
+
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError);
+        assert!(
+            err.detail.contains("MSG_NO_SEND for file index 1"),
+            "{err:?}"
+        );
+        assert!(d.reconstructed().is_none());
+        assert!(!d.committed());
+        assert_eq!(
+            crate::aerorsync::fallback_policy::classify_fallback(&err, d.committed()),
+            crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback,
+            "a refusal before any byte is committed leaves the classic path open"
+        );
     }
 
-    /// Y-RSC.2 acceptance: the clean-EOF no-op classification must be
-    /// invariant under a full rewording of the transport error text.
-    /// Identical fixture to
-    /// `driver_download_delta_treats_clean_eof_as_noop_and_finishes`, but
-    /// the mock's exhaustion detail shares no substring with the
-    /// historical magic strings ("remote closed (exit 0)" / "simulated
-    /// remote close"). Only the structured `TransportErrorClass::CleanEof`
-    /// marker can classify it; the pre-Y-RSC.2 substring matcher would
-    /// have surfaced a hard transport error here.
+    /// A sender that names the file but leaves `ITEM_TRANSFER` clear is
+    /// reporting on it, not sending it (`sender.c::send_files`). On a
+    /// single-file download that is a refusal: nothing may be installed.
     #[tokio::test]
-    async fn driver_download_clean_eof_noop_is_invariant_to_transport_rewording() {
-        let opts = FileListDecodeOptions {
-            protocol: 31,
-            xfer_flags_as_varint: true,
-            always_checksum: true,
-            csum_len: 16,
-            preserve_uid: true,
-            preserve_gid: true,
-            preserve_acls: false,
-            preserve_xattrs: false,
-            preserve_links: true,
-            preserve_devices: false,
-            preserve_specials: false,
-        };
-        let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
-            &opts,
-            &mut FileListCodecState::new(),
-        );
-        let term_bytes = encode_file_list_terminator(&opts, 0);
-
-        let mut inbound = canonical_server_preamble_bytes();
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
-
-        let cfg = MockTransportConfig::healthy_upload()
-            .with_raw_inbound(inbound)
-            .with_raw_exhausted_detail("peer finished and went away: wording rotated for Y-RSC.2");
-        let transport = MockRemoteShellTransport::new(cfg);
+    async fn driver_download_delta_rejects_an_answer_without_item_transfer() {
+        let inbound = download_inbound_answered_without_item_transfer();
+        let transport = mock_transport_with_raw_inbound(inbound);
         let adapter = MockSigAdapter::with_fixed_signatures(
             4,
             vec![
@@ -9774,23 +10202,32 @@ mod tests {
         let mut d = make_driver(transport);
         let mut sink = CollectingSink::default();
 
-        d.drive_download_through_delta(
-            RemoteCommandSpec::capture_download("/remote/target.bin"),
-            &destination_data,
-            &adapter,
-            &mut sink,
-        )
-        .await
-        .expect("reworded clean EOF must still be a no-op download");
-
-        assert_eq!(d.reconstructed(), Some(destination_data.as_slice()));
-        assert!(d.received_file_checksum().is_none());
-
-        d.finish_session(&mut sink)
+        let err = d
+            .drive_download_through_delta(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &destination_data,
+                &adapter,
+                &mut sink,
+            )
             .await
-            .expect("reworded clean EOF no-op has no summary tail to drain");
-        assert_eq!(d.phase(), AerorsyncSessionPhase::Complete);
-        assert!(d.received_summary().is_none());
+            .expect_err("an answer without ITEM_TRANSFER must fail the download");
+
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError);
+        assert!(
+            err.detail
+                .contains("index 1 answered without ITEM_TRANSFER, iflags 0x0000"),
+            "{err:?}"
+        );
+        assert!(
+            d.reconstructed().is_none(),
+            "the local baseline must never be passed off as the remote file"
+        );
+        assert!(!d.committed());
+        assert_eq!(
+            crate::aerorsync::fallback_policy::classify_fallback(&err, d.committed()),
+            crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback,
+            "a refusal before any byte is committed leaves the classic path open"
+        );
     }
 
     #[tokio::test]
@@ -9831,9 +10268,10 @@ mod tests {
             start_token_index: 0,
             run_length: 1,
         }];
+        // MRSYNC01 cond. 4: trailer = md5 of the 4-byte reconstruction.
         let report = DeltaStreamReport {
             ops: wire_ops,
-            file_checksum: vec![0u8; A2_3_FILE_CHECKSUM_LEN],
+            file_checksum: FileChecksumKind::Md5.digest(b"BLK0"),
         };
         let delta_bytes = encode_delta_stream(&report);
 
@@ -9972,9 +10410,11 @@ mod tests {
             start_token_index: 0,
             run_length: 1,
         }];
+        // MRSYNC01 cond. 4: trailer = md5 of the 4-byte reconstruction.
+        let expected_checksum = FileChecksumKind::Md5.digest(b"BLK0");
         let report = DeltaStreamReport {
             ops: wire_ops,
-            file_checksum: vec![0xEE; A2_3_FILE_CHECKSUM_LEN],
+            file_checksum: expected_checksum.clone(),
         };
         let delta_bytes = encode_delta_stream(&report);
         let half = delta_bytes.len() / 2;
@@ -10023,7 +10463,852 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, AerorsyncErrorKind::UnsupportedVersion);
         assert!(d.reconstructed().is_some());
-        assert_eq!(d.received_file_checksum(), Some(vec![0xEE; 16].as_slice()),);
+        assert_eq!(
+            d.received_file_checksum(),
+            Some(expected_checksum.as_slice()),
+        );
+    }
+
+    // ---- MRSYNC01 D-DL-QUAD: fused decode→decompress→apply pins ---------
+
+    /// Shared fixture for the incremental-receive split sweeps: a
+    /// two-block baseline (`BLK1`/`BLK2`), one CopyRun, a zstd literal
+    /// run of two DEFLATED_DATA records (coalescing coverage), a second
+    /// CopyRun, and the real md5 trailer the pump now verifies.
+    /// Returns `(head_inbound, delta_bytes, expected_recon, expected_md5)`
+    /// where `head_inbound` is everything before the delta frames.
+    fn delta_split_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        delta_fixture_ending_with(b"BLK2")
+    }
+
+    /// [`delta_split_fixture`] whose second CopyRun copies `tail`, the
+    /// baseline's second block: shorter than 4 bytes, it is the partial
+    /// last block of a baseline that is not a whole number of blocks.
+    fn delta_fixture_ending_with(tail: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        use crate::aerorsync::real_wire::{compress_zstd_literal_stream, encode_delta_stream};
+
+        let lit_a: Vec<u8> = (0..120u32)
+            .map(|i| ((i.wrapping_mul(2654435761).wrapping_add(0x1234_5678)) & 0xFF) as u8)
+            .collect();
+        let lit_b: Vec<u8> = (0..80u32)
+            .map(|i| ((i.wrapping_mul(2246822519).wrapping_add(0x9E37_79B9)) & 0xFF) as u8)
+            .collect();
+        let blobs = compress_zstd_literal_stream(&[lit_a.as_slice(), lit_b.as_slice()])
+            .expect("zstd compress literal");
+        assert_eq!(blobs.len(), 2);
+
+        let mut expected_recon = b"BLK1".to_vec();
+        expected_recon.extend_from_slice(&lit_a);
+        expected_recon.extend_from_slice(&lit_b);
+        expected_recon.extend_from_slice(tail);
+        let expected_md5 = FileChecksumKind::Md5.digest(&expected_recon);
+
+        let report = DeltaStreamReport {
+            ops: vec![
+                DeltaOp::CopyRun {
+                    start_token_index: 0,
+                    run_length: 1,
+                },
+                DeltaOp::Literal {
+                    compressed_payload: blobs[0].clone(),
+                },
+                DeltaOp::Literal {
+                    compressed_payload: blobs[1].clone(),
+                },
+                DeltaOp::CopyRun {
+                    start_token_index: 1,
+                    run_length: 1,
+                },
+            ],
+            file_checksum: expected_md5.clone(),
+        };
+        let delta_bytes = encode_delta_stream(&report);
+
+        let opts = FileListDecodeOptions {
+            protocol: 31,
+            xfer_flags_as_varint: true,
+            always_checksum: true,
+            csum_len: 16,
+            preserve_uid: true,
+            preserve_gid: true,
+            preserve_acls: false,
+            preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+        };
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
+        let term_bytes = encode_file_list_terminator(&opts, 0);
+
+        let mut head = canonical_server_preamble_bytes();
+        head.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
+        head.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
+        head.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+        (head, delta_bytes, expected_recon, expected_md5)
+    }
+
+    /// Drive one download whose delta stream arrives as `delta_frames`
+    /// (each element becomes one MSG_DATA payload) and return the
+    /// reconstructed bytes plus the recorded checksum.
+    async fn drive_delta_with_frames(
+        head: &[u8],
+        delta_frames: &[Vec<u8>],
+    ) -> (Vec<u8>, Option<Vec<u8>>) {
+        let mut inbound = head.to_vec();
+        for frame in delta_frames {
+            // k=0 / k=len degenerate to a single frame: empty MSG_DATA
+            // payloads carry no information and are skipped.
+            if frame.is_empty() {
+                continue;
+            }
+            inbound.extend_from_slice(&mux_frame(MuxTag::Data, frame));
+        }
+        let transport = mock_transport_with_raw_inbound(inbound);
+        // Two 4-byte blocks: index 0 = "BLK1", index 1 = "BLK2".
+        let adapter = MockSigAdapter::with_fixed_signatures(
+            4,
+            vec![
+                make_engine_sig(0, 0xA0, 0x01, 4),
+                make_engine_sig(1, 0xA1, 0x02, 4),
+            ],
+        );
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+        let err = d
+            .drive_download(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                b"BLK1BLK2",
+                &adapter,
+                &mut sink,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, AerorsyncErrorKind::UnsupportedVersion);
+        (
+            d.reconstructed().map(<[u8]>::to_vec).unwrap_or_default(),
+            d.received_file_checksum().map(<[u8]>::to_vec),
+        )
+    }
+
+    /// Condition 6 (driver level): the fused pump must reconstruct the
+    /// identical file and record the identical trailer no matter where
+    /// the delta stream is cut into MSG_DATA frames.
+    #[tokio::test]
+    async fn driver_download_delta_every_split_point_reconstructs_identically() {
+        let (head, delta_bytes, expected_recon, expected_md5) = delta_split_fixture();
+        for k in 0..=delta_bytes.len() {
+            let frames = vec![delta_bytes[..k].to_vec(), delta_bytes[k..].to_vec()];
+            let (recon, csum) = drive_delta_with_frames(&head, &frames).await;
+            assert_eq!(
+                recon, expected_recon,
+                "reconstruction diverged at split {k}"
+            );
+            assert_eq!(
+                csum.as_deref(),
+                Some(expected_md5.as_slice()),
+                "trailer diverged at split {k}"
+            );
+        }
+    }
+
+    /// Condition 6 (driver level): 200 deterministic multi-way splits.
+    #[tokio::test]
+    async fn driver_download_delta_seeded_splits_reconstruct_identically() {
+        let (head, delta_bytes, expected_recon, expected_md5) = delta_split_fixture();
+        let mut rng = 0x243F_6A88_85A3_08D3u64;
+        let mut next = move || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        for case in 0..200u32 {
+            let n_cuts = 1 + (next() % 4) as usize;
+            let mut cuts = vec![0usize, delta_bytes.len()];
+            for _ in 0..n_cuts {
+                cuts.push((next() as usize) % (delta_bytes.len() + 1));
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            let frames: Vec<Vec<u8>> = cuts
+                .windows(2)
+                .map(|w| delta_bytes[w[0]..w[1]].to_vec())
+                .collect();
+            let (recon, csum) = drive_delta_with_frames(&head, &frames).await;
+            assert_eq!(
+                recon, expected_recon,
+                "reconstruction diverged in case {case}"
+            );
+            assert_eq!(
+                csum.as_deref(),
+                Some(expected_md5.as_slice()),
+                "trailer diverged in case {case}"
+            );
+        }
+    }
+
+    /// Condition 9 pin: `session_stats.copy_blocks`/`matched_bytes`
+    /// keep the exact values the retired loop published (two
+    /// `CopyRun`s of length 1 over 4-byte blocks), and `literal_bytes`
+    /// counts the 200 literal bytes as plaintext, as rsync's
+    /// `literal_data` does (`receiver.c:327`), not their zstd size.
+    #[tokio::test]
+    async fn driver_download_delta_stats_match_retired_loop_values() {
+        let (head, delta_bytes, _, _) = delta_split_fixture();
+        let mut inbound = head;
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes));
+        let transport = mock_transport_with_raw_inbound(inbound);
+        let adapter = MockSigAdapter::with_fixed_signatures(
+            4,
+            vec![
+                make_engine_sig(0, 0xA0, 0x01, 4),
+                make_engine_sig(1, 0xA1, 0x02, 4),
+            ],
+        );
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+        let err = d
+            .drive_download(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                b"BLK1BLK2",
+                &adapter,
+                &mut sink,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, AerorsyncErrorKind::UnsupportedVersion);
+        assert_eq!(d.session_stats().copy_blocks, 2);
+        assert_eq!(d.session_stats().matched_bytes, 2 * 4);
+        assert_eq!(d.session_stats().literal_bytes, 120 + 80);
+    }
+
+    /// A matched partial last block counts its own length, as rsync's
+    /// `matched_data` does (`receiver.c:340-344`, `match.c:121`): over
+    /// the baseline `BLK1BL` (4-byte blocks) the two CopyRuns reuse
+    /// 4 + 2 bytes, not two whole blocks.
+    #[tokio::test]
+    async fn driver_download_delta_counts_a_partial_last_block_at_its_length() {
+        let (head, delta_bytes, expected_recon, _) = delta_fixture_ending_with(b"BL");
+        let mut inbound = head;
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes));
+        let transport = mock_transport_with_raw_inbound(inbound);
+        let adapter = MockSigAdapter::with_fixed_signatures(
+            4,
+            vec![
+                make_engine_sig(0, 0xA0, 0x01, 4),
+                make_engine_sig(1, 0xA1, 0x02, 2),
+            ],
+        );
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+        let _ = d
+            .drive_download(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                b"BLK1BL",
+                &adapter,
+                &mut sink,
+            )
+            .await;
+        assert_eq!(d.reconstructed.as_deref(), Some(expected_recon.as_slice()));
+        let stats = d.session_stats();
+        assert_eq!(stats.copy_blocks, 2);
+        assert_eq!(stats.matched_bytes, 4 + 2);
+        assert_eq!(stats.literal_bytes, 120 + 80);
+        assert_eq!(
+            stats.matched_bytes + stats.literal_bytes,
+            expected_recon.len() as u64
+        );
+    }
+
+    /// Drive one download over `head` + `delta_frames` and return the
+    /// driver error together with the driver, for the failure pins.
+    async fn drive_delta_expecting_error(
+        head: &[u8],
+        delta_frames: &[Vec<u8>],
+    ) -> (AerorsyncError, AerorsyncDriver<MockRemoteShellTransport>) {
+        drive_delta_expecting_error_with_tail(head, delta_frames, &[]).await
+    }
+
+    /// [`drive_delta_expecting_error`] with `tail` (raw mux bytes, for
+    /// example a sentinel `MSG_ERROR` frame) appended after the delta
+    /// frames.
+    async fn drive_delta_expecting_error_with_tail(
+        head: &[u8],
+        delta_frames: &[Vec<u8>],
+        tail: &[u8],
+    ) -> (AerorsyncError, AerorsyncDriver<MockRemoteShellTransport>) {
+        let mut inbound = head.to_vec();
+        for frame in delta_frames {
+            inbound.extend_from_slice(&mux_frame(MuxTag::Data, frame));
+        }
+        inbound.extend_from_slice(tail);
+        let transport = mock_transport_with_raw_inbound(inbound);
+        let adapter = MockSigAdapter::with_fixed_signatures(
+            4,
+            vec![
+                make_engine_sig(0, 0xA0, 0x01, 4),
+                make_engine_sig(1, 0xA1, 0x02, 4),
+            ],
+        );
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+        let err = d
+            .drive_download(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                b"BLK1BLK2",
+                &adapter,
+                &mut sink,
+            )
+            .await
+            .unwrap_err();
+        (err, d)
+    }
+
+    /// Condition 4 pin (driver level): the driver itself must refuse a
+    /// reconstruction whose digest differs from the sender trailer, with
+    /// a typed `RemoteError` naming the mismatch, and must not publish
+    /// the reconstruction. Before D-DL-QUAD the driver only recorded the
+    /// trailer and left the comparison to AeroFTP's transport layer, so
+    /// this run reached the later `UnsupportedVersion` stub error.
+    #[tokio::test]
+    async fn driver_download_delta_refuses_a_wrong_trailer_itself() {
+        let (head, mut delta_bytes, _, _) = delta_split_fixture();
+        // The md5 trailer is the last 16 bytes of the delta stream.
+        let last = delta_bytes.len() - 1;
+        delta_bytes[last] ^= 0xFF;
+        let (err, d) = drive_delta_expecting_error(&head, &[delta_bytes]).await;
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError, "{err:?}");
+        assert!(
+            err.detail.contains("checksum mismatch") && err.detail.contains("target.bin"),
+            "detail must name the mismatch and the file: {}",
+            err.detail
+        );
+        assert!(
+            d.reconstructed().is_none(),
+            "an unverified reconstruction must not be published"
+        );
+    }
+
+    /// Condition 5 pin (driver level): a malformed delta token fails
+    /// the transfer as soon as it is decoded, with a typed malformed
+    /// error. Before D-DL-QUAD the decoder reported it as "truncated",
+    /// so the driver kept pulling frames and surfaced an unrelated
+    /// error instead. The frame after the malformed one is a sentinel
+    /// `MSG_ERROR`: a driver that reads one more frame fails on the
+    /// sentinel, so the pin proves that no further frame was pulled.
+    #[tokio::test]
+    async fn driver_download_delta_malformed_token_fails_as_malformed() {
+        let (head, _, _, _) = delta_split_fixture();
+        // CopyRun{0,1} (TOKEN_REL, rel 0), then 0x01: no token class.
+        let first = vec![0x80u8, 0x01];
+        let sentinel = mux_frame(
+            MuxTag::Error,
+            b"SENTINEL: the driver read past the malformed token",
+        );
+        let (err, _) = drive_delta_expecting_error_with_tail(&head, &[first], &sentinel).await;
+        assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame, "{err:?}");
+        assert!(
+            err.detail.contains("malformed") && !err.detail.contains("SENTINEL"),
+            "the error must name the malformed token, before the next frame: {}",
+            err.detail
+        );
+    }
+
+    /// One download over `inbound` that ends in a clean EOF, through
+    /// the bulk (`streaming == false`) or the streaming entry point.
+    /// Returns the driver result, the bulk reconstruction and the bytes
+    /// the streaming writer received. The baseline stands for a stale
+    /// local copy: installing it would pass for a successful update.
+    /// The size guard of the transport layer is exercised separately,
+    /// with a same-length file, in `delta_transport_impl`.
+    async fn drive_download_to_clean_eof(
+        inbound: Vec<u8>,
+        streaming: bool,
+    ) -> (Result<(), AerorsyncError>, Option<Vec<u8>>, Vec<u8>) {
+        use crate::aerorsync::engine_adapter::MemoryBaseline;
+
+        let transport = mock_transport_with_raw_inbound(inbound);
+        let adapter = MockSigAdapter::with_fixed_signatures(
+            4,
+            vec![
+                make_engine_sig(0, 0xA0, 0x01, 4),
+                make_engine_sig(1, 0xA1, 0x02, 4),
+            ],
+        );
+        let baseline_bytes = b"OLD1OLD2".to_vec();
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+        if streaming {
+            let mut baseline = MemoryBaseline::new(baseline_bytes);
+            let (mut writer, captured) = MockAsyncWriter::new();
+            let result = d
+                .drive_download_through_delta_streaming(
+                    RemoteCommandSpec::capture_download("/remote/target.bin"),
+                    &mut baseline,
+                    &mut writer,
+                    &adapter,
+                    &mut sink,
+                )
+                .await;
+            let written = captured.lock().expect("captured lock").clone();
+            (result, None, written)
+        } else {
+            let result = d
+                .drive_download_through_delta(
+                    RemoteCommandSpec::capture_download("/remote/target.bin"),
+                    &baseline_bytes,
+                    &adapter,
+                    &mut sink,
+                )
+                .await;
+            (result, d.reconstructed().map(<[u8]>::to_vec), Vec::new())
+        }
+    }
+
+    /// Check one download that ended in a clean EOF before the sender
+    /// finished the file, including before its first byte. The close must
+    /// fail as a truncation: no reconstruction published, nothing written,
+    /// no clean-EOF class left on the error, and the pre-commit verdict
+    /// of the classic SFTP fallback. Every violated expectation is
+    /// returned instead of panicking, so a test that sweeps several cases
+    /// reports all of them in one run (Codex L2 3528: on the base the
+    /// bulk and the streaming path fail independently).
+    fn eof_truncation_violations(
+        result: Result<(), AerorsyncError>,
+        reconstructed: Option<Vec<u8>>,
+        written: Vec<u8>,
+        case: &str,
+    ) -> Vec<String> {
+        use crate::aerorsync::fallback_policy::{classify_fallback, FallbackVerdict};
+
+        let mut violations = Vec::new();
+        match result {
+            Ok(()) => violations.push(format!(
+                "{case}: a truncated download must fail, not install the baseline"
+            )),
+            Err(err) => {
+                if err.kind != AerorsyncErrorKind::TransportFailure {
+                    violations.push(format!("{case}: expected TransportFailure: {err:?}"));
+                }
+                if err.is_clean_transport_eof() {
+                    violations.push(format!(
+                        "{case}: the truncation must not keep the clean-EOF class: {err:?}"
+                    ));
+                }
+                // Download never commits before the delta lands, so the
+                // verdict is the classic SFTP fallback, never a hard error.
+                let verdict = classify_fallback(&err, false);
+                if verdict != FallbackVerdict::AttemptClassicSftpFallback {
+                    violations.push(format!(
+                        "{case}: expected the classic SFTP fallback, got {verdict:?}: {err:?}"
+                    ));
+                }
+            }
+        }
+        if reconstructed.is_some() {
+            violations.push(format!("{case}: no reconstruction may be published"));
+        }
+        if !written.is_empty() {
+            violations.push(format!(
+                "{case}: nothing may reach the writer ({} bytes)",
+                written.len()
+            ));
+        }
+        violations
+    }
+
+    /// Owner decision 2026-11-30, after Codex L2 3526: a clean EOF before
+    /// any byte of the requested file is no longer the identical-baseline
+    /// no-op. A clean exit status does not prove the local copy is
+    /// current (libssh2 reports 0 also when no exit-status message
+    /// arrived), and no other answer does on these paths: `NDX_DONE` and
+    /// a skip notice are refused too. The close fails pre-commit on
+    /// both paths, so the transport falls back to classic SFTP. Before
+    /// the decision both paths installed the baseline as the result.
+    #[tokio::test]
+    async fn driver_download_clean_eof_before_the_file_falls_back() {
+        let (head, _, _, _) = delta_split_fixture();
+        let prefix_frame = mux_frame(MuxTag::Data, &download_sender_prefix());
+        assert!(head.ends_with(&prefix_frame));
+        let inbound = head[..head.len() - prefix_frame.len()].to_vec();
+        let mut violations = Vec::new();
+        for streaming in [false, true] {
+            let (result, reconstructed, written) =
+                drive_download_to_clean_eof(inbound.clone(), streaming).await;
+            violations.extend(eof_truncation_violations(
+                result,
+                reconstructed,
+                written,
+                &format!("no byte of the file, streaming={streaming}"),
+            ));
+        }
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    /// Codex L2 review 3524, finding 2: the sender wrote the complete
+    /// file header (ndx, iflags, sum_head) announcing a transfer, then
+    /// the channel closed cleanly before the first token. Before the
+    /// fix both receive paths treated that close as the
+    /// identical-baseline no-op and installed the old baseline as a
+    /// successful update.
+    #[tokio::test]
+    async fn driver_download_clean_eof_after_the_file_header_is_a_truncation() {
+        let (head, _, _, _) = delta_split_fixture();
+        let mut violations = Vec::new();
+        for streaming in [false, true] {
+            let (result, reconstructed, written) =
+                drive_download_to_clean_eof(head.clone(), streaming).await;
+            violations.extend(eof_truncation_violations(
+                result,
+                reconstructed,
+                written,
+                &format!("header complete, streaming={streaming}"),
+            ));
+        }
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    /// Codex L2 review 3524, finding 2, partial header: one byte of the
+    /// file header arrived, then the channel closed cleanly. The sender
+    /// started this file, so the close is a truncation on both paths.
+    #[tokio::test]
+    async fn driver_download_clean_eof_inside_the_file_header_is_a_truncation() {
+        let (head, _, _, _) = delta_split_fixture();
+        let prefix = download_sender_prefix();
+        let prefix_frame = mux_frame(MuxTag::Data, &prefix);
+        assert!(head.ends_with(&prefix_frame));
+        let mut inbound = head[..head.len() - prefix_frame.len()].to_vec();
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &prefix[..1]));
+        let mut violations = Vec::new();
+        for streaming in [false, true] {
+            let (result, reconstructed, written) =
+                drive_download_to_clean_eof(inbound.clone(), streaming).await;
+            violations.extend(eof_truncation_violations(
+                result,
+                reconstructed,
+                written,
+                &format!("one header byte, streaming={streaming}"),
+            ));
+        }
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    /// Codex L2 re-review 3526, finding 2: the channel closes while the
+    /// mux reader holds a PHYSICALLY incomplete frame of the file header
+    /// (a partial mux header, or a header whose payload never fully
+    /// arrived). No MSG_DATA frame was delivered, so the driver's byte
+    /// counter has not moved; the close must still fail as a truncation
+    /// on both paths.
+    #[tokio::test]
+    async fn driver_download_clean_eof_inside_a_mux_frame_is_a_truncation() {
+        let (head, _, _, _) = delta_split_fixture();
+        let prefix_frame = mux_frame(MuxTag::Data, &download_sender_prefix());
+        assert!(head.ends_with(&prefix_frame));
+        let before_prefix = head.len() - prefix_frame.len();
+        // 2 = inside the 4-byte mux header; 5 = header plus one byte of
+        // a payload that announces more.
+        let mut violations = Vec::new();
+        for cut in [2usize, 5] {
+            let inbound = head[..before_prefix + cut].to_vec();
+            for streaming in [false, true] {
+                let (result, reconstructed, written) =
+                    drive_download_to_clean_eof(inbound.clone(), streaming).await;
+                violations.extend(eof_truncation_violations(
+                    result,
+                    reconstructed,
+                    written,
+                    &format!("mux frame cut at {cut}, streaming={streaming}"),
+                ));
+            }
+        }
+        assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    /// Codex L2 review 3524, finding 4: when the peers settle on `none`,
+    /// the stock sender writes literals and matches with the raw
+    /// `simple_send_token` grammar (int32 LE tokens: positive = literal
+    /// length, negative = `-(block + 1)`, zero = end), which the
+    /// download receiver must decode as such, on both entry points.
+    #[tokio::test]
+    async fn driver_download_decodes_the_raw_grammar_when_none_wins() {
+        use crate::aerorsync::engine_adapter::MemoryBaseline;
+
+        let opts = FileListDecodeOptions {
+            protocol: 31,
+            xfer_flags_as_varint: true,
+            always_checksum: true,
+            csum_len: 16,
+            preserve_uid: true,
+            preserve_gid: true,
+            preserve_acls: false,
+            preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+        };
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
+        let term_bytes = encode_file_list_terminator(&opts, 0);
+        let mut inbound = encode_server_preamble(&ServerPreamble {
+            protocol_version: 31,
+            compat_flags: 0x87,
+            checksum_algos: "md5".to_string(),
+            compression_algos: "none".to_string(),
+            checksum_seed: 0xDEAD_BEEF,
+            consumed: 0,
+        });
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+
+        let literal = b"NEW-LITERAL-BYTES";
+        let mut expected = b"BLK1".to_vec();
+        expected.extend_from_slice(literal);
+        expected.extend_from_slice(b"BLK2");
+        let mut delta = Vec::new();
+        delta.extend_from_slice(&(-1i32).to_le_bytes());
+        delta.extend_from_slice(&(literal.len() as i32).to_le_bytes());
+        delta.extend_from_slice(literal);
+        delta.extend_from_slice(&(-2i32).to_le_bytes());
+        delta.extend_from_slice(&0i32.to_le_bytes());
+        delta.extend_from_slice(&FileChecksumKind::Md5.digest(&expected));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta));
+
+        let adapter = MockSigAdapter::with_fixed_signatures(
+            4,
+            vec![
+                make_engine_sig(0, 0xA0, 0x01, 4),
+                make_engine_sig(1, 0xA1, 0x02, 4),
+            ],
+        );
+
+        let mut d = make_driver(mock_transport_with_raw_inbound(inbound.clone()));
+        let mut sink = CollectingSink::default();
+        d.drive_download_through_delta(
+            RemoteCommandSpec::capture_download("/remote/target.bin"),
+            b"BLK1BLK2",
+            &adapter,
+            &mut sink,
+        )
+        .await
+        .expect("bulk raw-grammar download");
+        assert_eq!(d.negotiated_compression_algo(), Some("none"));
+        assert_eq!(d.reconstructed(), Some(expected.as_slice()));
+
+        let mut d = make_driver(mock_transport_with_raw_inbound(inbound));
+        let mut sink = CollectingSink::default();
+        let mut baseline = MemoryBaseline::new(b"BLK1BLK2".to_vec());
+        let (mut writer, captured) = MockAsyncWriter::new();
+        d.drive_download_through_delta_streaming(
+            RemoteCommandSpec::capture_download("/remote/target.bin"),
+            &mut baseline,
+            &mut writer,
+            &adapter,
+            &mut sink,
+        )
+        .await
+        .expect("streaming raw-grammar download");
+        assert_eq!(*captured.lock().expect("captured lock"), expected);
+    }
+
+    /// Drain every engine op [`DeltaReceiveDecoder`] can produce now.
+    fn drain_receive_decoder(dec: &mut DeltaReceiveDecoder) -> Vec<EngineDeltaOp> {
+        let mut out = Vec::new();
+        while let Some(op) = dec.next_engine_op().expect("receive decoder step") {
+            out.push(op);
+        }
+        out
+    }
+
+    /// Merge adjacent literals: the receive decoder splits a run into
+    /// bounded pieces, the batch helper emits one literal per run, and
+    /// both write the same bytes.
+    fn coalesce_engine_literals(ops: Vec<EngineDeltaOp>) -> Vec<EngineDeltaOp> {
+        let mut out: Vec<EngineDeltaOp> = Vec::new();
+        for op in ops {
+            if let EngineDeltaOp::Literal(bytes) = &op {
+                if bytes.is_empty() {
+                    continue;
+                }
+                if let Some(EngineDeltaOp::Literal(acc)) = out.last_mut() {
+                    acc.extend_from_slice(bytes);
+                    continue;
+                }
+            }
+            out.push(op);
+        }
+        out
+    }
+
+    /// Wire ops for two literal runs in the shape both senders produce:
+    /// each run is ONE compressed payload (one sync flush at the run
+    /// end for deflate, `token.c:433-434`), cut into consecutive
+    /// `Literal` records at arbitrary byte offsets.
+    fn receive_decoder_wire_ops(run1: &[u8], run2: &[u8]) -> Vec<DeltaOp> {
+        let lit = |bytes: &[u8]| DeltaOp::Literal {
+            compressed_payload: bytes.to_vec(),
+        };
+        let cut1 = run1.len() / 3;
+        let cut2 = 2 * run1.len() / 3;
+        vec![
+            DeltaOp::CopyRun {
+                start_token_index: 0,
+                run_length: 1,
+            },
+            lit(&run1[..cut1]),
+            lit(&run1[cut1..cut2]),
+            lit(&run1[cut2..]),
+            DeltaOp::CopyRun {
+                start_token_index: 1,
+                run_length: 2,
+            },
+            lit(run2),
+        ]
+    }
+
+    /// Codec equivalence pin: [`DeltaReceiveDecoder`] stepped op by op
+    /// must write the same bytes, in the same order, as the batch
+    /// helper `delta_wire_to_engine_ops`, for zstd, deflate and raw
+    /// literals, including a run split across records and a trailing
+    /// run closed by `finish()`.
+    #[test]
+    fn delta_receive_decoder_matches_batch_helper_across_compressions() {
+        use crate::aerorsync::real_wire::{
+            compress_deflate_literal_stream, compress_zstd_literal_stream,
+        };
+
+        let mut run1 = vec![0x11u8; 300];
+        run1.extend((0..150u32).map(|i| (i % 251) as u8));
+        let run2 = vec![0x22u8; 64];
+        let plaintexts: [&[u8]; 2] = [run1.as_slice(), run2.as_slice()];
+
+        let codecs = [
+            (
+                LiteralCompression::Zstd,
+                compress_zstd_literal_stream(&plaintexts).expect("zstd fixture"),
+            ),
+            (
+                LiteralCompression::Deflate,
+                compress_deflate_literal_stream(&plaintexts).expect("deflate fixture"),
+            ),
+            (
+                LiteralCompression::None,
+                plaintexts.iter().map(|p| p.to_vec()).collect::<Vec<_>>(),
+            ),
+        ];
+
+        for (compression, payloads) in codecs {
+            assert_eq!(payloads.len(), 2, "{compression:?} fixture");
+            let wire_ops = receive_decoder_wire_ops(&payloads[0], &payloads[1]);
+
+            let d = make_driver(mock_transport());
+            let batch = d
+                .delta_wire_to_engine_ops(&wire_ops, &compression)
+                .expect("batch conversion");
+
+            let mut dec = DeltaReceiveDecoder::new(compression.clone());
+            let mut fused = Vec::new();
+            for op in &wire_ops {
+                dec.push(op.clone()).expect("fused push");
+                fused.extend(drain_receive_decoder(&mut dec));
+            }
+            dec.finish();
+            fused.extend(drain_receive_decoder(&mut dec));
+
+            assert_eq!(
+                coalesce_engine_literals(fused),
+                coalesce_engine_literals(batch),
+                "fused ops diverged from batch for {compression:?}"
+            );
+        }
+
+        // Unsupported compressor names fail in both paths; the fused
+        // decoder fails on the first literal, before applying any byte.
+        let unsupported = LiteralCompression::Unsupported("lz4".to_string());
+        let wire_ops = vec![DeltaOp::Literal {
+            compressed_payload: vec![0x01],
+        }];
+        let d = make_driver(mock_transport());
+        assert!(d.delta_wire_to_engine_ops(&wire_ops, &unsupported).is_err());
+        let mut dec = DeltaReceiveDecoder::new(unsupported);
+        assert!(dec.push(wire_ops[0].clone()).is_err());
+    }
+
+    /// Review R1 pin: a file whose content changed entirely is ONE
+    /// literal run. The receive decoder must stream it in bounded
+    /// pieces instead of decompressing the run into one buffer, for
+    /// zstd and deflate, and still produce the exact plaintext. The
+    /// zero-filled half is the worst case for expansion: a single
+    /// 16 KiB record of it decompresses to megabytes.
+    #[test]
+    fn delta_receive_decoder_streams_a_large_run_in_bounded_pieces() {
+        use crate::aerorsync::real_wire::{
+            compress_deflate_literal_stream, compress_zstd_literal_stream,
+        };
+
+        let mut plain = vec![0u8; 4 << 20];
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        plain.extend((0..(512 * 1024)).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as u8
+        }));
+        // Largest piece one decoder step may hand out: the zstd staging
+        // buffer (one zstd block) or the 32 KiB inflate staging buffer.
+        let piece_bound = zstd::zstd_safe::DCtx::out_size().max(32 * 1024);
+
+        for compression in [LiteralCompression::Zstd, LiteralCompression::Deflate] {
+            let compressed = match compression {
+                LiteralCompression::Zstd => compress_zstd_literal_stream(&[plain.as_slice()]),
+                _ => compress_deflate_literal_stream(&[plain.as_slice()]),
+            }
+            .expect("compress large run")
+            .remove(0);
+
+            let mut dec = DeltaReceiveDecoder::new(compression.clone());
+            let mut rebuilt: Vec<u8> = Vec::with_capacity(plain.len());
+            let mut largest = 0usize;
+            let mut collect = |ops: Vec<EngineDeltaOp>, rebuilt: &mut Vec<u8>| {
+                for op in ops {
+                    match op {
+                        EngineDeltaOp::Literal(bytes) => {
+                            largest = largest.max(bytes.len());
+                            rebuilt.extend_from_slice(&bytes);
+                        }
+                        EngineDeltaOp::CopyBlock(idx) => panic!("unexpected CopyBlock({idx})"),
+                    }
+                }
+            };
+            for record in compressed.chunks(MAX_DELTA_LITERAL_LEN) {
+                dec.push(DeltaOp::Literal {
+                    compressed_payload: record.to_vec(),
+                })
+                .expect("push record");
+                collect(drain_receive_decoder(&mut dec), &mut rebuilt);
+            }
+            dec.finish();
+            collect(drain_receive_decoder(&mut dec), &mut rebuilt);
+
+            assert!(
+                rebuilt == plain,
+                "{compression:?}: rebuilt {} bytes, expected {}",
+                rebuilt.len(),
+                plain.len()
+            );
+            assert!(
+                largest <= piece_bound,
+                "{compression:?}: a literal piece of {largest} bytes exceeds the \
+                 {piece_bound}-byte step bound; the run is being buffered"
+            );
+        }
     }
 
     // ---- A2.4 tests ------------------------------------------------------
@@ -10323,7 +11608,7 @@ mod tests {
         }];
         let delta_bytes = encode_delta_stream(&DeltaStreamReport {
             ops: wire_ops,
-            file_checksum: vec![0u8; A2_3_FILE_CHECKSUM_LEN],
+            file_checksum: FileChecksumKind::Md5.digest(b"BLK0"),
         });
         let opts = FileListDecodeOptions {
             protocol: 31,
@@ -10497,7 +11782,7 @@ mod tests {
         }];
         let delta_bytes = encode_delta_stream(&DeltaStreamReport {
             ops: wire_ops,
-            file_checksum: vec![0u8; A2_3_FILE_CHECKSUM_LEN],
+            file_checksum: FileChecksumKind::Md5.digest(b"BLK0"),
         });
         let opts = FileListDecodeOptions {
             protocol: 31,
@@ -10564,7 +11849,7 @@ mod tests {
         }];
         let delta_bytes = encode_delta_stream(&DeltaStreamReport {
             ops: wire_ops,
-            file_checksum: vec![0u8; A2_3_FILE_CHECKSUM_LEN],
+            file_checksum: FileChecksumKind::Md5.digest(b"BLK0"),
         });
         let opts = FileListDecodeOptions {
             protocol: 31,
@@ -10672,7 +11957,7 @@ mod tests {
         }];
         let delta_bytes = encode_delta_stream(&DeltaStreamReport {
             ops: wire_ops,
-            file_checksum: vec![0u8; A2_3_FILE_CHECKSUM_LEN],
+            file_checksum: FileChecksumKind::Md5.digest(b"BLK0"),
         });
         let opts = FileListDecodeOptions {
             protocol: 31,
@@ -10698,6 +11983,9 @@ mod tests {
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
+        // The sender announces the file (ndx + iflags + sum_head) before
+        // its tokens; without it the stream is not a transfer at all.
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes));
 
         let transport = mock_transport_with_raw_inbound(inbound);
@@ -11005,6 +12293,124 @@ mod tests {
         source.extend((0..700u32).map(|i| (i.wrapping_mul(0xDEADBEEF) >> 24) as u8));
 
         assert_send_parity(&source, head, blocks).await;
+    }
+
+    /// The bulk sender takes its counts from the plan: a plan that matches
+    /// a shorter last block must count that block at its own length, as
+    /// rsync's sender does, not at `block_size`.
+    #[tokio::test]
+    async fn driver_upload_delta_counts_a_partial_last_block_at_its_length() {
+        // Destination "BLK1" + "B2" (block 4, last block 2); the source
+        // puts three fresh bytes in front of it.
+        let head = SumHead {
+            count: 2,
+            block_length: 4,
+            checksum_length: 2,
+            remainder_length: 2,
+        };
+        let blocks = vec![make_sig_block(0xA0, 0x01, 2), make_sig_block(0xA1, 0x02, 2)];
+        let source = b"NEWBLK1B2";
+        let adapter = MockSigAdapter::with_fixed_signatures(4, Vec::new()).with_upload_plan(vec![
+            EngineDeltaOp::Literal(b"NEW".to_vec()),
+            EngineDeltaOp::CopyBlock(0),
+            EngineDeltaOp::CopyBlock(1),
+        ]);
+        let transport =
+            mock_transport_with_raw_inbound(build_streaming_parity_inbound(head, blocks));
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+        d.drive_upload_through_delta(
+            RemoteCommandSpec::capture_upload("/remote/target.bin"),
+            sample_file_list_entry("target.bin"),
+            source,
+            &adapter,
+            &mut sink,
+        )
+        .await
+        .expect("bulk upload must complete");
+
+        let stats = d.session_stats();
+        assert_eq!(stats.copy_blocks, 2);
+        assert_eq!(stats.literal_bytes, 3);
+        assert_eq!(
+            stats.matched_bytes,
+            4 + 2,
+            "the matched last block counts at its own length, not at block_size"
+        );
+        assert_eq!(
+            stats.matched_bytes + stats.literal_bytes,
+            source.len() as u64
+        );
+    }
+
+    /// The streaming sender plans with the rolling producer, which only
+    /// confirms full `block_size` windows: an unchanged shorter last block
+    /// goes out as a literal. The counts must say exactly that, and still
+    /// add up to the source.
+    #[tokio::test]
+    async fn driver_upload_streaming_counts_an_unmatched_short_last_block_as_literal() {
+        use crate::aerorsync::delta_engine::compute_signatures;
+        use crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge;
+        const BLOCK_LEN: usize = 1024;
+        const LAST_LEN: usize = 512;
+        const PREFIX_LEN: usize = 300;
+
+        let destination: Vec<u8> = (0..(BLOCK_LEN + LAST_LEN) as u32)
+            .map(|i| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8)
+            .collect();
+        let table = compute_signatures(&destination, BLOCK_LEN);
+        assert_eq!(table.signatures.len(), 2);
+        let head = SumHead {
+            count: 2,
+            block_length: BLOCK_LEN as i32,
+            checksum_length: 16,
+            remainder_length: LAST_LEN as i32,
+        };
+        // Strong sums as the receiver of `canonical_server_preamble_bytes`
+        // sends them: md5 with the session seed, legacy seed order (compat
+        // 0x87 has no CF_CHKSUM_SEED_FIX). With any other digest no rolling
+        // hit confirms and the whole source is one literal.
+        let strong = BlockStrongAlgo::Md5 {
+            seed: 0xDEAD_BEEF,
+            proper_seed_order: false,
+        };
+        let blocks = table
+            .signatures
+            .iter()
+            .zip(destination.chunks(BLOCK_LEN))
+            .map(|(sig, block)| SumBlock {
+                rolling: sig.rolling,
+                strong: strong.digest(block)[..16].to_vec(),
+            })
+            .collect();
+        let mut source: Vec<u8> = (0..PREFIX_LEN as u32)
+            .map(|i| (i.wrapping_mul(0xDEAD_BEEF) >> 24) as u8)
+            .collect();
+        source.extend_from_slice(&destination);
+
+        let transport =
+            mock_transport_with_raw_inbound(build_streaming_parity_inbound(head, blocks));
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+        d.drive_upload_through_delta_streaming(
+            RemoteCommandSpec::capture_upload("/remote/target.bin"),
+            sample_file_list_entry("target.bin"),
+            std::io::Cursor::new(source.clone()),
+            source.len() as u64,
+            &CurrentDeltaSyncBridge::new(),
+            &mut sink,
+        )
+        .await
+        .expect("streaming upload must complete");
+
+        let stats = d.session_stats();
+        assert_eq!(stats.copy_blocks, 1, "only the full block is matched");
+        assert_eq!(stats.literal_bytes, (PREFIX_LEN + LAST_LEN) as u64);
+        assert_eq!(stats.matched_bytes, BLOCK_LEN as u64);
+        assert_eq!(
+            stats.matched_bytes + stats.literal_bytes,
+            source.len() as u64
+        );
     }
 
     /// Source long enough to span multiple reads: incremental emission may
@@ -11687,6 +13093,24 @@ mod tests {
     /// stream (CopyRun(2) + Literal). Returns the raw bytes the mock
     /// transport emits to the driver.
     fn streaming_fixture_inbound(literal: &[u8]) -> Vec<u8> {
+        streaming_fixture_inbound_over(b"BLK1BLK2", literal)
+    }
+
+    /// `streaming_fixture_inbound` against an explicit 8-byte baseline:
+    /// the sender trailer is the md5 of `baseline + literal`, so the
+    /// fixture stays valid for a test that supplies its own baseline.
+    fn streaming_fixture_inbound_over(baseline: &[u8], literal: &[u8]) -> Vec<u8> {
+        streaming_fixture_inbound_announcing(baseline, literal, 4096)
+    }
+
+    /// `streaming_fixture_inbound_over` with an explicit file-list size
+    /// for `target.bin`, the figure the receive pump bounds its output
+    /// with.
+    fn streaming_fixture_inbound_announcing(
+        baseline: &[u8],
+        literal: &[u8],
+        announced_size: i64,
+    ) -> Vec<u8> {
         use crate::aerorsync::real_wire::{compress_zstd_literal_stream, encode_delta_stream};
         let compressed =
             compress_zstd_literal_stream(&[literal]).expect("zstd compress fixture literal");
@@ -11700,12 +13124,22 @@ mod tests {
                 compressed_payload: compressed[0].clone(),
             },
         ];
+        // MRSYNC01 cond. 4: the trailer is the md5 of the baseline the
+        // caller pairs this fixture with, plus the literal.
+        let mut expected_recon = baseline.to_vec();
+        expected_recon.extend_from_slice(literal);
         let report = DeltaStreamReport {
             ops: wire_ops,
-            file_checksum: vec![0xCC; A2_3_FILE_CHECKSUM_LEN],
+            file_checksum: FileChecksumKind::Md5.digest(&expected_recon),
         };
-        let delta_bytes = encode_delta_stream(&report);
+        streaming_fixture_inbound_with_delta(&encode_delta_stream(&report), announced_size)
+    }
 
+    /// The W2.4 download session around caller-supplied delta-stream
+    /// bytes: server preamble + file list entry (announcing
+    /// `announced_size`) + terminator + sender header, then the delta
+    /// stream in ONE `MSG_DATA` frame.
+    fn streaming_fixture_inbound_with_delta(delta_bytes: &[u8], announced_size: i64) -> Vec<u8> {
         let opts = FileListDecodeOptions {
             protocol: 31,
             xfer_flags_as_varint: true,
@@ -11719,19 +13153,261 @@ mod tests {
             preserve_devices: false,
             preserve_specials: false,
         };
-        let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
-            &opts,
-            &mut FileListCodecState::new(),
-        );
+        let entry = FileListEntry {
+            size: announced_size,
+            ..sample_file_list_entry("target.bin")
+        };
+        let entry_bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
         let term_bytes = encode_file_list_terminator(&opts, 0);
 
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, delta_bytes));
         inbound
+    }
+
+    /// Adapter and baseline every W2.4 streaming test pairs with the
+    /// fixture: two 4-byte blocks, `BLK1BLK2`.
+    fn streaming_fixture_adapter() -> MockSigAdapter {
+        MockSigAdapter::with_fixed_signatures(
+            4,
+            vec![
+                make_engine_sig(0, 0xA0, 0x01, 4),
+                make_engine_sig(1, 0xA1, 0x02, 4),
+            ],
+        )
+    }
+
+    /// CodeRabbit on #1667: the file list announces 8 bytes and the
+    /// sender then reconstructs 8 matched bytes plus a literal. The
+    /// writer is observed as the driver leaves it, before any cleanup:
+    /// it holds the 8 announced bytes and not one more. The refusal is
+    /// pre-commit and remote-shaped, so the transport still falls back
+    /// to classic SFTP, as it does for a source that changed size.
+    #[tokio::test]
+    async fn driver_download_streaming_stops_before_the_announced_size_is_crossed() {
+        use crate::aerorsync::engine_adapter::MemoryBaseline;
+        use crate::aerorsync::fallback_policy::{classify_fallback, FallbackVerdict};
+
+        let inbound = streaming_fixture_inbound_announcing(b"BLK1BLK2", b"OVERSIZED_TAIL", 8);
+        let adapter = streaming_fixture_adapter();
+        let mut baseline = MemoryBaseline::new(b"BLK1BLK2".to_vec());
+        let (mut writer, captured) = MockAsyncWriter::new();
+        let mut d = make_driver(mock_transport_with_raw_inbound(inbound));
+
+        let mut sink = CollectingSink::default();
+        let err = d
+            .drive_download_through_delta_streaming(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &mut baseline,
+                &mut writer,
+                &adapter,
+                &mut sink,
+            )
+            .await
+            .expect_err("output past the announced size must be refused");
+
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError, "{}", err.detail);
+        assert!(
+            err.detail.contains("exceeds the 8 bytes"),
+            "the error must name the announced size: {}",
+            err.detail
+        );
+        assert_eq!(
+            classify_fallback(&err, d.committed()),
+            FallbackVerdict::AttemptClassicSftpFallback
+        );
+        let on_writer = captured.lock().expect("captured lock").clone();
+        assert_eq!(
+            on_writer, b"BLK1BLK2",
+            "the sink must hold the announced bytes and nothing past them"
+        );
+    }
+
+    /// The bound is not an off-by-one: a reconstruction of exactly the
+    /// announced size goes through whole.
+    #[tokio::test]
+    async fn driver_download_streaming_accepts_exactly_the_announced_size() {
+        use crate::aerorsync::engine_adapter::MemoryBaseline;
+
+        let literal = b"EXACT_TAIL";
+        let announced = (8 + literal.len()) as i64;
+        let inbound = streaming_fixture_inbound_announcing(b"BLK1BLK2", literal, announced);
+        let adapter = streaming_fixture_adapter();
+        let mut baseline = MemoryBaseline::new(b"BLK1BLK2".to_vec());
+        let (mut writer, captured) = MockAsyncWriter::new();
+        let mut d = make_driver(mock_transport_with_raw_inbound(inbound));
+
+        let mut sink = CollectingSink::default();
+        d.drive_download_through_delta_streaming(
+            RemoteCommandSpec::capture_download("/remote/target.bin"),
+            &mut baseline,
+            &mut writer,
+            &adapter,
+            &mut sink,
+        )
+        .await
+        .expect("a reconstruction of the announced size is accepted");
+
+        let on_writer = captured.lock().expect("captured lock").clone();
+        assert_eq!(on_writer, b"BLK1BLK2EXACT_TAIL");
+    }
+
+    /// The bulk path shares the pump, so the same bound caps the
+    /// in-memory reconstruction.
+    #[tokio::test]
+    async fn driver_download_delta_stops_before_the_announced_size_is_crossed() {
+        let inbound = streaming_fixture_inbound_announcing(b"BLK1BLK2", b"OVERSIZED_TAIL", 8);
+        let adapter = streaming_fixture_adapter();
+        let mut d = make_driver(mock_transport_with_raw_inbound(inbound));
+
+        let mut sink = CollectingSink::default();
+        let err = d
+            .drive_download_through_delta(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                b"BLK1BLK2",
+                &adapter,
+                &mut sink,
+            )
+            .await
+            .expect_err("output past the announced size must be refused");
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError, "{}", err.detail);
+        assert!(d.reconstructed().is_none(), "nothing may be published");
+    }
+
+    /// Sink that requests cancellation the moment it is first written
+    /// to, then keeps accepting bytes: whatever reaches it after that
+    /// was applied with the cancel already requested.
+    struct CancelOnFirstWriteWriter {
+        flag: Arc<AtomicBool>,
+        captured: Arc<StdMutex<Vec<u8>>>,
+    }
+    impl AsyncWrite for CancelOnFirstWriteWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.flag.store(true, Ordering::SeqCst);
+            self.captured
+                .lock()
+                .expect("captured lock")
+                .extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// CodeRabbit on #1667: one frame holds two records (a copy run and
+    /// a literal) and a valid trailer. The cancel is requested while the
+    /// first record is being written. The pump must stop there with
+    /// `Cancelled`; before the per-record check it applied the literal
+    /// too, verified the trailer and returned `Ok`.
+    #[tokio::test]
+    async fn driver_download_streaming_cancel_stops_between_buffered_records() {
+        use crate::aerorsync::engine_adapter::MemoryBaseline;
+
+        let inbound = streaming_fixture_inbound(b"SECOND_RECORD");
+        let adapter = streaming_fixture_adapter();
+        let mut baseline = MemoryBaseline::new(b"BLK1BLK2".to_vec());
+        let flag = Arc::new(AtomicBool::new(false));
+        let captured = Arc::new(StdMutex::new(Vec::new()));
+        let mut writer = CancelOnFirstWriteWriter {
+            flag: flag.clone(),
+            captured: captured.clone(),
+        };
+        let mut d = AerorsyncDriver::new(
+            mock_transport_with_raw_inbound(inbound),
+            CancelHandle::new(flag, None),
+        );
+
+        let mut sink = CollectingSink::default();
+        let err = d
+            .drive_download_through_delta_streaming(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &mut baseline,
+                &mut writer,
+                &adapter,
+                &mut sink,
+            )
+            .await
+            .expect_err("a cancel requested mid-frame must stop the pump");
+
+        assert_eq!(err.kind, AerorsyncErrorKind::Cancelled, "{}", err.detail);
+        let on_writer = captured.lock().expect("captured lock").clone();
+        assert_eq!(
+            on_writer, b"BLK1BLK2",
+            "the literal record must not be applied after the cancel"
+        );
+    }
+
+    /// CodeRabbit on #1667, end to end through the pump: stock rsync
+    /// 3.2.7 can write an empty `DEFLATED_DATA` record (`40 00`) on a
+    /// zstd flush. One before a copy token, one before a literal and
+    /// one before END must leave the reconstruction and the trailer
+    /// check untouched.
+    #[tokio::test]
+    async fn driver_download_streaming_accepts_empty_deflated_data_records() {
+        use crate::aerorsync::engine_adapter::MemoryBaseline;
+        use crate::aerorsync::real_wire::{
+            compress_zstd_literal_stream, encode_delta_op, DeltaStreamState,
+        };
+
+        let literal = b"TAIL_AFTER_EMPTY_RECORDS";
+        let compressed = compress_zstd_literal_stream(&[literal]).expect("zstd fixture literal");
+        let mut state = DeltaStreamState::new();
+        let mut delta_bytes = vec![0x40, 0x00];
+        delta_bytes.extend_from_slice(&encode_delta_op(
+            &DeltaOp::CopyRun {
+                start_token_index: 0,
+                run_length: 2,
+            },
+            &mut state,
+        ));
+        delta_bytes.extend_from_slice(&[0x40, 0x00]);
+        delta_bytes.extend_from_slice(&encode_delta_op(
+            &DeltaOp::Literal {
+                compressed_payload: compressed[0].clone(),
+            },
+            &mut state,
+        ));
+        delta_bytes.extend_from_slice(&[0x40, 0x00]);
+        delta_bytes.push(0x00);
+        let mut expected = b"BLK1BLK2".to_vec();
+        expected.extend_from_slice(literal);
+        delta_bytes.extend_from_slice(&FileChecksumKind::Md5.digest(&expected));
+
+        let inbound = streaming_fixture_inbound_with_delta(&delta_bytes, expected.len() as i64);
+        let adapter = streaming_fixture_adapter();
+        let mut baseline = MemoryBaseline::new(b"BLK1BLK2".to_vec());
+        let (mut writer, captured) = MockAsyncWriter::new();
+        let mut d = make_driver(mock_transport_with_raw_inbound(inbound));
+
+        let mut sink = CollectingSink::default();
+        d.drive_download_through_delta_streaming(
+            RemoteCommandSpec::capture_download("/remote/target.bin"),
+            &mut baseline,
+            &mut writer,
+            &adapter,
+            &mut sink,
+        )
+        .await
+        .expect("empty DEFLATED_DATA records are legal");
+
+        assert_eq!(captured.lock().expect("captured lock").clone(), expected);
     }
 
     /// W2.4 test 1: happy path: streaming download decodes the wire
@@ -11784,14 +13460,17 @@ mod tests {
             "streaming download must keep committed=false (W2.5 caller flips its own flag)"
         );
         // File checksum trailer still surfaces, identical to bulk.
+        let mut expected_recon = b"BLK1BLK2".to_vec();
+        expected_recon.extend_from_slice(raw_literal);
+        let expected_checksum = FileChecksumKind::Md5.digest(&expected_recon);
         assert_eq!(
             d.received_file_checksum(),
-            Some(vec![0xCC; A2_3_FILE_CHECKSUM_LEN].as_slice())
+            Some(expected_checksum.as_slice())
         );
     }
 
     #[tokio::test]
-    async fn driver_download_streaming_treats_ndx_done_as_noop_and_writes_baseline() {
+    async fn driver_download_streaming_rejects_ndx_done_in_place_of_the_header() {
         use crate::aerorsync::engine_adapter::MemoryBaseline;
 
         let opts = FileListDecodeOptions {
@@ -11839,55 +13518,37 @@ mod tests {
         let mut d = make_driver(transport);
         let mut sink = CollectingSink::default();
 
-        d.drive_download_through_delta_streaming(
-            RemoteCommandSpec::capture_download("/remote/target.bin"),
-            &mut baseline,
-            &mut writer,
-            &adapter,
-            &mut sink,
-        )
-        .await
-        .expect("streaming no-op delta succeeds");
-
-        let on_writer = captured.lock().expect("captured lock").clone();
-        assert_eq!(on_writer, baseline_bytes);
-        assert!(d.reconstructed().is_none());
-        assert!(d.received_file_checksum().is_none());
-
-        d.finish_session(&mut sink)
+        let err = d
+            .drive_download_through_delta_streaming(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &mut baseline,
+                &mut writer,
+                &adapter,
+                &mut sink,
+            )
             .await
-            .expect("summary tail after no-op delta is preserved");
-        assert_eq!(d.phase(), AerorsyncSessionPhase::Complete);
+            .expect_err("a download answered without the file header must fail");
+
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError);
+        assert!(err.detail.contains("NDX_DONE before the header"), "{err:?}");
+        let on_writer = captured.lock().expect("captured lock").clone();
+        assert!(
+            on_writer.is_empty(),
+            "no baseline byte may reach the writer: {on_writer:?}"
+        );
+        assert!(!d.committed());
+        assert_eq!(
+            crate::aerorsync::fallback_policy::classify_fallback(&err, d.committed()),
+            crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback,
+            "a refusal before any byte is committed leaves the classic path open"
+        );
     }
 
     #[tokio::test]
-    async fn driver_download_streaming_treats_clean_eof_as_noop_and_writes_baseline() {
+    async fn driver_download_streaming_rejects_an_answer_without_item_transfer() {
         use crate::aerorsync::engine_adapter::MemoryBaseline;
 
-        let opts = FileListDecodeOptions {
-            protocol: 31,
-            xfer_flags_as_varint: true,
-            always_checksum: true,
-            csum_len: 16,
-            preserve_uid: true,
-            preserve_gid: true,
-            preserve_acls: false,
-            preserve_xattrs: false,
-            preserve_links: true,
-            preserve_devices: false,
-            preserve_specials: false,
-        };
-        let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
-            &opts,
-            &mut FileListCodecState::new(),
-        );
-        let term_bytes = encode_file_list_terminator(&opts, 0);
-
-        let mut inbound = canonical_server_preamble_bytes();
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
-
+        let inbound = download_inbound_answered_without_item_transfer();
         let transport = mock_transport_with_raw_inbound(inbound);
         let adapter = MockSigAdapter::with_fixed_signatures(
             4,
@@ -11896,102 +13557,40 @@ mod tests {
                 make_engine_sig(1, 0xA1, 0x02, 4),
             ],
         );
-        let baseline_bytes = b"BLK1BLK2".to_vec();
-        let mut baseline = MemoryBaseline::new(baseline_bytes.clone());
+        let mut baseline = MemoryBaseline::new(b"BLK1BLK2".to_vec());
         let (mut writer, captured) = MockAsyncWriter::new();
         let mut d = make_driver(transport);
         let mut sink = CollectingSink::default();
 
-        d.drive_download_through_delta_streaming(
-            RemoteCommandSpec::capture_download("/remote/target.bin"),
-            &mut baseline,
-            &mut writer,
-            &adapter,
-            &mut sink,
-        )
-        .await
-        .expect("streaming clean EOF no-op succeeds");
-
-        let on_writer = captured.lock().expect("captured lock").clone();
-        assert_eq!(on_writer, baseline_bytes);
-        assert!(d.reconstructed().is_none());
-        assert!(d.received_file_checksum().is_none());
-
-        d.finish_session(&mut sink)
+        let err = d
+            .drive_download_through_delta_streaming(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &mut baseline,
+                &mut writer,
+                &adapter,
+                &mut sink,
+            )
             .await
-            .expect("streaming clean EOF no-op has no summary tail");
-        assert_eq!(d.phase(), AerorsyncSessionPhase::Complete);
-        assert!(d.session_stats().bytes_sent > 0);
-    }
+            .expect_err("an answer without ITEM_TRANSFER must fail the download");
 
-    /// Y-RSC.2 acceptance, streaming twin of
-    /// `driver_download_clean_eof_noop_is_invariant_to_transport_rewording`:
-    /// the streaming receive path guards on the same structured class, so
-    /// a reworded transport detail must not change its no-op behaviour.
-    #[tokio::test]
-    async fn driver_download_streaming_clean_eof_noop_is_invariant_to_transport_rewording() {
-        use crate::aerorsync::engine_adapter::MemoryBaseline;
-
-        let opts = FileListDecodeOptions {
-            protocol: 31,
-            xfer_flags_as_varint: true,
-            always_checksum: true,
-            csum_len: 16,
-            preserve_uid: true,
-            preserve_gid: true,
-            preserve_acls: false,
-            preserve_xattrs: false,
-            preserve_links: true,
-            preserve_devices: false,
-            preserve_specials: false,
-        };
-        let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
-            &opts,
-            &mut FileListCodecState::new(),
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError);
+        assert!(
+            err.detail
+                .contains("index 1 answered without ITEM_TRANSFER, iflags 0x0000"),
+            "{err:?}"
         );
-        let term_bytes = encode_file_list_terminator(&opts, 0);
-
-        let mut inbound = canonical_server_preamble_bytes();
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
-
-        let cfg = MockTransportConfig::healthy_upload()
-            .with_raw_inbound(inbound)
-            .with_raw_exhausted_detail("copesetic teardown, nothing left to stream");
-        let transport = MockRemoteShellTransport::new(cfg);
-        let adapter = MockSigAdapter::with_fixed_signatures(
-            4,
-            vec![
-                make_engine_sig(0, 0xA0, 0x01, 4),
-                make_engine_sig(1, 0xA1, 0x02, 4),
-            ],
-        );
-        let baseline_bytes = b"BLK1BLK2".to_vec();
-        let mut baseline = MemoryBaseline::new(baseline_bytes.clone());
-        let (mut writer, captured) = MockAsyncWriter::new();
-        let mut d = make_driver(transport);
-        let mut sink = CollectingSink::default();
-
-        d.drive_download_through_delta_streaming(
-            RemoteCommandSpec::capture_download("/remote/target.bin"),
-            &mut baseline,
-            &mut writer,
-            &adapter,
-            &mut sink,
-        )
-        .await
-        .expect("reworded streaming clean EOF must still be a no-op download");
-
         let on_writer = captured.lock().expect("captured lock").clone();
-        assert_eq!(on_writer, baseline_bytes);
+        assert!(
+            on_writer.is_empty(),
+            "no baseline byte may reach the writer: {on_writer:?}"
+        );
         assert!(d.reconstructed().is_none());
-        assert!(d.received_file_checksum().is_none());
-
-        d.finish_session(&mut sink)
-            .await
-            .expect("reworded streaming clean EOF no-op has no summary tail");
-        assert_eq!(d.phase(), AerorsyncSessionPhase::Complete);
+        assert!(!d.committed());
+        assert_eq!(
+            crate::aerorsync::fallback_policy::classify_fallback(&err, d.committed()),
+            crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback,
+            "a refusal before any byte is committed leaves the classic path open"
+        );
     }
 
     /// W2.4/Y-RSC.5 test 2: pin that the driver dispatches
@@ -12004,7 +13603,7 @@ mod tests {
         use crate::aerorsync::engine_adapter::MemoryBaseline;
 
         let raw_literal = b"LITERAL";
-        let inbound = streaming_fixture_inbound(raw_literal);
+        let inbound = streaming_fixture_inbound_over(b"XXXXYYYY", raw_literal);
 
         let transport = mock_transport_with_raw_inbound(inbound);
         let adapter = MockSigAdapter::with_fixed_signatures(

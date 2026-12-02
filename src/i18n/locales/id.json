@@ -1439,7 +1439,10 @@
             "templateLogImported": "Templat konfigurasi diimpor: {imported} diimpor, {skipped} dilewati, {invalid} tidak valid",
             "templateLogBlocks": "Blok: {blocks}",
             "templateDuplicateInTemplate": "duplikat dalam templat",
-            "templateSelectProfile": "Impor {name}"
+            "templateSelectProfile": "Impor {name}",
+            "exportAccountUnbound": "Daftar profil tidak terikat ke akun; tidak ada yang diekspor.",
+            "exportAccountChanged": "Akun aktif berubah; tidak ada yang diekspor.",
+            "exportAccountChangedDuringSave": "Akun aktif berubah saat dialog penyimpanan terbuka; tidak ada yang diekspor."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2292,6 +2295,7 @@
             "infinicloudDiscovering": "Menemukan server node InfiniCloud...",
             "rebexDemoDisclaimer": "Server demo hanya-baca yang disediakan oleh Rebex. Rebex mengembangkan pustaka dan server .NET untuk transfer file yang aman (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Hubungkan ke layanan penyimpanan S3-kompatibel mana pun",
+            "discoverSwiftGeneric": "Penyimpanan objek OpenStack Swift self-hosted (Keystone v2 atau TempAuth)",
             "discoverCustomWebdav": "Hubungkan ke server WebDAV-kompatibel mana pun",
             "discoverAmazonS3": "Amazon Web Services S3 penyimpanan objek cloud",
             "discoverGoogleCloudStorage": "Google Cloud penyimpanan objek S3-kompatibel (5 GB gratis)",
@@ -4962,7 +4966,8 @@
             "relocateAlreadyPresent": "\"{name}\" sudah tersimpan di {user}",
             "relocateError": "Server tidak dapat ditransfer: {error}",
             "relocateWrongPassword": "Kata sandi salah untuk {user}.",
-            "relocateSecretsNotCopied": "\"{name}\" sudah sampai ke {user}, tetapi kata sandi atau token yang tersimpan tidak ikut sampai, sehingga akan diminta lagi di sana."
+            "relocateSecretsNotCopied": "\"{name}\" sudah sampai ke {user}, tetapi kata sandi atau token yang tersimpan tidak ikut sampai, sehingga akan diminta lagi di sana.",
+            "relocateMovedCleanupFailed": "\"{name}\" dipindahkan ke {user}, tetapi sesi Proton Drive-nya tidak dapat dihapus dari akun sumber."
         },
         "cyberTools": {
             "title": "Alat Keamanan",
@@ -5923,7 +5928,9 @@
                 "months": "{count} bln"
             },
             "demoTabLabel": "Demo: {protocol}",
-            "newTabLabel": "Baru: {name}"
+            "newTabLabel": "Baru: {name}",
+            "protonSessionEndsAtUnlock": "Sesi Proton profil ini berakhir saat akun ini dibuka kuncinya berikutnya, kecuali akun lain di komputer ini menggunakannya.",
+            "profileSecretsNotRemoved": "Profil telah dihapus, tetapi beberapa kredensial tersimpannya tidak dapat dihapus dari brankas."
         },
         "gitlab": {
             "projectPath": "Jalur Proyek",
