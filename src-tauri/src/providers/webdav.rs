@@ -466,21 +466,61 @@ impl std::fmt::Display for InsecureRedirect {
 
 impl std::error::Error for InsecureRedirect {}
 
+/// The day an OCS share expires, from its `expiration` (`2026-11-28
+/// 00:00:00`): Nextcloud keeps a date, so the day is what the link gets.
+fn ocs_share_expiry(json: &serde_json::Value) -> Option<String> {
+    let expiration = json.pointer("/ocs/data/expiration")?.as_str()?;
+    let day = expiration.get(..10)?;
+    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .ok()
+        .map(|_| day.to_string())
+}
+
 /// The message element of an error reply (Sabre/OCS `<message>`, a JSON
-/// `"message"`), trimmed.
-fn message_element(body: &str) -> Option<&str> {
+/// `"message"`), trimmed and read as the text it spells.
+enum MessageElement {
+    /// The message, with whether it came from JSON text: there an escape
+    /// can still spell a sent value once the text is decoded.
+    Text { text: String, from_json: bool },
+    /// A JSON `"message"` whose escapes do not decode: not shown.
+    Undecodable,
+}
+
+fn message_element(body: &str) -> Option<MessageElement> {
     static ELEMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"<(?:[A-Za-z0-9_]+:)?message(?:\s[^>]*)?>([^<]*)</").unwrap()
     });
     static JSON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#""message"\s*:\s*"((?:[^"\\]|\\.)*)""#).unwrap()
     });
-    ELEMENT
-        .captures(body)
-        .or_else(|| JSON.captures(body))
-        .and_then(|found| found.get(1))
-        .map(|found| found.as_str().trim())
-        .filter(|message| !message.is_empty())
+    // A JSON `"message"` is read as the string it spells: the raw capture
+    // keeps JSON's escapes (`\"`, `\\`, `\/`), and a value echoed through
+    // them matches no spelling the scrub knows. A message element found
+    // inside a JSON body is JSON text all the same: its escapes are not
+    // decoded, so `scrubbed_whole` withholds one that holds any.
+    let (text, from_json) = match ELEMENT.captures(body).and_then(|found| found.get(1)) {
+        Some(found) => (found.as_str().to_string(), is_json(body)),
+        None => {
+            let found = JSON.captures(body).and_then(|found| found.get(1))?;
+            match serde_json::from_str::<String>(&format!("\"{}\"", found.as_str())) {
+                Ok(text) => (text, true),
+                Err(_) => return Some(MessageElement::Undecodable),
+            }
+        }
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| MessageElement::Text {
+        text: text.to_string(),
+        from_json,
+    })
+}
+
+fn is_json(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body).is_ok()
+}
+
+fn undecodable_message(body_len: usize) -> String {
+    format!("a reply of {body_len} bytes, withheld: its message does not decode")
 }
 
 /// A short single-line plain-text body (1..=200 bytes, no CR/LF, no `<`, no
@@ -499,20 +539,47 @@ fn plain_text_reason(body: &str) -> Option<&str> {
 
 /// Shared scrub of a server reason: fully decode, strip the sent secrets,
 /// replace the base path and the saved query values, sanitize.
-fn scrubbed(message: &str, body_len: usize, base_url: &str, sent: &[String]) -> String {
-    super::sanitize_plain_error(&scrubbed_whole(message, body_len, base_url, sent))
+fn scrubbed(
+    message: &str,
+    from_json: bool,
+    body_len: usize,
+    base_url: &str,
+    sent: &[String],
+) -> String {
+    super::sanitize_plain_error(&scrubbed_whole(
+        message, from_json, body_len, base_url, sent,
+    ))
 }
 
 /// `scrubbed` without its last step: every line at full length, with the
 /// sent secrets, the base path and the saved query values already removed.
 /// A refusal is classified on this; it is shown only through
 /// `sanitize_plain_error`.
-fn scrubbed_whole(message: &str, body_len: usize, base_url: &str, sent: &[String]) -> String {
+fn scrubbed_whole(
+    message: &str,
+    from_json: bool,
+    body_len: usize,
+    base_url: &str,
+    sent: &[String],
+) -> String {
     // Fully decoded before scrubbing, so an entity-escaped path or query
     // value (`AB&amp;CD` for `AB%26CD`) matches.
     let Some(decoded) = super::fully_unescaped(message) else {
         return super::deeply_escaped_reply(body_len);
     };
+    // A `\` left in a JSON message once its entities are decoded
+    // (`&#92;u002f`) can still spell a sent value in an escape no matcher
+    // reads, as `json_reply_without_sent_values` holds. A saved URL's query
+    // is a secret too (an anonymous profile's `?token=`), cut out below in
+    // its raw and decoded spellings only.
+    let query_secret = url::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.query().map(|query| !query.is_empty()))
+        .unwrap_or(false);
+    let any_secret = sent.iter().any(|value| !value.is_empty()) || query_secret;
+    if from_json && any_secret && decoded.contains('\\') {
+        return format!("a reply of {body_len} bytes, withheld: its message holds an escape");
+    }
     let Some(mut shown) = super::without_sent_values(&decoded, sent) else {
         return super::reply_with_a_sent_value(body_len);
     };
@@ -600,7 +667,10 @@ fn scrubbed_whole(message: &str, body_len: usize, base_url: &str, sent: &[String
 /// the message is decoded, see `without_sent_values`.
 fn server_message(body: &str, base_url: &str, sent: &[String]) -> String {
     match message_element(body) {
-        Some(message) => scrubbed(message, body.len(), base_url, sent),
+        Some(MessageElement::Text { text, from_json }) => {
+            scrubbed(&text, from_json, body.len(), base_url, sent)
+        }
+        Some(MessageElement::Undecodable) => undecodable_message(body.len()),
         None if body.is_empty() => "no message".to_string(),
         None => format!("a reply of {} bytes with no message", body.len()),
     }
@@ -611,11 +681,17 @@ fn server_message(body: &str, base_url: &str, sent: &[String]) -> String {
 /// carries neither a message element nor a short plain-text reason. Kept
 /// whole because the refusal is classified on it: a decisive phrase past the
 /// 200 bytes an error shows still counts. Never shown as it is:
-/// `upload_failure_error` quotes it through `sanitize_plain_error`.
+/// `upload_failure_error` quotes it through `sanitize_plain_error`. A JSON
+/// message is read as the text it spells, as `server_message` reads it.
 fn server_reason(body: &str, base_url: &str, sent: &[String]) -> Option<String> {
-    message_element(body)
-        .or_else(|| plain_text_reason(body))
-        .map(|message| scrubbed_whole(message, body.len(), base_url, sent))
+    match message_element(body) {
+        Some(MessageElement::Text { text, from_json }) => {
+            Some(scrubbed_whole(&text, from_json, body.len(), base_url, sent))
+        }
+        Some(MessageElement::Undecodable) => Some(undecodable_message(body.len())),
+        None => plain_text_reason(body)
+            .map(|message| scrubbed_whole(message, is_json(body), body.len(), base_url, sent)),
+    }
 }
 
 /// Largest error reply the upload paths read for the server's reason. A
@@ -3336,9 +3412,10 @@ impl WebDavProvider {
             .unwrap_or(false))
     }
 
-    /// OCS: Create a public share link for a file/folder.
-    /// If the Nextcloud instance enforces passwords on share links (HTTP 403),
-    /// retries automatically with a generated password and returns "url\npassword".
+    /// OCS: Create a public share link for a file/folder, with the password
+    /// asked for. Without one, a Nextcloud that enforces passwords on links
+    /// (HTTP 403) gets a generated one, returned with the link; a password
+    /// the user chose and the server refuses is the error, never replaced.
     pub async fn nextcloud_create_share(
         &mut self,
         path: &str,
@@ -3358,13 +3435,21 @@ impl WebDavProvider {
             let expire = chrono::Utc::now() + chrono::Duration::days(days as i64);
             form_body.push_str(&format!("&expireDate={}", expire.format("%Y-%m-%d")));
         }
+        let chosen_password = options.password.filter(|p| !p.is_empty());
+        // The secrets a reply must not repeat: the account's and the link's.
+        let mut sent = self.sent_secrets();
+        let mut first_form = form_body.clone();
+        if let Some(ref password) = chosen_password {
+            first_form.push_str(&format!("&password={}", urlencoding::encode(password)));
+            sent.push(password.clone());
+        }
 
         let resp: reqwest::Response = self
             .request_url(Method::POST, &url)
             .header("OCS-APIREQUEST", "true")
             .header("Accept", "application/json")
             .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(form_body.clone())
+            .body(first_form)
             .send()
             .await
             .map_err(send_error)?;
@@ -3383,6 +3468,7 @@ impl WebDavProvider {
         // URL, and an installation path can hold a token (CodeRabbit, #1520).
         let mut capability_unreadable = false;
         let password_needed = status == StatusCode::FORBIDDEN
+            && chosen_password.is_none()
             && match self.nextcloud_link_password_enforced(&base).await {
                 Ok(enforced) => enforced,
                 Err(_) => {
@@ -3440,7 +3526,7 @@ impl WebDavProvider {
             return Ok(ShareLinkResult {
                 url: share_url.to_string(),
                 password: Some(password),
-                expires_at: None,
+                expires_at: ocs_share_expiry(&json),
             });
         }
 
@@ -3448,7 +3534,7 @@ impl WebDavProvider {
             return Err(ProviderError::ServerError(format!(
                 "OCS share failed: HTTP {} - {}",
                 status,
-                server_message(&text, &self.config.url, &self.sent_secrets())
+                server_message(&text, &self.config.url, &sent)
             )));
         }
         let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
@@ -3465,7 +3551,7 @@ impl WebDavProvider {
         Ok(ShareLinkResult {
             url: share_url.to_string(),
             password: None,
-            expires_at: None,
+            expires_at: ocs_share_expiry(&json),
         })
     }
 
@@ -8923,6 +9009,255 @@ mod tests {
         ));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, posts, server)
+    }
+
+    /// Requested 183 (deep-scan item 64): the password chosen for a link is
+    /// sent with the share, the expiry Nextcloud stores is reported, and a
+    /// chosen password the server refuses is the error: it is not replaced
+    /// by a generated one, and the reply does not repeat it.
+    #[tokio::test]
+    async fn a_chosen_link_password_is_the_one_the_share_gets() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let posts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = posts.clone();
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |req: axum::extract::Request| {
+                let seen = seen.clone();
+                async move {
+                    let path = req.uri().path().to_string();
+                    let body = axum::body::to_bytes(req.into_body(), 1 << 16).await.unwrap();
+                    let body = String::from_utf8_lossy(&body).to_string();
+                    if path == "/ocs/v1.php/cloud/capabilities" {
+                        return (
+                            axum::http::StatusCode::OK,
+                            r#"{"ocs":{"data":{"capabilities":{"files_sharing":{"public":{"password":{"enforced":true}}}}}}}"#.to_string(),
+                        );
+                    }
+                    seen.lock().unwrap().push(body.clone());
+                    if body.contains("&password=weak") {
+                        return (
+                            axum::http::StatusCode::FORBIDDEN,
+                            r#"{"ocs":{"meta":{"status":"failure","statuscode":403,"message":"Password weak is too short"}}}"#.to_string(),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        r#"{"ocs":{"data":{"url":"https://cloud.example.test/s/abc","expiration":"2026-11-28 00:00:00"}}}"#.to_string(),
+                    )
+                }
+            },
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider =
+            WebDavProvider::new(test_config(&format!("{base}/remote.php/dav/files/user/")))
+                .unwrap();
+        let chosen = provider
+            .nextcloud_create_share(
+                "/report.pdf",
+                ShareLinkOptions {
+                    password: Some("Chosen pw&1".into()),
+                    expires_in_secs: Some(86_400),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let refused = provider
+            .nextcloud_create_share(
+                "/report.pdf",
+                ShareLinkOptions {
+                    password: Some("weak".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let posts = posts.lock().unwrap().clone();
+        server.abort();
+        let link = chosen.expect("the share with the chosen password");
+        assert_eq!(link.url, "https://cloud.example.test/s/abc");
+        assert_eq!(link.password, None);
+        assert_eq!(link.expires_at.as_deref(), Some("2026-11-28"));
+        assert!(
+            posts[0].contains("&password=Chosen%20pw%261"),
+            "{}",
+            posts[0]
+        );
+        assert!(posts[0].contains("&expireDate="), "{}", posts[0]);
+        let err = refused.expect_err("a refused chosen password is the error");
+        assert!(!err.to_string().contains("weak"), "{err}");
+        assert_eq!(
+            posts.len(),
+            2,
+            "no retry with a generated password: {posts:?}"
+        );
+    }
+
+    /// A chosen password the server refuses and echoes back is not in the
+    /// error in any spelling: JSON-escaped (`\"`, `\\`, `\/`), or with some of
+    /// its characters percent-encoded and the rest raw (`ab%2Fcd+secret` for
+    /// `ab/cd+secret`). The reason around the echo is still shown when the
+    /// echo can be cut out; a message that keeps a `\` is withheld whole.
+    /// An anonymous profile sends no secret of its own, but the saved URL's
+    /// query can hold one (`?token=`): a JSON message that still holds an
+    /// escape once decoded (`&#92;u002d`) is withheld, as with a sent value;
+    /// one without an escape is still read.
+    #[test]
+    fn a_saved_query_echoed_through_a_json_escape_is_withheld() {
+        let base = "https://dav.example.com/remote.php/dav/files/u/?token=abc-def-ghi-123";
+        let shown = server_message(
+            // `&#92;` is a `\`: decoded, the message spells `abc\u002d...`,
+            // which no matcher reads (a plain `\u002d` the JSON read decodes).
+            r#"{"message":"bad token abc&#92;u002ddef-ghi-123"}"#,
+            base,
+            &[],
+        );
+        for spelling in ["abc-def-ghi-123", r"abc\u002ddef-ghi-123", "def-ghi-123"] {
+            assert!(!shown.contains(spelling), "{shown}");
+        }
+        assert!(shown.contains("withheld"), "{shown}");
+        let plain = server_message(r#"{"message":"Quota exceeded"}"#, base, &[]);
+        assert_eq!(plain, "Quota exceeded");
+    }
+
+    /// A message element inside a JSON body is JSON text: an escape in it
+    /// (`\u002f` for `/`) can spell a sent value no matcher reads, so it is
+    /// withheld, as a JSON `"message"` holding one is. The same element in
+    /// an XML reply is shown.
+    #[test]
+    fn a_message_element_inside_json_is_read_as_json() {
+        let sent = vec!["Chosen/Secret42".to_string()];
+        let base = "https://cloud.example.com/remote.php/dav/files/user/";
+        let shown = server_message(
+            r#"{"message":"<message>Chosen\u002fSecret42</message>"}"#,
+            base,
+            &sent,
+        );
+        for spelling in ["Chosen/Secret42", r"Chosen\u002fSecret42", "Secret42"] {
+            assert!(!shown.contains(spelling), "{shown}");
+        }
+        assert!(shown.contains("withheld"), "{shown}");
+        let xml = server_message(
+            "<d:error><s:message>Share not allowed here</s:message></d:error>",
+            base,
+            &sent,
+        );
+        assert_eq!(xml, "Share not allowed here");
+    }
+
+    /// The refusal reason an upload error is classified on reads a JSON
+    /// message as the text it spells, as `server_message` does: a sent
+    /// value echoed through JSON escapes (`\"`, `\\`, `\u002f`) is cut
+    /// out or withheld, never kept in its escaped spelling.
+    #[test]
+    fn a_refusal_reason_reads_a_json_message_as_json() {
+        let sent = vec![r#"pa"ss\wo/rd42"#.to_string()];
+        let base = "https://cloud.example.com/remote.php/dav/files/user/";
+        for body in [
+            r#"{"message":"Refused pa\"ss\\wo/rd42 for this plan"}"#,
+            r#"{"message":"Refused pa\"ss\\wo\/rd42 for this plan"}"#,
+            r#"{"message":"Refused pa\"ss\\wo\u002frd42 for this plan"}"#,
+            r#"{"message":"<message>pa\"ss\\wo\u002frd42</message>"}"#,
+            // No message element: the whole short body is the reason, and it
+            // is JSON text all the same.
+            r#"{"error":"Refused pa\"ss\\wo\u002frd42"}"#,
+        ] {
+            let reason = server_reason(body, base, &sent).expect("a reason");
+            for spelling in ["rd42", r"\u002f", r#"\""#] {
+                assert!(!reason.contains(spelling), "{body}: {reason}");
+            }
+        }
+        // A JSON message that does not decode is withheld, not read raw.
+        let undecodable = r#"{"message":"bad \x escape"}"#;
+        assert_eq!(
+            server_reason(undecodable, base, &sent),
+            Some(format!(
+                "a reply of {} bytes, withheld: its message does not decode",
+                undecodable.len()
+            ))
+        );
+        // A plain reason with no JSON in it still classifies.
+        assert_eq!(
+            server_reason("File too large. Max 50MB on Free.", base, &sent).as_deref(),
+            Some("File too large. Max 50MB on Free.")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_chosen_password_is_not_echoed_in_any_spelling() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(axum::routing::any(
+            |req: axum::extract::Request| async move {
+                let path = req.uri().path().to_string();
+                let body = axum::body::to_bytes(req.into_body(), 1 << 16).await.unwrap();
+                if path == "/ocs/v1.php/cloud/capabilities" {
+                    return (axum::http::StatusCode::OK, "{}".to_string());
+                }
+                let password = url::form_urlencoded::parse(&body)
+                    .find(|(key, _)| key == "password")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_default();
+                // The echo as each kind of server spells it in a JSON message.
+                let echo = match password.as_str() {
+                    "ab/cd+secret" => "ab%2Fcd+secret".to_string(),
+                    "slash/and/more" => r"slash\/and\/more".to_string(),
+                    other => {
+                        let quoted = serde_json::to_string(other).unwrap();
+                        quoted[1..quoted.len() - 1].to_string()
+                    }
+                };
+                (
+                    axum::http::StatusCode::FORBIDDEN,
+                    format!(
+                        r#"{{"ocs":{{"meta":{{"status":"failure","statuscode":403,"message":"Password {echo} rejected: too common"}}}}}}"#
+                    ),
+                )
+            },
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider =
+            WebDavProvider::new(test_config(&format!("{base}/remote.php/dav/files/user/")))
+                .unwrap();
+        // (password, whether the reason around it is still shown)
+        let cases = [
+            ("Q\"uoted-pw42", true),
+            ("slash/and/more", true),
+            ("ab/cd+secret", true),
+            ("Q\"uote\\back/sl", false),
+        ];
+        for (password, reason_shown) in cases {
+            let err = provider
+                .nextcloud_create_share(
+                    "/report.pdf",
+                    ShareLinkOptions {
+                        password: Some(password.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("a refused chosen password is the error")
+                .to_string();
+            let quoted = serde_json::to_string(password).unwrap();
+            let spellings = [
+                password.to_string(),
+                quoted[1..quoted.len() - 1].to_string(),
+                quoted[1..quoted.len() - 1].replace('/', r"\/"),
+                urlencoding::encode(password).into_owned(),
+                "ab%2Fcd+secret".to_string(),
+            ];
+            for spelling in spellings.iter().filter(|s| s.len() >= 8) {
+                if spelling == "ab%2Fcd+secret" && password != "ab/cd+secret" {
+                    continue;
+                }
+                assert!(!err.contains(spelling.as_str()), "{password:?}: {err}");
+            }
+            assert_eq!(
+                err.contains("rejected: too common"),
+                reason_shown,
+                "{password:?}: {err}"
+            );
+        }
+        server.abort();
     }
 
     /// #1506 row 164: the retry with a generated password follows the

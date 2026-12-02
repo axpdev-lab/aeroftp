@@ -41394,11 +41394,39 @@ async fn cmd_cp(url: &str, from: &str, to: &str, cli: &Cli, format: OutputFormat
 fn parse_expires(s: &str) -> Option<u64> {
     let s = s.trim();
     if let Some(h) = s.strip_suffix('h') {
-        h.parse::<u64>().ok().map(|v| v * 3600)
+        h.parse::<u64>().ok().and_then(|v| v.checked_mul(3600))
     } else if let Some(d) = s.strip_suffix('d') {
-        d.parse::<u64>().ok().map(|v| v * 86400)
+        d.parse::<u64>().ok().and_then(|v| v.checked_mul(86400))
     } else {
         s.parse::<u64>().ok()
+    }
+}
+
+#[cfg(test)]
+mod parse_expires_tests {
+    use super::parse_expires;
+
+    /// An expiry in hours or days that does not fit in the seconds counter is
+    /// refused, not wrapped to a short one: the largest value that fits is
+    /// kept exactly, and the next one is no expiry at all.
+    #[test]
+    fn an_expiry_too_long_to_count_in_seconds_is_refused() {
+        let max_hours = u64::MAX / 3600;
+        let max_days = u64::MAX / 86400;
+        assert_eq!(
+            parse_expires(&format!("{max_hours}h")),
+            Some(max_hours * 3600)
+        );
+        assert_eq!(parse_expires(&format!("{}h", max_hours + 1)), None);
+        assert_eq!(
+            parse_expires(&format!("{max_days}d")),
+            Some(max_days * 86400)
+        );
+        assert_eq!(parse_expires(&format!("{}d", max_days + 1)), None);
+        assert_eq!(parse_expires("24h"), Some(86_400));
+        assert_eq!(parse_expires("7d"), Some(604_800));
+        assert_eq!(parse_expires("3600"), Some(3600));
+        assert_eq!(parse_expires("soon"), None);
     }
 }
 
@@ -41436,7 +41464,7 @@ async fn cmd_link(
         return 1;
     }
 
-    let options = ShareLinkOptions {
+    let options = match (ShareLinkOptions {
         expires_in_secs,
         password: password.map(|s| s.to_string()),
         permissions: if permissions == "view" {
@@ -41444,6 +41472,16 @@ async fn cmd_link(
         } else {
             Some(permissions.to_string())
         },
+    })
+    .checked(&provider.share_link_capabilities())
+    {
+        Ok(options) => options,
+        Err(e) => {
+            let code = provider_error_to_exit_code(&e);
+            print_error(format, &e.to_string(), code);
+            let _ = provider.disconnect().await;
+            return code;
+        }
     };
 
     match provider.create_share_link(path, options).await {

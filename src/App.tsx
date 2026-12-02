@@ -41,7 +41,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import {
   FileListResponse, ConnectionParams, DownloadParams, UploadParams,
   LocalFile, TransferEvent, TransferProgress, RemoteFile, FtpSession, ServerProfile,
-  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3PresetOffersTrash, supportsNativeShareLink,
+  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3PresetOffersTrash, supportsNativeShareLink, sharesFoldersByLink,
   resolveEffectiveQuota, effectiveManualCap,
   AeroVaultOverlaySession,
   DeltaEligibilityProbeResult,
@@ -1646,7 +1646,7 @@ const App: React.FC = () => {
   // another sessionless connection, has another one).
   const [nextcloudTrashOwner, setNextcloudTrashOwner] = useState<{ sessionId: string | null; generation: number } | null>(null);
   const nextcloudTrashOpenSeqRef = useRef(0);
-  const [shareLinkDialog, setShareLinkDialog] = useState<{ path: string; fileName: string; providerName: string; providerIcon?: React.ReactNode } | null>(null);
+  const [shareLinkDialog, setShareLinkDialog] = useState<{ path: string; isDir: boolean; fileName: string; providerName: string; providerIcon?: React.ReactNode } | null>(null);
   const [fileLuFolderSettingsDialog, setFileLuFolderSettingsDialog] = useState<{
     path: string; name: string; filedrop: boolean; isPublic: boolean;
     target: QueuedTarget; preparedTarget: ReturnType<typeof prepareGuiTarget>;
@@ -17706,7 +17706,8 @@ const App: React.FC = () => {
     }
 
     // Add native Share Link for providers that support it (OAuth + S3 pre-signed URLs + MEGA)
-    const hasNativeShareLink = currentProtocol && supportsNativeShareLink(currentProtocol);
+    const hasNativeShareLink = currentProtocol && supportsNativeShareLink(currentProtocol)
+      && (!file.is_dir || sharesFoldersByLink(currentProtocol));
     if (hasNativeShareLink) {
       // Resolve share link icon from provider logo map (supports S3/WebDAV sub-providers)
       const shareProviderId = liveConnectionParams.providerId;
@@ -17744,7 +17745,7 @@ const App: React.FC = () => {
                 checkMenuTarget();
                 setRemoteFiles(prev => prev.map(r => r.path === file.path ? { ...r, permissions: 'public' } : r));
                 notify.info(t('contextMenu.creatingShareLink'), t('contextMenu.shareLinkMoment'));
-                const result = await invoke<{ url: string; password: string | null }>('provider_create_share_link', { path: file.path, expectedGuiTarget });
+                const result = await invoke<{ url: string; password: string | null }>('provider_create_share_link', { path: file.path, isDir: false, expectedGuiTarget });
                 checkMenuTarget();
                 await copyText(result.url);
                 notify.success(t('contextMenu.shareLinkCopied'), result.url);
@@ -17788,7 +17789,7 @@ const App: React.FC = () => {
               default: return currentProtocol?.toUpperCase() || 'Provider';
             }
           })();
-          setShareLinkDialog({ path: file.path, fileName: file.name, providerName: providerLabel, providerIcon: shareIcon });
+          setShareLinkDialog({ path: file.path, isDir: file.is_dir, fileName: file.name, providerName: providerLabel, providerIcon: shareIcon });
         }
       });
       }
@@ -21377,6 +21378,7 @@ const App: React.FC = () => {
         {shareLinkDialog && (
           <ShareLinkModal
             path={shareLinkDialog.path}
+            isDir={shareLinkDialog.isDir}
             fileName={shareLinkDialog.fileName}
             providerName={shareLinkDialog.providerName}
             providerIcon={shareLinkDialog.providerIcon}
