@@ -697,6 +697,20 @@
       "folded": "malfiler",
       "twin": "målfiler",
       "reason": "Malfiler means template files in Norwegian (mal = template), whereas mål = target/goal."
+    },
+    "hr\u001ftags.filterByTag\u001fFiltriraj prema oznaci": {
+      "locale": "hr",
+      "key": "tags.filterByTag",
+      "folded": "oznaci",
+      "twin": "označi",
+      "reason": "Oznaci is the dative of oznaka (tag) after prema, whereas označi is the imperative of označiti (mark)."
+    },
+    "lt\u001fsettings.themeDarkDesc\u001fPatogi akims su tamsiai pilka palete": {
+      "locale": "lt",
+      "key": "settings.themeDarkDesc",
+      "folded": "palete",
+      "twin": "paletė",
+      "reason": "Palete is the instrumental singular of paletė, required after su; paletė is the nominative."
     }
   }
 }
