@@ -425,6 +425,45 @@ describe('pre-review #1643: error without start, read-only marker, late-start ra
         expect(errorEntries[0].message).toContain('/home/u/Downloads/docs');
         expect(errorEntries[0].message).not.toContain('/remote/docs');
     });
+
+    it('(l) a running transfer keeps its bound target across 100+ other start/complete cycles; its error does not consume another transfer\'s pending target', async () => {
+        const { entries, controls } = await mount('/', '/home/u');
+        controls.pendingFileTargetPaths.current.set('a.bin', ['/a/a.bin']);
+        await emit({ event_type: 'start', transfer_id: 't-a', filename: 'a.bin', direction: 'upload' });
+
+        // 101 other targeted transfers start and complete while A runs.
+        for (let i = 0; i < 101; i++) {
+            controls.pendingFileTargetPaths.current.set(`f${i}.bin`, [`/x/f${i}.bin`]);
+            await emit({ event_type: 'start', transfer_id: `t-${i}`, filename: `f${i}.bin`, direction: 'upload' });
+            await emit({ event_type: 'complete', transfer_id: `t-${i}`, filename: `f${i}.bin`, direction: 'upload' });
+        }
+
+        // B registers the same filename as A while A is still running.
+        controls.pendingFileTargetPaths.current.set('a.bin', ['/b/a.bin']);
+        await emit({ event_type: 'error', transfer_id: 't-a', filename: 'a.bin', direction: 'upload', message: 'boom' });
+
+        const aError = entries.filter(e => e.status === 'error').find(e => e.message.includes('boom'));
+        expect(aError).toBeDefined();
+        expect(aError!.message).toContain('/a/a.bin'); // A's own bound target
+        expect(aError!.message).not.toContain('/b/a.bin');
+        // B's pending target was not consumed by A's terminal event.
+        expect(controls.pendingFileTargetPaths.current.get('a.bin')).toEqual(['/b/a.bin']);
+    });
+
+    it('(m) a pre-start download error names the registered local destination, not the event\'s remote path', async () => {
+        const { entries, controls } = await mount('/remote', '/home/u');
+        controls.pendingFileTargetPaths.current.set('docs', ['/home/u/Downloads/docs']);
+
+        // The folder download's invoke failed before its start: the event
+        // carries the remote source path.
+        await emit({ event_type: 'error', transfer_id: 'dl-1', filename: 'docs', direction: 'download', path: '/remote/docs', message: 'io error' });
+
+        const errorEntries = entries.filter(e => e.status === 'error');
+        expect(errorEntries).toHaveLength(1);
+        expect(errorEntries[0].message).toContain('/home/u/Downloads/docs');
+        expect(errorEntries[0].message).not.toContain('/remote/docs');
+        expect(controls.pendingFileTargetPaths.current.get('docs')).toBeUndefined();
+    });
 });
 
 describe('transfer.resumeConnectConfirm plural', () => {

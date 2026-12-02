@@ -281,6 +281,9 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       if (completedTransferIds.current.size > 500) {
         completedTransferIds.current = new Set([...completedTransferIds.current].slice(-250));
       }
+      // A terminal transfer releases its bound target: only a running
+      // transfer keeps one.
+      transferIdToBoundTarget.current.delete(transferId);
     };
 
     const completeQueueRow = (id: string) => {
@@ -575,6 +578,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
             });
             transferIdToLogId.current.delete(data.transfer_id);
           }
+          transferIdToBoundTarget.current.delete(data.transfer_id);
         }
         return;
       }
@@ -612,8 +616,22 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           // of another same-named transfer must not consume the next entry.
           transferIdToBoundTarget.current.set(data.transfer_id, knownTarget);
           if (transferIdToBoundTarget.current.size > 100) {
-            const oldest = transferIdToBoundTarget.current.keys().next().value;
-            if (oldest !== undefined) transferIdToBoundTarget.current.delete(oldest);
+            // Never evict a running transfer's binding: its terminal event
+            // must still find its own target. Evict the oldest finished one;
+            // only if every binding belongs to a running transfer, evict the
+            // oldest at all (the map stays bounded).
+            let evicted = false;
+            for (const id of transferIdToBoundTarget.current.keys()) {
+              if (!transferIdToLogId.current.has(id)) {
+                transferIdToBoundTarget.current.delete(id);
+                evicted = true;
+                break;
+              }
+            }
+            if (!evicted) {
+              const oldest = transferIdToBoundTarget.current.keys().next().value;
+              if (oldest !== undefined) transferIdToBoundTarget.current.delete(oldest);
+            }
           }
         }
         let logId = '';
@@ -788,6 +806,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         }
         transferIdToQueueId.current.delete(data.transfer_id);
         singleFileTransferIds.current.delete(data.transfer_id);
+        transferIdToBoundTarget.current.delete(data.transfer_id);
         const existingLane = toastLanesRef.current.get(data.transfer_id);
         if (existingLane) {
           toastLanesRef.current.set(data.transfer_id, {
@@ -1095,8 +1114,12 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         const boundTarget = transferIdToBoundTarget.current.get(data.transfer_id);
         if (boundTarget !== undefined) transferIdToBoundTarget.current.delete(data.transfer_id);
         const knownTarget = boundTarget ?? peekPendingFileEntry(pendingFileTargetPaths.current, data.filename);
+        // The registered target wins over the event's own path: on a folder
+        // download the event's path is the remote source, and the failure
+        // line must name the local destination written to.
         const displayName = transferIdToDisplayPath.current.get(data.transfer_id)
-          || (data.path && data.path.trim().length > 0 ? data.path : knownTarget)
+          || knownTarget
+          || (data.path && data.path.trim().length > 0 ? data.path : undefined)
           || resolveTransferDisplayPath(data, optRef.current.currentLocalPath, optRef.current.currentRemotePath);
         if (boundTarget === undefined && knownTarget !== undefined) takePendingFileEntry(pendingFileTargetPaths.current, data.filename);
         const errorKey = data.direction === 'upload' ? 'activity.upload_error' : 'activity.download_error';
@@ -1202,6 +1225,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           transferIdToQueueId.current.delete(data.transfer_id);
         }
         transferIdToDisplayPath.current.delete(data.transfer_id);
+        transferIdToBoundTarget.current.delete(data.transfer_id);
 
         cleanupTrackedTransferEntries(
           data.transfer_id,
