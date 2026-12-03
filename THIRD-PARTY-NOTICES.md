@@ -686,7 +686,7 @@ source version and its SHA-256.
 | phf_shared | 0.13.1 | MIT | [Link](https://github.com/rust-phf/rust-phf) |
 | pin-project | 1.1.13 | Apache-2.0 OR MIT | [Link](https://github.com/taiki-e/pin-project) |
 | pin-project-internal | 1.1.13 | Apache-2.0 OR MIT | [Link](https://github.com/taiki-e/pin-project) |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | [Link](https://github.com/taiki-e/pin-project-lite) |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | [Link](https://github.com/taiki-e/pin-project-lite) |
 | piper | 0.2.5 | MIT OR Apache-2.0 | [Link](https://github.com/smol-rs/piper) |
 | pkcs1 | 0.7.5 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats/tree/master/pkcs1) |
 | pkcs1 | 0.8.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats) |
@@ -1485,7 +1485,7 @@ SOFTWARE.
   - No copyright notice is shipped in the package
 - `pin-project-internal@1.1.13` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
-- `pin-project-lite@0.2.17` (cargo, file: `LICENSE-APACHE`)
+- `pin-project-lite@0.2.19` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
 - `portable-atomic@1.15.0` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
@@ -3085,7 +3085,7 @@ limitations under the License.
   - No copyright notice is shipped in the package
 - `pin-project-internal@1.1.13` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
-- `pin-project-lite@0.2.17` (cargo, file: `LICENSE-MIT`)
+- `pin-project-lite@0.2.19` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
 - `piper@0.2.5` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
