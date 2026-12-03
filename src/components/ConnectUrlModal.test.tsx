@@ -4,10 +4,11 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, createElement } from 'react';
+import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConnectUrlModal } from './ConnectUrlModal';
+import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
 
 const invoke = vi.hoisted(() => vi.fn());
 const saveLaunchUrlProfile = vi.hoisted(() => vi.fn());
@@ -16,6 +17,7 @@ vi.mock('../i18n', () => ({
     useTranslation: () => (key: string) => key,
 }));
 vi.mock('../utils/connectUrlSave', () => ({ saveLaunchUrlProfile }));
+vi.mock('../utils/serverProfileStore', () => ({ PROFILES_CHANGED_EVENT: 'aeroftp-profiles-changed' }));
 
 let root: Root;
 let host: HTMLDivElement;
@@ -381,5 +383,79 @@ describe('ConnectUrlModal', () => {
         await typeInto(pw, 'hunter2');
         await flush();
         expect(host.textContent).not.toContain('STORE_NOT_READY');
+    });
+
+    it('StrictMode: an uninterrupted submission still saves, connects and closes once', async () => {
+        const onClose = vi.fn();
+        invoke.mockImplementation(async (cmd: string) => {
+            if (cmd === 'parse_launch_url') {
+                return { kind: 'remoteUrl', protocol: 'sftp', server: 'example.com', port: 22, username: 'bob' };
+            }
+            return undefined;
+        });
+        saveLaunchUrlProfile.mockResolvedValue({ id: 'srv_1' });
+        await act(async () => {
+            root.render(createElement(StrictMode, null, createElement(ConnectUrlModal, { onClose })));
+        });
+        const el = input();
+        await typeInto(el, 'sftp://bob@example.com/reports');
+        const checkbox = host.querySelector('#connect-url-save') as HTMLInputElement;
+        await act(async () => { checkbox.click(); });
+        await key(el, 'Enter');
+        await flush();
+        // The StrictMode effect replay must not leave the cancellation flag
+        // set on the live dialog: the submit runs to the end exactly once.
+        expect(saveLaunchUrlProfile).toHaveBeenCalledTimes(1);
+        expect(invoke).toHaveBeenCalledWith('open_launch_url', { url: 'sftp://bob@example.com/reports', password: null });
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('clears the URL and password and closes when the account changes while the dialog is open', async () => {
+        const onClose = vi.fn();
+        invoke.mockResolvedValue(undefined);
+        await render(onClose);
+        const el = input();
+        await typeInto(el, 'sftp://bob:secret@example.com/reports');
+        const pw = host.querySelector('input[type="password"]') as HTMLInputElement;
+        await typeInto(pw, 'hunter2');
+        expect(el.value).toContain('secret');
+        expect(pw.value).toBe('hunter2');
+        await act(async () => {
+            window.dispatchEvent(new CustomEvent('aeroftp-profiles-changed', { detail: { accountChanged: true } }));
+        });
+        await flush();
+        expect(el.value).toBe('');
+        // The masked field is cleared too (with an empty URL the password
+        // field itself is no longer rendered).
+        expect((host.querySelector('input[type="password"]') as HTMLInputElement | null)?.value ?? '').toBe('');
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('Delete on a button inside the dialog does not reach the global file shortcut', async () => {
+        const onDelete = vi.fn();
+        const Harness = () => {
+            useKeyboardShortcuts({ Delete: onDelete });
+            return createElement(ConnectUrlModal, { onClose: () => {} });
+        };
+        await act(async () => { root.render(createElement(Harness)); });
+        // A button of the real dialog (the close X) holds the focus.
+        const button = host.querySelector('button[aria-label="common.close"]') as HTMLButtonElement;
+        expect(button).toBeTruthy();
+        await act(async () => { button.focus(); });
+        await act(async () => {
+            button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }));
+        });
+        expect(onDelete).not.toHaveBeenCalled();
+        // The same key outside the dialog still deletes (focus left the island).
+        await act(async () => { (document.activeElement as HTMLElement | null)?.blur(); });
+        await act(async () => {
+            document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }));
+        });
+        expect(onDelete).toHaveBeenCalledTimes(1);
+    });
+
+    it('the Finnish saveToServers label is the reviewed wording', () => {
+        const fi = JSON.parse(readFileSync(resolve(__dirname, '../i18n/locales/fi.json'), 'utf8'));
+        expect(fi.translations.connectUrl.saveToServers).toBe('Tallenna Omiin palvelimiin');
     });
 });

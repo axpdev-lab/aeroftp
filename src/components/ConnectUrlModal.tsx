@@ -20,6 +20,7 @@ import {
     type UrlSchemeSuggestion,
 } from '../utils/connectUrlSchemes';
 import { saveLaunchUrlProfile } from '../utils/connectUrlSave';
+import { PROFILES_CHANGED_EVENT } from '../utils/serverProfileStore';
 
 interface ConnectUrlModalProps {
     onClose: () => void;
@@ -66,8 +67,34 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
         onClose();
     };
     // The parent unmounts the modal on account lock or account change too:
-    // the same invalidation applies to a pending submission.
-    useEffect(() => () => { cancelledRef.current = true; }, []);
+    // the same invalidation applies to a pending submission. StrictMode
+    // replays this effect's setup and cleanup in development while keeping
+    // the state, so the setup resets the flag the cleanup of the replay set:
+    // a live dialog must start uncancelled.
+    useEffect(() => {
+        cancelledRef.current = false;
+        return () => { cancelledRef.current = true; };
+    }, []);
+    // An account switch or a lock while the dialog is open discards what it
+    // holds (a URL may carry inline credentials): clear every field here too,
+    // so no URL or password typed under the previous account survives, and
+    // close through the parent.
+    const onCloseRef = useRef(onClose);
+    useEffect(() => { onCloseRef.current = onClose; });
+    useEffect(() => {
+        const onProfilesChanged = (event: Event) => {
+            if (!(event as CustomEvent<{ accountChanged?: boolean }>).detail?.accountChanged) return;
+            cancelledRef.current = true;
+            setValue('');
+            setPassword('');
+            setSaveToServers(false);
+            setProfileName('');
+            setError(null);
+            onCloseRef.current();
+        };
+        window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+        return () => window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+    }, []);
     const { requestClose, onBackdropClick } = useGuardedClose({ guard: null, onClose: close, escape: true });
 
     const suggestions = filterSuggestions(value);

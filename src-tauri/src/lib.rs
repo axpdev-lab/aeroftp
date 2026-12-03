@@ -16247,8 +16247,10 @@ async fn open_launch_url(
 /// Parse a launch URL exactly like `open_launch_url` but without queueing it:
 /// the Connect to URL... dialog reads the request to pre-fill and store a
 /// "Save to My Servers" profile. Same parser, same errors, raw URL never
-/// logged. The request's `password` field travels back over IPC the same way
-/// the queued single-instance request travels to the webview.
+/// logged. A password (inline in the URL or the dialog's masked field) never
+/// travels back over IPC: the request carries only an opaque `launchSecret`
+/// handle that this process resolves when the connection or the vault write
+/// needs it.
 #[tauri::command]
 async fn parse_launch_url(
     url: String,
@@ -24638,8 +24640,47 @@ async fn store_credential(
     account: String,
     password: String,
     expected_user_id: Option<i64>,
+    secret_handle: Option<String>,
+    launch_target: Option<serde_json::Value>,
 ) -> Result<(), String> {
     only_main_window(webview.label(), "store_credential")?;
+    // A launch handle resolves here, in this process: the cleartext secret of
+    // a launch URL never crosses IPC, the webview passes only the handle and
+    // the connection the link named. Both a cleartext password and a handle
+    // together are refused.
+    let password = match secret_handle.as_deref().filter(|h| !h.is_empty()) {
+        Some(handle) => {
+            if !password.is_empty() {
+                return Err("pass either password or secretHandle, not both".to_string());
+            }
+            let target =
+                launch_target.ok_or_else(|| "secretHandle requires launchTarget".to_string())?;
+            let text = |key: &str| target.get(key).and_then(|v| v.as_str()).unwrap_or("");
+            let protocol = text("protocol").to_string();
+            let server = text("server").to_string();
+            let username = text("username").to_string();
+            let port = target.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            let provider_id = target.get("providerId").and_then(|v| v.as_str());
+            let options: std::collections::BTreeMap<String, serde_json::Value> = target
+                .get("options")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|err| err.to_string())?
+                .unwrap_or_default();
+            let destination = crate::open_request::launch_destination(
+                &protocol,
+                &server,
+                port,
+                &username,
+                provider_id,
+                &options,
+            )?;
+            crate::launch_url::launch_secret::resolve(handle, &protocol, &destination, &username)?
+                .secret
+        }
+        None => password,
+    };
     let store = credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "STORE_NOT_READY".to_string())?;
     // Dual-write. The vault is written for every key (source of truth +
@@ -24688,10 +24729,20 @@ async fn get_credential(webview: tauri::Webview, account: String) -> Result<Stri
 }
 
 #[tauri::command]
-async fn delete_credential(webview: tauri::Webview, account: String) -> Result<(), String> {
+async fn delete_credential(
+    webview: tauri::Webview,
+    account: String,
+    expected_user_id: Option<i64>,
+) -> Result<(), String> {
     only_main_window(webview.label(), "delete_credential")?;
     let store = credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "STORE_NOT_READY".to_string())?;
+    // Like store_credential: a caller that read the data under one account
+    // passes it here, and an account that changed since is refused instead of
+    // deleting from the wrong partition.
+    let user_id = user_partitions::active_user_for_save()
+        .map_err(|e| format!("Failed to delete credential: {}", e))?;
+    user_partitions::credential_write_user_guard(user_id, expected_user_id)?;
     delete_credential_for_active_account(store, account).await
 }
 
@@ -28813,6 +28864,41 @@ mod linux_renderer_tests {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 // The self-test build exits before the app: the rest of `run` is not reached.
 #[cfg_attr(feature = "page-load-selftest", allow(unreachable_code))]
+/// Every (item id, accelerator) the initial native menu binds. One
+/// accelerator must map to exactly one command: on Windows muda builds the
+/// accelerator table from a HashMap and a duplicate resolves to an arbitrary
+/// item, on macOS to the first in menu order, so a shortcut shared by two
+/// items silently steals one of the two features. The `accel` wrapper in
+/// `run` reads this table (and drops the accelerators on Linux, where the
+/// desktop's own shortcut system owns them); `menu_accelerator_tests` pins
+/// the one-to-one mapping.
+const INITIAL_MENU_ACCELERATORS: &[(&str, &str)] = &[
+    ("quit", "CmdOrCtrl+Q"),
+    ("settings", "CmdOrCtrl+,"),
+    ("refresh", "CmdOrCtrl+R"),
+    ("shortcuts", "F1"),
+    ("new_folder", "CmdOrCtrl+N"),
+    ("connect_url", "CmdOrCtrl+L"),
+    ("toggle_debug_mode", "CmdOrCtrl+Shift+F12"),
+    ("rename", "F2"),
+    ("delete", "Delete"),
+    ("toggle_devtools", "CmdOrCtrl+Shift+D"),
+    ("toggle_editor", "CmdOrCtrl+1"),
+    ("toggle_terminal", "CmdOrCtrl+2"),
+    ("toggle_agent", "CmdOrCtrl+3"),
+    ("toggle_aerofile", "CmdOrCtrl+Shift+A"),
+    ("toggle_theme", "CmdOrCtrl+T"),
+];
+
+/// The accelerator the initial menu binds to `id`, from
+/// [`INITIAL_MENU_ACCELERATORS`].
+fn initial_menu_accelerator(id: &str) -> Option<&'static str> {
+    INITIAL_MENU_ACCELERATORS
+        .iter()
+        .find(|(item, _)| *item == id)
+        .map(|(_, accel)| *accel)
+}
+
 pub fn run() {
     // The WKWebView page-load self-test (U11): a build made with this
     // feature (CI, on demand) runs it on the main thread and exits. Never in
@@ -29432,26 +29518,35 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             webview_pinch::install(&_main);
 
-            let accel = |shortcut: &'static str| -> Option<&'static str> {
+            let accel = |id: &'static str| -> Option<&'static str> {
+                // The table is read on every platform (and pinned by its
+                // test); Linux then drops the accelerators, as the desktop's
+                // own shortcut system owns them.
+                let bound = initial_menu_accelerator(id);
                 #[cfg(target_os = "linux")]
                 {
-                    let _ = shortcut;
+                    let _ = bound;
                     None
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    Some(shortcut)
+                    bound
                 }
             };
 
             // Create menu items
-            let quit = MenuItem::with_id(app, "quit", "Quit AeroFTP", true, accel("CmdOrCtrl+Q"))?;
+            let quit = MenuItem::with_id(app, "quit", "Quit AeroFTP", true, accel("quit"))?;
             let about = MenuItem::with_id(app, "about", "About AeroFTP", true, None::<&str>)?;
             let settings =
-                MenuItem::with_id(app, "settings", "Settings...", true, accel("CmdOrCtrl+,"))?;
-            let refresh = MenuItem::with_id(app, "refresh", "Refresh", true, accel("CmdOrCtrl+R"))?;
-            let shortcuts =
-                MenuItem::with_id(app, "shortcuts", "Keyboard Shortcuts", true, accel("F1"))?;
+                MenuItem::with_id(app, "settings", "Settings...", true, accel("settings"))?;
+            let refresh = MenuItem::with_id(app, "refresh", "Refresh", true, accel("refresh"))?;
+            let shortcuts = MenuItem::with_id(
+                app,
+                "shortcuts",
+                "Keyboard Shortcuts",
+                true,
+                accel("shortcuts"),
+            )?;
             let support =
                 MenuItem::with_id(app, "support", "Support Development ❤️", true, None::<&str>)?;
 
@@ -29462,19 +29557,13 @@ pub fn run() {
                 "File",
                 true,
                 &[
-                    &MenuItem::with_id(
-                        app,
-                        "new_folder",
-                        "New Folder",
-                        true,
-                        accel("CmdOrCtrl+N"),
-                    )?,
+                    &MenuItem::with_id(app, "new_folder", "New Folder", true, accel("new_folder"))?,
                     &MenuItem::with_id(
                         app,
                         "connect_url",
                         "Connect to URL...",
                         true,
-                        accel("CmdOrCtrl+L"),
+                        accel("connect_url"),
                     )?,
                     &PredefinedMenuItem::separator(app)?,
                     &settings,
@@ -29484,7 +29573,7 @@ pub fn run() {
                         "toggle_debug_mode",
                         "Debug Mode",
                         true,
-                        accel("CmdOrCtrl+Shift+F12"),
+                        accel("toggle_debug_mode"),
                     )?,
                     &MenuItem::with_id(
                         app,
@@ -29514,8 +29603,8 @@ pub fn run() {
                     &PredefinedMenuItem::separator(app)?,
                     &PredefinedMenuItem::select_all(app, None)?,
                     &PredefinedMenuItem::separator(app)?,
-                    &MenuItem::with_id(app, "rename", "Rename", true, accel("F2"))?,
-                    &MenuItem::with_id(app, "delete", "Delete", true, accel("Delete"))?,
+                    &MenuItem::with_id(app, "rename", "Rename", true, accel("rename"))?,
+                    &MenuItem::with_id(app, "delete", "Delete", true, accel("delete"))?,
                 ],
             )?;
 
@@ -29531,7 +29620,7 @@ pub fn run() {
                         "toggle_devtools",
                         "Toggle DevTools",
                         true,
-                        accel("CmdOrCtrl+Shift+D"),
+                        accel("toggle_devtools"),
                     )?,
                     &PredefinedMenuItem::separator(app)?,
                     &MenuItem::with_id(
@@ -29539,21 +29628,21 @@ pub fn run() {
                         "toggle_editor",
                         "Toggle Editor",
                         true,
-                        accel("CmdOrCtrl+1"),
+                        accel("toggle_editor"),
                     )?,
                     &MenuItem::with_id(
                         app,
                         "toggle_terminal",
                         "Toggle Terminal",
                         true,
-                        accel("CmdOrCtrl+2"),
+                        accel("toggle_terminal"),
                     )?,
                     &MenuItem::with_id(
                         app,
                         "toggle_agent",
                         "Toggle Agent",
                         true,
-                        accel("CmdOrCtrl+3"),
+                        accel("toggle_agent"),
                     )?,
                 ],
             )?;
@@ -29569,7 +29658,7 @@ pub fn run() {
                         "toggle_aerofile",
                         "AeroFile",
                         true,
-                        accel("CmdOrCtrl+L"),
+                        accel("toggle_aerofile"),
                     )?,
                     &PredefinedMenuItem::separator(app)?,
                     &refresh,
@@ -29579,7 +29668,7 @@ pub fn run() {
                         "toggle_theme",
                         "Toggle Theme",
                         true,
-                        accel("CmdOrCtrl+T"),
+                        accel("toggle_theme"),
                     )?,
                     &PredefinedMenuItem::separator(app)?,
                     &devtools_submenu,
@@ -37938,5 +38027,48 @@ mod inline_session_token_selector_tests {
         assert_eq!(inline_s3_session_token(Some(&json!({"other": "x"}))), None);
         let non_string = json!({"sessionToken": 42});
         assert_eq!(inline_s3_session_token(Some(&non_string)), None);
+    }
+}
+
+#[cfg(test)]
+mod menu_accelerator_tests {
+    use super::*;
+
+    #[test]
+    fn every_initial_menu_accelerator_maps_to_exactly_one_command() {
+        let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for (id, accel) in INITIAL_MENU_ACCELERATORS {
+            let previous = seen.insert(accel, id);
+            assert!(
+                previous.is_none(),
+                "accelerator {accel} is bound to both {previous:?} and {id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_menu_item_with_an_accelerator_is_in_the_table() {
+        for id in [
+            "quit",
+            "settings",
+            "refresh",
+            "shortcuts",
+            "new_folder",
+            "connect_url",
+            "toggle_debug_mode",
+            "rename",
+            "delete",
+            "toggle_devtools",
+            "toggle_editor",
+            "toggle_terminal",
+            "toggle_agent",
+            "toggle_aerofile",
+            "toggle_theme",
+        ] {
+            assert!(
+                initial_menu_accelerator(id).is_some(),
+                "menu item {id} has no accelerator row"
+            );
+        }
     }
 }

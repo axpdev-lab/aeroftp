@@ -147,21 +147,22 @@ const hostsMatch = (a: string, b: string): boolean => {
   return region !== undefined && region === awsRegionFromHost(b);
 };
 
-/** The host and port of an endpoint option: the host without any scheme, and
- *  the port when the endpoint spells one. */
-const endpointHostPort = (endpoint: string | undefined): { host: string; port?: number } | null => {
+/** The host of an endpoint option and, separately, the port it spells (when
+ *  it spells one) and the port its scheme dials when it does not. The backend
+ *  (`normalize_s3_endpoint`) adds the connection's configured port to an
+ *  endpoint that names none, and otherwise leaves the scheme's own default,
+ *  so the comparison has to keep the two apart. */
+const endpointHostPort = (
+  endpoint: string | undefined,
+): { host: string; port?: number; schemeDefaultPort?: number } | null => {
   const value = (endpoint || '').trim();
   if (!value) return null;
   try {
     const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`);
     if (!url.hostname) return null;
-    // An endpoint that spells no port dials the scheme's own one: 80 for
-    // `http:`, 443 for `https:` (the scheme an endpoint without one gets),
-    // not the connection protocol's default.
-    const port = url.port
-      ? Number(url.port)
-      : url.protocol === 'http:' ? 80 : url.protocol === 'https:' ? 443 : undefined;
-    return { host: url.hostname.toLowerCase(), port };
+    const port = url.port ? Number(url.port) : undefined;
+    const schemeDefaultPort = url.protocol === 'http:' ? 80 : url.protocol === 'https:' ? 443 : undefined;
+    return { host: url.hostname.toLowerCase(), port, schemeDefaultPort };
   } catch {
     return null;
   }
@@ -182,7 +183,14 @@ const sideHostPort = (
   const host = (side.host || '').toLowerCase();
   if (protocol !== 's3' || (host && host !== 's3.amazonaws.com')) return { host, port: fallbackPort };
   const explicit = endpointHostPort(side.options?.endpoint);
-  if (explicit) return { host: explicit.host, port: explicit.port ?? fallbackPort };
+  if (explicit) {
+    // The port the backend dials for this endpoint: the one it spells, else
+    // the connection's configured port (`normalize_s3_endpoint` adds it),
+    // else the scheme's own default. Never the S3 protocol default alone:
+    // a `port: 9000` profile with a portless endpoint reaches 9000, not 443.
+    const port = explicit.port ?? side.port ?? explicit.schemeDefaultPort ?? fallbackPort;
+    return { host: explicit.host, port };
+  }
   const regionOption = (side.options?.region || '').trim().toLowerCase();
   const region = regionOption || awsRegionFromHost(host) || 'us-east-1';
   return { host: awsHostForRegion(region), port: fallbackPort };

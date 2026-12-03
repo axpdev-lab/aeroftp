@@ -6,9 +6,18 @@
  * in the active account's vault-backed list and write the secret only into
  * the encrypted vault under `server_<id>`, never into the profile's options
  * or localStorage. Fail closed: `readSavedServerProfilesForWrite` throws when
- * the vault is locked or the active partition cannot be reached, and the
+ * the vault is locked or the active partition cannot be reached, and every
  * write carries the account id and revision so an account switch or a
  * concurrent save is refused instead of overwriting.
+ *
+ * The credential is written FIRST, bound to the account the read came from:
+ * an account switch before that write is refused and nothing at all is
+ * written, so no orphan profile is left in the previous account; only once
+ * the secret is in the vault is the profile list stored, so a refused
+ * profile write leaves a previously saved profile of the same id exactly as
+ * it was, never removed. The secret itself may arrive as a launch handle
+ * (`options.launchSecret`): the backend resolves it in Rust and the cleartext
+ * never crosses IPC.
  */
 
 import { invoke } from '@tauri-apps/api/core';
@@ -42,16 +51,22 @@ export async function saveLaunchUrlProfile(
     maskedPassword: string | undefined,
 ): Promise<ServerProfile> {
     // Fail closed: this read throws when the vault is locked or the active
-    // partition cannot be reached, and the write carries the account id and
-    // revision, so a refused save never leaves an orphan vault credential:
-    // the profile list is stored FIRST and the secret only after it lands.
+    // partition cannot be reached, so nothing at all is written.
     const read = await readSavedServerProfilesForWrite();
     const protocol = (request.protocol ?? 'ftp') as ProviderType;
     const id = profileIdForRequest(request, protocol);
     // The masked field wins over an inline URL password only when the URL has
-    // none: the backend already refused both. Either way the secret goes to
-    // the vault, never into the profile record.
-    const secret = maskedPassword || request.password || '';
+    // none: the backend already refused both. A launch handle (the parsed
+    // URL's secret kept in Rust) is preferred over any cleartext here, so the
+    // secret never crosses IPC. Either way it goes to the vault, never into
+    // the profile record.
+    const secretHandle = typeof request.options?.launchSecret === 'string' && request.options.launchSecret
+        ? request.options.launchSecret
+        : undefined;
+    const secret = secretHandle ? '' : (maskedPassword || request.password || '');
+    // The launch handle is a this-process reference, never stored: the saved
+    // profile keeps the connection's own options only.
+    const { launchSecret: _handle, ...profileOptions } = (request.options ?? {}) as Record<string, unknown>;
     const profile: ServerProfile = {
         id,
         name: name.trim() || request.server || request.protocol || 'server',
@@ -59,67 +74,63 @@ export async function saveLaunchUrlProfile(
         // Never port 0: a URL without a port saves the protocol's default.
         port: request.port ?? connectionProtocol(protocol)?.defaultPort ?? 21,
         username: request.username ?? '',
-        hasStoredCredential: !!secret,
+        hasStoredCredential: !!(secret || secretHandle),
         protocol,
         initialPath: request.initialPath ?? undefined,
         providerId: request.providerId ?? undefined,
-        options: request.options as ServerProfile['options'],
+        options: (Object.keys(profileOptions).length > 0 ? profileOptions : undefined) as ServerProfile['options'],
     };
-    // Same id replaces, so a retry of the same URL never duplicates a profile.
-    const stored = await storeSavedServerProfiles(
-        [...read.profiles.filter((p) => p.id !== id), profile],
-        false,
-        read.userId,
-        read.revision,
-    );
-    if (secret) {
-        try {
-            // Bound to the owning account: if the active one changed since
-            // the read, the backend refuses instead of writing the secret
-            // into the other account's partition.
-            await invoke('store_credential', {
-                account: `server_${id}`,
-                password: secret,
-                ...(read.userId === undefined ? {} : { expectedUserId: read.userId }),
-            });
-        } catch (error) {
-            // The profile write already landed: never leave a profile that
-            // claims a stored credential the vault refused. Roll the profile
-            // back out of a fresh read bound to the SAME account; when even
-            // that fails, clear the marker best effort and report the orphan
-            // by id, so the failure stays identifiable instead of silently
-            // reading as a completed rollback.
-            const message = error instanceof Error ? error.message : String(error);
-            try {
-                const fresh = await readSavedServerProfilesForWrite();
-                if (fresh.userId !== read.userId) {
-                    throw new Error('ACCOUNT_CHANGED: the active account changed during the save');
+    if (secret || secretHandle) {
+        // Credential FIRST, bound to the account the read came from: if the
+        // active account changed since, the backend refuses and nothing has
+        // been written yet, so no orphan profile is left in the previous
+        // account and the previous profile of this id keeps its own secret.
+        await invoke('store_credential', {
+            account: `server_${id}`,
+            password: secret,
+            ...(secretHandle
+                ? {
+                    secretHandle,
+                    launchTarget: {
+                        protocol,
+                        server: request.server ?? '',
+                        port: profile.port,
+                        username: profile.username,
+                        providerId: request.providerId ?? undefined,
+                        options: request.options,
+                    },
                 }
-                await storeSavedServerProfiles(
-                    fresh.profiles.filter((p) => p.id !== id),
-                    false,
-                    fresh.userId,
-                    fresh.revision,
-                );
-            } catch (rollbackError) {
-                try {
-                    const fresh = await readSavedServerProfilesForWrite();
-                    if (fresh.userId === read.userId) {
-                        await storeSavedServerProfiles(
-                            fresh.profiles.map((p) => p.id === id ? { ...p, hasStoredCredential: false } : p),
-                            false,
-                            fresh.userId,
-                            fresh.revision,
-                        );
-                    }
-                } catch {
-                    // best-effort marker clear: the named error below is the report
-                }
-                const why = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
-                throw new Error(`${message}; profile ${id} kept without its credential (rollback failed: ${why})`);
-            }
-            throw error;
-        }
+                : {}),
+            ...(read.userId === undefined ? {} : { expectedUserId: read.userId }),
+        });
     }
-    return stored.find((p) => p.id === id) ?? profile;
+    try {
+        // Same id replaces, so a retry of the same URL never duplicates a
+        // profile. This write carries the account id and revision of the read
+        // above: an account switch or a concurrent save in between is refused.
+        const stored = await storeSavedServerProfiles(
+            [...read.profiles.filter((p) => p.id !== id), profile],
+            false,
+            read.userId,
+            read.revision,
+        );
+        return stored.find((p) => p.id === id) ?? profile;
+    } catch (error) {
+        // The profile list was never written, so a previously saved profile
+        // of this id is still exactly as it was. Roll the vault write back
+        // out, bound to the same account, so no orphan credential is left
+        // behind either; a rollback failure is best effort, the original
+        // error below is the report.
+        if (secret || secretHandle) {
+            try {
+                await invoke('delete_credential', {
+                    account: `server_${id}`,
+                    ...(read.userId === undefined ? {} : { expectedUserId: read.userId }),
+                });
+            } catch {
+                // best-effort rollback
+            }
+        }
+        throw error;
+    }
 }

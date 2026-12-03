@@ -29,6 +29,11 @@ pub enum Provenance {
         access_key_id: String,
         key_from_url: bool,
     },
+    /// A password typed into the launch URL itself or into the Connect to
+    /// URL dialog's masked field: held here in the process, never serialized
+    /// into a request, a profile or a log, and never sent back to the
+    /// webview over IPC.
+    Inline(String),
 }
 
 #[derive(Clone)]
@@ -157,6 +162,12 @@ pub(crate) fn resolve_with(
                 },
             )
         }
+        // The secret was captured at parse time and lives only in this
+        // registry: the handle resolves to it for the bound connection only.
+        Provenance::Inline(secret) => Ok(Resolved {
+            secret,
+            session_token: None,
+        }),
     }
 }
 
@@ -496,6 +507,53 @@ mod tests {
             Default::default,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn an_inline_secret_resolves_only_for_the_connection_it_was_bound_to() {
+        let handle = register(
+            "sftp",
+            "example.com",
+            Provenance::Inline("hunter2".to_string()),
+        );
+        let resolved = resolve_with(
+            &handle,
+            "sftp",
+            "example.com",
+            "bob",
+            |_| None,
+            Default::default,
+        )
+        .unwrap();
+        assert_eq!(resolved.secret, "hunter2");
+        assert_eq!(resolved.session_token, None);
+        // Another host, another scheme or an unknown handle all refuse, and
+        // an inline secret never falls back to reading the environment.
+        for (protocol, host) in [("sftp", "evil.example"), ("ftp", "example.com")] {
+            let err = resolve_with(
+                &handle,
+                protocol,
+                host,
+                "bob",
+                |name| Some(format!("env-{name}")),
+                Default::default,
+            )
+            .err()
+            .unwrap();
+            assert!(!err.contains("hunter2"), "{err}");
+            assert!(!err.contains("env-"), "{err}");
+        }
+        let err = resolve_with(
+            "00000000000000000000000000000000",
+            "sftp",
+            "example.com",
+            "bob",
+            |_| None,
+            Default::default,
+        )
+        .err()
+        .unwrap();
+        assert!(!err.contains("hunter2"), "{err}");
     }
 
     #[test]
