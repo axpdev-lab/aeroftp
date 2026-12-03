@@ -101,7 +101,7 @@ pub fn parse_sync_root_identity(
 /// whose deregistration failed, making a retry impossible. `Ok(failed)` with
 /// a non-empty list is fine: the failed roots were persisted for a retry.
 pub fn disable_may_reset_after_heal(heal: &Result<Vec<std::path::PathBuf>, String>) -> bool {
-    matches!(heal, Ok(_))
+    heal.is_ok()
 }
 
 /// Who owns the sync root found at a path.
