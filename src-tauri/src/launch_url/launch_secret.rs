@@ -250,7 +250,18 @@ pub fn secret_destination(config: &crate::providers::ProviderConfig) -> Result<S
                 .map_err(|err| err.to_string())?;
             origin(&swift.auth_url)?
         }
-        _ => config.host.trim().to_ascii_lowercase(),
+        // Every other provider dials host and port separately, so the
+        // destination names both: a handle bound to host:22 must not resolve
+        // for a connect to the same host on another port. The port is the
+        // configured one, else the provider's own default, exactly what the
+        // connection dials.
+        _ => {
+            let host = config.host.trim().to_ascii_lowercase();
+            let port = config
+                .port
+                .unwrap_or_else(|| config.provider_type.default_port());
+            format!("{host}:{port}")
+        }
     };
     Ok(format!("{:?} {destination}", config.provider_type))
 }
@@ -547,6 +558,56 @@ mod tests {
             "00000000000000000000000000000000",
             "sftp",
             "example.com",
+            "bob",
+            |_| None,
+            Default::default,
+        )
+        .err()
+        .unwrap();
+        assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn a_generic_provider_destination_names_the_effective_port() {
+        let config = |port: Option<u16>| crate::providers::ProviderConfig {
+            name: String::new(),
+            provider_type: crate::providers::ProviderType::Sftp,
+            host: "Example.com ".to_string(),
+            port,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra: HashMap::new(),
+        };
+        // The configured port wins; absent, the provider's own default.
+        assert_eq!(
+            secret_destination(&config(Some(2222))).unwrap(),
+            "Sftp example.com:2222"
+        );
+        assert_eq!(
+            secret_destination(&config(None)).unwrap(),
+            "Sftp example.com:22"
+        );
+        // A handle bound to one port does not resolve for another port on
+        // the same host, and the original port still resolves.
+        let handle = register(
+            "sftp",
+            "Sftp example.com:22",
+            Provenance::Inline("hunter2".to_string()),
+        );
+        assert!(resolve_with(
+            &handle,
+            "sftp",
+            "Sftp example.com:22",
+            "bob",
+            |_| None,
+            Default::default
+        )
+        .is_ok());
+        let err = resolve_with(
+            &handle,
+            "sftp",
+            "Sftp example.com:2222",
             "bob",
             |_| None,
             Default::default,

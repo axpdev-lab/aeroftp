@@ -24634,6 +24634,41 @@ fn write_oauth_app<S: profile_import_plan::SecretSlots>(
     profile_import_plan::apply_secret_writes(slots, writes).map(|_| ())
 }
 
+/// Resolve a launch secret handle in this process: the cleartext secret of a
+/// launch URL never crosses IPC. `target` is the connection the link named
+/// (`protocol`, `server`, `port`, `username`, optional `providerId` and
+/// `options`), the same fields the connect sends back.
+fn resolve_launch_secret_handle(
+    handle: &str,
+    target: &serde_json::Value,
+) -> Result<String, String> {
+    let text = |key: &str| target.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let protocol = text("protocol").to_string();
+    let server = text("server").to_string();
+    let username = text("username").to_string();
+    let port = target.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    let provider_id = target.get("providerId").and_then(|v| v.as_str());
+    let options: std::collections::BTreeMap<String, serde_json::Value> = target
+        .get("options")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|err| err.to_string())?
+        .unwrap_or_default();
+    let destination = crate::open_request::launch_destination(
+        &protocol,
+        &server,
+        port,
+        &username,
+        provider_id,
+        &options,
+    )?;
+    Ok(
+        crate::launch_url::launch_secret::resolve(handle, &protocol, &destination, &username)?
+            .secret,
+    )
+}
+
 #[tauri::command]
 async fn store_credential(
     webview: tauri::Webview,
@@ -24655,29 +24690,7 @@ async fn store_credential(
             }
             let target =
                 launch_target.ok_or_else(|| "secretHandle requires launchTarget".to_string())?;
-            let text = |key: &str| target.get(key).and_then(|v| v.as_str()).unwrap_or("");
-            let protocol = text("protocol").to_string();
-            let server = text("server").to_string();
-            let username = text("username").to_string();
-            let port = target.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-            let provider_id = target.get("providerId").and_then(|v| v.as_str());
-            let options: std::collections::BTreeMap<String, serde_json::Value> = target
-                .get("options")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|err| err.to_string())?
-                .unwrap_or_default();
-            let destination = crate::open_request::launch_destination(
-                &protocol,
-                &server,
-                port,
-                &username,
-                provider_id,
-                &options,
-            )?;
-            crate::launch_url::launch_secret::resolve(handle, &protocol, &destination, &username)?
-                .secret
+            resolve_launch_secret_handle(handle, &target)?
         }
         None => password,
     };
@@ -24728,6 +24741,60 @@ async fn get_credential(webview: tauri::Webview, account: String) -> Result<Stri
     }
 }
 
+/// File > Connect to URL... "Save to My Servers": store the profile list and
+/// the vault credential in ONE backend step, bound to the account and the
+/// revision the frontend read. Either both land or neither does: a refused
+/// write (account switch, stale revision, vault failure) preserves the
+/// previous profile and credential exactly as they were. The credential may
+/// arrive as a launch handle, resolved here in this process like in
+/// `store_credential`, so no cleartext secret crosses IPC.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)] // The GUI save dialog's fields travel as one approved request.
+async fn save_launch_url_profile_atomic(
+    webview: tauri::Webview,
+    app: tauri::AppHandle,
+    profiles: Vec<serde_json::Value>,
+    credential_account: Option<String>,
+    credential_secret: Option<String>,
+    secret_handle: Option<String>,
+    launch_target: Option<serde_json::Value>,
+    expected_user_id: Option<i64>,
+    expected_revision: Option<String>,
+) -> Result<Vec<serde_json::Value>, String> {
+    only_main_window(webview.label(), "save_launch_url_profile_atomic")?;
+    let user_id = user_partitions::active_user_for_save()
+        .map_err(|e| format!("Failed to save profile: {e}"))?;
+    user_partitions::credential_write_user_guard(user_id, expected_user_id)?;
+    let secret = match credential_account.as_deref().filter(|a| !a.is_empty()) {
+        Some(_) => match (
+            credential_secret.as_deref().filter(|s| !s.is_empty()),
+            secret_handle.as_deref().filter(|h| !h.is_empty()),
+            launch_target,
+        ) {
+            (Some(secret), _, _) => secret.to_string(),
+            (None, Some(handle), Some(target)) => resolve_launch_secret_handle(handle, &target)?,
+            _ => {
+                return Err(
+                    "a credential needs credentialSecret or secretHandle with launchTarget"
+                        .to_string(),
+                )
+            }
+        },
+        None => String::new(),
+    };
+    let credential = credential_account
+        .filter(|a| !a.is_empty())
+        .map(|account| (account, secret));
+    user_partitions::user_partitions_save_profiles_and_credential(
+        app,
+        profiles,
+        credential,
+        expected_user_id,
+        expected_revision,
+    )
+    .await
+}
+
 #[tauri::command]
 async fn delete_credential(
     webview: tauri::Webview,
@@ -24739,25 +24806,27 @@ async fn delete_credential(
         .ok_or_else(|| "STORE_NOT_READY".to_string())?;
     // Like store_credential: a caller that read the data under one account
     // passes it here, and an account that changed since is refused instead of
-    // deleting from the wrong partition.
+    // deleting from the wrong partition. The checked account is passed on to
+    // the deletion itself, which must not read the active account again: a
+    // switch between the two reads would delete from the new account.
     let user_id = user_partitions::active_user_for_save()
         .map_err(|e| format!("Failed to delete credential: {}", e))?;
     user_partitions::credential_write_user_guard(user_id, expected_user_id)?;
-    delete_credential_for_active_account(store, account).await
+    delete_credential_for_active_account(store, account, user_id).await
 }
 
-/// Dual-delete. Removes from the vault and, best-effort, the active user's
+/// Dual-delete. Removes from the vault and, best-effort, the account's
 /// partition copy, which readers prefer to the vault. Not a mass purge
-/// (that is MUV-6). The account is the one active now, whatever the key:
-/// the call-sites that mirror with an explicit type (OAuth, Jottacloud)
-/// are not prefix-classified, and a copy left behind is read first. A lookup
-/// that fails is an error before either copy changes, never no account.
+/// (that is MUV-6). `user_id` is the account `delete_credential` just checked
+/// against `expected_user_id`: it is used as is, never read again. The
+/// call-sites that mirror with an explicit type (OAuth, Jottacloud) are not
+/// prefix-classified, and a copy left behind is read first. A lookup that
+/// fails is an error before either copy changes, never no account.
 async fn delete_credential_for_active_account(
     store: credential_store::CredentialStore,
     account: String,
+    user_id: Option<i64>,
 ) -> Result<(), String> {
-    let user_id = user_partitions::active_user_id_for_write()
-        .map_err(|e| format!("Failed to delete credential: {}", e))?;
     tauri::async_runtime::spawn_blocking(move || {
         user_partitions::delete_credential_dual_as(&store, user_id, &account)
     })
@@ -30376,6 +30445,7 @@ pub fn run() {
             flatpak_config_import_status,
             flatpak_config_import_apply,
             store_credential,
+            save_launch_url_profile_atomic,
             store_oauth_app,
             store_overlay_metadata,
             get_credential,

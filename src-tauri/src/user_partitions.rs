@@ -2293,6 +2293,44 @@ pub fn replace_expected_server_profiles(
     })
 }
 
+/// Store `user_id`'s profile list and a vault credential in ONE step, under
+/// [`ProfileListLock`]: either both land or neither does. The account check,
+/// the revision check, the list write and the credential write share the hold.
+/// A credential write that fails after the list landed rolls the list back to
+/// the rows it replaced (the vault half undoes itself in
+/// [`store_vault_then_mirror`]), so a previously saved profile keeps its
+/// previous credential, and a refused write changes nothing at all.
+#[allow(clippy::too_many_arguments)] // One atomic save call: list, revision guard and credential travel together.
+pub fn save_profiles_and_credential_at_revision(
+    conn: &mut Connection,
+    store: &CredentialStore,
+    root_key: &[u8; 32],
+    user_id: i64,
+    revision: Option<&str>,
+    profiles: &[Value],
+    credential_id: &str,
+    secret: &str,
+) -> Result<Vec<Value>, String> {
+    let _lock = ProfileListLock::acquire(conn)?;
+    if active_user_id(conn)? != Some(user_id) {
+        return Err(ACCOUNT_CHANGED.to_string());
+    }
+    let (old_list, old_revision) = list_server_profiles_at_revision(conn, root_key, user_id)?;
+    if let Some(expected) = revision {
+        if old_revision != expected {
+            return Err(PROFILES_CHANGED.to_string());
+        }
+    }
+    let stored = replace_server_profiles_under_lock(conn, root_key, user_id, profiles)?;
+    if let Err(err) = store_credential_dual_as(store, Some(user_id), credential_id, secret) {
+        // Roll the list back under the same hold; the previous credential is
+        // intact (the failed vault write undid itself).
+        let _ = replace_server_profiles_under_lock(conn, root_key, user_id, &old_list);
+        return Err(err);
+    }
+    Ok(stored)
+}
+
 /// Read server profiles for a specific user id without changing active_user_id.
 /// This is the back-end for CLI `--user` per-invocation scoping (MU-3): the
 /// caller resolves the target user id (via `cli_find_user_by_name`) and the
@@ -12568,6 +12606,59 @@ pub async fn user_partitions_save_active_server_profiles(
     Ok(stored)
 }
 
+/// [`user_partitions_save_active_server_profiles`] plus an optional vault
+/// credential, stored in ONE step ([`save_profiles_and_credential_at_revision`]):
+/// the profile list and the credential land together or not at all, bound to
+/// `expected_user_id` and `expected_revision`. A refused save leaves the
+/// previous profile and credential exactly as they were.
+pub async fn user_partitions_save_profiles_and_credential(
+    app: AppHandle,
+    mut profiles: Vec<Value>,
+    credential: Option<(String, String)>,
+    expected_user_id: Option<i64>,
+    expected_revision: Option<String>,
+) -> Result<Vec<Value>, String> {
+    crate::launch_url::launch_secret::strip_from_profiles(&mut profiles);
+    init_or_migrate(&app)?;
+    let store = CredentialStore::from_cache().ok_or_else(|| "STORE_NOT_READY".to_string())?;
+    let mut root_key = store.derive_user_partition_wrapping_key();
+    let mut conn = open_or_init(&app)?;
+    let expected = match expected_user_id {
+        Some(user) => user,
+        None => {
+            root_key.zeroize();
+            return Err("NO_ACTIVE_USER: no active account to save under".to_string());
+        }
+    };
+    let result = match &credential {
+        Some((account, secret)) => save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root_key,
+            expected,
+            expected_revision.as_deref(),
+            &profiles,
+            account,
+            secret,
+        ),
+        None => replace_expected_server_profiles(
+            &mut conn,
+            &root_key,
+            expected,
+            expected_revision.as_deref(),
+            &profiles,
+        ),
+    };
+    root_key.zeroize();
+    let stored = result?;
+    match active_user_id(&conn) {
+        Ok(Some(user)) => mirror_latest_profiles_to_legacy_blob(&store, user),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("Could not read the active account to mirror the list: {e}"),
+    }
+    Ok(stored)
+}
+
 /// Replace the active account's list with the legacy blob, for a keystore restore
 /// that holds [`ProfileListLock`]: what it left there is the list to keep. A load must
 /// not come first, since it mirrors the partition over the blob. `None` when the blob
@@ -14089,6 +14180,62 @@ mod tests {
         let path = dir.join("vault.db");
         crate::credential_store::CredentialStore::write_test_vault(&path, &[0x24; 32]);
         CredentialStore::from_verified_key(&path, &[0x24; 32])
+    }
+
+    /// The atomic profile+credential save: a stale revision is refused and
+    /// changes nothing, neither the profile list nor the vault credential.
+    #[test]
+    fn profiles_and_credential_save_is_atomic_against_a_stale_revision() {
+        let _env = crate::test_env::lock();
+        let _guard = test_lock();
+        use crate::credential_store::CredentialStore;
+        let temporary = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", temporary.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("atomic-save-pass").expect("bootstrap");
+        CredentialStore::unlock_with_master("atomic-save-pass", None).expect("unlock");
+        let store = CredentialStore::from_cache().expect("cached vault");
+        init_or_migrate_cli(&store).expect("init partitions");
+        let mut conn = open_or_init_cli().expect("partition DB");
+        let root = store.derive_user_partition_wrapping_key();
+        let user_id = active_user_id(&conn).unwrap().expect("legacy account");
+        let profiles = vec![serde_json::json!({"id":"srv_a","name":"A"})];
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        let stored = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &profiles,
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(store.get("server_srv_a").unwrap(), "first-secret");
+        // A list another writer saved since makes the revision stale: refused,
+        // and neither the list nor any credential changes.
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[serde_json::json!({"id":"srv_b","name":"B"})],
+            "server_srv_b",
+            "second-secret",
+        )
+        .unwrap_err();
+        assert!(err.contains("PROFILES_CHANGED"), "{err}");
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["id"], "srv_a");
+        assert!(store.get("server_srv_b").is_err());
+        assert_eq!(store.get("server_srv_a").unwrap(), "first-secret");
     }
 
     /// The account a save or delete mirrors into is read before the vault

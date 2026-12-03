@@ -23,7 +23,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { OpenRequest, ProviderType, ServerProfile } from '../types';
 import { connectionProtocol } from '../providers/connectionManifest';
-import { readSavedServerProfilesForWrite, storeSavedServerProfiles } from './serverProfileStore';
+import { readSavedServerProfilesForWrite } from './serverProfileStore';
 
 /** A stable id for the connection a launch URL names: saving the same URL
  *  twice lands on the same profile instead of appending a duplicate, so a
@@ -80,57 +80,29 @@ export async function saveLaunchUrlProfile(
         providerId: request.providerId ?? undefined,
         options: (Object.keys(profileOptions).length > 0 ? profileOptions : undefined) as ServerProfile['options'],
     };
-    if (secret || secretHandle) {
-        // Credential FIRST, bound to the account the read came from: if the
-        // active account changed since, the backend refuses and nothing has
-        // been written yet, so no orphan profile is left in the previous
-        // account and the previous profile of this id keeps its own secret.
-        await invoke('store_credential', {
-            account: `server_${id}`,
-            password: secret,
-            ...(secretHandle
-                ? {
-                    secretHandle,
-                    launchTarget: {
-                        protocol,
-                        server: request.server ?? '',
-                        port: profile.port,
-                        username: profile.username,
-                        providerId: request.providerId ?? undefined,
-                        options: request.options,
-                    },
-                }
-                : {}),
-            ...(read.userId === undefined ? {} : { expectedUserId: read.userId }),
-        });
-    }
-    try {
-        // Same id replaces, so a retry of the same URL never duplicates a
-        // profile. This write carries the account id and revision of the read
-        // above: an account switch or a concurrent save in between is refused.
-        const stored = await storeSavedServerProfiles(
-            [...read.profiles.filter((p) => p.id !== id), profile],
-            false,
-            read.userId,
-            read.revision,
-        );
-        return stored.find((p) => p.id === id) ?? profile;
-    } catch (error) {
-        // The profile list was never written, so a previously saved profile
-        // of this id is still exactly as it was. Roll the vault write back
-        // out, bound to the same account, so no orphan credential is left
-        // behind either; a rollback failure is best effort, the original
-        // error below is the report.
-        if (secret || secretHandle) {
-            try {
-                await invoke('delete_credential', {
-                    account: `server_${id}`,
-                    ...(read.userId === undefined ? {} : { expectedUserId: read.userId }),
-                });
-            } catch {
-                // best-effort rollback
+    // One atomic backend step: the profile list and the vault credential land
+    // together or not at all, bound to the account and revision of the read
+    // above. A refused write (account switch, concurrent save, vault failure)
+    // leaves a previously saved profile of this id and its previous credential
+    // exactly as they were, so there is nothing to roll back here. Same id
+    // replaces, so a retry of the same URL never duplicates a profile.
+    const stored = (await invoke('save_launch_url_profile_atomic', {
+        profiles: [...read.profiles.filter((p) => p.id !== id), profile],
+        credentialAccount: secret || secretHandle ? `server_${id}` : null,
+        credentialSecret: secret || null,
+        secretHandle: secretHandle ?? null,
+        launchTarget: secretHandle
+            ? {
+                protocol,
+                server: request.server ?? '',
+                port: profile.port,
+                username: profile.username,
+                providerId: request.providerId ?? null,
+                options: request.options,
             }
-        }
-        throw error;
-    }
+            : null,
+        expectedUserId: read.userId ?? null,
+        expectedRevision: read.revision ?? null,
+    })) as ServerProfile[];
+    return stored.find((p) => p.id === id) ?? profile;
 }
