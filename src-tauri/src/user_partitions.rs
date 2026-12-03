@@ -8912,6 +8912,25 @@ pub fn active_user_for_save() -> Result<Option<i64>, String> {
     active_user_id_for_write()
 }
 
+/// The guard for a credential write whose caller bound its read to one
+/// account (`expected`): when the active account differs, the write is
+/// refused with `ACCOUNT_CHANGED` instead of landing the secret in the other
+/// account's partition. `None` binds to nothing and always passes.
+pub fn credential_write_user_guard(
+    active: Option<i64>,
+    expected: Option<i64>,
+) -> Result<(), String> {
+    if let Some(expected) = expected {
+        if Some(expected) != active {
+            return Err(
+                "ACCOUNT_CHANGED: the active account changed since the read; nothing was stored"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// [`store_active_credential_dual`] for `user_id`, the account active when the
 /// request arrived.
 pub fn store_credential_dual_as(
@@ -13479,6 +13498,20 @@ mod tests {
     use super::*;
     use rusqlite::params;
     use serde_json::json;
+
+    #[test]
+    fn credential_write_user_guard_refuses_a_different_active_account() {
+        // Unbound write: always passes.
+        assert!(credential_write_user_guard(Some(1), None).is_ok());
+        assert!(credential_write_user_guard(None, None).is_ok());
+        // Bound to the active account: passes.
+        assert!(credential_write_user_guard(Some(1), Some(1)).is_ok());
+        // Bound to another account, or to one while none is active: refused,
+        // and the error names the refusal without echoing any secret.
+        let err = credential_write_user_guard(Some(2), Some(1)).unwrap_err();
+        assert!(err.starts_with("ACCOUNT_CHANGED"), "{err}");
+        assert!(credential_write_user_guard(None, Some(1)).is_err());
+    }
 
     /// The locked legacy read answers in the camelCase the frontend reads:
     /// snake_case keys would leave `activeUserId`, `ownerUserId` and

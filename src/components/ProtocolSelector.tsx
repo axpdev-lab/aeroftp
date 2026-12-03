@@ -254,7 +254,7 @@ const getProtocols = (t: (key: string, params?: Record<string, string>) => strin
         name: 'Proton Drive',
         icon: <ProtonDriveLogo size={18} />,
         description: t('protocol.protonDesc'),
-        badge: 'API / CLI',
+        badge: 'E2E 256-bit',
         color: 'text-slate-500',
         isCloudStorage: true,
         tooltip: t('protocol.protonTooltip'),

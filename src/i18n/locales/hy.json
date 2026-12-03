@@ -403,12 +403,12 @@
         "connectUrl": {
             "title": "Կապվել URL",
             "placeholder": "sftp://user@host/path",
-            "signInHint": "Մոտխ URL profile",
-            "password": "Կապվել password",
-            "inlinePasswordWarning": "URL password",
-            "saveToServers": "Կապվել profile",
-            "profileName": "Պրրկիուոնոն",
-            "saveSignInHint": "Կապվել profile"
+            "signInHint": "Մուտքի սխեմաները բացում են համապատասխան պահված պրոֆիլը",
+            "password": "Գաղտնաբառ (ոչ պարտադիր, պահվում է պահոցում)",
+            "inlinePasswordWarning": "Այս URL-ը պարունակում է գաղտնաբառ։ Նախընտրեք Գաղտնաբառ դաշտը կամ պահված պրոֆիլը, որպեսզի գաղտնիքը չհայտնվի URL-ում։",
+            "saveToServers": "Պահել Իմ սերվերներում",
+            "profileName": "Պրոֆիլի անուն",
+            "saveSignInHint": "Մուտքի սխեմաները բացում են առկա պահված պրոֆիլը"
         },
         "browser": {
             "remote": "Հեռավոր",

@@ -29,7 +29,11 @@ const accountTemplate = (scheme: string) => `${scheme}://{account}`;
 export const URL_SCHEME_SUGGESTIONS: UrlSchemeSuggestion[] = [
     { scheme: 'sftp', label: 'SFTP server', template: serverTemplate('sftp'), aliases: ['ssh'] },
     { scheme: 'ftp', label: 'FTP server', template: serverTemplate('ftp') },
-    { scheme: 'ftps', label: 'FTPS server', template: serverTemplate('ftps'), aliases: ['ftpes'] },
+    { scheme: 'ftps', label: 'FTPS server', template: serverTemplate('ftps') },
+    // Explicit TLS on the FTP port is a different mode than implicit FTPS:
+    // the backend reads it as ftp with tls_mode=explicit, so it keeps its own
+    // completion instead of aliasing to ftps://.
+    { scheme: 'ftpes', label: 'FTP with explicit TLS', template: serverTemplate('ftpes') },
     { scheme: 'scp', label: 'SCP', template: serverTemplate('scp') },
     { scheme: 'webdav', label: 'WebDAV', template: 'webdav://{user}@{host}/dav', aliases: ['http', 'https'] },
     { scheme: 'webdavs', label: 'WebDAVs', template: 'webdavs://{user}@{host}/dav' },

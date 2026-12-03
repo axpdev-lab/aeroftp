@@ -188,6 +188,18 @@ const sideHostPort = (
   return { host: awsHostForRegion(region), port: fallbackPort };
 };
 
+/** Whether an S3 side's regional host and its explicit `region` option name
+ *  different regions: `s3://k@s3.eu-west-1.amazonaws.com/?region=eu-central-1`
+ *  is contradictory and must not match a eu-west-1 profile. The global host
+ *  `s3.amazonaws.com` names no region of its own (an explicit `region` picks
+ *  the regional endpoint there), so it never conflicts. */
+const sideRegionConflict = (host: string, regionOption: string | undefined): boolean => {
+  const explicit = (regionOption || '').trim().toLowerCase();
+  if (!explicit) return false;
+  const regional = /^s3\.([a-z0-9-]+)\.amazonaws\.com(\.cn)?$/.exec(host);
+  return !!regional && regional[1] !== explicit;
+};
+
 /** Whether an open session already is the one a launch URL names, so a
  *  second launch switches to it instead of opening a duplicate tab. Another
  *  bucket, S3 endpoint or branch on the same server is another session. */
@@ -199,6 +211,8 @@ export const openSessionMatchesLaunch = (params: ConnectionParams, req: OpenRequ
   return protocol === target.protocol
     && hostsMatch(side.host, targetSide.host)
     && side.port === targetSide.port
+    && !sideRegionConflict((params.server || '').toLowerCase(), params.options?.region)
+    && !sideRegionConflict((req.server || '').toLowerCase(), req.options?.region)
     && (params.options?.bucket || '') === target.bucket
     && normalizedEndpoint(params.options?.endpoint) === target.endpoint
     && (params.options?.githubBranch || '') === target.branch
@@ -217,6 +231,8 @@ export const savedProfileMatchesLaunch = (profile: ServerProfile, req: OpenReque
   return protocol === target.protocol
     && hostsMatch(side.host, targetSide.host)
     && side.port === targetSide.port
+    && !sideRegionConflict((profile.host || '').toLowerCase(), profile.options?.region)
+    && !sideRegionConflict((req.server || '').toLowerCase(), req.options?.region)
     && effectiveUsername(target.protocol, profile.username) === target.username
     && (!target.bucket || (profile.options?.bucket || '') === target.bucket)
     && (!target.endpoint || normalizedEndpoint(profile.options?.endpoint) === target.endpoint);

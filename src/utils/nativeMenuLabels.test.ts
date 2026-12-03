@@ -30,6 +30,15 @@ describe('the native menu follows the language', () => {
         expect(appSource).toContain("invoke('rebuild_menu', { labels: nativeMenuLabels(t) })");
     });
 
+    it('offers Connect to URL in both native File menu builders, wired to the dialog', () => {
+        // The localized builder and the plain-English fallback both carry the
+        // item, with the same id the menu-event handler switches on.
+        const items = libRs.match(/"connect_url",/g) ?? [];
+        expect(items).toHaveLength(2);
+        expect(appSource).toContain("case 'connect_url':");
+        expect(appSource).toContain('setShowConnectUrlModal(true);');
+    });
+
     it('relabels the installed menu in place, with appmenu-gtk-module kept out', () => {
         // appmenu-gtk-module (in Ubuntu's default GTK_MODULES) recursed on the
         // app menu bar until the main thread overflowed its stack whenever a

@@ -1662,23 +1662,29 @@ mod tests {
 
     #[test]
     fn launch_url_request_masked_password_fills_and_never_leaks() {
-        // The masked Password field fills the request when the URL carries
-        // no inline password.
-        let req = launch_url_request("sftp://bob@example.com/reports", Some("hunter2")).unwrap();
-        assert_eq!(req.password.as_deref(), Some("hunter2"));
-        assert!(!req.path.contains("hunter2"));
+        // The environment wins over the URL password, so pin the inline case
+        // with the secret variables cleared under the env lock.
+        let _guard = crate::test_env::lock();
+        with_env(SFTP_SECRET_VARS, &[], || {
+            // The masked Password field fills the request when the URL carries
+            // no inline password.
+            let req =
+                launch_url_request("sftp://bob@example.com/reports", Some("hunter2")).unwrap();
+            assert_eq!(req.password.as_deref(), Some("hunter2"));
+            assert!(!req.path.contains("hunter2"));
 
-        // Both an inline URL password and the masked field are refused, and
-        // the error repeats neither secret.
-        let err =
-            launch_url_request("sftp://bob:inlinepw@example.com/", Some("maskedpw")).unwrap_err();
-        assert!(err.contains("not both"), "{err}");
-        assert!(!err.contains("inlinepw"), "{err}");
-        assert!(!err.contains("maskedpw"), "{err}");
+            // Both an inline URL password and the masked field are refused, and
+            // the error repeats neither secret.
+            let err = launch_url_request("sftp://bob:inlinepw@example.com/", Some("maskedpw"))
+                .unwrap_err();
+            assert!(err.contains("not both"), "{err}");
+            assert!(!err.contains("inlinepw"), "{err}");
+            assert!(!err.contains("maskedpw"), "{err}");
 
-        // An empty masked password changes nothing.
-        let req = launch_url_request("sftp://bob:inlinepw@example.com/", Some("")).unwrap();
-        assert_eq!(req.password.as_deref(), Some("inlinepw"));
+            // An empty masked password changes nothing.
+            let req = launch_url_request("sftp://bob:inlinepw@example.com/", Some("")).unwrap();
+            assert_eq!(req.password.as_deref(), Some("inlinepw"));
+        });
     }
 
     #[test]

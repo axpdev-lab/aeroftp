@@ -17759,6 +17759,14 @@ fn rebuild_menu_on_main(
                 accel("CmdOrCtrl+N"),
             )
             .map_err(|e| e.to_string())?,
+            &MenuItem::with_id(
+                &app,
+                "connect_url",
+                get("connectToUrl", "Connect to URL..."),
+                true,
+                accel("CmdOrCtrl+L"),
+            )
+            .map_err(|e| e.to_string())?,
             &PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?,
             &settings,
             &PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?,
@@ -24629,6 +24637,7 @@ async fn store_credential(
     webview: tauri::Webview,
     account: String,
     password: String,
+    expected_user_id: Option<i64>,
 ) -> Result<(), String> {
     only_main_window(webview.label(), "store_credential")?;
     let store = credential_store::CredentialStore::from_cache()
@@ -24644,6 +24653,10 @@ async fn store_credential(
     // job runs or its write gets the lock.
     let user_id = user_partitions::active_user_for_save()
         .map_err(|e| format!("Failed to store credential: {}", e))?;
+    // A caller that read the data it pairs this secret with under one account
+    // passes that account here: when the active one changed since, refuse
+    // instead of writing the secret into the new account's partition.
+    user_partitions::credential_write_user_guard(user_id, expected_user_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         user_partitions::store_credential_dual_as(&store, user_id, &account, &password)
     })
@@ -29455,6 +29468,13 @@ pub fn run() {
                         "New Folder",
                         true,
                         accel("CmdOrCtrl+N"),
+                    )?,
+                    &MenuItem::with_id(
+                        app,
+                        "connect_url",
+                        "Connect to URL...",
+                        true,
+                        accel("CmdOrCtrl+L"),
                     )?,
                     &PredefinedMenuItem::separator(app)?,
                     &settings,

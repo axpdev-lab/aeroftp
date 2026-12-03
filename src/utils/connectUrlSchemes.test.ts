@@ -46,7 +46,7 @@ describe('filterSuggestions', () => {
 
     it('covers the non-alias schemes of launch_url.rs', () => {
         const schemes = URL_SCHEME_SUGGESTIONS.map((s) => s.scheme);
-        for (const expected of ['ftp', 'ftps', 'sftp', 'scp', 'webdav', 'webdavs', 's3', 'mega', 'proton', 'azure', 'filen', 'github', 'gitlab', 'googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'twake']) {
+        for (const expected of ['ftp', 'ftps', 'ftpes', 'sftp', 'scp', 'webdav', 'webdavs', 's3', 'mega', 'proton', 'azure', 'filen', 'github', 'gitlab', 'googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'twake']) {
             expect(schemes).toContain(expected);
         }
         // Aliases stay unlisted, like in the backend's help text.
@@ -149,9 +149,11 @@ describe('suggestionForValue', () => {
         expect(suggestionForValue('nope')).toBeNull();
     });
 
-    it('resolves the backend-only aliases ftpes, http and https too', () => {
-        expect(suggestionForValue('ftpes://nas.lan')?.scheme).toBe('ftps');
+    it('keeps ftpes as its own completion (explicit TLS is not ftps), and resolves http/https to webdav', () => {
+        expect(suggestionForValue('ftpes://nas.lan')?.scheme).toBe('ftpes');
+        expect(suggestionForValue('ftpes://nas.lan')?.template).toBe('ftpes://{user}@{host}/{path}');
         expect(suggestionForValue('ftpes://nas.lan')?.signIn).toBeUndefined();
+        expect(suggestionForValue('ftps://nas.lan')?.scheme).toBe('ftps');
         expect(suggestionForValue('https://dav.example.com')?.scheme).toBe('webdav');
         expect(suggestionForValue('http://dav.example.com')?.scheme).toBe('webdav');
     });

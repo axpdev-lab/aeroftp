@@ -43,17 +43,28 @@ describe('saveLaunchUrlProfile', () => {
         expect(invoke).not.toHaveBeenCalledWith('store_credential', expect.anything());
     });
 
-    it('writes the secret to the vault only after the profile write lands', async () => {
+    it('writes the secret to the vault only after the profile write lands, bound to the owning account', async () => {
         readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
         storeProfiles.mockImplementation(async (profiles) => profiles);
         invoke.mockResolvedValue(undefined);
         const profile = await saveLaunchUrlProfile(baseRequest, 'My server', 'hunter2');
         const cred = invoke.mock.calls.find((c) => c[0] === 'store_credential');
         expect(cred).toBeDefined();
-        expect(cred![1]).toEqual({ account: `server_${profile.id}`, password: 'hunter2' });
+        expect(cred![1]).toEqual({ account: `server_${profile.id}`, password: 'hunter2', expectedUserId: 1 });
         expect(storeProfiles.mock.invocationCallOrder[0]).toBeLessThan(invoke.mock.invocationCallOrder[0]);
         expect(profile.name).toBe('My server');
         expect(profile.hasStoredCredential).toBe(true);
+    });
+
+    it('reuses the same profile id for the same target, so a retry never duplicates', async () => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        storeProfiles.mockImplementation(async (profiles) => profiles);
+        invoke.mockResolvedValue(undefined);
+        const first = await saveLaunchUrlProfile(baseRequest, '', 'hunter2');
+        const second = await saveLaunchUrlProfile(baseRequest, 'Renamed', 'hunter2');
+        expect(second.id).toBe(first.id);
+        const storedList = storeProfiles.mock.calls[1][0] as Array<{ id: string }>;
+        expect(storedList.filter((p) => p.id === first.id)).toHaveLength(1);
     });
 
     it('leaves no orphan credential when the profile write is refused', async () => {
@@ -92,10 +103,47 @@ describe('saveLaunchUrlProfile', () => {
         const profile = await saveLaunchUrlProfile(withInline, '', undefined);
         const cred = invoke.mock.calls.find((c) => c[0] === 'store_credential');
         expect(cred).toBeDefined();
-        expect(cred![1]).toEqual({ account: `server_${profile.id}`, password: 'inline-secret' });
+        expect(cred![1]).toEqual({ account: `server_${profile.id}`, password: 'inline-secret', expectedUserId: 1 });
         expect(profile.hasStoredCredential).toBe(true);
         // The profile record itself never carries the secret.
         expect(JSON.stringify(profile)).not.toContain('inline-secret');
+    });
+
+    it('refuses the rollback against another account when the active account changed mid-save', async () => {
+        readForWrite
+            .mockResolvedValueOnce({ profiles: [], userId: 1, revision: 'r1' })
+            .mockResolvedValue({ profiles: [{ id: 'srv_other', name: 'other' }], userId: 2, revision: 'r2' });
+        storeProfiles.mockImplementation(async (profiles) => profiles);
+        // The credential write is refused as ACCOUNT_CHANGED (bound to user 1).
+        invoke.mockRejectedValue(new Error('ACCOUNT_CHANGED: the active account changed since the read; nothing was stored'));
+        const err = await saveLaunchUrlProfile(baseRequest, '', 'hunter2').catch((e) => String(e));
+        expect(err).toMatch(/ACCOUNT_CHANGED/);
+        // The error names the orphan profile id, and the other account's list
+        // was never written: only the initial profile write happened.
+        expect(err).toContain('profile srv_');
+        expect(storeProfiles).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the orphan identifiable and clears its false marker when the rollback itself fails', async () => {
+        let storedList: unknown[] = [];
+        storeProfiles.mockImplementation(async (profiles) => {
+            storedList = profiles as unknown[];
+            return profiles;
+        });
+        readForWrite
+            .mockResolvedValueOnce({ profiles: [], userId: 1, revision: 'r1' })
+            // rollback remove read: refuses (PROFILES_CHANGED)
+            .mockRejectedValueOnce(new Error('PROFILES_CHANGED'))
+            // marker-clear read: succeeds with the orphan still listed (lazy read)
+            .mockImplementation(async () => ({ profiles: storedList as never, userId: 1, revision: 'r2' }));
+        invoke.mockRejectedValue(new Error('VAULT_LOCKED'));
+        const err = await saveLaunchUrlProfile(baseRequest, 'My server', 'hunter2').catch((e) => String(e));
+        expect(err).toMatch(/VAULT_LOCKED/);
+        expect(err).toContain('profile srv_');
+        // The marker was cleared on the orphan: no false hasStoredCredential.
+        const lastList = storeProfiles.mock.calls[storeProfiles.mock.calls.length - 1][0] as Array<{ id: string; hasStoredCredential?: boolean }>;
+        expect(lastList).toHaveLength(1);
+        expect(lastList[0].hasStoredCredential).toBe(false);
     });
 
     it('fails closed when the vault read refuses (locked or account switched)', async () => {

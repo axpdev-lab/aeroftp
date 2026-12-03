@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -299,5 +301,85 @@ describe('ConnectUrlModal', () => {
         const nameInput = [...host.querySelectorAll('input[type="text"]')].find((i) => (i as HTMLInputElement).placeholder === 'connectUrl.profileName') as HTMLInputElement;
         expect(nameInput.value).toBe('bob@example.com');
         expect(nameInput.value).not.toContain('SuperSecret');
+    });
+
+    it('Tab on ftpes keeps the ftpes:// scheme (explicit TLS is not ftps)', async () => {
+        await render(() => {});
+        const el = input();
+        await typeInto(el, 'ftpes');
+        await key(el, 'Tab');
+        await flush();
+        expect(el.value).toBe('ftpes://{user}@{host}/{path}');
+    });
+
+    it('a submission cancelled by dismissal does not connect after parse resolves', async () => {
+        const onClose = vi.fn();
+        let resolveParse: (value: unknown) => void = () => {};
+        invoke.mockImplementation(async (cmd: string) => {
+            if (cmd === 'parse_launch_url') return new Promise((resolve) => { resolveParse = resolve; });
+            return undefined;
+        });
+        saveLaunchUrlProfile.mockResolvedValue({ id: 'srv_1' });
+        await render(onClose);
+        const el = input();
+        await typeInto(el, 'sftp://bob@example.com/reports');
+        const checkbox = host.querySelector('#connect-url-save') as HTMLInputElement;
+        await act(async () => { checkbox.click(); });
+        await key(el, 'Enter');
+        await flush();
+        expect(invoke).toHaveBeenCalledWith('parse_launch_url', expect.anything());
+        // The user cancels while parsing is pending, then parsing resolves.
+        await key(el, 'Escape');
+        expect(onClose).toHaveBeenCalled();
+        resolveParse({ kind: 'remoteUrl', protocol: 'sftp', server: 'example.com', username: 'bob', port: 22 });
+        await flush();
+        expect(saveLaunchUrlProfile).not.toHaveBeenCalled();
+        expect(invoke).not.toHaveBeenCalledWith('open_launch_url', expect.anything());
+    });
+
+    it('ignores the IME composition Enter but submits on an ordinary Enter', async () => {
+        const onClose = vi.fn();
+        invoke.mockResolvedValue(undefined);
+        await render(onClose);
+        const el = input();
+        await typeInto(el, 'sftp://bob@example.com/reports');
+        // An IME confirmation Enter carries isComposing on the native event.
+        await act(async () => {
+            const ev = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+            Object.defineProperty(ev, 'isComposing', { value: true });
+            el.dispatchEvent(ev);
+        });
+        await flush();
+        expect(invoke).not.toHaveBeenCalled();
+        await key(el, 'Enter');
+        await flush();
+        expect(invoke).toHaveBeenCalledWith('open_launch_url', { url: 'sftp://bob@example.com/reports', password: null });
+        expect(onClose).toHaveBeenCalled();
+    });
+
+    it('the dialog root is a keyboard island and App closes the dialog on lock or account change', () => {
+        // The rendered dialog carries the island marker (covered by the hook
+        // test: keys on its buttons stay local), and App discards the dialog's
+        // URL/password state when the account locks or changes.
+        const app = readFileSync(resolve(__dirname, '../App.tsx'), 'utf8');
+        expect(app).toContain("if (accountLockState === 'needed' || isAppLocked) setShowConnectUrlModal(false);");
+        expect(app).toContain('detail?.accountChanged');
+        expect(app).toContain("case 'connect_url':");
+        const modal = readFileSync(resolve(__dirname, './ConnectUrlModal.tsx'), 'utf8');
+        expect(modal).toContain('data-keyboard-island');
+    });
+
+    it('clears the submission error when the password changes', async () => {
+        invoke.mockRejectedValue('STORE_NOT_READY: vault locked');
+        await render(() => {});
+        const el = input();
+        await typeInto(el, 'sftp://bob@example.com/');
+        await key(el, 'Enter');
+        await flush();
+        expect(host.textContent).toContain('STORE_NOT_READY');
+        const pw = host.querySelector('input[type="password"]') as HTMLInputElement;
+        await typeInto(pw, 'hunter2');
+        await flush();
+        expect(host.textContent).not.toContain('STORE_NOT_READY');
     });
 });

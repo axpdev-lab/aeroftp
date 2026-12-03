@@ -1365,6 +1365,21 @@ const App: React.FC = () => {
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [showShortcutsDialog, setShowShortcutsDialog] = useState(false);
   const [showConnectUrlModal, setShowConnectUrlModal] = useState(false);
+  // The Connect to URL dialog can hold a URL with inline credentials or a
+  // masked password: discard that state when the account locks or changes,
+  // so the next account never sees a URL typed under the previous one.
+  useEffect(() => {
+    if (accountLockState === 'needed' || isAppLocked) setShowConnectUrlModal(false);
+  }, [accountLockState, isAppLocked]);
+  useEffect(() => {
+    const handleAccountChanged = (event: Event) => {
+      if ((event as CustomEvent<{ accountChanged?: boolean }>).detail?.accountChanged) {
+        setShowConnectUrlModal(false);
+      }
+    };
+    window.addEventListener(PROFILES_CHANGED_EVENT, handleAccountChanged);
+    return () => window.removeEventListener(PROFILES_CHANGED_EVENT, handleAccountChanged);
+  }, []);
   const [showCyberTools, setShowCyberTools] = useState(false);
   const [showProvidersDialog, setShowProvidersDialog] = useState(false);
   const [showMountManager, setShowMountManager] = useState<false | MountManagerOpenOptions>(false);
@@ -6135,6 +6150,9 @@ const App: React.FC = () => {
       }
       case 'new_folder':
         if (isConnected) createFolder(true);
+        break;
+      case 'connect_url':
+        setShowConnectUrlModal(true);
         break;
       case 'toggle_devtools':
         setDevToolsOpen(prev => !prev);

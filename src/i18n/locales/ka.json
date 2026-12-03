@@ -403,12 +403,12 @@
         "connectUrl": {
             "title": "დაკავშირება URL",
             "placeholder": "sftp://user@host/path",
-            "signInHint": "აუტეთტიფიკატსია URL profile აეეთს",
-            "password": "დაკავშირება password",
-            "inlinePasswordWarning": "URL password",
-            "saveToServers": "დაკავშირება profile",
-            "profileName": "ერიფილილ",
-            "saveSignInHint": "დაკავშირება profile"
+            "signInHint": "შესვლის სქემები ხსნის შესაბამის შენახულ პროფილს",
+            "password": "პაროლი (არასავალდებულო, ინახება საცავში)",
+            "inlinePasswordWarning": "ეს URL შეიცავს პაროლს. უმჯობესია გამოიყენოთ პაროლის ველი ან შენახული პროფილი, რომ საიდუმლო URL-ში არ მოხვდეს.",
+            "saveToServers": "შენახვა ჩემს სერვერებში",
+            "profileName": "პროფილის სახელი",
+            "saveSignInHint": "შესვლის სქემები ხსნის არსებულ შენახულ პროფილს"
         },
         "browser": {
             "remote": "დისტანციური",

@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import * as React from 'react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Link2, Loader2, X, AlertTriangle } from 'lucide-react';
 import { useTranslation } from '../i18n';
@@ -51,9 +51,13 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
     const [active, setActive] = useState(0);
     const [listVisible, setListVisible] = useState(true);
     const inputRef = useRef<HTMLInputElement>(null);
+    // Set when the modal closes or unmounts: a submit still in flight must
+    // not save a profile or open a connection after the dialog is gone.
+    const cancelledRef = useRef(false);
 
     // Clear every field on close: no URL or password survives the modal.
     const close = () => {
+        cancelledRef.current = true;
         setValue('');
         setPassword('');
         setSaveToServers(false);
@@ -61,6 +65,9 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
         setError(null);
         onClose();
     };
+    // The parent unmounts the modal on account lock or account change too:
+    // the same invalidation applies to a pending submission.
+    useEffect(() => () => { cancelledRef.current = true; }, []);
     const { requestClose, onBackdropClick } = useGuardedClose({ guard: null, onClose: close, escape: true });
 
     const suggestions = filterSuggestions(value);
@@ -97,14 +104,17 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
             // (`ftpes://`), so the parsed request's protocol decides.
             if (saveToServers && !signIn) {
                 const request = await invoke<OpenRequest>('parse_launch_url', { url, password: masked });
+                if (cancelledRef.current) return;
                 if (request.protocol) {
                     await saveLaunchUrlProfile(request, profileName, password || undefined);
+                    if (cancelledRef.current) return;
                     // Saved once: a retry after a failed connect must not write a
                     // duplicate profile.
                     setSaveToServers(false);
                 }
             }
             await invoke('open_launch_url', { url, password: masked });
+            if (cancelledRef.current) return;
             close();
         } catch (err) {
             setError(typeof err === 'string' ? err : String(err));
@@ -143,6 +153,8 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                 applySuggestion(suggestions[Math.min(active, suggestions.length - 1)]);
             }
         } else if (e.key === 'Enter') {
+            // An IME composition confirmation must not submit the URL.
+            if (e.nativeEvent.isComposing) return;
             e.preventDefault();
             void submit();
         }
@@ -154,6 +166,10 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
             role="dialog"
             aria-modal="true"
             aria-labelledby="connect-url-title"
+            // Keyboard island: keys pressed on a dialog button (e.g. Delete)
+            // stay inside the dialog and never reach the file panel's global
+            // shortcut handlers behind it.
+            data-keyboard-island
             onClick={onBackdropClick}
         >
             <div
@@ -243,8 +259,8 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                             autoComplete="new-password"
                             value={password}
                             placeholder={saveToServers ? t('connectUrl.password') : t('common.password')}
-                            onChange={(e) => setPassword(e.target.value)}
-                            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void submit(); } }}
+                            onChange={(e) => { setPassword(e.target.value); setError(null); }}
+                            onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void submit(); } }}
                             className="w-full px-3 py-2 border rounded-lg text-sm bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500"
                         />
                     )}
@@ -271,7 +287,7 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                             value={profileName}
                             placeholder={t('connectUrl.profileName')}
                             onChange={(e) => { setNameEdited(true); setProfileName(e.target.value); }}
-                            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void submit(); } }}
+                            onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void submit(); } }}
                             className="w-full px-3 py-2 border rounded-lg text-sm bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500"
                         />
                     )}
