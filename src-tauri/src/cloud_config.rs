@@ -361,6 +361,71 @@ pub(crate) fn get_config_path() -> PathBuf {
         .join("cloud_config.json")
 }
 
+/// Path of the sidecar listing the Windows Cloud Filter sync roots this
+/// install registered (tracker #237 heal).
+fn sync_roots_path() -> PathBuf {
+    get_config_path().with_file_name("cloud_sync_roots.json")
+}
+
+/// Strict read for the write path: only NotFound means an empty list; any
+/// other read error or an unparseable file must not be clobbered.
+fn read_sync_roots_strict(path: &Path) -> Result<Vec<PathBuf>, String> {
+    match fs::read_to_string(path) {
+        Ok(content) => {
+            serde_json::from_str(&content).map_err(|e| format!("parse {}: {}", path.display(), e))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("read {}: {}", path.display(), e)),
+    }
+}
+
+fn write_sync_roots_at(path: &Path, roots: &[PathBuf]) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(roots).map_err(|e| e.to_string())?;
+    crate::sync::atomic_write(path, json.as_bytes())
+}
+
+/// Merge the sidecar content after a heal: the roots that failed (retry
+/// later) plus the roots the caller wants to keep (e.g. the live root),
+/// deduplicated.
+pub fn merge_sidecar_roots(failed: &[PathBuf], keep: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in failed.iter().chain(keep.iter()) {
+        if !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+/// Strict read of the sidecar (only NotFound is an empty list). The caller
+/// must hold the Cloud Filter ops lock, so the read and the later rewrite
+/// stay in one serialized boundary.
+pub(crate) fn read_registered_sync_roots_locked() -> Result<Vec<PathBuf>, String> {
+    read_sync_roots_strict(&sync_roots_path())
+}
+
+/// Record a candidate root before it is registered with the Cloud Filter API.
+/// The caller must hold the Cloud Filter ops lock: load/merge/write runs in
+/// the same serialized boundary as the API mutation, so a startup heal cannot
+/// overwrite a just-persisted candidate. Only NotFound is an empty list; any
+/// other read error aborts without writing.
+pub(crate) fn note_registered_sync_root_locked(path: &Path) -> Result<(), String> {
+    let sidecar = sync_roots_path();
+    let mut roots = read_sync_roots_strict(&sidecar)?;
+    let path = path.to_path_buf();
+    if !roots.contains(&path) {
+        roots.push(path);
+        write_sync_roots_at(&sidecar, &roots)?;
+    }
+    Ok(())
+}
+
+/// Overwrite the persisted roots atomically (heal results). The caller must
+/// hold the Cloud Filter ops lock.
+pub(crate) fn save_registered_sync_roots_locked(roots: &[PathBuf]) -> Result<(), String> {
+    write_sync_roots_at(&sync_roots_path(), roots)
+}
+
 /// Load cloud configuration from disk
 pub fn load_cloud_config() -> CloudConfig {
     load_cloud_config_unlocked()
@@ -713,6 +778,38 @@ pub fn validate_config(config: &CloudConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sync-root sidecar round-trips and reads back empty on NotFound
+    /// (tracker #237 heal persistence).
+    #[test]
+    fn sync_roots_sidecar_round_trips_and_defaults_to_empty() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("cloud_sync_roots.json");
+        assert!(read_sync_roots_strict(&path).unwrap().is_empty());
+        write_sync_roots_at(&path, &[PathBuf::from("C:\\AeroCloud")]).unwrap();
+        write_sync_roots_at(
+            &path,
+            &[PathBuf::from("C:\\AeroCloud"), PathBuf::from("D:\\Other")],
+        )
+        .unwrap();
+        assert_eq!(
+            read_sync_roots_strict(&path).unwrap(),
+            vec![PathBuf::from("C:\\AeroCloud"), PathBuf::from("D:\\Other")]
+        );
+    }
+
+    /// After a heal the sidecar keeps the failed roots (retry) and the live
+    /// root, deduplicated; a root whose verify/read failed is never dropped.
+    #[test]
+    fn merge_sidecar_keeps_failed_and_active_roots() {
+        let failed = vec![PathBuf::from("C:\\Failed")];
+        let keep = vec![PathBuf::from("C:\\Live"), PathBuf::from("C:\\Failed")];
+        assert_eq!(
+            merge_sidecar_roots(&failed, &keep),
+            vec![PathBuf::from("C:\\Failed"), PathBuf::from("C:\\Live")]
+        );
+        assert!(merge_sidecar_roots(&[], &[]).is_empty());
+    }
 
     /// A `cloud_config.json` that exists but does not parse is an error on
     /// the write path: the mutator reports it and the file bytes stay

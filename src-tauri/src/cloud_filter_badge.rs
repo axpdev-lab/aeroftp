@@ -4,55 +4,150 @@
 //! (green checkmark for synced, sync arrows for pending) without requiring
 //! a COM Shell Icon Overlay DLL.
 //!
-//! All functions are `#[cfg(windows)]`: this module is only compiled on Windows.
+//! Badge-only policy and ownership rules live in `cloud_filter_policy.rs`
+//! (tracker row 237 on tracker issue 1626): population `ALWAYS_FULL` with
+//! on-demand population disabled, a fixed provider GUID plus a stored
+//! `SyncRootIdentity`, and an ownership + exact-root check before any
+//! unregister, so foreign or ancestor roots are never touched.
+//!
+//! Query, guard and mutation sequences are serialized through `OPS_LOCK`,
+//! because startup heal, Disable and a root change can race.
+//!
+//! All functions in this module are Windows-only (`#[cfg(windows)]` module).
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, Mutex, RwLock};
 use tracing::{info, warn};
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Storage::CloudFilters::{
-    CfRegisterSyncRoot, CfSetInSyncState, CfUnregisterSyncRoot, CF_HYDRATION_POLICY,
-    CF_HYDRATION_POLICY_MODIFIER, CF_HYDRATION_POLICY_PRIMARY, CF_INSYNC_POLICY,
-    CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_POPULATION_POLICY,
+    CfGetSyncRootInfoByPath, CfRegisterSyncRoot, CfSetInSyncState, CfUnregisterSyncRoot,
+    CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_MODIFIER, CF_HYDRATION_POLICY_PRIMARY,
+    CF_INSYNC_POLICY, CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_POPULATION_POLICY,
     CF_POPULATION_POLICY_MODIFIER, CF_POPULATION_POLICY_PRIMARY, CF_REGISTER_FLAGS,
-    CF_SET_IN_SYNC_FLAGS, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
+    CF_SET_IN_SYNC_FLAGS, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION, CF_SYNC_ROOT_INFO_STANDARD,
+    CF_SYNC_ROOT_STANDARD_INFO,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
+use crate::cloud_filter_policy::{
+    badge_only_population_policy, badge_only_register_flags, classify_root,
+    path_is_the_root_itself, RootOwnership, PROVIDER_ID_U128, PROVIDER_VERSION, SYNC_ROOT_IDENTITY,
+};
 use crate::sync_badge::SyncBadgeState;
 
-/// Track registered sync roots so we can clean up on exit
+/// Track registered roots so we can clean up on exit
 static REGISTERED_ROOTS: LazyLock<RwLock<Vec<PathBuf>>> = LazyLock::new(|| RwLock::new(Vec::new()));
+
+/// Serializes query/guard/mutation sequences against startup heal, Disable
+/// and root changes.
+static OPS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// Documented maximum size of a sync-root identity blob.
+const MAX_SYNC_ROOT_IDENTITY: u32 = 64 * 1024;
 
 /// Register a directory as a Cloud Filter sync root.
 /// This enables Explorer to show native sync status badges for files under this path.
+///
+/// Idempotent and ownership-guarded: a verified new AeroFTP root at the exact
+/// path is updated in place; a verified legacy root (name+version, empty
+/// identity) is unregistered and re-registered fresh so the new policy and
+/// attributes apply; a foreign or ambiguous root is never touched.
 pub fn register_cloud_sync_root(path: &Path, display_name: &str) -> Result<(), String> {
+    let _guard = OPS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    // Persist the candidate before the API call, in the same serialized
+    // boundary: if the sidecar write fails, the root is not registered.
+    crate::cloud_config::note_registered_sync_root_locked(path)?;
+
+    let existing = query_sync_root_by_path(path)?;
+    let (existing_owned, existing_legacy, existing_exact) = match &existing {
+        None => (false, false, false),
+        Some(info) => {
+            let ownership = classify_root(
+                Some(info.provider_name.as_str()),
+                Some(info.provider_version.as_str()),
+                &info.identity,
+            );
+            let exact = path_file_id(path)
+                .map(|id| path_is_the_root_itself(info.root_file_id, id))
+                .unwrap_or(false);
+            let legacy = ownership == RootOwnership::Ours && info.identity.is_empty();
+            (ownership == RootOwnership::Ours, legacy, exact)
+        }
+    };
+
+    if let Some(info) = &existing {
+        match classify_root(
+            Some(info.provider_name.as_str()),
+            Some(info.provider_version.as_str()),
+            &info.identity,
+        ) {
+            RootOwnership::Foreign => {
+                return Err(format!(
+                    "a sync root at {:?} belongs to another provider: not registering over it",
+                    path
+                ))
+            }
+            RootOwnership::Ambiguous => {
+                return Err(format!(
+                    "a sync root at {:?} has ambiguous ownership: not registering over it",
+                    path
+                ))
+            }
+            RootOwnership::Ours => {
+                if existing_legacy && existing_exact {
+                    // Legacy FULL-policy root: unregister then register fresh,
+                    // so the new policy applies and the placeholder attributes
+                    // are cleared (tracker row 237).
+                    unregister_cloud_sync_root_inner(path)?;
+                } else if !existing_exact {
+                    return Err(format!(
+                        "path lookup for {:?} returned an ancestor root: not registering",
+                        path
+                    ));
+                }
+            }
+        }
+    }
+
     let path_str = path.to_str().ok_or("Invalid UTF-8 in path")?;
     let h_path = HSTRING::from(path_str);
     let h_name = HSTRING::from(display_name);
-    let h_version = HSTRING::from("2.0");
+    let h_version = HSTRING::from(PROVIDER_VERSION);
+
+    // UPDATE is allowed only on a verified new AeroFTP root at the exact path.
+    let flags = if existing_owned && !existing_legacy && existing_exact {
+        CF_REGISTER_FLAGS(badge_only_register_flags(true))
+    } else {
+        CF_REGISTER_FLAGS(badge_only_register_flags(false))
+    };
 
     let registration = CF_SYNC_REGISTRATION {
         StructSize: std::mem::size_of::<CF_SYNC_REGISTRATION>() as u32,
         ProviderName: PCWSTR(h_name.as_wide().as_ptr()),
         ProviderVersion: PCWSTR(h_version.as_wide().as_ptr()),
+        SyncRootIdentity: SYNC_ROOT_IDENTITY.as_ptr() as *const core::ffi::c_void,
+        SyncRootIdentityLength: SYNC_ROOT_IDENTITY.len() as u32,
+        ProviderId: GUID::from_u128(PROVIDER_ID_U128),
         ..Default::default()
     };
 
     let policies = CF_SYNC_POLICIES {
         StructSize: std::mem::size_of::<CF_SYNC_POLICIES>() as u32,
         Hydration: CF_HYDRATION_POLICY {
-            Primary: CF_HYDRATION_POLICY_PRIMARY(0x0002), // FULL: all data available locally
+            Primary: CF_HYDRATION_POLICY_PRIMARY(0x0002), // FULL: content is local, synced by the app
             Modifier: CF_HYDRATION_POLICY_MODIFIER(0),
         },
         Population: CF_POPULATION_POLICY {
-            Primary: CF_POPULATION_POLICY_PRIMARY(0x0002), // FULL
+            Primary: CF_POPULATION_POLICY_PRIMARY(badge_only_population_policy()),
             Modifier: CF_POPULATION_POLICY_MODIFIER(0),
         },
         InSync: CF_INSYNC_POLICY(0x0001), // CF_INSYNC_POLICY_TRACK_FILE_CREATION_TIME
@@ -60,7 +155,7 @@ pub fn register_cloud_sync_root(path: &Path, display_name: &str) -> Result<(), S
     };
 
     unsafe {
-        CfRegisterSyncRoot(&h_path, &registration, &policies, CF_REGISTER_FLAGS(0))
+        CfRegisterSyncRoot(&h_path, &registration, &policies, flags)
             .map_err(|e| format!("CfRegisterSyncRoot failed: {}", e))?;
     }
 
@@ -76,8 +171,8 @@ pub fn register_cloud_sync_root(path: &Path, display_name: &str) -> Result<(), S
     Ok(())
 }
 
-/// Unregister a Cloud Filter sync root.
-pub fn unregister_cloud_sync_root(path: &Path) -> Result<(), String> {
+/// Unregister a Cloud Filter sync root (no ownership check: internal use).
+fn unregister_cloud_sync_root_inner(path: &Path) -> Result<(), String> {
     let path_str = path.to_str().ok_or("Invalid UTF-8 in path")?;
     let h_path = HSTRING::from(path_str);
 
@@ -134,8 +229,9 @@ pub fn set_cloud_sync_state(path: &Path, state: SyncBadgeState) -> Result<(), St
     Ok(())
 }
 
-/// Deregister all tracked Cloud Filter sync roots.
-/// Called on app exit or when user uninstalls badge support.
+/// Deregister all tracked Cloud Filter sync roots, each through the ownership
+/// and exact-root guard. Called on app exit or when the user uninstalls badge
+/// support.
 pub fn cleanup_all_roots() -> Result<(), String> {
     let roots: Vec<PathBuf> = {
         let guard = REGISTERED_ROOTS.read().unwrap_or_else(|p| p.into_inner());
@@ -143,20 +239,219 @@ pub fn cleanup_all_roots() -> Result<(), String> {
     };
 
     let mut errors = Vec::new();
+    let mut removed = 0usize;
     for root in &roots {
-        if let Err(e) = unregister_cloud_sync_root(root) {
-            warn!("Failed to deregister sync root {:?}: {}", root, e);
-            errors.push(e);
+        match unregister_if_owned(root) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(e) => {
+                warn!("Failed to deregister sync root {:?}: {}", root, e);
+                errors.push(e);
+            }
         }
     }
 
+    info!("Cloud Filter cleanup: {} root(s) removed", removed);
     if errors.is_empty() {
-        info!(
-            "All Cloud Filter sync roots cleaned up ({} total)",
-            roots.len()
-        );
         Ok(())
     } else {
         Err(format!("{} root(s) failed to deregister", errors.len()))
     }
+}
+
+/// What `CfGetSyncRootInfoByPath` returned for a path, if a root exists there.
+struct SyncRootInfo {
+    root_file_id: i64,
+    provider_name: String,
+    provider_version: String,
+    identity: Vec<u8>,
+}
+
+/// Query the sync root containing `path` (may be an ancestor root).
+///
+/// `Ok(None)` only for the documented no-root error; any other failure,
+/// truncated header or oversized/truncated identity is an `Err`, never an
+/// empty identity.
+fn query_sync_root_by_path(path: &Path) -> Result<Option<SyncRootInfo>, String> {
+    use windows::core::HRESULT;
+    use windows::Win32::Foundation::ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT;
+
+    let path_str = path.to_str().ok_or("Invalid UTF-8 in path")?;
+    let h_path = HSTRING::from(path_str);
+
+    unsafe {
+        let header = std::mem::size_of::<CF_SYNC_ROOT_STANDARD_INFO>();
+        let capacity = header + MAX_SYNC_ROOT_IDENTITY as usize;
+        // u64-backed buffer so the CF_SYNC_ROOT_STANDARD_INFO cast is aligned.
+        let mut buf = vec![0u64; capacity.div_ceil(8)];
+        let mut returned: u32 = 0;
+        match CfGetSyncRootInfoByPath(
+            &h_path,
+            CF_SYNC_ROOT_INFO_STANDARD,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            capacity as u32,
+            Some(&mut returned),
+        ) {
+            Ok(()) => {}
+            Err(e) if e.code() == HRESULT::from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0) => {
+                return Ok(None)
+            }
+            Err(e) => {
+                // A failed read is not "no root" and not "empty legacy identity".
+                return Err(format!(
+                    "CfGetSyncRootInfoByPath failed for {:?}: {}",
+                    path, e
+                ));
+            }
+        }
+        let bytes: &[u8] = std::slice::from_raw_parts(
+            buf.as_ptr() as *const u8,
+            buf.len() * std::mem::size_of::<u64>(),
+        );
+        let len_off = std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentityLength);
+        let id_off = std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity);
+        let identity = crate::cloud_filter_policy::parse_sync_root_identity(
+            bytes,
+            returned,
+            len_off,
+            id_off,
+            MAX_SYNC_ROOT_IDENTITY,
+        )?;
+        let standard = &*(buf.as_ptr() as *const CF_SYNC_ROOT_STANDARD_INFO);
+        Ok(Some(SyncRootInfo {
+            root_file_id: standard.SyncRootFileId,
+            provider_name: wide_to_string(&standard.ProviderName),
+            provider_version: wide_to_string(&standard.ProviderVersion),
+            identity,
+        }))
+    }
+}
+
+/// The file id of `path` itself, used to tell a root apart from a child path.
+/// Opens with FILE_READ_ATTRIBUTES + FILE_FLAG_OPEN_REPARSE_POINT so a
+/// placeholder root (provider not running) opens without a recall.
+fn path_file_id(path: &Path) -> Result<i64, String> {
+    let path_str = path.to_str().ok_or("Invalid UTF-8 in path")?;
+    let h_path = HSTRING::from(path_str);
+    unsafe {
+        let handle = CreateFileW(
+            &h_path,
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        .map_err(|e| format!("CreateFileW failed for {:?}: {}", path, e))?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let result = GetFileInformationByHandle(handle, &mut info);
+        let _ = CloseHandle(handle);
+        result.map_err(|e| format!("GetFileInformationByHandle failed for {:?}: {}", path, e))?;
+        Ok(((info.nFileIndexHigh as i64) << 32) | info.nFileIndexLow as i64)
+    }
+}
+
+fn wide_to_string(wide: &[u16]) -> String {
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    String::from_utf16_lossy(&wide[..len])
+}
+
+/// Unregister `path` only when it is a sync root owned by AeroFTP and the
+/// queried root is the path itself (a path lookup can return an ancestor
+/// root). Returns `Ok(true)` when a root was removed. Never touches foreign
+/// or ambiguous roots.
+pub fn unregister_if_owned(path: &Path) -> Result<bool, String> {
+    let _guard = OPS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    unregister_if_owned_inner(path)
+}
+
+fn unregister_if_owned_inner(path: &Path) -> Result<bool, String> {
+    let info = match query_sync_root_by_path(path)? {
+        Some(info) => info,
+        None => return Ok(false),
+    };
+    let ownership = classify_root(
+        Some(info.provider_name.as_str()),
+        Some(info.provider_version.as_str()),
+        &info.identity,
+    );
+    if ownership != RootOwnership::Ours {
+        if ownership == RootOwnership::Foreign {
+            info!(
+                "Sync root at {:?} belongs to another provider: left untouched",
+                path
+            );
+        } else {
+            warn!(
+                "Sync root at {:?} has ambiguous ownership: left untouched",
+                path
+            );
+        }
+        return Ok(false);
+    }
+    if info.root_file_id == 0 {
+        warn!(
+            "Sync root at {:?} reported file id 0: treating as ambiguous, left untouched",
+            path
+        );
+        return Ok(false);
+    }
+    let own_id = path_file_id(path)?;
+    if !path_is_the_root_itself(info.root_file_id, own_id) {
+        warn!(
+            "Path lookup for {:?} returned an ancestor root: not unregistering",
+            path
+        );
+        return Ok(false);
+    }
+    unregister_cloud_sync_root_inner(path)?;
+    Ok(true)
+}
+
+/// Heal orphan sync roots owned by AeroFTP (startup, Disable). The sidecar is
+/// read strictly at the start of this call, under `OPS_LOCK`, in the same
+/// serialized boundary as the rewrite at the end: a candidate persisted by a
+/// concurrent register cannot be lost. `extra` adds paths on top of the
+/// sidecar (e.g. the configured local folder), `exclude` removes paths from
+/// the heal candidates (e.g. the live root re-registered by the worker),
+/// `keep` holds roots to keep in the sidecar besides the failures. Foreign or
+/// ambiguous roots are never touched. Returns the failed paths; a sidecar
+/// read or write error is propagated without overwriting the file.
+pub fn heal_orphan_roots(
+    extra: &[PathBuf],
+    keep: &[PathBuf],
+    exclude: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let _guard = OPS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let persisted = crate::cloud_config::read_registered_sync_roots_locked()?;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for p in persisted.iter().chain(extra.iter()) {
+        if !candidates.contains(p) && !exclude.contains(p) {
+            candidates.push(p.clone());
+        }
+    }
+
+    let mut removed = 0usize;
+    let mut failed = Vec::new();
+    for path in &candidates {
+        match unregister_if_owned_inner(path) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(e) => {
+                warn!("Failed to heal sync root {:?}: {}", path, e);
+                failed.push(path.clone());
+            }
+        }
+    }
+    info!(
+        "Cloud Filter heal: {} owned orphan root(s) removed",
+        removed
+    );
+    let sidecar = crate::cloud_config::merge_sidecar_roots(&failed, keep);
+    // Propagate a writer error: Disable must not lose the only persisted copy
+    // of a root whose deregistration failed when the retry was not saved.
+    crate::cloud_config::save_registered_sync_roots_locked(&sidecar)?;
+    Ok(failed)
 }
