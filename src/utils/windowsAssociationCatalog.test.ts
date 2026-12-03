@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
 const read = (path: string) => readFileSync(path, 'utf8');
+const fsExists = (path: string) => existsSync(path);
+const parseXml = (xml: string) => new JSDOM(xml, { contentType: 'text/xml' }).window.document;
 const catalog = JSON.parse(read('src-tauri/installer/association-registry.json')) as {
-  owned: { extension: string; progid: string; aliases: string[] }[];
+  owned: { extension: string; progid: string; mime: string; aliases: string[] }[];
   archives: string[];
   values: { group: string; key: string; name: string; value: string }[];
 };
@@ -52,6 +54,155 @@ describe('Windows installer / Settings registration contract', () => {
       expect(condition.textContent).toBe('AEROFTP_NOASSOC = "1"');
     }
   });
+  it('ships the MSIX file type associations from the same catalog (Microsoft Store package)', () => {
+    const frag = read('src-tauri/msix/associations-generated.xml');
+    const doc = new JSDOM(
+      `<root xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2">${frag}</root>`,
+      { contentType: 'text/xml' },
+    ).window.document;
+    const assocs = Array.from(doc.getElementsByTagNameNS('*', 'FileTypeAssociation'));
+    // uap:FileType carries the extension as text, ContentType is the MIME
+    const files = assocs.flatMap(a => Array.from(a.getElementsByTagNameNS('*', 'FileType')).map(f => f.textContent!.trim()));
+    const expected = [...catalog.owned.map(o => '.' + o.extension), ...catalog.archives.map(e => '.' + e)];
+    expect([...files].sort()).toEqual([...expected].sort());
+    for (const o of catalog.owned) {
+      const assoc = assocs.find(a => a.getAttribute('Name') === o.progid.toLowerCase());
+      expect(assoc, `MSIX association for ${o.progid}`).toBeTruthy();
+      expect(assoc!.getAttribute('Name')).toBe(assoc!.getAttribute('Name')!.toLowerCase());
+      const fileType = assoc!.getElementsByTagNameNS('*', 'FileType')[0];
+      expect(fileType.getAttribute('ContentType')).toBe(o.mime);
+      const logo = assoc!.getElementsByTagNameNS('*', 'Logo')[0].textContent!;
+      const png = `src-tauri/msix/${logo.replace(/\\/g, '/')}`;
+      expect(logo.replace(/\\/g, '/')).toBe(`Assets/mimetypes/${o.mime.replace(/\//g, '-')}-256.png`);
+      expect(fsExists(png), `logo asset exists: ${png}`).toBe(true);
+    }
+    const archive = assocs.find(a => a.getAttribute('Name') === 'aeroftp.archive')!;
+    expect(archive.getElementsByTagNameNS('*', 'FileType')).toHaveLength(catalog.archives.length);
+    // archives: Open With only, guaranteed by the schema attribute, never a
+    // silent default takeover; the owned AeroFTP types keep it absent
+    expect(archive.getAttributeNS('http://schemas.microsoft.com/appx/manifest/desktop/windows10/2', 'AllowSilentDefaultTakeOver')).toBe('true');
+    for (const o of catalog.owned) {
+      const assoc = assocs.find(a => a.getAttribute('Name') === o.progid.toLowerCase())!;
+      expect(assoc.getAttributeNS('http://schemas.microsoft.com/appx/manifest/desktop/windows10/2', 'AllowSilentDefaultTakeOver')).toBeNull();
+    }
+    for (const assoc of assocs) {
+      const parent = assoc.parentNode as Element;
+      expect(parent.localName).toBe('Extension');
+      expect(parent.getAttribute('Category')).toBe('windows.fileTypeAssociation');
+    }
+    // the manifest template pulls the generated fragment in at pack time;
+    // parse the RENDERED manifest (what makeappx validates) for the
+    // application-structure assertions below
+    const template = read('src-tauri/msix/AppxManifest.xml.in');
+    expect(template).toContain('{{ASSOCIATIONS}}');
+    const tdoc = parseXml(template.replace('{{VERSION}}', '0.0.0.0').replace('{{ASSOCIATIONS}}', frag));
+    const apps = Array.from(tdoc.getElementsByTagNameNS('*', 'Application'));
+    const extsOf = (app: Element) => Array.from(app.getElementsByTagNameNS('*', 'Extension'));
+    // makeappx rejects a second windows.appExecutionAlias in the same
+    // Application (0x80080204), so each alias gets its own hidden Application
+    // and the alias must equal that Application's own Executable
+    for (const app of apps) {
+      const aliasExts = extsOf(app).filter(e => e.getAttribute('Category') === 'windows.appExecutionAlias');
+      expect(aliasExts.length).toBeLessThanOrEqual(1);
+    }
+    const aliasExts = apps.flatMap(app => extsOf(app)
+      .filter(e => e.getAttribute('Category') === 'windows.appExecutionAlias')
+      .map(ext => ({ app, ext })));
+    expect(aliasExts.map(({ ext }) => {
+      const aliases = Array.from(ext.getElementsByTagNameNS('*', 'ExecutionAlias')).map(a => a.getAttribute('Alias'));
+      expect(aliases).toHaveLength(1);
+      return aliases[0];
+    }).sort()).toEqual(['aeroftp-cli.exe', 'aftp.exe'].sort());
+    for (const { app, ext } of aliasExts) {
+      const aliases = Array.from(ext.getElementsByTagNameNS('*', 'ExecutionAlias')).map(a => a.getAttribute('Alias'));
+      expect(aliases).toEqual([app.getAttribute('Executable')]);
+      expect(app.getAttribute('EntryPoint')).toBe('Windows.FullTrustApplication');
+      // hidden from Start and search: the CLI entries never join the app list
+      const ve = app.getElementsByTagNameNS('*', 'VisualElements')[0];
+      expect(ve.getAttribute('AppListEntry')).toBe('none');
+      // associations and the startup task belong to the GUI app only
+      const cats = extsOf(app).map(e => e.getAttribute('Category'));
+      expect(cats).not.toContain('windows.fileTypeAssociation');
+      expect(cats).not.toContain('windows.startupTask');
+    }
+    // the GUI app keeps the executable, every association and the startup task
+    const gui = apps.find(a => a.getAttribute('Id') === 'AeroFTP')!;
+    expect(gui).toBeTruthy();
+    expect(gui.getAttribute('Executable')).toBe('AeroFTP.exe');
+    expect(gui.getAttribute('EntryPoint')).toBe('Windows.FullTrustApplication');
+    const guiCats = extsOf(gui).map(e => e.getAttribute('Category'));
+    expect(guiCats.filter(c => c === 'windows.fileTypeAssociation')).toHaveLength(assocs.length);
+    expect(guiCats).not.toContain('windows.appExecutionAlias');
+    // startup task in the documented desktop form, no Arguments before uap11
+    const task = gui.getElementsByTagNameNS('http://schemas.microsoft.com/appx/manifest/desktop/windows10', 'StartupTask')[0];
+    expect(task.getAttribute('TaskId')).toBe('AeroFTPStartup');
+    expect(task.getAttribute('Enabled')).toBe('false');
+    expect(task.getAttribute('Arguments')).toBeNull();
+  });
+  it('ships every MSIX asset the build script requires, at its declared pixel size', () => {
+    // mirrors $requiredAssets in scripts/build-msix.ps1, including the
+    // unplated target-size variants the PRI index picks up by name
+    const expected: Record<string, [number, number]> = {
+      'StoreLogo.png': [50, 50],
+      'StoreLogo.scale-200.png': [100, 100],
+      'Square44x44Logo.png': [44, 44],
+      'Square44x44Logo.scale-200.png': [88, 88],
+      'Square150x150Logo.png': [150, 150],
+      'Square150x150Logo.scale-200.png': [300, 300],
+      'Square310x310Logo.png': [310, 310],
+      'Square310x310Logo.scale-200.png': [620, 620],
+      'Wide310x150Logo.png': [310, 150],
+      'Wide310x150Logo.scale-200.png': [620, 300],
+      'SplashScreen.png': [620, 300],
+      'SplashScreen.scale-200.png': [1240, 600],
+      'Square44x44Logo.targetsize-16.png': [16, 16],
+      'Square44x44Logo.targetsize-24.png': [24, 24],
+      'Square44x44Logo.targetsize-32.png': [32, 32],
+      'Square44x44Logo.targetsize-48.png': [48, 48],
+      'Square44x44Logo.targetsize-256.png': [256, 256],
+      'Square44x44Logo.targetsize-16_altform-unplated.png': [16, 16],
+      'Square44x44Logo.targetsize-24_altform-unplated.png': [24, 24],
+      'Square44x44Logo.targetsize-32_altform-unplated.png': [32, 32],
+      'Square44x44Logo.targetsize-48_altform-unplated.png': [48, 48],
+      'Square44x44Logo.targetsize-256_altform-unplated.png': [256, 256],
+    };
+    for (const [name, [w, h]] of Object.entries(expected)) {
+      const p = `src-tauri/msix/Assets/${name}`;
+      expect(fsExists(p), `asset exists: ${p}`).toBe(true);
+      const buf = readFileSync(p);
+      expect(buf.subarray(0, 8).toString('hex'), `${name} is a PNG`).toBe('89504e470d0a1a0a');
+      // PNG IHDR: width/height are big-endian uint32 at offsets 16 and 20
+      expect([buf.readUInt32BE(16), buf.readUInt32BE(20)], `${name} is ${w}x${h}`).toEqual([w, h]);
+    }
+  });
+  it('ships every association icon the manifest references, and the build script requires them', () => {
+    // mirrors the mimetypes entries $requiredAssets gains in build-msix.ps1:
+    // each FileTypeAssociation logo is Assets\mimetypes\<mime>-256.png
+    const buildScript = read('scripts/build-msix.ps1');
+    expect(buildScript).toContain("Get-ChildItem (Join-Path $icons 'mimetypes') -Filter 'application-x-*-256.png'");
+    const iconDir = 'src-tauri/icons/mimetypes';
+    const names = readdirSync(iconDir).filter(n => /^application-x-.*-256\.png$/.test(n));
+    expect(names.length).toBeGreaterThan(0);
+    for (const name of names) {
+      const p = `src-tauri/msix/Assets/mimetypes/${name}`;
+      expect(fsExists(p), `association icon exists: ${p}`).toBe(true);
+    }
+  });
+  it('routes every ImageMagick call in build-msix.ps1 through the $LASTEXITCODE check', () => {
+    const buildScript = read('scripts/build-msix.ps1');
+    const helper = buildScript.match(/function Invoke-Magick[\s\S]*?\n}/);
+    expect(helper, 'Invoke-Magick helper exists').toBeTruthy();
+    expect(helper![0]).toContain('$LASTEXITCODE -ne 0');
+    expect(helper![0]).toContain('throw');
+    // no bare magick invocation may survive outside the helper body
+    // (case-insensitive: PowerShell is case-insensitive too)
+    const withoutHelper = buildScript.replace(helper![0], '');
+    const bare = withoutHelper.split('\n').filter(l => /&\s*\$magick\b/i.test(l));
+    expect(bare).toEqual([]);
+  });
+  // The behavioral check of Invoke-Magick (child exit code -> throw) needs
+  // pwsh to execute the helper, so it lives in the dedicated packaging check
+  // scripts/check-msix-packaging.mjs and must not gate this Node suite.
   it('covers every bundled AeroFTP type and never sets an extension default', () => {
     const config = JSON.parse(read('src-tauri/tauri.conf.json'));
     expect(catalog.owned.map(t => t.extension).sort()).toEqual(config.bundle.fileAssociations.flatMap((item: { ext: string[] }) => item.ext).sort());
