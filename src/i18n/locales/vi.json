@@ -4215,7 +4215,8 @@
             "invalid2FACode": "Mã 2FA không hợp lệ. Vui lòng thử lại.",
             "lockFailed": "Khóa thất bại. Tài khoản hoặc kho lưu trữ của bạn có thể đã được khóa. Kiểm tra trạng thái trước khi thử lại.",
             "lockNotConfigured": "Không có tài khoản đã mở khóa hoặc kho lưu trữ có mật khẩu chính để khóa.",
-            "lockContextChanged": "Tài khoản hoặc cài đặt khóa đã thay đổi trong khi xử lý yêu cầu. Kiểm tra trạng thái hiện tại trước khi thử lại."
+            "lockContextChanged": "Tài khoản hoặc cài đặt khóa đã thay đổi trong khi xử lý yêu cầu. Kiểm tra trạng thái hiện tại trước khi thử lại.",
+            "throttled": "Nhập sai mật khẩu quá nhiều lần. Vui lòng thử lại sau {seconds} giây."
         },
         "folderOverwrite": {
             "title": "Thư mục đã tồn tại",

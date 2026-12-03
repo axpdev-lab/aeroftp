@@ -4215,7 +4215,8 @@
             "invalid2FACode": "Érvénytelen 2FA kód. Kérjük, próbálja újra.",
             "lockFailed": "A zárolás sikertelen. Lehet, hogy a fiókja vagy a széfje már zárolva van. Újrapróbálkozás előtt ellenőrizze az állapotukat.",
             "lockNotConfigured": "Nincs zárolható feloldott fiók vagy mesterjelszóval védett széf.",
-            "lockContextChanged": "A kérés során megváltozott a fiók vagy a zárolási beállítások. Újrapróbálkozás előtt ellenőrizze az aktuális állapotot."
+            "lockContextChanged": "A kérés során megváltozott a fiók vagy a zárolási beállítások. Újrapróbálkozás előtt ellenőrizze az aktuális állapotot.",
+            "throttled": "Túl sok hibás jelszó. Próbálja újra {seconds} mp múlva."
         },
         "folderOverwrite": {
             "title": "A mappa már létezik",

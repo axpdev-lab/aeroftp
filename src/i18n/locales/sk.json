@@ -4215,7 +4215,8 @@
             "invalid2FACode": "Neplatný kód 2FA. Skúste to znova.",
             "lockFailed": "Zamknutie zlyhalo. Váš účet alebo trezor už môžu byť zamknuté. Pred ďalším pokusom skontrolujte ich stav.",
             "lockNotConfigured": "Nie je k dispozícii žiadny odomknutý účet ani trezor s hlavným heslom, ktorý by bolo možné zamknúť.",
-            "lockContextChanged": "Počas požiadavky sa zmenil účet alebo nastavenia zamykania. Pred ďalším pokusom skontrolujte aktuálny stav."
+            "lockContextChanged": "Počas požiadavky sa zmenil účet alebo nastavenia zamykania. Pred ďalším pokusom skontrolujte aktuálny stav.",
+            "throttled": "Príliš veľa nesprávnych hesiel. Skúste to znova o {seconds} s."
         },
         "folderOverwrite": {
             "title": "Priečinok už existuje",

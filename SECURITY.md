@@ -29,6 +29,8 @@ All sensitive data (server passwords, OAuth tokens, API keys, application config
 
 The credential database stays AES-256-GCM encrypted. In the no-keyring fallback, its unlocking passphrase is on disk beside it, so file permissions are the protection boundary until a master password is enabled. On Unix, files are set to `0600` and directories to `0700`. On Windows, native ACL hardening attempts to grant full control to the current user, SYSTEM and BUILTIN\Administrators. That hardening is best effort: failures are logged without aborting vault operations, and inheritance may be restored if hardening makes the object inaccessible. Successful vault initialization therefore does not prove that Windows permissions were restricted. Enable a master password when filesystem permissions cannot be trusted. See [Universal Vault](docs/UNIVERSAL-VAULT.md) for the modes and keyring account lifecycle.
 
+After five wrong master passwords, every check of that vault in the same AeroFTP process (lock screen, Settings, CLI, MCP server) waits 30 seconds, doubling up to 15 minutes; the right password ends the count. The count is kept in memory, so it slows guesses made through AeroFTP but does not protect copied vault files: whoever holds `vault.key` and `vault.db` can guess offline without AeroFTP, and against that the barrier is Argon2id and the strength of the master password.
+
 For the complete credential lifecycle, import/export, and OS keyring integration, see [Credential Management](https://docs.aeroftp.app/security/credentials).
 
 ### Encryption

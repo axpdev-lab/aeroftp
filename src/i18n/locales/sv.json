@@ -4215,7 +4215,8 @@
             "invalid2FACode": "Ogiltig 2FA-kod. Försök igen.",
             "lockFailed": "Låsningen misslyckades. Ditt konto eller valv kan redan vara låst. Kontrollera statusen innan du försöker igen.",
             "lockNotConfigured": "Det finns inget upplåst konto eller valv med huvudlösenord att låsa.",
-            "lockContextChanged": "Kontot eller låsinställningarna ändrades under begäran. Kontrollera aktuellt tillstånd innan du försöker igen."
+            "lockContextChanged": "Kontot eller låsinställningarna ändrades under begäran. Kontrollera aktuellt tillstånd innan du försöker igen.",
+            "throttled": "För många felaktiga lösenord. Försök igen om {seconds} s."
         },
         "folderOverwrite": {
             "title": "Mappen finns redan",

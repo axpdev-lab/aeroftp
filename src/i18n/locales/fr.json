@@ -4215,7 +4215,8 @@
             "invalid2FACode": "Code 2FA invalide. Veuillez réessayer.",
             "lockFailed": "Le verrouillage a échoué. Votre compte ou votre coffre sont peut-être déjà verrouillés. Vérifiez leur état avant de réessayer.",
             "lockNotConfigured": "Aucun compte déverrouillé ni coffre avec mot de passe principal n’est disponible pour le verrouillage.",
-            "lockContextChanged": "Le compte ou les paramètres de verrouillage ont changé pendant la demande. Vérifiez l’état actuel avant de réessayer."
+            "lockContextChanged": "Le compte ou les paramètres de verrouillage ont changé pendant la demande. Vérifiez l’état actuel avant de réessayer.",
+            "throttled": "Trop de mots de passe incorrects. Réessayez dans {seconds} s."
         },
         "folderOverwrite": {
             "title": "Le dossier existe déjà",

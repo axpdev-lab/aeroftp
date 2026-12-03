@@ -4215,7 +4215,8 @@
             "invalid2FACode": "Ugyldig 2FA-kode. Vennligst prøv igjen.",
             "lockFailed": "Låsing mislyktes. Kontoen eller hvelvet ditt er kanskje allerede låst. Kontroller statusen før du prøver igjen.",
             "lockNotConfigured": "Ingen ulåst konto eller hvelv med hovedpassord er tilgjengelig for låsing.",
-            "lockContextChanged": "Kontoen eller låseinnstillingene ble endret under forespørselen. Kontroller gjeldende tilstand før du prøver igjen."
+            "lockContextChanged": "Kontoen eller låseinnstillingene ble endret under forespørselen. Kontroller gjeldende tilstand før du prøver igjen.",
+            "throttled": "For mange feil passord. Prøv igjen om {seconds} s."
         },
         "folderOverwrite": {
             "title": "Mappen finnes allerede",

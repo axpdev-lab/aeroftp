@@ -25518,23 +25518,17 @@ async fn unlock_credential_store(
     state: State<'_, master_password::MasterPasswordState>,
     totp_state: State<'_, totp::TotpState>,
 ) -> Result<(), String> {
-    // Step 0: Check throttle (M69: brute-force protection)
-    if let Err(wait_secs) = state.check_throttle() {
-        return Err(format!("THROTTLED:{}", wait_secs));
-    }
-
-    // A2-08: Step 1: Verify master password WITHOUT caching vault key.
-    // The vault key is only cached after TOTP verification succeeds.
+    // A2-08: Verify master password WITHOUT caching vault key.
+    // The vault key is only cached after TOTP verification succeeds. The
+    // wrong-password throttle (M69) is the credential store's, shared with
+    // every other check of the master password.
     let (vault_path, mut vault_key) =
         match credential_store::CredentialStore::verify_master(&password) {
-            Ok(result) => {
-                state.reset_throttle();
-                result
+            Ok(result) => result,
+            Err(credential_store::CredentialError::Throttled(wait_secs)) => {
+                return Err(format!("THROTTLED:{}", wait_secs));
             }
-            Err(e) => {
-                state.record_failed_attempt();
-                return Err(e.to_string());
-            }
+            Err(e) => return Err(e.to_string()),
         };
 
     let totp_secret =
