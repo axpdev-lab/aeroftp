@@ -32,9 +32,11 @@ describe('the native menu follows the language', () => {
 
     it('offers Connect to URL in both native File menu builders, wired to the dialog', () => {
         // The localized builder and the plain-English fallback both carry the
-        // item, with the same id the menu-event handler switches on.
+        // item, with the same id the menu-event handler switches on; the
+        // accelerator table and its lookup mention the id too.
         const items = libRs.match(/"connect_url",/g) ?? [];
-        expect(items).toHaveLength(2);
+        expect(items.length).toBeGreaterThanOrEqual(2);
+        expect(libRs).toContain('("connect_url", "CmdOrCtrl+L")');
         expect(appSource).toContain("case 'connect_url':");
         expect(appSource).toContain('setShowConnectUrlModal(true);');
     });
