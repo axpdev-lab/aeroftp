@@ -32,14 +32,15 @@ use windows::Win32::Storage::CloudFilters::{
     CF_SYNC_ROOT_STANDARD_INFO,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetFileInformationByHandle, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
+use crate::cloud_config::SyncRootEntry;
 use crate::cloud_filter_policy::{
-    absence_verdict, badge_only_population_policy, badge_only_register_flags, classify_root,
-    exclusion_verdict, path_is_the_root_itself, AbsenceVerdict, DirIdentity, ExclusionVerdict,
+    badge_only_population_policy, badge_only_register_flags, classify_root, exclusion_verdict,
+    heal_entry_action, path_is_the_root_itself, DirIdentity, ExclusionVerdict, HealAction,
     RootOwnership, PROVIDER_ID_U128, PROVIDER_VERSION, SYNC_ROOT_IDENTITY,
 };
 use crate::sync_badge::SyncBadgeState;
@@ -66,7 +67,10 @@ pub fn register_cloud_sync_root(path: &Path, display_name: &str) -> Result<(), S
 
     // Persist the candidate before the API call, in the same serialized
     // boundary: if the sidecar write fails, the root is not registered.
-    crate::cloud_config::note_registered_sync_root_locked(path)?;
+    // Record the volume GUID too, so a later heal can tell a deleted folder
+    // on the same volume apart from a drive letter reused by another volume.
+    let volume_guid = volume_guid_of_dir(path);
+    crate::cloud_config::note_registered_sync_root_locked(path, volume_guid)?;
 
     let existing = query_sync_root_by_path(path)?;
     let (existing_owned, existing_legacy, existing_exact) = match &existing {
@@ -363,17 +367,34 @@ fn path_file_id(path: &Path) -> Result<i64, String> {
     path_dir_identity(path).map(|(_, file_id)| file_id)
 }
 
-/// Classify a heal candidate whose own path metadata reports the path missing,
-/// using `symlink_metadata` so reparse points are not followed. Returns `None`
-/// when the path exists or the metadata error is uncertain (access denied,
-/// sharing violation, a provider error on a placeholder root): the candidate
-/// falls through to the normal exclusion + Cloud Filter API path. Returns
-/// `Some(AbsenceVerdict::Drop)` when NotFound is confirmed and the parent is
-/// an accessible directory (no sync root can exist there, and the candidate
-/// cannot be the live root), and `Some(AbsenceVerdict::Retry)` when NotFound
-/// is confirmed but the parent is missing (absent volume: no API call can
-/// succeed, keep the candidate for a retry).
-fn candidate_absence(path: &Path) -> Option<AbsenceVerdict> {
+/// Resolve the volume GUID path (`\\?\Volume{...}\`) of the volume containing
+/// `dir`, through its mount point. The GUID is unique per volume and
+/// independent of the drive letter, so a letter reused by another volume is
+/// detected as a different GUID. Returns `None` when resolution fails.
+fn volume_guid_of_dir(dir: &Path) -> Option<String> {
+    let dir_str = dir.to_str()?;
+    let h_dir = HSTRING::from(dir_str);
+    // MAX_PATH + 1: a volume can be mounted on a folder whose path is longer
+    // than 64 chars. The GUID-path buffer below stays at 64: a volume GUID
+    // path is 49 chars.
+    let mut mount = [0u16; 260];
+    unsafe { GetVolumePathNameW(&h_dir, &mut mount).ok()? };
+    let mount_len = mount.iter().position(|&c| c == 0).unwrap_or(mount.len());
+    let h_mount = HSTRING::from_wide(&mount[..mount_len]);
+    let mut name = [0u16; 64];
+    unsafe { GetVolumeNameForVolumeMountPointW(&h_mount, &mut name).ok()? };
+    let name_len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    Some(String::from_utf16_lossy(&name[..name_len]))
+}
+
+/// Metadata facts about a heal candidate path, using `symlink_metadata` so
+/// reparse points are not followed. Returns `None` when the path exists or
+/// the metadata error is uncertain (access denied, sharing violation, a
+/// provider error on a placeholder root): the candidate falls through to the
+/// normal exclusion + Cloud Filter API path. Returns
+/// `Some((not_found_confirmed, parent_accessible_dir))` when NotFound is
+/// confirmed; the parent may still be missing (absent volume).
+fn absence_facts(path: &Path) -> Option<(bool, bool)> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => None,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -382,7 +403,7 @@ fn candidate_absence(path: &Path) -> Option<AbsenceVerdict> {
                 .and_then(|p| std::fs::symlink_metadata(p).ok())
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
-            Some(absence_verdict(true, parent_ok))
+            Some((true, parent_ok))
         }
         Err(_) => None,
     }
@@ -460,12 +481,14 @@ fn unregister_if_owned_inner(path: &Path) -> Result<bool, String> {
 /// casing of the live root still excludes it. A candidate whose identity
 /// cannot be resolved against an excluded path may be the live root under a
 /// different spelling: it is never deregistered and stays in the sidecar
-/// for a retry. A candidate confirmed absent on disk (NotFound without
-/// following reparse points, parent an accessible directory) has no sync
-/// root and cannot be the live root: it is dropped from the sidecar instead
-/// of failing the root query on every start. A NotFound with a missing
-/// parent (absent volume) stays in the sidecar for a retry without any API
-/// call; any other metadata error falls through to the API path.
+/// for a retry. Each candidate's action comes from `heal_entry_action`: a path
+/// on a different volume than the recorded one (a reused drive letter) is
+/// kept without any API call, even when the path exists; a confirmed absent
+/// path (NotFound without following reparse points) is dropped only when the
+/// recorded volume GUID still matches, or the entry was never persisted (the
+/// synthetic default folder), so a never-created default does not warn at
+/// every start; anything else goes to the exclusion + Cloud Filter API path
+/// with the ownership guard.
 pub fn heal_orphan_roots(
     extra: &[PathBuf],
     keep: &[PathBuf],
@@ -474,37 +497,75 @@ pub fn heal_orphan_roots(
     let _guard = OPS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
 
     let persisted = crate::cloud_config::read_registered_sync_roots_locked()?;
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    // Persisted entries carry the volume GUID recorded at registration;
+    // `extra` candidates are not persisted (current config folder or the
+    // synthetic default): a persisted entry with the same path wins.
+    let mut all: Vec<(SyncRootEntry, bool)> = persisted.iter().map(|e| (e.clone(), true)).collect();
+    for p in extra.iter() {
+        if !persisted.iter().any(|e| &e.path == p) {
+            all.push((
+                SyncRootEntry {
+                    path: p.clone(),
+                    volume_guid: None,
+                },
+                false,
+            ));
+        }
+    }
+    let mut candidates: Vec<SyncRootEntry> = Vec::new();
     // Candidates that may be the live root under a different path spelling,
-    // or whose NotFound has a missing parent (absent volume): never
+    // on a reused drive letter, or on an unverifiable/absent volume: never
     // deregistered here, kept in the sidecar for a retry.
-    let mut retry: Vec<PathBuf> = Vec::new();
-    for p in persisted.iter().chain(extra.iter()) {
-        if candidates.contains(p) || retry.contains(p) {
+    let mut retry: Vec<SyncRootEntry> = Vec::new();
+    // Dedup by the full entry: two records of the same path on different
+    // volumes are separate candidates and must both survive the heal.
+    let mut seen: Vec<SyncRootEntry> = Vec::new();
+    for (entry, is_persisted) in all {
+        if seen.contains(&entry) {
             continue;
         }
-        match candidate_absence(p) {
-            Some(AbsenceVerdict::Drop) => {
+        seen.push(entry.clone());
+        let p = entry.path.clone();
+        // NotFound confirmed (no reparse follow) -> absent; anything else
+        // (exists or an uncertain metadata error) counts as exists, so the
+        // candidate still reaches the Cloud Filter API by path.
+        let (exists, parent_ok) = match absence_facts(&p) {
+            Some((_not_found, parent_ok)) => (false, parent_ok),
+            None => (true, true),
+        };
+        let current = if exists {
+            volume_guid_of_dir(&p)
+        } else {
+            p.parent().and_then(volume_guid_of_dir)
+        };
+        match heal_entry_action(
+            exists,
+            parent_ok,
+            entry.volume_guid.as_deref(),
+            current.as_deref(),
+            is_persisted,
+        ) {
+            HealAction::Drop => {
                 info!(
-                    "Heal candidate {:?} does not exist and its parent is accessible: dropped from the sidecar",
+                    "Heal candidate {:?} is absent on its recorded volume (or never persisted): dropped from the sidecar",
                     p
                 );
                 continue;
             }
-            Some(AbsenceVerdict::Retry) => {
+            HealAction::Keep => {
                 warn!(
-                    "Heal candidate {:?} is NotFound with a missing parent (absent volume?): kept for retry",
+                    "Heal candidate {:?} is on a reused or unverifiable volume: kept for retry, no cleanup on the mounted volume",
                     p
                 );
-                retry.push(p.clone());
+                retry.push(entry);
                 continue;
             }
-            None => {}
+            HealAction::Api => {}
         }
-        let candidate_id = path_dir_identity(p).ok();
+        let candidate_id = path_dir_identity(&p).ok();
         let mut verdict = ExclusionVerdict::Distinct;
         for ex in exclude.iter() {
-            match exclusion_verdict(ex == p, candidate_id, path_dir_identity(ex).ok()) {
+            match exclusion_verdict(ex == &p, candidate_id, path_dir_identity(ex).ok()) {
                 ExclusionVerdict::Excluded => {
                     verdict = ExclusionVerdict::Excluded;
                     break;
@@ -520,21 +581,21 @@ pub fn heal_orphan_roots(
                     "Heal candidate {:?} may be the live root under a different spelling: kept for retry",
                     p
                 );
-                retry.push(p.clone());
+                retry.push(entry);
             }
-            ExclusionVerdict::Distinct => candidates.push(p.clone()),
+            ExclusionVerdict::Distinct => candidates.push(entry),
         }
     }
 
     let mut removed = 0usize;
-    let mut failed = Vec::new();
-    for path in &candidates {
-        match unregister_if_owned_inner(path) {
+    let mut failed: Vec<SyncRootEntry> = Vec::new();
+    for entry in &candidates {
+        match unregister_if_owned_inner(&entry.path) {
             Ok(true) => removed += 1,
             Ok(false) => {}
             Err(e) => {
-                warn!("Failed to heal sync root {:?}: {}", path, e);
-                failed.push(path.clone());
+                warn!("Failed to heal sync root {:?}: {}", entry.path, e);
+                failed.push(entry.clone());
             }
         }
     }
@@ -544,12 +605,22 @@ pub fn heal_orphan_roots(
     );
     // Failed and inconclusive candidates stay persisted for a retry, together
     // with the explicit keep list.
-    let sidecar = crate::cloud_config::merge_sidecar_roots(&failed, keep);
+    // Keep paths (e.g. the live root) are re-tagged with the volume GUID
+    // mounted right now, not with a persisted record of the same path: a
+    // record from another volume must not overwrite the live root's entry.
+    let keep_entries: Vec<SyncRootEntry> = keep
+        .iter()
+        .map(|p| SyncRootEntry {
+            path: p.clone(),
+            volume_guid: volume_guid_of_dir(p),
+        })
+        .collect();
+    let sidecar = crate::cloud_config::merge_sidecar_roots(&failed, &keep_entries);
     let sidecar = crate::cloud_config::merge_sidecar_roots(&sidecar, &retry);
     // Propagate a writer error: Disable must not lose the only persisted copy
     // of a root whose deregistration failed when the retry was not saved.
     crate::cloud_config::save_registered_sync_roots_locked(&sidecar)?;
-    Ok(failed)
+    Ok(failed.into_iter().map(|e| e.path).collect())
 }
 
 #[cfg(test)]
@@ -614,7 +685,7 @@ mod tests {
     /// parent -> Drop, missing path with a missing parent (absent volume) ->
     /// Retry.
     #[test]
-    fn candidate_absence_classifies_missing_paths() {
+    fn absence_facts_classifies_missing_paths() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -626,14 +697,55 @@ mod tests {
         let missing_no_parent = base.join("no-parent").join("missing");
 
         // Existing directory: fall through to the normal heal path.
-        assert!(candidate_absence(&base).is_none());
-        // NotFound with an accessible parent: no root can exist there.
-        assert_eq!(candidate_absence(&missing), Some(AbsenceVerdict::Drop));
-        // NotFound with a missing parent (same branch as an absent volume):
-        // uncertain, keep for a retry.
+        assert!(absence_facts(&base).is_none());
+        // NotFound with an accessible parent.
+        assert_eq!(absence_facts(&missing), Some((true, true)));
+        // NotFound with a missing parent (same branch as an absent volume).
+        assert_eq!(absence_facts(&missing_no_parent), Some((true, false)));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Drive-letter reuse: a candidate recorded on volume A, with the letter
+    /// now mounted on volume B, must be kept (never probed or cleaned on the
+    /// mounted volume), whether the path is absent or exists; only a verified
+    /// same-volume record drops an absent candidate.
+    #[test]
+    fn reused_drive_letter_keeps_the_candidate() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("aeroftp-volguid-{}-{}", std::process::id(), stamp));
+        std::fs::create_dir_all(&base).unwrap();
+        let missing = base.join("missing");
+        assert_eq!(absence_facts(&missing), Some((true, true)));
+
+        let current_guid = volume_guid_of_dir(&base).expect("temp dir has a volume GUID");
+        assert!(current_guid.starts_with("\\\\?\\Volume{"));
+        // Recorded GUID of the original volume; the letter is now on another
+        // volume.
+        let recorded_other = "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\";
+        // Absent on the reused letter -> Keep.
         assert_eq!(
-            candidate_absence(&missing_no_parent),
-            Some(AbsenceVerdict::Retry)
+            heal_entry_action(false, true, Some(recorded_other), Some(&current_guid), true),
+            HealAction::Keep
+        );
+        // Exists on the reused letter -> Keep (no API call on the wrong volume).
+        assert_eq!(
+            heal_entry_action(true, true, Some(recorded_other), Some(&current_guid), true),
+            HealAction::Keep
+        );
+        // Same recorded volume, absent -> Drop.
+        assert_eq!(
+            heal_entry_action(false, true, Some(&current_guid), Some(&current_guid), true),
+            HealAction::Drop
+        );
+        // Same recorded volume, exists -> API path.
+        assert_eq!(
+            heal_entry_action(true, true, Some(&current_guid), Some(&current_guid), true),
+            HealAction::Api
         );
 
         let _ = std::fs::remove_dir_all(&base);

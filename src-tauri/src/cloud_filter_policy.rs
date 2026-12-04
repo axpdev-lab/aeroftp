@@ -93,29 +93,83 @@ pub fn exclusion_verdict(
     }
 }
 
-/// How to treat a heal candidate whose own path is reported missing.
+/// Action for one heal candidate entry, decided from facts only (never from a
+/// case-folded path string).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AbsenceVerdict {
-    /// NotFound confirmed and the parent is an accessible directory: no sync
-    /// root can exist at the path, and the candidate cannot be the live
-    /// root. Drop it from the sidecar.
+pub enum HealAction {
+    /// Confirmed absent on its recorded volume (or never persisted): no sync
+    /// root can exist at the path and it cannot be the live root. Drop it
+    /// from the sidecar, no API call.
     Drop,
-    /// Missing parent or volume, access error, or inconsistent results: the
-    /// candidate may be a real orphan on an unmounted drive. Keep it for a
-    /// retry.
-    Retry,
+    /// Volume mismatch (drive letter reused by another volume) or volume
+    /// unverifiable while absent: keep the entry in the sidecar, no API call,
+    /// no cleanup on the currently mounted volume.
+    Keep,
+    /// The path exists (and the recorded volume verified when present): the
+    /// normal exclusion + Cloud Filter API path with the ownership guard.
+    Api,
 }
 
-/// Decide from metadata facts only (never from a case-folded path string):
-/// `not_found_confirmed` means a metadata check that does not follow reparse
-/// points reported NotFound; `parent_accessible_dir` means the parent path
-/// resolved to an accessible directory. Only both together prove the
-/// candidate absent; everything else stays uncertain and is retried.
-pub fn absence_verdict(not_found_confirmed: bool, parent_accessible_dir: bool) -> AbsenceVerdict {
-    if not_found_confirmed && parent_accessible_dir {
-        AbsenceVerdict::Drop
-    } else {
-        AbsenceVerdict::Retry
+/// Decide the heal action for one candidate:
+/// - `exists`: the path's own metadata resolved (a metadata check that does
+///   not follow reparse points; an uncertain metadata error counts as
+///   exists, so the candidate still reaches the API);
+/// - `parent_ok`: the parent is an accessible directory (meaningful when
+///   absent);
+/// - `recorded`: the volume GUID persisted with the entry, if any (the GUID
+///   is independent of the drive letter);
+/// - `current`: the volume GUID currently mounted at the path (exists) or at
+///   its parent (absent);
+/// - `persisted`: whether the entry comes from the sidecar.
+pub fn heal_entry_action(
+    exists: bool,
+    parent_ok: bool,
+    recorded: Option<&str>,
+    current: Option<&str>,
+    persisted: bool,
+) -> HealAction {
+    match (recorded, current) {
+        // Same volume as at registration.
+        (Some(r), Some(c)) if r == c => {
+            if exists {
+                HealAction::Api
+            } else if parent_ok {
+                HealAction::Drop
+            } else {
+                HealAction::Keep
+            }
+        }
+        // Both volumes known but different: the drive letter was reused by
+        // another volume. Never clean up on the mounted volume; keep the
+        // record so the orphan is healed when the original volume returns.
+        (Some(_), Some(_)) => HealAction::Keep,
+        // A recorded volume that cannot be verified right now (SUBST or
+        // network-mapped letter, resolution error): keep the record, never
+        // probe or drop on an unverified volume.
+        (Some(_), None) => HealAction::Keep,
+        // Volume unknown (no record, or resolution failed).
+        _ => {
+            if !persisted {
+                // Synthetic candidate (config/default folder, never
+                // registered): absent with an accessible parent drops
+                // silently, so a never-created default folder does not warn
+                // at every bootstrap.
+                if !exists && parent_ok {
+                    HealAction::Drop
+                } else if !exists {
+                    HealAction::Keep
+                } else {
+                    HealAction::Api
+                }
+            } else if exists {
+                // Legacy sidecar entry without a recorded volume: the path
+                // exists, probe it through the API with the ownership guard.
+                HealAction::Api
+            } else {
+                // Absent, volume unknown: keep for a retry.
+                HealAction::Keep
+            }
+        }
     }
 }
 
@@ -305,15 +359,69 @@ mod tests {
     }
 
     #[test]
-    fn absence_drops_only_notfound_with_accessible_parent() {
-        // Missing path, parent present: no root can exist there, drop.
-        assert_eq!(absence_verdict(true, true), AbsenceVerdict::Drop);
-        // Missing path but the parent/volume is gone too (unmounted drive):
-        // uncertain, keep for a retry.
-        assert_eq!(absence_verdict(true, false), AbsenceVerdict::Retry);
-        // Access error or anything but NotFound: uncertain, retry.
-        assert_eq!(absence_verdict(false, true), AbsenceVerdict::Retry);
-        assert_eq!(absence_verdict(false, false), AbsenceVerdict::Retry);
+    fn heal_action_table_covers_absence_and_drive_letter_reuse() {
+        let vol_a = "\\\\?\\Volume{A}\\";
+        let vol_b = "\\\\?\\Volume{B}\\";
+        // Absent on the recorded volume, parent accessible -> Drop.
+        assert_eq!(
+            heal_entry_action(false, true, Some(vol_a), Some(vol_a), true),
+            HealAction::Drop
+        );
+        // Absent, drive letter reused by another volume -> Keep, no cleanup
+        // on the mounted volume.
+        assert_eq!(
+            heal_entry_action(false, true, Some(vol_a), Some(vol_b), true),
+            HealAction::Keep
+        );
+        // Absent, volume unknown (legacy entry) -> Keep for a retry.
+        assert_eq!(
+            heal_entry_action(false, true, None, Some(vol_b), true),
+            HealAction::Keep
+        );
+        // Absent, missing parent (unmounted volume) -> Keep.
+        assert_eq!(
+            heal_entry_action(false, false, Some(vol_a), Some(vol_a), true),
+            HealAction::Keep
+        );
+        // Exists on the reused letter -> Keep (never probe the wrong volume).
+        assert_eq!(
+            heal_entry_action(true, true, Some(vol_a), Some(vol_b), true),
+            HealAction::Keep
+        );
+        // Recorded volume but the current one cannot be resolved (SUBST or
+        // mapped letter, resolution error) -> Keep, exists or not.
+        assert_eq!(
+            heal_entry_action(true, true, Some(vol_a), None, true),
+            HealAction::Keep
+        );
+        assert_eq!(
+            heal_entry_action(false, true, Some(vol_a), None, true),
+            HealAction::Keep
+        );
+        // Exists on the recorded volume -> normal API path.
+        assert_eq!(
+            heal_entry_action(true, true, Some(vol_a), Some(vol_a), true),
+            HealAction::Api
+        );
+        // Exists, no recorded volume (legacy entry) -> API path.
+        assert_eq!(
+            heal_entry_action(true, true, None, None, true),
+            HealAction::Api
+        );
+        // Synthetic (not persisted): absent with accessible parent -> Drop
+        // silently; absent with missing parent -> Keep; exists -> API.
+        assert_eq!(
+            heal_entry_action(false, true, None, None, false),
+            HealAction::Drop
+        );
+        assert_eq!(
+            heal_entry_action(false, false, None, None, false),
+            HealAction::Keep
+        );
+        assert_eq!(
+            heal_entry_action(true, true, None, None, false),
+            HealAction::Api
+        );
     }
 
     // Synthetic layout: u32 length at offset 0, identity bytes at offset 8.
