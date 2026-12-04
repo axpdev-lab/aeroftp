@@ -7,7 +7,9 @@ import { transformWithOxc } from 'vite';
 import { splitForFileBatch } from '../utils/fileBatchRouting';
 import { usesProviderApi } from '../types';
 import { isCancelledTransferError } from '../utils/transferQueueJournal';
+import { redactCredentialParams, sanitizeTransferErrorText } from '../utils/transferErrorClassifier';
 import app from '../App.tsx?raw';
+import appTransfersSrc from './TransferQueue.tsx?raw';
 import { DEFAULT_CONFIG, useCircuitBreaker } from '../hooks/useCircuitBreaker';
 import { INBOX, LOCAL, REMOTE, SUB, fixture, folder, local, remote, type Options } from './appTransfers.testkit';
 import { dispatchGuardForGesture } from './transferQueueActions';
@@ -71,7 +73,7 @@ async function uploadPicked(f: ReturnType<typeof fixture>, circuit: ReturnType<t
     captureGuiTarget: async (check: () => void) => { check(); const epoch = await f.invoke('provider_gui_target_epoch'); check(); return epoch; },
     QueuedTargetChangedError: Error,
     uploadFile: f.uploadFile, notify: f.notify, checkOverwrite: f.checkOverwrite,
-    humanLog: f.humanLog, isCancelledTransferError,
+    humanLog: f.humanLog, isCancelledTransferError, redactCredentialParams,
     joinRemotePath: (dir: string, name: string) => `${dir}/${name}`,
   };
   const run = new Function(...Object.keys(context), pickerCode)(...Object.values(context));
@@ -100,7 +102,11 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
       expect(attempts(f, UPLOAD)).toBe(1);
       expect(f.row('q0')).toMatchObject({ status: 'error', error });
       expect(f.transferQueue.completeTransfer).not.toHaveBeenCalled();
-      expect(f.notify.error).toHaveBeenCalledTimes(1);
+      // The loop's per-file catch toasts without logging: uploadFile already
+      // wrote the single failure line (a notify.error here would add a second).
+      expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+      expect(f.notify.error).not.toHaveBeenCalled();
+      expect(f.errorLogEntries()).toHaveLength(1);
       expect(circuit.stateRef.current).toBe('closed'); // One failure, not three retries.
 
       // The owner can inspect the remote state and explicitly Retry the row.
@@ -121,7 +127,9 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     for (let i = 0; i < 3; i++) await f.drop([local('up.txt')], false, REMOTE, 'local');
     expect(attempts(f, UPLOAD)).toBe(3);
     expect(circuit.stateRef.current).toBe('open');
-    expect(f.notify.error).toHaveBeenCalledTimes(3);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(3);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.errorLogEntries()).toHaveLength(3);
   });
 
   it.each(['Operation timed out', 'Upload HTTP 503 Service Unavailable'])(
@@ -132,7 +140,9 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
       await uploadPicked(f, circuit);
       expect(attempts(f, UPLOAD)).toBe(1);
       expect(f.row('q0')).toMatchObject({ status: 'error', error });
-      expect(f.notify.error).toHaveBeenCalledTimes(1);
+      expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+      expect(f.notify.error).not.toHaveBeenCalled();
+      expect(f.errorLogEntries()).toHaveLength(1);
       const [retry] = [...f.retryCallbacksRef.current.values()];
       f.transferQueue.retryItem('q0');
       await retry();
@@ -148,14 +158,19 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     expect(attempts(f, DOWNLOAD)).toBe(3);
     expect(f.row('q0')).toMatchObject({ status: 'error', error: 'Operation timed out' });
     expect(circuit.stateRef.current).toBe('open');
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    // One error line per attempt (3 attempts), never a second line per failure.
+    expect(f.errorLogEntries()).toHaveLength(3);
   });
 
   it('an error that a retry cannot fix fails the row at once', async () => {
     const f = await upload({ fail: () => 'No such file or directory' });
     expect(attempts(f, UPLOAD)).toBe(1);
     expect(f.row('q0')).toMatchObject({ status: 'error', error: 'No such file or directory' });
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.errorLogEntries()).toHaveLength(1);
   });
 
   // The backend's error event for the first attempt settles the row, before
@@ -228,7 +243,51 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     await f.drop([remote('a.txt')], true, SUB);
     expect(attempts(f, DOWNLOAD)).toBe(1);
     expect(f.row('q0')).toMatchObject({ status: 'error', error: 'No such file or directory' });
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.errorLogEntries()).toHaveLength(1);
+  });
+
+  it('a failed single-file upload with toast notifications off shows no toast and logs exactly one error line', async () => {
+    const f = fixture({ folders: { [LOCAL]: [local('up.txt')] }, breaker: breaker(), fail: () => 'No such file or directory', toastNotifications: false });
+    const ok = await f.uploadFile(`${LOCAL}/up.txt`, 'up.txt', false, 10, true);
+    expect(ok).toBe(false);
+    expect(attempts(f, UPLOAD)).toBe(1);
+    expect(f.toastError).not.toHaveBeenCalled();
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    const errorUpdates = f.humanLog.updateEntry.mock.calls.filter(([, u]) => (u as { status?: string })?.status === 'error');
+    expect(errorUpdates).toHaveLength(1);
+    expect(f.humanLog.logRaw).not.toHaveBeenCalled();
+    // The shared log (notify.error is wired to it in the fixture, as in App)
+    // holds exactly one error entry: a regression to notify.error doubles it.
+    expect(f.errorLogEntries()).toHaveLength(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+  });
+
+  it('a Retry that fails before the transfer starts still logs exactly one error line (not zero)', async () => {
+    const f = fixture({
+      folders: { [LOCAL]: [local('up.txt')] }, breaker: breaker(),
+      fail: (command, call) => (command === UPLOAD && call === 1 ? 'No such file or directory' : undefined),
+    });
+    await f.drop([local('up.txt')], false, REMOTE, 'local');
+    expect(attempts(f, UPLOAD)).toBe(1);
+    expect(f.row('q0')).toMatchObject({ status: 'error', error: 'No such file or directory' });
+    expect(f.errorLogEntries()).toHaveLength(1);
+    // The retry's native-cancel rearm now fails before uploadFile is entered.
+    const original = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation(async (command: string, args?: Record<string, any>) => {
+      if (command === 'reset_cancel_flag') throw 'CONNECTION_CHANGED: reset refused';
+      return original(command, args);
+    });
+    const [retry] = [...f.retryCallbacksRef.current.values()];
+    f.transferQueue.retryItem('q0');
+    await retry();
+    expect(attempts(f, UPLOAD)).toBe(1); // uploadFile never ran again
+    expect(f.row('q0')).toMatchObject({ status: 'error', error: 'CONNECTION_CHANGED: reset refused' });
+    // The pre-transfer failure wrote its own single line: 2 total, never 0.
+    expect(f.errorLogEntries()).toHaveLength(2);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(2);
+    expect(f.notify.error).not.toHaveBeenCalled();
   });
 
   it('Retry from the queue fails the row again when the file fails again', async () => {
@@ -238,7 +297,11 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     await retry();
     expect(attempts(f, UPLOAD)).toBe(2);
     expect(f.row('q0')).toMatchObject({ status: 'error', error: 'No such file or directory' });
-    expect(f.notify.error).toHaveBeenCalledTimes(2);
+    // Both the initial loop failure and the row-callback retry toast without
+    // logging: each failure wrote its own single log line already.
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(2);
+    expect(f.errorLogEntries()).toHaveLength(2);
   });
 
   it('Retry from the queue completes the row when the file lands', async () => {
@@ -248,7 +311,8 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     await retry();
     expect(attempts(f, UPLOAD)).toBe(2);
     expect(f.row('q0')).toMatchObject({ status: 'completed' });
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
   });
 
   it.each(['upload', 'download'] as const)('a Stop during a Retry cancels its file and shows no failure (%s)', async direction => {
@@ -269,8 +333,9 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     f.transferQueue.retryItem('q0');
     await retry();
     expect(f.row('q0')).toMatchObject({ status: 'error', error: 'transfer.cancelledByUser', cancelled: true });
-    // The first attempt's error only.
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    // The first attempt's error only, toast without a second log line.
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
   });
 
   // The flag of a stopped batch stays set until the next batch starts.
@@ -287,7 +352,7 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     f.transferQueue.retryItem('q0');
     await retry();
     expect(f.row('q0')).toMatchObject({ status: 'error', error: 'No such file or directory' });
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
   });
 
   it('Retry All Failed after a stopped batch retries the failed rows', async () => {
@@ -506,7 +571,9 @@ describe('a folder whose files failed fails its queue row', () => {
       await f.drop([sub], false, REMOTE, 'local');
       expect(attempts(f, command)).toBe(1);
       expect(f.row('q0')).toMatchObject({ status: 'error', error: 'Uploaded 3 files, 0 skipped, 2 errors' });
-      expect(f.notify.error).toHaveBeenCalledTimes(1);
+      expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+      expect(f.notify.error).not.toHaveBeenCalled();
+      expect(f.errorLogEntries()).toHaveLength(1);
       expect(recordFailure).not.toHaveBeenCalled();
       // The activity line is not turned into a success.
       expect(f.humanLog.updateEntry.mock.calls.some(([, entry]) => entry.message === 'activity.upload_success')).toBe(false);
@@ -525,7 +592,9 @@ describe('a folder whose files failed fails its queue row', () => {
     expect(attempts(f, command)).toBe(1);
     expect(recordFailure).not.toHaveBeenCalled();
     expect(f.row('q0')).toMatchObject({ status: 'error', error: 'Downloaded 1 files, 0 skipped, 1 errors' });
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.errorLogEntries()).toHaveLength(1);
     expect(f.humanLog.updateEntry.mock.calls.some(([, entry]) => entry.status === 'success')).toBe(false);
   });
 
@@ -560,7 +629,9 @@ describe('a folder whose files failed fails its queue row', () => {
     await f.drop([local('up.txt'), pics], false, INBOX, 'local');
     expect(f.commits()).toEqual([[`${INBOX}/up.txt`]]);
     expect(f.row('q1')).toMatchObject({ status: 'error', error });
-    expect(f.notify.error).toHaveBeenCalledTimes(1);
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.errorLogEntries()).toHaveLength(1);
   });
 });
 
@@ -677,7 +748,9 @@ describe('every transfer that completes a queue row passes its error on', () => 
     const catches = retryCatches(app);
     expect(catches).toHaveLength(4);
     expect(catches.filter(text => !text.includes('batchCancelledRef.current && isCancelledTransferError(String(error))'))).toEqual([]);
-    expect(catches.filter(text => !/transferQueue\.failTransfer\(id, String\(error\)\);\s*notify\.error\(/.test(text))).toEqual([]);
+    expect(catches.filter(text => !/transferQueue\.failTransfer\(id, String\(error\)\);[\s\S]*errorToastOnly\(/.test(text))).toEqual([]);
+    // No Retry catch may log a second line through notify.error.
+    expect(catches.filter(text => text.includes('notify.error('))).toEqual([]);
   });
 
   // The cases run the drop's two loops; the dialog's is read here.
@@ -760,4 +833,141 @@ it.each(['upload', 'download'] as const)('creates no pending %s rows after Stop 
   await pending;
   expect(f.transferQueue.addItem).not.toHaveBeenCalled();
   expect(f.written()).toEqual([]);
+});
+
+describe('bot review on #1643: early failures keep the supplied destination, post-execution catches do not log twice', () => {
+  // The failure line's filename: the params of the t() call that built the
+  // updateEntry message, or of the raw logRaw params when no entry was open.
+  const failureFilenames = (f: ReturnType<typeof fixture>, key: string) => [
+    ...f.humanLog.logRaw.mock.calls.filter(([k]) => k === key).map(([, , p]) => (p as { filename?: string } | undefined)?.filename),
+    ...f.t.mock.calls.filter(([k]) => k === key).map(([, p]) => (p as { filename?: string } | undefined)?.filename),
+  ].filter(Boolean);
+
+  it('an upload whose destination listing fails still names the supplied remote dir, in its single error line', async () => {
+    const f = fixture({ folders: { [LOCAL]: [local('report.txt')] }, unlistable: ['/backup'] });
+    const ok = await f.uploadFile(`${LOCAL}/report.txt`, 'report.txt', false, 10, false, undefined, '/backup', 'notify');
+    expect(ok).toBe(false);
+    expect(attempts(f, UPLOAD)).toBe(0); // the listing failed before any write
+    expect(f.errorLogEntries()).toHaveLength(1);
+    // The line names the supplied destination, not the bare filename.
+    expect(failureFilenames(f, 'activity.upload_error_reason')).toEqual(['/backup/report.txt']);
+  });
+
+  it('a download whose destination listing fails still names the supplied local dir, in its single error line', async () => {
+    const f = fixture({ folders: { [REMOTE]: [remote('report.txt')] }, unlistable: ['/downloads'] });
+    const ok = await f.downloadFile(`${REMOTE}/report.txt`, 'report.txt', '/downloads', false, 10, false, 'notify');
+    expect(ok).toBe(false);
+    expect(attempts(f, DOWNLOAD)).toBe(0);
+    expect(f.errorLogEntries()).toHaveLength(1);
+    expect(failureFilenames(f, 'activity.download_error_reason')).toEqual(['/downloads/report.txt']);
+  });
+
+  it('a clipboard paste whose upload fails logs exactly one error line (no notify.error second entry)', async () => {
+    const f = fixture({ folders: { [LOCAL]: [local('up.txt')] }, breaker: breaker(), fail: () => 'Disk full' });
+    f.clipboardCut([local('up.txt')], false, LOCAL);
+    await f.clipboardPaste(true, REMOTE);
+    expect(attempts(f, UPLOAD)).toBe(1);
+    // uploadFile's own catch wrote the single failure line; the paste catch
+    // toasts only, a notify.error here would add a second Activity Log entry.
+    expect(f.errorLogEntries()).toHaveLength(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+  });
+
+  it('a clipboard paste refused for a changed target logs exactly one error line and toasts only', async () => {
+    const f = fixture({ folders: { [LOCAL]: [local('up.txt')] }, fail: () => 'CONNECTION_CHANGED: target moved' });
+    f.clipboardCut([local('up.txt')], false, LOCAL);
+    await f.clipboardPaste(true, REMOTE);
+    expect(attempts(f, UPLOAD)).toBe(1);
+    expect(f.errorLogEntries()).toHaveLength(1);
+    expect(f.notify.error).not.toHaveBeenCalled();
+    expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
+  });
+
+  it('an early ownership refusal on upload still names the supplied remote dir, in its single error line', async () => {
+    const f = fixture({ folders: { [LOCAL]: [local('report.txt')] } });
+    const refuse = () => { throw new Error('CONNECTION_CHANGED: target moved'); };
+    const ok = await f.uploadFile(`${LOCAL}/report.txt`, 'report.txt', false, 10, false, undefined, '/backup', 'notify', undefined, refuse);
+    expect(ok).toBe(false);
+    expect(attempts(f, UPLOAD)).toBe(0); // refused before any write
+    expect(f.errorLogEntries()).toHaveLength(1);
+    expect(failureFilenames(f, 'activity.upload_error_reason')).toEqual(['/backup/report.txt']);
+  });
+
+  it('an early ownership refusal on download still names the supplied local dir, in its single error line', async () => {
+    const f = fixture({ folders: { [REMOTE]: [remote('report.txt')] } });
+    const refuse = () => { throw new Error('CONNECTION_CHANGED: target moved'); };
+    const ok = await f.downloadFile(`${REMOTE}/report.txt`, 'report.txt', '/downloads', false, 10, false, 'notify', undefined, refuse);
+    expect(ok).toBe(false);
+    expect(attempts(f, DOWNLOAD)).toBe(0);
+    expect(f.errorLogEntries()).toHaveLength(1);
+    expect(failureFilenames(f, 'activity.download_error_reason')).toEqual(['/downloads/report.txt']);
+  });
+
+  it('the unified plan loops toast only after a post-execution refusal (no notify.error in their catches)', () => {
+    // The two per-entry catches run after uploadFile/downloadFile already
+    // wrote the entry's failure line: they must toast, never log again.
+    expect(app).toContain("notify.errorToastOnly(t('toast.uploadFailed') || 'Upload failed', `${entry.name}: ${redactCredentialParams(String(e))}`)");
+    expect(app).toContain("notify.errorToastOnly(t('toast.downloadFailed') || 'Download failed', `${entry.name}: ${redactCredentialParams(String(e))}`)");
+    expect(app).not.toContain("notify.error(t('toast.uploadFailed') || 'Upload failed', `${entry.name}");
+    expect(app).not.toContain("notify.error(t('toast.downloadFailed') || 'Download failed', `${entry.name}");
+  });
+});
+
+describe('bot review on #1643 final round: credential redaction, batch download local target', () => {
+  it.each(['upload', 'download'] as const)('a signed-URL secret in a %s transport error is redacted from the log line and the toast', async direction => {
+    const err = 'Transfer failed: https://cdn.example/f.bin?X-Amz-Credential=AKIAEXAMPLE%2Fdate&X-Amz-Signature=SECRETVALUE123&sig=TOPSECRET456&token=tok789';
+    const f = fixture({ folders: { [LOCAL]: [local('up.txt')], [REMOTE]: [remote('up.txt')] }, fail: () => err });
+    if (direction === 'upload') {
+      await f.uploadFile(`${LOCAL}/up.txt`, 'up.txt', false, 10, true);
+    } else {
+      await f.downloadFile(`${REMOTE}/up.txt`, 'up.txt', '/downloads', false, 10, true);
+    }
+    const logText = f.activityLogEntries.map(e => e.message).join('\n')
+      + JSON.stringify(f.t.mock.calls)
+      + JSON.stringify(f.humanLog.logRaw.mock.calls)
+      + JSON.stringify(f.humanLog.updateEntry.mock.calls);
+    for (const secret of ['SECRETVALUE123', 'TOPSECRET456', 'tok789', 'AKIAEXAMPLE']) {
+      expect(logText).not.toContain(secret);
+    }
+    expect(logText).toContain('[redacted]');
+    const toastText = JSON.stringify(f.toastError.mock.calls);
+    for (const secret of ['SECRETVALUE123', 'TOPSECRET456', 'tok789', 'AKIAEXAMPLE']) {
+      expect(toastText).not.toContain(secret);
+    }
+  });
+
+  it('runFileBatch registers a download batch\'s local destination under its "N files" label, cleaned in finally', () => {
+    const batchStart = app.indexOf('const runFileBatch = useLatestCallback(');
+    const batch = app.slice(batchStart, app.indexOf('\n  const uploadMultipleFiles =', batchStart));
+    // The backend names the batch "N files" (provider_commands.rs) and its
+    // start.path is the first entry's remote folder: the local destination is
+    // registered under that label for downloads only, so the start binds it
+    // and child file_error events map remote paths onto it.
+    expect(batch).toMatch(/if \(isDownload\) pushPendingFileEntry\(pendingFileTargetPaths\.current, batchLabel, targetDir\);/);
+    expect(batch).toContain('removePendingFileEntry(pendingFileTargetPaths.current, batchLabel, targetDir)');
+  });
+});
+
+describe('bot review on #1643 last round: central redaction sinks', () => {
+  it('the queue row, notify.error and notify.errorToastOnly all sanitize centrally', () => {
+    // transferQueue.failTransfer (the single definition behind every caller,
+    // including the restored-entry catch and the batch paths) sanitizes.
+    const tqStart = appTransfersSrc.indexOf('const failTransfer = (id: string, error: string)');
+    expect(tqStart).toBeGreaterThanOrEqual(0);
+    expect(appTransfersSrc.slice(tqStart, tqStart + 220)).toContain('sanitizeTransferErrorText(error)');
+    // App's notify.error and notify.errorToastOnly sanitize the raw message once.
+    const errOnly = app.match(/const message = rawMessage === undefined \? undefined : sanitizeTransferErrorText\(rawMessage\);/g) ?? [];
+    expect(errOnly).toHaveLength(2);
+    // ...and the title too (a title can carry a raw error via t(key, { error: String(e) })).
+    const safeTitles = app.match(/const safeTitle = sanitizeTransferErrorText\(title\);/g) ?? [];
+    expect(safeTitles).toHaveLength(2);
+  });
+
+  it('a signed-URL secret in a notify title is sanitized (pure check of the central transform)', () => {
+    const title = sanitizeTransferErrorText(`Rename failed: https://cdn.example/f?x-signature=TITLESECRET&sig=T2`);
+    expect(title).not.toContain('TITLESECRET');
+    expect(title).not.toContain('T2');
+    expect(title).toContain('[redacted]');
+  });
 });
