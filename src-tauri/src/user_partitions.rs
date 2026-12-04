@@ -14590,7 +14590,7 @@ mod tests {
     /// Rollback of a first-time save: the list goes back to empty.
     #[test]
     fn atomic_save_rollback_of_a_first_time_save_empties_the_list() {
-        let (_env, _guard, _root, _tmp, store, mut conn, root, user_id) =
+        let (_env, _guard, _root, _tmp, _store, mut conn, root, user_id) =
             atomic_save_fixture("atomic-rb-first-pass");
         let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
             .unwrap()
