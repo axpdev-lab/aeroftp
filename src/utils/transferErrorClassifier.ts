@@ -9,6 +9,7 @@
  */
 
 import type { SyncErrorInfo, SyncErrorKind } from '../types';
+import { localizeRestrictedCharError } from './restrictedCharError';
 import { WRAPPERS_ONLY } from './targetChanged';
 
 /**
@@ -32,6 +33,39 @@ function typedLimitKind(lower: string): SyncErrorKind | null {
 }
 
 type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+
+type Translate = (key: string, opts?: Record<string, string | number>) => string;
+
+/** Query parameters whose values are credentials (presigned-URL signatures,
+ * tokens, keys): redacted from any error text before it reaches the Activity
+ * Log or a toast, so a signed URL inside a transport error cannot leak its
+ * secret through either sink. Case-insensitive, anchored to `?`/`&` so a
+ * param name inside a longer word never matches. */
+const CREDENTIAL_QUERY_PARAM = /([?&](?:sig|(?:[a-z0-9-]*-)?signature|(?:[a-z0-9-]*-)?security-token|(?:[a-z0-9-]*-)?credential|awsaccesskeyid|access_token|token|key)=)[^&\s"']+/gi;
+
+/** Redact credential-valued query params (`sig=`, `X-Amz-Signature=`,
+ * `access_token=`, ...) from an error text, keeping the param names. */
+export const redactCredentialParams = (text: string): string =>
+  text.replace(CREDENTIAL_QUERY_PARAM, '$1[redacted]');
+
+/** The text of a transfer error as shown anywhere user-visible (queue row,
+ * toast, Activity Log): classification tag dropped and credential query
+ * params redacted, so a presigned URL in a transport error cannot leak. */
+export const sanitizeTransferErrorText = (text: string): string =>
+  withoutErrorTag(redactCredentialParams(text));
+
+/**
+ * One formatter for a transfer failure's reason, used by every writer of the
+ * failure line (the transfer event handler and the upload/download catches):
+ * a restricted-character error is localized, everything else drops the
+ * classification tag. Same input, same text, so a line finalized by the event
+ * handler is never visibly overwritten by the caller's catch. Credential
+ * query params are redacted, so a presigned URL in the error cannot leak
+ * into the Activity Log.
+ */
+export function formatTransferErrorReason(error: unknown, t: Translate): string {
+  return redactCredentialParams(localizeRestrictedCharError(error, t) ?? withoutErrorTag(String(error)));
+}
 
 /**
  * The text of a command error as the user sees it. A sync runner's command
