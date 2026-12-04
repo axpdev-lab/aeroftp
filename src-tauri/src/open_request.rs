@@ -216,6 +216,17 @@ pub(crate) fn launch_destination(
             "region": text("region"),
             "endpoint": text("endpoint"),
             "path_style": options.get("pathStyle").and_then(serde_json::Value::as_bool),
+            // The transport and the TLS checks travel with the destination:
+            // a webdavs handle must not bind to a cleartext http connect, and
+            // a connection that turns certificate checks off is refused.
+            "tls_mode": text("webdavScheme"),
+            "verify_cert": options.get("verifyCert").and_then(serde_json::Value::as_bool),
+            "allow_cleartext_endpoint": options
+                .get("allowCleartextEndpoint")
+                .and_then(serde_json::Value::as_bool),
+            "allow_cleartext_storage": options
+                .get("allowCleartextStorage")
+                .and_then(serde_json::Value::as_bool),
         }))
         .map_err(|err| err.to_string())?;
     crate::launch_url::launch_secret::secret_destination(&params.to_provider_config()?)
@@ -1063,6 +1074,51 @@ mod tests {
     }
 
     #[test]
+    fn launch_destination_refuses_a_connection_with_certificate_checks_off() {
+        let options: BTreeMap<String, serde_json::Value> =
+            [("verifyCert".to_string(), serde_json::json!(false))]
+                .into_iter()
+                .collect();
+        let err = launch_destination("webdav", "dav.example.com", 443, "bob", None, &options)
+            .unwrap_err();
+        assert!(err.contains("verified TLS"), "{err}");
+        // The same link with checks on binds normally, transport included.
+        let options: BTreeMap<String, serde_json::Value> = [
+            ("verifyCert".to_string(), serde_json::json!(true)),
+            ("webdavScheme".to_string(), serde_json::json!("https")),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            launch_destination("webdav", "dav.example.com", 443, "bob", None, &options).unwrap(),
+            "WebDav https://dav.example.com:443"
+        );
+    }
+
+    #[test]
+    fn launch_destination_resolves_a_preset_port_through_the_full_conversion() {
+        // port 0 is "unset" through ProviderConnectionParams::to_provider_config,
+        // so the provider preset's port wins: hetzner-storage-box dials 23.
+        let preset_port = crate::connection_manifest::preset("hetzner-storage-box")
+            .and_then(|preset| preset.defaults.get("port"))
+            .and_then(|port| port.as_u64())
+            .and_then(|port| u16::try_from(port).ok())
+            .expect("hetzner-storage-box preset port");
+        assert_eq!(
+            launch_destination(
+                "sftp",
+                "example.com",
+                0,
+                "bob",
+                Some("hetzner-storage-box"),
+                &BTreeMap::new(),
+            )
+            .unwrap(),
+            format!("Sftp example.com:{preset_port}")
+        );
+    }
+
+    #[test]
     fn profile_flag_parsing() {
         let argv1 = ["aeroftp", "--profile", "Production NAS"];
         let reqs1 = from_argv(&argv1, None);
@@ -1324,6 +1380,7 @@ mod tests {
             "region": text("region").unwrap_or_else(|| "us-east-1".to_string()),
             "endpoint": endpoint,
             "path_style": options.get("pathStyle").and_then(serde_json::Value::as_bool),
+            "tls_mode": text("webdavScheme"),
             "verify_cert": true,
             "allow_cleartext_endpoint": false,
             "allow_cleartext_storage": false,

@@ -261,7 +261,16 @@ pub fn secret_destination(config: &crate::providers::ProviderConfig) -> Result<S
             // configured one, else the provider preset's (a preset like
             // hetzner-storage-box dials 23, not the protocol's 22), else the
             // protocol's default.
-            format!("{host}:{}", config.effective_port())
+            let port = config.effective_port();
+            // WebDAV's transport is part of the address the secret travels
+            // on: a webdavs (https) handle must not resolve for a cleartext
+            // http connect to the same host and port.
+            match option("tls_mode") {
+                Some(scheme) if scheme == "http" || scheme == "https" => {
+                    format!("{scheme}://{host}:{port}")
+                }
+                _ => format!("{host}:{port}"),
+            }
         }
     };
     Ok(format!("{:?} {destination}", config.provider_type))
@@ -628,6 +637,55 @@ mod tests {
             &handle,
             "sftp",
             "Sftp example.com:2222",
+            "bob",
+            |_| None,
+            Default::default,
+        )
+        .err()
+        .unwrap();
+        assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn a_webdav_destination_names_the_transport() {
+        let config = |scheme: &str, port: Option<u16>| crate::providers::ProviderConfig {
+            name: String::new(),
+            provider_type: crate::providers::ProviderType::WebDav,
+            host: "dav.example.com".to_string(),
+            port,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra: HashMap::from([("tls_mode".to_string(), scheme.to_string())]),
+        };
+        assert_eq!(
+            secret_destination(&config("https", None)).unwrap(),
+            "WebDav https://dav.example.com:443"
+        );
+        assert_eq!(
+            secret_destination(&config("http", Some(80))).unwrap(),
+            "WebDav http://dav.example.com:80"
+        );
+        // A webdavs handle does not resolve for a cleartext http connect to
+        // the same host, and it still resolves for its own transport.
+        let handle = register(
+            "webdav",
+            "WebDav https://dav.example.com:443",
+            Provenance::Inline("hunter2".to_string()),
+        );
+        assert!(resolve_with(
+            &handle,
+            "webdav",
+            "WebDav https://dav.example.com:443",
+            "bob",
+            |_| None,
+            Default::default
+        )
+        .is_ok());
+        let err = resolve_with(
+            &handle,
+            "webdav",
+            "WebDav http://dav.example.com:80",
             "bob",
             |_| None,
             Default::default,
