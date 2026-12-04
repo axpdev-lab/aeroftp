@@ -40,8 +40,9 @@ use windows::Win32::Storage::FileSystem::{
 use crate::cloud_config::SyncRootEntry;
 use crate::cloud_filter_policy::{
     badge_only_population_policy, badge_only_register_flags, classify_root, exclusion_verdict,
-    heal_entry_action, keep_volume_guid, path_is_the_root_itself, DirIdentity, ExclusionVerdict,
-    HealAction, RootOwnership, PROVIDER_ID_U128, PROVIDER_VERSION, SYNC_ROOT_IDENTITY,
+    heal_entry_action, keep_volume_guid, path_is_the_root_itself, retain_after_api, DirIdentity,
+    ExclusionVerdict, HealAction, RootOwnership, PROVIDER_ID_U128, PROVIDER_VERSION,
+    SYNC_ROOT_IDENTITY,
 };
 use crate::sync_badge::SyncBadgeState;
 
@@ -512,7 +513,7 @@ pub fn heal_orphan_roots(
             ));
         }
     }
-    let mut candidates: Vec<SyncRootEntry> = Vec::new();
+    let mut candidates: Vec<(SyncRootEntry, bool)> = Vec::new();
     // Candidates that may be the live root under a different path spelling,
     // on a reused drive letter, or on an unverifiable/absent volume: never
     // deregistered here, kept in the sidecar for a retry.
@@ -582,7 +583,17 @@ pub fn heal_orphan_roots(
             }
         }
         match verdict {
-            ExclusionVerdict::Excluded => {}
+            ExclusionVerdict::Excluded => {
+                // A persisted entry with an unknown volume is retained here:
+                // exclusion says nothing about the original volume.
+                if retain_after_api(None, entry.volume_guid.as_deref(), is_persisted) {
+                    warn!(
+                        "Heal candidate {:?} is excluded but has no recorded volume: kept for retry",
+                        p
+                    );
+                    retry.push(entry);
+                }
+            }
             ExclusionVerdict::Inconclusive => {
                 warn!(
                     "Heal candidate {:?} may be the live root under a different spelling: kept for retry",
@@ -590,16 +601,27 @@ pub fn heal_orphan_roots(
                 );
                 retry.push(entry);
             }
-            ExclusionVerdict::Distinct => candidates.push(entry),
+            ExclusionVerdict::Distinct => candidates.push((entry, is_persisted)),
         }
     }
 
     let mut removed = 0usize;
     let mut failed: Vec<SyncRootEntry> = Vec::new();
-    for entry in &candidates {
+    for (entry, is_persisted) in &candidates {
         match unregister_if_owned_inner(&entry.path) {
             Ok(true) => removed += 1,
-            Ok(false) => {}
+            Ok(false) => {
+                // A persisted entry with an unknown volume is retained on an
+                // API miss: a miss on the volume mounted now says nothing
+                // about the original volume.
+                if retain_after_api(Some(false), entry.volume_guid.as_deref(), *is_persisted) {
+                    warn!(
+                        "Heal candidate {:?} has no recorded volume and no owned root here: kept for retry",
+                        entry.path
+                    );
+                    retry.push(entry.clone());
+                }
+            }
             Err(e) => {
                 warn!("Failed to heal sync root {:?}: {}", entry.path, e);
                 failed.push(entry.clone());

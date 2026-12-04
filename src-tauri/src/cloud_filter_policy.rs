@@ -138,6 +138,19 @@ pub fn keep_volume_guid(
     }
 }
 
+/// Whether a heal candidate that reached the exclusion/API stage stays in the
+/// sidecar for a retry. `removed`: `Some(true)` the API removed an owned root
+/// at the path, `Some(false)` nothing owned was found there, `None` the path
+/// was excluded (possibly the live root, not deregistered). A persisted entry
+/// with an unknown volume is retained unless its root was actually removed:
+/// a miss on the volume mounted now says nothing about the original volume.
+pub fn retain_after_api(removed: Option<bool>, recorded: Option<&str>, persisted: bool) -> bool {
+    match removed {
+        Some(true) => false,
+        _ => persisted && recorded.is_none(),
+    }
+}
+
 /// Decide the heal action for one candidate:
 /// - `exists`: the path's own metadata resolved (a metadata check that does
 ///   not follow reparse points; an uncertain metadata error counts as
@@ -485,6 +498,29 @@ mod tests {
             Some(vol_c)
         );
         assert_eq!(keep_volume_guid(None, None, &[]), None);
+    }
+
+    #[test]
+    fn unknown_volume_entry_survives_an_api_miss() {
+        let vol_a = "\\\\?\\Volume{A}\\";
+        // CodeRabbit case: persisted entry with unknown volume, path exists
+        // on the volume mounted now -> API path, and an API miss retains it.
+        assert_eq!(
+            heal_entry_action(true, true, None, Some("\\\\?\\Volume{B}\\"), true),
+            HealAction::Api
+        );
+        assert!(retain_after_api(Some(false), None, true));
+        // Excluded with unknown volume: retained too.
+        assert!(retain_after_api(None, None, true));
+        // An owned root was actually removed: the record can go.
+        assert!(!retain_after_api(Some(true), None, true));
+        // Synthetic candidate (never persisted): no sidecar growth at every
+        // bootstrap.
+        assert!(!retain_after_api(Some(false), None, false));
+        assert!(!retain_after_api(None, None, false));
+        // Verified volume: unchanged behavior.
+        assert!(!retain_after_api(Some(false), Some(vol_a), true));
+        assert!(!retain_after_api(None, Some(vol_a), true));
     }
 
     // Synthetic layout: u32 length at offset 0, identity bytes at offset 8.
