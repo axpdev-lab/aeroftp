@@ -93,6 +93,32 @@ pub fn exclusion_verdict(
     }
 }
 
+/// How to treat a heal candidate whose own path is reported missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbsenceVerdict {
+    /// NotFound confirmed and the parent is an accessible directory: no sync
+    /// root can exist at the path, and the candidate cannot be the live
+    /// root. Drop it from the sidecar.
+    Drop,
+    /// Missing parent or volume, access error, or inconsistent results: the
+    /// candidate may be a real orphan on an unmounted drive. Keep it for a
+    /// retry.
+    Retry,
+}
+
+/// Decide from metadata facts only (never from a case-folded path string):
+/// `not_found_confirmed` means a metadata check that does not follow reparse
+/// points reported NotFound; `parent_accessible_dir` means the parent path
+/// resolved to an accessible directory. Only both together prove the
+/// candidate absent; everything else stays uncertain and is retried.
+pub fn absence_verdict(not_found_confirmed: bool, parent_accessible_dir: bool) -> AbsenceVerdict {
+    if not_found_confirmed && parent_accessible_dir {
+        AbsenceVerdict::Drop
+    } else {
+        AbsenceVerdict::Retry
+    }
+}
+
 /// Parse the variable-length `SyncRootIdentity` out of a raw
 /// `CF_SYNC_ROOT_STANDARD_INFO` buffer. `len_offset`/`identity_offset` come
 /// from `offset_of!` on the Windows side; the layout is fixed by the C API.
@@ -276,6 +302,18 @@ mod tests {
             exclusion_verdict(false, None, None),
             ExclusionVerdict::Inconclusive
         );
+    }
+
+    #[test]
+    fn absence_drops_only_notfound_with_accessible_parent() {
+        // Missing path, parent present: no root can exist there, drop.
+        assert_eq!(absence_verdict(true, true), AbsenceVerdict::Drop);
+        // Missing path but the parent/volume is gone too (unmounted drive):
+        // uncertain, keep for a retry.
+        assert_eq!(absence_verdict(true, false), AbsenceVerdict::Retry);
+        // Access error or anything but NotFound: uncertain, retry.
+        assert_eq!(absence_verdict(false, true), AbsenceVerdict::Retry);
+        assert_eq!(absence_verdict(false, false), AbsenceVerdict::Retry);
     }
 
     // Synthetic layout: u32 length at offset 0, identity bytes at offset 8.

@@ -38,9 +38,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 use crate::cloud_filter_policy::{
-    badge_only_population_policy, badge_only_register_flags, classify_root, exclusion_verdict,
-    path_is_the_root_itself, DirIdentity, ExclusionVerdict, RootOwnership, PROVIDER_ID_U128,
-    PROVIDER_VERSION, SYNC_ROOT_IDENTITY,
+    absence_verdict, badge_only_population_policy, badge_only_register_flags, classify_root,
+    exclusion_verdict, path_is_the_root_itself, AbsenceVerdict, DirIdentity, ExclusionVerdict,
+    RootOwnership, PROVIDER_ID_U128, PROVIDER_VERSION, SYNC_ROOT_IDENTITY,
 };
 use crate::sync_badge::SyncBadgeState;
 
@@ -363,6 +363,31 @@ fn path_file_id(path: &Path) -> Result<i64, String> {
     path_dir_identity(path).map(|(_, file_id)| file_id)
 }
 
+/// Classify a heal candidate whose own path metadata reports the path missing,
+/// using `symlink_metadata` so reparse points are not followed. Returns `None`
+/// when the path exists or the metadata error is uncertain (access denied,
+/// sharing violation, a provider error on a placeholder root): the candidate
+/// falls through to the normal exclusion + Cloud Filter API path. Returns
+/// `Some(AbsenceVerdict::Drop)` when NotFound is confirmed and the parent is
+/// an accessible directory (no sync root can exist there, and the candidate
+/// cannot be the live root), and `Some(AbsenceVerdict::Retry)` when NotFound
+/// is confirmed but the parent is missing (absent volume: no API call can
+/// succeed, keep the candidate for a retry).
+fn candidate_absence(path: &Path) -> Option<AbsenceVerdict> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent_ok = path
+                .parent()
+                .and_then(|p| std::fs::symlink_metadata(p).ok())
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            Some(absence_verdict(true, parent_ok))
+        }
+        Err(_) => None,
+    }
+}
+
 fn wide_to_string(wide: &[u16]) -> String {
     let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
     String::from_utf16_lossy(&wide[..len])
@@ -435,7 +460,12 @@ fn unregister_if_owned_inner(path: &Path) -> Result<bool, String> {
 /// casing of the live root still excludes it. A candidate whose identity
 /// cannot be resolved against an excluded path may be the live root under a
 /// different spelling: it is never deregistered and stays in the sidecar
-/// for a retry.
+/// for a retry. A candidate confirmed absent on disk (NotFound without
+/// following reparse points, parent an accessible directory) has no sync
+/// root and cannot be the live root: it is dropped from the sidecar instead
+/// of failing the root query on every start. A NotFound with a missing
+/// parent (absent volume) stays in the sidecar for a retry without any API
+/// call; any other metadata error falls through to the API path.
 pub fn heal_orphan_roots(
     extra: &[PathBuf],
     keep: &[PathBuf],
@@ -445,12 +475,31 @@ pub fn heal_orphan_roots(
 
     let persisted = crate::cloud_config::read_registered_sync_roots_locked()?;
     let mut candidates: Vec<PathBuf> = Vec::new();
-    // Candidates that may be the live root under a different path spelling:
-    // never deregistered here, kept in the sidecar for a retry.
+    // Candidates that may be the live root under a different path spelling,
+    // or whose NotFound has a missing parent (absent volume): never
+    // deregistered here, kept in the sidecar for a retry.
     let mut retry: Vec<PathBuf> = Vec::new();
     for p in persisted.iter().chain(extra.iter()) {
         if candidates.contains(p) || retry.contains(p) {
             continue;
+        }
+        match candidate_absence(p) {
+            Some(AbsenceVerdict::Drop) => {
+                info!(
+                    "Heal candidate {:?} does not exist and its parent is accessible: dropped from the sidecar",
+                    p
+                );
+                continue;
+            }
+            Some(AbsenceVerdict::Retry) => {
+                warn!(
+                    "Heal candidate {:?} is NotFound with a missing parent (absent volume?): kept for retry",
+                    p
+                );
+                retry.push(p.clone());
+                continue;
+            }
+            None => {}
         }
         let candidate_id = path_dir_identity(p).ok();
         let mut verdict = ExclusionVerdict::Distinct;
@@ -558,5 +607,35 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// The metadata classification that decides Drop in production: existing
+    /// path -> None (normal heal path), missing path with an accessible
+    /// parent -> Drop, missing path with a missing parent (absent volume) ->
+    /// Retry.
+    #[test]
+    fn candidate_absence_classifies_missing_paths() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("aeroftp-absence-{}-{}", std::process::id(), stamp));
+        std::fs::create_dir_all(&base).unwrap();
+        let missing = base.join("missing");
+        let missing_no_parent = base.join("no-parent").join("missing");
+
+        // Existing directory: fall through to the normal heal path.
+        assert!(candidate_absence(&base).is_none());
+        // NotFound with an accessible parent: no root can exist there.
+        assert_eq!(candidate_absence(&missing), Some(AbsenceVerdict::Drop));
+        // NotFound with a missing parent (same branch as an absent volume):
+        // uncertain, keep for a retry.
+        assert_eq!(
+            candidate_absence(&missing_no_parent),
+            Some(AbsenceVerdict::Retry)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
