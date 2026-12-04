@@ -658,25 +658,27 @@ mod tests {
             initial_path: None,
             extra: HashMap::from([("tls_mode".to_string(), scheme.to_string())]),
         };
+        // Same host and same port: only the transport differs.
         assert_eq!(
-            secret_destination(&config("https", None)).unwrap(),
-            "WebDav https://dav.example.com:443"
+            secret_destination(&config("https", Some(8443))).unwrap(),
+            "WebDav https://dav.example.com:8443"
         );
         assert_eq!(
-            secret_destination(&config("http", Some(80))).unwrap(),
-            "WebDav http://dav.example.com:80"
+            secret_destination(&config("http", Some(8443))).unwrap(),
+            "WebDav http://dav.example.com:8443"
         );
         // A webdavs handle does not resolve for a cleartext http connect to
-        // the same host, and it still resolves for its own transport.
+        // the same host on the same port, and it still resolves for its own
+        // transport.
         let handle = register(
             "webdav",
-            "WebDav https://dav.example.com:443",
+            "WebDav https://dav.example.com:8443",
             Provenance::Inline("hunter2".to_string()),
         );
         assert!(resolve_with(
             &handle,
             "webdav",
-            "WebDav https://dav.example.com:443",
+            "WebDav https://dav.example.com:8443",
             "bob",
             |_| None,
             Default::default
@@ -685,7 +687,7 @@ mod tests {
         let err = resolve_with(
             &handle,
             "webdav",
-            "WebDav http://dav.example.com:80",
+            "WebDav http://dav.example.com:8443",
             "bob",
             |_| None,
             Default::default,

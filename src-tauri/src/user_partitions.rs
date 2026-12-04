@@ -2351,30 +2351,34 @@ pub fn save_profiles_and_credential_at_revision(
             Ok((stored, old_list, new_rev))
         })?;
     if let Err(err) = store_credential_dual_as(store, Some(user_id), credential_id, secret) {
-        // Roll the list back under the same hold, but only while no other
-        // writer committed a newer revision in between: overwriting it would
-        // delete their profile. The previous credential is intact (the failed
-        // vault write undid itself).
-        let current_rev =
-            list_server_profiles_at_revision(&*conn, root_key, user_id).map(|(_, rev)| rev);
-        match current_rev {
-            Ok(rev) if rev == new_rev => {
-                // A rollback that itself fails is reported with the original
-                // error, never dropped.
-                if let Err(rollback) =
-                    replace_server_profiles_under_lock(conn, root_key, user_id, &old_list)
-                {
-                    return Err(format!(
-                        "{err}; rolling the profile list back also failed: {rollback}"
-                    ));
-                }
-                Err(err)
+        // Roll the list back inside one exclusive transaction, with the
+        // revision check inside it: a second writer cannot commit between the
+        // check and the restore. Only a rollback that lands while the
+        // just-written revision is still current runs; a concurrent save is
+        // preserved and the error says the rollback was skipped. The previous
+        // credential is intact (the failed vault write undid itself).
+        let rollback = with_user_dek(&*conn, &root_secret, user_id, |user_id, dek| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &*conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(|e| format!("Start profile list rollback: {e}"))?;
+            let current_rev = profile_rows_revision(&read_profile_rows(&tx, user_id)?);
+            if current_rev != new_rev {
+                return Ok(false);
             }
-            Ok(_) => Err(format!(
+            insert_profiles_with_dek(&tx, &root_secret, user_id, dek, &old_list)?;
+            tx.commit()
+                .map_err(|e| format!("Commit profile list rollback: {e}"))?;
+            Ok(true)
+        });
+        match rollback {
+            Ok(true) => Err(err),
+            Ok(false) => Err(format!(
                 "{err}; profile list rollback skipped: a concurrent save committed a newer revision in between"
             )),
-            Err(read_err) => Err(format!(
-                "{err}; profile list rollback not attempted: reading the current revision failed: {read_err}"
+            Err(rollback_err) => Err(format!(
+                "{err}; rolling the profile list back also failed: {rollback_err}"
             )),
         }
     } else {
@@ -14457,7 +14461,7 @@ mod tests {
         .unwrap_err();
         BEFORE_MIRROR.set(None);
         // The rollback outcome is reported either way, never dropped.
-        assert!(err.contains("rollback"), "{err}");
+        assert!(err.contains("rolling the profile list back"), "{err}");
         assert!(store.get("server_srv_b").is_err());
     }
 
@@ -14581,6 +14585,74 @@ mod tests {
         let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["id"], "srv_c");
+    }
+
+    /// Rollback of a first-time save: the list goes back to empty.
+    #[test]
+    fn atomic_save_rollback_of_a_first_time_save_empties_the_list() {
+        let (_env, _guard, _root, _tmp, store, mut conn, root, user_id) =
+            atomic_save_fixture("atomic-rb-first-pass");
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        let broken = broken_vault();
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &broken,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[json!({"id":"srv_a","name":"A"})],
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap_err();
+        assert!(err.contains("Store credential in vault"), "{err}");
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert!(list.is_empty(), "{list:?}");
+    }
+
+    /// Rollback of a replacement of the same profile id: the previous list
+    /// and the previous credential both stay.
+    #[test]
+    fn atomic_save_rollback_of_a_replacement_keeps_the_previous_credential() {
+        let (_env, _guard, _root, _tmp, store, mut conn, root, user_id) =
+            atomic_save_fixture("atomic-rb-sameid-pass");
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[json!({"id":"srv_a","name":"A"})],
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap();
+        let broken = broken_vault();
+        let rev1 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &broken,
+            &root,
+            user_id,
+            Some(&rev1),
+            &[json!({"id":"srv_a","name":"A2"})],
+            "server_srv_a",
+            "second-secret",
+        )
+        .unwrap_err();
+        assert!(err.contains("Store credential in vault"), "{err}");
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], "A");
+        // The previous credential was never replaced.
+        assert_eq!(store.get("server_srv_a").unwrap(), "first-secret");
     }
 
     /// The account a save or delete mirrors into is read before the vault
