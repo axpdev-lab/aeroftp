@@ -2382,6 +2382,8 @@ pub fn save_profiles_and_credential_at_revision(
             if current_rev != new_rev {
                 return Ok(false);
             }
+            #[cfg(test)]
+            run_dual_write_hook(&AFTER_ROLLBACK_REVISION_CHECK);
             insert_profiles_with_dek(&tx, &root_secret, user_id, dek, &old_list)?;
             tx.commit()
                 .map_err(|e| format!("Commit profile list rollback: {e}"))?;
@@ -9129,6 +9131,11 @@ thread_local! {
     /// whose record is about to lift, between the checked record and its
     /// delete: another writer replacing the record in between.
     pub(crate) static BEFORE_BLOCKED_UNBLOCK: DualWriteHook = const { RefCell::new(None) };
+    /// Runs once on this thread in the next rollback of
+    /// [`save_profiles_and_credential_at_revision`], after its revision check
+    /// passed and before the restore writes: a concurrent writer trying to
+    /// commit at that point.
+    pub(crate) static AFTER_ROLLBACK_REVISION_CHECK: DualWriteHook = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -14740,6 +14747,80 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["name"], "A");
         // The vault copy was put back as it was.
+        assert_eq!(store.get("server_srv_a").unwrap(), "first-secret");
+    }
+
+    thread_local! {
+        /// Set by the hook installed in
+        /// `a_write_after_the_rollback_revision_check_cannot_commit_before_the_restore`:
+        /// whether the concurrent writer was refused while the rollback
+        /// transaction was still open.
+        static CONCURRENT_WRITE_AFTER_CHECK: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// A write attempted AFTER the rollback's revision check, while the
+    /// rollback's IMMEDIATE transaction is still open, cannot commit before
+    /// the restore: it is refused as busy, and the restored list is what
+    /// lands.
+    #[test]
+    fn a_write_after_the_rollback_revision_check_cannot_commit_before_the_restore() {
+        let (_env, _guard, _root, _tmp, store, mut conn, root, user_id) =
+            atomic_save_fixture("atomic-rb-after-check-pass");
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[json!({"id":"srv_a","name":"A"})],
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap();
+        let rev1 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        // The vault write goes through, the partition mirror is refused: the
+        // rollback runs. Right after its revision check and before the
+        // restore, another writer tries to start a write transaction: the
+        // open IMMEDIATE transaction refuses it.
+        PARTITION_WRITE_REFUSED_THREAD_LOCAL.set(true);
+        AFTER_ROLLBACK_REVISION_CHECK.set(Some(Box::new(|| {
+            let mut other = open_or_init_cli().unwrap();
+            other
+                .busy_timeout(std::time::Duration::from_millis(0))
+                .unwrap();
+            let started = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate);
+            CONCURRENT_WRITE_AFTER_CHECK.set(Some(started.is_err()));
+        })));
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev1),
+            &[json!({"id":"srv_a","name":"A2"})],
+            "server_srv_a",
+            "second-secret",
+        )
+        .unwrap_err();
+        AFTER_ROLLBACK_REVISION_CHECK.set(None);
+        PARTITION_WRITE_REFUSED_THREAD_LOCAL.set(false);
+        assert!(err.contains("refused"), "{err}");
+        assert_eq!(
+            CONCURRENT_WRITE_AFTER_CHECK.with(std::cell::Cell::get),
+            Some(true),
+            "a write attempted after the rollback revision check must be refused while the rollback transaction is open"
+        );
+        // The restore landed and was not overwritten: the previous profile
+        // and the previous credential survive.
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], "A");
         assert_eq!(store.get("server_srv_a").unwrap(), "first-secret");
     }
 
