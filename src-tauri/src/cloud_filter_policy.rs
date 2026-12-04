@@ -57,6 +57,42 @@ pub fn path_is_the_root_itself(queried_root_file_id: i64, path_file_id: i64) -> 
     queried_root_file_id != 0 && queried_root_file_id == path_file_id
 }
 
+/// Resolved identity of a directory: (volume serial number, file index).
+/// On a case-insensitive volume two spellings of the same directory resolve
+/// to the same identity, regardless of path casing.
+pub type DirIdentity = (u32, i64);
+
+/// Verdict when a heal candidate is matched against an excluded (live) path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExclusionVerdict {
+    /// Exact path spelling or resolved identity match: never deregister.
+    Excluded,
+    /// Both identities resolved and differ: a different directory.
+    Distinct,
+    /// Identity resolution failed on either side: the candidate may be the
+    /// live root under a different spelling; keep it for a retry.
+    Inconclusive,
+}
+
+/// Match a heal candidate against an excluded live path. The exact path
+/// comparison stays the fast path; otherwise the resolved identities
+/// (volume + file index) decide. Never compare case-folded path strings:
+/// on Windows `C:\Cloud` and `c:\Cloud` are the same directory.
+pub fn exclusion_verdict(
+    exact_match: bool,
+    candidate: Option<DirIdentity>,
+    excluded: Option<DirIdentity>,
+) -> ExclusionVerdict {
+    if exact_match {
+        return ExclusionVerdict::Excluded;
+    }
+    match (candidate, excluded) {
+        (Some(c), Some(e)) if c == e => ExclusionVerdict::Excluded,
+        (Some(_), Some(_)) => ExclusionVerdict::Distinct,
+        _ => ExclusionVerdict::Inconclusive,
+    }
+}
+
 /// Parse the variable-length `SyncRootIdentity` out of a raw
 /// `CF_SYNC_ROOT_STANDARD_INFO` buffer. `len_offset`/`identity_offset` come
 /// from `offset_of!` on the Windows side; the layout is fixed by the C API.
@@ -192,6 +228,54 @@ mod tests {
         assert!(path_is_the_root_itself(42, 42));
         assert!(!path_is_the_root_itself(42, 43));
         assert!(!path_is_the_root_itself(0, 0));
+    }
+
+    #[test]
+    fn exclusion_exact_path_is_the_fast_path() {
+        // Exact spelling matches even when identities could not be resolved.
+        assert_eq!(
+            exclusion_verdict(true, None, None),
+            ExclusionVerdict::Excluded
+        );
+    }
+
+    #[test]
+    fn exclusion_same_directory_different_spelling_is_excluded() {
+        // C:\Cloud vs c:\Cloud: exact match fails, but the resolved identity
+        // (volume + file index) is the same, so the live root stays excluded.
+        assert_eq!(
+            exclusion_verdict(false, Some((7, 42)), Some((7, 42))),
+            ExclusionVerdict::Excluded
+        );
+    }
+
+    #[test]
+    fn exclusion_distinct_directory_stays_eligible() {
+        assert_eq!(
+            exclusion_verdict(false, Some((7, 43)), Some((7, 42))),
+            ExclusionVerdict::Distinct
+        );
+        // Same file index on another volume is a different directory.
+        assert_eq!(
+            exclusion_verdict(false, Some((8, 42)), Some((7, 42))),
+            ExclusionVerdict::Distinct
+        );
+    }
+
+    #[test]
+    fn exclusion_inconclusive_when_identity_unresolved_keeps_candidate() {
+        assert_eq!(
+            exclusion_verdict(false, None, Some((7, 42))),
+            ExclusionVerdict::Inconclusive
+        );
+        assert_eq!(
+            exclusion_verdict(false, Some((7, 42)), None),
+            ExclusionVerdict::Inconclusive
+        );
+        assert_eq!(
+            exclusion_verdict(false, None, None),
+            ExclusionVerdict::Inconclusive
+        );
     }
 
     // Synthetic layout: u32 length at offset 0, identity bytes at offset 8.

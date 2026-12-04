@@ -38,8 +38,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 use crate::cloud_filter_policy::{
-    badge_only_population_policy, badge_only_register_flags, classify_root,
-    path_is_the_root_itself, RootOwnership, PROVIDER_ID_U128, PROVIDER_VERSION, SYNC_ROOT_IDENTITY,
+    badge_only_population_policy, badge_only_register_flags, classify_root, exclusion_verdict,
+    path_is_the_root_itself, DirIdentity, ExclusionVerdict, RootOwnership, PROVIDER_ID_U128,
+    PROVIDER_VERSION, SYNC_ROOT_IDENTITY,
 };
 use crate::sync_badge::SyncBadgeState;
 
@@ -94,13 +95,13 @@ pub fn register_cloud_sync_root(path: &Path, display_name: &str) -> Result<(), S
                 return Err(format!(
                     "a sync root at {:?} belongs to another provider: not registering over it",
                     path
-                ))
+                ));
             }
             RootOwnership::Ambiguous => {
                 return Err(format!(
                     "a sync root at {:?} has ambiguous ownership: not registering over it",
                     path
-                ))
+                ));
             }
             RootOwnership::Ours => {
                 if existing_legacy && existing_exact {
@@ -294,7 +295,7 @@ fn query_sync_root_by_path(path: &Path) -> Result<Option<SyncRootInfo>, String> 
         ) {
             Ok(()) => {}
             Err(e) if e.code() == HRESULT::from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0) => {
-                return Ok(None)
+                return Ok(None);
             }
             Err(e) => {
                 // A failed read is not "no root" and not "empty legacy identity".
@@ -327,10 +328,12 @@ fn query_sync_root_by_path(path: &Path) -> Result<Option<SyncRootInfo>, String> 
     }
 }
 
-/// The file id of `path` itself, used to tell a root apart from a child path.
-/// Opens with FILE_READ_ATTRIBUTES + FILE_FLAG_OPEN_REPARSE_POINT so a
-/// placeholder root (provider not running) opens without a recall.
-fn path_file_id(path: &Path) -> Result<i64, String> {
+/// Resolve the identity of a directory: (volume serial number, file index).
+/// On a case-insensitive volume, two spellings of the same directory (e.g.
+/// `C:\Cloud` and `c:\Cloud`) resolve to the same identity. Opens with
+/// FILE_READ_ATTRIBUTES + FILE_FLAG_OPEN_REPARSE_POINT so a placeholder root
+/// (provider not running) opens without a recall.
+fn path_dir_identity(path: &Path) -> Result<DirIdentity, String> {
     let path_str = path.to_str().ok_or("Invalid UTF-8 in path")?;
     let h_path = HSTRING::from(path_str);
     unsafe {
@@ -348,8 +351,16 @@ fn path_file_id(path: &Path) -> Result<i64, String> {
         let result = GetFileInformationByHandle(handle, &mut info);
         let _ = CloseHandle(handle);
         result.map_err(|e| format!("GetFileInformationByHandle failed for {:?}: {}", path, e))?;
-        Ok(((info.nFileIndexHigh as i64) << 32) | info.nFileIndexLow as i64)
+        Ok((
+            info.dwVolumeSerialNumber,
+            ((info.nFileIndexHigh as i64) << 32) | info.nFileIndexLow as i64,
+        ))
     }
+}
+
+/// The file id of `path` itself, used to tell a root apart from a child path.
+fn path_file_id(path: &Path) -> Result<i64, String> {
+    path_dir_identity(path).map(|(_, file_id)| file_id)
 }
 
 fn wide_to_string(wide: &[u16]) -> String {
@@ -418,6 +429,13 @@ fn unregister_if_owned_inner(path: &Path) -> Result<bool, String> {
 /// `keep` holds roots to keep in the sidecar besides the failures. Foreign or
 /// ambiguous roots are never touched. Returns the failed paths; a sidecar
 /// read or write error is propagated without overwriting the file.
+///
+/// `exclude` matches by exact path (fast path) or by resolved directory
+/// identity (volume + file index): on a case-insensitive volume a different
+/// casing of the live root still excludes it. A candidate whose identity
+/// cannot be resolved against an excluded path may be the live root under a
+/// different spelling: it is never deregistered and stays in the sidecar
+/// for a retry.
 pub fn heal_orphan_roots(
     extra: &[PathBuf],
     keep: &[PathBuf],
@@ -427,9 +445,35 @@ pub fn heal_orphan_roots(
 
     let persisted = crate::cloud_config::read_registered_sync_roots_locked()?;
     let mut candidates: Vec<PathBuf> = Vec::new();
+    // Candidates that may be the live root under a different path spelling:
+    // never deregistered here, kept in the sidecar for a retry.
+    let mut retry: Vec<PathBuf> = Vec::new();
     for p in persisted.iter().chain(extra.iter()) {
-        if !candidates.contains(p) && !exclude.contains(p) {
-            candidates.push(p.clone());
+        if candidates.contains(p) || retry.contains(p) {
+            continue;
+        }
+        let candidate_id = path_dir_identity(p).ok();
+        let mut verdict = ExclusionVerdict::Distinct;
+        for ex in exclude.iter() {
+            match exclusion_verdict(ex == p, candidate_id, path_dir_identity(ex).ok()) {
+                ExclusionVerdict::Excluded => {
+                    verdict = ExclusionVerdict::Excluded;
+                    break;
+                }
+                ExclusionVerdict::Inconclusive => verdict = ExclusionVerdict::Inconclusive,
+                ExclusionVerdict::Distinct => {}
+            }
+        }
+        match verdict {
+            ExclusionVerdict::Excluded => {}
+            ExclusionVerdict::Inconclusive => {
+                warn!(
+                    "Heal candidate {:?} may be the live root under a different spelling: kept for retry",
+                    p
+                );
+                retry.push(p.clone());
+            }
+            ExclusionVerdict::Distinct => candidates.push(p.clone()),
         }
     }
 
@@ -449,9 +493,70 @@ pub fn heal_orphan_roots(
         "Cloud Filter heal: {} owned orphan root(s) removed",
         removed
     );
+    // Failed and inconclusive candidates stay persisted for a retry, together
+    // with the explicit keep list.
     let sidecar = crate::cloud_config::merge_sidecar_roots(&failed, keep);
+    let sidecar = crate::cloud_config::merge_sidecar_roots(&sidecar, &retry);
     // Propagate a writer error: Disable must not lose the only persisted copy
     // of a root whose deregistration failed when the retry was not saved.
     crate::cloud_config::save_registered_sync_roots_locked(&sidecar)?;
     Ok(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The live root must be excluded by resolved directory identity, not by
+    /// path spelling: on a case-insensitive volume `C:\...` and `c:\...` are
+    /// the same directory, while a distinct directory stays eligible.
+    #[test]
+    fn exclude_matches_same_directory_with_different_casing() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("aeroftp-wbxw-{}-{}", std::process::id(), stamp));
+        std::fs::create_dir_all(&base).unwrap();
+        // Same directory with the opposite casing of the whole path.
+        let spelling = base.to_string_lossy().to_string();
+        let alt_spelling = if spelling.chars().any(|c| c.is_ascii_lowercase()) {
+            spelling.to_uppercase()
+        } else {
+            spelling.to_lowercase()
+        };
+        let alt = PathBuf::from(alt_spelling);
+        assert_ne!(base, alt, "the test needs two different spellings");
+        // A distinct directory that must remain eligible for the heal.
+        let other = base.with_file_name(format!(
+            "{}-other",
+            base.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(&other).unwrap();
+
+        let live_id = path_dir_identity(&base).unwrap();
+        let alt_id = path_dir_identity(&alt).unwrap();
+        let other_id = path_dir_identity(&other).unwrap();
+
+        // Exact spelling is the fast path (literal true: `base == base`
+        // would trip clippy::eq_op on the Windows clippy job).
+        assert_eq!(
+            exclusion_verdict(true, Some(live_id), Some(live_id)),
+            ExclusionVerdict::Excluded
+        );
+        // Different casing, same resolved identity: still the live root.
+        assert_eq!(
+            exclusion_verdict(base == alt, Some(live_id), Some(alt_id)),
+            ExclusionVerdict::Excluded
+        );
+        // A distinct directory remains eligible.
+        assert_eq!(
+            exclusion_verdict(base == other, Some(other_id), Some(live_id)),
+            ExclusionVerdict::Distinct
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&other);
+    }
 }
