@@ -257,10 +257,11 @@ pub fn secret_destination(config: &crate::providers::ProviderConfig) -> Result<S
         // connection dials.
         _ => {
             let host = config.host.trim().to_ascii_lowercase();
-            let port = config
-                .port
-                .unwrap_or_else(|| config.provider_type.default_port());
-            format!("{host}:{port}")
+            // The effective port, the same one the connection dials: the
+            // configured one, else the provider preset's (a preset like
+            // hetzner-storage-box dials 23, not the protocol's 22), else the
+            // protocol's default.
+            format!("{host}:{}", config.effective_port())
         }
     };
     Ok(format!("{:?} {destination}", config.provider_type))
@@ -588,6 +589,25 @@ mod tests {
             secret_destination(&config(None)).unwrap(),
             "Sftp example.com:22"
         );
+        // A provider preset's own port wins over the protocol default when
+        // no port is configured: hetzner-storage-box dials 23, not 22. A
+        // configured port of 0 counts as unset, exactly like the connect.
+        let preset_port = crate::connection_manifest::preset("hetzner-storage-box")
+            .and_then(|preset| preset.defaults.get("port"))
+            .and_then(|port| port.as_u64())
+            .and_then(|port| u16::try_from(port).ok())
+            .expect("hetzner-storage-box preset port");
+        assert_ne!(preset_port, 22);
+        for port in [None, Some(0)] {
+            let mut preset_config = config(port);
+            preset_config
+                .extra
+                .insert("provider_id".to_string(), "hetzner-storage-box".to_string());
+            assert_eq!(
+                secret_destination(&preset_config).unwrap(),
+                format!("Sftp example.com:{preset_port}")
+            );
+        }
         // A handle bound to one port does not resolve for another port on
         // the same host, and the original port still resolves.
         let handle = register(

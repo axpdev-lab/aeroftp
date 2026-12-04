@@ -7770,17 +7770,16 @@ mod tests {
                 "active" => partitions::delete_active_credential_dual(&store, &key),
                 _ => {
                     // The gui entry point passes the account it just checked,
-                    // read from the partition DB like the real command does; a
-                    // read that fails fails the delete, never a vault-only one.
-                    match partitions::active_user_id(&conn) {
-                        Ok(Some(gui_user)) => tauri::async_runtime::block_on(
+                    // read the way the real command reads it; a lookup that
+                    // fails fails the delete, never a vault-only one.
+                    match partitions::active_user_id_for_write() {
+                        Ok(gui_user) => tauri::async_runtime::block_on(
                             crate::delete_credential_for_active_account(
                                 CredentialStore::from_cache().expect("cached vault"),
                                 key.clone(),
-                                Some(gui_user),
+                                gui_user,
                             ),
                         ),
-                        Ok(None) => Err("no active account".to_string()),
                         Err(e) => Err(e),
                     }
                 }
@@ -7871,23 +7870,18 @@ mod tests {
             "active" => partitions::delete_active_credential_dual(&store, key),
             _ => {
                 // The gui entry point passes the account it just checked,
-                // read from the partition DB like the real command does; a
-                // read that fails fails the delete. The connection is dropped
-                // before the call: the loop below overwrites the database file.
-                let conn = partitions::open_or_init_cli()?;
-                let gui_user = match partitions::active_user_id(&conn)? {
-                    Some(user_id) => Some(user_id),
-                    None => {
-                        drop(conn);
-                        return Err("no active account".to_string());
+                // read the way the real command reads it; a lookup that fails
+                // fails the delete, never a vault-only one.
+                match partitions::active_user_id_for_write() {
+                    Ok(gui_user) => {
+                        tauri::async_runtime::block_on(crate::delete_credential_for_active_account(
+                            CredentialStore::from_cache().expect("cached vault"),
+                            key.to_string(),
+                            gui_user,
+                        ))
                     }
-                };
-                drop(conn);
-                tauri::async_runtime::block_on(crate::delete_credential_for_active_account(
-                    CredentialStore::from_cache().expect("cached vault"),
-                    key.to_string(),
-                    gui_user,
-                ))
+                    Err(e) => Err(e),
+                }
             }
         };
         let mut wrong = Vec::new();
