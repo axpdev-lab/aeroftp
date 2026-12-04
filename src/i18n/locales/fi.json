@@ -4215,7 +4215,8 @@
             "invalid2FACode": "Virheellinen 2FA-koodi. Yritä uudelleen.",
             "lockFailed": "Lukitseminen epäonnistui. Tilisi tai holvisi saattaa jo olla lukittu. Tarkista niiden tila ennen uutta yritystä.",
             "lockNotConfigured": "Lukittavaksi ei ole saatavilla avattua tiliä tai pääsalasanalla suojattua holvia.",
-            "lockContextChanged": "Tili tai lukitusasetukset muuttuivat pyynnön aikana. Tarkista nykyinen tila ennen uutta yritystä."
+            "lockContextChanged": "Tili tai lukitusasetukset muuttuivat pyynnön aikana. Tarkista nykyinen tila ennen uutta yritystä.",
+            "throttled": "Liian monta väärää salasanaa. Yritä uudelleen {seconds} s kuluttua."
         },
         "folderOverwrite": {
             "title": "Kansio on jo olemassa",

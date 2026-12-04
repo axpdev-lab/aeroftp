@@ -4215,7 +4215,8 @@
             "invalid2FACode": "2FA 代码无效，请重试。",
             "lockFailed": "锁定失败。您的账户或保险库可能已锁定。请检查其状态后再重试。",
             "lockNotConfigured": "没有可供锁定的已解锁账户或设有主密码的保险库。",
-            "lockContextChanged": "请求期间账户或锁定设置发生了变化。请检查当前状态后再重试。"
+            "lockContextChanged": "请求期间账户或锁定设置发生了变化。请检查当前状态后再重试。",
+            "throttled": "密码错误次数过多。请在 {seconds} 秒后重试。"
         },
         "folderOverwrite": {
             "title": "文件夹已存在",

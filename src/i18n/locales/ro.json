@@ -4215,7 +4215,8 @@
             "invalid2FACode": "Cod 2FA invalid. Vă rugăm să încercați din nou.",
             "lockFailed": "Blocarea a eșuat. Contul sau seiful dumneavoastră ar putea fi deja blocate. Verificați starea lor înainte de a încerca din nou.",
             "lockNotConfigured": "Nu există niciun cont deblocat sau seif cu parolă principală disponibil pentru blocare.",
-            "lockContextChanged": "Contul sau setările de blocare s-au schimbat în timpul solicitării. Verificați starea actuală înainte de a încerca din nou."
+            "lockContextChanged": "Contul sau setările de blocare s-au schimbat în timpul solicitării. Verificați starea actuală înainte de a încerca din nou.",
+            "throttled": "Prea multe parole greșite. Încercați din nou în {seconds} s."
         },
         "folderOverwrite": {
             "title": "Dosarul există deja",

@@ -4215,7 +4215,8 @@
             "invalid2FACode": "Hindi wastong 2FA code. Pakisubukan muli.",
             "lockFailed": "Nabigo ang pag-lock. Maaaring naka-lock na ang iyong account o vault. Suriin ang kanilang estado bago subukang muli.",
             "lockNotConfigured": "Walang naka-unlock na account o vault na may master password na maaaring i-lock.",
-            "lockContextChanged": "Nagbago ang account o mga setting ng pag-lock habang pinoproseso ang kahilingan. Suriin ang kasalukuyang estado bago subukang muli."
+            "lockContextChanged": "Nagbago ang account o mga setting ng pag-lock habang pinoproseso ang kahilingan. Suriin ang kasalukuyang estado bago subukang muli.",
+            "throttled": "Masyadong maraming maling password. Subukan ulit pagkalipas ng {seconds} segundo."
         },
         "folderOverwrite": {
             "title": "Umiiral na ang Folder",
