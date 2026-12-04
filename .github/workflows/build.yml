@@ -850,6 +850,40 @@ jobs:
           }
           Write-Host "The extracted portable ZIP has AeroFTP.exe with its notices, license, readme and marker beside it."
 
+      # Build the MSIX package for the Microsoft Store from the same release
+      # binaries (no second compile). The script renders the manifest, packs
+      # with makeappx and reads Identity/Version/MinVersion back from the
+      # package, failing on any mismatch. The Store re-signs, so the CI
+      # artifact stays unsigned; phase 4 sideloads a test-signed copy built
+      # with -TestSign on a Windows station. Never attached to the Release.
+      - name: Build MSIX package (Microsoft Store)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          & .\scripts\build-msix.ps1 -BundleDir src-tauri/target/release -Version $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pkgVersion = "$version.0"
+          $msix = "src-tauri/target/release/bundle/AeroFTP-$pkgVersion-x64.msix"
+          if (-not (Test-Path $msix)) {
+            Write-Host "::error::expected MSIX at $msix"
+            exit 1
+          }
+          Add-Content $env:GITHUB_ENV "MSIX_PKG_VERSION=$pkgVersion"
+          Write-Host "MSIX built: $msix ($((Get-Item $msix).Length) bytes)"
+
+      # Store-submission artifact only: the msix-<version> artifact feeds
+      # phase 4 (sideload on W0/W2) and the Partner Center upload. Retained
+      # longer than the installers because the submission happens after CI.
+      - name: Upload MSIX artifact (Store submission only, not a release asset)
+        if: matrix.target == 'windows'
+        uses: chainguard-actions/actions-upload-artifact@c91615377dcc230c6b156542d25044f9b8d80dd8 # v7.0.2
+        with:
+          name: msix-${{ env.MSIX_PKG_VERSION }}
+          path: src-tauri/target/release/bundle/AeroFTP-*-x64.msix
+          if-no-files-found: error
+          retention-days: 30
+
       # Always upload platform installers as workflow artifacts. Tag runs used
       # to skip this and publish straight from the runner; that raced
       # linux-validate after C2. Tags now publish from these artifacts in

@@ -13714,11 +13714,16 @@ pub(crate) fn is_safe_archive_entry(entry_name: &str) -> bool {
 /// declared uncompressed size in both directions. A stream that expands past what
 /// its header claims is a decompression bomb (or a corrupt archive) and is
 /// rejected (CLAUDE-AV-015, CLAUDE-AV-B1-04). A stream that ends before it is
-/// rejected too: sevenz-rust2 verifies an entry's CRC only once the full declared
-/// size has been read, and a tar entry cut short by a truncated archive simply
-/// reaches end of file, so a truncated or corrupt archive, or a 7z opened with a
-/// wrong password whose decrypted stream happens to decode to an early end,
-/// otherwise extracted a short or empty file and reported success. The message
+/// rejected too: a tar entry cut short by a truncated archive simply reaches end
+/// of file, so a truncated or corrupt archive otherwise extracted a short or empty
+/// file and reported success. sevenz-rust2 (0.25 and later) refuses an early end
+/// itself, with a bare `UnexpectedEof` read error, for a corrupt entry and for a 7z
+/// opened with a wrong password whose decrypted stream decodes to an early end; a
+/// read error of that kind that arrives before the declared size is reached is
+/// reported here in the same words, with the bytes received so far, so every
+/// extractor names the early end the same way. Once the declared size has been
+/// read, the same error is passed on unchanged: the byte count alone does not
+/// prove the decoder finished cleanly, so the entry is not accepted. The message
 /// names no password: a caller that holds one words the error for it (7z maps it
 /// to "Wrong password"). Shared by every extractor that knows an entry's size,
 /// whole-archive and single-entry alike.
@@ -13727,8 +13732,16 @@ pub(crate) fn copy_entry_bounded<R: std::io::Read + ?Sized, W: std::io::Write>(
     writer: &mut W,
     declared: u64,
 ) -> std::io::Result<u64> {
-    let mut limited = std::io::Read::take(&mut *reader, declared.saturating_add(1));
-    let written = std::io::copy(&mut limited, writer)?;
+    let mut counted = EarlyEndReader {
+        inner: std::io::Read::take(&mut *reader, declared.saturating_add(1)),
+        read: 0,
+        ended_early: false,
+    };
+    let written = match std::io::copy(&mut counted, writer) {
+        Ok(written) => written,
+        Err(_) if counted.ended_early && counted.read < declared => counted.read,
+        Err(e) => return Err(e),
+    };
     if written > declared {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -13745,6 +13758,34 @@ pub(crate) fn copy_entry_bounded<R: std::io::Read + ?Sized, W: std::io::Write>(
         ));
     }
     Ok(written)
+}
+
+/// The reading side of `copy_entry_bounded`: counts the bytes read and records
+/// a read error of kind `UnexpectedEof`, the form an early end takes when the
+/// decoder itself refuses it. A write error leaves `ended_early` false, so a
+/// destination error is never reported as a short entry, and `copy_entry_bounded`
+/// rewords the read error only while fewer than the declared bytes have arrived.
+struct EarlyEndReader<R> {
+    inner: R,
+    read: u64,
+    ended_early: bool,
+}
+
+impl<R: std::io::Read> std::io::Read for EarlyEndReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => {
+                self.read += n as u64;
+                Ok(n)
+            }
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    self.ended_early = true;
+                }
+                Err(e)
+            }
+        }
+    }
 }
 
 /// Copy `reader` into the new entry `writer`, owner-only (0600 on Unix)
@@ -31914,16 +31955,19 @@ mod sevenz_mhe_tests {
     const EARLY_END_WRONG: &str = "wrong-388";
 
     // The deterministic form of the wrong-password early end: the entry decodes
-    // to nothing, sevenz-rust2 checks the CRC only after the full declared size,
-    // and the extraction used to write an empty payload.txt and succeed. Both
-    // the whole-archive path and the single-entry browse path must now refuse it
-    // as a wrong password and leave the destination as it was.
+    // to nothing. Up to sevenz-rust2 0.24 the library checked the CRC only after
+    // the full declared size, and the extraction used to write an empty
+    // payload.txt and succeed. Both the whole-archive path and the single-entry
+    // browse path must refuse it as a wrong password and leave the destination
+    // as it was.
     #[tokio::test]
     async fn wrong_7z_password_that_decodes_to_an_early_end_is_refused() {
         // Precondition, measured on the library itself: with the wrong password
-        // the entry yields 0 of its 512 bytes and no error. Should a decoder
-        // change turn this into an error, this fails here instead of the test
-        // quietly no longer exercising the early end.
+        // the entry yields 0 of its 512 bytes, and sevenz-rust2 (0.25 and later)
+        // refuses the early end with an `UnexpectedEof` read error that it reports
+        // as `MaybeBadPassword`. Should a decoder change make the fixture decode
+        // further, or the early end pass silently again, this fails here instead
+        // of the test quietly no longer exercising the early end.
         {
             use sevenz_rust2::{ArchiveReader, Password};
             let mut reader = ArchiveReader::new(
@@ -31932,15 +31976,32 @@ mod sevenz_mhe_tests {
             )
             .expect("the header is in the clear");
             let mut seen = Vec::new();
-            reader
+            let err = reader
                 .for_each_entries(|entry, stream| {
                     let mut buf = Vec::new();
-                    stream.read_to_end(&mut buf)?;
-                    seen.push((entry.size(), buf.len()));
+                    let read = stream.read_to_end(&mut buf);
+                    seen.push((
+                        entry.size(),
+                        buf.len(),
+                        read.as_ref().err().map(|e| e.kind()),
+                    ));
+                    read?;
                     Ok(true)
                 })
-                .expect("the early end carries no error of its own");
-            assert_eq!(seen, vec![(512, 0)], "fixture no longer ends early");
+                .expect_err("sevenz-rust2 refuses the early end");
+            assert_eq!(
+                seen,
+                vec![(512, 0, Some(std::io::ErrorKind::UnexpectedEof))],
+                "fixture no longer ends early"
+            );
+            assert!(
+                matches!(
+                    &err,
+                    sevenz_rust2::Error::MaybeBadPassword(e)
+                        if e.kind() == std::io::ErrorKind::UnexpectedEof
+                ),
+                "unexpected library error: {err:?}"
+            );
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -33084,6 +33145,68 @@ mod standalone_stream_tests {
             copy_entry_bounded(&mut &b""[..], &mut Vec::new(), 0).unwrap(),
             0
         );
+    }
+
+    /// A decoder that refuses an early end itself (sevenz-rust2 0.25 and later)
+    /// hands back an `UnexpectedEof` read error instead of a short stream: it is
+    /// worded like the short stream, with the bytes received before it. The same
+    /// error after the full declared payload is not an early end and is passed on
+    /// unchanged, so the entry still fails. A write error, even one of the same
+    /// kind, stays the error it is.
+    #[test]
+    fn copy_entry_bounded_words_a_decoder_early_end_and_leaves_write_errors_alone() {
+        struct EndsEarly(u8);
+        impl std::io::Read for EndsEarly {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "decoded data shorter than declared CRC size",
+                    ));
+                }
+                self.0 -= 1;
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let mut out = Vec::new();
+        let err = crate::copy_entry_bounded(&mut EndsEarly(3), &mut out, 64)
+            .expect_err("a decoder early end must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            "archive entry ended before its declared size (3 of 64 bytes): \
+             the archive is truncated or corrupt"
+        );
+
+        // The full declared payload, then the same read error on the next read:
+        // the error is kept as it is, never turned into a successful copy.
+        let mut out = Vec::new();
+        let err = crate::copy_entry_bounded(&mut EndsEarly(64), &mut out, 64)
+            .expect_err("a read error after the declared payload must fail the copy");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            err.to_string(),
+            "decoded data shorter than declared CRC size"
+        );
+        assert_eq!(out.len(), 64);
+
+        struct RefusesWrites;
+        impl std::io::Write for RefusesWrites {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "destination closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let err = crate::copy_entry_bounded(&mut &[b'x'; 16][..], &mut RefusesWrites, 16)
+            .expect_err("a write error must fail the copy");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(err.to_string(), "destination closed");
     }
 
     /// One regular 2000-byte entry, `doc.txt`, as a complete plain tar.

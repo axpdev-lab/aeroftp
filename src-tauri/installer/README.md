@@ -9,8 +9,11 @@ choose a default handler.
 
 `association-registry.json` is the registration catalog consumed by the Rust
 backend. After changing it, run `node scripts/generate-windows-associations.mjs`.
-This regenerates the NSIS macros and WiX registry features. The unit suite checks
-that the outputs are current and cover every format in `tauri.conf.json`.
+This regenerates the NSIS macros, the WiX registry features and the MSIX
+`uap:FileTypeAssociation` fragment (`src-tauri/msix/associations-generated.xml`,
+pulled into `src-tauri/msix/AppxManifest.xml.in` by `scripts/build-msix.ps1` for
+the Microsoft Store package). The unit suite checks that the outputs are current
+and cover every format in `tauri.conf.json`.
 
 ## NSIS
 
