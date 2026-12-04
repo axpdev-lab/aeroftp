@@ -30,9 +30,9 @@ source version and its SHA-256.
 
 ## Summary of Components
 
-- **Rust (Cargo) Production Crates:** 1165
+- **Rust (Cargo) Production Crates:** 1168
 - **Node.js / Web (npm) Production Packages:** 132
-- **Total Listed Components:** 1297
+- **Total Listed Components:** 1300
 
 ---
 
@@ -112,7 +112,6 @@ source version and its SHA-256.
 | bcrypt-pbkdf | 0.11.0 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/password-hashes) |
 | binary-merge | 0.1.2 | MIT OR Apache-2.0 | [Link](https://github.com/rklaehn/binary-merge) |
 | bindgen | 0.72.1 | BSD-3-Clause | [Link](https://github.com/rust-lang/rust-bindgen) |
-| bindgen | 0.73.2 | BSD-3-Clause | [Link](https://github.com/rust-lang/rust-bindgen) |
 | bit-set | 0.8.0 | Apache-2.0 OR MIT | [Link](https://github.com/contain-rs/bit-set) |
 | bit-vec | 0.8.0 | Apache-2.0 OR MIT | [Link](https://github.com/contain-rs/bit-vec) |
 | bitfields | 1.0.3 | MIT | [Link](https://github.com/gregorygaines/bitfields-rs) |
@@ -249,7 +248,7 @@ source version and its SHA-256.
 | der | 0.7.10 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats/tree/master/der) |
 | der | 0.8.2 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats) |
 | der-parser | 10.0.0 | MIT OR Apache-2.0 | [Link](https://github.com/rusticata/der-parser.git) |
-| der_derive | 0.7.3 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats/tree/master/der/derive) |
+| der_derive | 0.8.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats) |
 | deranged | 0.5.8 | MIT OR Apache-2.0 | [Link](https://github.com/jhpratt/deranged) |
 | derive_builder | 0.20.2 | MIT OR Apache-2.0 | [Link](https://github.com/colin-kiegel/rust-derive-builder) |
 | derive_builder_core | 0.20.2 | MIT OR Apache-2.0 | [Link](https://github.com/colin-kiegel/rust-derive-builder) |
@@ -376,7 +375,7 @@ source version and its SHA-256.
 | glib-macros | 0.18.5 | MIT | [Link](https://github.com/gtk-rs/gtk-rs-core) |
 | glib-sys | 0.18.1 | MIT | [Link](https://github.com/gtk-rs/gtk-rs-core) |
 | glob | 0.3.4 | MIT OR Apache-2.0 | [Link](https://github.com/rust-lang/glob) |
-| globset | 0.4.21 | Unlicense OR MIT | [Link](https://github.com/BurntSushi/ripgrep/tree/master/crates/globset) |
+| globset | 0.4.22 | Unlicense OR MIT | [Link](https://github.com/BurntSushi/ripgrep/tree/master/crates/globset) |
 | gloo-timers | 0.3.0 | MIT OR Apache-2.0 | [Link](https://github.com/rustwasm/gloo/tree/master/crates/timers) |
 | gloo-timers | 0.4.0 | MIT OR Apache-2.0 | [Link](https://github.com/rustwasm/gloo/tree/master/crates/timers) |
 | gobject-sys | 0.18.0 | MIT | [Link](https://github.com/gtk-rs/gtk-rs-core) |
@@ -479,9 +478,14 @@ source version and its SHA-256.
 | itoa | 1.0.18 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/itoa) |
 | javascriptcore-rs | 1.1.2 | MIT | [Link](https://github.com/tauri-apps/javascriptcore-rs) |
 | javascriptcore-rs-sys | 1.1.1 | MIT | [Link](https://github.com/tauri-apps/javascriptcore-rs) |
+| jiff | 0.2.35 | Unlicense OR MIT | [Link](https://github.com/BurntSushi/jiff) |
 | jiff | 1.0.2 | Unlicense OR MIT | [Link](https://github.com/BurntSushi/jiff) |
+| jiff-core | 0.1.0 | Unlicense OR MIT | [Link](https://github.com/BurntSushi/jiff) |
 | jiff-core | 1.0.1 | Unlicense OR MIT | [Link](https://github.com/BurntSushi/jiff) |
+| jiff-static | 0.2.35 | Unlicense OR MIT | [Link](https://github.com/BurntSushi/jiff) |
 | jiff-static | 1.0.2 | Unlicense OR MIT | [Link](https://github.com/BurntSushi/jiff) |
+| jiff-tzdb | 0.1.8 | Unlicense OR MIT | [Link](https://github.com/BurntSushi/jiff) |
+| jiff-tzdb-platform | 0.1.3 | Unlicense OR MIT | [Link](https://github.com/BurntSushi/jiff) |
 | jni | 0.21.1 | MIT/Apache-2.0 | [Link](https://github.com/jni-rs/jni-rs) |
 | jni | 0.22.4 | MIT OR Apache-2.0 | [Link](https://github.com/jni-rs/jni-rs) |
 | jni-macros | 0.22.4 | MIT OR Apache-2.0 | [Link](https://github.com/jni-rs/jni-rs) |
@@ -528,8 +532,8 @@ source version and its SHA-256.
 | lru | 0.18.4 | MIT | [Link](https://github.com/jeromefroe/lru-rs.git) |
 | lru | 0.7.8 | MIT | [Link](https://github.com/jeromefroe/lru-rs.git) |
 | lru-slab | 0.1.2 | MIT OR Apache-2.0 OR Zlib | [Link](https://github.com/Ralith/lru-slab) |
-| lzma-rust2 | 0.23.0 | Apache-2.0 | [Link](https://github.com/hasenbanck/lzma-rust2/) |
 | lzma-rust2 | 0.25.0 | Apache-2.0 | [Link](https://github.com/hasenbanck/lzma-rust2/) |
+| lzma-rust2 | 0.26.0 | Apache-2.0 | [Link](https://github.com/hasenbanck/lzma-rust2/) |
 | lzma-sys | 0.1.20 | MIT/Apache-2.0 | [Link](https://github.com/alexcrichton/xz2-rs) |
 | mac-addr | 0.3.0 | MIT | [Link](https://github.com/shellrow/mac-addr) |
 | mac-notification-sys | 0.6.15 | MIT/Apache-2.0 | [Link](https://github.com/h4llow3En/mac-notification-sys) |
@@ -682,11 +686,10 @@ source version and its SHA-256.
 | phf_shared | 0.13.1 | MIT | [Link](https://github.com/rust-phf/rust-phf) |
 | pin-project | 1.1.13 | Apache-2.0 OR MIT | [Link](https://github.com/taiki-e/pin-project) |
 | pin-project-internal | 1.1.13 | Apache-2.0 OR MIT | [Link](https://github.com/taiki-e/pin-project) |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | [Link](https://github.com/taiki-e/pin-project-lite) |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | [Link](https://github.com/taiki-e/pin-project-lite) |
 | piper | 0.2.5 | MIT OR Apache-2.0 | [Link](https://github.com/smol-rs/piper) |
 | pkcs1 | 0.7.5 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats/tree/master/pkcs1) |
 | pkcs1 | 0.8.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats) |
-| pkcs5 | 0.7.1 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats/tree/master/pkcs5) |
 | pkcs5 | 0.8.1 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats) |
 | pkcs8 | 0.10.2 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats/tree/master/pkcs8) |
 | pkcs8 | 0.11.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats) |
@@ -709,7 +712,7 @@ source version and its SHA-256.
 | postcard-derive | 0.2.2 | MIT OR Apache-2.0 | [Link](https://github.com/jamesmunns/postcard) |
 | potential_utf | 0.1.6 | Unicode-3.0 | [Link](https://github.com/unicode-org/icu4x) |
 | powerfmt | 0.2.0 | MIT OR Apache-2.0 | [Link](https://github.com/jhpratt/powerfmt) |
-| ppmd-rust | 1.4.1 | CC0-1.0 OR MIT-0 | [Link](https://github.com/hasenbanck/ppmd-rust) |
+| ppmd-rust | 1.5.2 | CC0-1.0 OR MIT-0 | [Link](https://github.com/hasenbanck/ppmd-rust) |
 | ppv-lite86 | 0.2.21 | MIT OR Apache-2.0 | [Link](https://github.com/cryptocorrosion/cryptocorrosion) |
 | precomputed-hash | 0.1.1 | MIT | [Link](https://github.com/emilio/precomputed-hash) |
 | prettyplease | 0.2.37 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/prettyplease) |
@@ -842,7 +845,7 @@ source version and its SHA-256.
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
 | serde_derive_internals | 0.29.1 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
 | serde_json | 1.0.154 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/json) |
-| serde_json_canonicalizer | 0.3.2 | MIT | [Link](https://github.com/evik42/serde-json-canonicalizer) |
+| serde_json_canonicalizer | 0.4.1 | MIT | [Link](https://github.com/evik42/serde-json-canonicalizer) |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/path-to-error) |
 | serde_plain | 1.0.2 | MIT/Apache-2.0 | [Link](https://github.com/mitsuhiko/serde-plain) |
 | serde_repr | 0.1.21 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/serde-repr) |
@@ -858,7 +861,7 @@ source version and its SHA-256.
 | serialize-to-javascript | 0.1.2 | MIT OR Apache-2.0 | [Link](https://github.com/chippers/serialize-to-javascript) |
 | serialize-to-javascript-impl | 0.1.2 | MIT OR Apache-2.0 | [Link](https://github.com/chippers/serialize-to-javascript) |
 | servo_arc | 0.4.3 | MIT OR Apache-2.0 | [Link](https://github.com/servo/stylo) |
-| sevenz-rust2 | 0.24.2 | Apache-2.0 | [Link](https://github.com/hasenbanck/sevenz-rust) |
+| sevenz-rust2 | 0.27.0 | Apache-2.0 | [Link](https://github.com/hasenbanck/sevenz-rust) |
 | sha1 | 0.10.7 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/hashes) |
 | sha1 | 0.11.0 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/hashes) |
 | sha1-checked | 0.10.0 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/hashes) |
@@ -881,7 +884,7 @@ source version and its SHA-256.
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 | [Link](https://github.com/vorner/signal-hook) |
 | signature | 2.2.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/traits/tree/master/signature) |
 | signature | 3.0.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/traits) |
-| sigstore | 0.14.0 | Apache-2.0 | [Link](https://github.com/sigstore/sigstore-rs) |
+| sigstore | 0.15.1 | Apache-2.0 | [Link](https://github.com/sigstore/sigstore-rs) |
 | sigstore-protobuf-specs-derive | 0.0.1 | Apache-2.0 | [Link](https://github.com/sigstore/protobuf-specs) |
 | sigstore_protobuf_specs | 0.5.2 | Apache-2.0 | [Link](https://github.com/sigstore/protobuf-specs) |
 | simd-adler32 | 0.3.10 | MIT | [Link](https://github.com/mcountryman/simd-adler32) |
@@ -1000,7 +1003,7 @@ source version and its SHA-256.
 | toml_parser | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | toml_writer | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/toml-rs/toml) |
 | totp-rs | 5.7.2 | MIT | [Link](https://github.com/constantoine/totp-rs) |
-| tough | 0.22.0 | MIT OR Apache-2.0 | [Link](https://github.com/awslabs/tough) |
+| tough | 0.24.0 | MIT OR Apache-2.0 | [Link](https://github.com/awslabs/tough) |
 | tower | 0.5.3 | MIT | [Link](https://github.com/tower-rs/tower) |
 | tower-http | 0.6.11 | MIT | [Link](https://github.com/tower-rs/tower-http) |
 | tower-layer | 0.3.3 | MIT | [Link](https://github.com/tower-rs/tower) |
@@ -1170,7 +1173,7 @@ source version and its SHA-256.
 | x11rb | 0.13.2 | MIT OR Apache-2.0 | [Link](https://github.com/psychon/x11rb) |
 | x11rb-protocol | 0.13.2 | MIT OR Apache-2.0 | [Link](https://github.com/psychon/x11rb) |
 | x25519-dalek | 2.0.1 | BSD-3-Clause | [Link](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek) |
-| x509-cert | 0.2.5 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats/tree/master/x509-cert) |
+| x509-cert | 0.3.1 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/formats) |
 | x509-parser | 0.18.1 | MIT OR Apache-2.0 | [Link](https://github.com/rusticata/x509-parser.git) |
 | xattr | 1.6.1 | MIT OR Apache-2.0 | [Link](https://github.com/Stebalien/xattr) |
 | xml-rs | 0.8.29 | MIT | [Link](https://github.com/kornelski/xml-rs) |
@@ -1193,13 +1196,13 @@ source version and its SHA-256.
 | zerotrie | 0.2.5 | Unicode-3.0 | [Link](https://github.com/unicode-org/icu4x) |
 | zerovec | 0.11.8 | Unicode-3.0 | [Link](https://github.com/unicode-org/icu4x) |
 | zerovec-derive | 0.11.6 | Unicode-3.0 | [Link](https://github.com/unicode-org/icu4x) |
-| zip | 9.8.2 | MIT | [Link](https://github.com/zip-rs/zip2) |
+| zip | 9.9.0 | MIT | [Link](https://github.com/zip-rs/zip2) |
 | zlib-rs | 0.6.7 | Zlib | [Link](https://github.com/trifectatechfoundation/zlib-rs) |
 | zmij | 1.0.23 | MIT | [Link](https://github.com/dtolnay/zmij) |
 | zopfli | 0.8.3 | Apache-2.0 | [Link](https://github.com/zopfli-rs/zopfli) |
-| zstd | 0.14.4 | BSD-3-Clause | [Link](https://github.com/gyscos/zstd-rs) |
-| zstd-safe | 8.3.0 | BSD-3-Clause | [Link](https://github.com/gyscos/zstd-rs) |
-| zstd-sys | 2.1.3+zstd.1.5.7 | BSD-3-Clause AND BSD-2-Clause | [Link](https://github.com/gyscos/zstd-rs) |
+| zstd | 0.14.5 | BSD-3-Clause | [Link](https://github.com/gyscos/zstd-rs) |
+| zstd-safe | 8.4.0 | BSD-3-Clause | [Link](https://github.com/gyscos/zstd-rs) |
+| zstd-sys | 2.2.0+zstd.1.6.0 | BSD-3-Clause AND BSD-2-Clause | [Link](https://github.com/gyscos/zstd-rs) |
 | zune-core | 0.5.3 | MIT OR Apache-2.0 OR Zlib | [Link](https://github.com/etemesi254/zune-image) |
 | zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib | [Link](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg) |
 | zvariant | 5.15.0 | MIT | [Link](https://github.com/z-galaxy/zbus/) |
@@ -1482,7 +1485,7 @@ SOFTWARE.
   - No copyright notice is shipped in the package
 - `pin-project-internal@1.1.13` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
-- `pin-project-lite@0.2.17` (cargo, file: `LICENSE-APACHE`)
+- `pin-project-lite@0.2.19` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
 - `portable-atomic@1.15.0` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
@@ -3082,7 +3085,7 @@ limitations under the License.
   - No copyright notice is shipped in the package
 - `pin-project-internal@1.1.13` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
-- `pin-project-lite@0.2.17` (cargo, file: `LICENSE-MIT`)
+- `pin-project-lite@0.2.19` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
 - `piper@0.2.5` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
@@ -3369,7 +3372,7 @@ DEALINGS IN THE SOFTWARE.
   - Copyright (c) 2016 The humantime Developers (src/datetime.rs)
 - `der@0.8.2` (cargo, file: `LICENSE-APACHE`)
   - Copyright (c) 2016 The humantime Developers (src/datetime.rs)
-- `der_derive@0.7.3` (cargo, file: `LICENSE-APACHE`)
+- `der_derive@0.8.0` (cargo, file: `LICENSE-APACHE`)
 - `digest@0.10.7` (cargo, file: `LICENSE-APACHE`)
 - `digest@0.11.3` (cargo, file: `LICENSE-APACHE`)
 - `eax@0.5.0` (cargo, file: `LICENSE-APACHE`)
@@ -3415,7 +3418,6 @@ DEALINGS IN THE SOFTWARE.
 - `phc@0.6.1` (cargo, file: `LICENSE-APACHE`)
 - `pkcs1@0.7.5` (cargo, file: `LICENSE-APACHE`)
 - `pkcs1@0.8.0` (cargo, file: `LICENSE-APACHE`)
-- `pkcs5@0.7.1` (cargo, file: `LICENSE-APACHE`)
 - `pkcs5@0.8.1` (cargo, file: `LICENSE-APACHE`)
 - `pkcs8@0.10.2` (cargo, file: `LICENSE-APACHE`)
 - `pkcs8@0.11.0` (cargo, file: `LICENSE-APACHE`)
@@ -3458,7 +3460,7 @@ DEALINGS IN THE SOFTWARE.
 - `universal-hash@0.5.1` (cargo, file: `LICENSE-APACHE`)
 - `universal-hash@0.6.1` (cargo, file: `LICENSE-APACHE`)
 - `wnaf@0.14.1` (cargo, file: `LICENSE-APACHE`)
-- `x509-cert@0.2.5` (cargo, file: `LICENSE-APACHE`)
+- `x509-cert@0.3.1` (cargo, file: `LICENSE-APACHE`)
 
 ```text
 Apache License
@@ -5113,10 +5115,15 @@ DEALINGS IN THE SOFTWARE.
 **Used by component(s):**
 - `aho-corasick@1.1.5` (cargo, file: `COPYING`)
 - `byteorder@1.5.0` (cargo, file: `COPYING`)
-- `globset@0.4.21` (cargo, file: `COPYING`)
+- `globset@0.4.22` (cargo, file: `COPYING`)
+- `jiff@0.2.35` (cargo, file: `COPYING`)
 - `jiff@1.0.2` (cargo, file: `COPYING`)
+- `jiff-core@0.1.0` (cargo, file: `COPYING`)
 - `jiff-core@1.0.1` (cargo, file: `COPYING`)
+- `jiff-static@0.2.35` (cargo, file: `COPYING`)
 - `jiff-static@1.0.2` (cargo, file: `COPYING`)
+- `jiff-tzdb@0.1.8` (cargo, file: `COPYING`)
+- `jiff-tzdb-platform@0.1.3` (cargo, file: `COPYING`)
 - `memchr@2.8.3` (cargo, file: `COPYING`)
 - `same-file@1.0.6` (cargo, file: `COPYING`)
 - `walkdir@2.5.1` (cargo, file: `COPYING`)
@@ -5135,6 +5142,8 @@ You may use this code under the terms of either license.
 <a id="notice-jiff"></a>
 <a id="notice-jiff-core"></a>
 <a id="notice-jiff-static"></a>
+<a id="notice-jiff-tzdb"></a>
+<a id="notice-jiff-tzdb-platform"></a>
 <a id="notice-memchr"></a>
 <a id="notice-walkdir"></a>
 
@@ -5144,10 +5153,15 @@ You may use this code under the terms of either license.
 - `aho-corasick@1.1.5` (cargo, file: `LICENSE-MIT`)
 - `byteorder@1.5.0` (cargo, file: `LICENSE-MIT`)
 - `byteorder-lite@0.1.0` (cargo, file: `LICENSE-MIT`)
-- `globset@0.4.21` (cargo, file: `LICENSE-MIT`)
+- `globset@0.4.22` (cargo, file: `LICENSE-MIT`)
+- `jiff@0.2.35` (cargo, file: `LICENSE-MIT`)
 - `jiff@1.0.2` (cargo, file: `LICENSE-MIT`)
+- `jiff-core@0.1.0` (cargo, file: `LICENSE-MIT`)
 - `jiff-core@1.0.1` (cargo, file: `LICENSE-MIT`)
+- `jiff-static@0.2.35` (cargo, file: `LICENSE-MIT`)
 - `jiff-static@1.0.2` (cargo, file: `LICENSE-MIT`)
+- `jiff-tzdb@0.1.8` (cargo, file: `LICENSE-MIT`)
+- `jiff-tzdb-platform@0.1.3` (cargo, file: `LICENSE-MIT`)
 - `memchr@2.8.3` (cargo, file: `LICENSE-MIT`)
 - `walkdir@2.5.1` (cargo, file: `LICENSE-MIT`)
 
@@ -5184,10 +5198,15 @@ THE SOFTWARE.
 - `aho-corasick@1.1.5` (cargo, file: `UNLICENSE`)
 - `byteorder@1.5.0` (cargo, file: `UNLICENSE`)
 - `byteorder-lite@0.1.0` (cargo, file: `UNLICENSE`)
-- `globset@0.4.21` (cargo, file: `UNLICENSE`)
+- `globset@0.4.22` (cargo, file: `UNLICENSE`)
+- `jiff@0.2.35` (cargo, file: `UNLICENSE`)
 - `jiff@1.0.2` (cargo, file: `UNLICENSE`)
+- `jiff-core@0.1.0` (cargo, file: `UNLICENSE`)
 - `jiff-core@1.0.1` (cargo, file: `UNLICENSE`)
+- `jiff-static@0.2.35` (cargo, file: `UNLICENSE`)
 - `jiff-static@1.0.2` (cargo, file: `UNLICENSE`)
+- `jiff-tzdb@0.1.8` (cargo, file: `UNLICENSE`)
+- `jiff-tzdb-platform@0.1.3` (cargo, file: `UNLICENSE`)
 - `memchr@2.8.3` (cargo, file: `UNLICENSE`)
 - `same-file@1.0.6` (cargo, file: `UNLICENSE`)
 - `walkdir@2.5.1` (cargo, file: `UNLICENSE`)
@@ -9525,7 +9544,6 @@ DEALINGS IN THE SOFTWARE.
 
 **Used by component(s):**
 - `bindgen@0.72.1` (cargo, file: `LICENSE`)
-- `bindgen@0.73.2` (cargo, file: `LICENSE`)
 
 ```text
 BSD 3-Clause License
@@ -12651,9 +12669,9 @@ DEALINGS IN THE SOFTWARE.
 - `identity-hash@0.1.0` (cargo, file: `LICENSE-APACHE`)
   - Copyright 2018-2020 Parity Technologies (UK) Ltd. (src/lib.rs)
 - `lru-slab@0.1.2` (cargo, file: `LICENSE-APACHE`)
-- `lzma-rust2@0.23.0` (cargo, file: `LICENSE`)
-  - No copyright notice is shipped in the package
 - `lzma-rust2@0.25.0` (cargo, file: `LICENSE`)
+  - No copyright notice is shipped in the package
+- `lzma-rust2@0.26.0` (cargo, file: `LICENSE`)
   - No copyright notice is shipped in the package
 - `multiversion@0.9.0` (cargo, file: `LICENSE-APACHE`)
 - `multiversion-macros@0.9.0` (cargo, file: `LICENSE-APACHE`)
@@ -12676,9 +12694,9 @@ DEALINGS IN THE SOFTWARE.
 - `serdect@0.4.3` (cargo, file: `LICENSE-APACHE`)
 - `serialize-to-javascript@0.1.2` (cargo, file: `LICENSE-APACHE`)
 - `serialize-to-javascript-impl@0.1.2` (cargo, file: `LICENSE-APACHE`)
-- `sevenz-rust2@0.24.2` (cargo, file: `LICENSE`)
+- `sevenz-rust2@0.27.0` (cargo, file: `LICENSE`)
   - No copyright notice is shipped in the package
-- `sigstore@0.14.0` (cargo, file: `LICENSE`)
+- `sigstore@0.15.1` (cargo, file: `LICENSE`)
   - Copyright 2021 The Sigstore Authors. (examples/cosign/sign/main.rs)
   - Copyright 2022 The Sigstore Authors. (.github/dependabot.yml)
   - Copyright 2023 The Sigstore Authors. (src/bundle/mod.rs)
@@ -12688,8 +12706,9 @@ DEALINGS IN THE SOFTWARE.
   - No copyright notice is shipped in the package
 - `static_assertions@1.1.0` (cargo, file: `LICENSE-APACHE`)
 - `tinyvec@1.13.2` (cargo, file: `LICENSE-APACHE.md`)
-- `tough@0.22.0` (cargo, file: `LICENSE-APACHE`)
+- `tough@0.24.0` (cargo, file: `LICENSE-APACHE`)
   - Copyright 2020 Amazon.com, Inc. or its affiliates. All Rights Reserved. (tests/rotated_root.rs)
+  - Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved. (tests/raw_metadata_verification.rs)
 - `utf8_iter@1.0.4` (cargo, file: `LICENSE-APACHE`)
 - `x11rb@0.13.2` (cargo, file: `LICENSE-APACHE`)
   - Copyright (C) 2001-2002 Bart Massey and Jamey Sharp and is licensed under (examples/hypnomoire.rs)
@@ -13445,7 +13464,6 @@ DEALINGS IN THE SOFTWARE.
 
 **Used by component(s):**
 - `const-oid@0.9.6` (cargo, file: `LICENSE-MIT`)
-- `der_derive@0.7.3` (cargo, file: `LICENSE-MIT`)
 
 ```text
 Copyright (c) 2020-2022 The RustCrypto Project Developers
@@ -13965,6 +13983,7 @@ DEALINGS IN THE SOFTWARE.
 
 **Used by component(s):**
 - `cpufeatures@0.2.17` (cargo, file: `LICENSE-MIT`)
+- `der_derive@0.8.0` (cargo, file: `LICENSE-MIT`)
 
 ```text
 Copyright (c) 2020-2025 The RustCrypto Project Developers
@@ -15243,7 +15262,6 @@ SOFTWARE.
 **Used by component(s):**
 - `crypto-bigint@0.5.5` (cargo, file: `LICENSE-MIT`)
 - `pem-rfc7468@0.7.0` (cargo, file: `LICENSE-MIT`)
-- `x509-cert@0.2.5` (cargo, file: `LICENSE-MIT`)
 
 ```text
 Copyright (c) 2021 The RustCrypto Project Developers
@@ -28091,7 +28109,7 @@ XZ Utils Licensing
 - `lzma-sys@0.1.20` (cargo, file: `xz-5.2/COPYING.GPLv2`)
   - The notices of `xz-5.2/` are listed with `xz-5.2/COPYING.LGPLv2.1`
 - `self_cell@1.3.0` (cargo, file: `LICENSE-GPLv2`)
-- `zstd-sys@2.1.3+zstd.1.5.7` (cargo, file: `zstd/COPYING`)
+- `zstd-sys@2.2.0+zstd.1.6.0` (cargo, file: `zstd/COPYING`)
   - Copyright (C) 2013-2015, Yann Collet (zstd/lib/legacy/zstd_v02.c)
   - Copyright (C) 2013-2016, Yann Collet (zstd/lib/legacy/zstd_v05.c)
   - Copyright (C) 2014-2015, Yann Collet. (zstd/lib/legacy/zstd_v01.c)
@@ -32188,7 +32206,7 @@ DEALINGS IN THE SOFTWARE.
 
 **Used by component(s):**
 - `olpc-cjson@0.1.4` (cargo, file: `LICENSE-MIT`)
-- `tough@0.22.0` (cargo, file: `LICENSE-MIT`)
+- `tough@0.24.0` (cargo, file: `LICENSE-MIT`)
 
 ```text
 MIT License
@@ -33788,6 +33806,7 @@ SOFTWARE.
 
 **Used by component(s):**
 - `pem-rfc7468@1.0.0` (cargo, file: `LICENSE-MIT`)
+- `x509-cert@0.3.1` (cargo, file: `LICENSE-MIT`)
 
 ```text
 Copyright (c) 2021-2025 The RustCrypto Project Developers
@@ -33874,7 +33893,6 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 **Used by component(s):**
 - `pkcs1@0.7.5` (cargo, file: `LICENSE-MIT`)
-- `pkcs5@0.7.1` (cargo, file: `LICENSE-MIT`)
 - `scrypt@0.11.0` (cargo, file: `LICENSE-MIT`)
 - `spki@0.7.3` (cargo, file: `LICENSE-MIT`)
 
@@ -34407,7 +34425,7 @@ SOFTWARE.
 ### Notice Entry 455
 
 **Used by component(s):**
-- `ppmd-rust@1.4.1` (cargo, file: `LICENSE-CC0.md`)
+- `ppmd-rust@1.5.2` (cargo, file: `LICENSE-CC0.md`)
 
 ```text
 CC0 1.0 Universal
@@ -34534,7 +34552,7 @@ this CC0 or use of the Work.
 ### Notice Entry 456
 
 **Used by component(s):**
-- `ppmd-rust@1.4.1` (cargo, file: `LICENSE-MIT-0.md`)
+- `ppmd-rust@1.5.2` (cargo, file: `LICENSE-MIT-0.md`)
 
 ```text
 MIT No Attribution
@@ -38947,7 +38965,7 @@ SOFTWARE.
 ### Notice Entry 527
 
 **Used by component(s):**
-- `serde_json_canonicalizer@0.3.2` (cargo, file: `LICENSE`)
+- `serde_json_canonicalizer@0.4.1` (cargo, file: `LICENSE`)
   - Copyright 2006-2021 WebPKI.org (http://webpki.org). (tests/resources/generated-numbers/numgen.js)
 
 ```text
@@ -39728,7 +39746,7 @@ DEALINGS IN THE SOFTWARE.
 ### Notice Entry 545
 
 **Used by component(s):**
-- `sigstore@0.14.0` (cargo, file: `COPYRIGHT.txt`)
+- `sigstore@0.15.1` (cargo, file: `COPYRIGHT.txt`)
 
 ```text
 Copyright 2021 The Sigstore Authors.
@@ -40202,7 +40220,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - `spin@0.9.9` (cargo, file: `LICENSE`)
   - Copyright 2014 The Rust Project Developers. (src/barrier.rs)
 - `tracing-core@0.1.36` (cargo, file: `src/spin/LICENSE`)
-- `zip@9.8.2` (cargo, file: `LICENSE`)
+- `zip@9.9.0` (cargo, file: `LICENSE`)
 
 ```text
 The MIT License (MIT)
@@ -45784,9 +45802,9 @@ Apache License
 ### Notice Entry 661
 
 **Used by component(s):**
-- `zstd@0.14.4` (cargo, file: `LICENSE`)
-- `zstd-safe@8.3.0` (cargo, file: `LICENSE`)
-- `zstd-sys@2.1.3+zstd.1.5.7` (cargo, file: `LICENSE`)
+- `zstd@0.14.5` (cargo, file: `LICENSE`)
+- `zstd-safe@8.4.0` (cargo, file: `LICENSE`)
+- `zstd-sys@2.2.0+zstd.1.6.0` (cargo, file: `LICENSE`)
 
 ```text
 BSD 3-Clause License
@@ -45822,7 +45840,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### Notice Entry 662
 
 **Used by component(s):**
-- `zstd-sys@2.1.3+zstd.1.5.7` (cargo, file: `LICENSE.BSD-2-Clause`)
+- `zstd-sys@2.2.0+zstd.1.6.0` (cargo, file: `LICENSE.BSD-2-Clause`)
 
 ```text
 The decoders for legacy formats, in zstd/lib/legacy/, include code under the
@@ -45859,7 +45877,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### Notice Entry 663
 
 **Used by component(s):**
-- `zstd-sys@2.1.3+zstd.1.5.7` (cargo, file: `LICENSE.BSD-3-Clause`)
+- `zstd-sys@2.2.0+zstd.1.6.0` (cargo, file: `LICENSE.BSD-3-Clause`)
 
 ```text
 The auto-generated bindings are under the 3-clause BSD license:
@@ -45899,7 +45917,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### Notice Entry 664
 
 **Used by component(s):**
-- `zstd-sys@2.1.3+zstd.1.5.7` (cargo, file: `zstd/LICENSE`)
+- `zstd-sys@2.2.0+zstd.1.6.0` (cargo, file: `zstd/LICENSE`)
   - The notices of `zstd/` are listed with `zstd/COPYING`
 
 ```text
@@ -48393,7 +48411,7 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
   - Copyright 2025 Arm Limited and/or its affiliates <open-source-office@arm.com>
   - Copyright (C) 2025 Intel Corporation
   - Copyright (C) 2025 Codeplay Software Ltd.
-- `zstd-sys@2.1.3+zstd.1.5.7` (cargo, SPDX: `BSD-3-Clause AND BSD-2-Clause`) bundles code under MIT in `zstd/build/cmake/CMakeModules/JoinPaths.cmake`
+- `zstd-sys@2.2.0+zstd.1.6.0` (cargo, SPDX: `BSD-3-Clause AND BSD-2-Clause`) bundles code under MIT in `zstd/build/cmake/CMakeModules/JoinPaths.cmake`
   - Copyright 2020 Jan Tojnar
 - `qrcode.react@4.2.0` (npm, SPDX: `ISC`) bundles code under MIT in `lib/esm/index.js`, `lib/index.js`
   - Copyright (c) Project Nayuki.
