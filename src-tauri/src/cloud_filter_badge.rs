@@ -40,8 +40,8 @@ use windows::Win32::Storage::FileSystem::{
 use crate::cloud_config::SyncRootEntry;
 use crate::cloud_filter_policy::{
     badge_only_population_policy, badge_only_register_flags, classify_root, exclusion_verdict,
-    heal_entry_action, path_is_the_root_itself, DirIdentity, ExclusionVerdict, HealAction,
-    RootOwnership, PROVIDER_ID_U128, PROVIDER_VERSION, SYNC_ROOT_IDENTITY,
+    heal_entry_action, keep_volume_guid, path_is_the_root_itself, DirIdentity, ExclusionVerdict,
+    HealAction, RootOwnership, PROVIDER_ID_U128, PROVIDER_VERSION, SYNC_ROOT_IDENTITY,
 };
 use crate::sync_badge::SyncBadgeState;
 
@@ -380,7 +380,7 @@ fn volume_guid_of_dir(dir: &Path) -> Option<String> {
     let mut mount = [0u16; 260];
     unsafe { GetVolumePathNameW(&h_dir, &mut mount).ok()? };
     let mount_len = mount.iter().position(|&c| c == 0).unwrap_or(mount.len());
-    let h_mount = HSTRING::from_wide(&mount[..mount_len]);
+    let h_mount = HSTRING::from_wide(&mount[..mount_len]).ok()?;
     let mut name = [0u16; 64];
     unsafe { GetVolumeNameForVolumeMountPointW(&h_mount, &mut name).ok()? };
     let name_len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
@@ -520,6 +520,9 @@ pub fn heal_orphan_roots(
     // Dedup by the full entry: two records of the same path on different
     // volumes are separate candidates and must both survive the heal.
     let mut seen: Vec<SyncRootEntry> = Vec::new();
+    // Volume GUID resolved in this pass per path, for entries that went to
+    // the API path with a resolvable volume (used as keep fallback).
+    let mut pass_guid: Vec<(PathBuf, String)> = Vec::new();
     for (entry, is_persisted) in all {
         if seen.contains(&entry) {
             continue;
@@ -560,7 +563,11 @@ pub fn heal_orphan_roots(
                 retry.push(entry);
                 continue;
             }
-            HealAction::Api => {}
+            HealAction::Api => {
+                if let Some(g) = &current {
+                    pass_guid.push((p.clone(), g.clone()));
+                }
+            }
         }
         let candidate_id = path_dir_identity(&p).ok();
         let mut verdict = ExclusionVerdict::Distinct;
@@ -606,13 +613,31 @@ pub fn heal_orphan_roots(
     // Failed and inconclusive candidates stay persisted for a retry, together
     // with the explicit keep list.
     // Keep paths (e.g. the live root) are re-tagged with the volume GUID
-    // mounted right now, not with a persisted record of the same path: a
-    // record from another volume must not overwrite the live root's entry.
+    // mounted right now; on resolution failure the GUID resolved in this
+    // pass is used, and only when all persisted records of the path agree on
+    // one GUID is that recorded GUID kept. A known GUID is never overwritten
+    // with None, and a GUID from another volume's record is never copied.
     let keep_entries: Vec<SyncRootEntry> = keep
         .iter()
-        .map(|p| SyncRootEntry {
-            path: p.clone(),
-            volume_guid: volume_guid_of_dir(p),
+        .map(|p| {
+            let current = volume_guid_of_dir(p);
+            let resolved_in_pass = pass_guid
+                .iter()
+                .find(|(path, _)| path == p)
+                .map(|(_, g)| g.as_str());
+            let recorded_for_path: Vec<Option<&str>> = persisted
+                .iter()
+                .filter(|e| &e.path == p)
+                .map(|e| e.volume_guid.as_deref())
+                .collect();
+            SyncRootEntry {
+                path: p.clone(),
+                volume_guid: keep_volume_guid(
+                    current.as_deref(),
+                    resolved_in_pass,
+                    &recorded_for_path,
+                ),
+            }
         })
         .collect();
     let sidecar = crate::cloud_config::merge_sidecar_roots(&failed, &keep_entries);

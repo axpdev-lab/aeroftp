@@ -110,6 +110,34 @@ pub enum HealAction {
     Api,
 }
 
+/// Volume GUID to persist for a keep path (e.g. the live root):
+/// 1. the currently mounted volume when resolvable;
+/// 2. else the GUID resolved for that path during the heal pass (the entry
+///    that went Api with a verified volume);
+/// 3. else the recorded GUID, only when every persisted record of that path
+///    carries the same one; with differing records each one is already kept
+///    by its own retry path, and `None` is safe.
+///
+/// A known GUID is never overwritten with `None` by a failed lookup, and a
+/// GUID from a different-volume record of the same path is never copied over.
+pub fn keep_volume_guid(
+    current: Option<&str>,
+    resolved_in_pass: Option<&str>,
+    recorded_for_path: &[Option<&str>],
+) -> Option<String> {
+    if let Some(c) = current {
+        return Some(c.to_string());
+    }
+    if let Some(r) = resolved_in_pass {
+        return Some(r.to_string());
+    }
+    let mut iter = recorded_for_path.iter().flatten();
+    match iter.next() {
+        Some(g) if iter.all(|other| other == g) => Some(g.to_string()),
+        _ => None,
+    }
+}
+
 /// Decide the heal action for one candidate:
 /// - `exists`: the path's own metadata resolved (a metadata check that does
 ///   not follow reparse points; an uncertain metadata error counts as
@@ -422,6 +450,41 @@ mod tests {
             heal_entry_action(true, true, None, None, false),
             HealAction::Api
         );
+    }
+
+    #[test]
+    fn keep_entry_keeps_the_recorded_volume_when_current_resolution_fails() {
+        let vol_a = "\\\\?\\Volume{A}\\";
+        let vol_b = "\\\\?\\Volume{B}\\";
+        let vol_c = "\\\\?\\Volume{C}\\";
+        // wLUR sequence: the persisted entry resolved to A during the pass,
+        // the keep-path lookup now fails (None), and the saved sidecar must
+        // still carry A even with a differing B record for the same path.
+        assert_eq!(
+            keep_volume_guid(None, Some(vol_a), &[Some(vol_b), Some(vol_a)]).as_deref(),
+            Some(vol_a)
+        );
+        // Differing records, no pass resolution: None (each record is kept
+        // by its own retry path).
+        assert_eq!(
+            keep_volume_guid(None, None, &[Some(vol_a), Some(vol_b)]),
+            None
+        );
+        // All records agree on the GUID: that GUID.
+        assert_eq!(
+            keep_volume_guid(None, None, &[Some(vol_a), Some(vol_a)]).as_deref(),
+            Some(vol_a)
+        );
+        assert_eq!(
+            keep_volume_guid(None, None, &[Some(vol_a)]).as_deref(),
+            Some(vol_a)
+        );
+        // A current resolution always wins.
+        assert_eq!(
+            keep_volume_guid(Some(vol_c), None, &[]).as_deref(),
+            Some(vol_c)
+        );
+        assert_eq!(keep_volume_guid(None, None, &[]), None);
     }
 
     // Synthetic layout: u32 length at offset 0, identity bytes at offset 8.
