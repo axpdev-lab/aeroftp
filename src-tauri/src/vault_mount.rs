@@ -320,7 +320,10 @@ async fn terminate(entry: &mut ActiveVaultMount) {
     let waited = tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await;
     if waited.is_err() {
         let _ = entry.child.start_kill();
-        let _ = entry.child.wait().await;
+        // Bound the post-kill wait too: stop_all runs terminate inside
+        // block_on on the main thread during exit_app, and an unreaped child
+        // would hang the quit forever with the window unresponsive.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await;
     }
 }
 
@@ -347,6 +350,33 @@ pub async fn open_in_file_manager(key: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// stop_all runs terminate inside block_on on the main thread during
+    /// exit_app: a child that survives SIGKILL must not hang the quit. Every
+    /// start_kill in terminate is followed by a bounded wait.
+    #[test]
+    fn terminate_bounds_every_post_kill_wait() {
+        let src = include_str!("vault_mount.rs");
+        let start = src.find("async fn terminate").expect("terminate");
+        let end = src[start..]
+            .find("\n}\n")
+            .map(|i| start + i)
+            .expect("terminate body");
+        let body = &src[start..end];
+        assert!(
+            !body.contains("let _ = entry.child.wait().await;"),
+            "unbounded wait after start_kill in terminate"
+        );
+        let kills = body.matches("start_kill()").count();
+        let bounded = body
+            .matches("tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait())")
+            .count();
+        assert!(kills >= 1, "terminate should still kill on timeout");
+        assert_eq!(
+            kills, bounded,
+            "every start_kill must be followed by a bounded wait"
+        );
+    }
 
     #[test]
     fn sanitize_makes_one_safe_segment() {

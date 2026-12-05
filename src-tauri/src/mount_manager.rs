@@ -714,7 +714,10 @@ pub async fn stop_mount(id: &str) -> Result<(), String> {
     let waited = tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await;
     if waited.is_err() {
         let _ = entry.child.start_kill();
-        let _ = entry.child.wait().await;
+        // Bound the post-kill wait too: exit_app runs this cleanup inside
+        // block_on on the main thread, and an unreaped child would hang the
+        // quit forever with the window unresponsive.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await;
     }
 
     Ok(())
@@ -1069,6 +1072,33 @@ mod tests {
         let s = suggest_mountpoint("My Server / Test");
         // Should not crash; should produce something parseable.
         assert!(!s.is_empty());
+    }
+
+    /// exit_app runs stop_mount inside block_on on the main thread: a child
+    /// that survives SIGKILL must not hang the quit. Every start_kill in
+    /// stop_mount is followed by a bounded wait.
+    #[test]
+    fn stop_mount_bounds_every_post_kill_wait() {
+        let src = include_str!("mount_manager.rs");
+        let start = src.find("pub async fn stop_mount").expect("stop_mount");
+        let end = src[start..]
+            .find("\n}\n")
+            .map(|i| start + i)
+            .expect("stop_mount body");
+        let body = &src[start..end];
+        assert!(
+            !body.contains("let _ = entry.child.wait().await;"),
+            "unbounded wait after start_kill in stop_mount"
+        );
+        let kills = body.matches("start_kill()").count();
+        let bounded = body
+            .matches("tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait())")
+            .count();
+        assert!(kills >= 1, "stop_mount should still kill on timeout");
+        assert_eq!(
+            kills, bounded,
+            "every start_kill must be followed by a bounded wait"
+        );
     }
 
     #[test]
