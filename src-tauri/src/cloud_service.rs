@@ -765,26 +765,41 @@ impl CloudService {
         .flatten()
     }
 
-    /// Drop the on-disk baseline for `relative_path` (both spellings) and save
-    /// the index. Called before a KeepBoth rename + download: if the process
-    /// exits mid-download, the next cycle must read the file as never synced,
-    /// so the remote copy is re-downloaded instead of being deleted by two-way
-    /// delete propagation.
-    fn drop_baseline_for(&self, config: &CloudConfig, relative_path: &str) {
+    /// Drop the on-disk baseline and Cloud receipts for `row` (every spelling)
+    /// and save the index. Called before a KeepBoth rename + download: if the
+    /// process exits mid-download, the next cycle must read the file as never
+    /// synced, so the remote copy is re-downloaded instead of being deleted by
+    /// two-way delete propagation.
+    /// Fail-closed: an index that cannot be saved stops the caller before any
+    /// filesystem change, so KeepBoth never renames with the old baseline
+    /// still on disk.
+    fn drop_baseline_for(&self, config: &CloudConfig, row: &FileComparison) -> Result<(), String> {
+        self.revoke_cloud_receipt(row);
         let Some(mut index) = self.load_index(config) else {
-            return;
+            return Ok(());
         };
-        let key = normalize_relative_key(relative_path);
+        let key = normalize_relative_key(&row.relative_path);
         let spelling = index.remote_spellings.get(&key).cloned();
-        let mut removed = index.files.remove(&key).is_some();
-        if let Some(spelling) = spelling {
-            removed |= index.files.remove(&spelling).is_some();
+        let local = row
+            .local_relative_path
+            .as_deref()
+            .unwrap_or(&row.relative_path);
+        let mut keys = vec![key.as_str(), local];
+        if let Some(spelling) = spelling.as_deref() {
+            keys.push(spelling);
+        }
+        if let Some(baseline) = row.baseline_key.as_deref() {
+            keys.push(baseline);
+        }
+        let mut removed = false;
+        for key in keys {
+            removed |= index.files.remove(key).is_some();
+            removed |= index.cloud_receipts.remove(key).is_some();
         }
         if removed {
-            if let Err(e) = save_sync_index(&index) {
-                tracing::warn!("Failed to drop baseline for {relative_path}: {e}");
-            }
+            save_sync_index(&index)?;
         }
+        Ok(())
     }
 
     /// Load explicit transfer proofs; legacy baseline entries grant no Cloud delete authority.
@@ -3539,7 +3554,7 @@ impl CloudService {
                 // cycle must not read this file as baselined and missing
                 // locally, or two-way delete propagation would remove the
                 // remote copy.
-                self.drop_baseline_for(config, &comparison.relative_path);
+                self.drop_baseline_for(config, comparison)?;
                 // Rename local file with Dropbox-style conflict suffix to preserve both versions
                 let mut set_aside = None;
                 if local_path.exists() {
