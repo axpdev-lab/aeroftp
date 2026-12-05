@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Het actieve account is gewijzigd; er is niets geëxporteerd.",
             "exportAccountChangedDuringSave": "Het actieve account is gewijzigd terwijl het opslaandialoogvenster open was; er is niets geëxporteerd.",
             "autostartStoreDesc": "In de Microsoft Store-versie wordt het opstarten beheerd door het pakket (StartupTask).",
-            "autostartStoreDisabledByUser": "Opstarten is uitgeschakeld voor AeroFTP in Windows. Schakel het in via Task Manager > Opstart-apps en open Instellingen daarna opnieuw.",
+            "autostartStoreDisabledByUser": "Opstarten is uitgeschakeld voor AeroFTP in Windows. Schakel het in via Taakbeheer > Opstart-apps en open Instellingen daarna opnieuw.",
             "autostartStoreDisabledByPolicy": "Opstarten wordt geblokkeerd door een apparaatbeleid (groepsbeleid). Neem contact op met uw beheerder.",
-            "fileAssociationIntegrationStore": "Bestandstypen worden geregistreerd door het Microsoft Store-pakket; wijzig de standaardwaarden in Windows Settings > Standaard-apps."
+            "fileAssociationIntegrationStore": "Bestandstypen worden geregistreerd door het Microsoft Store-pakket; wijzig de standaardwaarden in Instellingen > Apps > Standaard-apps."
         },
         "devtools": {
             "title": "AeroTools",

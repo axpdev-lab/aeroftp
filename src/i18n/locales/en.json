@@ -4526,7 +4526,7 @@
             "fileAssociationIntegrationDesc": "Changes take effect now and are kept during updates. Windows manages your default apps separately.",
             "fileAssociationIntegrationPortable": "Install AeroFTP to change Windows integration.",
             "fileAssociationIntegrationAdmin": "Windows may request administrator permission to change these options.",
-            "fileAssociationIntegrationStore": "File types are registered by the Microsoft Store package; change defaults in Windows Settings > Default apps.",
+            "fileAssociationIntegrationStore": "File types are registered by the Microsoft Store package; change defaults in Settings > Apps > Default apps.",
             "migrationServerProfilesFound": "{count} server profiles found in unencrypted storage",
             "migrationAiSettingsFound": "AI configuration found in unencrypted storage",
             "migrationOauthFound": "{count} OAuth credentials found in unencrypted storage",

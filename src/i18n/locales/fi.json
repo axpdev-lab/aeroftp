@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Aktiivinen tili muuttui; mitään ei viety.",
             "exportAccountChangedDuringSave": "Aktiivinen tili muuttui tallennusikkunan ollessa auki; mitään ei viety.",
             "autostartStoreDesc": "Microsoft Store -versiossa käynnistyksen hallitsee paketti (StartupTask).",
-            "autostartStoreDisabledByUser": "Käynnistys on pois käytöstä AeroFTP:lle Windowsissa. Ota se käyttöön Task Manager > Käynnistyssovellukset, avaa sitten Asetukset uudelleen.",
+            "autostartStoreDisabledByUser": "Käynnistys on pois käytöstä AeroFTP:lle Windowsissa. Ota se käyttöön Tehtävienhallinta > Käynnistyssovellukset, avaa sitten Asetukset uudelleen.",
             "autostartStoreDisabledByPolicy": "Käynnistys on estetty laitteen käytännöllä (ryhmäkäytäntö). Ota yhteyttä järjestelmänvalvojaan.",
-            "fileAssociationIntegrationStore": "Tiedostotyypit rekisteröi Microsoft Store -paketti; muuta oletusasetuksia: Windows Settings > Oletussovellukset."
+            "fileAssociationIntegrationStore": "Tiedostotyypit rekisteröi Microsoft Store -paketti; muuta oletusasetuksia: Asetukset > Sovellukset > Oletussovellukset."
         },
         "devtools": {
             "title": "AeroTools",

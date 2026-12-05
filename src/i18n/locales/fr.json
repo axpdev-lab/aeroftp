@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Le compte actif a changé ; rien n'a été exporté.",
             "exportAccountChangedDuringSave": "Le compte actif a changé pendant que la boîte de dialogue d'enregistrement était ouverte ; rien n'a été exporté.",
             "autostartStoreDesc": "Dans la version Microsoft Store, le démarrage est géré par le package (StartupTask).",
-            "autostartStoreDisabledByUser": "Le démarrage est désactivé pour AeroFTP dans Windows. Activez-le dans Task Manager > Applications de démarrage, puis rouvrez Paramètres.",
+            "autostartStoreDisabledByUser": "Le démarrage est désactivé pour AeroFTP dans Windows. Activez-le dans Gestionnaire des tâches > Applications de démarrage, puis rouvrez Paramètres.",
             "autostartStoreDisabledByPolicy": "Le démarrage est bloqué par une stratégie d'appareil (stratégie de groupe). Contactez votre administrateur.",
-            "fileAssociationIntegrationStore": "Les types de fichiers sont enregistrés par le package Microsoft Store ; modifiez les valeurs par défaut dans Windows Settings > Applications par défaut."
+            "fileAssociationIntegrationStore": "Les types de fichiers sont enregistrés par le package Microsoft Store ; modifiez les valeurs par défaut dans Paramètres > Applications > Applications par défaut."
         },
         "devtools": {
             "title": "AeroTools",

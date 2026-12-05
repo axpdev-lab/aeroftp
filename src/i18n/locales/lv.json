@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Aktīvais konts tika mainīts; nekas netika eksportēts.",
             "exportAccountChangedDuringSave": "Aktīvais konts tika mainīts, kamēr saglabāšanas dialoglodziņš bija atvērts; nekas netika eksportēts.",
             "autostartStoreDesc": "Microsoft Store versijā palaišanu pārvalda pakotne (StartupTask).",
-            "autostartStoreDisabledByUser": "AeroFTP palaišana Windows ir izslēgta. Iespējojiet to Task Manager > Startēšanas lietotnes, pēc tam vēlreiz atveriet Iestatījumi.",
+            "autostartStoreDisabledByUser": "AeroFTP palaišana Windows ir izslēgta. Iespējojiet to Uzdevumu pārvaldnieks > Startēšanas lietotnes, pēc tam vēlreiz atveriet Iestatījumi.",
             "autostartStoreDisabledByPolicy": "Palaišana ir bloķēta ar ierīces politiku (grupas politiku). Sazinieties ar administratoru.",
-            "fileAssociationIntegrationStore": "Failu tipus reģistrē Microsoft Store pakotne; mainiet noklusējumus: Windows Settings > Noklusējuma lietotnes."
+            "fileAssociationIntegrationStore": "Failu tipus reģistrē Microsoft Store pakotne; mainiet noklusējumus: Iestatījumi > Lietotnes > Noklusējuma lietotnes."
         },
         "devtools": {
             "title": "AeroTools",

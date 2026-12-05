@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Den aktive kontoen endret seg; ingenting ble eksportert.",
             "exportAccountChangedDuringSave": "Den aktive kontoen endret seg mens lagringsdialogen var åpen; ingenting ble eksportert.",
             "autostartStoreDesc": "I Microsoft Store-versjonen håndteres oppstart av pakken (StartupTask).",
-            "autostartStoreDisabledByUser": "Oppstart er slått av for AeroFTP i Windows. Aktiver det i Task Manager > Oppstartsapper, og åpne Innstillinger på nytt.",
+            "autostartStoreDisabledByUser": "Oppstart er slått av for AeroFTP i Windows. Aktiver det i Oppgavebehandling > Oppstartsapper, og åpne Innstillinger på nytt.",
             "autostartStoreDisabledByPolicy": "Oppstart er blokkert av en enhetspolicy (gruppepolicy). Kontakt administratoren.",
-            "fileAssociationIntegrationStore": "Filtyper registreres av Microsoft Store-pakken; endre standarder i Windows Settings > Standardapper."
+            "fileAssociationIntegrationStore": "Filtyper registreres av Microsoft Store-pakken; endre standarder i Innstillinger > Apper > Standardapper."
         },
         "devtools": {
             "title": "AeroTools",

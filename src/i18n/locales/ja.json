@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "アクティブなアカウントが変更されました。何もエクスポートされませんでした。",
             "exportAccountChangedDuringSave": "保存ダイアログを開いてから、アクティブなアカウントが変更されました。何もエクスポートされませんでした。",
             "autostartStoreDesc": "Microsoft Store 版では、スタートアップはパッケージ (StartupTask) によって管理されます。",
-            "autostartStoreDisabledByUser": "Windows で AeroFTP のスタートアップはオフになっています。Task Manager > スタートアップ アプリ でオンにしてから、設定 を開き直してください。",
+            "autostartStoreDisabledByUser": "Windows で AeroFTP のスタートアップはオフになっています。タスク マネージャー > スタートアップ アプリ でオンにしてから、設定 を開き直してください。",
             "autostartStoreDisabledByPolicy": "スタートアップはデバイス ポリシー (グループ ポリシー) によってブロックされています。管理者にお問い合わせください。",
-            "fileAssociationIntegrationStore": "ファイルの種類は Microsoft Store パッケージによって登録されます。既定の設定は Windows Settings > 既定のアプリ で変更してください。"
+            "fileAssociationIntegrationStore": "ファイルの種類は Microsoft Store パッケージによって登録されます。既定の設定は 設定 > アプリ > 既定のアプリ で変更してください。"
         },
         "devtools": {
             "title": "AeroTools",

@@ -205,6 +205,9 @@ describe('saved profile write rejection in production handlers', () => {
         Object.assign(f.context, {
             saveState: 'idle', settings: { fontSize: 14, fontFamily: 'system', introHubIconSize: 32 },
             settingsBase: { current: { fontSize: 12, fontFamily: 'system', introHubIconSize: 32 } },
+            settingsDraft: { current: { fontSize: 14, fontFamily: 'system', introHubIconSize: 32 } },
+            autostartAtOpen: { current: null }, autostartEditRevision: { current: 0 }, autostartTouched: { current: false },
+            portableMode: null,
             panelOpen: { current: true }, ConnectScope, bindSettingsScope: async (scope: ConnectScope) => scope,
             mergeAppSettingsDraft, normalizeGuiPresentation, updateAppSettings: vi.fn(async mutate => mutate({ fontSize: 12 })),
             clampAppFontSize: (v: unknown) => v, normalizeAppFontFamily: (v: unknown) => v, clampIntroHubIconSize: (v: unknown) => v,

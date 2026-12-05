@@ -154,7 +154,7 @@ aeroftp-cli --json alias-toggle aero
 # {"alias":"aero","path":".../aero","path_in_env":false,"state":"on", ...}
 ```
 
-Microsoft Store (MSIX) builds: `alias-toggle` is not supported there. The Store package already installs the `aeroftp-cli` and `aftp` aliases in `%LOCALAPPDATA%\Microsoft\WindowsApps`, so the opt-in `aero` shim is unnecessary; the command refuses with exit code 7 and creates or changes nothing. To define your own short name instead, add a function to your PowerShell profile, e.g. `function aero { aeroftp-cli @args }`.
+Microsoft Store (MSIX) builds: `alias-toggle` is not supported there. The Store package already installs the `aeroftp-cli` and `aftp` aliases in `%LOCALAPPDATA%\Microsoft\WindowsApps`, so the opt-in `aero` shim is unnecessary; the command refuses with exit code 7 and creates or changes nothing. To define your own short name instead, add a function to your PowerShell profile that forwards to the CLI, e.g. `function aero { aeroftp-cli @args }`. The function runs `aeroftp-cli` in the terminal only (CLI route); it never opens the GUI.
 
 Once `aero` is enabled, anything that works under `aeroftp` works under `aero`: `aero ls`, `aero sync`, `aero vault`, `aero mcp`, and so on.
 

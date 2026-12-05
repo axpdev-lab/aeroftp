@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Активни налог се променио; ништа није извезено.",
             "exportAccountChangedDuringSave": "Активни налог се променио откако је овај дијалог за чување отворен; ништа није извезено.",
             "autostartStoreDesc": "У верзији за Microsoft Store покретањем при пријављивању управља пакет (StartupTask).",
-            "autostartStoreDisabledByUser": "Покретање при пријављивању је искључено за AeroFTP у Windows-у. Укључите га у Task Manager > Апликације при покретању, а затим поново отворите Подешавања.",
+            "autostartStoreDisabledByUser": "Покретање при пријављивању је искључено за AeroFTP у Windows-у. Укључите га у Menadžer zadataka > Апликације при покретању, а затим поново отворите Подешавања.",
             "autostartStoreDisabledByPolicy": "Покретање је блокирано смерницама уређаја (групне смернице). Обратите се администратору.",
-            "fileAssociationIntegrationStore": "Типове датотека региструје пакет Microsoft Store-а; подразумеване поставке промените у Windows Settings > Подразумеване апликације."
+            "fileAssociationIntegrationStore": "Типове датотека региструје пакет Microsoft Store-а; подразумеване поставке промените у Postavke > Aplikacije > Подразумеване апликације."
         },
         "devtools": {
             "title": "AeroTools",

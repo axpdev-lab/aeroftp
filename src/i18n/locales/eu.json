@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Kontu aktiboa aldatu da; ezer ez da esportatu.",
             "exportAccountChangedDuringSave": "Kontu aktiboa aldatu da gorde elkarrizketa irekitakoan; ezer ez da esportatu.",
             "autostartStoreDesc": "Microsoft Store bertsioan, saioa hastean abiaraztea paketeak kudeatzen du (StartupTask).",
-            "autostartStoreDisabledByUser": "AeroFTP-ren abiaraztea desaktibatuta dago Windows-en. Aktibatu Task Manager > Abioko aplikazioak atalean, eta ireki berriro Ezarpenak.",
+            "autostartStoreDisabledByUser": "AeroFTP-ren abiaraztea desaktibatuta dago Windows-en. Aktibatu Ataza-kudeatzailea > Abioko aplikazioak atalean, eta ireki berriro Ezarpenak.",
             "autostartStoreDisabledByPolicy": "Abiaraztea gailuaren gidalerro batek blokeatu du (talde-gidalerroa). Jarri harremanetan administratzailearekin.",
-            "fileAssociationIntegrationStore": "Fitxategi motak Microsoft Store paketeak erregistratzen ditu; aldatu lehenetsiak Windows Settings > Aplikazio lehenetsiak atalean."
+            "fileAssociationIntegrationStore": "Fitxategi motak Microsoft Store paketeak erregistratzen ditu; aldatu lehenetsiak Ezarpenak > Aplikazioak > Aplikazio lehenetsiak atalean."
         },
         "devtools": {
             "title": "AeroTools",

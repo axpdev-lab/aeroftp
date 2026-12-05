@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Den aktive konto ændrede sig; intet blev eksporteret.",
             "exportAccountChangedDuringSave": "Den aktive konto ændrede sig, mens gem-dialogen var åben; intet blev eksporteret.",
             "autostartStoreDesc": "I Microsoft Store-versionen håndteres opstart af pakken (StartupTask).",
-            "autostartStoreDisabledByUser": "Opstart er slået fra for AeroFTP i Windows. Aktivér det i Task Manager > Startapps, og åbn derefter Indstillinger igen.",
+            "autostartStoreDisabledByUser": "Opstart er slået fra for AeroFTP i Windows. Aktivér det i Opgavehåndtering > Startapps, og åbn derefter Indstillinger igen.",
             "autostartStoreDisabledByPolicy": "Opstart er blokeret af en enhedspolitik (gruppepolitik). Kontakt administratoren.",
-            "fileAssociationIntegrationStore": "Filtyper registreres af Microsoft Store-pakken; skift standarder i Windows Settings > Standardapps."
+            "fileAssociationIntegrationStore": "Filtyper registreres af Microsoft Store-pakken; skift standarder i Indstillinger > Apps > Standardapps."
         },
         "devtools": {
             "title": "AeroTools",

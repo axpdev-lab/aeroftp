@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Akaunti hai ilibadilika; hakuna kilichochukuliwa nje.",
             "exportAccountChangedDuringSave": "Akaunti hai ilibadilika wakati dirisha la kuhifadhi lilipokuwa wazi; hakuna kilichochukuliwa nje.",
             "autostartStoreDesc": "Katika toleo la Microsoft Store, uanzishaji wakati wa kuingia husimamiwa na kifurushi (StartupTask).",
-            "autostartStoreDisabledByUser": "Uanzishaji wa AeroFTP umezimwa katika Windows. Uwashe katika Task Manager > Programu za kuanzisha, kisha ufungue Mipangilio tena.",
+            "autostartStoreDisabledByUser": "Uanzishaji wa AeroFTP umezimwa katika Windows. Uwashe katika Kidhibiti cha Kazi > Programu za kuanzisha, kisha ufungue Mipangilio tena.",
             "autostartStoreDisabledByPolicy": "Uanzishaji umezuiwa na sera ya kifaa (sera ya kikundi). Wasiliana na msimamizi wako.",
-            "fileAssociationIntegrationStore": "Aina za faili husajiliwa na kifurushi cha Microsoft Store; badilisha chaguo-msingi katika Windows Settings > Programu chaguo-msingi."
+            "fileAssociationIntegrationStore": "Aina za faili husajiliwa na kifurushi cha Microsoft Store; badilisha chaguo-msingi katika Mipangilio > Programu > Programu chaguo-msingi."
         },
         "devtools": {
             "title": "AeroTools",

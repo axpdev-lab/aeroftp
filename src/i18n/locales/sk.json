@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Aktívny účet sa zmenil; nič nebolo exportované.",
             "exportAccountChangedDuringSave": "Aktívny účet sa zmenil, kým bolo otvorené dialógové okno uloženia; nič nebolo exportované.",
             "autostartStoreDesc": "V zostave z Microsoft Store spustenie pri štarte spravuje balík (StartupTask).",
-            "autostartStoreDisabledByUser": "Spustenie pri štarte je pre AeroFTP vo Windows zakázané. Povoľte ho v Task Manager > Aplikácie pri spustení a potom znova otvorte Nastavenia.",
+            "autostartStoreDisabledByUser": "Spustenie pri štarte je pre AeroFTP vo Windows zakázané. Povoľte ho v Správca úloh > Aplikácie pri spustení a potom znova otvorte Nastavenia.",
             "autostartStoreDisabledByPolicy": "Spustenie pri štarte je blokované zásadami zariadenia (zásady skupiny). Kontaktujte správcu.",
-            "fileAssociationIntegrationStore": "Typy súborov sú registrované balíkom Microsoft Store; predvolené aplikácie zmeňte v Windows Settings > Predvolené aplikácie."
+            "fileAssociationIntegrationStore": "Typy súborov sú registrované balíkom Microsoft Store; predvolené aplikácie zmeňte v Nastavenia > Aplikácie > Predvolené aplikácie."
         },
         "devtools": {
             "title": "AeroTools",

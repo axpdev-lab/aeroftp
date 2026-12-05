@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Ο ενεργός λογαριασμός άλλαξε· τίποτα δεν εξήχθη.",
             "exportAccountChangedDuringSave": "Ο ενεργός λογαριασμός άλλαξε ενώ ήταν ανοιχτό το παράθυρο αποθήκευσης· τίποτα δεν εξήχθη.",
             "autostartStoreDesc": "Στην έκδοση του Microsoft Store, η εκκίνηση διαχειρίζεται από το πακέτο (StartupTask).",
-            "autostartStoreDisabledByUser": "Η εκκίνηση είναι απενεργοποιημένη για το AeroFTP στα Windows. Ενεργοποιήστε την στο Task Manager > Εφαρμογές εκκίνησης και έπειτα ανοίξτε ξανά τις Ρυθμίσεις.",
+            "autostartStoreDisabledByUser": "Η εκκίνηση είναι απενεργοποιημένη για το AeroFTP στα Windows. Ενεργοποιήστε την στο Διαχειριστής εργασιών > Εφαρμογές εκκίνησης και έπειτα ανοίξτε ξανά τις Ρυθμίσεις.",
             "autostartStoreDisabledByPolicy": "Η εκκίνηση έχει αποκλειστεί από μια πολιτική συσκευής (πολιτική ομάδας). Επικοινωνήστε με το διαχειριστή σας.",
-            "fileAssociationIntegrationStore": "Οι τύποι αρχείων καταχωρούνται από το πακέτο του Microsoft Store· αλλάξτε τις προεπιλογές στο Windows Settings > Προεπιλεγμένες εφαρμογές."
+            "fileAssociationIntegrationStore": "Οι τύποι αρχείων καταχωρούνται από το πακέτο του Microsoft Store· αλλάξτε τις προεπιλογές στο Ρυθμίσεις > Εφαρμογές > Προεπιλεγμένες εφαρμογές."
         },
         "devtools": {
             "title": "AeroTools",

@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Az aktív fiók megváltozott; semmi sem került exportálásra.",
             "exportAccountChangedDuringSave": "Az aktív fiók megváltozott, miközben a mentési párbeszédpanel nyitva volt; semmi sem került exportálásra.",
             "autostartStoreDesc": "A Microsoft Store verzióban az indítást a csomag kezeli (StartupTask).",
-            "autostartStoreDisabledByUser": "Az indítás ki van kapcsolva az AeroFTP számára a Windowsban. Kapcsolja be a Task Manager > Indítási alkalmazások alatt, majd nyissa meg újra a Beállításokat.",
+            "autostartStoreDisabledByUser": "Az indítás ki van kapcsolva az AeroFTP számára a Windowsban. Kapcsolja be a Feladatkezelő > Indítási alkalmazások alatt, majd nyissa meg újra a Beállításokat.",
             "autostartStoreDisabledByPolicy": "Az indítást egy eszközszabályzat (csoportházirend) blokkolja. Forduljon a rendszergazdához.",
-            "fileAssociationIntegrationStore": "A fájltípusokat a Microsoft Store csomag regisztrálja; módosítsa az alapértelmezéseket a Windows Settings > Alapértelmezett alkalmazások helyen."
+            "fileAssociationIntegrationStore": "A fájltípusokat a Microsoft Store csomag regisztrálja; módosítsa az alapértelmezéseket a Beállítások > Alkalmazások > Alapértelmezett alkalmazások helyen."
         },
         "devtools": {
             "title": "AeroTools",

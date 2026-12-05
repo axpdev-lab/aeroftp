@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Aktiivne konto muutus; midagi ei eksporditud.",
             "exportAccountChangedDuringSave": "Aktiivne konto muutus salvestusdialoogi avatud olemise ajal; midagi ei eksporditud.",
             "autostartStoreDesc": "Microsoft Store'i versioonis haldab käivitust pakett (StartupTask).",
-            "autostartStoreDisabledByUser": "AeroFTP käivitus on Windowsis keelatud. Lubage see Task Manager > Käivitusrakendused, seejärel avage Seaded uuesti.",
+            "autostartStoreDisabledByUser": "AeroFTP käivitus on Windowsis keelatud. Lubage see Tegumihaldur > Käivitusrakendused, seejärel avage Seaded uuesti.",
             "autostartStoreDisabledByPolicy": "Käivitus on seadme poliitikaga (rühmapoliitikaga) blokeeritud. Võtke ühendust administraatoriga.",
-            "fileAssociationIntegrationStore": "Failitüübid registreerib Microsoft Store'i pakett; muutke vaikeväärtusi: Windows Settings > Vaikerakendused."
+            "fileAssociationIntegrationStore": "Failitüübid registreerib Microsoft Store'i pakett; muutke vaikeväärtusi: Seaded > Rakendused > Vaikerakendused."
         },
         "devtools": {
             "title": "AeroTools",

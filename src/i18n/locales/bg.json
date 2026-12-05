@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Активният акаунт се промени; нищо не беше експортирано.",
             "exportAccountChangedDuringSave": "Активният акаунт се промени, откакто този диалог за запазване беше отворен; нищо не беше експортирано.",
             "autostartStoreDesc": "В версията от Microsoft Store стартирането се управлява от пакета (StartupTask).",
-            "autostartStoreDisabledByUser": "Стартирането на AeroFTP в Windows е изключено. Включете го в Task Manager > Стартиращи приложения, след което отворете отново Настройки.",
+            "autostartStoreDisabledByUser": "Стартирането на AeroFTP в Windows е изключено. Включете го в Диспечер на задачи > Стартиращи приложения, след което отворете отново Настройки.",
             "autostartStoreDisabledByPolicy": "Стартирането е блокирано от политика на устройството (групова политика). Свържете се с администратора.",
-            "fileAssociationIntegrationStore": "Файловите типове се регистрират от пакета на Microsoft Store; променете настройките по подразбиране в Windows Settings > Приложения по подразбиране."
+            "fileAssociationIntegrationStore": "Файловите типове се регистрират от пакета на Microsoft Store; променете настройките по подразбиране в Настройки > Приложения > Приложения по подразбиране."
         },
         "devtools": {
             "title": "AeroTools",

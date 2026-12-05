@@ -811,17 +811,25 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
         const read = msix
             ? storeStartupTaskState().then(info => {
                 // An unreadable or out-of-range ("unknown") state is not
-                // "disabled": leave the checkbox untouched.
+                // "disabled": leave the checkbox untouched. The hint rides
+                // along with the value and is published only after the
+                // revision guard below, so a stale read cannot overwrite the
+                // hint of a newer edit.
                 const known = !!info && isKnownStartupTaskState(info.state);
-                if (known) setAutostartHintKey(startupTaskHintKey(info!.state));
-                return known ? startupTaskEnabled(info!.state) : null;
+                return {
+                    hintKey: known ? startupTaskHintKey(info!.state) : null,
+                    enabled: known ? startupTaskEnabled(info!.state) : null,
+                };
               })
-            : isAutostartEnabled().then(enabled => enabled as boolean | null).catch(() => null);
+            : isAutostartEnabled()
+                .then(enabled => ({ hintKey: null as string | null, enabled: enabled as boolean | null }))
+                .catch(() => ({ hintKey: null as string | null, enabled: null as boolean | null }));
         read
-            .then(enabled => {
+            .then(({ hintKey, enabled }) => {
                 if (enabled === null || enabled === undefined) return;
                 // A checkbox edit or an import refresh made during the read is newer.
                 if (disposed || autostartEditRevision.current !== revision) return;
+                if (hintKey) setAutostartHintKey(hintKey);
                 autostartAtOpen.current = enabled;
                 setSettings(prev => ({ ...prev, launchOnStartup: enabled }));
             })
@@ -887,6 +895,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
         const base = settingsBase.current;
         const captured = { ...settings, guiPresentation: normalizeGuiPresentation(settings.guiPresentation), fontSize: clampAppFontSize(settings.fontSize),
             fontFamily: normalizeAppFontFamily(settings.fontFamily), introHubIconSize: clampIntroHubIconSize(settings.introHubIconSize) };
+        // Capture the autostart edit revision and touched flag together with
+        // the draft: an edit made during the OAuth awaits below is newer than
+        // the captured draft and must not be written under this revision.
+        const autostartRevisionAtCapture = autostartEditRevision.current;
+        const autostartTouchedAtCapture = autostartTouched.current;
         try {
             const scope = await bindSettingsScope(new ConnectScope(() => { if (!panelOpen.current) throw new GuiError('lease_interrupted'); }));
             // A partition that cannot be read refuses the save. The list itself is
@@ -924,8 +937,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
             // but the panel stays open with the error feedback.
             let autostartFailed = false;
             let autostartFailureMessage: string | null = null;
-            if (portableMode === false && autostartTouched.current && captured.launchOnStartup !== autostartAtOpen.current) {
-                const revision = autostartEditRevision.current;
+            if (portableMode === false && autostartTouchedAtCapture && captured.launchOnStartup !== autostartAtOpen.current) {
+                const revision = autostartRevisionAtCapture;
                 try {
                     if (isMsixInstall(installFormat)) {
                         // Store build: drive the manifest StartupTask; the OS may
@@ -984,7 +997,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
             }
             // Keep edits made while saving; only the captured draft has been persisted.
             const stillEdited = JSON.stringify(settingsDraft.current) !== JSON.stringify(committed);
-            setHasChanges(stillEdited);
+            // A failed autostart write whose recovery re-read is inconclusive
+            // (unknown OS state) leaves the change unpersisted: keep the panel
+            // dirty so Save stays enabled and the user can retry.
+            setHasChanges(stillEdited || (autostartFailed && autostartAtOpen.current === null));
             if (autostartFailed) {
                 // Same feedback path as a failed save, but the preferences
                 // already committed stay saved and the panel stays open.

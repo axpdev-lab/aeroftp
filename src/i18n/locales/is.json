@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Virkalegur reikningur breyttist; ekkert var flutt út.",
             "exportAccountChangedDuringSave": "Virkalegur reikningur breyttist á meðan vista glugginn var opinn; ekkert var flutt út.",
             "autostartStoreDesc": "Í Microsoft Store-útgáfunni stjórnar pakkinn ræsingu við innskráningu (StartupTask).",
-            "autostartStoreDisabledByUser": "Slökkt er á ræsingu AeroFTP í Windows. Kveiktu á henni í Task Manager > Ræsingarforrit og opnaðu síðan Stillingar aftur.",
+            "autostartStoreDisabledByUser": "Slökkt er á ræsingu AeroFTP í Windows. Kveiktu á henni í Verkefnastjóri > Ræsingarforrit og opnaðu síðan Stillingar aftur.",
             "autostartStoreDisabledByPolicy": "Ræsing er læst af tækjastefnu (hópstefnu). Hafðu samband við kerfisstjórann þinn.",
-            "fileAssociationIntegrationStore": "Skráargerðir eru skráðar af Microsoft Store-pakkanum; breyttu sjálfgefnum stillingum í Windows Settings > Sjálfgefin forrit."
+            "fileAssociationIntegrationStore": "Skráargerðir eru skráðar af Microsoft Store-pakkanum; breyttu sjálfgefnum stillingum í Stillingar > Forrit > Sjálfgefin forrit."
         },
         "devtools": {
             "title": "AeroTools",

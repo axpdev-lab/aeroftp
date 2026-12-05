@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "El compte actiu ha canviat; no s'ha exportat res.",
             "exportAccountChangedDuringSave": "El compte actiu ha canviat mentre el diàleg de desament estava obert; no s'ha exportat res.",
             "autostartStoreDesc": "A la versió de Microsoft Store, l'inici automàtic el gestiona el paquet (StartupTask).",
-            "autostartStoreDisabledByUser": "L'inici automàtic està desactivat per a AeroFTP a Windows. Activeu-lo a Task Manager > Aplicacions d'inici i després torneu a obrir Configuració.",
+            "autostartStoreDisabledByUser": "L'inici automàtic està desactivat per a AeroFTP a Windows. Activeu-lo a Gestor de tasques > Aplicacions d'inici i després torneu a obrir Configuració.",
             "autostartStoreDisabledByPolicy": "L'inici automàtic està bloquejat per una política del dispositiu (política de grup). Contacteu amb l'administrador.",
-            "fileAssociationIntegrationStore": "Els tipus de fitxers estan registrats pel paquet de Microsoft Store; canvieu els predeterminats a Windows Settings > Aplicacions predeterminades."
+            "fileAssociationIntegrationStore": "Els tipus de fitxers estan registrats pel paquet de Microsoft Store; canvieu els predeterminats a Configuració > Aplicacions > Aplicacions predeterminades."
         },
         "devtools": {
             "title": "AeroTools",

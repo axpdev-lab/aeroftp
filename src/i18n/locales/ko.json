@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "활성 계정이 변경되어 아무것도 내보내지 않았습니다.",
             "exportAccountChangedDuringSave": "저장 대화 상자가 열려 있는 동안 활성 계정이 변경되어 아무것도 내보내지 않았습니다.",
             "autostartStoreDesc": "Microsoft Store 버전에서는 시작을 패키지(StartupTask)가 관리합니다.",
-            "autostartStoreDisabledByUser": "Windows에서 AeroFTP 시작이 꺼져 있습니다. Task Manager > 시작 앱에서 켠 후 설정을 다시 여세요.",
+            "autostartStoreDisabledByUser": "Windows에서 AeroFTP 시작이 꺼져 있습니다. 작업 관리자 > 시작 앱에서 켠 후 설정을 다시 여세요.",
             "autostartStoreDisabledByPolicy": "장치 정책(그룹 정책)으로 인해 시작이 차단되었습니다. 관리자에게 문의하세요.",
-            "fileAssociationIntegrationStore": "파일 형식은 Microsoft Store 패키지에 의해 등록됩니다. Windows Settings > 기본 앱에서 기본값을 변경하세요."
+            "fileAssociationIntegrationStore": "파일 형식은 Microsoft Store 패키지에 의해 등록됩니다. 설정 > 앱 > 기본 앱에서 기본값을 변경하세요."
         },
         "devtools": {
             "title": "AeroTools",

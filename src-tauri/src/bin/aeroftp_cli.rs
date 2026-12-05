@@ -7087,7 +7087,7 @@ fn record_update_check_at(
 fn update_notice_message(packaged: bool, current: &str, latest: &str) -> String {
     if packaged {
         format!(
-            "Update available: v{current} -> v{latest} (update AeroFTP from the Microsoft Store)"
+            "Update available: v{current} -> v{latest} (GitHub release; check the Microsoft Store for the packaged update)"
         )
     } else {
         format!(
@@ -84950,7 +84950,7 @@ mod tests {
     fn update_notice_points_store_builds_at_the_store() {
         assert_eq!(
             super::update_notice_message(true, "4.2.8", "4.3.0"),
-            "Update available: v4.2.8 -> v4.3.0 (update AeroFTP from the Microsoft Store)"
+            "Update available: v4.2.8 -> v4.3.0 (GitHub release; check the Microsoft Store for the packaged update)"
         );
         assert_eq!(
             super::update_notice_message(false, "4.2.8", "4.3.0"),

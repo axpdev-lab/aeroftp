@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Akun aktif berubah; tidak ada yang diekspor.",
             "exportAccountChangedDuringSave": "Akun aktif berubah saat dialog penyimpanan terbuka; tidak ada yang diekspor.",
             "autostartStoreDesc": "Di build Microsoft Store, startup dikelola oleh paket (StartupTask).",
-            "autostartStoreDisabledByUser": "Startup untuk AeroFTP dimatikan di Windows. Aktifkan di Task Manager > Aplikasi startup, lalu buka lagi Pengaturan.",
+            "autostartStoreDisabledByUser": "Startup untuk AeroFTP dimatikan di Windows. Aktifkan di Pengelola Tugas > Aplikasi startup, lalu buka lagi Pengaturan.",
             "autostartStoreDisabledByPolicy": "Startup diblokir oleh kebijakan perangkat (kebijakan grup). Hubungi administrator Anda.",
-            "fileAssociationIntegrationStore": "Jenis file didaftarkan oleh paket Microsoft Store; ubah default di Windows Settings > Aplikasi default."
+            "fileAssociationIntegrationStore": "Jenis file didaftarkan oleh paket Microsoft Store; ubah default di Pengaturan > Aplikasi > Aplikasi default."
         },
         "devtools": {
             "title": "AeroTools",

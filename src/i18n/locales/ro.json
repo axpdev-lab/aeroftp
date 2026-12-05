@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Contul activ s-a schimbat; nimic nu a fost exportat.",
             "exportAccountChangedDuringSave": "Contul activ s-a schimbat în timp ce dialogul de salvare era deschis; nimic nu a fost exportat.",
             "autostartStoreDesc": "În versiunea Microsoft Store, pornirea este gestionată de pachet (StartupTask).",
-            "autostartStoreDisabledByUser": "Pornirea este dezactivată pentru AeroFTP în Windows. Activați-o în Task Manager > Aplicații de pornire, apoi redeschideți Setări.",
+            "autostartStoreDisabledByUser": "Pornirea este dezactivată pentru AeroFTP în Windows. Activați-o în Manager de activități > Aplicații de pornire, apoi redeschideți Setări.",
             "autostartStoreDisabledByPolicy": "Pornirea este blocată de o politică a dispozitivului (politică de grup). Contactați administratorul.",
-            "fileAssociationIntegrationStore": "Tipurile de fișiere sunt înregistrate de pachetul Microsoft Store; modificați valorile implicite în Windows Settings > Aplicații implicite."
+            "fileAssociationIntegrationStore": "Tipurile de fișiere sunt înregistrate de pachetul Microsoft Store; modificați valorile implicite în Setări > Aplicații > Aplicații implicite."
         },
         "devtools": {
             "title": "AeroTools",
