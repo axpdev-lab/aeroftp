@@ -1042,6 +1042,7 @@ mod speech {
 }
 #[cfg(windows)]
 mod cloud_filter_badge;
+pub mod cloud_filter_policy;
 mod image_edit;
 pub mod server_health;
 pub mod settings;
@@ -21926,10 +21927,20 @@ async fn save_cloud_config_cmd(
     config: CloudConfig,
     read_as: CloudConfig,
 ) -> Result<CloudConfig, String> {
+    let old_local_folder = read_as.local_folder.clone();
     let saved =
         tokio::task::spawn_blocking(move || save_cloud_config_cmd_blocking(config, read_as))
             .await
             .unwrap_or_else(|err| Err(format!("save_cloud_config_cmd task failed: {err}")))?;
+    // A root change while enabled moves the Cloud Filter sync root (tracker
+    // #237): the old root is deregistered only if verified as ours; the new
+    // one is registered by the next start_background_sync.
+    if saved.enabled && saved.local_folder != old_local_folder {
+        #[cfg(windows)]
+        let _ = cloud_filter_badge::unregister_if_owned(&old_local_folder);
+        #[cfg(not(windows))]
+        let _ = &old_local_folder;
+    }
     tray_badge::set_tray_cloud_actions_enabled(&app, saved.enabled);
     Ok(saved)
 }
@@ -22835,8 +22846,31 @@ async fn resume_aerocloud(
 /// defaults. Re-enabling requires going through the setup wizard again.
 #[tauri::command]
 async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    let previous = cloud_config::load_cloud_config();
     if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
         let _ = stop_background_sync(app.clone()).await;
+    }
+
+    // Deregister the Cloud Filter roots this install registered (tracker
+    // #237): a root outlives its process, and Disable must not leave an
+    // orphan behind. Only roots verified as ours are removed.
+    #[cfg(windows)]
+    {
+        let _ = sync_badge::stop_badge_server().await;
+        let extra = vec![previous.local_folder.clone()];
+        let heal = cloud_filter_badge::heal_orphan_roots(&extra, &[], &[]);
+        // On heal error the sidecar may not have been written: resetting the
+        // config now could lose the last persisted reference to a root whose
+        // deregistration failed, making a retry impossible. Refuse to disable.
+        if !cloud_filter_policy::disable_may_reset_after_heal(&heal) {
+            let e = heal.unwrap_err();
+            warn!("Cloud Filter heal on Disable failed: {}", e);
+            return Err(format!(
+                "Cloud Filter cleanup failed, AeroCloud not disabled: {}",
+                e
+            ));
+        }
     }
 
     // Explicit reset to defaults: may overwrite even an unreadable file.
@@ -29229,6 +29263,12 @@ pub fn run() {
             // (e.g. the MEGAcmd warmup notice in the provider layer) can emit
             // frontend events without threading a handle through every call.
             crate::app_events::register_app_handle(app.handle().clone());
+
+            // Heal Cloud Filter sync roots owned by AeroFTP (tracker #237): in
+            // the Store package no root is registered, but a root left behind by
+            // an unpackaged 4.2.x install must be removed. Foreign roots are
+            // never touched. Off the startup critical path.
+            tauri::async_runtime::spawn(sync_badge::heal_cloud_roots_on_startup());
 
             // Remove staging leftovers of a crash or a killed transfer from
             // the on-disk scratch folder: since #1199 the crypt and compress
