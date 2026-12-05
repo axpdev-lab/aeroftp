@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
+
+import { invoke } from '@tauri-apps/api/core';
+
+/**
+ * Quit the whole application through the `quit_app` backend command, which
+ * runs the shared exit path (Cloud Filter cleanup, mount and vault unmount,
+ * `app.exit(0)`) on the main thread. The custom titlebar's File > Quit uses
+ * this; the window close button keeps `getCurrentWindow().close()` so
+ * close-to-tray still applies to it.
+ */
+export async function quitApp(): Promise<void> {
+  await invoke('quit_app');
+}
+
+/**
+ * Whether a key event is the Quit shortcut the app binds itself. macOS keeps
+ * an app-global menu, so Cmd+Q arrives natively there and the app must not
+ * bind it again; everywhere else (Windows included, where the native menu
+ * bar is hidden by default and its accelerator table is not translated) the
+ * app binds Ctrl+Q itself. A double fire is harmless: `exit_app` returns
+ * early once `EXITING` is set.
+ *
+ * Text fields keep the keystroke: Ctrl+Q inside an input is not a quit.
+ */
+export function isQuitShortcut(
+  e: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'target'>,
+  platform: string = navigator.platform,
+): boolean {
+  if (e.altKey || !(e.ctrlKey || e.metaKey)) return false;
+  if (e.key.toLowerCase() !== 'q') return false;
+  const target = e.target as HTMLElement | null;
+  if (
+    target &&
+    (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+  ) {
+    return false;
+  }
+  return !/mac/i.test(platform);
+}

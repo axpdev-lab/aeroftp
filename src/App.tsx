@@ -28,6 +28,7 @@ import * as React from 'react';
 import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, type Dispatch, type SetStateAction } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { quitApp, isQuitShortcut } from './utils/quitApp';
 import { useTauriListener, guardedUnlisten } from './hooks/useTauriListener';
 import { useSelectionFolderSizes } from './hooks/useSelectionFolderSizes';
 import type { BackendSwapDetail } from './hooks/useOAuth2';
@@ -3077,6 +3078,22 @@ const App: React.FC = () => {
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [cancelActiveConnect]);
+
+  // Quit shortcut everywhere except macOS (whose app-global menu delivers
+  // Cmd+Q natively). On Windows the native menu bar is hidden by default, so
+  // its accelerator never fires; the EXITING guard in exit_app makes a double
+  // fire harmless. File > Quit and the native menu/tray Quit go through the
+  // same backend command.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isQuitShortcut(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      quitApp().catch((err) => console.error('quit_app failed', err));
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, []);
 
   // Issue #215: cross-component toast bus. Any component can dispatch a
   // `CustomEvent('aeroftp-toast', { detail: {...} })` to surface a toast
@@ -20231,7 +20248,7 @@ const App: React.FC = () => {
           onToggleActivityLog={() => setShowActivityLog(v => !v)}
           onToggleDebugPanel={() => setShowDebugPanel(v => !v)}
           onShowAeroSync={openAeroSync}
-          onQuit={async () => { try { await getCurrentWindow().close(); } catch { /* noop */ } }}
+          onQuit={() => { quitApp().catch((err) => console.error('quit_app failed', err)); }}
           onCheckForUpdates={() => checkForUpdate(true)}
           hasActivity={hasActivity || hasQueueActivity}
           cardLayout={cardLayout}

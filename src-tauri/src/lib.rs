@@ -17259,6 +17259,17 @@ fn set_close_to_tray(enabled: bool) {
     CLOSE_TO_TRAY.store(enabled, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Quit the whole application from the frontend (custom titlebar File > Quit,
+/// and the Ctrl+Q shortcut on platforms whose menu accelerators are dropped).
+/// `exit_app` blocks on the async runtime, so it must not run inside an async
+/// command: dispatch it onto the main thread, like the menu handler does.
+#[tauri::command]
+async fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
+    let handle = app.clone();
+    app.run_on_main_thread(move || exit_app(&handle))
+        .map_err(|e| e.to_string())
+}
+
 /// Timestamp when splash screen was created: used to enforce minimum display time.
 static SPLASH_CREATED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
@@ -30268,6 +30279,7 @@ pub fn run() {
             transfer_queue_scan::transfer_queue_scan_remote_tree,
             app_ready,
             set_close_to_tray,
+            quit_app,
             is_autostart_launch,
             portable_info,
             copy_to_clipboard,
