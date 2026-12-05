@@ -7768,10 +7768,21 @@ mod tests {
         for entrypoint in ["active", "gui"] {
             let deleted = match entrypoint {
                 "active" => partitions::delete_active_credential_dual(&store, &key),
-                _ => tauri::async_runtime::block_on(crate::delete_credential_for_active_account(
-                    CredentialStore::from_cache().expect("cached vault"),
-                    key.clone(),
-                )),
+                _ => {
+                    // The gui entry point passes the account it just checked,
+                    // read the way the real command reads it; a lookup that
+                    // fails fails the delete, never a vault-only one.
+                    match partitions::active_user_id_for_write() {
+                        Ok(gui_user) => tauri::async_runtime::block_on(
+                            crate::delete_credential_for_active_account(
+                                CredentialStore::from_cache().expect("cached vault"),
+                                key.clone(),
+                                gui_user,
+                            ),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
             };
             let vault = store.get(&key).is_ok();
             let recorded = DELETED_CHAINS
@@ -7857,10 +7868,21 @@ mod tests {
         let key = "jottacloud_refresh_corrupt";
         let delete = |entrypoint: &str| match entrypoint {
             "active" => partitions::delete_active_credential_dual(&store, key),
-            _ => tauri::async_runtime::block_on(crate::delete_credential_for_active_account(
-                CredentialStore::from_cache().expect("cached vault"),
-                key.to_string(),
-            )),
+            _ => {
+                // The gui entry point passes the account it just checked,
+                // read the way the real command reads it; a lookup that fails
+                // fails the delete, never a vault-only one.
+                match partitions::active_user_id_for_write() {
+                    Ok(gui_user) => {
+                        tauri::async_runtime::block_on(crate::delete_credential_for_active_account(
+                            CredentialStore::from_cache().expect("cached vault"),
+                            key.to_string(),
+                            gui_user,
+                        ))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
         };
         let mut wrong = Vec::new();
         for case in ["not an id", "no active account", "not a database"] {

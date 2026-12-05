@@ -199,7 +199,9 @@ These are verified compliance checks, not formal certifications.
 
 Report via [GitHub Security Advisories](https://github.com/axpdev-lab/aeroftp/security/advisories/new) or by email to the security contact **dev@aeroftp.app**. We respond within 48 hours.
 
-For the full disclosure policy, bug bounty scope, and Security Hall of Fame, see [Vulnerability Disclosure](https://docs.aeroftp.app/security/reporting).
+AeroFTP is a free, open-source community project with no funding and pays no monetary rewards. Valid reports are credited on the published advisory and in the Security Hall of Fame.
+
+For the full disclosure policy, scope, and Security Hall of Fame, see [Vulnerability Disclosure](https://docs.aeroftp.app/security/reporting).
 
 ---
 
