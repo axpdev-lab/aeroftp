@@ -361,6 +361,112 @@ pub(crate) fn get_config_path() -> PathBuf {
         .join("cloud_config.json")
 }
 
+/// Path of the sidecar listing the Windows Cloud Filter sync roots this
+/// install registered (tracker #237 heal).
+fn sync_roots_path() -> PathBuf {
+    get_config_path().with_file_name("cloud_sync_roots.json")
+}
+
+/// One persisted sync-root candidate: the path plus the volume GUID path
+/// (`\\?\Volume{...}\`) of the volume the root was registered on, when known.
+/// The GUID is independent of the drive letter, so a letter reused by another
+/// volume is detected as a different volume. Old sidecars hold plain path
+/// strings: those read back with `volume_guid: None` (volume unknown).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRootEntry {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_guid: Option<String>,
+}
+
+/// Sidecar read compatibility: the new object form, or a legacy plain path.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SyncRootEntryCompat {
+    Full(SyncRootEntry),
+    Legacy(PathBuf),
+}
+
+impl From<SyncRootEntryCompat> for SyncRootEntry {
+    fn from(compat: SyncRootEntryCompat) -> Self {
+        match compat {
+            SyncRootEntryCompat::Full(entry) => entry,
+            SyncRootEntryCompat::Legacy(path) => SyncRootEntry {
+                path,
+                volume_guid: None,
+            },
+        }
+    }
+}
+
+/// Strict read for the write path: only NotFound means an empty list; any
+/// other read error or an unparseable file must not be clobbered.
+fn read_sync_roots_strict(path: &Path) -> Result<Vec<SyncRootEntry>, String> {
+    match fs::read_to_string(path) {
+        Ok(content) => serde_json::from_str::<Vec<SyncRootEntryCompat>>(&content)
+            .map(|entries| entries.into_iter().map(SyncRootEntry::from).collect())
+            .map_err(|e| format!("parse {}: {}", path.display(), e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("read {}: {}", path.display(), e)),
+    }
+}
+
+fn write_sync_roots_at(path: &Path, roots: &[SyncRootEntry]) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(roots).map_err(|e| e.to_string())?;
+    crate::sync::atomic_write(path, json.as_bytes())
+}
+
+/// Merge the sidecar content after a heal: the roots that failed (retry
+/// later) plus the roots the caller wants to keep (e.g. the live root),
+/// deduplicated by the full entry (path + volume).
+pub fn merge_sidecar_roots(failed: &[SyncRootEntry], keep: &[SyncRootEntry]) -> Vec<SyncRootEntry> {
+    let mut out: Vec<SyncRootEntry> = Vec::new();
+    for entry in failed.iter().chain(keep.iter()) {
+        if !out.contains(entry) {
+            out.push(entry.clone());
+        }
+    }
+    out
+}
+
+/// Strict read of the sidecar (only NotFound is an empty list). The caller
+/// must hold the Cloud Filter ops lock, so the read and the later rewrite
+/// stay in one serialized boundary.
+pub(crate) fn read_registered_sync_roots_locked() -> Result<Vec<SyncRootEntry>, String> {
+    read_sync_roots_strict(&sync_roots_path())
+}
+
+/// Record a candidate root before it is registered with the Cloud Filter API,
+/// together with the volume GUID of the volume it sits on when resolvable.
+/// The caller must hold the Cloud Filter ops lock: load/merge/write runs in
+/// the same serialized boundary as the API mutation, so a startup heal cannot
+/// overwrite a just-persisted candidate. A re-registration of the same path
+/// on a different volume is kept as a separate record; the previous record is
+/// never overwritten. Only NotFound is an empty list; any other read error
+/// aborts without writing.
+pub(crate) fn note_registered_sync_root_locked(
+    path: &Path,
+    volume_guid: Option<String>,
+) -> Result<(), String> {
+    let sidecar = sync_roots_path();
+    let mut roots = read_sync_roots_strict(&sidecar)?;
+    let entry = SyncRootEntry {
+        path: path.to_path_buf(),
+        volume_guid,
+    };
+    if !roots.contains(&entry) {
+        roots.push(entry);
+        write_sync_roots_at(&sidecar, &roots)?;
+    }
+    Ok(())
+}
+
+/// Overwrite the persisted roots atomically (heal results). The caller must
+/// hold the Cloud Filter ops lock.
+pub(crate) fn save_registered_sync_roots_locked(roots: &[SyncRootEntry]) -> Result<(), String> {
+    write_sync_roots_at(&sync_roots_path(), roots)
+}
+
 /// Load cloud configuration from disk
 pub fn load_cloud_config() -> CloudConfig {
     load_cloud_config_unlocked()
@@ -713,6 +819,106 @@ pub fn validate_config(config: &CloudConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sync-root sidecar round-trips and reads back empty on NotFound
+    /// (tracker #237 heal persistence).
+    #[test]
+    fn sync_roots_sidecar_round_trips_and_defaults_to_empty() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("cloud_sync_roots.json");
+        assert!(read_sync_roots_strict(&path).unwrap().is_empty());
+        let a = SyncRootEntry {
+            path: PathBuf::from("C:\\AeroCloud"),
+            volume_guid: Some("\\\\?\\Volume{aaaaaaaa-0000-0000-0000-000000000000}\\".to_string()),
+        };
+        let b = SyncRootEntry {
+            path: PathBuf::from("D:\\Other"),
+            volume_guid: None,
+        };
+        write_sync_roots_at(&path, std::slice::from_ref(&a)).unwrap();
+        write_sync_roots_at(&path, &[a.clone(), b.clone()]).unwrap();
+        assert_eq!(read_sync_roots_strict(&path).unwrap(), vec![a, b]);
+    }
+
+    /// A legacy sidecar holding plain path strings reads back with an unknown
+    /// volume, so those entries are never dropped on absence alone.
+    #[test]
+    fn sync_roots_sidecar_reads_legacy_plain_paths_as_unknown_volume() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("cloud_sync_roots.json");
+        std::fs::write(&path, r#"["C:\\AeroCloud","D:\\Other"]"#).unwrap();
+        assert_eq!(
+            read_sync_roots_strict(&path).unwrap(),
+            vec![
+                SyncRootEntry {
+                    path: PathBuf::from("C:\\AeroCloud"),
+                    volume_guid: None,
+                },
+                SyncRootEntry {
+                    path: PathBuf::from("D:\\Other"),
+                    volume_guid: None,
+                },
+            ]
+        );
+    }
+
+    /// After a heal the sidecar keeps the failed roots (retry) and the live
+    /// root, deduplicated; a root whose verify/read failed is never dropped.
+    #[test]
+    fn merge_sidecar_keeps_failed_and_active_roots() {
+        let failed = vec![SyncRootEntry {
+            path: PathBuf::from("C:\\Failed"),
+            volume_guid: None,
+        }];
+        let keep = vec![
+            SyncRootEntry {
+                path: PathBuf::from("C:\\Live"),
+                volume_guid: None,
+            },
+            SyncRootEntry {
+                path: PathBuf::from("C:\\Failed"),
+                volume_guid: None,
+            },
+        ];
+        assert_eq!(
+            merge_sidecar_roots(&failed, &keep),
+            vec![
+                SyncRootEntry {
+                    path: PathBuf::from("C:\\Failed"),
+                    volume_guid: None,
+                },
+                SyncRootEntry {
+                    path: PathBuf::from("C:\\Live"),
+                    volume_guid: None,
+                },
+            ]
+        );
+        assert!(merge_sidecar_roots(&[], &[]).is_empty());
+    }
+
+    /// Two records of the same path on different volumes (a re-registration on
+    /// another volume must not overwrite the previous record) plus the live
+    /// root carrying its own current GUID all survive a heal merge.
+    #[test]
+    fn merge_sidecar_keeps_same_path_records_on_different_volumes() {
+        let vol_a = "\\\\?\\Volume{aaaaaaaa-0000-0000-0000-000000000000}\\";
+        let vol_b = "\\\\?\\Volume{bbbbbbbb-0000-0000-0000-000000000000}\\";
+        let vol_c = "\\\\?\\Volume{cccccccc-0000-0000-0000-000000000000}\\";
+        let on_a = SyncRootEntry {
+            path: PathBuf::from("E:\\Cloud"),
+            volume_guid: Some(vol_a.to_string()),
+        };
+        let on_b = SyncRootEntry {
+            path: PathBuf::from("E:\\Cloud"),
+            volume_guid: Some(vol_b.to_string()),
+        };
+        let live = SyncRootEntry {
+            path: PathBuf::from("C:\\Live"),
+            volume_guid: Some(vol_c.to_string()),
+        };
+        let out = merge_sidecar_roots(&[on_a.clone(), on_b.clone()], std::slice::from_ref(&live));
+        assert_eq!(out, vec![on_a, on_b, live]);
+    }
 
     /// A `cloud_config.json` that exists but does not parse is an error on
     /// the write path: the mutator reports it and the file bytes stay
