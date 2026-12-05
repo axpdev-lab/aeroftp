@@ -3936,9 +3936,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                                                                                             : await isAutostartEnabled().catch(() => null);
                                                                                         if (enabled !== null) {
                                                                                             autostartAtOpen.current = enabled;
-                                                                                            if (msix && known) setAutostartHintKey(startupTaskHintKey(info!.state));
                                                                                             if (autostartEditRevision.current === revision) {
                                                                                                 autostartEditRevision.current++;
+                                                                                                // Publish the hint together with the state, only under the
+                                                                                                // revision guard: a stale read must not overwrite the hint of
+                                                                                                // a newer checkbox edit.
+                                                                                                if (msix && known) setAutostartHintKey(startupTaskHintKey(info!.state));
                                                                                                 setSettings(prev => ({ ...prev, launchOnStartup: enabled }));
                                                                                             }
                                                                                         }
