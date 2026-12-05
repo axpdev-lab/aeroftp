@@ -23,6 +23,22 @@ const isTextEditingTarget = (element: HTMLElement | null): boolean => {
     return !!element.closest('.monaco-editor, .xterm, [role="textbox"], [contenteditable="true"], [data-keyboard-island]');
 };
 
+// An ordinary text field, not a field inside an embedded terminal, editor or
+// keyboard island: those own their Ctrl keys (Ctrl+L clears the terminal
+// screen).
+const isPlainTextField = (element: HTMLElement | null): boolean => {
+    if (!element) return false;
+    const tag = element.tagName;
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return false;
+    return !element.closest('.monaco-editor, .xterm, [role="textbox"], [contenteditable="true"], [data-keyboard-island]');
+};
+
+// Combos that still run from an ordinary text field even though the field
+// would otherwise swallow them: Ctrl+L opens Connect to URL from a Quick
+// Connect input or the dialog's own URL field. Every other Ctrl-combo stays
+// field-local, and embedded terminals/editors keep all of their keys.
+const TEXT_FIELD_ALLOWED_COMBOS = ['Ctrl+L'];
+
 export const useKeyboardShortcuts = (config: ShortcutConfig, deps: React.DependencyList = []) => {
     const configRef = useRef(config);
 
@@ -37,7 +53,21 @@ export const useKeyboardShortcuts = (config: ShortcutConfig, deps: React.Depende
             if (isTextEditingTarget(target) || isTextEditingTarget(active)) {
                 // Allow F-keys and Escape even in inputs
                 if (!event.key.startsWith('F') && event.key !== 'Escape') {
-                    return;
+                    // Ctrl+L still runs from ordinary text fields (Quick
+                    // Connect, the dialog's URL field); terminals and editor
+                    // islands keep their Ctrl keys, and every other combo
+                    // stays field-local as before.
+                    const key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
+                    const combo = [
+                        ...(event.ctrlKey || event.metaKey ? ['Ctrl'] : []),
+                        ...(event.altKey ? ['Alt'] : []),
+                        ...(event.shiftKey ? ['Shift'] : []),
+                        key,
+                    ].join('+');
+                    const fromPlainField = isPlainTextField(target) || isPlainTextField(active);
+                    if (!fromPlainField || !TEXT_FIELD_ALLOWED_COMBOS.includes(combo)) {
+                        return;
+                    }
                 }
             }
 

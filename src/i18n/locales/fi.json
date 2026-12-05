@@ -400,6 +400,16 @@
                 "copyKept": "Aloituskansiolla {path} ei ole vastinetta {mode}-tilassa, ja se säilytettiin sellaisenaan."
             }
         },
+        "connectUrl": {
+            "title": "Yhdistä URL-osoitteeseen",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Kirjautumisskeemat avaavat vastaavan tallennetun profiilin",
+            "password": "Salasana (valinnainen, tallennetaan holviin)",
+            "inlinePasswordWarning": "Tämä URL sisältää salasanan selkokielisenä. Käytä salasanakenttää tai tallennettua profiilia, jotta salaisuus ei päädy URL-osoitteeseen.",
+            "saveToServers": "Tallenna Omiin palvelimiin",
+            "profileName": "Profiilin nimi",
+            "saveSignInHint": "Kirjautumisskeemat avaavat olemassa olevan tallennetun profiilin"
+        },
         "browser": {
             "remote": "Etä",
             "local": "Paikallinen",
@@ -703,7 +713,6 @@
             "restoredQueueDescription": "{count} siirto(a) palautettiin. Jatka yhdistää tarvittaessa tallennettuun palvelimeen ja suorittaa ne sitten uudelleen. Hylkää poistaa ne.",
             "resumeRestoredAll": "Jatka kaikkia",
             "discardRestored": "Hylkää",
-            "resumeConnectConfirm": "Yhdistetäänkö palvelimeen \"{name}\" ja jatketaan {count} siirtoa?",
             "connectAndResume": "Yhdistä ja jatka",
             "resumeNeedsConnection": "Yhdistä ensin palvelimeen ja jatka sitten tätä siirtoa.",
             "resumeNoProfile": "Tällä siirrolla ei ole tallennettua palvelinprofiilia. Yhdistä manuaalisesti ja jatka sitten.",
@@ -771,7 +780,9 @@
             "failedCount": "Epäonnistui: {count}",
             "queuedForAnotherServer": "Ei käynnistetty: tämä siirto oli jonossa toiselle palvelimelle tai tilille. Vaihda takaisin sen välilehteen ja yritä uudelleen.",
             "queuedOverlayChanged": "Ei käynnistynyt: salattu overlay, jonka alla tämä siirto jonotettiin, on lukittu tai ei enää kata tätä kansiota. Avaa se kyseisellä palvelimella ja yritä uudelleen.",
-            "pasteFromAnotherServer": "Ei liimattu: nämä tiedostot leikattiin tai kopioitiin palvelimella, tilillä tai salatulla kerroksella, joka ei ole nyt aktiivinen. Vaihda takaisin sen välilehteen ja liimaa uudelleen."
+            "pasteFromAnotherServer": "Ei liimattu: nämä tiedostot leikattiin tai kopioitiin palvelimella, tilillä tai salatulla kerroksella, joka ei ole nyt aktiivinen. Vaihda takaisin sen välilehteen ja liimaa uudelleen.",
+            "resumeConnectConfirm_one": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
+            "resumeConnectConfirm_many": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?"
         },
         "settings": {
             "title": "Asetukset",
@@ -2144,7 +2155,9 @@
             "compress_details_grew": "{input} → {output} (kasvoi {percent}%)",
             "extract_details": "{input} → {output} (purettu)",
             "download_details": "({size}, {seconds} s)",
-            "transfer_details": "({size} ajassa {time})"
+            "transfer_details": "({size} ajassa {time})",
+            "download_error_reason": "Tiedoston {filename} lataus epäonnistui: {reason}",
+            "upload_error_reason": "Tiedoston {filename} lähetys epäonnistui: {reason}"
         },
         "protocol": {
             "selectProtocol": "Valitse protokolla...",
@@ -4618,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Yhdistä URL-osoitteeseen...",
             "file": "Tiedosto",
             "edit": "Muokkaa",
             "view": "Näytä",

@@ -12,6 +12,7 @@ import { Checkbox } from './ui/Checkbox';
 import {
     Server,
     Cloud,
+    Globe,
     Lock,
     ShieldCheck,
     ShieldAlert,
@@ -47,15 +48,6 @@ const SourceForgeLogo: React.FC<{ size?: number; className?: string }> = ({ size
         <path fill="#ff6600" d="M46.2 94.8c-.4 0-.9-.2-1.2-.5L.5 49.8c-.6-.6-.6-1.7 0-2.4l47-47C47.8.2 48.2 0 48.6 0h13.5c.8 0 1.3.5 1.5 1s.2 1.2-.4 1.8L19.1 47c-.9.9-.9 2.3 0 3.2l34.9 35c.6.6.6 1.7 0 2.4l-6.7 6.8c-.3.2-.7.4-1.1.4z" />
         <path fill="#ff6600" d="M55.1 102.6c-.8 0-1.3-.5-1.5-1s-.2-1.2.4-1.8L98.2 55.6c.4-.4.7-1 .7-1.6s-.2-1.2-.7-1.6l-35-35c-.6-.6-.6-1.7 0-2.4L70 8.2c.3-.3.7-.5 1.2-.5s.8.3 1.1.6l44.4 44.5c.3.3.5.7.5 1.2s-.2.9-.5 1.2l-47 47c-.3.3-.7.5-1.2.5H55.1z" />
         <path fill="#ff6600" d="M67 54.2c0-5-1.8-7.4-2.8-8.2-.2-.2-.5 0-.4.2.2 2.9-3.4 3.6-3.4 8v.1c0 2.7 2 4.9 4.6 4.9s4.6-2.2 4.6-4.9v-.1c0-1.3-.5-2.5-1-3.4-.1-.2-.4-.1-.3.1.8 3.8-1.3 6.2-1.3 3.3z" />
-    </svg>
-);
-
-const AwsS3Logo: React.FC<{ size?: number; className?: string }> = ({ size = 16, className = '' }) => (
-    <svg width={size} height={size} viewBox="0 0 24 24" className={className}>
-        <path fill="#e25444" d="M12 2L3 7v10l9 5 9-5V7l-9-5z" />
-        <path fill="#7b1d13" d="M12 2v20l9-5V7l-9-5z" />
-        <path fill="#58150d" d="M12 22l-9-5V7l9 5v10z" />
-        <path fill="#ffffff" d="M12 12L3 7l9-5 9 5-9 5z" />
     </svg>
 );
 
@@ -149,7 +141,7 @@ const getProtocols = (t: (key: string, params?: Record<string, string>) => strin
     {
         type: 'webdav',
         name: 'WebDAV',
-        icon: <Cloud size={16} />,
+        icon: <Globe size={16} />,
         description: t('protocol.webdavDesc'),
         badge: 'TLS',
         color: 'text-orange-500',
@@ -158,7 +150,7 @@ const getProtocols = (t: (key: string, params?: Record<string, string>) => strin
     {
         type: 's3',
         name: 'S3',
-        icon: <AwsS3Logo size={18} />,
+        icon: <Bucket size={18} />,
         description: t('protocol.s3Desc'),
         badge: 'HMAC',
         color: 'text-amber-600',
@@ -262,7 +254,7 @@ const getProtocols = (t: (key: string, params?: Record<string, string>) => strin
         name: 'Proton Drive',
         icon: <ProtonDriveLogo size={18} />,
         description: t('protocol.protonDesc'),
-        badge: 'API / CLI',
+        badge: 'E2E 256-bit',
         color: 'text-slate-500',
         isCloudStorage: true,
         tooltip: t('protocol.protonTooltip'),
@@ -466,8 +458,8 @@ const PROTOCOLS_FALLBACK: ProtocolFallbackInfo[] = withConnectionDefaults<Omit<P
     { type: 'ftp', name: 'FTP', icon: <Server size={16} />, badge: 'TLS', color: 'text-blue-500' },
     { type: 'sftp', name: 'SFTP', icon: <Lock size={16} />, badge: 'SSH', color: 'text-emerald-500' },
     { type: 'scp', name: 'SCP', icon: <Lock size={16} />, badge: 'SSH', color: 'text-emerald-500' },
-    { type: 'webdav', name: 'WebDAV', icon: <Cloud size={16} />, badge: 'TLS', color: 'text-orange-500' },
-    { type: 's3', name: 'S3', icon: <AwsS3Logo size={18} />, badge: 'HMAC', color: 'text-amber-600' },
+    { type: 'webdav', name: 'WebDAV', icon: <Globe size={16} />, badge: 'TLS', color: 'text-orange-500' },
+    { type: 's3', name: 'S3', icon: <Bucket size={18} />, badge: 'HMAC', color: 'text-amber-600' },
     { type: 'azure', name: 'Azure Blob', icon: <AzureLogo size={18} />, badge: 'HMAC', color: 'text-blue-500', isCloudStorage: true },
     { type: 'sftp' as const, name: 'SourceForge', icon: <SourceForgeLogo size={18} />, badge: 'SFTP', color: 'text-orange-500', providerId: 'sourceforge' },
     { type: 'aerocloud', name: 'AeroCloud', icon: <Cloud size={18} />, badge: 'Sync', color: 'text-sky-500', isCloudStorage: true },
@@ -476,7 +468,7 @@ const PROTOCOLS_FALLBACK: ProtocolFallbackInfo[] = withConnectionDefaults<Omit<P
     { type: 'onedrive', name: 'OneDrive', icon: <OneDriveLogo size={18} />, badge: 'OAuth', isOAuth: true, isCloudStorage: true },
     { type: 'dropbox', name: 'Dropbox', icon: <DropboxLogo size={18} />, badge: 'OAuth', isOAuth: true, isCloudStorage: true },
     { type: 'mega', name: 'MEGA', icon: <MegaLogo size={18} />, badge: 'E2E 128-bit', color: 'text-red-600', isCloudStorage: true },
-    { type: 'proton', name: 'Proton Drive', icon: <ProtonDriveLogo size={18} />, badge: 'API / CLI', color: 'text-slate-500', isCloudStorage: true },
+    { type: 'proton', name: 'Proton Drive', icon: <ProtonDriveLogo size={18} />, badge: 'E2E 256-bit', color: 'text-slate-500', isCloudStorage: true },
     { type: 'box', name: 'Box', icon: <BoxLogo size={18} />, badge: 'OAuth', isOAuth: true, isCloudStorage: true },
     { type: 'zohoworkdrive', name: 'Zoho WorkDrive', icon: <ZohoWorkDriveLogo size={18} />, badge: 'OAuth', isOAuth: true, isCloudStorage: true },
     { type: 'filen', name: 'Filen', icon: <FilenLogo size={18} />, badge: 'E2E 256-bit', color: 'text-emerald-600', isCloudStorage: true },
@@ -974,6 +966,26 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
             && (hasPresetEndpoint || hasUserEndpointField);
         // Preset endpoints are disabled in Advanced until unlocked
         const endpointDisabled = hasPresetEndpoint && !presetUnlocked['endpoint'];
+        // The Edit + Unlock gate guards only a preset endpoint managed under
+        // Advanced: on presets whose endpoint the user types in the main form
+        // (`endpointInAdvanced` false) Path-Style URLs stays editable without
+        // the unlock.
+        const advancedLocked = endpointInAdvanced && endpointDisabled && !s3AdvancedUnlocked;
+
+        // Path-Style URLs belongs inside the Advanced menu on every preset,
+        // not just the fixed-endpoint ones: on presets whose endpoint the user
+        // must type per account/branch (Neon, Backblaze B2 S3-compat, Oracle,
+        // Storj, MinIO, and the generic S3 tile) the checkbox used to sit bare
+        // in the main form, with no Advanced menu at all. The endpoint itself
+        // stays in the main form there: it is required, and a required field
+        // hidden under Advanced reads as a form with nothing left to fill.
+        const pathStyleOutsideAdvanced = (showEndpoint || hasAccountIdTemplate) && !endpointInAdvanced;
+        const hasS3AdvancedSection = endpointInAdvanced || pathStyleOutsideAdvanced;
+        // Region and endpoint share one row only when the endpoint is managed
+        // under Advanced; when both are main-form fields they stack full width
+        // so a long region label (Neon: "EU Central 1 (Frankfurt)") is not
+        // truncated by a half-width select.
+        const regionEndpointSideBySide = showEndpoint && !endpointInAdvanced;
 
         // Endpoint placeholder: use template pattern when available
         const endpointPlaceholder = (endpointField?.placeholder && presetText(endpointField.placeholder))
@@ -1247,7 +1259,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
 
                 {/* Region field */}
                 {regionField && (
-                    <div className={showEndpoint ? "grid grid-cols-2 gap-3" : ""}>
+                    <div className={regionEndpointSideBySide ? "space-y-3" : (showEndpoint ? "grid grid-cols-2 gap-3" : "")}>
                         <div>
                             <label className="block text-sm font-medium mb-1.5">
                                 {regionField.label || t('protocol.region')}
@@ -1350,16 +1362,6 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                     </div>
                 )}
 
-                {/* Path style: only visible when endpoint is NOT preset */}
-                {(showEndpoint || hasAccountIdTemplate) && !endpointInAdvanced && (
-                    <Checkbox
-                        checked={options.pathStyle ?? providerConfig?.defaults?.pathStyle ?? false}
-                        onChange={(v) => onChange({ ...options, pathStyle: v })}
-                        disabled={disabled}
-                        label={<span className="text-sm">{t('protocol.pathStyle')}</span>}
-                    />
-                )}
-
                 {/* Cleartext endpoint consent. Shown only when the endpoint actually
                     needs it (plain HTTP, not on this machine), and NOT tucked into
                     Advanced even when the endpoint field is: a connection refused for
@@ -1373,8 +1375,11 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                     />
                 )}
 
-                {/* Advanced Options: endpoint + pathStyle for preset S3 providers */}
-                {endpointInAdvanced && (
+                {/* Advanced Options: unlock-gated endpoint for fixed-endpoint
+                    presets, plus Path-Style URLs for every preset that shows an
+                    endpoint row (it used to sit bare in the main form on the
+                    presets whose endpoint the user must type). */}
+                {hasS3AdvancedSection && (
                     <div className="pt-1">
                         <button
                             type="button"
@@ -1387,6 +1392,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                         </button>
                         {showS3Advanced && (
                             <div className="mt-2 space-y-2">
+                                {endpointInAdvanced && (
                                 <div>
                                     <label className="block text-xs font-medium mb-1 text-gray-500">
                                         {endpointField?.label || t('protocol.s3Endpoint')}
@@ -1395,21 +1401,22 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                         type="text"
                                         value={options.endpoint || providerConfig?.defaults?.endpoint || ''}
                                         onChange={(e) => onChange({ ...options, endpoint: e.target.value })}
-                                        disabled={disabled || (endpointDisabled && !s3AdvancedUnlocked)}
-                                        className={`w-full px-3 py-2 border rounded-lg text-sm ${(endpointDisabled && !s3AdvancedUnlocked) ? 'bg-gray-100 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-400 dark:text-gray-500 cursor-not-allowed' : 'bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600'}`}
+                                        disabled={disabled || advancedLocked}
+                                        className={`w-full px-3 py-2 border rounded-lg text-sm ${advancedLocked ? 'bg-gray-100 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-400 dark:text-gray-500 cursor-not-allowed' : 'bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600'}`}
                                         placeholder={endpointPlaceholder}
                                     />
                                     {!isEditing && endpointField?.helpText && (
                                         <p className="text-xs text-gray-500 mt-1">{presetText(endpointField.helpText)}</p>
                                     )}
                                 </div>
+                                )}
                                 <Checkbox
                                     checked={options.pathStyle ?? providerConfig?.defaults?.pathStyle ?? false}
                                     onChange={(v) => onChange({ ...options, pathStyle: v })}
-                                    disabled={disabled || (endpointDisabled && !s3AdvancedUnlocked)}
+                                    disabled={disabled || advancedLocked}
                                     label={<span className="text-sm">{t('protocol.pathStyle')}</span>}
                                 />
-                                {endpointDisabled && !s3AdvancedUnlocked && (
+                                {advancedLocked && (
                                     <button
                                         type="button"
                                         onClick={() => setShowS3AdvancedWarning(true)}

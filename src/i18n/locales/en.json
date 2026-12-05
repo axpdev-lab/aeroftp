@@ -103,6 +103,7 @@
             "disconnect_success": "Disconnected from server",
             "connect_cancelled": "Cancelled by user: listing stopped, disconnected from server",
             "download_error": "[Local] Download of {filename} failed",
+            "download_error_reason": "[Local] Download of {filename} failed: {reason}",
             "download_overwrite": "[Local] Overwriting: {filename}",
             "download_skipped": "[Local] Skipped (file exists): {filename}",
             "download_start": "[Local] Downloading {filename}...",
@@ -139,6 +140,7 @@
             "update_error": "Update check failed: {error}",
             "update_uptodate": "Up to date (v{version})",
             "upload_error": "[Remote] Upload of {filename} failed",
+            "upload_error_reason": "[Remote] Upload of {filename} failed: {reason}",
             "upload_overwrite": "[Remote] Overwriting: {filename}",
             "upload_skipped": "[Remote] Skipped (file exists): {filename}",
             "upload_start": "[Remote] Uploading {filename}...",
@@ -2072,6 +2074,16 @@
                 "copyKept": "The initial folder {path} has no equivalent in {mode} mode and was kept as it is."
             }
         },
+        "connectUrl": {
+            "title": "Connect to URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Sign-in schemes open the matching saved profile",
+            "password": "Password (optional, saved to the vault)",
+            "inlinePasswordWarning": "This URL carries a password inline. Prefer the Password field or a saved profile, so the secret stays out of the URL.",
+            "saveToServers": "Save to My Servers",
+            "profileName": "Profile name",
+            "saveSignInHint": "Sign-in schemes open an existing saved profile"
+        },
         "twoFactor": {
             "title": "Two-Factor Authentication Required",
             "description": "Enter the 6-digit code from your authenticator app to continue connecting.",
@@ -3024,6 +3036,7 @@
         },
         "menu": {
             "about": "About AeroFTP",
+            "connectToUrl": "Connect to URL...",
             "debugMode": "Debug Mode",
             "delete": "Delete",
             "dependencies": "Dependencies...",
@@ -5189,7 +5202,8 @@
             "restoredQueueDescription": "{count} transfer(s) were restored. Resume connects to the saved server if needed, then re-runs them. Discard drops them.",
             "resumeRestoredAll": "Resume all",
             "discardRestored": "Discard",
-            "resumeConnectConfirm": "Connect to \"{name}\" and resume {count} transfer(s)?",
+            "resumeConnectConfirm_one": "Connect to \"{name}\" and resume {count} transfer?",
+            "resumeConnectConfirm_many": "Connect to \"{name}\" and resume {count} transfers?",
             "connectAndResume": "Connect & Resume",
             "resumeNeedsConnection": "Connect to a server first, then resume this transfer.",
             "resumeNoProfile": "This transfer has no saved server profile. Connect manually, then resume.",

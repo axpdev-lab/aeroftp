@@ -400,6 +400,16 @@
                 "copyKept": "{path} başlangıç klasörünün {mode} modunda bir karşılığı yok ve olduğu gibi korundu."
             }
         },
+        "connectUrl": {
+            "title": "URL'ye bağlan",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Oturum açma şemaları eşleşen kayıtlı profili açar",
+            "password": "Şifre (isteğe bağlı, kasaya kaydedilir)",
+            "inlinePasswordWarning": "Bu URL şifreyi düz metin olarak içeriyor. Şifrenin URL'ye girmemesi için Şifre alanını veya kayıtlı bir profili kullan.",
+            "saveToServers": "Sunucularıma kaydet",
+            "profileName": "Profil adı",
+            "saveSignInHint": "Oturum açma şemaları mevcut kayıtlı profili açar"
+        },
         "browser": {
             "remote": "Uzak",
             "local": "Yerel",
@@ -703,7 +713,6 @@
             "restoredQueueDescription": "{count} aktarım geri yüklendi. Sürdür, gerekirse kayıtlı sunucuya bağlanır, ardından bunları yeniden çalıştırır. At, bunları kaldırır.",
             "resumeRestoredAll": "Tümünü devam ettir",
             "discardRestored": "İptal et",
-            "resumeConnectConfirm": "\"{name}\" sunucusuna bağlanıp {count} aktarımı sürdürelim mi?",
             "connectAndResume": "Bağlan ve Sürdür",
             "resumeNeedsConnection": "Önce bir sunucuya bağlanın, ardından bu aktarımı sürdürün.",
             "resumeNoProfile": "Bu aktarımın kayıtlı sunucu profili yok. Elle bağlanın, ardından sürdürün.",
@@ -771,7 +780,9 @@
             "failedCount": "Başarısız: {count}",
             "queuedForAnotherServer": "Başlatılmadı: bu aktarım başka bir sunucu veya hesap için kuyruğa alınmıştı. Sekmesine geri dönün, ardından yeniden deneyin.",
             "queuedOverlayChanged": "Başlatılmadı: bu aktarımın kuyruğa alındığı şifreli overlay kilitli veya artık bu klasörü kapsamıyor. Onu o sunucuda kilidini açın, ardından tekrar deneyin.",
-            "pasteFromAnotherServer": "Yapıştırılmadı: bu dosyalar şu anda etkin olmayan bir sunucuda, hesapta veya şifreli katmanda kesildi ya da kopyalandı. Sekmesine geri dönün, ardından yeniden yapıştırın."
+            "pasteFromAnotherServer": "Yapıştırılmadı: bu dosyalar şu anda etkin olmayan bir sunucuda, hesapta veya şifreli katmanda kesildi ya da kopyalandı. Sekmesine geri dönün, ardından yeniden yapıştırın.",
+            "resumeConnectConfirm_one": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
+            "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?"
         },
         "settings": {
             "title": "Ayarlar",
@@ -2144,7 +2155,9 @@
             "compress_details_grew": "{input} → {output} (%{percent} büyüdü)",
             "extract_details": "{input} → {output} (açıldı)",
             "download_details": "({size}, {seconds} sn'de)",
-            "transfer_details": "({time} içinde {size})"
+            "transfer_details": "({time} içinde {size})",
+            "download_error_reason": "{filename} indirilemedi: {reason}",
+            "upload_error_reason": "{filename} yüklenemedi: {reason}"
         },
         "protocol": {
             "selectProtocol": "Protokol seç...",
@@ -4618,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "URL'ye bağlan...",
             "file": "Dosya",
             "edit": "Düzenle",
             "view": "Görünüm",

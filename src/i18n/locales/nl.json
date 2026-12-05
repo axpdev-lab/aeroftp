@@ -400,6 +400,16 @@
                 "copyKept": "De beginmap {path} heeft geen equivalent in de {mode}-modus en is ongewijzigd behouden."
             }
         },
+        "connectUrl": {
+            "title": "Verbinden met URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Inlogschema's openen het bijbehorende opgeslagen profiel",
+            "password": "Wachtwoord (optioneel, opgeslagen in de kluis)",
+            "inlinePasswordWarning": "Deze URL bevat een inline wachtwoord. Gebruik het wachtwoordveld of een opgeslagen profiel, zodat het geheim buiten de URL blijft.",
+            "saveToServers": "Opslaan in Mijn servers",
+            "profileName": "Profielnaam",
+            "saveSignInHint": "Inlogschema's openen een bestaand opgeslagen profiel"
+        },
         "browser": {
             "remote": "Extern",
             "local": "Lokaal",
@@ -703,7 +713,6 @@
             "restoredQueueDescription": "{count} overdracht(en) zijn hersteld. Hervatten maakt indien nodig verbinding met de opgeslagen server en voert ze daarna opnieuw uit. Verwerpen verwijdert ze.",
             "resumeRestoredAll": "Alles hervatten",
             "discardRestored": "Verwerpen",
-            "resumeConnectConfirm": "Verbinden met \"{name}\" en {count} overdracht(en) hervatten?",
             "connectAndResume": "Verbinden en hervatten",
             "resumeNeedsConnection": "Maak eerst verbinding met een server en hervat daarna deze overdracht.",
             "resumeNoProfile": "Deze overdracht heeft geen opgeslagen serverprofiel. Maak handmatig verbinding en hervat daarna.",
@@ -771,7 +780,9 @@
             "failedCount": "Mislukt: {count}",
             "queuedForAnotherServer": "Niet gestart: deze overdracht stond in de wachtrij voor een andere server of een ander account. Ga terug naar het tabblad ervan en probeer het opnieuw.",
             "queuedOverlayChanged": "Niet gestart: de versleutelde overlay waaronder deze overdracht in de wachtrij was gezet, is vergrendeld of dekt deze map niet meer. Ontgrendel hem op die server en probeer het opnieuw.",
-            "pasteFromAnotherServer": "Niet geplakt: deze bestanden zijn geknipt of gekopieerd op een server, account of versleutelde overlay die nu niet actief is. Ga terug naar het tabblad ervan en plak opnieuw."
+            "pasteFromAnotherServer": "Niet geplakt: deze bestanden zijn geknipt of gekopieerd op een server, account of versleutelde overlay die nu niet actief is. Ga terug naar het tabblad ervan en plak opnieuw.",
+            "resumeConnectConfirm_one": "Verbinden met \"{name}\" en {count} overdracht hervatten?",
+            "resumeConnectConfirm_many": "Verbinden met \"{name}\" en {count} overdrachten hervatten?"
         },
         "settings": {
             "title": "Instellingen",
@@ -2144,7 +2155,9 @@
             "compress_details_grew": "{input} → {output} ({percent}% gegroeid)",
             "extract_details": "{input} → {output} (uitgepakt)",
             "download_details": "({size} in {seconds} s)",
-            "transfer_details": "({size} in {time})"
+            "transfer_details": "({size} in {time})",
+            "download_error_reason": "Downloaden van {filename} mislukt: {reason}",
+            "upload_error_reason": "Uploaden van {filename} mislukt: {reason}"
         },
         "protocol": {
             "selectProtocol": "Selecteer protocol...",
@@ -4618,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Verbinden met URL...",
             "file": "Bestand",
             "edit": "Bewerken",
             "view": "Weergave",

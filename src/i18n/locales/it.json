@@ -550,6 +550,16 @@
                 "copyKept": "La cartella iniziale {path} non ha un equivalente in modalità {mode} ed è stata mantenuta così com'è."
             }
         },
+        "connectUrl": {
+            "title": "Connetti a URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Gli schemi di accesso aprono il profilo salvato corrispondente",
+            "password": "Password (opzionale, salvata nel vault)",
+            "inlinePasswordWarning": "Questo URL contiene una password in chiaro. Usa il campo Password o un profilo salvato, così il segreto resta fuori dall'URL.",
+            "saveToServers": "Salva in I miei server",
+            "profileName": "Nome profilo",
+            "saveSignInHint": "Gli schemi di accesso aprono un profilo salvato esistente"
+        },
         "twoFactor": {
             "title": "Autenticazione a due fattori richiesta",
             "description": "Inserisci il codice a 6 cifre dalla tua app authenticator per continuare la connessione.",
@@ -1185,7 +1195,8 @@
             "restoredQueueDescription": "{count} trasferimento/i ripristinato/i. Riprendi si connette al server salvato se necessario, quindi li riesegue. Scarta li elimina.",
             "resumeRestoredAll": "Riprendi tutti",
             "discardRestored": "Scarta",
-            "resumeConnectConfirm": "Connettersi a \"{name}\" e riprendere {count} trasferimento/i?",
+            "resumeConnectConfirm_one": "Connettersi a \"{name}\" e riprendere {count} trasferimento?",
+            "resumeConnectConfirm_many": "Connettersi a \"{name}\" e riprendere {count} trasferimenti?",
             "connectAndResume": "Connetti e riprendi",
             "resumeNeedsConnection": "Connettiti prima a un server, poi riprendi questo trasferimento.",
             "resumeNoProfile": "Questo trasferimento non ha un profilo server salvato. Connettiti manualmente, poi riprendi.",
@@ -2510,11 +2521,13 @@
             "crossprofile_file_success": "[Cross-profile] Copiato {filename} ({index}/{total})",
             "crossprofile_file_error": "[Cross-profile] Errore su {filename}: {error}",
             "upload_error": "[Remoto] Caricamento fallito: {filename}",
+            "upload_error_reason": "[Remoto] Caricamento di {filename} fallito: {reason}",
             "upload_skipped": "[Remoto] Saltato (file esistente): {filename}",
             "upload_overwrite": "[Remoto] Sovrascrittura: {filename}",
             "download_start": "[Locale] Avvio scaricamento: {filename}...",
             "download_success": "[Locale] Completato scaricamento: {filename} {details}",
             "download_error": "[Locale] Scaricamento fallito: {filename}",
+            "download_error_reason": "[Locale] Scaricamento di {filename} fallito: {reason}",
             "download_skipped": "[Locale] Saltato (file esistente): {filename}",
             "download_overwrite": "[Locale] Sovrascrittura: {filename}",
             "move_start": "[{location}] Spostamento: {filename}...",
@@ -5067,6 +5080,7 @@
             "title": "Debug"
         },
         "menu": {
+            "connectToUrl": "Connetti a URL...",
             "file": "File",
             "edit": "Modifica",
             "view": "Vista",
