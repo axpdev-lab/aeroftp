@@ -37,7 +37,6 @@ use windows::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
-use crate::cloud_config::SyncRootEntry;
 use crate::cloud_filter_policy::{
     badge_only_population_policy, badge_only_register_flags, classify_root,
     path_is_the_root_itself, DirIdentity, RootOwnership, PROVIDER_ID_U128, PROVIDER_VERSION,
