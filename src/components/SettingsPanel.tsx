@@ -992,6 +992,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                         ? known ? startupTaskEnabled(info!.state) : null
                         : await isAutostartEnabled().catch(() => null);
                     autostartAtOpen.current = actual;
+                    // A recovery re-read after a write error is authoritative too:
+                    // bump the OS write count so a stale import read cannot win.
+                    autostartOsWriteCount.current++;
                     if (autostartEditRevision.current === revision) {
                         if (msix) setAutostartHintKey(startupTaskHintKey(known ? info!.state : null));
                         if (actual !== null) {
@@ -3929,9 +3932,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                                                                                 if (portableMode === false) {
                                                                                     try {
                                                                                         const revision = autostartEditRevision.current;
+                                                                                        const osWrites = autostartOsWriteCount.current;
                                                                                         const msix = isMsixInstall(installFormat);
                                                                                         const info = msix ? await storeStartupTaskState() : null;
-                                                                                        const osWrites = autostartOsWriteCount.current;
                                                                                         // A packaged build never falls back to the
                                                                                         // autostart plugin when the StartupTask read
                                                                                         // fails: the toggle keeps its current value
@@ -3941,9 +3944,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                                                                                             ? known ? startupTaskEnabled(info!.state) : null
                                                                                             : await isAutostartEnabled().catch(() => null);
                                                                                         // A completed OS write since this read started invalidates the whole
-                                                                                        // result: baseline, hint and checkbox stay at the saved values.
-                                                                                        if (autostartOsWriteCount.current !== osWrites) return;
-                                                                                        if (enabled !== null) {
+                                                                                        // result: baseline, hint and checkbox stay at the saved values. The
+                                                                                        // rest of the import handler must still run (vault count, modal,
+                                                                                        // server list), so this is a plain conditional, never an early return.
+                                                                                        if (autostartOsWriteCount.current === osWrites && enabled !== null) {
                                                                                             autostartAtOpen.current = enabled;
                                                                                             // The hint and the checkbox follow the edit revision only: a checkbox
                                                                                             // edit made during the read is newer.

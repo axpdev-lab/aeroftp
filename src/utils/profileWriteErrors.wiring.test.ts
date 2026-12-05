@@ -363,57 +363,72 @@ describe('saved profile write rejection in production handlers', () => {
         await vi.waitFor(() => expect(setSettings).toHaveBeenCalledWith(expect.objectContaining({ launchOnStartup: false })));
     });
 
-    it('keystore import refresh keeps the saved baseline when an edit happened during its autostart read', async () => {
+    it('keystore import refresh keeps the saved baseline when an edit happened during its MSIX autostart read', async () => {
         const marker = settingsSource.indexOf('// The import may have toggled OS-level');
         const start = settingsSource.indexOf('if (portableMode === false) {', marker);
         const end = settingsSource.indexOf('                                                                            } catch (e) {', start);
-        let resolveEnabled!: (enabled: boolean) => void;
-        const isAutostartEnabled = vi.fn(() => new Promise<boolean>(resolve => { resolveEnabled = resolve; }));
+        let resolveState!: (info: { taskId: string; state: string; canEnable: boolean } | null) => void;
+        const storeStartupTaskState = vi.fn(() => new Promise(resolve => { resolveState = resolve; }));
         const autostartEditRevision = { current: 0 };
         const autostartOsWriteCount = { current: 0 };
         const autostartAtOpen = { current: null };
         const setSettings = vi.fn();
+        const setAutostartHintKey = vi.fn();
         const pending = snippet(settingsSource.slice(start, end), {
-            portableMode: false, autostartEditRevision, autostartOsWriteCount, autostartAtOpen, isAutostartEnabled, setSettings,
-            installFormat: null, setAutostartHintKey: vi.fn(), isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey,
-            storeStartupTaskState: vi.fn(async () => null),
+            portableMode: false, autostartEditRevision, autostartOsWriteCount, autostartAtOpen, isAutostartEnabled: vi.fn(),
+            setSettings, installFormat: 'msix', setAutostartHintKey,
+            isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey, storeStartupTaskState,
         });
-        await vi.waitFor(() => expect(isAutostartEnabled).toHaveBeenCalledOnce());
+        await vi.waitFor(() => expect(storeStartupTaskState).toHaveBeenCalledOnce());
+        // A checkbox edit during the in-flight read: no OS write happened.
         autostartEditRevision.current++;
-        resolveEnabled(false);
+        resolveState({ taskId: 'AeroFTPStartup', state: 'enabled', canEnable: true });
         await pending;
         // Same OS-write count: the baseline tracks the OS even when the edit
         // revision changed; hint and checkbox are skipped instead.
-        expect(autostartAtOpen.current).toBe(false);
+        expect(autostartAtOpen.current).toBe(true);
         expect(setSettings).not.toHaveBeenCalled();
+        expect(setAutostartHintKey).not.toHaveBeenCalled();
     });
 
-    it('keystore import refresh discards the whole result when an OS write completed during the read', async () => {
+    it('keystore import refresh discards the whole MSIX result when an OS write completed during the read', async () => {
         const marker = settingsSource.indexOf('// The import may have toggled OS-level');
         const start = settingsSource.indexOf('if (portableMode === false) {', marker);
         const end = settingsSource.indexOf('                                                                            } catch (e) {', start);
-        let resolveEnabled!: (enabled: boolean) => void;
-        const isAutostartEnabled = vi.fn(() => new Promise<boolean>(resolve => { resolveEnabled = resolve; }));
+        let resolveState!: (info: { taskId: string; state: string; canEnable: boolean } | null) => void;
+        const storeStartupTaskState = vi.fn(() => new Promise(resolve => { resolveState = resolve; }));
         const autostartEditRevision = { current: 0 };
         const autostartOsWriteCount = { current: 0 };
         const autostartAtOpen = { current: true };
         const setSettings = vi.fn();
         const setAutostartHintKey = vi.fn();
         const pending = snippet(settingsSource.slice(start, end), {
-            portableMode: false, autostartEditRevision, autostartOsWriteCount, autostartAtOpen, isAutostartEnabled, setSettings,
-            installFormat: null, setAutostartHintKey, isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey,
-            storeStartupTaskState: vi.fn(async () => null),
+            portableMode: false, autostartEditRevision, autostartOsWriteCount, autostartAtOpen, isAutostartEnabled: vi.fn(),
+            setSettings, installFormat: 'msix', setAutostartHintKey,
+            isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey, storeStartupTaskState,
         });
-        await vi.waitFor(() => expect(isAutostartEnabled).toHaveBeenCalledOnce());
+        await vi.waitFor(() => expect(storeStartupTaskState).toHaveBeenCalledOnce());
         // A save completes the OS write while the import read is in flight.
         autostartOsWriteCount.current++;
-        resolveEnabled(false);
+        resolveState({ taskId: 'AeroFTPStartup', state: 'disabled', canEnable: true });
         await pending;
         // The whole stale result is discarded: baseline, hint and checkbox stay
         // at the saved values, so a later Disable save still sends the command.
         expect(autostartAtOpen.current).toBe(true);
         expect(setSettings).not.toHaveBeenCalled();
         expect(setAutostartHintKey).not.toHaveBeenCalled();
+    });
+
+    it('a Settings save after a discarded import read still sends the StartupTask disable command', async () => {
+        // The stale import read above was discarded, so the saved baseline
+        // (enabled) survived: a Disable edit is still a real change against it.
+        const f = settingsSaveFixture(false, true, false);
+        f.context.installFormat = 'msix';
+        f.context.storeStartupTaskSet = vi.fn(async () => 'disabled');
+        const fn = await execute(settingsSource, ['handleSave'], f.context);
+        await fn.handleSave();
+        expect(f.context.storeStartupTaskSet).toHaveBeenCalledWith(false);
+        expect(f.context.autostartOsWriteCount.current).toBe(1);
     });
 
     it.each(['handleDuplicate', 'handleRenameSubmit', 'confirmDelete', 'handleDrop'] as const)('IntroHub %s never publishes unpersisted state', async name => {
