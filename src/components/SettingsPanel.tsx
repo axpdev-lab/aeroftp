@@ -3935,9 +3935,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                                                                                             ? known ? startupTaskEnabled(info!.state) : null
                                                                                             : await isAutostartEnabled().catch(() => null);
                                                                                         if (enabled !== null) {
-                                                                                            autostartAtOpen.current = enabled;
                                                                                             if (autostartEditRevision.current === revision) {
                                                                                                 autostartEditRevision.current++;
+                                                                                                // The saved baseline is protected too: an older import read
+                                                                                                // returning after a successful save must not replace it.
+                                                                                                autostartAtOpen.current = enabled;
                                                                                                 // Publish the hint together with the state, only under the
                                                                                                 // revision guard: a stale read must not overwrite the hint of
                                                                                                 // a newer checkbox edit.
