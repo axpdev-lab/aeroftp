@@ -36,9 +36,10 @@
          (vault, profiles, settings), the legacy-identifier data and local
          data folders (speech model, WebView localStorage, logs) and the
          current-identifier config folder (window state, installed MCP
-         servers). The cache folder (scratch, update staging) stays
-         virtualized on purpose. Both declarations need the restricted
-         capability unvirtualizedResources. -->
+         servers). On Windows 11 the cache folder (scratch, update staging)
+         stays virtualized on purpose, as it is transient; on Windows 10 the
+         desktop6 switch unvirtualizes all of AppData, cache included. Both
+         declarations need the restricted capability unvirtualizedResources. -->
     <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>
     <virtualization:FileSystemWriteVirtualization>
       <virtualization:ExcludedDirectories>
