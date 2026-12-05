@@ -363,7 +363,7 @@ describe('saved profile write rejection in production handlers', () => {
         await vi.waitFor(() => expect(setSettings).toHaveBeenCalledWith(expect.objectContaining({ launchOnStartup: false })));
     });
 
-    it('keystore import refresh keeps a checkbox edit made during its autostart read', async () => {
+    it('keystore import refresh keeps the saved baseline when an edit happened during its autostart read', async () => {
         const marker = settingsSource.indexOf('// The import may have toggled OS-level');
         const start = settingsSource.indexOf('if (portableMode === false) {', marker);
         const end = settingsSource.indexOf('                                                                            } catch (e) {', start);
@@ -381,7 +381,10 @@ describe('saved profile write rejection in production handlers', () => {
         autostartEditRevision.current++;
         resolveEnabled(false);
         await pending;
-        expect(autostartAtOpen.current).toBe(false);
+        // The stale read must not replace the baseline either: a later save
+        // compares against autostartAtOpen and would otherwise skip the
+        // StartupTask command.
+        expect(autostartAtOpen.current).toBe(null);
         expect(setSettings).not.toHaveBeenCalled();
     });
 
