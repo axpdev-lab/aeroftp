@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
-import { quitApp, isQuitShortcut } from './quitApp';
+import { quitApp, isQuitShortcut, hasActiveTransfers } from './quitApp';
 
 const backend = vi.hoisted(() => ({ invoke: vi.fn(async () => undefined) }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: backend.invoke }));
@@ -54,5 +54,18 @@ describe('isQuitShortcut', () => {
   it('does not bind on macOS, whose app-global menu delivers Cmd+Q natively', () => {
     expect(isQuitShortcut(ev({ ...base, ctrlKey: false, metaKey: true }), 'MacIntel')).toBe(false);
     expect(isQuitShortcut(ev(base), 'MacIntel')).toBe(false);
+  });
+});
+
+describe('hasActiveTransfers', () => {
+  it('is false when nothing is in flight', () => {
+    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: false })).toBe(false);
+  });
+
+  it('is true when any indicator reports activity', () => {
+    expect(hasActiveTransfers({ activeTransfer: { id: 'x' }, batchPending: null, inFlight: 0, queueActive: false })).toBe(true);
+    expect(hasActiveTransfers({ activeTransfer: null, batchPending: Promise.resolve(), inFlight: 0, queueActive: false })).toBe(true);
+    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 2, queueActive: false })).toBe(true);
+    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: true })).toBe(true);
   });
 });

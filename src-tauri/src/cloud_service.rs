@@ -765,6 +765,28 @@ impl CloudService {
         .flatten()
     }
 
+    /// Drop the on-disk baseline for `relative_path` (both spellings) and save
+    /// the index. Called before a KeepBoth rename + download: if the process
+    /// exits mid-download, the next cycle must read the file as never synced,
+    /// so the remote copy is re-downloaded instead of being deleted by two-way
+    /// delete propagation.
+    fn drop_baseline_for(&self, config: &CloudConfig, relative_path: &str) {
+        let Some(mut index) = self.load_index(config) else {
+            return;
+        };
+        let key = normalize_relative_key(relative_path);
+        let spelling = index.remote_spellings.get(&key).cloned();
+        let mut removed = index.files.remove(&key).is_some();
+        if let Some(spelling) = spelling {
+            removed |= index.files.remove(&spelling).is_some();
+        }
+        if removed {
+            if let Err(e) = save_sync_index(&index) {
+                tracing::warn!("Failed to drop baseline for {relative_path}: {e}");
+            }
+        }
+    }
+
     /// Load explicit transfer proofs; legacy baseline entries grant no Cloud delete authority.
     fn remember_cloud_receipts(&self, index: Option<&SyncIndex>) {
         if let Ok(mut receipts) = self.cloud_receipts.lock() {
@@ -3512,6 +3534,12 @@ impl CloudService {
             }
             SyncAction::KeepBoth if !comparison.is_dir => {
                 let local_path = config.local_folder.join(local_rel);
+                // Persist the dropped baseline BEFORE any filesystem change:
+                // if the process exits during the download below, the next
+                // cycle must not read this file as baselined and missing
+                // locally, or two-way delete propagation would remove the
+                // remote copy.
+                self.drop_baseline_for(config, &comparison.relative_path);
                 // Rename local file with Dropbox-style conflict suffix to preserve both versions
                 let mut set_aside = None;
                 if local_path.exists() {
@@ -6343,6 +6371,92 @@ mod baseline_tests {
         assert_eq!(files["f.txt"].modified, Some(UNSETTLED_BASELINE));
         assert_eq!(std::fs::read(&file).unwrap(), b"EDIT01!");
         assert_eq!(svc.take_unsettled(), vec!["f.txt"]);
+    }
+
+    /// Full review of #1685, Major data integrity: a KeepBoth download that a
+    /// process exit interrupts after the local rename must not put the remote
+    /// copy at risk on the next cycle. The baseline is dropped and SAVED
+    /// before the rename, so the next cycle re-downloads instead of deleting.
+    #[tokio::test]
+    async fn a_keepboth_interrupted_after_the_rename_keeps_the_remote_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let local = root.path().join("f.txt");
+        std::fs::write(&local, b"local-v1").unwrap();
+        let mut config = cfg(
+            CompareDirection::Bidirectional,
+            false,
+            ConflictStrategy::KeepBoth,
+        );
+        config.enabled = true;
+        config.local_folder = root.path().to_path_buf();
+        config.remote_folder = "/remote".to_string();
+        let mut provider = MemoryProvider {
+            cwd: "/remote".to_string(),
+            fail_download_path: Some("/remote/f.txt".to_string()),
+            ..Default::default()
+        };
+        provider.put("/remote/f.txt", b"remote-v1");
+        // A prior cycle synced f.txt: the baseline on disk names it.
+        let mut index = SyncIndex::new(
+            root.path().to_string_lossy().into_owned(),
+            config.remote_folder.clone(),
+        );
+        index.files.insert(
+            "f.txt".to_string(),
+            SyncIndexEntry {
+                size: 8,
+                modified: Some(Utc::now()),
+                is_dir: false,
+                uploaded_at: None,
+            },
+        );
+        save_sync_index(&index).unwrap();
+
+        let svc = CloudService::new();
+        let row = cmp(
+            SyncStatus::Conflict,
+            Some(fi(8, 1_900_000_000)),
+            Some(fi(9, 1_900_000_001)),
+            true,
+            false,
+        );
+        // The download never lands (as if the process exited mid-download).
+        let action = svc
+            .process_comparison_with_provider(&mut provider, &config, &row, UpdatePolicy::default())
+            .await;
+        assert!(
+            action.is_err(),
+            "the interrupted download reports the failure"
+        );
+        // The baseline must already be gone from the ON-DISK index: dropped and
+        // saved before the rename, not only at the end of a clean cycle.
+        let reloaded = svc.load_index(&config).expect("index on disk");
+        assert!(
+            !reloaded.files.contains_key("f.txt"),
+            "baseline must be dropped and saved before the KeepBoth rename"
+        );
+
+        // Simulate the kill after the rename: the original path is empty, the
+        // remote still holds its copy. Next cycle must re-download, not delete.
+        std::fs::remove_file(&local).unwrap();
+        let mut next_provider = MemoryProvider {
+            cwd: "/remote".to_string(),
+            ..Default::default()
+        };
+        next_provider.put("/remote/f.txt", b"remote-v1");
+        let svc2 = CloudService::new();
+        svc2.init(config.clone()).await;
+        let result = svc2
+            .perform_full_sync_with_provider(&mut next_provider)
+            .await
+            .unwrap();
+        assert_eq!(result.deleted, 0, "{result:?}");
+        assert!(
+            next_provider.stored.contains_key("/remote/f.txt"),
+            "the remote copy must survive the next cycle"
+        );
+        assert!(local.exists(), "the remote copy must be re-downloaded");
+        assert_eq!(std::fs::read(&local).unwrap(), b"remote-v1");
     }
 
     /// Major 1 (fourth review of #949), m2 of the fifth and Major 1 of the

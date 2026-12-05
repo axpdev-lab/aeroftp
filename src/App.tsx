@@ -28,7 +28,7 @@ import * as React from 'react';
 import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, type Dispatch, type SetStateAction } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { quitApp, isQuitShortcut } from './utils/quitApp';
+import { quitApp, isQuitShortcut, hasActiveTransfers } from './utils/quitApp';
 import { useTauriListener, guardedUnlisten } from './hooks/useTauriListener';
 import { useSelectionFolderSizes } from './hooks/useSelectionFolderSizes';
 import type { BackendSwapDetail } from './hooks/useOAuth2';
@@ -3079,21 +3079,47 @@ const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [cancelActiveConnect]);
 
-  // Quit shortcut everywhere except macOS (whose app-global menu delivers
-  // Cmd+Q natively). On Windows the native menu bar is hidden by default, so
-  // its accelerator never fires; the EXITING guard in exit_app makes a double
-  // fire harmless. File > Quit and the native menu/tray Quit go through the
-  // same backend command.
+  // File > Quit and the Ctrl+Q shortcut share one guarded handler. Quitting
+  // while a transfer is in flight would end the process immediately
+  // (exit_app), and an interrupted upload that writes the final remote name
+  // can truncate the remote file, so the quit is refused and the activity log
+  // is surfaced with the existing "Transfer in progress" string (no new i18n
+  // keys). The keydown binds the shortcut on every platform except macOS
+  // (whose app-global menu delivers Cmd+Q natively); on Windows the native
+  // menu bar is hidden by default, so its accelerator never fires. The
+  // EXITING guard in exit_app makes a double fire harmless.
+  const handleQuit = useLatestCallback(() => {
+    if (
+      hasActiveTransfers({
+        activeTransfer: activeTransferRef.current,
+        batchPending: batchOperationPendingRef.current,
+        inFlight: transfersInFlightRef.current,
+        queueActive: transferQueue.hasActiveTransfersNow(),
+      })
+    ) {
+      setShowActivityLog(true);
+      window.dispatchEvent(
+        new CustomEvent('aeroftp-toast', {
+          detail: {
+            type: 'warning',
+            title: t('transfer.crossProfile.transferInProgress'),
+          },
+        }),
+      );
+      return;
+    }
+    quitApp().catch((err) => console.error('quit_app failed', err));
+  });
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!isQuitShortcut(e)) return;
       e.preventDefault();
       e.stopPropagation();
-      quitApp().catch((err) => console.error('quit_app failed', err));
+      handleQuit();
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, []);
+  }, [handleQuit]);
 
   // Issue #215: cross-component toast bus. Any component can dispatch a
   // `CustomEvent('aeroftp-toast', { detail: {...} })` to surface a toast
@@ -20248,7 +20274,7 @@ const App: React.FC = () => {
           onToggleActivityLog={() => setShowActivityLog(v => !v)}
           onToggleDebugPanel={() => setShowDebugPanel(v => !v)}
           onShowAeroSync={openAeroSync}
-          onQuit={() => { quitApp().catch((err) => console.error('quit_app failed', err)); }}
+          onQuit={handleQuit}
           onCheckForUpdates={() => checkForUpdate(true)}
           hasActivity={hasActivity || hasQueueActivity}
           cardLayout={cardLayout}

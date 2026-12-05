@@ -14,6 +14,24 @@ export async function quitApp(): Promise<void> {
   await invoke('quit_app');
 }
 
+/** Snapshot of the transfer-activity indicators the quit guard reads. */
+export interface TransferActivity {
+  activeTransfer: unknown;
+  batchPending: unknown;
+  inFlight: number;
+  queueActive: boolean;
+}
+
+/**
+ * Whether any transfer is in flight. Quitting then would end the process
+ * immediately (exit_app), and an interrupted upload that writes the final
+ * remote name can truncate the remote file, so the quit guard refuses and
+ * surfaces the queue instead.
+ */
+export function hasActiveTransfers(a: TransferActivity): boolean {
+  return Boolean(a.activeTransfer) || Boolean(a.batchPending) || a.inFlight > 0 || a.queueActive;
+}
+
 /**
  * Whether a key event is the Quit shortcut the app binds itself. macOS keeps
  * an app-global menu, so Cmd+Q arrives natively there and the app must not
