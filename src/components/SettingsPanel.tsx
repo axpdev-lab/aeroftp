@@ -949,6 +949,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                         if (!isKnownStartupTaskState(state)) throw new Error(`unknown StartupTask state "${state}"`);
                         const enabled = startupTaskEnabled(state);
                         autostartAtOpen.current = enabled;
+                        // A completed OS save invalidates any post-import read
+                        // still in flight: bump the revision so its result is
+                        // discarded whole (baseline, hint and checkbox).
+                        autostartEditRevision.current++;
                         if (autostartEditRevision.current === revision) {
                             setAutostartHintKey(startupTaskHintKey(state));
                             setSettings((prev) => ({ ...prev, launchOnStartup: enabled }));
@@ -972,6 +976,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                             await disableAutostart();
                         }
                         autostartAtOpen.current = captured.launchOnStartup;
+                        autostartEditRevision.current++;
                     }
                 } catch (e) {
                     logger.debug('Autostart toggle failed:', e);
