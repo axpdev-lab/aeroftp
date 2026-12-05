@@ -40,9 +40,8 @@ use windows::Win32::Storage::FileSystem::{
 use crate::cloud_config::SyncRootEntry;
 use crate::cloud_filter_policy::{
     badge_only_population_policy, badge_only_register_flags, classify_root, exclusion_verdict,
-    heal_entry_action, keep_volume_guid, path_is_the_root_itself, retain_after_api, DirIdentity,
-    ExclusionVerdict, HealAction, RootOwnership, PROVIDER_ID_U128, PROVIDER_VERSION,
-    SYNC_ROOT_IDENTITY,
+    heal_entry_action, path_is_the_root_itself, retain_after_api, DirIdentity, ExclusionVerdict,
+    HealAction, RootOwnership, PROVIDER_ID_U128, PROVIDER_VERSION, SYNC_ROOT_IDENTITY,
 };
 use crate::sync_badge::SyncBadgeState;
 
@@ -489,7 +488,9 @@ fn unregister_if_owned_inner(path: &Path) -> Result<bool, String> {
 /// recorded volume GUID still matches, or the entry was never persisted (the
 /// synthetic default folder), so a never-created default does not warn at
 /// every start; anything else goes to the exclusion + Cloud Filter API path
-/// with the ownership guard.
+/// with the ownership guard. Invariant: a persisted entry with an unknown
+/// volume is never dropped by the heal, whatever the exclusion or the API
+/// answered: the original volume can never be verified.
 pub fn heal_orphan_roots(
     extra: &[PathBuf],
     keep: &[PathBuf],
@@ -522,8 +523,13 @@ pub fn heal_orphan_roots(
     // volumes are separate candidates and must both survive the heal.
     let mut seen: Vec<SyncRootEntry> = Vec::new();
     // Volume GUID resolved in this pass per path, for entries that went to
-    // the API path with a resolvable volume (used as keep fallback).
+    // the API path with a resolvable volume (used as keep fallback). The
+    // Excluded arm also aliases the candidate's volume under each excluded
+    // spelling, so a keep path with different casing still finds it.
     let mut pass_guid: Vec<(PathBuf, String)> = Vec::new();
+    // (excluded spelling, candidate volume GUID) pairs learned in the
+    // Excluded arm, used as keep fallback records for the excluded path.
+    let mut excluded_records: Vec<(PathBuf, Option<String>)> = Vec::new();
     for (entry, is_persisted) in all {
         if seen.contains(&entry) {
             continue;
@@ -572,22 +578,36 @@ pub fn heal_orphan_roots(
         }
         let candidate_id = path_dir_identity(&p).ok();
         let mut verdict = ExclusionVerdict::Distinct;
+        let mut excluded_by: Vec<PathBuf> = Vec::new();
         for ex in exclude.iter() {
             match exclusion_verdict(ex == &p, candidate_id, path_dir_identity(ex).ok()) {
                 ExclusionVerdict::Excluded => {
                     verdict = ExclusionVerdict::Excluded;
-                    break;
+                    excluded_by.push(ex.clone());
                 }
-                ExclusionVerdict::Inconclusive => verdict = ExclusionVerdict::Inconclusive,
+                ExclusionVerdict::Inconclusive => {
+                    if verdict != ExclusionVerdict::Excluded {
+                        verdict = ExclusionVerdict::Inconclusive;
+                    }
+                }
                 ExclusionVerdict::Distinct => {}
             }
         }
         match verdict {
             ExclusionVerdict::Excluded => {
+                // Carry what exclusion learned into the keep fallback first:
+                // alias the candidate's volume under each excluded spelling,
+                // before `entry` is possibly moved into `retry` below.
+                for ex in &excluded_by {
+                    excluded_records.push((ex.clone(), entry.volume_guid.clone()));
+                    if let Some(g) = &current {
+                        pass_guid.push((ex.clone(), g.clone()));
+                    }
+                }
                 // A persisted entry with an unknown volume is retained here:
                 // exclusion says nothing about the original volume.
-                if retain_after_api(None, entry.volume_guid.as_deref(), is_persisted) {
-                    warn!(
+                if retain_after_api(entry.volume_guid.as_deref(), is_persisted) {
+                    info!(
                         "Heal candidate {:?} is excluded but has no recorded volume: kept for retry",
                         p
                     );
@@ -609,13 +629,26 @@ pub fn heal_orphan_roots(
     let mut failed: Vec<SyncRootEntry> = Vec::new();
     for (entry, is_persisted) in &candidates {
         match unregister_if_owned_inner(&entry.path) {
-            Ok(true) => removed += 1,
+            Ok(true) => {
+                removed += 1;
+                // A persisted entry with an unknown volume is never dropped:
+                // a removal on the volume mounted now says nothing about the
+                // original volume.
+                if retain_after_api(entry.volume_guid.as_deref(), *is_persisted) {
+                    info!(
+                        "Heal candidate {:?}: removed the owned root on the mounted volume, but no recorded volume: kept for retry",
+                        entry.path
+                    );
+                    retry.push(entry.clone());
+                }
+            }
             Ok(false) => {
                 // A persisted entry with an unknown volume is retained on an
                 // API miss: a miss on the volume mounted now says nothing
-                // about the original volume.
-                if retain_after_api(Some(false), entry.volume_guid.as_deref(), *is_persisted) {
-                    warn!(
+                // about the original volume. Info level: this repeats at
+                // every startup.
+                if retain_after_api(entry.volume_guid.as_deref(), *is_persisted) {
+                    info!(
                         "Heal candidate {:?} has no recorded volume and no owned root here: kept for retry",
                         entry.path
                     );
@@ -636,32 +669,17 @@ pub fn heal_orphan_roots(
     // with the explicit keep list.
     // Keep paths (e.g. the live root) are re-tagged with the volume GUID
     // mounted right now; on resolution failure the GUID resolved in this
-    // pass is used, and only when all persisted records of the path agree on
-    // one GUID is that recorded GUID kept. A known GUID is never overwritten
-    // with None, and a GUID from another volume's record is never copied.
-    let keep_entries: Vec<SyncRootEntry> = keep
-        .iter()
-        .map(|p| {
-            let current = volume_guid_of_dir(p);
-            let resolved_in_pass = pass_guid
-                .iter()
-                .find(|(path, _)| path == p)
-                .map(|(_, g)| g.as_str());
-            let recorded_for_path: Vec<Option<&str>> = persisted
-                .iter()
-                .filter(|e| &e.path == p)
-                .map(|e| e.volume_guid.as_deref())
-                .collect();
-            SyncRootEntry {
-                path: p.clone(),
-                volume_guid: keep_volume_guid(
-                    current.as_deref(),
-                    resolved_in_pass,
-                    &recorded_for_path,
-                ),
-            }
-        })
-        .collect();
+    // pass is used (including the excluded-spelling aliases), and only when
+    // all records of the path agree on one GUID is that recorded GUID kept.
+    // A known GUID is never overwritten with None, and a GUID from another
+    // volume's record is never copied.
+    let keep_entries: Vec<SyncRootEntry> = crate::cloud_config::keep_entries_for(
+        keep,
+        &persisted,
+        &excluded_records,
+        &pass_guid,
+        volume_guid_of_dir,
+    );
     let sidecar = crate::cloud_config::merge_sidecar_roots(&failed, &keep_entries);
     let sidecar = crate::cloud_config::merge_sidecar_roots(&sidecar, &retry);
     // Propagate a writer error: Disable must not lose the only persisted copy

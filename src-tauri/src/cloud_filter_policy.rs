@@ -139,16 +139,14 @@ pub fn keep_volume_guid(
 }
 
 /// Whether a heal candidate that reached the exclusion/API stage stays in the
-/// sidecar for a retry. `removed`: `Some(true)` the API removed an owned root
-/// at the path, `Some(false)` nothing owned was found there, `None` the path
-/// was excluded (possibly the live root, not deregistered). A persisted entry
-/// with an unknown volume is retained unless its root was actually removed:
-/// a miss on the volume mounted now says nothing about the original volume.
-pub fn retain_after_api(removed: Option<bool>, recorded: Option<&str>, persisted: bool) -> bool {
-    match removed {
-        Some(true) => false,
-        _ => persisted && recorded.is_none(),
-    }
+/// sidecar for a retry. A persisted entry with an unknown volume is NEVER
+/// dropped by the heal, whatever the API answered: a removal of an owned root
+/// on the volume mounted now, an API miss, and an exclusion all say nothing
+/// about the original volume, which can never be verified. Synthetic
+/// candidates (never persisted) and entries with a recorded volume keep the
+/// previous behavior and can leave the sidecar.
+pub fn retain_after_api(recorded: Option<&str>, persisted: bool) -> bool {
+    persisted && recorded.is_none()
 }
 
 /// Decide the heal action for one candidate:
@@ -509,18 +507,26 @@ mod tests {
             heal_entry_action(true, true, None, Some("\\\\?\\Volume{B}\\"), true),
             HealAction::Api
         );
-        assert!(retain_after_api(Some(false), None, true));
-        // Excluded with unknown volume: retained too.
-        assert!(retain_after_api(None, None, true));
-        // An owned root was actually removed: the record can go.
-        assert!(!retain_after_api(Some(true), None, true));
+        // API miss and exclusion both retain a persisted unknown-volume
+        // entry: the volume mounted now says nothing about the original one.
+        assert!(retain_after_api(None, true));
         // Synthetic candidate (never persisted): no sidecar growth at every
         // bootstrap.
-        assert!(!retain_after_api(Some(false), None, false));
-        assert!(!retain_after_api(None, None, false));
-        // Verified volume: unchanged behavior.
-        assert!(!retain_after_api(Some(false), Some(vol_a), true));
-        assert!(!retain_after_api(None, Some(vol_a), true));
+        assert!(!retain_after_api(None, false));
+        // Verified volume: unchanged behavior, the record can go.
+        assert!(!retain_after_api(Some(vol_a), true));
+    }
+
+    #[test]
+    fn unknown_volume_entry_survives_a_removal_on_another_volume() {
+        // rnlC follow-up: the drive letter is reused by another volume and
+        // the API removal of its owned root succeeds. The persisted
+        // unknown-volume record is still retained: an action on the mounted
+        // volume cannot establish that a root on the original volume is
+        // absent, and the original volume can never be verified.
+        assert!(retain_after_api(None, true));
+        // An entry with a recorded GUID is dropped as today.
+        assert!(!retain_after_api(Some("\\\\?\\Volume{A}\\"), true));
     }
 
     // Synthetic layout: u32 length at offset 0, identity bytes at offset 8.

@@ -5,6 +5,7 @@
 // Persistent cloud sync configuration storage
 #![allow(dead_code)]
 
+use crate::cloud_filter_policy::keep_volume_guid;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -461,6 +462,54 @@ pub(crate) fn note_registered_sync_root_locked(
     Ok(())
 }
 
+/// Compute the sidecar entries for the explicit keep list (e.g. the live
+/// root) after a heal pass. For each keep path `p`:
+/// - `current_guid(p)`, the volume mounted right now, is authoritative;
+/// - else the GUID resolved for `p` during the heal pass (`pass_guid`, which
+///   also carries the excluded-spelling aliases recorded in the Excluded arm);
+/// - else the recorded GUID, only when every record of that path agrees:
+///   the persisted records with `e.path == p` union the `excluded_records`
+///   with `ex == p`.
+///
+/// A known GUID is never overwritten with `None` by a failed lookup, and a
+/// GUID from another volume's record of the same path is never copied over.
+pub fn keep_entries_for(
+    keep: &[PathBuf],
+    persisted: &[SyncRootEntry],
+    excluded_records: &[(PathBuf, Option<String>)],
+    pass_guid: &[(PathBuf, String)],
+    current_guid: impl Fn(&Path) -> Option<String>,
+) -> Vec<SyncRootEntry> {
+    keep.iter()
+        .map(|p| {
+            let current = current_guid(p);
+            let resolved_in_pass = pass_guid
+                .iter()
+                .find(|(path, _)| path == p)
+                .map(|(_, g)| g.as_str());
+            let mut recorded_for_path: Vec<Option<&str>> = persisted
+                .iter()
+                .filter(|e| &e.path == p)
+                .map(|e| e.volume_guid.as_deref())
+                .collect();
+            recorded_for_path.extend(
+                excluded_records
+                    .iter()
+                    .filter(|(ex, _)| ex == p)
+                    .map(|(_, g)| g.as_deref()),
+            );
+            SyncRootEntry {
+                path: p.clone(),
+                volume_guid: keep_volume_guid(
+                    current.as_deref(),
+                    resolved_in_pass,
+                    &recorded_for_path,
+                ),
+            }
+        })
+        .collect()
+}
+
 /// Overwrite the persisted roots atomically (heal results). The caller must
 /// hold the Cloud Filter ops lock.
 pub(crate) fn save_registered_sync_roots_locked(roots: &[SyncRootEntry]) -> Result<(), String> {
@@ -838,6 +887,74 @@ mod tests {
         write_sync_roots_at(&path, std::slice::from_ref(&a)).unwrap();
         write_sync_roots_at(&path, &[a.clone(), b.clone()]).unwrap();
         assert_eq!(read_sync_roots_strict(&path).unwrap(), vec![a, b]);
+    }
+
+    /// wLUR: the sidecar holds `E:\Cloud` with GUID G, the configured keep
+    /// path is `E:\cloud` (different casing), the candidate was Excluded (the
+    /// alias was recorded in `excluded_records`), and the current-volume
+    /// lookup fails: the sidecar rewrite must keep G, not None.
+    #[test]
+    fn keep_entries_for_uses_the_excluded_spelling_alias() {
+        let g = "\\\\?\\Volume{G}\\";
+        let persisted = vec![SyncRootEntry {
+            path: PathBuf::from("E:\\Cloud"),
+            volume_guid: Some(g.to_string()),
+        }];
+        let keep = vec![PathBuf::from("E:\\cloud")];
+        let excluded_records = vec![(PathBuf::from("E:\\cloud"), Some(g.to_string()))];
+        let out = keep_entries_for(&keep, &persisted, &excluded_records, &[], |_| None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].path, PathBuf::from("E:\\cloud"));
+        assert_eq!(out[0].volume_guid.as_deref(), Some(g));
+    }
+
+    /// Two excluded records for the same keep path carry different GUIDs:
+    /// the agreement rule yields None (each record keeps its own retry path),
+    /// never a GUID copied from another volume's record.
+    #[test]
+    fn keep_entries_for_conflicting_guid_records_yield_none() {
+        let keep = vec![PathBuf::from("E:\\cloud")];
+        let excluded_records = vec![
+            (
+                PathBuf::from("E:\\cloud"),
+                Some("\\\\?\\Volume{G1}\\".to_string()),
+            ),
+            (
+                PathBuf::from("E:\\cloud"),
+                Some("\\\\?\\Volume{G2}\\".to_string()),
+            ),
+        ];
+        let out = keep_entries_for(&keep, &[], &excluded_records, &[], |_| None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].volume_guid, None);
+    }
+
+    /// The pass-resolved alias is the other keep fallback: the Excluded arm
+    /// pushed `(E:\cloud, G)` into `pass_guid`, the current-volume lookup
+    /// fails, and no record exists: the rewrite must still keep G.
+    #[test]
+    fn keep_entries_for_uses_the_pass_guid_alias() {
+        let g = "\\\\?\\Volume{G}\\";
+        let keep = vec![PathBuf::from("E:\\cloud")];
+        let pass_guid = vec![(PathBuf::from("E:\\cloud"), g.to_string())];
+        let out = keep_entries_for(&keep, &[], &[], &pass_guid, |_| None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].volume_guid.as_deref(), Some(g));
+    }
+
+    /// The volume mounted right now is authoritative for the live root: it
+    /// wins over any recorded or pass-resolved GUID.
+    #[test]
+    fn keep_entries_for_current_volume_wins() {
+        let keep = vec![PathBuf::from("E:\\cloud")];
+        let excluded_records = vec![(
+            PathBuf::from("E:\\cloud"),
+            Some("\\\\?\\Volume{G}\\".to_string()),
+        )];
+        let out = keep_entries_for(&keep, &[], &excluded_records, &[], |_| {
+            Some("\\\\?\\Volume{H}\\".to_string())
+        });
+        assert_eq!(out[0].volume_guid.as_deref(), Some("\\\\?\\Volume{H}\\"));
     }
 
     /// A legacy sidecar holding plain path strings reads back with an unknown
