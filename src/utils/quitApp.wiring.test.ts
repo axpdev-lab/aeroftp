@@ -1,17 +1,24 @@
+// @vitest-environment jsdom
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
 
-import { describe, expect, it } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { transformWithOxc } from 'vite';
 import APP from '../App.tsx?raw';
 import TITLEBAR from '../components/CustomTitlebar.tsx?raw';
+import { useTransferQueue } from '../components/TransferQueue';
+import { hasActiveTransfers } from './quitApp';
 
 /**
- * Wiring guard for the File > Quit fix: the custom titlebar's Quit must leave
- * through the guarded quit handler (which ends in the `quit_app` backend
- * command, never `getCurrentWindow().close()`, which CloseRequested turns
- * into hide-to-tray when close-to-tray or AeroCloud is on). The titlebar X
- * button must keep `close()` so close-to-tray still works there, and the
- * Ctrl+Q useEffect must register and remove the same keydown handler.
+ * Wiring and behavioral guards for the File > Quit fix: the custom titlebar's
+ * Quit must leave through the guarded quit handler (which ends in the
+ * `quit_app` backend command, never `getCurrentWindow().close()`, which
+ * CloseRequested turns into hide-to-tray when close-to-tray or AeroCloud is
+ * on). The titlebar X button must keep `close()` so close-to-tray still works
+ * there, and the Ctrl+Q useEffect must register and remove the same keydown
+ * handler.
  */
 
 /** Extract the single useEffect that handles the quit shortcut. */
@@ -32,6 +39,103 @@ function registersSameHandler(effectSrc: string): boolean {
   return !!add && !!rem && add[1] === rem[1];
 }
 
+/** Extract `handleQuit` from App.tsx and compile it for behavioral testing. */
+async function compileHandleQuit(deps: {
+  activeTransferRef: { current: unknown };
+  batchOperationPendingRef: { current: unknown };
+  transfersInFlightRef: { current: number };
+  transferQueue: { hasActiveTransfersNow: () => boolean };
+  cloudSyncing: boolean;
+  setShowActivityLog: (v: boolean) => void;
+  quitApp: () => Promise<void>;
+  t?: (key: string) => string;
+}): Promise<() => void> {
+  const start = APP.indexOf('  const handleQuit = useLatestCallback(');
+  expect(start).toBeGreaterThan(-1);
+  const end = APP.indexOf('\n  useEffect(() => {\n    const onKeyDown =', start);
+  expect(end).toBeGreaterThan(start);
+  const { code } = await transformWithOxc(APP.slice(start, end), 'handle-quit.ts');
+  const context = {
+    useLatestCallback: (fn: unknown) => fn,
+    hasActiveTransfers,
+    t: deps.t ?? ((key: string) => key),
+    ...deps,
+  };
+  return new Function(...Object.keys(context), `${code}; return handleQuit;`)(
+    ...Object.values(context),
+  ) as () => void;
+}
+
+/** Extract the `aeroftp-toast` listener effect from App.tsx and register it. */
+async function mountToastListener(deps: {
+  showToastNotifications: boolean;
+  addToast: ReturnType<typeof vi.fn>;
+  addToastWithAction: ReturnType<typeof vi.fn>;
+}): Promise<() => void> {
+  const marker = "window.addEventListener('aeroftp-toast', handler as EventListener);";
+  const at = APP.indexOf(marker);
+  expect(at).toBeGreaterThan(-1);
+  const start = APP.lastIndexOf('  useEffect(() => {', at);
+  const end = APP.indexOf('}, [addToast, addToastWithAction, showToastNotifications]);', at);
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(at);
+  const snippet = APP.slice(start, end + '}, [addToast, addToastWithAction, showToastNotifications]);'.length);
+  const { code } = await transformWithOxc(snippet, 'toast-listener.ts');
+  let cleanup: (() => void) | undefined;
+  const context = {
+    useEffect: (fn: () => void | (() => void)) => {
+      cleanup = fn() ?? undefined;
+    },
+    ...deps,
+  };
+  new Function(...Object.keys(context), code)(...Object.values(context));
+  return () => cleanup?.();
+}
+
+/** Extract `withTransferGeneration` and `saveDevToolsFile` from App.tsx. */
+async function compileSaveDevToolsFile(deps: {
+  batchGenerationRef: { current: number };
+  transfersInFlightRef: { current: number };
+  invoke: ReturnType<typeof vi.fn>;
+}): Promise<(content: string, file: { name: string; path: string; isRemote: boolean; target?: unknown }) => Promise<void>> {
+  const genStart = APP.indexOf('  const withTransferGeneration =');
+  const genEnd = APP.indexOf('\n  // Staged Start (the effect below)', genStart);
+  expect(genStart).toBeGreaterThan(-1);
+  expect(genEnd).toBeGreaterThan(genStart);
+
+  const saveStart = APP.indexOf('  const saveDevToolsFile = useLatestCallback(');
+  const saveEnd = APP.indexOf('\n  // `requireOverlay` is the caller', saveStart);
+  expect(saveStart).toBeGreaterThan(-1);
+  expect(saveEnd).toBeGreaterThan(saveStart);
+
+  const combined = `${APP.slice(genStart, genEnd)}\n${APP.slice(saveStart, saveEnd)}`;
+  const { code } = await transformWithOxc(combined, 'save-devtools-file.ts');
+  class QueuedTargetChangedError extends Error {}
+  const context = {
+    useLatestCallback: (fn: unknown) => fn,
+    t: (key: string) => key,
+    notify: { error: vi.fn(), success: vi.fn() },
+    QueuedTargetChangedError,
+    editorTargetProblem: () => null,
+    humanLog: {
+      logStart: () => 'log-1',
+      logSuccess: vi.fn(),
+      logError: vi.fn(),
+      logRaw: vi.fn(),
+    },
+    formatBytes: (n: number) => `${n} B`,
+    captureGuiTarget: async () => 'gui-target-1',
+    isTargetChangedRefusal: () => false,
+    loadRemoteFiles: vi.fn(async () => undefined),
+    refreshLocalPanelForPath: vi.fn(async () => undefined),
+    parentDir: (p: string) => p,
+    ...deps,
+  };
+  return new Function(...Object.keys(context), `${code}; return saveDevToolsFile;`)(
+    ...Object.values(context),
+  );
+}
+
 describe('quit wiring guards', () => {
   it('onQuit in App.tsx is the guarded handleQuit, never a window close', () => {
     const line = APP.split('\n').find((l) => l.includes('onQuit={'));
@@ -46,6 +150,8 @@ describe('quit wiring guards', () => {
     const end = APP.indexOf('});', APP.indexOf('quitApp()', at));
     const body = APP.slice(at, end);
     expect(body).toContain('hasActiveTransfers({');
+    expect(body).toContain('cloudSyncing');
+    expect(body).toContain('important: true');
     expect(body).toContain('transfer.crossProfile.transferInProgress');
     expect(body).toContain('quitApp()');
   });
@@ -71,5 +177,216 @@ describe('quit wiring guards', () => {
     expect(start).toBeGreaterThan(-1);
     const body = TITLEBAR.slice(start, start + 200);
     expect(body).toContain('getCurrentWindow().close()');
+  });
+});
+
+describe('quit guard behavioral regressions', () => {
+  let root: Root | null = null;
+  let host: HTMLDivElement | null = null;
+
+  beforeEach(() => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(async () => {
+    await act(async () => root?.unmount());
+    host?.remove();
+    root = null;
+    host = null;
+  });
+
+  it('7ALiVn & 7ALiVQ: active transfers or AeroCloud sync prevent quitApp(), idle calls it once', async () => {
+    const quitApp = vi.fn(async () => undefined);
+    const setShowActivityLog = vi.fn();
+
+    // Idle: quitApp() runs once.
+    const idleQuit = await compileHandleQuit({
+      activeTransferRef: { current: null },
+      batchOperationPendingRef: { current: null },
+      transfersInFlightRef: { current: 0 },
+      transferQueue: { hasActiveTransfersNow: () => false },
+      cloudSyncing: false,
+      setShowActivityLog,
+      quitApp,
+    });
+    idleQuit();
+    expect(quitApp).toHaveBeenCalledTimes(1);
+    expect(setShowActivityLog).not.toHaveBeenCalled();
+
+    // Active transfer: quitApp() is NOT called.
+    quitApp.mockClear();
+    const busyQuit = await compileHandleQuit({
+      activeTransferRef: { current: { id: 't1' } },
+      batchOperationPendingRef: { current: null },
+      transfersInFlightRef: { current: 0 },
+      transferQueue: { hasActiveTransfersNow: () => false },
+      cloudSyncing: false,
+      setShowActivityLog,
+      quitApp,
+    });
+    busyQuit();
+    expect(quitApp).not.toHaveBeenCalled();
+    expect(setShowActivityLog).toHaveBeenCalledWith(true);
+
+    // AeroCloud syncing: quitApp() is NOT called.
+    quitApp.mockClear();
+    setShowActivityLog.mockClear();
+    const cloudQuit = await compileHandleQuit({
+      activeTransferRef: { current: null },
+      batchOperationPendingRef: { current: null },
+      transfersInFlightRef: { current: 0 },
+      transferQueue: { hasActiveTransfersNow: () => false },
+      cloudSyncing: true,
+      setShowActivityLog,
+      quitApp,
+    });
+    cloudQuit();
+    expect(quitApp).not.toHaveBeenCalled();
+    expect(setShowActivityLog).toHaveBeenCalledWith(true);
+  });
+
+  it('7ALiVU: pending save_remote_file refuses quit and settling it allows quit (resolve and reject)', async () => {
+    for (const outcome of ['resolve', 'reject'] as const) {
+      const batchGenerationRef = { current: 0 };
+      const transfersInFlightRef = { current: 0 };
+      let settleSave!: () => void;
+      let failSave!: (err: Error) => void;
+      const invoke = vi.fn((cmd: string) => {
+        if (cmd === 'provider_connection_generation') return Promise.resolve(1);
+        if (cmd === 'save_remote_file') {
+          return new Promise<void>((resolve, reject) => {
+            settleSave = resolve;
+            failSave = reject;
+          });
+        }
+        return Promise.resolve(undefined);
+      });
+      const saveDevToolsFile = await compileSaveDevToolsFile({
+        batchGenerationRef,
+        transfersInFlightRef,
+        invoke,
+      });
+      const quitApp = vi.fn(async () => undefined);
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef,
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        setShowActivityLog: vi.fn(),
+        quitApp,
+      });
+
+      const pending = saveDevToolsFile('hello', {
+        name: 'note.txt',
+        path: '/note.txt',
+        isRemote: true,
+        target: { sessionId: 's1' },
+      });
+      // Let microtasks advance to save_remote_file.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(transfersInFlightRef.current).toBe(1);
+
+      // Quit while save_remote_file is pending must be refused.
+      handleQuit();
+      expect(quitApp).not.toHaveBeenCalled();
+
+      if (outcome === 'resolve') {
+        settleSave();
+        await pending;
+      } else {
+        failSave(new Error('network reset'));
+        await expect(pending).rejects.toThrow('network reset');
+      }
+      expect(transfersInFlightRef.current).toBe(0);
+
+      // Once settled, Quit proceeds.
+      handleQuit();
+      expect(quitApp).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('7ALiVc: refused quit still shows its warning toast when showToastNotifications is false', async () => {
+    const addToast = vi.fn();
+    const addToastWithAction = vi.fn();
+    const unmount = await mountToastListener({
+      showToastNotifications: false,
+      addToast,
+      addToastWithAction,
+    });
+    try {
+      // Ambient toast without important:true is suppressed when notifications are off.
+      window.dispatchEvent(
+        new CustomEvent('aeroftp-toast', { detail: { type: 'info', title: 'ambient' } }),
+      );
+      expect(addToast).not.toHaveBeenCalled();
+
+      const quitApp = vi.fn(async () => undefined);
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef: { current: 1 },
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        setShowActivityLog: vi.fn(),
+        quitApp,
+      });
+      handleQuit();
+      expect(quitApp).not.toHaveBeenCalled();
+      expect(addToast).toHaveBeenCalledWith(
+        'warning',
+        'transfer.crossProfile.transferInProgress',
+        undefined,
+        undefined,
+      );
+    } finally {
+      unmount();
+    }
+  });
+
+  it('7ALiVh: idle journal-restored row allows quit, retried queued row refuses quit', async () => {
+    let queue!: ReturnType<typeof useTransferQueue>;
+    const Probe = () => {
+      queue = useTransferQueue();
+      return null;
+    };
+    await act(async () => {
+      root!.render(createElement(Probe));
+    });
+
+    const quitApp = vi.fn(async () => undefined);
+    const handleQuit = await compileHandleQuit({
+      activeTransferRef: { current: null },
+      batchOperationPendingRef: { current: null },
+      transfersInFlightRef: { current: 0 },
+      transferQueue: queue,
+      cloudSyncing: false,
+      setShowActivityLog: vi.fn(),
+      quitApp,
+    });
+
+    // Case 1: journal entry restored, not retried -> Quit proceeds.
+    let restoredId = '';
+    await act(async () => {
+      restoredId = queue.addItem('backup.tar', '/backup.tar', 2048, 'upload', { restored: true });
+    });
+    expect(queue.getItemNow(restoredId)?.status).toBe('pending');
+    expect(queue.getItemNow(restoredId)?.restored).toBe(true);
+    handleQuit();
+    expect(quitApp).toHaveBeenCalledTimes(1);
+
+    // Case 2: per-item retry on the restored entry, still queued as pending -> Quit refused.
+    quitApp.mockClear();
+    await act(async () => {
+      queue.retryItem(restoredId);
+    });
+    expect(queue.getItemNow(restoredId)?.status).toBe('pending');
+    expect(queue.getItemNow(restoredId)?.restored).toBe(false);
+    handleQuit();
+    expect(quitApp).not.toHaveBeenCalled();
   });
 });

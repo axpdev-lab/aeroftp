@@ -3095,6 +3095,7 @@ const App: React.FC = () => {
         batchPending: batchOperationPendingRef.current,
         inFlight: transfersInFlightRef.current,
         queueActive: transferQueue.hasActiveTransfersNow(),
+        cloudSyncing,
       })
     ) {
       setShowActivityLog(true);
@@ -3103,6 +3104,7 @@ const App: React.FC = () => {
           detail: {
             type: 'warning',
             title: t('transfer.crossProfile.transferInProgress'),
+            important: true,
           },
         }),
       );
@@ -12701,7 +12703,7 @@ const App: React.FC = () => {
 
   /** The editor's save: a local file to its path, a remote one to its own
    *  server only (see `PreviewFile.target`). */
-  const saveDevToolsFile = useLatestCallback(async (content: string, file: PreviewFile) => {
+  const saveDevToolsFile = useLatestCallback(withTransferGeneration(async (content: string, file: PreviewFile) => {
     // A remote file is its server's: saved after a switch to another
     // tab, the content went to the file at the same path there.
     // A refused or failed save rejects, so the editor keeps the buffer
@@ -12749,7 +12751,7 @@ const App: React.FC = () => {
     } catch {
       // The panel shows its own error; the file was saved.
     }
-  });
+  }));
 
   // `requireOverlay` is the caller's: before the connect no session can place
   // a scope under the login folder, so a default read here left it unplaced.

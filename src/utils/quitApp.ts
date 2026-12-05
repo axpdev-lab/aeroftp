@@ -20,6 +20,7 @@ export interface TransferActivity {
   batchPending: unknown;
   inFlight: number;
   queueActive: boolean;
+  cloudSyncing?: boolean;
 }
 
 /**
@@ -29,7 +30,13 @@ export interface TransferActivity {
  * surfaces the queue instead.
  */
 export function hasActiveTransfers(a: TransferActivity): boolean {
-  return Boolean(a.activeTransfer) || Boolean(a.batchPending) || a.inFlight > 0 || a.queueActive;
+  return (
+    Boolean(a.activeTransfer) ||
+    Boolean(a.batchPending) ||
+    a.inFlight > 0 ||
+    a.queueActive ||
+    Boolean(a.cloudSyncing)
+  );
 }
 
 /**
