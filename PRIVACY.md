@@ -1,6 +1,6 @@
 # AeroFTP Privacy Policy
 
-*Last updated: 2026-10-26*
+*Last updated: 2026-12-05*
 
 ## Overview
 
@@ -20,7 +20,7 @@ AeroFTP stores the following data **exclusively on your local machine**:
 - **Chat history**: AI assistant conversations, if used, are stored in a local SQLite database. You can delete all chat history at any time from Settings.
 - **Sync journals**: Transfer logs for the AeroSync feature. You can clear them at any time, or remove entries older than 30 days, from the journal history dialog.
 - **File tags**: Color labels assigned to local files. Stored in a local SQLite database.
-- **Logs**: The app's diagnostic log, `AeroFTP.log`. When it reaches 5 MB it is renamed with the date and time (`AeroFTP_<date>.log`) and a new file starts; the three most recent renamed files are kept and older ones are deleted, so the logs take at most 20 MB. They are in `%LOCALAPPDATA%\com.aeroftp.AeroFTP\logs\` on Windows, `~/.local/share/com.aeroftp.AeroFTP/logs/` on Linux (under `$XDG_DATA_HOME` when that is set) and `~/Library/Logs/com.aeroftp.AeroFTP/` on macOS. The portable Windows build keeps them in `data\logs\` inside its own folder; versions up to 4.2.4 wrote the log to the Windows path above instead. The command-line tool writes no log file: what `-v` asks for goes to the terminal.
+- **Logs**: The app's diagnostic log, `AeroFTP.log`. When it reaches 5 MiB it is renamed with the date and time (`AeroFTP_<date>.log`) and a new file starts. AeroFTP keeps the three most recent renamed files and deletes older ones when it starts and then every hour; it never deletes other files in the log folder. They are in `%LOCALAPPDATA%\com.aeroftp.AeroFTP\logs\` on Windows, `~/.local/share/com.aeroftp.AeroFTP/logs/` on Linux (under `$XDG_DATA_HOME` when that is set) and `~/Library/Logs/com.aeroftp.AeroFTP/` on macOS. The portable Windows build keeps them in `data\logs\` inside its own folder; versions up to 4.2.4 wrote the log to the Windows path above instead. The command-line tool writes no log file: what `-v` asks for goes to the terminal.
 
 All local data can be deleted by removing the AeroFTP application data directories. After an update more than one of these can exist at the same time, because a directory named after the previous application identifier is left in place rather than moved or removed. Remove every one of them that exists, rather than choosing between them:
 - **Linux**: `~/.config/aeroftp/`, `~/.local/share/app.aeroftp.AeroFTP/`, and `~/.local/share/com.aeroftp.AeroFTP/` (installations made before the identifier changed)
