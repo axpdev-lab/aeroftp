@@ -29154,6 +29154,10 @@ pub fn run() {
                 // INFO (`write_command; command=Auth(...)`, raw Hello bytes),
                 // a dozen lines on every start; its warnings and errors stay.
                 .filter(|metadata| gui_log_admits(metadata.target(), metadata.level()))
+                // The plugin defaults (40 KB, KeepOne) delete the whole file
+                // at every rotation: see GUI_LOG_MAX_FILE_SIZE.
+                .max_file_size(GUI_LOG_MAX_FILE_SIZE)
+                .rotation_strategy(gui_log_rotation())
                 // Stdout, the log file and the Webview fan-out (the `log://log`
                 // event consumed by the in-app DebugPanel).
                 .targets(
@@ -31198,6 +31202,24 @@ fn gui_log_file_target() -> Option<tauri_plugin_log::TargetKind> {
     }
 }
 
+/// Size at which the GUI log file rotates. The plugin default is 40 KB with
+/// `RotationStrategy::KeepOne`, which deletes the file at every rotation: at
+/// the Trace level our crates log at, one start (heal, register, first sync)
+/// passed 40 KB, so the log restarted mid-session and the diagnostic bundle,
+/// the MCP debug snapshot and bug reports lost the lines that mattered.
+const GUI_LOG_MAX_FILE_SIZE: u128 = 5 * 1024 * 1024;
+
+/// Rotated GUI log files kept beside the active one (`AeroFTP_<date>.log`),
+/// so the folder stays bounded at (1 + this) x [`GUI_LOG_MAX_FILE_SIZE`]. The
+/// plugin prunes only files named `AeroFTP_<date>.log` in the log folder,
+/// which belongs to AeroFTP (installed or portable `data/logs`).
+const GUI_LOG_ROTATED_KEEP: usize = 3;
+
+/// Rotation for the GUI log: archive the full file, never delete it.
+fn gui_log_rotation() -> tauri_plugin_log::RotationStrategy {
+    tauri_plugin_log::RotationStrategy::KeepSome(GUI_LOG_ROTATED_KEEP)
+}
+
 /// Dependency targets the GUI log keeps only from WARN up: what they write at
 /// INFO is protocol chatter. `tracing::span` is where `tracing`'s log support
 /// writes span creation for crates such as zbus.
@@ -31218,10 +31240,33 @@ fn gui_log_admits(target: &str, level: log::Level) -> bool {
 #[cfg(test)]
 mod gui_log_filter_tests {
     use super::{
-        decide_extract_webview_lookup, gui_log_admits, should_exit_on_extract_exhaustion,
-        ExtractWebviewLookup,
+        decide_extract_webview_lookup, gui_log_admits, gui_log_rotation,
+        should_exit_on_extract_exhaustion, ExtractWebviewLookup, GUI_LOG_MAX_FILE_SIZE,
+        GUI_LOG_ROTATED_KEEP,
     };
     use log::Level;
+
+    /// The GUI log must outlive one start and keep its history across a
+    /// rotation: never the plugin defaults (40 KB, KeepOne deletes the file),
+    /// and a bounded folder.
+    #[test]
+    fn gui_log_rotates_by_archiving_with_a_bounded_folder() {
+        assert!(
+            GUI_LOG_MAX_FILE_SIZE >= 1024 * 1024,
+            "{GUI_LOG_MAX_FILE_SIZE}"
+        );
+        assert!(
+            matches!(
+                gui_log_rotation(),
+                tauri_plugin_log::RotationStrategy::KeepSome(n) if n == GUI_LOG_ROTATED_KEEP
+            ),
+            "{:?}",
+            gui_log_rotation()
+        );
+        assert!((1..=10).contains(&GUI_LOG_ROTATED_KEEP));
+        let bound = (1 + GUI_LOG_ROTATED_KEEP as u128) * GUI_LOG_MAX_FILE_SIZE;
+        assert!(bound <= 64 * 1024 * 1024, "{bound}");
+    }
 
     #[test]
     fn extract_window_lookup_retries_while_pending_and_opens_on_recovery() {
