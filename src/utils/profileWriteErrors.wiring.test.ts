@@ -95,7 +95,7 @@ function settingsSaveFixture(launchOnStartup: boolean, autostartAtOpen: boolean 
     Object.assign(f.context, {
         saveState: 'idle', settings,
         settingsBase: { current: { ...settings } }, settingsDraft: { current: { ...settings } },
-        autostartAtOpen: { current: autostartAtOpen }, autostartEditRevision: { current: 0 }, autostartTouched: { current: touched }, portableMode,
+        autostartAtOpen: { current: autostartAtOpen }, autostartEditRevision: { current: 0 }, autostartOsWriteCount: { current: 0 }, autostartTouched: { current: touched }, portableMode,
         panelOpen: { current: true }, ConnectScope, bindSettingsScope: async (scope: ConnectScope) => scope,
         mergeAppSettingsDraft, normalizeGuiPresentation, updateAppSettings: vi.fn(async () => ({ ...settings })),
         clampAppFontSize: (v: unknown) => v, normalizeAppFontFamily: (v: unknown) => v, clampIntroHubIconSize: (v: unknown) => v,
@@ -206,7 +206,7 @@ describe('saved profile write rejection in production handlers', () => {
             saveState: 'idle', settings: { fontSize: 14, fontFamily: 'system', introHubIconSize: 32 },
             settingsBase: { current: { fontSize: 12, fontFamily: 'system', introHubIconSize: 32 } },
             settingsDraft: { current: { fontSize: 14, fontFamily: 'system', introHubIconSize: 32 } },
-            autostartAtOpen: { current: null }, autostartEditRevision: { current: 0 }, autostartTouched: { current: false },
+            autostartAtOpen: { current: null }, autostartEditRevision: { current: 0 }, autostartOsWriteCount: { current: 0 }, autostartTouched: { current: false },
             portableMode: null,
             panelOpen: { current: true }, ConnectScope, bindSettingsScope: async (scope: ConnectScope) => scope,
             mergeAppSettingsDraft, normalizeGuiPresentation, updateAppSettings: vi.fn(async mutate => mutate({ fontSize: 12 })),
@@ -370,10 +370,11 @@ describe('saved profile write rejection in production handlers', () => {
         let resolveEnabled!: (enabled: boolean) => void;
         const isAutostartEnabled = vi.fn(() => new Promise<boolean>(resolve => { resolveEnabled = resolve; }));
         const autostartEditRevision = { current: 0 };
+        const autostartOsWriteCount = { current: 0 };
         const autostartAtOpen = { current: null };
         const setSettings = vi.fn();
         const pending = snippet(settingsSource.slice(start, end), {
-            portableMode: false, autostartEditRevision, autostartAtOpen, isAutostartEnabled, setSettings,
+            portableMode: false, autostartEditRevision, autostartOsWriteCount, autostartAtOpen, isAutostartEnabled, setSettings,
             installFormat: null, setAutostartHintKey: vi.fn(), isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey,
             storeStartupTaskState: vi.fn(async () => null),
         });
@@ -381,11 +382,38 @@ describe('saved profile write rejection in production handlers', () => {
         autostartEditRevision.current++;
         resolveEnabled(false);
         await pending;
-        // The stale read must not replace the baseline either: a later save
-        // compares against autostartAtOpen and would otherwise skip the
-        // StartupTask command.
-        expect(autostartAtOpen.current).toBe(null);
+        // Same OS-write count: the baseline tracks the OS even when the edit
+        // revision changed; hint and checkbox are skipped instead.
+        expect(autostartAtOpen.current).toBe(false);
         expect(setSettings).not.toHaveBeenCalled();
+    });
+
+    it('keystore import refresh discards the whole result when an OS write completed during the read', async () => {
+        const marker = settingsSource.indexOf('// The import may have toggled OS-level');
+        const start = settingsSource.indexOf('if (portableMode === false) {', marker);
+        const end = settingsSource.indexOf('                                                                            } catch (e) {', start);
+        let resolveEnabled!: (enabled: boolean) => void;
+        const isAutostartEnabled = vi.fn(() => new Promise<boolean>(resolve => { resolveEnabled = resolve; }));
+        const autostartEditRevision = { current: 0 };
+        const autostartOsWriteCount = { current: 0 };
+        const autostartAtOpen = { current: true };
+        const setSettings = vi.fn();
+        const setAutostartHintKey = vi.fn();
+        const pending = snippet(settingsSource.slice(start, end), {
+            portableMode: false, autostartEditRevision, autostartOsWriteCount, autostartAtOpen, isAutostartEnabled, setSettings,
+            installFormat: null, setAutostartHintKey, isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey,
+            storeStartupTaskState: vi.fn(async () => null),
+        });
+        await vi.waitFor(() => expect(isAutostartEnabled).toHaveBeenCalledOnce());
+        // A save completes the OS write while the import read is in flight.
+        autostartOsWriteCount.current++;
+        resolveEnabled(false);
+        await pending;
+        // The whole stale result is discarded: baseline, hint and checkbox stay
+        // at the saved values, so a later Disable save still sends the command.
+        expect(autostartAtOpen.current).toBe(true);
+        expect(setSettings).not.toHaveBeenCalled();
+        expect(setAutostartHintKey).not.toHaveBeenCalled();
     });
 
     it.each(['handleDuplicate', 'handleRenameSubmit', 'confirmDelete', 'handleDrop'] as const)('IntroHub %s never publishes unpersisted state', async name => {

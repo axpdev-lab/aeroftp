@@ -404,6 +404,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
     const [autostartHintKey, setAutostartHintKey] = useState<string | null>(null);
     const autostartAtOpen = useRef<boolean | null>(null);
     const autostartEditRevision = useRef(0);
+    // Counts completed OS autostart writes: a post-import read that started
+    // before one of them is discarded whole, whatever the edit revision.
+    const autostartOsWriteCount = useRef(0);
     // Whether the user changed the autostart checkbox since the panel opened:
     // Save Changes writes the OS state only for such an edit.
     const autostartTouched = useRef(false);
@@ -949,10 +952,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                         if (!isKnownStartupTaskState(state)) throw new Error(`unknown StartupTask state "${state}"`);
                         const enabled = startupTaskEnabled(state);
                         autostartAtOpen.current = enabled;
-                        // A completed OS save invalidates any post-import read
-                        // still in flight: bump the revision so its result is
-                        // discarded whole (baseline, hint and checkbox).
-                        autostartEditRevision.current++;
+                        autostartOsWriteCount.current++;
                         if (autostartEditRevision.current === revision) {
                             setAutostartHintKey(startupTaskHintKey(state));
                             setSettings((prev) => ({ ...prev, launchOnStartup: enabled }));
@@ -976,7 +976,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                             await disableAutostart();
                         }
                         autostartAtOpen.current = captured.launchOnStartup;
-                        autostartEditRevision.current++;
+                        autostartOsWriteCount.current++;
                     }
                 } catch (e) {
                     logger.debug('Autostart toggle failed:', e);
@@ -3931,6 +3931,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                                                                                         const revision = autostartEditRevision.current;
                                                                                         const msix = isMsixInstall(installFormat);
                                                                                         const info = msix ? await storeStartupTaskState() : null;
+                                                                                        const osWrites = autostartOsWriteCount.current;
                                                                                         // A packaged build never falls back to the
                                                                                         // autostart plugin when the StartupTask read
                                                                                         // fails: the toggle keeps its current value
@@ -3939,15 +3940,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                                                                                         const enabled = msix
                                                                                             ? known ? startupTaskEnabled(info!.state) : null
                                                                                             : await isAutostartEnabled().catch(() => null);
+                                                                                        // A completed OS write since this read started invalidates the whole
+                                                                                        // result: baseline, hint and checkbox stay at the saved values.
+                                                                                        if (autostartOsWriteCount.current !== osWrites) return;
                                                                                         if (enabled !== null) {
+                                                                                            autostartAtOpen.current = enabled;
+                                                                                            // The hint and the checkbox follow the edit revision only: a checkbox
+                                                                                            // edit made during the read is newer.
                                                                                             if (autostartEditRevision.current === revision) {
                                                                                                 autostartEditRevision.current++;
-                                                                                                // The saved baseline is protected too: an older import read
-                                                                                                // returning after a successful save must not replace it.
-                                                                                                autostartAtOpen.current = enabled;
-                                                                                                // Publish the hint together with the state, only under the
-                                                                                                // revision guard: a stale read must not overwrite the hint of
-                                                                                                // a newer checkbox edit.
                                                                                                 if (msix && known) setAutostartHintKey(startupTaskHintKey(info!.state));
                                                                                                 setSettings(prev => ({ ...prev, launchOnStartup: enabled }));
                                                                                             }
