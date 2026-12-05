@@ -137,6 +137,15 @@ jobs:
           fi
           echo "manifest riproducibile: $first"
 
+      # The emitter deletes the `#![cfg(feature = "aerorsync")]` gate from the
+      # module sources; where that gate sat between two blank lines the
+      # emitted file once carried a doubled blank line and only failed here,
+      # because no lane checked fmt on the emitted crate. Guard it right after
+      # the emission so the regression cannot come back.
+      - name: The emitted crate is rustfmt-clean
+        working-directory: target/aerorsync-standalone
+        run: cargo fmt --all -- --check
+
       - name: The module compiles alone
         working-directory: target/aerorsync-standalone
         run: cargo check --all-targets
