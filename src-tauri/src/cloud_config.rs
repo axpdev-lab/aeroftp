@@ -5,7 +5,10 @@
 // Persistent cloud sync configuration storage
 #![allow(dead_code)]
 
-use crate::cloud_filter_policy::keep_volume_guid;
+use crate::cloud_filter_policy::{
+    exclusion_verdict, heal_entry_action, keep_volume_guid, retain_after_api, DirIdentity,
+    ExclusionVerdict, HealAction,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -478,7 +481,7 @@ pub fn keep_entries_for(
     persisted: &[SyncRootEntry],
     excluded_records: &[(PathBuf, Option<String>)],
     pass_guid: &[(PathBuf, String)],
-    current_guid: impl Fn(&Path) -> Option<String>,
+    mut current_guid: impl FnMut(&Path) -> Option<String>,
 ) -> Vec<SyncRootEntry> {
     keep.iter()
         .map(|p| {
@@ -508,6 +511,217 @@ pub fn keep_entries_for(
             }
         })
         .collect()
+}
+
+/// One heal pass over the persisted sync roots plus `extra`, with every OS
+/// touch injected: `facts` (absence_facts), `volume` (volume_guid_of_dir),
+/// `identity` (path_dir_identity), `unregister` (unregister_if_owned_inner)
+/// and `save_roots` (save_registered_sync_roots_locked). The Windows
+/// `heal_orphan_roots` wrapper calls this with the real Win32 functions; the
+/// unit tests drive it end to end with scripted lookups, so the production
+/// exclusion-to-sidecar rewrite is covered on every CI runner. The sidecar is
+/// read strictly at the start, in the same serialized boundary as the rewrite
+/// at the end (the caller holds the ops lock). Returns the failed paths; a
+/// save error is propagated without overwriting the file.
+#[allow(clippy::too_many_arguments)]
+pub fn run_heal_pass_with(
+    extra: &[PathBuf],
+    keep: &[PathBuf],
+    exclude: &[PathBuf],
+    persisted: Vec<SyncRootEntry>,
+    facts: &mut dyn FnMut(&Path) -> Option<(bool, bool)>,
+    volume: &mut dyn FnMut(&Path) -> Option<String>,
+    identity: &mut dyn FnMut(&Path) -> Option<DirIdentity>,
+    unregister: &mut dyn FnMut(&Path) -> Result<bool, String>,
+    save_roots: &mut dyn FnMut(&[SyncRootEntry]) -> Result<(), String>,
+) -> Result<Vec<PathBuf>, String> {
+    // Persisted entries carry the volume GUID recorded at registration;
+    // `extra` candidates are not persisted (current config folder or the
+    // synthetic default): a persisted entry with the same path wins.
+    let mut all: Vec<(SyncRootEntry, bool)> = persisted.iter().map(|e| (e.clone(), true)).collect();
+    for p in extra.iter() {
+        if !persisted.iter().any(|e| &e.path == p) {
+            all.push((
+                SyncRootEntry {
+                    path: p.clone(),
+                    volume_guid: None,
+                },
+                false,
+            ));
+        }
+    }
+    let mut candidates: Vec<(SyncRootEntry, bool)> = Vec::new();
+    // Candidates that may be the live root under a different path spelling,
+    // on a reused drive letter, or on an unverifiable/absent volume: never
+    // deregistered here, kept in the sidecar for a retry.
+    let mut retry: Vec<SyncRootEntry> = Vec::new();
+    // Dedup by the full entry: two records of the same path on different
+    // volumes are separate candidates and must both survive the heal.
+    let mut seen: Vec<SyncRootEntry> = Vec::new();
+    // Volume GUID resolved in this pass per path, for entries that went to
+    // the API path with a resolvable volume (used as keep fallback). The
+    // Excluded arm also aliases the candidate's volume under each excluded
+    // spelling, so a keep path with different casing still finds it.
+    let mut pass_guid: Vec<(PathBuf, String)> = Vec::new();
+    // (excluded spelling, candidate volume GUID) pairs learned in the
+    // Excluded arm, used as keep fallback records for the excluded path.
+    let mut excluded_records: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for (entry, is_persisted) in all {
+        if seen.contains(&entry) {
+            continue;
+        }
+        seen.push(entry.clone());
+        let p = entry.path.clone();
+        // NotFound confirmed (no reparse follow) -> absent; anything else
+        // (exists or an uncertain metadata error) counts as exists, so the
+        // candidate still reaches the Cloud Filter API by path.
+        let (exists, parent_ok) = match facts(&p) {
+            Some((_not_found, parent_ok)) => (false, parent_ok),
+            None => (true, true),
+        };
+        let current = if exists {
+            volume(&p)
+        } else {
+            match p.parent() {
+                Some(par) => volume(par),
+                None => None,
+            }
+        };
+        match heal_entry_action(
+            exists,
+            parent_ok,
+            entry.volume_guid.as_deref(),
+            current.as_deref(),
+            is_persisted,
+        ) {
+            HealAction::Drop => {
+                tracing::info!(
+                    "Heal candidate {:?} is absent on its recorded volume (or never persisted): dropped from the sidecar",
+                    p
+                );
+                continue;
+            }
+            HealAction::Keep => {
+                tracing::warn!(
+                    "Heal candidate {:?} is on a reused or unverifiable volume: kept for retry, no cleanup on the mounted volume",
+                    p
+                );
+                retry.push(entry);
+                continue;
+            }
+            HealAction::Api => {
+                if let Some(g) = &current {
+                    pass_guid.push((p.clone(), g.clone()));
+                }
+            }
+        }
+        let candidate_id = identity(&p);
+        let mut verdict = ExclusionVerdict::Distinct;
+        let mut excluded_by: Vec<PathBuf> = Vec::new();
+        for ex in exclude.iter() {
+            match exclusion_verdict(ex == &p, candidate_id, identity(ex)) {
+                ExclusionVerdict::Excluded => {
+                    verdict = ExclusionVerdict::Excluded;
+                    excluded_by.push(ex.clone());
+                }
+                ExclusionVerdict::Inconclusive => {
+                    if verdict != ExclusionVerdict::Excluded {
+                        verdict = ExclusionVerdict::Inconclusive;
+                    }
+                }
+                ExclusionVerdict::Distinct => {}
+            }
+        }
+        match verdict {
+            ExclusionVerdict::Excluded => {
+                // Carry what exclusion learned into the keep fallback first:
+                // alias the candidate's volume under each excluded spelling,
+                // before `entry` is possibly moved into `retry` below.
+                for ex in &excluded_by {
+                    excluded_records.push((ex.clone(), entry.volume_guid.clone()));
+                    if let Some(g) = &current {
+                        pass_guid.push((ex.clone(), g.clone()));
+                    }
+                }
+                // A persisted entry with an unknown volume is retained here:
+                // exclusion says nothing about the original volume.
+                if retain_after_api(entry.volume_guid.as_deref(), is_persisted) {
+                    tracing::info!(
+                        "Heal candidate {:?} is excluded but has no recorded volume: kept for retry",
+                        p
+                    );
+                    retry.push(entry);
+                }
+            }
+            ExclusionVerdict::Inconclusive => {
+                tracing::warn!(
+                    "Heal candidate {:?} may be the live root under a different spelling: kept for retry",
+                    p
+                );
+                retry.push(entry);
+            }
+            ExclusionVerdict::Distinct => candidates.push((entry, is_persisted)),
+        }
+    }
+
+    let mut removed = 0usize;
+    let mut failed: Vec<SyncRootEntry> = Vec::new();
+    for (entry, is_persisted) in &candidates {
+        match unregister(&entry.path) {
+            Ok(true) => {
+                removed += 1;
+                // A persisted entry with an unknown volume is never dropped:
+                // a removal on the volume mounted now says nothing about the
+                // original volume.
+                if retain_after_api(entry.volume_guid.as_deref(), *is_persisted) {
+                    tracing::info!(
+                        "Heal candidate {:?}: removed the owned root on the mounted volume, but no recorded volume: kept for retry",
+                        entry.path
+                    );
+                    retry.push(entry.clone());
+                }
+            }
+            Ok(false) => {
+                // A persisted entry with an unknown volume is retained on an
+                // API miss: a miss on the volume mounted now says nothing
+                // about the original volume. Info level: this repeats at
+                // every startup.
+                if retain_after_api(entry.volume_guid.as_deref(), *is_persisted) {
+                    tracing::info!(
+                        "Heal candidate {:?} has no recorded volume and no owned root here: kept for retry",
+                        entry.path
+                    );
+                    retry.push(entry.clone());
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Failed to heal sync root {:?}: {}", entry.path, e);
+                failed.push(entry.clone());
+            }
+        }
+    }
+    tracing::info!(
+        "Cloud Filter heal: {} owned orphan root(s) removed",
+        removed
+    );
+    // Failed and inconclusive candidates stay persisted for a retry, together
+    // with the explicit keep list.
+    // Keep paths (e.g. the live root) are re-tagged with the volume GUID
+    // mounted right now; on resolution failure the GUID resolved in this
+    // pass is used (including the excluded-spelling aliases), and only when
+    // all records of the path agree on one GUID is that recorded GUID kept.
+    // A known GUID is never overwritten with None, and a GUID from another
+    // volume's record is never copied.
+    let keep_entries: Vec<SyncRootEntry> =
+        keep_entries_for(keep, &persisted, &excluded_records, &pass_guid, |p| {
+            volume(p)
+        });
+    let sidecar = merge_sidecar_roots(&failed, &keep_entries);
+    let sidecar = merge_sidecar_roots(&sidecar, &retry);
+    // Propagate a writer error: Disable must not lose the only persisted copy
+    // of a root whose deregistration failed when the retry was not saved.
+    save_roots(&sidecar)?;
+    Ok(failed.into_iter().map(|e| e.path).collect())
 }
 
 /// Overwrite the persisted roots atomically (heal results). The caller must
@@ -955,6 +1169,145 @@ mod tests {
             Some("\\\\?\\Volume{H}\\".to_string())
         });
         assert_eq!(out[0].volume_guid.as_deref(), Some("\\\\?\\Volume{H}\\"));
+    }
+
+    /// wLUR end to end (CodeRabbit 7442076530): persisted `E:\Cloud` with an
+    /// unknown volume, keep and exclude spelled `E:\cloud`. The volume
+    /// lookup returns A on the first call (candidate evaluation) and None
+    /// on the keep lookup: the saved sidecar must hold `E:\cloud` with A,
+    /// never None. Drives the production pass via `run_heal_pass_with`, no
+    /// hand-built aliases.
+    #[test]
+    fn run_heal_pass_with_keeps_excluded_alias_volume_across_casing() {
+        let vol_a = "\\\\?\\Volume{A}\\";
+        let persisted = vec![SyncRootEntry {
+            path: PathBuf::from("E:\\Cloud"),
+            volume_guid: None,
+        }];
+        let keep = vec![PathBuf::from("E:\\cloud")];
+        let exclude = vec![PathBuf::from("E:\\cloud")];
+        let id: DirIdentity = (7, 42);
+        let mut calls = 0usize;
+        let mut volume = |_p: &Path| {
+            calls += 1;
+            if calls == 1 {
+                Some(vol_a.to_string())
+            } else {
+                None
+            }
+        };
+        let mut saved: Option<Vec<SyncRootEntry>> = None;
+        let failed = run_heal_pass_with(
+            &[],
+            &keep,
+            &exclude,
+            persisted,
+            &mut |_p: &Path| None, // the path exists
+            &mut volume,
+            &mut |_p: &Path| Some(id),  // same directory for both spellings
+            &mut |_p: &Path| Ok(false), // API miss
+            &mut |roots: &[SyncRootEntry]| {
+                saved = Some(roots.to_vec());
+                Ok(())
+            },
+        );
+        assert!(failed.unwrap().is_empty());
+        let saved = saved.unwrap();
+        let keep_entry = saved
+            .iter()
+            .find(|e| e.path == Path::new("E:\\cloud"))
+            .expect("keep entry in the sidecar");
+        assert_eq!(keep_entry.volume_guid.as_deref(), Some(vol_a));
+        assert!(!saved
+            .iter()
+            .any(|e| e.path == Path::new("E:\\cloud") && e.volume_guid.is_none()));
+    }
+
+    /// Second wLUR axis: with every volume lookup failing, the keep entry's
+    /// GUID comes from the persisted records only when all of them agree on
+    /// it (never copied from another volume's record).
+    #[test]
+    fn run_heal_pass_with_recorded_guid_when_all_records_agree() {
+        let vol_a = "\\\\?\\Volume{A}\\";
+        let persisted = vec![SyncRootEntry {
+            path: PathBuf::from("E:\\Cloud"),
+            volume_guid: Some(vol_a.to_string()),
+        }];
+        let keep = vec![PathBuf::from("E:\\Cloud")];
+        let exclude = vec![PathBuf::from("E:\\Cloud")];
+        let id: DirIdentity = (7, 42);
+        let mut saved: Option<Vec<SyncRootEntry>> = None;
+        let failed = run_heal_pass_with(
+            &[],
+            &keep,
+            &exclude,
+            persisted,
+            &mut |_p: &Path| None,
+            &mut |_p: &Path| None, // the volume never resolves
+            &mut |_p: &Path| Some(id),
+            &mut |_p: &Path| Ok(false),
+            &mut |roots: &[SyncRootEntry]| {
+                saved = Some(roots.to_vec());
+                Ok(())
+            },
+        );
+        assert!(failed.unwrap().is_empty());
+        let saved = saved.unwrap();
+        let keep_entry = saved
+            .iter()
+            .find(|e| e.path == Path::new("E:\\Cloud"))
+            .expect("keep entry in the sidecar");
+        assert_eq!(keep_entry.volume_guid.as_deref(), Some(vol_a));
+    }
+
+    /// Conflicting persisted records for the same path: the keep entry is
+    /// saved with None (nothing is copied from another volume's record) and
+    /// both records survive in the sidecar as retries.
+    #[test]
+    fn run_heal_pass_with_conflicting_records_keep_none_and_both_retries() {
+        let vol_a = "\\\\?\\Volume{A}\\";
+        let vol_b = "\\\\?\\Volume{B}\\";
+        let persisted = vec![
+            SyncRootEntry {
+                path: PathBuf::from("E:\\Cloud"),
+                volume_guid: Some(vol_a.to_string()),
+            },
+            SyncRootEntry {
+                path: PathBuf::from("E:\\Cloud"),
+                volume_guid: Some(vol_b.to_string()),
+            },
+        ];
+        let keep = vec![PathBuf::from("E:\\Cloud")];
+        let exclude = vec![PathBuf::from("E:\\Cloud")];
+        let id: DirIdentity = (7, 42);
+        let mut saved: Option<Vec<SyncRootEntry>> = None;
+        let failed = run_heal_pass_with(
+            &[],
+            &keep,
+            &exclude,
+            persisted,
+            &mut |_p: &Path| None,
+            &mut |_p: &Path| None, // the volume never resolves
+            &mut |_p: &Path| Some(id),
+            &mut |_p: &Path| Ok(false),
+            &mut |roots: &[SyncRootEntry]| {
+                saved = Some(roots.to_vec());
+                Ok(())
+            },
+        );
+        assert!(failed.unwrap().is_empty());
+        let saved = saved.unwrap();
+        let keep_entry = saved
+            .iter()
+            .find(|e| e.path == Path::new("E:\\Cloud") && e.volume_guid.is_none())
+            .expect("keep entry with None in the sidecar");
+        assert_eq!(keep_entry.volume_guid, None);
+        assert!(saved
+            .iter()
+            .any(|e| e.path == Path::new("E:\\Cloud") && e.volume_guid.as_deref() == Some(vol_a)));
+        assert!(saved
+            .iter()
+            .any(|e| e.path == Path::new("E:\\Cloud") && e.volume_guid.as_deref() == Some(vol_b)));
     }
 
     /// A legacy sidecar holding plain path strings reads back with an unknown
