@@ -3329,6 +3329,12 @@ impl StorageProvider for SftpProvider {
         if path.starts_with('/') {
             return Ok(path.to_string());
         }
+        // The name must be a file's own: `.`, `..` or a trailing slash name a
+        // folder, which the lexical join below would turn into its parent's
+        // entry.
+        if matches!(path.rsplit('/').next(), None | Some("" | "." | "..")) {
+            return Err(ProviderError::InvalidPath(path.to_string()));
+        }
         let lexical = self.normalize_path(path);
         let Some(sftp) = &self.sftp else {
             return Err(ProviderError::NotConnected);
