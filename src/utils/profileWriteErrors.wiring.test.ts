@@ -435,6 +435,14 @@ describe('saved profile write rejection in production handlers', () => {
         const anchor = settingsSource.indexOf('const read = msix');
         const start = settingsSource.lastIndexOf('let disposed = false;', anchor);
         const end = settingsSource.indexOf('return () => { disposed = true; };', start);
+        // Await the full read chain: the .then/.catch handlers are attached to
+        // `read` before this await, so awaiting it runs them before assertions.
+        return settingsSource.slice(start, end) + '\n        await read;';
+    };
+    const importRefreshEffect = () => {
+        const marker = settingsSource.indexOf('// The import may have toggled OS-level');
+        const start = settingsSource.indexOf('if (portableMode === false) {', marker);
+        const end = settingsSource.indexOf('                                                                            } catch (e) {', start);
         return settingsSource.slice(start, end);
     };
     const readFixture = (storeStartupTaskState: ReturnType<typeof vi.fn>) => ({
@@ -465,6 +473,36 @@ describe('saved profile write rejection in production handlers', () => {
         expect(ctx.setAutostartHintKey).not.toHaveBeenCalled();
         expect(ctx.autostartAtOpen.current).toBeNull();
         expect(ctx.setSettings).not.toHaveBeenCalled();
+    });
+
+    it('keystore import refresh sets the baseline to unknown when the MSIX read is unavailable, so a later save still sends the command', async () => {
+        let resolveState!: (info: null) => void;
+        const storeStartupTaskState = vi.fn(() => new Promise<null>(resolve => { resolveState = resolve; }));
+        const autostartEditRevision = { current: 0 };
+        const autostartOsWriteCount = { current: 0 };
+        const autostartAtOpen = { current: false };
+        const setSettings = vi.fn();
+        const setAutostartHintKey = vi.fn();
+        const pending = snippet(importRefreshEffect(), {
+            portableMode: false, autostartEditRevision, autostartOsWriteCount, autostartAtOpen, isAutostartEnabled: vi.fn(),
+            setSettings, installFormat: 'msix', setAutostartHintKey,
+            isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey, storeStartupTaskState,
+        });
+        await vi.waitFor(() => expect(storeStartupTaskState).toHaveBeenCalledOnce());
+        resolveState(null);
+        await pending;
+        // No newer OS write during the read and the read is unavailable: the
+        // baseline becomes unknown, the checkbox keeps its saved value.
+        expect(autostartAtOpen.current).toBeNull();
+        expect(setSettings).not.toHaveBeenCalled();
+        // A check-and-uncheck save (captured false) must still send the disable
+        // command instead of skipping it against the stale saved baseline.
+        const f = settingsSaveFixture(false, null, false);
+        f.context.installFormat = 'msix';
+        f.context.storeStartupTaskSet = vi.fn(async () => 'disabled');
+        const fn = await execute(settingsSource, ['handleSave'], f.context);
+        await fn.handleSave();
+        expect(f.context.storeStartupTaskSet).toHaveBeenCalledWith(false);
     });
 
     it('a successful MSIX read publishes the verified value and clears the Unknown label', async () => {

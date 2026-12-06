@@ -3964,6 +3964,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                                                                                                 if (msix && known) setAutostartHintKey(startupTaskHintKey(info!.state));
                                                                                                 setSettings(prev => ({ ...prev, launchOnStartup: enabled }));
                                                                                             }
+                                                                                        } else if (autostartOsWriteCount.current === osWrites && enabled === null) {
+                                                                                            // The refresh read is unavailable and no newer OS write completed
+                                                                                            // during it: the baseline becomes unknown so a later save cannot
+                                                                                            // skip the OS command against a stale saved value. The checkbox
+                                                                                            // stays unchanged.
+                                                                                            autostartAtOpen.current = null;
                                                                                         }
                                                                                     } catch {
                                                                                         /* plugin unavailable: ignore */

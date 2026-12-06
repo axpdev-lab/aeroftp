@@ -35,17 +35,37 @@ describe('the Store guidance paths in every locale', () => {
             if (loc === 'hy' || loc === 'ka') continue;
             const b = load(loc).translations.settings.fileAssociationIntegrationStore;
             // two ">" separators in the navigation path (Settings > Apps > Default apps)
-            const tail = b.slice(b.lastIndexOf('>') - 80);
+            // Clamp the slice start: on a short path (zh) a negative start would
+            // count from the end and could drop the English name from the tail.
+            const tail = b.slice(Math.max(0, b.lastIndexOf('>') - 80));
             expect((b.match(/ > /g) || []).length, `${loc}: ${b}`).toBeGreaterThanOrEqual(2);
             expect(tail, `${loc}`).not.toMatch(/Windows Settings/);
         }
     });
 
-    it('hy and ka point at the documented ms-settings:defaultapps URI', () => {
+    it('a short-path locale (zh) still rejects the English name with the clamped slice', () => {
+        const b = load('zh').translations.settings.fileAssociationIntegrationStore;
+        expect(b).toContain('默认应用');
+        const tail = b.slice(Math.max(0, b.lastIndexOf('>') - 80));
+        expect(tail).not.toMatch(/Windows Settings/);
+        expect(b).not.toMatch(/Windows Settings/);
+    });
+
+    it('hy and ka point at the documented ms-settings:defaultapps URI via the panel Settings button', () => {
         for (const loc of ['hy', 'ka']) {
-            const b = load(loc).translations.settings.fileAssociationIntegrationStore;
-            expect(b, loc).toContain('ms-settings:defaultapps');
+            const s = load(loc).translations.settings;
+            expect(s.fileAssociationIntegrationStore, loc).toContain('ms-settings:defaultapps');
+            // The message must name the existing panel button that opens the URI.
+            expect(s.fileAssociationIntegrationStore, loc).toContain(s.fileAssociationOpenSettings);
         }
+    });
+
+    it('pt carries both the pt-BR and pt-PT Windows labels', () => {
+        const pt = load('pt').translations.settings;
+        expect(pt.autostartStoreDisabledByUser).toContain('Gerenciador de Tarefas > Aplicativos de inicialização');
+        expect(pt.autostartStoreDisabledByUser).toContain('Gestor de Tarefas > Aplicações de arranque');
+        expect(pt.fileAssociationIntegrationStore).toContain('Aplicativos padrão');
+        expect(pt.fileAssociationIntegrationStore).toContain('Aplicações predefinidas');
     });
 
     it('no non-English locale keeps the English Task Manager name except ka, where the Georgian UI shows it in English', () => {

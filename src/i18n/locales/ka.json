@@ -1457,7 +1457,7 @@
             "autostartStoreDesc": "Microsoft Store-ის ვერსიაში ავტომატურ გაშვებას მართავს პაკეტი (StartupTask).",
             "autostartStoreDisabledByUser": "AeroFTP-ის ავტომატური გაშვება გამორთულია Windows-ში. ჩართეთ ის Task Manager > გაშვების აპები განყოფილებაში, შემდეგ ხელახლა გახსენით პარამეტრები.",
             "autostartStoreDisabledByPolicy": "ავტომატური გაშვება დაბლოკილია მოწყობილობის პოლიტიკით (ჯგუფური პოლიტიკა). დაუკავშირდით თქვენს ადმინისტრატორს.",
-            "fileAssociationIntegrationStore": "ფაილის ტიპებს არეგისტრირებს Microsoft Store-ის პაკეტი; ნაგულისხმევი პარამეტრები შეცვალეთ ms-settings:defaultapps."
+            "fileAssociationIntegrationStore": "ფაილის ტიპებს არეგისტრირებს Microsoft Store-ის პაკეტი; ნაგულისხმევი პარამეტრები შეცვალეთ ms-settings:defaultapps (გახსენით ღილაკით «პარამეტრები»)."
         },
         "devtools": {
             "title": "AeroTools",

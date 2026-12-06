@@ -183,7 +183,7 @@ alias aero 'aeroftp'
 funcsave aero
 ```
 
-**PowerShell** (`$PROFILE`):
+**PowerShell** (`$PROFILE`), non-Store builds only. On the Microsoft Store (MSIX) package the manifest installs only `aeroftp-cli.exe` and `aftp.exe`, and `alias-toggle` refuses there, so use the Store profile function documented above (the `alias-toggle` section, `function aero { aeroftp-cli @args }`) instead:
 
 ```powershell
 Set-Alias -Name aero -Value aeroftp
