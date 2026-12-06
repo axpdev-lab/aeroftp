@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS piekļuves atslēgas ID sākas ar AKIA vai ASIA un ir 20 rakstzīmes",
             "fieldR2AccountId": "Cloudflare konta ID ir 32 heksadecimālas rakstzīmes"
         },
+        "connectUrl": {
+            "title": "Izveidot savienojumu ar URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Pieteikšanās shēmas atver atbilstošo saglabāto profilu",
+            "password": "Parole (neobligāta, saglabājas seifā)",
+            "inlinePasswordWarning": "Šis URL satur paroli atklātā tekstā. Izmantojiet paroles lauku vai saglabāto profilu, lai parole neiekļūtu URL.",
+            "saveToServers": "Saglabāt sadaļā Mani serveri",
+            "profileName": "Profila nosaukums",
+            "saveSignInHint": "Pieteikšanās shēmas atver esošu saglabāto profilu"
+        },
         "browser": {
             "remote": "Attālināts",
             "local": "Lokāls",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "Atjaunotas pārsūtīšanas: {count}. Turpināšana vajadzības gadījumā savienojas ar saglabāto serveri un pēc tam tās atkārtoti izpilda. Atmest tās noņem.",
             "resumeRestoredAll": "Atsākt visus",
             "discardRestored": "Atmest",
-            "resumeConnectConfirm": "Savienoties ar \"{name}\" un turpināt pārsūtīšanas ({count})?",
             "connectAndResume": "Savienot un turpināt",
             "resumeNeedsConnection": "Vispirms savienojieties ar serveri un pēc tam turpiniet šo pārsūtīšanu.",
             "resumeNoProfile": "Šai pārsūtīšanai nav saglabāta servera profila. Savienojieties manuāli un pēc tam turpiniet.",
@@ -778,7 +787,9 @@
             "failedCount": "Neizdevās: {count}",
             "queuedForAnotherServer": "Nav sākts: šī pārsūtīšana bija rindā citam serverim vai kontam. Atgriezieties tā cilnē un mēģiniet vēlreiz.",
             "queuedOverlayChanged": "Nav sākts: šifrētais overlay, ar kuru šī pārsūtīšana tika ievietota rindā, ir bloķēts vai vairs neaptver šo mapi. Atbloķējiet to attiecīgajā serverī un mēģiniet vēlreiz.",
-            "pasteFromAnotherServer": "Nav ielīmēts: šie faili tika izgriezti vai kopēti serverī, kontā vai šifrētā slānī, kas pašlaik nav aktīvs. Atgriezieties tā cilnē un ielīmējiet vēlreiz."
+            "pasteFromAnotherServer": "Nav ielīmēts: šie faili tika izgriezti vai kopēti serverī, kontā vai šifrētā slānī, kas pašlaik nav aktīvs. Atgriezieties tā cilnē un ielīmējiet vēlreiz.",
+            "resumeConnectConfirm_one": "Izveidot savienojumu ar \"{name}\" un atsākt {count} pārsūtīšanu?",
+            "resumeConnectConfirm_many": "Izveidot savienojumu ar \"{name}\" un atsākt pārsūtīšanas ({count})?"
         },
         "settings": {
             "title": "Iestatījumi",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "Importēt {name}",
             "exportAccountUnbound": "Profila saraksts nav saistīts ar kontu; nekas netika eksportēts.",
             "exportAccountChanged": "Aktīvais konts tika mainīts; nekas netika eksportēts.",
-            "exportAccountChangedDuringSave": "Aktīvais konts tika mainīts, kamēr saglabāšanas dialoglodziņš bija atvērts; nekas netika eksportēts."
+            "exportAccountChangedDuringSave": "Aktīvais konts tika mainīts, kamēr saglabāšanas dialoglodziņš bija atvērts; nekas netika eksportēts.",
+            "autostartStoreDesc": "Microsoft Store versijā palaišanu pārvalda pakotne (StartupTask).",
+            "autostartStoreDisabledByUser": "AeroFTP palaišana Windows ir izslēgta. Iespējojiet to Uzdevumu pārvaldnieks > Startēšanas lietotnes, pēc tam vēlreiz atveriet Iestatījumi.",
+            "autostartStoreDisabledByPolicy": "Palaišana ir bloķēta ar ierīces politiku (grupas politiku). Sazinieties ar administratoru.",
+            "fileAssociationIntegrationStore": "Failu tipus reģistrē Microsoft Store pakotne; mainiet noklusējumus: Iestatījumi > Lietotnes > Noklusējuma lietotnes."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (pieauga par {percent}%)",
             "extract_details": "{input} → {output} (izvērsts)",
             "download_details": "({size} {seconds} s laikā)",
-            "transfer_details": "({size} {time} laikā)"
+            "transfer_details": "({size} {time} laikā)",
+            "download_error_reason": "Neizdevās lejupielādēt {filename}: {reason}",
+            "upload_error_reason": "Neizdevās augšupielādēt {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Izvēlēties protokolu...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "Tiek meklēts InfiniCloud mezgla serveris...",
             "rebexDemoDisclaimer": "Tikai lasīšanas demonstrācijas serveris, ko nodrošina Rebex. Rebex izstrādā .NET bibliotēkas un serverus drošai failu pārsūtīšanai (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Savienojieties ar jebkuru S3 saderīgu krātuves pakalpojumu",
+            "discoverSwiftGeneric": "Pašmitināta OpenStack Swift objektu krātuve (Keystone v2 vai TempAuth)",
             "discoverCustomWebdav": "Savienojieties ar jebkuru WebDAV saderīgu serveri",
             "discoverAmazonS3": "Amazon Web Services S3 mākoņa objektu krātuve",
             "discoverGoogleCloudStorage": "Google Cloud S3 saderīga objektu krātuve (5 GB bez maksas)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "Pastāv (~/.ssh/known_hosts)",
                 "snapPackage": "Snap pakotne",
                 "tauriRuntime": "Tauri izpildes vide",
-                "browser": "Pārlūkprogramma"
+                "browser": "Pārlūkprogramma",
+                "installFormat": "Instalēšana",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Visi līmeņi",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Izveidot savienojumu ar URL...",
             "file": "Fails",
             "edit": "Rediģēt",
             "view": "Skats",

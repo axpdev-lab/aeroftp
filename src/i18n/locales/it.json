@@ -557,6 +557,16 @@
             "fieldAwsAccessKeyId": "Un access key ID AWS inizia con AKIA o ASIA e ha 20 caratteri",
             "fieldR2AccountId": "L'ID account Cloudflare ha 32 caratteri esadecimali"
         },
+        "connectUrl": {
+            "title": "Connetti a URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Gli schemi di accesso aprono il profilo salvato corrispondente",
+            "password": "Password (opzionale, salvata nel vault)",
+            "inlinePasswordWarning": "Questo URL contiene una password in chiaro. Usa il campo Password o un profilo salvato, così il segreto resta fuori dall'URL.",
+            "saveToServers": "Salva in I miei server",
+            "profileName": "Nome profilo",
+            "saveSignInHint": "Gli schemi di accesso aprono un profilo salvato esistente"
+        },
         "twoFactor": {
             "title": "Autenticazione a due fattori richiesta",
             "description": "Inserisci il codice a 6 cifre dalla tua app authenticator per continuare la connessione.",
@@ -726,6 +736,7 @@
             "infinicloudDiscovering": "Ricerca del server nodo InfiniCloud in corso...",
             "rebexDemoDisclaimer": "Server dimostrativo di sola lettura fornito da Rebex. Rebex sviluppa librerie e server .NET per il trasferimento sicuro di file (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Connetti a qualsiasi servizio di archiviazione S3-compatibile",
+            "discoverSwiftGeneric": "Archiviazione oggetti OpenStack Swift self-hosted (Keystone v2 o TempAuth)",
             "discoverCustomWebdav": "Connetti a qualsiasi server WebDAV-compatibile",
             "discoverAmazonS3": "Amazon Web Services S3 archiviazione oggetti cloud",
             "discoverGoogleCloudStorage": "Google Cloud archiviazione oggetti S3-compatibile (5 GB gratis)",
@@ -1191,7 +1202,8 @@
             "restoredQueueDescription": "{count} trasferimento/i ripristinato/i. Riprendi si connette al server salvato se necessario, quindi li riesegue. Scarta li elimina.",
             "resumeRestoredAll": "Riprendi tutti",
             "discardRestored": "Scarta",
-            "resumeConnectConfirm": "Connettersi a \"{name}\" e riprendere {count} trasferimento/i?",
+            "resumeConnectConfirm_one": "Connettersi a \"{name}\" e riprendere {count} trasferimento?",
+            "resumeConnectConfirm_many": "Connettersi a \"{name}\" e riprendere {count} trasferimenti?",
             "connectAndResume": "Connetti e riprendi",
             "resumeNeedsConnection": "Connettiti prima a un server, poi riprendi questo trasferimento.",
             "resumeNoProfile": "Questo trasferimento non ha un profilo server salvato. Connettiti manualmente, poi riprendi.",
@@ -1936,7 +1948,11 @@
             "templateSelectProfile": "Importa {name}",
             "exportAccountUnbound": "L'elenco dei profili non è associato a un account; non è stato esportato nulla.",
             "exportAccountChanged": "L'account attivo è cambiato; non è stato esportato nulla.",
-            "exportAccountChangedDuringSave": "L'account attivo è cambiato mentre la finestra di salvataggio era aperta; non è stato esportato nulla."
+            "exportAccountChangedDuringSave": "L'account attivo è cambiato mentre la finestra di salvataggio era aperta; non è stato esportato nulla.",
+            "autostartStoreDesc": "Nella build di Microsoft Store, l'avvio è gestito dal pacchetto (StartupTask).",
+            "autostartStoreDisabledByUser": "L'avvio è disattivato per AeroFTP in Windows. Attivalo in Gestione attività > App di avvio, poi riapri Impostazioni.",
+            "autostartStoreDisabledByPolicy": "L'avvio è bloccato da un criterio del dispositivo (criteri di gruppo). Contatta l'amministratore.",
+            "fileAssociationIntegrationStore": "I tipi di file sono registrati dal pacchetto Microsoft Store; modifica i predefiniti in Impostazioni > App > App predefinite."
         },
         "appearance": {
             "patternCross": "Croce",
@@ -2512,11 +2528,13 @@
             "crossprofile_file_success": "[Cross-profile] Copiato {filename} ({index}/{total})",
             "crossprofile_file_error": "[Cross-profile] Errore su {filename}: {error}",
             "upload_error": "[Remoto] Caricamento fallito: {filename}",
+            "upload_error_reason": "[Remoto] Caricamento di {filename} fallito: {reason}",
             "upload_skipped": "[Remoto] Saltato (file esistente): {filename}",
             "upload_overwrite": "[Remoto] Sovrascrittura: {filename}",
             "download_start": "[Locale] Avvio scaricamento: {filename}...",
             "download_success": "[Locale] Completato scaricamento: {filename} {details}",
             "download_error": "[Locale] Scaricamento fallito: {filename}",
+            "download_error_reason": "[Locale] Scaricamento di {filename} fallito: {reason}",
             "download_skipped": "[Locale] Saltato (file esistente): {filename}",
             "download_overwrite": "[Locale] Sovrascrittura: {filename}",
             "move_start": "[{location}] Spostamento: {filename}...",
@@ -5001,7 +5019,9 @@
                 "knownHostsExists": "Presente (~/.ssh/known_hosts)",
                 "snapPackage": "Pacchetto Snap",
                 "tauriRuntime": "Runtime Tauri",
-                "browser": "Browser"
+                "browser": "Browser",
+                "installFormat": "Installazione",
+                "installStore": "Microsoft Store"
             },
             "bundle": {
                 "title": "Esporta bundle diagnostico (ZIP)"
@@ -5067,6 +5087,7 @@
             "title": "Debug"
         },
         "menu": {
+            "connectToUrl": "Connetti a URL...",
             "file": "File",
             "edit": "Modifica",
             "view": "Vista",

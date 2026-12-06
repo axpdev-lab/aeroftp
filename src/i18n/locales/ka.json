@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS access key ID AKIA/ASIA, 20",
             "fieldR2AccountId": "Cloudflare account ID 32"
         },
+        "connectUrl": {
+            "title": "დაკავშირება URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "შესვლის სქემები ხსნის შესაბამის შენახულ პროფილს",
+            "password": "პაროლი (არასავალდებულო, ინახება საცავში)",
+            "inlinePasswordWarning": "ეს URL შეიცავს პაროლს. უმჯობესია გამოიყენოთ პაროლის ველი ან შენახული პროფილი, რომ საიდუმლო URL-ში არ მოხვდეს.",
+            "saveToServers": "შენახვა ჩემს სერვერებში",
+            "profileName": "პროფილის სახელი",
+            "saveSignInHint": "შესვლის სქემები ხსნის არსებულ შენახულ პროფილს"
+        },
         "browser": {
             "remote": "დისტანციური",
             "local": "ლოკალური",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "აღდგენილია {count} გადაცემა. გაგრძელება საჭიროების შემთხვევაში უკავშირდება შენახულ სერვერს, შემდეგ ხელახლა აწარმოებს მათ. გაუქმება შლის მათ.",
             "resumeRestoredAll": "ყველას განახლება",
             "discardRestored": "გაუქმება",
-            "resumeConnectConfirm": "დავუკავშირდეთ „{name}“-ს და გავაგრძელოთ {count} გადაცემა?",
             "connectAndResume": "დაკავშირება და გაგრძელება",
             "resumeNeedsConnection": "ჯერ დაუკავშირდით სერვერს, შემდეგ განაახლეთ ეს გადაცემა.",
             "resumeNoProfile": "ამ გადაცემას არ აქვს შენახული სერვერის პროფილი. დაუკავშირდით ხელით, შემდეგ განაახლეთ.",
@@ -778,7 +787,9 @@
             "failedCount": "ვერ მოხერხდა: {count}",
             "queuedForAnotherServer": "არ დაწყებულა: ეს გადაცემა სხვა სერვერის ან ანგარიშისთვის იყო რიგში. დაბრუნდით მის ჩანართზე და სცადეთ ხელახლა.",
             "queuedOverlayChanged": "არ დაწყებულა: დაშიფრული overlay, რომლის ქვეშაც ეს გადაცემა რიგში იყო ჩაყენებული, დაბლოკილია ან აღარ მოიცავს ამ საქაღალდეს. განბლოკეთ ის ამ სერვერზე და სცადეთ თავიდან.",
-            "pasteFromAnotherServer": "არ ჩასმულა: ეს ფაილები ამოჭრილი ან დაკოპირებული იყო სერვერზე, ანგარიშზე ან დაშიფრულ ფენაზე, რომელიც ახლა აქტიური არ არის. დაბრუნდით მის ჩანართზე და ხელახლა ჩასვით."
+            "pasteFromAnotherServer": "არ ჩასმულა: ეს ფაილები ამოჭრილი ან დაკოპირებული იყო სერვერზე, ანგარიშზე ან დაშიფრულ ფენაზე, რომელიც ახლა აქტიური არ არის. დაბრუნდით მის ჩანართზე და ხელახლა ჩასვით.",
+            "resumeConnectConfirm_one": "დავუკავშირდეთ „{name}“-ს და გავაგრძელოთ {count} გადაცემა?",
+            "resumeConnectConfirm_many": "დავუკავშირდეთ „{name}“-ს და გავაგრძელოთ {count} გადაცემა?"
         },
         "settings": {
             "title": "პარამეტრები",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "{name}-ის იმპორტი",
             "exportAccountUnbound": "პროფილების სია არ არის მიბმული ანგარიშზე; არაფერი ექსპორტირდა.",
             "exportAccountChanged": "აქტიური ანგარიში შეიცვალა; არაფერი ექსპორტირდა.",
-            "exportAccountChangedDuringSave": "აქტიური ანგარიში შეიცვალა შენახვის დიალოგის ღია მდგომარეობისას; არაფერი ექსპორტირდა."
+            "exportAccountChangedDuringSave": "აქტიური ანგარიში შეიცვალა შენახვის დიალოგის ღია მდგომარეობისას; არაფერი ექსპორტირდა.",
+            "autostartStoreDesc": "Microsoft Store-ის ვერსიაში ავტომატურ გაშვებას მართავს პაკეტი (StartupTask).",
+            "autostartStoreDisabledByUser": "AeroFTP-ის ავტომატური გაშვება გამორთულია Windows-ში. ჩართეთ ის Task Manager > გაშვების აპები განყოფილებაში, შემდეგ ხელახლა გახსენით პარამეტრები.",
+            "autostartStoreDisabledByPolicy": "ავტომატური გაშვება დაბლოკილია მოწყობილობის პოლიტიკით (ჯგუფური პოლიტიკა). დაუკავშირდით თქვენს ადმინისტრატორს.",
+            "fileAssociationIntegrationStore": "ფაილის ტიპებს არეგისტრირებს Microsoft Store-ის პაკეტი; ნაგულისხმევი პარამეტრები შეცვალეთ ms-settings:defaultapps (გახსენით ღილაკით «პარამეტრები»)."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (გაიზარდა {percent}%)",
             "extract_details": "{input} → {output} (გაშლილი)",
             "download_details": "({size} {seconds} წმ-ში)",
-            "transfer_details": "({size} {time}-ში)"
+            "transfer_details": "({size} {time}-ში)",
+            "download_error_reason": "[ლოკალური] {filename}-ის ჩამოტვირთვა ვერ მოხერხდა: {reason}",
+            "upload_error_reason": "[დისტანციური] {filename}-ის ატვირთვა ვერ მოხერხდა: {reason}"
         },
         "protocol": {
             "selectProtocol": "აირჩიეთ პროტოკოლი...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "InfiniCloud კვანძის სერვერის მოძიება...",
             "rebexDemoDisclaimer": "Rebex-ის მიერ მოწოდებული მხოლოდ წაკითხვის დემო სერვერი. Rebex ავითარებს .NET ბიბლიოთეკებს და სერვერებს უსაფრთხო ფაილის გადაცემისთვის (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "დაუკავშირდით ნებისმიერ S3-თავსებად შენახვის სერვისს",
+            "discoverSwiftGeneric": "თვითჰოსტირებული OpenStack Swift ობიექტების შენახვა (Keystone v2/TempAuth)",
             "discoverCustomWebdav": "დაუკავშირდით ნებისმიერ WebDAV-თავსებად სერვერს",
             "discoverAmazonS3": "Amazon Web Services S3 ღრუბლოვანი ობიექტების შენახვა",
             "discoverGoogleCloudStorage": "Google Cloud S3-თავსებადი ობიექტების შენახვა (5 GB უფასო)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "არსებობს (~/.ssh/known_hosts)",
                 "snapPackage": "Snap პაკეტი",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "ბრაუზერი"
+                "browser": "ბრაუზერი",
+                "installFormat": "დაყენება",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "ყველა დონე",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "დაკავშირება URL...",
             "file": "ფაილი",
             "edit": "რედაქტირება",
             "view": "ხედი",

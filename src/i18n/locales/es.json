@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "Un access key ID de AWS empieza por AKIA o ASIA y tiene 20 caracteres",
             "fieldR2AccountId": "El ID de cuenta de Cloudflare tiene 32 caracteres hexadecimales"
         },
+        "connectUrl": {
+            "title": "Conectar a URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Los esquemas de inicio de sesión abren el perfil guardado correspondiente",
+            "password": "Contraseña (opcional, se guarda en la bóveda)",
+            "inlinePasswordWarning": "Esta URL lleva una contraseña en línea. Usa el campo Contraseña o un perfil guardado para mantener el secreto fuera de la URL.",
+            "saveToServers": "Guardar en Mis servidores",
+            "profileName": "Nombre del perfil",
+            "saveSignInHint": "Los esquemas de inicio de sesión abren un perfil guardado existente"
+        },
         "browser": {
             "remote": "Remoto",
             "local": "Local",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "Se restauraron {count} transferencia(s). Reanudar se conecta al servidor guardado si es necesario y luego las vuelve a ejecutar. Descartar las elimina.",
             "resumeRestoredAll": "Reanudar todo",
             "discardRestored": "Descartar",
-            "resumeConnectConfirm": "¿Conectar a «{name}» y reanudar {count} transferencia(s)?",
             "connectAndResume": "Conectar y reanudar",
             "resumeNeedsConnection": "Conéctate primero a un servidor y luego reanuda esta transferencia.",
             "resumeNoProfile": "Esta transferencia no tiene un perfil de servidor guardado. Conéctate manualmente y luego reanuda.",
@@ -778,7 +787,9 @@
             "failedCount": "Fallidos: {count}",
             "queuedForAnotherServer": "No iniciado: esta transferencia estaba en cola para otro servidor o cuenta. Vuelve a su pestaña y reinténtalo.",
             "queuedOverlayChanged": "No iniciada: el overlay cifrado bajo el que se puso en cola esta transferencia está bloqueado o ya no cubre esta carpeta. Desbloquéalo en ese servidor y vuelve a intentarlo.",
-            "pasteFromAnotherServer": "No pegado: estos archivos se cortaron o copiaron en un servidor, cuenta o superposición cifrada que ahora no está activa. Vuelve a su pestaña y pega de nuevo."
+            "pasteFromAnotherServer": "No pegado: estos archivos se cortaron o copiaron en un servidor, cuenta o superposición cifrada que ahora no está activa. Vuelve a su pestaña y pega de nuevo.",
+            "resumeConnectConfirm_one": "¿Conectar a \"{name}\" y reanudar {count} transferencia?",
+            "resumeConnectConfirm_many": "¿Conectar a \"{name}\" y reanudar {count} transferencias?"
         },
         "settings": {
             "title": "Configuración",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "Importar {name}",
             "exportAccountUnbound": "La lista de perfiles no está vinculada a ninguna cuenta; no se exportó nada.",
             "exportAccountChanged": "La cuenta activa cambió; no se exportó nada.",
-            "exportAccountChangedDuringSave": "La cuenta activa cambió mientras el diálogo de guardado estaba abierto; no se exportó nada."
+            "exportAccountChangedDuringSave": "La cuenta activa cambió mientras el diálogo de guardado estaba abierto; no se exportó nada.",
+            "autostartStoreDesc": "En la versión de Microsoft Store, el inicio lo gestiona el paquete (StartupTask).",
+            "autostartStoreDisabledByUser": "El inicio está desactivado para AeroFTP en Windows. Actívelo en Administrador de tareas > Aplicaciones de inicio y vuelva a abrir Configuración.",
+            "autostartStoreDisabledByPolicy": "El inicio está bloqueado por una directiva del dispositivo (directiva de grupo). Póngase en contacto con el administrador.",
+            "fileAssociationIntegrationStore": "El paquete de Microsoft Store registra los tipos de archivo; cambie los valores predeterminados en Configuración > Aplicaciones > Aplicaciones predeterminadas."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (creció un {percent}%)",
             "extract_details": "{input} → {output} (expandido)",
             "download_details": "({size} en {seconds} s)",
-            "transfer_details": "({size} en {time})"
+            "transfer_details": "({size} en {time})",
+            "download_error_reason": "Error al descargar {filename}: {reason}",
+            "upload_error_reason": "Error al subir {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Seleccionar protocolo...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "Descubriendo servidor nodo InfiniCloud...",
             "rebexDemoDisclaimer": "Servidor de demostración de solo lectura proporcionado por Rebex. Rebex desarrolla bibliotecas y servidores .NET para la transferencia segura de archivos (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Conectar a cualquier servicio de almacenamiento compatible con S3",
+            "discoverSwiftGeneric": "Almacenamiento de objetos OpenStack Swift autoalojado (Keystone v2 o TempAuth)",
             "discoverCustomWebdav": "Conectar a cualquier servidor compatible con WebDAV",
             "discoverAmazonS3": "Almacenamiento de objetos en la nube Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Almacenamiento de objetos compatible con S3 de Google Cloud (5 GB gratis)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "Existe (~/.ssh/known_hosts)",
                 "snapPackage": "Paquete Snap",
                 "tauriRuntime": "Runtime de Tauri",
-                "browser": "Navegador"
+                "browser": "Navegador",
+                "installFormat": "Instalación",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Todos los niveles",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Conectar a URL...",
             "file": "Archivo",
             "edit": "Editar",
             "view": "Ver",

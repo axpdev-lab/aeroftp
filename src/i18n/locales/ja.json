@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS アクセスキー ID は AKIA または ASIA で始まり 20 文字です",
             "fieldR2AccountId": "Cloudflare アカウント ID は 32 桁の16進数です"
         },
+        "connectUrl": {
+            "title": "URLに接続",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "サインインスキームは一致する保存済みプロファイルを開きます",
+            "password": "パスワード（任意、保管庫に保存）",
+            "inlinePasswordWarning": "このURLには平文のパスワードが含まれています。パスワード欄または保存済みプロファイルを使い、パスワードがURLに含まれないようにしてください。",
+            "saveToServers": "マイサーバーに保存",
+            "profileName": "プロファイル名",
+            "saveSignInHint": "サインインスキームは既存の保存済みプロファイルを開きます"
+        },
         "browser": {
             "remote": "リモート",
             "local": "ローカル",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "{count} 件の転送が復元されました。再開すると必要に応じて保存済みサーバーに接続し、再実行します。破棄すると削除されます。",
             "resumeRestoredAll": "すべて再開",
             "discardRestored": "破棄",
-            "resumeConnectConfirm": "「{name}」に接続して {count} 件の転送を再開しますか？",
             "connectAndResume": "接続して再開",
             "resumeNeedsConnection": "先にサーバーに接続してから、この転送を再開してください。",
             "resumeNoProfile": "この転送には保存済みのサーバープロファイルがありません。手動で接続してから再開してください。",
@@ -778,7 +787,9 @@
             "failedCount": "{count} 件失敗",
             "queuedForAnotherServer": "開始されませんでした: この転送は別のサーバーまたはアカウント向けにキューに入っていました。そのタブに戻ってから、もう一度お試しください。",
             "queuedOverlayChanged": "開始されませんでした: この転送がキューに入れられたときの暗号化オーバーレイがロックされているか、このフォルダーをカバーしなくなりました。そのサーバーでロックを解除してから、もう一度お試しください。",
-            "pasteFromAnotherServer": "貼り付けられませんでした: これらのファイルは、現在アクティブではないサーバー、アカウント、または暗号化オーバーレイで切り取りまたはコピーされました。そのタブに戻ってから、もう一度貼り付けてください。"
+            "pasteFromAnotherServer": "貼り付けられませんでした: これらのファイルは、現在アクティブではないサーバー、アカウント、または暗号化オーバーレイで切り取りまたはコピーされました。そのタブに戻ってから、もう一度貼り付けてください。",
+            "resumeConnectConfirm_one": "「{name}」に接続して {count} 件の転送を再開しますか？",
+            "resumeConnectConfirm_many": "「{name}」に接続して {count} 件の転送を再開しますか？"
         },
         "settings": {
             "title": "設定",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "{name} をインポート",
             "exportAccountUnbound": "プロファイル一覧はアカウントに関連付けられていません。何もエクスポートされませんでした。",
             "exportAccountChanged": "アクティブなアカウントが変更されました。何もエクスポートされませんでした。",
-            "exportAccountChangedDuringSave": "保存ダイアログを開いてから、アクティブなアカウントが変更されました。何もエクスポートされませんでした。"
+            "exportAccountChangedDuringSave": "保存ダイアログを開いてから、アクティブなアカウントが変更されました。何もエクスポートされませんでした。",
+            "autostartStoreDesc": "Microsoft Store 版では、スタートアップはパッケージ (StartupTask) によって管理されます。",
+            "autostartStoreDisabledByUser": "Windows で AeroFTP のスタートアップはオフになっています。タスク マネージャー > スタートアップ アプリ でオンにしてから、設定 を開き直してください。",
+            "autostartStoreDisabledByPolicy": "スタートアップはデバイス ポリシー (グループ ポリシー) によってブロックされています。管理者にお問い合わせください。",
+            "fileAssociationIntegrationStore": "ファイルの種類は Microsoft Store パッケージによって登録されます。既定の設定は 設定 > アプリ > 既定のアプリ で変更してください。"
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} ({percent}% 増加)",
             "extract_details": "{input} → {output} (展開済み)",
             "download_details": "({size}、{seconds}秒)",
-            "transfer_details": "({time}で{size})"
+            "transfer_details": "({time}で{size})",
+            "download_error_reason": "{filename} のダウンロードに失敗しました: {reason}",
+            "upload_error_reason": "{filename} のアップロードに失敗しました: {reason}"
         },
         "protocol": {
             "selectProtocol": "プロトコルを選択...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "InfiniCloud ノードサーバーを検出中...",
             "rebexDemoDisclaimer": "Rebex が提供する読み取り専用のデモサーバーです。Rebex は安全なファイル転送（SFTP、FTP/S、SSH）向けの .NET ライブラリとサーバーを開発しています。",
             "discoverCustomS3": "任意のS3互換ストレージサービスに接続",
+            "discoverSwiftGeneric": "セルフホスト型 OpenStack Swift オブジェクトストレージ（Keystone v2 または TempAuth）",
             "discoverCustomWebdav": "任意のWebDAV互換サーバーに接続",
             "discoverAmazonS3": "Amazon Web Services S3 クラウドオブジェクトストレージ",
             "discoverGoogleCloudStorage": "Google Cloud S3互換オブジェクトストレージ (5 GB無料)",
@@ -4516,7 +4534,9 @@
                 "knownHostsExists": "存在（~/.ssh/known_hosts）",
                 "snapPackage": "Snapパッケージ",
                 "tauriRuntime": "Tauriランタイム",
-                "browser": "ブラウザー"
+                "browser": "ブラウザー",
+                "installFormat": "インストール",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "すべてのレベル",
@@ -4582,6 +4602,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "URLに接続...",
             "file": "ファイル",
             "edit": "編集",
             "view": "表示",

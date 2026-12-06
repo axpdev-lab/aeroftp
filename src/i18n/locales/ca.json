@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "Un access key ID d'AWS comença per AKIA o ASIA i té 20 caràcters",
             "fieldR2AccountId": "L'ID de compte de Cloudflare té 32 caràcters hexadecimals"
         },
+        "connectUrl": {
+            "title": "Connecta't a una URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Els esquemes d'inici de sessió obren el perfil desat corresponent",
+            "password": "Contrasenya (opcional, es guarda a la caixa)",
+            "inlinePasswordWarning": "Aquesta URL porta una contrasenya en línia. Fes servir el camp Contrasenya o un perfil desat per mantenir el secret fora de l'URL.",
+            "saveToServers": "Desa a Els meus servidors",
+            "profileName": "Nom del perfil",
+            "saveSignInHint": "Els esquemes d'inici de sessió obren un perfil desat existent"
+        },
         "browser": {
             "remote": "Remot",
             "local": "Local",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "S'han restaurat {count} transferència(es). Reprendre es connecta al servidor desat si cal i després les torna a executar. Descarta les elimina.",
             "resumeRestoredAll": "Reprèn-ho tot",
             "discardRestored": "Descarta",
-            "resumeConnectConfirm": "Connectar a «{name}» i reprendre {count} transferència(es)?",
             "connectAndResume": "Connecta i reprèn",
             "resumeNeedsConnection": "Connecti's primer a un servidor i després reprengui aquesta transferència.",
             "resumeNoProfile": "Aquesta transferència no té cap perfil de servidor desat. Connecti's manualment i després reprengui.",
@@ -778,7 +787,9 @@
             "failedCount": "Fallits: {count}",
             "queuedForAnotherServer": "No iniciat: aquesta transferència estava a la cua per a un altre servidor o compte. Torna a la seva pestanya i reintenta.",
             "queuedOverlayChanged": "No s'ha iniciat: l'overlay xifrat sota el qual es va posar en cua aquesta transferència està bloquejat o ja no cobreix aquesta carpeta. Desbloqueja'l en aquell servidor i torna-ho a provar.",
-            "pasteFromAnotherServer": "No enganxat: aquests fitxers es van retallar o copiar en un servidor, compte o superposició xifrada que ara no és actiu. Torna a la seva pestanya i enganxa de nou."
+            "pasteFromAnotherServer": "No enganxat: aquests fitxers es van retallar o copiar en un servidor, compte o superposició xifrada que ara no és actiu. Torna a la seva pestanya i enganxa de nou.",
+            "resumeConnectConfirm_one": "Connecta't a \"{name}\" i reprèn {count} transferència?",
+            "resumeConnectConfirm_many": "Connecta't a \"{name}\" i reprèn {count} transferències?"
         },
         "settings": {
             "title": "Configuració",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "Importa {name}",
             "exportAccountUnbound": "La llista de perfils no està vinculada a cap compte; no s'ha exportat res.",
             "exportAccountChanged": "El compte actiu ha canviat; no s'ha exportat res.",
-            "exportAccountChangedDuringSave": "El compte actiu ha canviat mentre el diàleg de desament estava obert; no s'ha exportat res."
+            "exportAccountChangedDuringSave": "El compte actiu ha canviat mentre el diàleg de desament estava obert; no s'ha exportat res.",
+            "autostartStoreDesc": "A la versió de Microsoft Store, l'inici automàtic el gestiona el paquet (StartupTask).",
+            "autostartStoreDisabledByUser": "L'inici automàtic està desactivat per a AeroFTP a Windows. Activeu-lo a Gestor de tasques > Aplicacions d'inici i després torneu a obrir Configuració.",
+            "autostartStoreDisabledByPolicy": "L'inici automàtic està bloquejat per una política del dispositiu (política de grup). Contacteu amb l'administrador.",
+            "fileAssociationIntegrationStore": "Els tipus de fitxers estan registrats pel paquet de Microsoft Store; canvieu els predeterminats a Configuració > Aplicacions > Aplicacions predeterminades."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (ha crescut {percent}%)",
             "extract_details": "{input} → {output} (expandit)",
             "download_details": "({size} en {seconds} s)",
-            "transfer_details": "({size} en {time})"
+            "transfer_details": "({size} en {time})",
+            "download_error_reason": "La baixada de {filename} ha fallat: {reason}",
+            "upload_error_reason": "La pujada de {filename} ha fallat: {reason}"
         },
         "protocol": {
             "selectProtocol": "Seleccioni protocol...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "S'està detectant el servidor de node InfiniCloud...",
             "rebexDemoDisclaimer": "Servidor de demostració de només lectura proporcionat per Rebex. Rebex desenvolupa biblioteques i servidors .NET per a la transferència segura de fitxers (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Connecta a qualsevol servei d'emmagatzematge compatible amb S3",
+            "discoverSwiftGeneric": "Emmagatzematge d'objectes OpenStack Swift autoallotjat (Keystone v2 o TempAuth)",
             "discoverCustomWebdav": "Connecta a qualsevol servidor compatible amb WebDAV",
             "discoverAmazonS3": "Emmagatzematge d'objectes al núvol Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Emmagatzematge d'objectes compatible amb S3 de Google Cloud (5 GB gratuïts)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "Existeix (~/.ssh/known_hosts)",
                 "snapPackage": "Paquet Snap",
                 "tauriRuntime": "Entorn d'execució Tauri",
-                "browser": "Navegador"
+                "browser": "Navegador",
+                "installFormat": "Instal·lació",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Tots els nivells",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Connecta't a una URL...",
             "file": "Fitxer",
             "edit": "Editar",
             "view": "Visualització",

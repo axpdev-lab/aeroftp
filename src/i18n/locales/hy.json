@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS access key ID AKIA/ASIA, 20",
             "fieldR2AccountId": "Cloudflare account ID 32"
         },
+        "connectUrl": {
+            "title": "Կապվել URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Մուտքի սխեմաները բացում են համապատասխան պահված պրոֆիլը",
+            "password": "Գաղտնաբառ (ոչ պարտադիր, պահվում է պահոցում)",
+            "inlinePasswordWarning": "Այս URL-ը պարունակում է գաղտնաբառ։ Նախընտրեք Գաղտնաբառ դաշտը կամ պահված պրոֆիլը, որպեսզի գաղտնիքը չհայտնվի URL-ում։",
+            "saveToServers": "Պահել Իմ սերվերներում",
+            "profileName": "Պրոֆիլի անուն",
+            "saveSignInHint": "Մուտքի սխեմաները բացում են առկա պահված պրոֆիլը"
+        },
         "browser": {
             "remote": "Հեռավոր",
             "local": "Տեղական",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "Վերականգնվել է {count} փոխանցում։ Վերսկսումը անհրաժեշտության դեպքում միանում է պահված սերվերին, ապա կրկին գործարկում է դրանք։ Մերժելը հեռացնում է դրանք։",
             "resumeRestoredAll": "Շարունակել բոլորը",
             "discardRestored": "Մերժել",
-            "resumeConnectConfirm": "Միանա՞լ «{name}»-ին և վերսկսել {count} փոխանցում։",
             "connectAndResume": "Միանալ և վերսկսել",
             "resumeNeedsConnection": "Նախ միացեք սերվերին, ապա վերսկսեք այս փոխանցումը։",
             "resumeNoProfile": "Այս փոխանցումը պահված սերվերի պրոֆիլ չունի։ Միացեք ձեռքով, ապա վերսկսեք։",
@@ -778,7 +787,9 @@
             "failedCount": "Ձախողված՝ {count}",
             "queuedForAnotherServer": "Չի սկսվել․ այս փոխանցումը հերթագրված էր մեկ այլ սերվերի կամ հաշվի համար։ Վերադարձեք դրա ներդիրին, ապա կրկին փորձեք։",
             "queuedOverlayChanged": "Չի սկսվել․ գաղտնագրված overlay-ը, որի ներքո այս փոխանցումը հերթագրվել էր, արգելափակված է կամ այլևս չի ընդգրկում այս պանակը։ Ապաբլոկավորեք այն այդ սերվերում, ապա կրկին փորձեք։",
-            "pasteFromAnotherServer": "Չի տեղադրվել․ այս ֆայլերը կտրվել կամ պատճենվել են սերվերում, հաշվում կամ գաղտնագրված շերտում, որն այժմ ակտիվ չէ։ Վերադարձեք դրա ներդիրին, ապա կրկին տեղադրեք։"
+            "pasteFromAnotherServer": "Չի տեղադրվել․ այս ֆայլերը կտրվել կամ պատճենվել են սերվերում, հաշվում կամ գաղտնագրված շերտում, որն այժմ ակտիվ չէ։ Վերադարձեք դրա ներդիրին, ապա կրկին տեղադրեք։",
+            "resumeConnectConfirm_one": "Միանա՞լ «{name}»-ին և վերսկսել {count} փոխանցում։",
+            "resumeConnectConfirm_many": "Միանա՞լ «{name}»-ին և վերսկսել {count} փոխանցում։"
         },
         "settings": {
             "title": "Կարգավորումներ",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "Ներմուծել {name}",
             "exportAccountUnbound": "Պրոֆիլների ցանկը կապված չի հաշվի հետ; ոչինչ չի արտահանվեց։",
             "exportAccountChanged": "Ակտիվ Հաշիվը փոխվել է; ոչինչ չի արտահանվեց։",
-            "exportAccountChangedDuringSave": "Ակտիվ Հաշիվը փոխվել է, այս երկխոսության պահպանման բացվելուց հետո; ոչինչ չի արտահանվեց։"
+            "exportAccountChangedDuringSave": "Ակտիվ Հաշիվը փոխվել է, այս երկխոսության պահպանման բացվելուց հետո; ոչինչ չի արտահանվեց։",
+            "autostartStoreDesc": "Microsoft Store-ի տարբերակում ինքնագործարկումը կառավարվում է փաթեթի կողմից (StartupTask)։",
+            "autostartStoreDisabledByUser": "AeroFTP-ի ինքնագործարկումն անջատված է Windows-ում։ Միացրեք այն խնդիրների կառավարիչը > Գործարկման հավելվածներ բաժնում, ապա կրկին բացեք Կարգավորումները։",
+            "autostartStoreDisabledByPolicy": "Ինքնագործարկումն արգելափակված է սարքի քաղաքականությամբ (խմբային քաղաքականություն)։ Դիմեք ձեր ադմինիստրատորին։",
+            "fileAssociationIntegrationStore": "Ֆայլերի տեսակները գրանցում է Microsoft Store-ի փաթեթը։ Լռելյայն հավելվածները փոխեք ms-settings:defaultapps (բացեք «Բացել կարգավորումները» կոճակով)."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2140,7 +2155,9 @@
             "compress_details_grew": "{input} → {output} (աճել է {percent}%)",
             "extract_details": "{input} → {output} (ընդլայնված)",
             "download_details": "({size}՝ {seconds} վրկ-ում)",
-            "transfer_details": "({size}՝ {time}-ում)"
+            "transfer_details": "({size}՝ {time}-ում)",
+            "download_error_reason": "[Տեղական] Չկարողացա ներբեռնել {filename}: {reason}",
+            "upload_error_reason": "[Հեռավոր] Չկարողացա վերբեռնել {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Ընտրեք արձանագրություն...",
@@ -2295,6 +2312,7 @@
             "infinicloudDiscovering": "InfiniCloud հանգույցի սերվերի հայտնաբերում...",
             "rebexDemoDisclaimer": "Միայն կարդալու դեմո սերվեր՝ տրամադրված Rebex-ի կողմից։ Rebex-ը մշակում է .NET գրադարաններ և սերվերներ՝ ֆայլերի անվտանգ փոխանցման համար (SFTP, FTP/S, SSH)։",
             "discoverCustomS3": "Միանալ ցանկացած S3-համատեղելի պահեստավորման ծառայության",
+            "discoverSwiftGeneric": "ինքնահոսթինգ OpenStack Swift օբյեկտների պահեստավորում (Keystone v2/TempAuth)",
             "discoverCustomWebdav": "Միանալ ցանկացած WebDAV-համատեղելի սերվերի",
             "discoverAmazonS3": "Amazon Web Services S3 ամպային օբյեկտների պահեստավորում",
             "discoverGoogleCloudStorage": "Google Cloud S3-համատեղելի օբյեկտների պահեստավորում (5 GB անվճար)",
@@ -4545,7 +4563,9 @@
                 "knownHostsExists": "Գոյություն ունի (~/.ssh/known_hosts)",
                 "snapPackage": "Snap փաթեթ",
                 "tauriRuntime": "Tauri միջավայր",
-                "browser": "Բրաուզեր"
+                "browser": "Բրաուզեր",
+                "installFormat": "Տեղադրում",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Բոլոր մակարդակներ",
@@ -4611,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Կապվել URL...",
             "file": "Ֆայլ",
             "edit": "Խմբագրել",
             "view": "Դիտել",

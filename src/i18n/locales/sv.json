@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "Ett AWS access key ID börjar med AKIA eller ASIA och har 20 tecken",
             "fieldR2AccountId": "Cloudflare-konto-ID:t har 32 hexadecimala tecken"
         },
+        "connectUrl": {
+            "title": "Anslut till URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Inloggningsscheman öppnar motsvarande sparade profil",
+            "password": "Lösenord (valfritt, sparas i valvet)",
+            "inlinePasswordWarning": "Denna URL innehåller ett lösenord i klartext. Använd lösenordsfältet eller en sparad profil, så att hemligheten inte hamnar i URL:en.",
+            "saveToServers": "Spara i Mina servrar",
+            "profileName": "Profilnamn",
+            "saveSignInHint": "Inloggningsscheman öppnar en befintlig sparad profil"
+        },
         "browser": {
             "remote": "Fjärr",
             "local": "Lokal",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "{count} överföring(ar) återställdes. Återuppta ansluter till den sparade servern vid behov och kör dem sedan igen. Kasta tar bort dem.",
             "resumeRestoredAll": "Återuppta alla",
             "discardRestored": "Kasta",
-            "resumeConnectConfirm": "Anslut till \"{name}\" och återuppta {count} överföring(ar)?",
             "connectAndResume": "Anslut och återuppta",
             "resumeNeedsConnection": "Anslut till en server först och återuppta sedan den här överföringen.",
             "resumeNoProfile": "Den här överföringen har ingen sparad serverprofil. Anslut manuellt och återuppta sedan.",
@@ -778,7 +787,9 @@
             "failedCount": "Misslyckade: {count}",
             "queuedForAnotherServer": "Inte startad: den här överföringen stod i kö för en annan server eller ett annat konto. Växla tillbaka till dess flik och försök igen.",
             "queuedOverlayChanged": "Inte startad: det krypterade overlayet som den här överföringen köades under är låst eller täcker inte längre den här mappen. Lås upp det på den servern och försök igen.",
-            "pasteFromAnotherServer": "Inte inklistrad: de här filerna klipptes ut eller kopierades på en server, ett konto eller ett krypterat överlägg som inte är aktivt nu. Växla tillbaka till dess flik och klistra in igen."
+            "pasteFromAnotherServer": "Inte inklistrad: de här filerna klipptes ut eller kopierades på en server, ett konto eller ett krypterat överlägg som inte är aktivt nu. Växla tillbaka till dess flik och klistra in igen.",
+            "resumeConnectConfirm_one": "Anslut till \"{name}\" och återuppta {count} överföring?",
+            "resumeConnectConfirm_many": "Anslut till \"{name}\" och återuppta {count} överföringar?"
         },
         "settings": {
             "title": "Inställningar",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "Importera {name}",
             "exportAccountUnbound": "Profilistan är inte knuten till ett konto; ingenting exporterades.",
             "exportAccountChanged": "Det aktiva kontot ändrades; ingenting exporterades.",
-            "exportAccountChangedDuringSave": "Det aktiva kontot ändrades medan spara-dialogen var öppen; ingenting exporterades."
+            "exportAccountChangedDuringSave": "Det aktiva kontot ändrades medan spara-dialogen var öppen; ingenting exporterades.",
+            "autostartStoreDesc": "I Microsoft Store-versionen hanteras start av paketet (StartupTask).",
+            "autostartStoreDisabledByUser": "Start är inaktiverat för AeroFTP i Windows. Aktivera det i Aktivitetshanteraren > Startappar och öppna sedan Inställningar igen.",
+            "autostartStoreDisabledByPolicy": "Start blockeras av en enhetsprincip (grupprincip). Kontakta administratören.",
+            "fileAssociationIntegrationStore": "Filtyper registreras av Microsoft Store-paketet; ändra standardvärden i Inställningar > Appar > Standardappar."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (växte {percent} %)",
             "extract_details": "{input} → {output} (uppackad)",
             "download_details": "({size} på {seconds} s)",
-            "transfer_details": "({size} på {time})"
+            "transfer_details": "({size} på {time})",
+            "download_error_reason": "Nedladdning av {filename} misslyckades: {reason}",
+            "upload_error_reason": "Uppladdning av {filename} misslyckades: {reason}"
         },
         "protocol": {
             "selectProtocol": "Välj protokoll...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "Identifierar InfiniCloud-nodserver...",
             "rebexDemoDisclaimer": "Skrivskyddad demoserver tillhandahållen av Rebex. Rebex utvecklar .NET-bibliotek och servrar för säker filöverföring (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Anslut till valfri S3-kompatibel lagringstjänst",
+            "discoverSwiftGeneric": "Självhostad OpenStack Swift-objektlagring (Keystone v2 eller TempAuth)",
             "discoverCustomWebdav": "Anslut till valfri WebDAV-kompatibel server",
             "discoverAmazonS3": "Amazon Web Services S3 molnobjektlagring",
             "discoverGoogleCloudStorage": "S3-kompatibel objektlagring från Google Cloud (5 GB gratis)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "Finns (~/.ssh/known_hosts)",
                 "snapPackage": "Snap-paket",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Webbläsare"
+                "browser": "Webbläsare",
+                "installFormat": "Installation",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Alla nivåer",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Anslut till URL...",
             "file": "Arkiv",
             "edit": "Redigera",
             "view": "Visa",

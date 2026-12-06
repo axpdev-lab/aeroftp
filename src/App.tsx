@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { useRemoteSearchRequest } from './hooks/useRemoteSearchRequest';
+import { swiftServerOrPresetDefault } from './components/swiftAuthUrl';
 import { ConnectScope, type ProfileConnector, type RegisterProfileConnector } from './gui/connectScope';
 import { runOwnedConnectionCleanup } from './gui/connectionCleanup';
 import { buildGeneralProjection, type AiSettingsProjection } from './gui/settingsSchema';
@@ -41,7 +42,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import {
   FileListResponse, ConnectionParams, DownloadParams, UploadParams,
   LocalFile, TransferEvent, TransferProgress, RemoteFile, FtpSession, ServerProfile,
-  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3PresetOffersTrash, supportsNativeShareLink,
+  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3PresetOffersTrash, supportsNativeShareLink, sharesFoldersByLink,
   resolveEffectiveQuota, effectiveManualCap,
   AeroVaultOverlaySession,
   DeltaEligibilityProbeResult,
@@ -263,7 +264,7 @@ import { StatusBar } from './components/StatusBar';
 import { TransferQueue, useTransferQueue } from './components/TransferQueue';
 import { createFileBatchDispatcher, dispatchGuardForGesture, rearmedOnUserAction } from './components/transferQueueActions';
 import { useCircuitBreaker } from './hooks/useCircuitBreaker';
-import { RECONNECT_ERROR_KINDS, getErrorKindI18nKey, withoutErrorTag } from './utils/transferErrorClassifier';
+import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams, sanitizeTransferErrorText, withoutErrorTag } from './utils/transferErrorClassifier';
 import {
   buildJournalEntries,
   displayPathForRestore,
@@ -382,6 +383,7 @@ import { AzureTrashManager } from './components/AzureTrashManager';
 import { FilenNotesPanel } from './components/FilenNotesPanel';
 import { CompressDialog, CompressOptions } from './components/CompressDialog';
 import { ShareLinkModal } from './components/ShareLinkModal';
+import { ConnectUrlModal } from './components/ConnectUrlModal';
 import CryptomatorCreateDialog from './components/CryptomatorCreateDialog';
 import { CloudPanel } from './components/CloudPanel';
 import { OverwriteDialog } from './components/OverwriteDialog';
@@ -601,7 +603,7 @@ import { usePreview } from './hooks/usePreview';
 import { useOverwriteCheck } from './hooks/useOverwriteCheck';
 import { useDragAndDrop, type RemoteDragTarget } from './hooks/useDragAndDrop';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
-import { useTransferEvents, TRANSFER_EVENT_BRIDGE } from './hooks/useTransferEvents';
+import { useTransferEvents, TRANSFER_EVENT_BRIDGE, pushPendingFileEntry, removePendingFileEntry } from './hooks/useTransferEvents';
 import type { BatchProgressSnapshot } from './hooks/useTransferEvents';
 import { useCloudSync } from './hooks/useCloudSync';
 import { useFileTags } from './hooks/useFileTags';
@@ -616,6 +618,7 @@ import { QueuedTargetChangedError, type QueuedTarget } from './utils/queuedTarge
 import { countedOAuthLogin, oauthLoginCount, oauthLoginKey } from './utils/oauthLogins';
 import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } from './utils/remoteFolderSizes';
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
+import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 
@@ -1361,6 +1364,22 @@ const App: React.FC = () => {
   const [showSupportDialog, setShowSupportDialog] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [showShortcutsDialog, setShowShortcutsDialog] = useState(false);
+  const [showConnectUrlModal, setShowConnectUrlModal] = useState(false);
+  // The Connect to URL dialog can hold a URL with inline credentials or a
+  // masked password: discard that state when the account locks or changes,
+  // so the next account never sees a URL typed under the previous one.
+  useEffect(() => {
+    if (accountLockState === 'needed' || isAppLocked) setShowConnectUrlModal(false);
+  }, [accountLockState, isAppLocked]);
+  useEffect(() => {
+    const handleAccountChanged = (event: Event) => {
+      if ((event as CustomEvent<{ accountChanged?: boolean }>).detail?.accountChanged) {
+        setShowConnectUrlModal(false);
+      }
+    };
+    window.addEventListener(PROFILES_CHANGED_EVENT, handleAccountChanged);
+    return () => window.removeEventListener(PROFILES_CHANGED_EVENT, handleAccountChanged);
+  }, []);
   const [showCyberTools, setShowCyberTools] = useState(false);
   const [showProvidersDialog, setShowProvidersDialog] = useState(false);
   const [showMountManager, setShowMountManager] = useState<false | MountManagerOpenOptions>(false);
@@ -1645,7 +1664,7 @@ const App: React.FC = () => {
   // another sessionless connection, has another one).
   const [nextcloudTrashOwner, setNextcloudTrashOwner] = useState<{ sessionId: string | null; generation: number } | null>(null);
   const nextcloudTrashOpenSeqRef = useRef(0);
-  const [shareLinkDialog, setShareLinkDialog] = useState<{ path: string; fileName: string; providerName: string; providerIcon?: React.ReactNode } | null>(null);
+  const [shareLinkDialog, setShareLinkDialog] = useState<{ path: string; isDir: boolean; fileName: string; providerName: string; providerIcon?: React.ReactNode } | null>(null);
   const [fileLuFolderSettingsDialog, setFileLuFolderSettingsDialog] = useState<{
     path: string; name: string; filedrop: boolean; isPublic: boolean;
     target: QueuedTarget; preparedTarget: ReturnType<typeof prepareGuiTarget>;
@@ -2717,11 +2736,24 @@ const App: React.FC = () => {
     error: (title: string, rawMessage?: string): string | null => {
       // A runner command's error ends with its classification tag, which the
       // user never sees (see `withoutErrorTag`).
-      const message = rawMessage === undefined ? undefined : withoutErrorTag(rawMessage);
+      // Central redaction for every notify.error: the title too can carry a
+      // raw error (e.g. t('toast.renameFailed', { error: String(e) })), so
+      // the Activity Log line, the toast and the debug panel all carry
+      // sanitized text only.
+      const safeTitle = sanitizeTransferErrorText(title);
+      const message = rawMessage === undefined ? undefined : sanitizeTransferErrorText(rawMessage);
       // Activity log: short title only. Debug panel: full details via console.error
-      logActivity('INFO', message ? `${title}: ${message}` : title, 'error');
-      if (message) console.error(`[ERROR] ${title}: ${message}`);
-      return showToastNotifications ? toastError(title, message) : null;
+      logActivity('INFO', message ? `${safeTitle}: ${message}` : safeTitle, 'error');
+      if (message) console.error(`[ERROR] ${safeTitle}: ${message}`);
+      return showToastNotifications ? toastError(safeTitle, message) : null;
+    },
+    // Toast + Debug panel only, NO Activity Log line: for failures whose log
+    // line was already written, so the log keeps exactly one entry per failure.
+    errorToastOnly: (title: string, rawMessage?: string): string | null => {
+      const safeTitle = sanitizeTransferErrorText(title);
+      const message = rawMessage === undefined ? undefined : sanitizeTransferErrorText(rawMessage);
+      if (message) console.error(`[ERROR] ${safeTitle}: ${message}`);
+      return showToastNotifications ? toastError(safeTitle, message) : null;
     },
     info: (title: string, message?: string): string | null => {
       logActivity('INFO', message ? `${title}: ${message}` : title, 'success');
@@ -3289,6 +3321,8 @@ const App: React.FC = () => {
     'F1': () => setShowShortcutsDialog(v => !v),
     'Ctrl+,': () => setShowSettingsPanel(true),
     'Ctrl+Shift+P': () => setShowCommandPalette(v => !v),
+    // File > Connect to URL...: always available, also on the connection screen.
+    'Ctrl+L': () => setShowConnectUrlModal(true),
     'Ctrl+Shift+L': () => setShowActivityLog(v => !v),
     'Ctrl+Shift+M': () => setShowDebugPanel(v => !v),
     'Ctrl+T': cycleTheme,
@@ -6117,6 +6151,9 @@ const App: React.FC = () => {
       case 'new_folder':
         if (isConnected) createFolder(true);
         break;
+      case 'connect_url':
+        setShowConnectUrlModal(true);
+        break;
       case 'toggle_devtools':
         setDevToolsOpen(prev => !prev);
         break;
@@ -7539,8 +7576,9 @@ const App: React.FC = () => {
   // Transfer Queue footer bar climbs on real bytes (folder queue items enqueue
   // lazily on file_start, so an item-count wave pegs the bar near 100%). #364.
   const [activeBatchSnapshot, setActiveBatchSnapshot] = useState<BatchProgressSnapshot | null>(null);
-  const { pendingFileLogIds, registerFileBatchRows, holdFileCompletions } = useTransferEvents({
+  const { pendingFileLogIds, pendingFileTargetPaths, registerFileBatchRows, holdFileCompletions } = useTransferEvents({
     t, activityLog, humanLog, transferQueue, notify,
+    toastErrorOnly: (title, message) => notify.errorToastOnly(title, message),
     setActiveTransfer, loadRemoteFiles, loadLocalFiles, currentLocalPath,
     remoteRefreshStartedAt: () => remoteRefreshStartedAtRef.current,
     currentRemotePath,
@@ -7854,7 +7892,10 @@ const App: React.FC = () => {
     if (protocol === 'swift') {
       return {
         ...params,
-        server: params.server || 'https://authenticate.blomp.com',
+        // The Blomp auth URL belongs to the Blomp preset only. A generic Swift
+        // profile must name its own auth URL: defaulting an empty host here
+        // would send that cloud's credentials to Blomp's Keystone.
+        server: swiftServerOrPresetDefault(params.server, params.providerId),
         port: params.port || 443,
       };
     }
@@ -9073,7 +9114,14 @@ const App: React.FC = () => {
       // blank endpoint: buildProviderParams runs `mega-webdav /` to fill it, so
       // neither field is required here (#215).
       const isAnonymousBridge = !!effectiveParams.options?.anonymous;
-      if ((!effectiveParams.server && !infinicloudWithApiKey && !isAnonymousBridge && protocol !== 'ftp' && protocol !== 'ftps' && protocol !== 'mega' && protocol !== 'proton' && protocol !== 'internxt' && protocol !== 'filen' && protocol !== 'kdrive' && protocol !== 'jottacloud' && protocol !== 'drime' && protocol !== 'azure' && protocol !== 'opendrive' && protocol !== 'yandexdisk' && protocol !== 'github' && protocol !== 'swift') || (!effectiveParams.username && protocol !== 'github' && protocol !== 'proton' && !isAnonymousBridge)) {
+      if ((!effectiveParams.server && !infinicloudWithApiKey && !isAnonymousBridge && protocol !== 'ftp' && protocol !== 'ftps' && protocol !== 'mega' && protocol !== 'proton' && protocol !== 'internxt' && protocol !== 'filen' && protocol !== 'kdrive' && protocol !== 'jottacloud' && protocol !== 'drime' && protocol !== 'azure' && protocol !== 'opendrive' && protocol !== 'yandexdisk' && protocol !== 'github') || (!effectiveParams.username && protocol !== 'github' && protocol !== 'proton' && !isAnonymousBridge)) {
+        notify.error(t('toast.missingFields'), t('toast.fillEndpointCreds'));
+        return;
+      }
+      // A blank (empty or whitespace-only) Swift endpoint is refused here too,
+      // matching the saved-profile path: otherwise the active session is parked
+      // and disconnected below before the connect fails on the blank host.
+      if (protocol === 'swift' && !effectiveParams.server?.trim()) {
         notify.error(t('toast.missingFields'), t('toast.fillEndpointCreds'));
         return;
       }
@@ -9182,7 +9230,9 @@ const App: React.FC = () => {
               : protocol === 'mega' || protocol === 'internxt' || protocol === 'filen'
                 ? effectiveParams.username
                 : protocol === 'swift'
-                  ? `Blomp ${effectiveParams.username}`
+                  ? (effectiveParams.providerId === 'blomp'
+                    ? `Blomp ${effectiveParams.username}`
+                    : serverHost(effectiveParams.server))
                   : effectiveParams.providerId === 'felicloud'
                     ? `Felicloud ${effectiveParams.username}`
                     : effectiveParams.providerId === 'infinicloud'
@@ -11805,7 +11855,13 @@ const App: React.FC = () => {
 
   const downloadFile = useLatestCallback(withTransferGeneration(async (remoteFilePath: string, fileName: string, destinationPath?: string, isDir: boolean = false, fileSize?: number, _skipConflictCheck: boolean = false, onError: TransferErrorMode = 'notify', ownership?: { profileId: string; generation: number; cryptScope?: string; requireOverlay?: boolean }, onTarget?: () => void, targetEpoch?: number): Promise<boolean> => {
     const logId = humanLog.logStart('DOWNLOAD', { filename: fileName });
-    pendingFileLogIds.current.set(fileName, logId); // Dedup
+    pushPendingFileEntry(pendingFileLogIds.current, fileName, logId); // Dedup
+    // Real local target once known: the failure line names it, never a path
+    // rebuilt from the current folder (wrong on a resume/retry).
+    let realLocalPath = fileName;
+    // The pending target-path entry this call pushes, so the finally cleanup
+    // removes exactly it (equality guard) and never a newer concurrent one.
+    let pendingTargetPath: string | null = null;
     const startTime = Date.now();
 
     // Check if we're using a Provider (protocol of the live connection)
@@ -11826,6 +11882,9 @@ const App: React.FC = () => {
       }
     };
     try {
+      // The supplied destination is the real target even before the ownership
+      // checks: an early refusal must still name it in the failure line.
+      if (destinationPath) realLocalPath = remoteDownloadTarget(destinationPath, fileName);
       assertOwnership();
       const expectedGuiTarget = targetEpoch ?? await captureGuiTarget(assertOwnership);
       if (ownership && (!isProvider || isAeroVaultOverlay)) throw new Error('Operation not supported: restored profile transport');
@@ -11836,6 +11895,9 @@ const App: React.FC = () => {
         const downloadPath = destinationPath || await pickFile({ directory: true, multiple: false, defaultPath: await downloadDir() });
         if (downloadPath) {
           const folderPath = remoteDownloadTarget(downloadPath, fileName);
+          realLocalPath = folderPath;
+          pendingTargetPath = folderPath;
+          pushPendingFileEntry(pendingFileTargetPaths.current, fileName, folderPath);
           // For folders, 'ask' defaults to 'overwrite' (FolderOverwriteDialog handles the ask mode at batch level)
           const folderAction = fileExistsAction === 'ask' ? '' : fileExistsAction;
           assertOwnership();
@@ -11890,6 +11952,10 @@ const App: React.FC = () => {
           }
           let targetName = fileName;
           const remoteFileInfo = remoteFiles.find(f => f.name === fileName && !f.is_dir);
+          // The intended destination is known before the fallible preflight:
+          // a failure in the listing or the checks below still names the
+          // real local target, not the bare filename.
+          realLocalPath = remoteDownloadTarget(downloadPath, targetName);
 
           if (!_skipConflictCheck) {
             // Check file conflict before downloading (single file transfers only)
@@ -11910,11 +11976,15 @@ const App: React.FC = () => {
 
             if (overwriteResult.newName) {
               targetName = overwriteResult.newName;
+              // An overwrite rename moves the real target.
+              realLocalPath = remoteDownloadTarget(downloadPath, targetName);
             }
           }
 
           assertOwnership();
-          const localFilePath = remoteDownloadTarget(downloadPath, targetName);
+          const localFilePath = realLocalPath;
+          pendingTargetPath = localFilePath;
+          pushPendingFileEntry(pendingFileTargetPaths.current, fileName, localFilePath);
           const remoteModified = remoteFileInfo?.modified || undefined;
           if (isAeroVaultOverlay) {
             await invoke<string>('aerovault_overlay_extract_entry', {
@@ -11966,12 +12036,25 @@ const App: React.FC = () => {
           ));
         }
       }
-      humanLog.logError('DOWNLOAD', { filename: fileName }, logId);
+      // One owner per failure: update this file's own entry in place (never a
+      // second line), name the real local target and carry the reason. The
+      // shared formatter keeps this text identical to the event handler's,
+      // so a line already finalized there is not visibly overwritten.
+      const downloadReason = formatTransferErrorReason(error, t);
+      const downloadErrKey = downloadReason ? 'activity.download_error_reason' : 'activity.download_error';
+      const downloadErrParams: Record<string, string | number> = downloadReason ? { filename: realLocalPath, reason: downloadReason } : { filename: realLocalPath };
+      humanLog.updateEntry(logId, { status: 'error', message: t(downloadErrKey, downloadErrParams) });
       if (throwsTransferError(onError, error)) throw isTargetChangedRefusal(error) ? new QueuedTargetChangedError(String(error)) : error;
       // Don't spam toasts when batch was cancelled: one summary toast is enough
       if (!batchCancelledRef.current) {
-        notify.error(t('toast.downloadFailed'), String(error));
+        notify.errorToastOnly(t('toast.downloadFailed'), redactCredentialParams(String(error)));
       }
+    } finally {
+      // Clean the pending entries this call pushed, whatever the outcome:
+      // the equality guard keeps a newer entry of a concurrent same-name
+      // transfer (e.g. a multi-row resume) intact.
+      removePendingFileEntry(pendingFileLogIds.current, fileName, logId);
+      if (pendingTargetPath !== null) removePendingFileEntry(pendingFileTargetPaths.current, fileName, pendingTargetPath);
     }
     return completed;
   }));
@@ -11997,6 +12080,14 @@ const App: React.FC = () => {
     const startTime = Date.now();
     // True only when the file or folder actually landed (see downloadFile).
     let completed = false;
+    // The entry opened by logStart owns the failure line; realTargetPath is
+    // the real remote target (journal descriptor on a resume), never a path
+    // rebuilt from the current folder.
+    let logId = '';
+    let realTargetPath = fileName;
+    // The pending target-path entry this call pushes, so the finally cleanup
+    // removes exactly it (equality guard) and never a newer concurrent one.
+    let pendingTargetPath: string | null = null;
     const checkTarget = onTarget ?? queuedTargetGuard(snapshotQueuedTarget());
     const assertOwnership = () => {
       checkTarget();
@@ -12004,6 +12095,9 @@ const App: React.FC = () => {
         throw new Error('CONNECTION_CHANGED: the restored transfer profile is no longer active');
       }
     };
+    // The intended remote target is known before the ownership checks: an
+    // early refusal must still name it, not the bare filename.
+    realTargetPath = joinRemotePath(explicitRemoteDir ?? currentRemotePath, fileName);
     try {
       assertOwnership();
       const expectedGuiTarget = targetEpoch ?? await captureGuiTarget(assertOwnership);
@@ -12020,10 +12114,15 @@ const App: React.FC = () => {
         if (isAeroVaultOverlay) {
           throw new Error('AeroVault overlay: folder upload not yet supported in main browser');
         }
-        const logId = humanLog.logStart('UPLOAD', { filename: fileName });
-        pendingFileLogIds.current.set(fileName, logId); // Register for adoption by backend event
+        logId = humanLog.logStart('UPLOAD', { filename: fileName });
+        pushPendingFileEntry(pendingFileLogIds.current, fileName, logId); // Register for adoption by backend event
+        // The folder's real remote root covers both the provider and the
+        // legacy branch: the failure line must name it either way.
+        const remoteRootForFolder = joinRemotePath(remoteBase, fileName);
+        realTargetPath = remoteRootForFolder;
+        pendingTargetPath = remoteRootForFolder;
+        pushPendingFileEntry(pendingFileTargetPaths.current, fileName, remoteRootForFolder);
         if (isProvider) {
-          const remoteRootForFolder = joinRemotePath(remoteBase, fileName);
           setScanningState({ active: true, folderName: fileName, message: t('activity.upload_start', { filename: fileName }) || `Uploading ${fileName}...`, operation: 'upload' });
           let providerFolderResult: FolderTransferOutcome;
           try {
@@ -12078,7 +12177,7 @@ const App: React.FC = () => {
           // loadRemoteFiles() is called by the transfer event handler on 'complete'
           return completed;
         }
-        const remotePath = joinRemotePath(remoteBase, fileName);
+        const remotePath = remoteRootForFolder;
         const folderAction2 = fileExistsAction === 'ask' ? '' : fileExistsAction;
         const params: UploadFolderParams = {
           expected_gui_target: expectedGuiTarget,
@@ -12106,6 +12205,10 @@ const App: React.FC = () => {
         // Continue an interrupted upload from the remote partial instead of
         // re-sending it from zero (backend fail-safes crypt/unsupported to full).
         let wantResume = false;
+        // The intended remote target is known before the fallible preflight
+        // (the listing of remoteBase, the ownership check): an early failure
+        // still names it, not the bare filename.
+        realTargetPath = joinRemotePath(remoteBase, targetName);
 
         if (!_skipConflictCheck) {
           // Check file conflict before uploading (single file transfers only)
@@ -12133,11 +12236,13 @@ const App: React.FC = () => {
 
           if (overwriteResult.newName) {
             targetName = overwriteResult.newName;
+            // An overwrite rename moves the real target.
+            realTargetPath = joinRemotePath(remoteBase, targetName);
           }
         }
 
         assertOwnership();
-        const remotePath = joinRemotePath(remoteBase, targetName);
+        const remotePath = realTargetPath;
 
         if (isGitHubRepoMode && !commitMessage && gitHubRepoInfo && gitHubRepoInfo.writeModeKind !== 'unknown') {
           setGitHubCommitDialog({
@@ -12151,12 +12256,15 @@ const App: React.FC = () => {
               void uploadFile(localFilePath, fileName, isDir, fileSize, _skipConflictCheck, message, explicitRemoteDir, onError === 'notify-stop-on-target' ? 'notify' : onError, ownership, checkTarget, expectedGuiTarget);
             },
           });
-          // Deferred to the commit dialog: not uploaded yet.
+          // Deferred to the commit dialog: not uploaded yet, and no pending
+          // target-path entry is left behind on this cancel path.
           return false;
         }
 
-        const logId = humanLog.logStart('UPLOAD', { filename: fileName });
-        pendingFileLogIds.current.set(fileName, logId); // Register for adoption by backend event
+        logId = humanLog.logStart('UPLOAD', { filename: fileName });
+        pushPendingFileEntry(pendingFileLogIds.current, fileName, logId); // Register for adoption by backend event
+        pendingTargetPath = remotePath;
+        pushPendingFileEntry(pendingFileTargetPaths.current, fileName, remotePath);
 
         if (isAeroVaultOverlay) {
           await invoke<string>('aerovault_overlay_add_file', {
@@ -12210,11 +12318,25 @@ const App: React.FC = () => {
           ));
         }
       }
-      humanLog.logRaw('activity.upload_error', 'UPLOAD', { filename: fileName }, 'error');
+      // One owner per failure: update this file's own entry in place (never a
+      // second line), name the real remote target and carry the reason. The
+      // shared formatter keeps this text identical to the event handler's,
+      // so a line already finalized there is not visibly overwritten.
+      const uploadReason = formatTransferErrorReason(error, t);
+      const uploadErrKey = uploadReason ? 'activity.upload_error_reason' : 'activity.upload_error';
+      const uploadErrParams: Record<string, string | number> = uploadReason ? { filename: realTargetPath, reason: uploadReason } : { filename: realTargetPath };
+      if (logId) humanLog.updateEntry(logId, { status: 'error', message: t(uploadErrKey, uploadErrParams) });
+      else humanLog.logRaw(uploadErrKey, 'UPLOAD', uploadErrParams, 'error');
       if (throwsTransferError(onError, error)) throw isTargetChangedRefusal(error) ? new QueuedTargetChangedError(String(error)) : error;
       if (!batchCancelledRef.current) {
-        notify.error(t('toast.uploadFailed'), String(error));
+        notify.errorToastOnly(t('toast.uploadFailed'), redactCredentialParams(String(error)));
       }
+    } finally {
+      // Clean the pending entries this call pushed, whatever the outcome:
+      // the equality guard keeps a newer entry of a concurrent same-name
+      // transfer (e.g. a multi-row resume) intact.
+      if (logId) removePendingFileEntry(pendingFileLogIds.current, fileName, logId);
+      if (pendingTargetPath !== null) removePendingFileEntry(pendingFileTargetPaths.current, fileName, pendingTargetPath);
     }
     return completed;
   }));
@@ -12233,6 +12355,10 @@ const App: React.FC = () => {
     if (transferQueue.getItemNow(id)?.status !== 'pending') return;
     const direction = entry.direction === 'upload' ? 'upload' : 'download';
     transferQueue.startTransfer(id);
+    // Set only once downloadFile/uploadFile is entered: an error before that
+    // (profile reload, login-folder probe, native-cancel rearm) has no log
+    // line of its own, so the catch must write one instead of toasting only.
+    let enteredTransfer = false;
     try {
       let ownership: { profileId: string; generation: number; cryptScope?: string; requireOverlay: boolean } | undefined;
       if (entry.profile_id) {
@@ -12255,6 +12381,7 @@ const App: React.FC = () => {
         ownership = { profileId: entry.profile_id, generation, requireOverlay, cryptScope: restoredTransferCryptScope(profile, loginFolder) };
       }
       if (direction === 'download') {
+        enteredTransfer = true;
         await downloadFile(
           entry.remote_path,
           entry.filename,
@@ -12267,6 +12394,7 @@ const App: React.FC = () => {
         );
       } else {
         // Option (a): explicit remote dir from the journal.
+        enteredTransfer = true;
         await uploadFile(
           entry.local_path,
           entry.filename,
@@ -12288,7 +12416,18 @@ const App: React.FC = () => {
         transferQueue.cancelTransfer(id, t('transfer.cancelledByUser'));
       } else {
         transferQueue.failTransfer(id, String(error));
-        notify.error(t(direction === 'download' ? 'toast.downloadFailed' : 'toast.uploadFailed'), String(error));
+        if (!enteredTransfer) {
+          // The failure happened before the transfer opened its log line:
+          // write the one error entry here, naming the journaled target.
+          const preReason = formatTransferErrorReason(error, t);
+          const preKey = direction === 'download' ? 'activity.download_error' : 'activity.upload_error';
+          const preTarget = displayPathForRestore(direction, entry.local_path, entry.remote_path);
+          humanLog.logRaw(preReason ? `${preKey}_reason` : preKey, 'ERROR',
+            preReason ? { filename: preTarget, reason: preReason } : { filename: preTarget }, 'error');
+        }
+        // The failure line is already in the Activity Log (one entry per
+        // file): toast only, do not log a second INFO-typed copy.
+        notify.errorToastOnly(t(direction === 'download' ? 'toast.downloadFailed' : 'toast.uploadFailed'), String(error));
       }
     }
   });
@@ -12872,9 +13011,9 @@ const App: React.FC = () => {
       // Confirm before auto-connect so the user can cancel.
       const confirmed = await new Promise<boolean>((resolve) => {
         setConfirmDialog({
-          message: t('transfer.resumeConnectConfirm', {
+          message: t(groupIds.length === 1 ? 'transfer.resumeConnectConfirm_one' : 'transfer.resumeConnectConfirm_many', {
             name: profile.name,
-            count: String(groupIds.length),
+            count: groupIds.length,
           }),
           confirmLabel: t('transfer.connectAndResume'),
           confirmColor: 'blue',
@@ -13488,8 +13627,10 @@ const App: React.FC = () => {
             if (await uploadFile(entry.path, entry.name, entry.is_dir, entry.size, false, undefined, plan.destination.path, 'notify-stop-on-target', undefined, planDispatch, planEpoch)) ok += 1;
           } catch (e) {
             failed += 1;
+            // Post-execution refusal: uploadFile already wrote this entry's
+            // single failure line before rethrowing, so toast only here.
             if (!stoppedSinceStart()) {
-              notify.error(t('toast.uploadFailed') || 'Upload failed', `${entry.name}: ${String(e)}`);
+              notify.errorToastOnly(t('toast.uploadFailed') || 'Upload failed', `${entry.name}: ${redactCredentialParams(String(e))}`);
             }
             // The plan's target refused this entry, here or in the backend
             // (a stale epoch, as after a reconnect, while the panel still
@@ -13551,8 +13692,10 @@ const App: React.FC = () => {
             if (await downloadFile(entry.path, entry.name, plan.destination.path, entry.is_dir, entry.size, false, 'notify-stop-on-target', undefined, planDispatch, planEpoch)) ok += 1;
           } catch (e) {
             failed += 1;
+            // Post-execution refusal: downloadFile already wrote this entry's
+            // single failure line before rethrowing, so toast only here.
             if (!stoppedSinceStart()) {
-              notify.error(t('toast.downloadFailed') || 'Download failed', `${entry.name}: ${String(e)}`);
+              notify.errorToastOnly(t('toast.downloadFailed') || 'Download failed', `${entry.name}: ${redactCredentialParams(String(e))}`);
             }
             // The plan's target refused this entry, here or in the backend
             // (a stale epoch, as after a reconnect, while the panel still
@@ -14777,13 +14920,16 @@ const App: React.FC = () => {
             : await uploadFile(file.path, file.name, file.is_dir, undefined, false, undefined, targetDir, 'throw', undefined, onPasteDispatch, expectedGuiTarget);
           if (ok) landed.push(file);
         } catch (e) {
+          // Post-execution failures: uploadFile/downloadFile already wrote
+          // this file's single failure line (and rethrew), so toast only
+          // here, a notify.error would add a second Activity Log entry.
           if (e instanceof QueuedTargetChangedError || isTargetChangedRefusal(e)) {
             retargetNotified = true;
-            notify.error(t('contextMenu.paste'), t('transfer.pasteFromAnotherServer'));
+            notify.errorToastOnly(t('contextMenu.paste'), t('transfer.pasteFromAnotherServer'));
             break;
           }
           if (!pasteStopped()) {
-            notify.error(t(sourceIsRemote ? 'toast.downloadFailed' : 'toast.uploadFailed'), `${file.name}: ${String(e)}`);
+            notify.errorToastOnly(t(sourceIsRemote ? 'toast.downloadFailed' : 'toast.uploadFailed'), `${file.name}: ${redactCredentialParams(String(e))}`);
           }
         }
       }
@@ -14956,7 +15102,11 @@ const App: React.FC = () => {
                   toPath: finalDest,
                 });
               } else {
-                await invoke('provider_server_copy', { from, to: finalDest, expectedGuiTarget });
+                await invoke('provider_server_copy', {
+                  from: serverCopySource(from, !!file.is_dir, liveConnectionParams.protocol, isCryptOverlayActive()),
+                  to: finalDest,
+                  expectedGuiTarget,
+                });
               }
             } catch (e) {
               notify.error(t('toast.copyFailed'), `${file.name}: ${String(e)}`);
@@ -15280,6 +15430,13 @@ const App: React.FC = () => {
       // The batch id is ours, so each row is registered against its per-file
       // event id (`<batchId>-<index>`) before anything starts.
       const batchId = `${isDownload ? 'dl' : 'ul'}-files-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      // A download batch's start event names it "N files" (the backend's
+      // display name for the entry count) and carries the first entry's
+      // remote folder as its path: register the local destination under
+      // that label, so the start binds it and a child's file_error maps its
+      // remote path onto the local one (useTransferEvents.ts).
+      const batchLabel = `${batchEntries.length} file${batchEntries.length === 1 ? '' : 's'}`;
+      if (isDownload) pushPendingFileEntry(pendingFileTargetPaths.current, batchLabel, targetDir);
       if (isProvider) registerFileBatchRows(batchId, queueIds);
       const params = {
         expected_gui_target: attempt.epoch,
@@ -15340,11 +15497,17 @@ const App: React.FC = () => {
         // forbids, a locked crypt store): no file event will ever settle these
         // queue rows, so settle them here instead of leaving them pending.
         result.failed += batchEntries.length;
-        for (const id of queueIds) transferQueue.failTransfer(id, String(error));
+        for (const id of queueIds) transferQueue.failTransfer(id, redactCredentialParams(String(error)));
         if (!batchCancelledRef.current) {
-          notify.error(t(isDownload ? 'toast.downloadFailed' : 'toast.uploadFailed'), String(error));
+          notify.error(t(isDownload ? 'toast.downloadFailed' : 'toast.uploadFailed'), redactCredentialParams(String(error)));
         }
-      } finally { releaseCompletion(); }
+      } finally {
+        releaseCompletion();
+        // The batch start consumes the label entry; this removes it only
+        // when no start ever arrived (equality guard keeps a concurrent
+        // same-count batch's entry intact).
+        if (isDownload) removePendingFileEntry(pendingFileTargetPaths.current, batchLabel, targetDir);
+      }
       return landedIds;
     });
 
@@ -15638,8 +15801,12 @@ const App: React.FC = () => {
             // A Start or Retry is the user's own gesture: its Stop count, not the batch's.
             const onRowDispatch = dispatchGuardForGesture(onQueuedTarget, stopCountRef);
             transferQueue.startTransfer(id);
+            // Set only once uploadFile is entered: an error before that
+            // (native-cancel rearm) has no log line of its own.
+            let enteredTransfer = false;
             try {
               const rowEpoch = await rearmNativeCancelForRow(onRowDispatch);
+              enteredTransfer = true;
               await uploadFile(filePath, fileName, file?.is_dir || false, file?.size || undefined, false, batchCommitMessage, remoteDir, 'throw', undefined, onRowDispatch, rowEpoch);
               transferQueue.completeTransfer(id);
             } catch (error) {
@@ -15650,7 +15817,15 @@ const App: React.FC = () => {
                 transferQueue.cancelTransfer(id, t('transfer.cancelledByUser'));
               } else {
                 transferQueue.failTransfer(id, String(error));
-                notify.error(t('toast.uploadFailed'), String(error));
+                if (!enteredTransfer) {
+                  // Pre-transfer failure: write the one error entry here.
+                  const preReason = formatTransferErrorReason(error, t);
+                  const preTarget = joinRemotePath(remoteDir, fileName);
+                  humanLog.logRaw(preReason ? 'activity.upload_error_reason' : 'activity.upload_error', 'ERROR',
+                    preReason ? { filename: preTarget, reason: preReason } : { filename: preTarget }, 'error');
+                }
+                // The failure line is already in the Activity Log: toast only.
+                notify.errorToastOnly(t('toast.uploadFailed'), redactCredentialParams(String(error)));
               }
             }
           }));
@@ -15757,7 +15932,8 @@ const App: React.FC = () => {
                 transferQueue.completeTransfer(item.id);
               } catch (error) {
                 transferQueue.failTransfer(item.id, String(error));
-                if (!batchCancelledRef.current) notify.error(t('toast.uploadFailed'), String(error));
+                // uploadFile already wrote the one failure line: toast only.
+                if (!batchCancelledRef.current) notify.errorToastOnly(t('toast.uploadFailed'), redactCredentialParams(String(error)));
               }
             }
             resetOverwriteSettings();
@@ -15905,7 +16081,8 @@ const App: React.FC = () => {
               const result = error instanceof FolderTransferFailedError || error instanceof QueuedTargetChangedError ? null : await circuitBreaker.recordFailure(String(error));
               if (!result || result.isFatal || !result.retryable || result.shouldPause || attempt >= maxUploadRetries) {
                 transferQueue.failTransfer(item.id, String(error));
-                notify.error(t('toast.uploadFailed'), String(error));
+                // uploadFile already wrote the one failure line: toast only.
+                notify.errorToastOnly(t('toast.uploadFailed'), redactCredentialParams(String(error)));
                 break;
               }
             }
@@ -15996,8 +16173,12 @@ const App: React.FC = () => {
           // A Start or Retry is the user's own gesture: its Stop count, not the batch's.
           const onRowDispatch = dispatchGuardForGesture(onQueuedTarget, stopCountRef);
           transferQueue.startTransfer(id);
+          // Set only once uploadFile is entered: an error before that
+          // (native-cancel rearm) has no log line of its own.
+          let enteredTransfer = false;
           try {
             const rowEpoch = await rearmNativeCancelForRow(onRowDispatch);
+            enteredTransfer = true;
             await uploadFile(filePath, fileName, false, undefined, true, undefined, remoteDir, 'throw', undefined, onRowDispatch, rowEpoch);
             transferQueue.completeTransfer(id);
           } catch (error) {
@@ -16008,7 +16189,15 @@ const App: React.FC = () => {
               transferQueue.cancelTransfer(id, t('transfer.cancelledByUser'));
             } else {
               transferQueue.failTransfer(id, String(error));
-              notify.error(t('toast.uploadFailed'), String(error));
+              if (!enteredTransfer) {
+                // Pre-transfer failure: write the one error entry here.
+                const preReason = formatTransferErrorReason(error, t);
+                const preTarget = joinRemotePath(remoteDir, fileName);
+                humanLog.logRaw(preReason ? 'activity.upload_error_reason' : 'activity.upload_error', 'ERROR',
+                  preReason ? { filename: preTarget, reason: preReason } : { filename: preTarget }, 'error');
+              }
+              // The failure line is already in the Activity Log: toast only.
+              notify.errorToastOnly(t('toast.uploadFailed'), redactCredentialParams(String(error)));
             }
           }
         }));
@@ -16130,7 +16319,8 @@ const App: React.FC = () => {
             const result = error instanceof QueuedTargetChangedError ? null : await circuitBreaker.recordFailure(String(error));
             if (!result || result.isFatal || !result.retryable || result.shouldPause || attempt >= maxUploadRetries) {
               transferQueue.failTransfer(item.id, String(error));
-              notify.error(t('toast.uploadFailed'), String(error));
+              // uploadFile already wrote the one failure line: toast only.
+              notify.errorToastOnly(t('toast.uploadFailed'), redactCredentialParams(String(error)));
               break;
             }
           }
@@ -16240,8 +16430,12 @@ const App: React.FC = () => {
           // A Start or Retry is the user's own gesture: its Stop count, not the batch's.
           const onRowDispatch = dispatchGuardForGesture(onQueuedTarget, stopCountRef);
           transferQueue.startTransfer(id);
+          // Set only once downloadFile is entered: an error before that
+          // (native-cancel rearm) has no log line of its own.
+          let enteredTransfer = false;
           try {
             const rowEpoch = await rearmNativeCancelForRow(onRowDispatch);
+            enteredTransfer = true;
             await downloadFile(file.path, file.name, frozenLocalPath, file.is_dir, file.size || undefined, false, 'throw', undefined, onRowDispatch, rowEpoch);
             transferQueue.completeTransfer(id);
           } catch (error) {
@@ -16252,7 +16446,15 @@ const App: React.FC = () => {
               transferQueue.cancelTransfer(id, t('transfer.cancelledByUser'));
             } else {
               transferQueue.failTransfer(id, String(error));
-              notify.error(t('toast.downloadFailed'), String(error));
+              if (!enteredTransfer) {
+                // Pre-transfer failure: write the one error entry here.
+                const preReason = formatTransferErrorReason(error, t);
+                const preTarget = remoteDownloadTarget(frozenLocalPath, file.name);
+                humanLog.logRaw(preReason ? 'activity.download_error_reason' : 'activity.download_error', 'ERROR',
+                  preReason ? { filename: preTarget, reason: preReason } : { filename: preTarget }, 'error');
+              }
+              // The failure line is already in the Activity Log: toast only.
+              notify.errorToastOnly(t('toast.downloadFailed'), redactCredentialParams(String(error)));
             }
           }
         }));
@@ -16412,7 +16614,8 @@ const App: React.FC = () => {
             const result = error instanceof FolderTransferFailedError || error instanceof QueuedTargetChangedError ? null : await circuitBreaker.recordFailure(String(error));
             if (!result || result.isFatal || !result.retryable || result.shouldPause || attempt >= circuitBreaker.config.maxRetriesPerFile) {
               transferQueue.failTransfer(item.id, String(error));
-              notify.error(t('toast.downloadFailed'), String(error));
+              // downloadFile already wrote the one failure line: toast only.
+              notify.errorToastOnly(t('toast.downloadFailed'), redactCredentialParams(String(error)));
               break;
             }
           }
@@ -17701,7 +17904,8 @@ const App: React.FC = () => {
     }
 
     // Add native Share Link for providers that support it (OAuth + S3 pre-signed URLs + MEGA)
-    const hasNativeShareLink = currentProtocol && supportsNativeShareLink(currentProtocol);
+    const hasNativeShareLink = currentProtocol && supportsNativeShareLink(currentProtocol)
+      && (!file.is_dir || sharesFoldersByLink(currentProtocol));
     if (hasNativeShareLink) {
       // Resolve share link icon from provider logo map (supports S3/WebDAV sub-providers)
       const shareProviderId = liveConnectionParams.providerId;
@@ -17739,7 +17943,7 @@ const App: React.FC = () => {
                 checkMenuTarget();
                 setRemoteFiles(prev => prev.map(r => r.path === file.path ? { ...r, permissions: 'public' } : r));
                 notify.info(t('contextMenu.creatingShareLink'), t('contextMenu.shareLinkMoment'));
-                const result = await invoke<{ url: string; password: string | null }>('provider_create_share_link', { path: file.path, expectedGuiTarget });
+                const result = await invoke<{ url: string; password: string | null }>('provider_create_share_link', { path: file.path, isDir: false, expectedGuiTarget });
                 checkMenuTarget();
                 await copyText(result.url);
                 notify.success(t('contextMenu.shareLinkCopied'), result.url);
@@ -17783,7 +17987,7 @@ const App: React.FC = () => {
               default: return currentProtocol?.toUpperCase() || 'Provider';
             }
           })();
-          setShareLinkDialog({ path: file.path, fileName: file.name, providerName: providerLabel, providerIcon: shareIcon });
+          setShareLinkDialog({ path: file.path, isDir: file.is_dir, fileName: file.name, providerName: providerLabel, providerIcon: shareIcon });
         }
       });
       }
@@ -19934,6 +20138,7 @@ const App: React.FC = () => {
           onShowSiteCommand={() => setShowSiteCommand(true)}
           onShowConnectionScreen={handleNewTabFromSavedServer}
           showConnectionScreen={showConnectionScreen}
+          onConnectToUrl={() => setShowConnectUrlModal(true)}
           onOpenSettings={() => setShowSettingsPanel(true)}
           onShowExportImport={async () => {
             try {
@@ -21369,9 +21574,13 @@ const App: React.FC = () => {
             onRefreshFiles={() => loadRemoteFiles(undefined, true)}
           />
         )}
+        {showConnectUrlModal && (
+          <ConnectUrlModal onClose={() => setShowConnectUrlModal(false)} />
+        )}
         {shareLinkDialog && (
           <ShareLinkModal
             path={shareLinkDialog.path}
+            isDir={shareLinkDialog.isDir}
             fileName={shareLinkDialog.fileName}
             providerName={shareLinkDialog.providerName}
             providerIcon={shareLinkDialog.providerIcon}
@@ -21617,6 +21826,14 @@ const App: React.FC = () => {
                 // The form should only appear when clicking Edit, not when connecting
 
                 const normalizedParams = normalizeProviderConnectionParams(params);
+                // A saved generic Swift profile must name its auth URL. Without
+                // this check the saved-connect path would park/disconnect the
+                // current session and only then fail on the empty host (the
+                // Blomp preset is unaffected: its default is applied above).
+                if (normalizedParams.protocol === 'swift' && !normalizedParams.server?.trim()) {
+                  notify.error(t('toast.missingFields'), t('toast.fillEndpointCreds'));
+                  return 'failed' as const;
+                }
                 // See connectToFtpImpl: the branches that swallow a failed
                 // listing need the epoch to tell an abort from a soft failure.
                 const connectEpoch = connectAbortEpochRef.current;

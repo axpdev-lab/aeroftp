@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS access key ID bermula dengan AKIA atau ASIA dan 20 aksara",
             "fieldR2AccountId": "ID akaun Cloudflare mempunyai 32 aksara heksadesimal"
         },
+        "connectUrl": {
+            "title": "Sambung ke URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Skema log masuk membuka profil tersimpan yang sepadan",
+            "password": "Kata laluan (pilihan, disimpan dalam peti besi)",
+            "inlinePasswordWarning": "URL ini mengandungi kata laluan secara terus. Gunakan medan Kata laluan atau profil tersimpan supaya rahsia tidak masuk dalam URL.",
+            "saveToServers": "Simpan ke Pelayan Saya",
+            "profileName": "Nama profil",
+            "saveSignInHint": "Skema log masuk membuka profil tersimpan yang sedia ada"
+        },
         "browser": {
             "remote": "Jauh",
             "local": "Tempatan",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "{count} pemindahan dipulihkan. Sambung semula menyambung ke pelayan tersimpan jika perlu, kemudian menjalankannya semula. Buang mengalih keluarnya.",
             "resumeRestoredAll": "Sambung semua",
             "discardRestored": "Buang",
-            "resumeConnectConfirm": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?",
             "connectAndResume": "Sambung & Sambung semula",
             "resumeNeedsConnection": "Sambung ke pelayan dahulu, kemudian sambung semula pemindahan ini.",
             "resumeNoProfile": "Pemindahan ini tiada profil pelayan tersimpan. Sambung secara manual, kemudian sambung semula.",
@@ -778,7 +787,9 @@
             "failedCount": "Gagal: {count}",
             "queuedForAnotherServer": "Tidak dimulakan: pemindahan ini diberi baris gilir untuk pelayan atau akaun lain. Kembali ke tabnya, kemudian cuba lagi.",
             "queuedOverlayChanged": "Belum dimulakan: overlay disulitkan yang menjadi asas pemindahan ini dibaris gilir telah dikunci atau tidak lagi meliputi folder ini. Buka kuncinya pada pelayan itu, kemudian cuba lagi.",
-            "pasteFromAnotherServer": "Tidak ditampal: fail ini dipotong atau disalin pada pelayan, akaun atau tindanan disulitkan yang tidak aktif sekarang. Kembali ke tabnya, kemudian tampal semula."
+            "pasteFromAnotherServer": "Tidak ditampal: fail ini dipotong atau disalin pada pelayan, akaun atau tindanan disulitkan yang tidak aktif sekarang. Kembali ke tabnya, kemudian tampal semula.",
+            "resumeConnectConfirm_one": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?",
+            "resumeConnectConfirm_many": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?"
         },
         "settings": {
             "title": "Tetapan",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "Import {name}",
             "exportAccountUnbound": "Senarai profil tidak terikat pada akaun; tiada apa yang dieksport.",
             "exportAccountChanged": "Akaun aktif berubah; tiada apa yang dieksport.",
-            "exportAccountChangedDuringSave": "Akaun aktif berubah semasa dialog penyimpanan dibuka; tiada apa yang dieksport."
+            "exportAccountChangedDuringSave": "Akaun aktif berubah semasa dialog penyimpanan dibuka; tiada apa yang dieksport.",
+            "autostartStoreDesc": "Dalam binaan Microsoft Store, permulaan diurus oleh pakej (StartupTask).",
+            "autostartStoreDisabledByUser": "Permulaan dimatikan untuk AeroFTP dalam Windows. Dayakan dalam Pengurus Tugas > Aplikasi permulaan, kemudian buka semula Tetapan.",
+            "autostartStoreDisabledByPolicy": "Permulaan disekat oleh dasar peranti (dasar grup). Hubungi pentadbir anda.",
+            "fileAssociationIntegrationStore": "Jenis fail didaftarkan oleh pakej Microsoft Store; tukar lalai dalam Tetapan > Aplikasi > Aplikasi lalai."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (bertambah {percent}%)",
             "extract_details": "{input} → {output} (diekstrak)",
             "download_details": "({size} dalam {seconds} saat)",
-            "transfer_details": "({size} dalam {time})"
+            "transfer_details": "({size} dalam {time})",
+            "download_error_reason": "Gagal memuat turun {filename}: {reason}",
+            "upload_error_reason": "Gagal memuat naik {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Pilih protokol...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "Mencari pelayan nod InfiniCloud...",
             "rebexDemoDisclaimer": "Pelayan demo baca sahaja yang disediakan oleh Rebex. Rebex membangunkan pustaka dan pelayan .NET untuk pemindahan fail yang selamat (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Sambung ke mana-mana perkhidmatan storan serasi S3",
+            "discoverSwiftGeneric": "Storan objek OpenStack Swift hos sendiri (Keystone v2 atau TempAuth)",
             "discoverCustomWebdav": "Sambung ke mana-mana pelayan serasi WebDAV",
             "discoverAmazonS3": "Amazon Web Services S3 storan objek awan",
             "discoverGoogleCloudStorage": "Google Cloud storan objek serasi S3 (5 GB percuma)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "Wujud (~/.ssh/known_hosts)",
                 "snapPackage": "Pakej Snap",
                 "tauriRuntime": "Runtime Tauri",
-                "browser": "Pelayar"
+                "browser": "Pelayar",
+                "installFormat": "Pemasangan",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Semua Tahap",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Sambung ke URL...",
             "file": "Fail",
             "edit": "Edit",
             "view": "Paparan",

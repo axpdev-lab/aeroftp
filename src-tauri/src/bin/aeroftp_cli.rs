@@ -7080,6 +7080,22 @@ fn record_update_check_at(
     }
 }
 
+/// The update notice wording depends on the install source: a Store (MSIX)
+/// build is updated from the Microsoft Store, every other build from GitHub.
+/// Pure so the choice is unit-testable off Windows; the caller passes the live
+/// `is_packaged()` answer.
+fn update_notice_message(packaged: bool, current: &str, latest: &str) -> String {
+    if packaged {
+        format!(
+            "Update available: v{current} -> v{latest} (GitHub release; check the Microsoft Store for the packaged update)"
+        )
+    } else {
+        format!(
+            "Update available: v{current} -> v{latest} (download the latest release from GitHub)"
+        )
+    }
+}
+
 async fn maybe_check_for_updates(cli: &Cli) {
     if cli.quiet {
         return;
@@ -7103,9 +7119,12 @@ async fn maybe_check_for_updates(cli: &Cli) {
     let fetched = fetch_latest_release_version().await;
     if let Some(latest_version) = record_update_check_at(&path, loaded, now, fetched) {
         eprintln!(
-            "Update available: v{} -> v{} (download the latest release from GitHub)",
-            env!("CARGO_PKG_VERSION"),
-            latest_version
+            "{}",
+            update_notice_message(
+                ftp_client_gui_lib::windows_packaging::is_packaged(),
+                env!("CARGO_PKG_VERSION"),
+                &latest_version
+            )
         );
     }
 }
@@ -7712,20 +7731,23 @@ fn render_pending_warnings(format: OutputFormat) {
     }
 }
 
+/// The exact JSON error payload `print_error` writes to stderr in --json mode.
+/// Pure so tests can assert the wire contract without capturing stderr.
+fn cli_error_json(msg: &str, code: i32) -> String {
+    serde_json::to_string(&CliError {
+        status: "error",
+        error: msg.to_string(),
+        code,
+    })
+    .unwrap()
+}
+
 fn print_error(format: OutputFormat, msg: &str, code: i32) {
     match format {
         OutputFormat::Text => eprintln!("Error: {}", sanitize_filename(msg)),
         OutputFormat::Json => {
             // JSON errors go to stderr so stdout remains clean for piping
-            eprintln!(
-                "{}",
-                serde_json::to_string(&CliError {
-                    status: "error",
-                    error: msg.to_string(),
-                    code,
-                })
-                .unwrap()
-            );
+            eprintln!("{}", cli_error_json(msg, code));
         }
     }
 }
@@ -7884,6 +7906,7 @@ fn provider_error_to_exit_code(err: &ProviderError) -> i32 {
         ProviderError::InvalidConfig(_)
         | ProviderError::InvalidPath(_)
         | ProviderError::FileTooLarge(_)
+        | ProviderError::QuotaExceeded(_)
         | ProviderError::RestrictedChar { .. } => 5,
         ProviderError::AuthenticationFailed(_) | ProviderError::HostKeyRejected(_) => 6,
         ProviderError::NotSupported(_) => 7,
@@ -41393,11 +41416,39 @@ async fn cmd_cp(url: &str, from: &str, to: &str, cli: &Cli, format: OutputFormat
 fn parse_expires(s: &str) -> Option<u64> {
     let s = s.trim();
     if let Some(h) = s.strip_suffix('h') {
-        h.parse::<u64>().ok().map(|v| v * 3600)
+        h.parse::<u64>().ok().and_then(|v| v.checked_mul(3600))
     } else if let Some(d) = s.strip_suffix('d') {
-        d.parse::<u64>().ok().map(|v| v * 86400)
+        d.parse::<u64>().ok().and_then(|v| v.checked_mul(86400))
     } else {
         s.parse::<u64>().ok()
+    }
+}
+
+#[cfg(test)]
+mod parse_expires_tests {
+    use super::parse_expires;
+
+    /// An expiry in hours or days that does not fit in the seconds counter is
+    /// refused, not wrapped to a short one: the largest value that fits is
+    /// kept exactly, and the next one is no expiry at all.
+    #[test]
+    fn an_expiry_too_long_to_count_in_seconds_is_refused() {
+        let max_hours = u64::MAX / 3600;
+        let max_days = u64::MAX / 86400;
+        assert_eq!(
+            parse_expires(&format!("{max_hours}h")),
+            Some(max_hours * 3600)
+        );
+        assert_eq!(parse_expires(&format!("{}h", max_hours + 1)), None);
+        assert_eq!(
+            parse_expires(&format!("{max_days}d")),
+            Some(max_days * 86400)
+        );
+        assert_eq!(parse_expires(&format!("{}d", max_days + 1)), None);
+        assert_eq!(parse_expires("24h"), Some(86_400));
+        assert_eq!(parse_expires("7d"), Some(604_800));
+        assert_eq!(parse_expires("3600"), Some(3600));
+        assert_eq!(parse_expires("soon"), None);
     }
 }
 
@@ -41435,7 +41486,7 @@ async fn cmd_link(
         return 1;
     }
 
-    let options = ShareLinkOptions {
+    let options = match (ShareLinkOptions {
         expires_in_secs,
         password: password.map(|s| s.to_string()),
         permissions: if permissions == "view" {
@@ -41443,6 +41494,16 @@ async fn cmd_link(
         } else {
             Some(permissions.to_string())
         },
+    })
+    .checked(&provider.share_link_capabilities())
+    {
+        Ok(options) => options,
+        Err(e) => {
+            let code = provider_error_to_exit_code(&e);
+            print_error(format, &e.to_string(), code);
+            let _ = provider.disconnect().await;
+            return code;
+        }
     };
 
     match provider.create_share_link(path, options).await {
@@ -48254,7 +48315,47 @@ fn path_dir_is_in_env(target: &Path) -> bool {
     std::env::split_paths(&raw_path).any(|entry| entry == target)
 }
 
+/// R19: in the Microsoft Store (MSIX) build the CLI aliases are declared in
+/// the package manifest, so `alias-toggle` has nothing to install. The shim
+/// path is unusable there: a file written outside the package would break on
+/// the first Store update (the WindowsApps install folder is versioned) and
+/// would be invisible to shells outside the package (AppData virtualization).
+/// Returns the refusal message when packaged, `None` to keep the opt-in toggle
+/// on MSI / NSIS / portable installs.
+fn alias_toggle_packaged_refusal(packaged: bool, name: &str) -> Option<String> {
+    if packaged {
+        Some(format!(
+            "alias-toggle is not supported in the Microsoft Store (MSIX) build; the package already provides the 'aeroftp-cli' and 'aftp' aliases. To define your own short name, add a PowerShell profile function, e.g. `function aero {{ aeroftp-cli @args }}`. No shim was created or changed for '{name}'."
+        ))
+    } else {
+        None
+    }
+}
+
 fn cmd_alias_toggle(name: &str, bin_dir: Option<&Path>, format: OutputFormat) -> i32 {
+    alias_toggle_impl(
+        name,
+        bin_dir,
+        format,
+        ftp_client_gui_lib::windows_packaging::is_packaged(),
+    )
+}
+
+/// `cmd_alias_toggle` with the packaged answer injected, so the Store refusal
+/// is testable off Windows.
+fn alias_toggle_impl(
+    name: &str,
+    bin_dir: Option<&Path>,
+    format: OutputFormat,
+    packaged: bool,
+) -> i32 {
+    // Store build (R19): refuse before any shim access or write, even with an
+    // explicit --bin-dir, and before the name check so no path is resolved.
+    if let Some(msg) = alias_toggle_packaged_refusal(packaged, name) {
+        print_error(format, &msg, 7);
+        return 7;
+    }
+
     if !is_valid_opt_in_alias_name(name) {
         print_error(
             format,
@@ -70043,6 +70144,19 @@ fn watch_event_paths(event: &notify::Event, root: &std::path::Path) -> Vec<std::
         .collect()
 }
 
+/// The debouncer settings of `sync --watch`. notify-debouncer-full 0.8
+/// drops every access kind by default, and `watch_event_paths` forwards a
+/// close after a write: the backend keeps that one next to the core kinds.
+fn watch_debouncer_config(timeout: std::time::Duration) -> notify_debouncer_full::Config {
+    notify_debouncer_full::Config::default()
+        .with_timeout(timeout)
+        .with_notify_config(
+            notify::Config::default().with_event_kinds(
+                notify::EventKindMask::CORE | notify::EventKindMask::ACCESS_CLOSE,
+            ),
+        )
+}
+
 /// Start a filesystem watcher and return a boxed handle (dropped to stop).
 /// Filtered, debounced paths are sent on `tx`.
 fn start_watch_watcher(
@@ -70070,8 +70184,7 @@ fn start_watch_watcher(
                 config,
             )
             .map_err(|e| format!("Failed to create poll watcher: {}", e))?;
-            // PollWatcher with notify 8 doesn't need explicit watch call for config,
-            // but we do need to add the path:
+            // The poll watcher is created without a path: add the root.
             let mut w = watcher;
             notify::Watcher::watch(&mut w, watch_path, notify::RecursiveMode::Recursive)
                 .map_err(|e| format!("Failed to watch path: {}", e))?;
@@ -70079,11 +70192,15 @@ fn start_watch_watcher(
         }
         _ => {
             // native or auto: use debounced watcher
-            use notify_debouncer_full::new_debouncer;
+            use notify_debouncer_full::{new_debouncer_opt, RecommendedCache};
 
             let (dtx, drx) = std::sync::mpsc::channel();
-            let mut debouncer = new_debouncer(debounce_dur, None, dtx)
-                .map_err(|e| format!("Failed to create watcher: {}", e))?;
+            let mut debouncer = new_debouncer_opt::<_, notify::RecommendedWatcher, _>(
+                watch_debouncer_config(debounce_dur),
+                dtx,
+                RecommendedCache::new(),
+            )
+            .map_err(|e| format!("Failed to create watcher: {}", e))?;
             debouncer
                 .watch(watch_path, notify::RecursiveMode::Recursive)
                 .map_err(|e| format!("Failed to watch path: {}", e))?;
@@ -84829,6 +84946,65 @@ mod isolated_cli;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn update_notice_points_store_builds_at_the_store() {
+        assert_eq!(
+            super::update_notice_message(true, "4.2.8", "4.3.0"),
+            "Update available: v4.2.8 -> v4.3.0 (GitHub release; check the Microsoft Store for the packaged update)"
+        );
+        assert_eq!(
+            super::update_notice_message(false, "4.2.8", "4.3.0"),
+            "Update available: v4.2.8 -> v4.3.0 (download the latest release from GitHub)"
+        );
+    }
+
+    #[test]
+    fn alias_toggle_refuses_in_the_store_build_and_keeps_opt_in_elsewhere() {
+        // MSI / NSIS / portable installs keep the opt-in `aero` toggle.
+        assert_eq!(super::alias_toggle_packaged_refusal(false, "aero"), None);
+        // Packaged build: a refusal that names the manifest aliases, the Store
+        // build, and the requested alias, and never promises a shim file.
+        let msg = super::alias_toggle_packaged_refusal(true, "aero").expect("packaged refusal");
+        assert!(msg.contains("not supported"));
+        assert!(msg.contains("Microsoft Store (MSIX)"));
+        assert!(msg.contains("'aeroftp-cli'"));
+        assert!(msg.contains("'aftp'"));
+        // the self-made route is offered in the same message (and so in JSON)
+        assert!(msg.contains("function aero { aeroftp-cli @args }"));
+        assert!(msg.contains("'aero'"));
+        assert!(!msg.contains(".cmd"));
+    }
+
+    #[test]
+    fn alias_toggle_packaged_refusal_exits_7_and_writes_nothing() {
+        // R19: in the Store build the refusal happens before any filesystem
+        // access, for both output formats and even with an explicit --bin-dir.
+        let dir = std::env::temp_dir().join(format!(
+            "aeroftp-alias-toggle-packaged-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for format in [super::OutputFormat::Text, super::OutputFormat::Json] {
+            let rc = super::alias_toggle_impl("aero", Some(dir.as_path()), format, true);
+            assert_eq!(rc, 7);
+        }
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_toggle_packaged_refusal_json_payload_is_the_error_contract() {
+        // R19: in --json mode the refusal reaches stderr as the standard CLI
+        // error object; prove the exact payload, not just the exit code.
+        let msg = super::alias_toggle_packaged_refusal(true, "aero").expect("packaged refusal");
+        let payload = super::cli_error_json(&msg, 7);
+        let v: serde_json::Value = serde_json::from_str(&payload).expect("valid JSON");
+        assert_eq!(v["status"], "error");
+        assert_eq!(v["code"], 7);
+        assert_eq!(v["error"], msg);
+    }
+
     /// A relocation whose discard of the source's Proton session failed after
     /// the Move committed ends as that Move, with the error as a warning; any
     /// other error stays an error.
@@ -90849,6 +91025,13 @@ mod tests {
         // loop will not pointlessly re-upload the same oversized file.
         assert_eq!(
             provider_error_to_exit_code(&ProviderError::FileTooLarge("test".into())),
+            5
+        );
+        assert!(!is_retryable_exit(5));
+        // A full quota or plan limit (WebDAV 507) is just as deterministic:
+        // same exit code 5, so a retry loop does not re-upload into it.
+        assert_eq!(
+            provider_error_to_exit_code(&ProviderError::QuotaExceeded("test".into())),
             5
         );
         assert!(!is_retryable_exit(5));
@@ -106800,6 +106983,44 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("a user's file must be forwarded");
         assert!(seen.iter().any(|p| p.ends_with("b.txt")), "{seen:?}");
+    }
+
+    /// The backend mask of `sync --watch` on every platform: the core kinds
+    /// and a close after a write, nothing else. `watch_event_paths` drops
+    /// opens and read-only closes again in userspace, so only this pins the
+    /// mask itself.
+    #[test]
+    fn the_watch_debouncer_keeps_only_core_kinds_and_a_close_after_a_write() {
+        let timeout = std::time::Duration::from_millis(100);
+        assert_eq!(
+            watch_debouncer_config(timeout),
+            notify_debouncer_full::Config::default()
+                .with_timeout(timeout)
+                .with_notify_config(notify::Config::default().with_event_kinds(
+                    notify::EventKindMask::CORE | notify::EventKindMask::ACCESS_CLOSE,
+                ))
+        );
+    }
+
+    /// notify-debouncer-full 0.8 drops every access kind unless asked. A file
+    /// opened for writing and closed with nothing written raises only an open
+    /// and a close after a write on inotify, as a memory-mapped write does:
+    /// the real watcher must still forward it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_close_after_a_write_reaches_the_debounced_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let file = root.join("mapped.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _watcher = start_watch_watcher(&root, "native", 100, tx).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(std::fs::OpenOptions::new().write(true).open(&file).unwrap());
+        let seen = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a close after a write must be forwarded");
+        assert!(seen.iter().any(|p| p.ends_with("mapped.bin")), "{seen:?}");
     }
 
     /// m5 (same verification): an event that asks for a rescan (an inotify

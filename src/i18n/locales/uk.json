@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS access key ID починається з AKIA або ASIA і містить 20 символів",
             "fieldR2AccountId": "ID облікового запису Cloudflare містить 32 шістнадцяткові символи"
         },
+        "connectUrl": {
+            "title": "Підключення до URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Схеми входу відкривають відповідний збережений профіль",
+            "password": "Пароль (необов'язково, зберігається у сховищі)",
+            "inlinePasswordWarning": "URL містить пароль у відкритому вигляді. Скористайтеся полем пароля або збереженим профілем, щоб секрет не потрапляв в URL.",
+            "saveToServers": "Зберегти в Мої сервери",
+            "profileName": "Ім'я профілю",
+            "saveSignInHint": "Схеми входу відкривають наявний збережений профіль"
+        },
         "browser": {
             "remote": "Віддалений",
             "local": "Локальний",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "Відновлено передач: {count}. Відновлення за потреби підключається до збереженого сервера, потім повторно їх запускає. Скасувати їх видаляє.",
             "resumeRestoredAll": "Відновити все",
             "discardRestored": "Скасувати",
-            "resumeConnectConfirm": "Підключитися до «{name}» і відновити передач: {count}?",
             "connectAndResume": "Підключити й відновити",
             "resumeNeedsConnection": "Спочатку підключіться до сервера, потім відновіть цю передачу.",
             "resumeNoProfile": "У цієї передачі немає збереженого профілю сервера. Підключіться вручну, потім відновіть.",
@@ -778,7 +787,9 @@
             "failedCount": "З помилкою: {count}",
             "queuedForAnotherServer": "Не розпочато: цей передавання стояло в черзі для іншого сервера або облікового запису. Поверніться на його вкладку та повторіть спробу.",
             "queuedOverlayChanged": "Не розпочато: зашифрований оверлей, під яким цю передачу було поставлено в чергу, заблоковано або він більше не охоплює цю теку. Розблокуйте його на цьому сервері й повторіть спробу.",
-            "pasteFromAnotherServer": "Не вставлено: ці файли були вирізані або скопійовані на сервері, в обліковому записі чи зашифрованому оверлеї, які зараз не активні. Поверніться на його вкладку та вставте знову."
+            "pasteFromAnotherServer": "Не вставлено: ці файли були вирізані або скопійовані на сервері, в обліковому записі чи зашифрованому оверлеї, які зараз не активні. Поверніться на його вкладку та вставте знову.",
+            "resumeConnectConfirm_one": "Підключитися до \"{name}\" і відновити {count} передачу?",
+            "resumeConnectConfirm_many": "Підключитися до \"{name}\" і відновити передачі ({count})?"
         },
         "settings": {
             "title": "Налаштування",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "Імпортувати {name}",
             "exportAccountUnbound": "Список профілів не пов'язаний з обліковим записом; нічого не було експортовано.",
             "exportAccountChanged": "Активний обліковий запис змінився; нічого не було експортовано.",
-            "exportAccountChangedDuringSave": "Активний обліковий запис змінився з моменту відкриття діалогу збереження; нічого не було експортовано."
+            "exportAccountChangedDuringSave": "Активний обліковий запис змінився з моменту відкриття діалогу збереження; нічого не було експортовано.",
+            "autostartStoreDesc": "У версії з Microsoft Store автозапуск керується пакетом (StartupTask).",
+            "autostartStoreDisabledByUser": "Автозапуск AeroFTP у Windows вимкнено. Увімкніть його в Диспетчер завдань > Автозавантаження, потім знову відкрийте Налаштування.",
+            "autostartStoreDisabledByPolicy": "Автозапуск заблоковано політикою пристрою (груповою політикою). Зверніться до адміністратора.",
+            "fileAssociationIntegrationStore": "Типи файлів реєструються пакетом Microsoft Store; змініть типові параметри в Налаштування > Програми > Програми за замовчуванням."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (збільшення на {percent}%)",
             "extract_details": "{input} → {output} (розпаковано)",
             "download_details": "({size} за {seconds} с)",
-            "transfer_details": "({size} за {time})"
+            "transfer_details": "({size} за {time})",
+            "download_error_reason": "[Локально] Не вдалося завантажити {filename}: {reason}",
+            "upload_error_reason": "[Віддалено] Не вдалося завантажити {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Виберіть протокол...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "Виявлення вузлового сервера InfiniCloud...",
             "rebexDemoDisclaimer": "Демонстраційний сервер лише для читання від Rebex. Rebex розробляє .NET бібліотеки та сервери для безпечної передачі файлів (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Підключення до будь-якого S3-сумісного сховища",
+            "discoverSwiftGeneric": "Власне об'єктне сховище OpenStack Swift (Keystone v2 або TempAuth)",
             "discoverCustomWebdav": "Підключення до будь-якого WebDAV-сумісного сервера",
             "discoverAmazonS3": "Хмарне об'єктне сховище Amazon Web Services S3",
             "discoverGoogleCloudStorage": "S3-сумісне об'єктне сховище Google Cloud (5 GB безкоштовно)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "Існує (~/.ssh/known_hosts)",
                 "snapPackage": "Пакет Snap",
                 "tauriRuntime": "Середовище Tauri",
-                "browser": "Браузер"
+                "browser": "Браузер",
+                "installFormat": "Встановлення",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Усі рівні",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Підключитися до URL...",
             "file": "Файл",
             "edit": "Редагування",
             "view": "Вигляд",

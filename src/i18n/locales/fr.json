@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "Un access key ID AWS commence par AKIA ou ASIA et fait 20 caractères",
             "fieldR2AccountId": "L'ID de compte Cloudflare fait 32 caractères hexadécimaux"
         },
+        "connectUrl": {
+            "title": "Se connecter à une URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Les schémas de connexion ouvrent le profil enregistré correspondant",
+            "password": "Mot de passe (facultatif, enregistré dans le coffre)",
+            "inlinePasswordWarning": "Cette URL contient un mot de passe en clair. Utilise le champ Mot de passe ou un profil enregistré pour garder le secret hors de l'URL.",
+            "saveToServers": "Enregistrer dans Mes serveurs",
+            "profileName": "Nom du profil",
+            "saveSignInHint": "Les schémas de connexion ouvrent un profil enregistré existant"
+        },
         "browser": {
             "remote": "Distant",
             "local": "Local",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "{count} transfert(s) ont été restaurés. Reprendre se connecte au serveur enregistré si nécessaire, puis les relance. Ignorer les supprime.",
             "resumeRestoredAll": "Tout reprendre",
             "discardRestored": "Ignorer",
-            "resumeConnectConfirm": "Se connecter à « {name} » et reprendre {count} transfert(s) ?",
             "connectAndResume": "Connecter et reprendre",
             "resumeNeedsConnection": "Connectez-vous d'abord à un serveur, puis reprenez ce transfert.",
             "resumeNoProfile": "Ce transfert n'a pas de profil de serveur enregistré. Connectez-vous manuellement, puis reprenez.",
@@ -778,7 +787,9 @@
             "failedCount": "Échecs : {count}",
             "queuedForAnotherServer": "Non démarré : ce transfert était en file d'attente pour un autre serveur ou compte. Revenez à son onglet, puis réessayez.",
             "queuedOverlayChanged": "Non démarré : l'overlay chiffré sous lequel ce transfert a été mis en file d'attente est verrouillé ou ne couvre plus ce dossier. Déverrouillez-le sur ce serveur, puis réessayez.",
-            "pasteFromAnotherServer": "Non collé : ces fichiers ont été coupés ou copiés sur un serveur, compte ou surcouche chiffrée qui n'est pas actif actuellement. Revenez à son onglet, puis collez à nouveau."
+            "pasteFromAnotherServer": "Non collé : ces fichiers ont été coupés ou copiés sur un serveur, compte ou surcouche chiffrée qui n'est pas actif actuellement. Revenez à son onglet, puis collez à nouveau.",
+            "resumeConnectConfirm_one": "Se connecter à « {name} » et reprendre {count} transfert ?",
+            "resumeConnectConfirm_many": "Se connecter à « {name} » et reprendre {count} transferts ?"
         },
         "settings": {
             "title": "Paramètres",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "Importer {name}",
             "exportAccountUnbound": "La liste des profils n'est pas liée à un compte ; rien n'a été exporté.",
             "exportAccountChanged": "Le compte actif a changé ; rien n'a été exporté.",
-            "exportAccountChangedDuringSave": "Le compte actif a changé pendant que la boîte de dialogue d'enregistrement était ouverte ; rien n'a été exporté."
+            "exportAccountChangedDuringSave": "Le compte actif a changé pendant que la boîte de dialogue d'enregistrement était ouverte ; rien n'a été exporté.",
+            "autostartStoreDesc": "Dans la version Microsoft Store, le démarrage est géré par le package (StartupTask).",
+            "autostartStoreDisabledByUser": "Le démarrage est désactivé pour AeroFTP dans Windows. Activez-le dans Gestionnaire des tâches > Applications de démarrage, puis rouvrez Paramètres.",
+            "autostartStoreDisabledByPolicy": "Le démarrage est bloqué par une stratégie d'appareil (stratégie de groupe). Contactez votre administrateur.",
+            "fileAssociationIntegrationStore": "Les types de fichiers sont enregistrés par le package Microsoft Store ; modifiez les valeurs par défaut dans Paramètres > Applications > Applications par défaut."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (+{percent} %)",
             "extract_details": "{input} → {output} (décompressé)",
             "download_details": "({size} en {seconds} s)",
-            "transfer_details": "({size} en {time})"
+            "transfer_details": "({size} en {time})",
+            "download_error_reason": "Échec du téléchargement de {filename} : {reason}",
+            "upload_error_reason": "Échec de l’envoi de {filename} : {reason}"
         },
         "protocol": {
             "selectProtocol": "Sélectionner un protocole...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "Découverte du serveur nœud InfiniCloud en cours...",
             "rebexDemoDisclaimer": "Serveur de démonstration en lecture seule fourni par Rebex. Rebex développe des bibliothèques et des serveurs .NET pour le transfert sécurisé de fichiers (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Se connecter à n'importe quel service de stockage compatible S3",
+            "discoverSwiftGeneric": "Stockage d'objets OpenStack Swift auto-hébergé (Keystone v2 ou TempAuth)",
             "discoverCustomWebdav": "Se connecter à n'importe quel serveur compatible WebDAV",
             "discoverAmazonS3": "Stockage d'objets cloud Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Stockage d'objets compatible S3 Google Cloud (5 GB gratuits)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "Existe (~/.ssh/known_hosts)",
                 "snapPackage": "Paquet Snap",
                 "tauriRuntime": "Runtime Tauri",
-                "browser": "Navigateur"
+                "browser": "Navigateur",
+                "installFormat": "Installation",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Tous les niveaux",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Se connecter à une URL...",
             "file": "Fichier",
             "edit": "Édition",
             "view": "Affichage",

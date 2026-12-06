@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "Ένα AWS access key ID ξεκινά με AKIA ή ASIA και έχει 20 χαρακτήρες",
             "fieldR2AccountId": "Το Cloudflare account ID έχει 32 δεκαεξαδικούς χαρακτήρες"
         },
+        "connectUrl": {
+            "title": "Σύνδεση με URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Τα σχήματα σύνδεσης ανοίγουν το αντίστοιχο αποθηκευμένο προφίλ",
+            "password": "Κωδικός (προαιρετικός, αποθηκεύεται στο θησαυροφυλάκιο)",
+            "inlinePasswordWarning": "Αυτό το URL περιέχει τον κωδικό σε απλό κείμενο. Χρησιμοποίησε το πεδίο κωδικού ή ένα αποθηκευμένο προφίλ, ώστε το μυστικό να μην βρεθεί στο URL.",
+            "saveToServers": "Αποθήκευση στους διακομιστές μου",
+            "profileName": "Όνομα προφίλ",
+            "saveSignInHint": "Τα σχήματα σύνδεσης ανοίγουν ένα υπάρχον αποθηκευμένο προφίλ"
+        },
         "browser": {
             "remote": "Απομακρυσμένο",
             "local": "Τοπικό",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "Επαναφέρθηκαν {count} μεταφορά(ές). Η συνέχιση συνδέεται στον αποθηκευμένο διακομιστή αν χρειάζεται και στη συνέχεια τις εκτελεί ξανά. Η απόρριψη τις αφαιρεί.",
             "resumeRestoredAll": "Συνέχεια όλων",
             "discardRestored": "Απόρριψη",
-            "resumeConnectConfirm": "Σύνδεση στο «{name}» και συνέχιση {count} μεταφοράς(ών);",
             "connectAndResume": "Σύνδεση και συνέχιση",
             "resumeNeedsConnection": "Συνδεθείτε πρώτα σε έναν διακομιστή και μετά συνεχίστε αυτή τη μεταφορά.",
             "resumeNoProfile": "Αυτή η μεταφορά δεν έχει αποθηκευμένο προφίλ διακομιστή. Συνδεθείτε χειροκίνητα και μετά συνεχίστε.",
@@ -778,7 +787,9 @@
             "failedCount": "Απέτυχαν: {count}",
             "queuedForAnotherServer": "Δεν ξεκίνησε: αυτή η μεταφορά ήταν στην ουρά για άλλον διακομιστή ή λογαριασμό. Επιστρέψτε στην καρτέλα του και δοκιμάστε ξανά.",
             "queuedOverlayChanged": "Δεν ξεκίνησε: το κρυπτογραφημένο overlay υπό το οποίο μπήκε σε ουρά αυτή η μεταφορά είναι κλειδωμένο ή δεν καλύπτει πλέον αυτόν τον φάκελο. Ξεκλειδώστε το σε εκείνον τον διακομιστή και δοκιμάστε ξανά.",
-            "pasteFromAnotherServer": "Δεν επικολλήθηκε: αυτά τα αρχεία αποκόπηκαν ή αντιγράφηκαν σε διακομιστή, λογαριασμό ή κρυπτογραφημένο επίπεδο που δεν είναι ενεργό τώρα. Επιστρέψτε στην καρτέλα του και επικολλήστε ξανά."
+            "pasteFromAnotherServer": "Δεν επικολλήθηκε: αυτά τα αρχεία αποκόπηκαν ή αντιγράφηκαν σε διακομιστή, λογαριασμό ή κρυπτογραφημένο επίπεδο που δεν είναι ενεργό τώρα. Επιστρέψτε στην καρτέλα του και επικολλήστε ξανά.",
+            "resumeConnectConfirm_one": "Σύνδεση στο \"{name}\" και συνέχιση {count} μεταφοράς;",
+            "resumeConnectConfirm_many": "Σύνδεση στο \"{name}\" και συνέχιση {count} μεταφορών;"
         },
         "settings": {
             "title": "Ρυθμίσεις",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "Εισαγωγή {name}",
             "exportAccountUnbound": "Η λίστα προφίλ δεν είναι συνδεδεμένη με λογαριασμό· τίποτα δεν εξήχθη.",
             "exportAccountChanged": "Ο ενεργός λογαριασμός άλλαξε· τίποτα δεν εξήχθη.",
-            "exportAccountChangedDuringSave": "Ο ενεργός λογαριασμός άλλαξε ενώ ήταν ανοιχτό το παράθυρο αποθήκευσης· τίποτα δεν εξήχθη."
+            "exportAccountChangedDuringSave": "Ο ενεργός λογαριασμός άλλαξε ενώ ήταν ανοιχτό το παράθυρο αποθήκευσης· τίποτα δεν εξήχθη.",
+            "autostartStoreDesc": "Στην έκδοση του Microsoft Store, η εκκίνηση διαχειρίζεται από το πακέτο (StartupTask).",
+            "autostartStoreDisabledByUser": "Η εκκίνηση είναι απενεργοποιημένη για το AeroFTP στα Windows. Ενεργοποιήστε την στο Διαχειριστής εργασιών > Εφαρμογές εκκίνησης και έπειτα ανοίξτε ξανά τις Ρυθμίσεις.",
+            "autostartStoreDisabledByPolicy": "Η εκκίνηση έχει αποκλειστεί από μια πολιτική συσκευής (πολιτική ομάδας). Επικοινωνήστε με το διαχειριστή σας.",
+            "fileAssociationIntegrationStore": "Οι τύποι αρχείων καταχωρούνται από το πακέτο του Microsoft Store· αλλάξτε τις προεπιλογές στο Ρυθμίσεις > Εφαρμογές > Προεπιλεγμένες εφαρμογές."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (αύξηση {percent}%)",
             "extract_details": "{input} → {output} (αποσυμπιέστηκε)",
             "download_details": "({size} σε {seconds} δευτ.)",
-            "transfer_details": "({size} σε {time})"
+            "transfer_details": "({size} σε {time})",
+            "download_error_reason": "Η λήψη του {filename} απέτυχε: {reason}",
+            "upload_error_reason": "Η μεταφόρτωση του {filename} απέτυχε: {reason}"
         },
         "protocol": {
             "selectProtocol": "Επιλογή πρωτοκόλλου...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "Ανακάλυψη διακομιστή κόμβου InfiniCloud...",
             "rebexDemoDisclaimer": "Διακομιστής επίδειξης μόνο για ανάγνωση από τη Rebex. Η Rebex αναπτύσσει βιβλιοθήκες και διακομιστές .NET για ασφαλή μεταφορά αρχείων (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Σύνδεση σε οποιαδήποτε υπηρεσία αποθήκευσης συμβατή με S3",
+            "discoverSwiftGeneric": "Αυτοφιλοξενούμενη αποθήκευση αντικειμένων OpenStack Swift (Keystone v2 ή TempAuth)",
             "discoverCustomWebdav": "Σύνδεση σε οποιονδήποτε διακομιστή συμβατό με WebDAV",
             "discoverAmazonS3": "Amazon Web Services S3 αποθήκευση αντικειμένων στο cloud",
             "discoverGoogleCloudStorage": "Google Cloud αποθήκευση αντικειμένων συμβατή με S3 (5 GB δωρεάν)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "Υπάρχει (~/.ssh/known_hosts)",
                 "snapPackage": "Πακέτο Snap",
                 "tauriRuntime": "Χρόνος Εκτέλεσης Tauri",
-                "browser": "Πρόγραμμα Περιήγησης"
+                "browser": "Πρόγραμμα Περιήγησης",
+                "installFormat": "Εγκατάσταση",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Όλα τα Επίπεδα",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Σύνδεση με URL...",
             "file": "Αρχείο",
             "edit": "Επεξεργασία",
             "view": "Προβολή",

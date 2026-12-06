@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS access key ID почнува со AKIA или ASIA и има 20 знаци",
             "fieldR2AccountId": "Cloudflare ID на сметка има 32 хексадецимални знаци"
         },
+        "connectUrl": {
+            "title": "Поврзи се со URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Шемите за пријава го отвораат соодветниот зачуван профил",
+            "password": "Лозинка (по избор, зачувана во сеф)",
+            "inlinePasswordWarning": "Овој URL содржи лозинка во отворен текст. Користете го полето Лозинка или зачуван профил за лозинката да не заврши во URL.",
+            "saveToServers": "Зачувај во Мои сервери",
+            "profileName": "Име на профилот",
+            "saveSignInHint": "Шемите за пријава отвораат постојен зачуван профил"
+        },
         "browser": {
             "remote": "Далечински",
             "local": "Локален",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "Обновени се {count} пренос(и). Продолжувањето се поврзува со зачуваниот сервер ако е потребно, па повторно ги извршува. Отфрли ги отстранува.",
             "resumeRestoredAll": "Продолжи ги сите",
             "discardRestored": "Отфрли",
-            "resumeConnectConfirm": "Поврзи се со „{name}“ и продолжи {count} пренос(и)?",
             "connectAndResume": "Поврзи и продолжи",
             "resumeNeedsConnection": "Прво поврзете се со сервер, потоа продолжете го овој пренос.",
             "resumeNoProfile": "Овој пренос нема зачуван профил на сервер. Поврзете се рачно, потоа продолжете.",
@@ -778,7 +787,9 @@
             "failedCount": "Неуспешни: {count}",
             "queuedForAnotherServer": "Не е започнато: овој пренос беше во редица за друг сервер или сметка. Вратете се на неговиот таб и обидете се повторно.",
             "queuedOverlayChanged": "Не е започнато: шифрираниот overlay под кој овој пренос беше ставен во редица е заклучен или повеќе не ја покрива оваа папка. Отклучете го на тој сервер, па обидете се повторно.",
-            "pasteFromAnotherServer": "Не е залепено: овие датотеки беа исечени или копирани на сервер, сметка или шифриран слој што моментално не е активен. Вратете се на неговиот таб и залепете повторно."
+            "pasteFromAnotherServer": "Не е залепено: овие датотеки беа исечени или копирани на сервер, сметка или шифриран слој што моментално не е активен. Вратете се на неговиот таб и залепете повторно.",
+            "resumeConnectConfirm_one": "Поврзи се со „{name}\" и продолжи {count} пренос?",
+            "resumeConnectConfirm_many": "Поврзи се со „{name}\" и продолжи {count} преноси?"
         },
         "settings": {
             "title": "Поставки",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "Увези {name}",
             "exportAccountUnbound": "Список на профили не е поврзан со сметка; ништо не е извезено.",
             "exportAccountChanged": "Активна сметка се промени; ништо не е извезено.",
-            "exportAccountChangedDuringSave": "Активна сметка се промени откако е отворен овој дијалог за зачувување; ништо не е извезено."
+            "exportAccountChangedDuringSave": "Активна сметка се промени откако е отворен овој дијалог за зачувување; ништо не е извезено.",
+            "autostartStoreDesc": "Во верзијата од Microsoft Store, стартувањето го управува пакетот (StartupTask).",
+            "autostartStoreDisabledByUser": "Стартувањето е исклучено за AeroFTP во Windows. Вклучете го во Менаџер на задачи > Стартни апликации, потоа отворете ги повторно Поставки.",
+            "autostartStoreDisabledByPolicy": "Стартувањето е блокирано од политика на уредот (групна политика). Контактирајте го администраторот.",
+            "fileAssociationIntegrationStore": "Типовите датотеки се регистрирани од пакетот на Microsoft Store; сменете ги стандардните во Поставки > Апликации > Стандардни апликации."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (зголемено {percent}%)",
             "extract_details": "{input} → {output} (распакувано)",
             "download_details": "({size} за {seconds} с)",
-            "transfer_details": "({size} за {time})"
+            "transfer_details": "({size} за {time})",
+            "download_error_reason": "Неуспешно преземање на {filename}: {reason}",
+            "upload_error_reason": "Неуспешно поставување на {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Избери протокол...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "Откривање јазол сервер на InfiniCloud...",
             "rebexDemoDisclaimer": "Демо сервер само за читање обезбеден од Rebex. Rebex развива .NET библиотеки и сервери за безбеден пренос на датотеки (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Поврзете се со било кој S3-компатибилен сервис за складирање",
+            "discoverSwiftGeneric": "Самохостирано складирање на објекти OpenStack Swift (Keystone v2 или TempAuth)",
             "discoverCustomWebdav": "Поврзете се со било кој WebDAV-компатибилен сервер",
             "discoverAmazonS3": "Amazon Web Services S3 облак за складирање објекти",
             "discoverGoogleCloudStorage": "Google Cloud S3-компатибилно складирање објекти (5 GB бесплатно)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "Постои (~/.ssh/known_hosts)",
                 "snapPackage": "Snap пакет",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Прелистувач"
+                "browser": "Прелистувач",
+                "installFormat": "Инсталација",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Сите нивоа",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Поврзи се со URL...",
             "file": "Датотека",
             "edit": "Уреди",
             "view": "Приказ",

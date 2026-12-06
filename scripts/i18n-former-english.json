@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "d19a0d27cda8ab1bf5f1a2b9c9e4ddd0656fb703512b88aa19e4c0b26ff69b4b",
+    "enHash": "a6512c30070ec639f436c78d2e55141ff8b338a30f4b6ec16593c49d1faddfb8",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -743,6 +743,9 @@
         ],
         "settings.duplicatesSkippedCount": [
             "{count} duplicate(s) skipped"
+        ],
+        "settings.fileAssociationIntegrationStore": [
+            "File types are registered by the Microsoft Store package; change defaults in Windows Settings > Default apps."
         ],
         "settings.fontSizeDesc": [
             "Adjust the interface text size"

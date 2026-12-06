@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS access key ID začína AKIA alebo ASIA a má 20 znakov",
             "fieldR2AccountId": "ID účtu Cloudflare má 32 hexadecimálnych znakov"
         },
+        "connectUrl": {
+            "title": "Pripojiť k URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Schémy prihlásenia otvoria zodpovedajúci uložený profil",
+            "password": "Heslo (voliteľné, uložené v trezore)",
+            "inlinePasswordWarning": "Táto URL obsahuje heslo priamo v texte. Použite pole Heslo alebo uložený profil, aby heslo nezostalo v URL.",
+            "saveToServers": "Uložiť do Mojich serverov",
+            "profileName": "Názov profilu",
+            "saveSignInHint": "Schémy prihlásenia otvoria existujúci uložený profil"
+        },
         "browser": {
             "remote": "Vzdialený",
             "local": "Lokálny",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "Obnovené prenosy: {count}. Obnovenie sa v prípade potreby pripojí k uloženému serveru a potom ich znova spustí. Zahodenie ich odstráni.",
             "resumeRestoredAll": "Obnoviť všetko",
             "discardRestored": "Zahodiť",
-            "resumeConnectConfirm": "Pripojiť k „{name}“ a obnoviť prenosy ({count})?",
             "connectAndResume": "Pripojiť a obnoviť",
             "resumeNeedsConnection": "Najprv sa pripojte k serveru a potom obnovte tento prenos.",
             "resumeNoProfile": "Tento prenos nemá uložený profil servera. Pripojte sa ručne a potom obnovte.",
@@ -778,7 +787,9 @@
             "failedCount": "Zlyhalo: {count}",
             "queuedForAnotherServer": "Nespustené: tento prenos bol zaradený do frontu pre iný server alebo účet. Vráťte sa na jeho kartu a skúste to znova.",
             "queuedOverlayChanged": "Nespustené: šifrovaný overlay, pod ktorým bol tento prenos zaradený do frontu, je zamknutý alebo už túto priečinok nepokrýva. Odomknite ho na tom serveri a skúste to znova.",
-            "pasteFromAnotherServer": "Nevložené: tieto súbory boli vystrihnuté alebo skopírované na serveri, účte alebo šifrovanej vrstve, ktoré teraz nie sú aktívne. Vráťte sa na jeho kartu a vložte ich znova."
+            "pasteFromAnotherServer": "Nevložené: tieto súbory boli vystrihnuté alebo skopírované na serveri, účte alebo šifrovanej vrstve, ktoré teraz nie sú aktívne. Vráťte sa na jeho kartu a vložte ich znova.",
+            "resumeConnectConfirm_one": "Pripojiť sa k \"{name}\" a obnoviť {count} prenos?",
+            "resumeConnectConfirm_many": "Pripojiť sa k \"{name}\" a obnoviť prenosy ({count})?"
         },
         "settings": {
             "title": "Nastavenia",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "Importovať {name}",
             "exportAccountUnbound": "Zoznam profilov nie je priradený k účtu; nič nebolo exportované.",
             "exportAccountChanged": "Aktívny účet sa zmenil; nič nebolo exportované.",
-            "exportAccountChangedDuringSave": "Aktívny účet sa zmenil, kým bolo otvorené dialógové okno uloženia; nič nebolo exportované."
+            "exportAccountChangedDuringSave": "Aktívny účet sa zmenil, kým bolo otvorené dialógové okno uloženia; nič nebolo exportované.",
+            "autostartStoreDesc": "V zostave z Microsoft Store spustenie pri štarte spravuje balík (StartupTask).",
+            "autostartStoreDisabledByUser": "Spustenie pri štarte je pre AeroFTP vo Windows zakázané. Povoľte ho v Správca úloh > Aplikácie pri spustení a potom znova otvorte Nastavenia.",
+            "autostartStoreDisabledByPolicy": "Spustenie pri štarte je blokované zásadami zariadenia (zásady skupiny). Kontaktujte správcu.",
+            "fileAssociationIntegrationStore": "Typy súborov sú registrované balíkom Microsoft Store; predvolené aplikácie zmeňte v Nastavenia > Aplikácie > Predvolené aplikácie."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (zväčšené o {percent}%)",
             "extract_details": "{input} → {output} (rozbalené)",
             "download_details": "({size} za {seconds} s)",
-            "transfer_details": "({size} za {time})"
+            "transfer_details": "({size} za {time})",
+            "download_error_reason": "Stiahnutie {filename} zlyhalo: {reason}",
+            "upload_error_reason": "Nahratie {filename} zlyhalo: {reason}"
         },
         "protocol": {
             "selectProtocol": "Vybrať protokol...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "Zisťovanie uzlového servera InfiniCloud...",
             "rebexDemoDisclaimer": "Ukážkový server iba na čítanie od Rebex. Rebex vyvíja .NET knižnice a servery pre bezpečný prenos súborov (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Pripojenie k akejkoľvek službe úložiska kompatibilnej s S3",
+            "discoverSwiftGeneric": "Self-hosted objektové úložisko OpenStack Swift (Keystone v2 alebo TempAuth)",
             "discoverCustomWebdav": "Pripojenie k akémukoľvek serveru kompatibilnému s WebDAV",
             "discoverAmazonS3": "Cloudové objektové úložisko Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Objektové úložisko Google Cloud kompatibilné s S3 (5 GB zadarmo)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "Existuje (~/.ssh/known_hosts)",
                 "snapPackage": "Balicek Snap",
                 "tauriRuntime": "Prostredie Tauri",
-                "browser": "Prehliadač"
+                "browser": "Prehliadač",
+                "installFormat": "Inštalácia",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Všetky úrovne",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Pripojiť k URL...",
             "file": "Súbor",
             "edit": "Upraviť",
             "view": "Zobraziť",

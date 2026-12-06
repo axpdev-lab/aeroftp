@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS access key ID se začne z AKIA ali ASIA in ima 20 znakov",
             "fieldR2AccountId": "ID računa Cloudflare ima 32 heksadecimalnih znakov"
         },
+        "connectUrl": {
+            "title": "Poveži z URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Sheme prijave odprejo ustrezen shranjen profil",
+            "password": "Geslo (izbirno, shranjeno v trezorju)",
+            "inlinePasswordWarning": "Ta URL vsebuje geslo v čistem besedilu. Uporabi polje Geslo ali shranjen profil, da geslo ne konča v URL-ju.",
+            "saveToServers": "Shrani v Moje strežnike",
+            "profileName": "Ime profila",
+            "saveSignInHint": "Sheme prijave odprejo obstoječi shranjen profil"
+        },
         "browser": {
             "remote": "Oddaljeno",
             "local": "Lokalno",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "Obnovljeni prenosi: {count}. Nadaljevanje se po potrebi poveže s shranjenim strežnikom in jih nato znova zažene. Zavrži jih odstrani.",
             "resumeRestoredAll": "Nadaljuj vse",
             "discardRestored": "Zavrzi",
-            "resumeConnectConfirm": "Povezati se s »{name}« in nadaljevati prenose ({count})?",
             "connectAndResume": "Poveži in nadaljuj",
             "resumeNeedsConnection": "Najprej se povežite s strežnikom, nato nadaljujte ta prenos.",
             "resumeNoProfile": "Ta prenos nima shranjenega profila strežnika. Povežite se ročno, nato nadaljujte.",
@@ -778,7 +787,9 @@
             "failedCount": "Neuspešno: {count}",
             "queuedForAnotherServer": "Ni zagnano: ta prenos je bil v čakalni vrsti za drug strežnik ali račun. Vrnite se na njegov zavihek in poskusite znova.",
             "queuedOverlayChanged": "Ni zagnano: šifrirani overlay, pod katerim je bil ta prenos postavljen v čakalno vrsto, je zaklenjen ali te mape ne pokriva več. Odklenite ga na tem strežniku in poskusite znova.",
-            "pasteFromAnotherServer": "Ni prilepljeno: te datoteke so bile izrezane ali kopirane na strežniku, računu ali šifriranem sloju, ki trenutno ni aktiven. Vrnite se na njegov zavihek in prilepite znova."
+            "pasteFromAnotherServer": "Ni prilepljeno: te datoteke so bile izrezane ali kopirane na strežniku, računu ali šifriranem sloju, ki trenutno ni aktiven. Vrnite se na njegov zavihek in prilepite znova.",
+            "resumeConnectConfirm_one": "Poveži se z \"{name}\" in nadaljuj {count} prenos?",
+            "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?"
         },
         "settings": {
             "title": "Nastavitve",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "Uvozi {name}",
             "exportAccountUnbound": "Seznam profilov ni povezan z računom; nič ni bilo izvoženo.",
             "exportAccountChanged": "Aktivni račun se je spremenil; nič ni bilo izvoženo.",
-            "exportAccountChangedDuringSave": "Aktivni račun se je spremenil, medtem ko je bilo pogovorno okno za shranjevanje odprto; nič ni bilo izvoženo."
+            "exportAccountChangedDuringSave": "Aktivni račun se je spremenil, medtem ko je bilo pogovorno okno za shranjevanje odprto; nič ni bilo izvoženo.",
+            "autostartStoreDesc": "V različici Microsoft Store zagon upravlja paket (StartupTask).",
+            "autostartStoreDisabledByUser": "Zagon je onemogočen za AeroFTP v sistemu Windows. Omogočite ga v Upravitelj opravil > Zagonske aplikacije, nato znova odprite Nastavitve.",
+            "autostartStoreDisabledByPolicy": "Zagon je blokiran s pravilnikom naprave (pravilnik skupine). Obrnite se na skrbnika.",
+            "fileAssociationIntegrationStore": "Vrste datotek registrira paket Microsoft Store; spremenite privzete nastavitve v Nastavitve > Aplikacije > Privzete aplikacije."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (povečano za {percent}%)",
             "extract_details": "{input} → {output} (razširjeno)",
             "download_details": "({size} v {seconds} s)",
-            "transfer_details": "({size} v {time})"
+            "transfer_details": "({size} v {time})",
+            "download_error_reason": "Prenos {filename} ni uspel: {reason}",
+            "upload_error_reason": "Nalaganje {filename} ni uspelo: {reason}"
         },
         "protocol": {
             "selectProtocol": "Izberi protokol...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "Odkrivanje vozliščnega strežnika InfiniCloud...",
             "rebexDemoDisclaimer": "Demonstracijski strežnik samo za branje, ki ga zagotavlja Rebex. Rebex razvija .NET knjižnice in strežnike za varni prenos datotek (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Povezava z poljubno storitev shranjevanja, združljivo s S3",
+            "discoverSwiftGeneric": "Samogostovano objektno shranjevanje OpenStack Swift (Keystone v2 ali TempAuth)",
             "discoverCustomWebdav": "Povezava s poljubnim strežnikom, združljivim z WebDAV",
             "discoverAmazonS3": "Oblačno objektno shranjevanje Amazon Web Services S3",
             "discoverGoogleCloudStorage": "S3-združljivo objektno shranjevanje Google Cloud (5 GB brezplačno)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "Obstaja (~/.ssh/known_hosts)",
                 "snapPackage": "Paket Snap",
                 "tauriRuntime": "Izvajalno okolje Tauri",
-                "browser": "Brskalnik"
+                "browser": "Brskalnik",
+                "installFormat": "Namestitev",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Vse ravni",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Poveži z URL...",
             "file": "Datoteka",
             "edit": "Uredi",
             "view": "Pogled",

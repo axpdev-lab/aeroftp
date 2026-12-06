@@ -46,7 +46,7 @@ const CLOUD_SERVICES: DiscoverItem[] = [
     { id: 'onedrive', name: 'OneDrive', description: 'Microsoft cloud storage (5 GB free)', protocol: 'onedrive', badge: 'OAuth', signupUrl: 'https://onedrive.live.com', healthCheckUrl: 'https://graph.microsoft.com', source: 'protocol' },
     { id: 'dropbox', name: 'Dropbox', description: 'File sync and sharing (2 GB free)', protocol: 'dropbox', badge: 'OAuth', signupUrl: 'https://www.dropbox.com', healthCheckUrl: 'https://api.dropboxapi.com', source: 'protocol' },
     { id: 'mega', name: 'MEGA', description: 'Secure cloud with client-side encryption (20 GB free)', protocol: 'mega', badge: 'E2E 128-bit', signupUrl: 'https://mega.nz/register', healthCheckUrl: 'https://g.api.mega.co.nz', source: 'protocol' },
-    { id: 'proton', name: 'Proton Drive', description: 'E2E encrypted cloud, with AeroFTP\'s own client or the Proton Drive CLI', protocol: 'proton', badge: 'API / CLI', signupUrl: 'https://proton.me/drive', healthCheckUrl: 'https://drive-api.proton.me', source: 'protocol' },
+    { id: 'proton', name: 'Proton Drive', description: 'E2E encrypted cloud, with AeroFTP\'s own client or the Proton Drive CLI', protocol: 'proton', badge: 'E2E 256-bit', signupUrl: 'https://proton.me/drive', healthCheckUrl: 'https://drive-api.proton.me', source: 'protocol' },
     { id: 'box', name: 'Box', description: 'Enterprise cloud content management (10 GB free)', protocol: 'box', badge: 'OAuth', signupUrl: 'https://www.box.com/pricing/individual', healthCheckUrl: 'https://api.box.com', source: 'protocol' },
     { id: 'pcloud', name: 'pCloud Drive', description: 'Swiss cloud storage (10 GB free)', protocol: 'pcloud', badge: 'OAuth', signupUrl: 'https://www.pcloud.com', healthCheckUrl: 'https://api.pcloud.com', source: 'protocol' },
     { id: 'filen', name: 'Filen', description: 'Zero-knowledge encrypted cloud (10 GB free)', protocol: 'filen', badge: 'E2E 256-bit', signupUrl: 'https://filen.io', healthCheckUrl: 'https://gateway.filen.io', source: 'protocol' },
@@ -105,6 +105,12 @@ const PROTOCOL_ITEMS: DiscoverItem[] = [
 /** Object storage items defined at protocol level (not in provider registry) */
 const OBJECT_STORAGE_ITEMS: DiscoverItem[] = [
     { id: 'azure-generic', name: 'Azure Blob', description: 'Azure Blob Storage', protocol: 'azure', badge: 'HMAC', isGeneric: true, healthCheckUrl: 'https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration', source: 'protocol' },
+    // Generic OpenStack Swift: self-hosted, over the auth flows the connector
+    // actually speaks (Keystone v2 / TempAuth, not Keystone v3). No
+    // providerId, so the Quick Connect Swift form opens blank and the auth URL
+    // must be filled in explicitly (the Blomp default belongs to the Blomp
+    // preset alone).
+    { id: 'swift-generic', name: 'OpenStack Swift', description: 'Self-hosted OpenStack Swift object storage (Keystone v2 or TempAuth)', protocol: 'swift', badge: 'Swift', isGeneric: true, source: 'protocol', searchAliases: ['openstack', 'swift', 'keystone', 'object storage'] },
 ];
 
 const DEVELOPER_ITEMS: DiscoverItem[] = [
@@ -227,6 +233,8 @@ export const DISCOVER_DESC_KEYS: Record<string, string> = {
     'imagekit': 'protocol.discoverImageKit',
     'uploadcare': 'protocol.discoverUploadcare',
     'cloudinary': 'protocol.discoverCloudinary',
+    // Generic protocol tiles
+    'swift-generic': 'protocol.discoverSwiftGeneric',
     // Devices (APPENDIX-DEVICE-PROFILES)
     'mtp-portable': 'protocol.discoverMtpPortable',
 };
@@ -282,7 +290,7 @@ export function buildDiscoverCategories(): DiscoverCategory[] {
         .sort((a, b) => {
             const priority: Record<string, number> = {
                 // Row 1: generic + self-hosted + decentralized
-                'custom-s3': 0, 'minio': 1, 'storj': 2,
+                'custom-s3': 0, 'swift-generic': 0, 'minio': 1, 'storj': 2,
                 // Row 2: major cloud providers
                 'amazon-s3': 3, 'google-cloud-storage': 4, 'cloudflare-r2': 5, 'azure-generic': 6,
                 // Row 3: mid-tier providers

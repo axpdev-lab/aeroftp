@@ -111,6 +111,8 @@ run-clean.sh
 # parent directory is excluded outright.
 /scripts/*
 !/scripts/generate-windows-associations.mjs
+# Exception: Store packaging check (Invoke-Magick exit-code behavior)
+!/scripts/check-msix-packaging.mjs
 # Exception: CI-required scripts
 !/scripts/apply-i18n-batch.py
 !/scripts/aerorsync-emit-guard-tests.sh
@@ -148,6 +150,8 @@ run-clean.sh
 # invisible in `git status`, because an ignored file looks exactly like a clean tree.
 !/scripts/check-version-sites.mjs
 !/scripts/check-appstream.mjs
+# Exception: rpm update helper regression test, run by linux-validate in build.yml (#1647)
+!/scripts/test-rpm-update-helper.sh
 # Production build boundary: development GUI harness must never ship.
 !/scripts/check-gui-controller-bundle.mjs
 # Linux inspector adapter for autonomous isolated GUI development tests.
@@ -214,4 +218,6 @@ bun.lock
 
 # Native MSI association regression, run against packaged MSI on Windows CI.
 !/scripts/test-windows-msi-associations.ps1
+# MSIX packager for the Microsoft Store package, run on the Windows CI leg.
+!/scripts/build-msix.ps1
 /msi-association-evidence/

@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS access key ID ចាប់ផ្តើមដោយ AKIA ឬ ASIA និងមាន 20 តួអក្សរ",
             "fieldR2AccountId": "លេខសម្គាល់គណនី Cloudflare មាន 32 តួអ heksadesimal heksadesimal"
         },
+        "connectUrl": {
+            "title": "ភ្ជាប់ទៅ URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "គ្រោងការណ៍ចូលបើកប្រវត្តិរូបដែលបានរក្សាទុកដែលត្រូវគ្នា",
+            "password": "ពាក្យសម្ងាត់ (ស្រេចចិត្ត, រក្សាទុកក្នុងឃ្លាំង)",
+            "saveToServers": "រក្សាទុកក្នុងម៉ាស៊ីនមេរបស់ខ្ញុំ",
+            "profileName": "ឈ្មោះប្រវត្តិរូប",
+            "saveSignInHint": "គ្រោងការណ៍ចូលបើកប្រវត្តិរូបដែលបានរក្សាទុកដែលមានស្រាប់",
+            "inlinePasswordWarning": "URL នេះមានពាក្យសម្ងាត់ជាអត្ថបទសាមញ្ញ។ សូមប្រើកន្លែងបំពេញពាក្យសម្ងាត់ ឬប្រវត្តិរូបដែលបានរក្សាទុក ដើម្បីកុំឱ្យសម្ងាត់ចូលក្នុង URL។"
+        },
         "browser": {
             "remote": "ពីចម្ងាយ",
             "local": "មូលដ្ឋាន",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "បានស្តារការផ្ទេរ {count}។ បន្តនឹងភ្ជាប់ទៅម៉ាស៊ីនមេដែលបានរក្សាទុកប្រសិនបើចាំបាច់ បន្ទាប់មកដំណើរការឡើងវិញ។ បោះបង់នឹងលុបចោល។",
             "resumeRestoredAll": "បន្តទាំងអស់",
             "discardRestored": "បោះបង់",
-            "resumeConnectConfirm": "ភ្ជាប់ទៅ \"{name}\" និងបន្តការផ្ទេរ {count}?",
             "connectAndResume": "ភ្ជាប់ និងបន្ត",
             "resumeNeedsConnection": "ភ្ជាប់ទៅម៉ាស៊ីនមេជាមុនសិន បន្ទាប់មកបន្តការផ្ទេរនេះ។",
             "resumeNoProfile": "ការផ្ទេរនេះគ្មានប្រវត្តិរូបម៉ាស៊ីនមេដែលបានរក្សាទុកទេ។ ភ្ជាប់ដោយដៃ បន្ទាប់មកបន្ត។",
@@ -778,7 +787,9 @@
             "failedCount": "បានបរាជ័យ {count}",
             "queuedForAnotherServer": "មិនបានចាប់ផ្តើម៖ ការផ្ទេរនេះត្រូវបានដាក់ជាជួរសម្រាប់ម៉ាស៊ីនមេ ឬគណនីផ្សេង។ សូមត្រឡប់ទៅផ្ទាំងរបស់វា រួចសាកល្បងម្តងទៀត។",
             "queuedOverlayChanged": "មិនបានចាប់ផ្តើម៖ overlay ដែលបានអ៊ិនគ្រីប ដែលការផ្ទេរនេះត្រូវបានដាក់ជាជួរក្រោមវា ត្រូវបានចាក់សោ ឬលែងគ្របដណ្តប់ថតនេះទៀតហើយ។ សូមដោះសោវានៅលើម៉ាស៊ីនមេនោះ បន្ទាប់មកព្យាយាមម្តងទៀត។",
-            "pasteFromAnotherServer": "មិនបានបិទភ្ជាប់៖ ឯកសារទាំងនេះត្រូវបានកាត់ ឬចម្លងនៅលើម៉ាស៊ីនមេ គណនី ឬស្រទាប់អ៊ីនគ្រីបដែលមិនសកម្មឥឡូវនេះ។ សូមត្រឡប់ទៅផ្ទាំងរបស់វា រួចបិទភ្ជាប់ម្តងទៀត។"
+            "pasteFromAnotherServer": "មិនបានបិទភ្ជាប់៖ ឯកសារទាំងនេះត្រូវបានកាត់ ឬចម្លងនៅលើម៉ាស៊ីនមេ គណនី ឬស្រទាប់អ៊ីនគ្រីបដែលមិនសកម្មឥឡូវនេះ។ សូមត្រឡប់ទៅផ្ទាំងរបស់វា រួចបិទភ្ជាប់ម្តងទៀត។",
+            "resumeConnectConfirm_one": "ភ្ជាប់ទៅ \"{name}\" និងបន្តការផ្ទេរ {count}?",
+            "resumeConnectConfirm_many": "ភ្ជាប់ទៅ \"{name}\" និងបន្តការផ្ទេរ {count}?"
         },
         "settings": {
             "title": "ការកំណត់",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "នាំចូល {name}",
             "exportAccountUnbound": "បញ្ជីប្រវត្តិរូបមិនទាក់ទងនឹងគណនីទេ; គ្មានអ្វីត្រូវបាននាំចេញទេ។",
             "exportAccountChanged": "គណនីសកម្មបានផ្លាស់ប្តូរ; គ្មានអ្វីត្រូវបាននាំចេញទេ។",
-            "exportAccountChangedDuringSave": "គណនីសកម្មបានផ្លាស់ប្តូរខណៈដែលប្រអប់រក្សាទុកកំពុងបើក; គ្មានអ្វីត្រូវបាននាំចេញទេ។"
+            "exportAccountChangedDuringSave": "គណនីសកម្មបានផ្លាស់ប្តូរខណៈដែលប្រអប់រក្សាទុកកំពុងបើក; គ្មានអ្វីត្រូវបាននាំចេញទេ។",
+            "autostartStoreDesc": "នៅក្នុងកំណែ Microsoft Store ការចាប់ផ្តើមត្រូវបានគ្រប់គ្រងដោយកញ្ចប់ (StartupTask)។",
+            "autostartStoreDisabledByUser": "ការចាប់ផ្តើមត្រូវបានបិទសម្រាប់ AeroFTP នៅក្នុង Windows។ បើកវានៅក្នុង កម្មវិធីគ្រប់គ្រងភារកិច្ច > កម្មវិធីចាប់ផ្តើម បន្ទាប់មកបើកការកំណត់ម្តងទៀត។",
+            "autostartStoreDisabledByPolicy": "ការចាប់ផ្តើមត្រូវបានទប់ស្កាត់ដោយគោលការណ៍ឧបករណ៍ (គោលការណ៍ក្រុម)។ ទាក់ទងអ្នកគ្រប់គ្រងរបស់អ្នក។",
+            "fileAssociationIntegrationStore": "ប្រភេទឯកសារត្រូវបានចុះបញ្ជីដោយកញ្ចប់ Microsoft Store; ប្តូរលំនាំដើមនៅក្នុង ការកំណត់ > កម្មវិធី > កម្មវិធីលំនាំដើម។"
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (កើនឡើង {percent}%)",
             "extract_details": "{input} → {output} (បានពង្រីក)",
             "download_details": "({size} ក្នុងរយៈ {seconds} វិនាទី)",
-            "transfer_details": "({size} ក្នុងរយៈពេល {time})"
+            "transfer_details": "({size} ក្នុងរយៈពេល {time})",
+            "download_error_reason": "[Local] ការទាញយក {filename} បានបរាជ័យ: {reason}",
+            "upload_error_reason": "[Remote] ការផ្ទុកឡើង {filename} បានបរាជ័យ: {reason}"
         },
         "protocol": {
             "selectProtocol": "ជ្រើសរើសពិធីការ...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "កំពុងស្វែងរកម៉ាស៊ីនបម្រើ InfiniCloud...",
             "rebexDemoDisclaimer": "ម៉ាស៊ីនមេបង្ហាញដែលអានបានតែប៉ុណ្ណោះ ផ្ដល់ដោយ Rebex។ Rebex អភិវឌ្ឍបណ្ណាល័យ .NET និងម៉ាស៊ីនមេសម្រាប់ការផ្ទេរឯកសារប្រកបដោយសុវត្ថិភាព (SFTP, FTP/S, SSH)។",
             "discoverCustomS3": "ភ្ជាប់ទៅសេវាកម្មផ្ទុកដែលឆបគ្នា S3 ណាមួយ",
+            "discoverSwiftGeneric": "ការផ្ទុកវត្ថុ OpenStack Swift ម៉ាស៊ីនខ្លួនឯង (Keystone v2 ឬ TempAuth)",
             "discoverCustomWebdav": "ភ្ជាប់ទៅម៉ាស៊ីនមេដែលឆបគ្នា WebDAV ណាមួយ",
             "discoverAmazonS3": "Amazon Web Services S3 ការផ្ទុកវត្ថុពពក",
             "discoverGoogleCloudStorage": "Google Cloud ការផ្ទុកវត្ថុឆបគ្នា S3 (5 GB ឥតគិតថ្លៃ)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "មាន",
                 "snapPackage": "កញ្ចប់ Snap",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "កម្មវិធីរុករក"
+                "browser": "កម្មវិធីរុករក",
+                "installFormat": "ការដំឡើង",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "កម្រិតទាំងអស់",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "ភ្ជាប់ទៅ URL...",
             "file": "ឯកសារ",
             "edit": "កែសម្រួល",
             "view": "មើល",

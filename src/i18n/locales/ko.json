@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS access key ID는 AKIA 또는 ASIA로 시작하며 20자입니다",
             "fieldR2AccountId": "Cloudflare 계정 ID는 32자리 16진수입니다"
         },
+        "connectUrl": {
+            "title": "URL에 연결",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "로그인 스킴이 일치하는 저장된 프로필을 엽니다",
+            "password": "비밀번호(선택 사항, 금고에 저장됨)",
+            "inlinePasswordWarning": "이 URL에는 평문 비밀번호가 포함되어 있습니다. 비밀번호 필드 또는 저장된 프로필을 사용하여 비밀번호가 URL에 노출되지 않게 하세요.",
+            "saveToServers": "내 서버에 저장",
+            "profileName": "프로필 이름",
+            "saveSignInHint": "로그인 스킴은 기존 저장된 프로필을 엽니다"
+        },
         "browser": {
             "remote": "원격",
             "local": "로컬",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "{count}개의 전송이 복원되었습니다. 재개하면 필요 시 저장된 서버에 연결한 뒤 다시 실행합니다. 버리면 제거됩니다.",
             "resumeRestoredAll": "모두 재개",
             "discardRestored": "삭제",
-            "resumeConnectConfirm": "\"{name}\"에 연결하고 {count}개의 전송을 재개할까요?",
             "connectAndResume": "연결 및 재개",
             "resumeNeedsConnection": "먼저 서버에 연결한 다음 이 전송을 재개하세요.",
             "resumeNoProfile": "이 전송에는 저장된 서버 프로필이 없습니다. 수동으로 연결한 다음 재개하세요.",
@@ -778,7 +787,9 @@
             "failedCount": "{count}개 실패",
             "queuedForAnotherServer": "시작되지 않음: 이 전송은 다른 서버 또는 계정용으로 대기열에 있었습니다. 해당 탭으로 돌아간 다음 다시 시도하세요.",
             "queuedOverlayChanged": "시작되지 않음: 이 전송이 대기열에 추가될 때 사용된 암호화 오버레이가 잠겨 있거나 더 이상 이 폴더를 포함하지 않습니다. 해당 서버에서 잠금을 해제한 후 다시 시도하세요.",
-            "pasteFromAnotherServer": "붙여넣지 않음: 이 파일들은 현재 활성 상태가 아닌 서버, 계정 또는 암호화 오버레이에서 잘라내거나 복사되었습니다. 해당 탭으로 돌아간 다음 다시 붙여넣으세요."
+            "pasteFromAnotherServer": "붙여넣지 않음: 이 파일들은 현재 활성 상태가 아닌 서버, 계정 또는 암호화 오버레이에서 잘라내거나 복사되었습니다. 해당 탭으로 돌아간 다음 다시 붙여넣으세요.",
+            "resumeConnectConfirm_one": "\"{name}\"에 연결하고 {count}개 전송을 다시 시작하시겠습니까?",
+            "resumeConnectConfirm_many": "\"{name}\"에 연결하고 {count}개 전송을 다시 시작하시겠습니까?"
         },
         "settings": {
             "title": "설정",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "{name} 가져오기",
             "exportAccountUnbound": "프로필 목록이 계정에 연결되어 있지 않아 아무것도 내보내지 않았습니다.",
             "exportAccountChanged": "활성 계정이 변경되어 아무것도 내보내지 않았습니다.",
-            "exportAccountChangedDuringSave": "저장 대화 상자가 열려 있는 동안 활성 계정이 변경되어 아무것도 내보내지 않았습니다."
+            "exportAccountChangedDuringSave": "저장 대화 상자가 열려 있는 동안 활성 계정이 변경되어 아무것도 내보내지 않았습니다.",
+            "autostartStoreDesc": "Microsoft Store 버전에서는 시작을 패키지(StartupTask)가 관리합니다.",
+            "autostartStoreDisabledByUser": "Windows에서 AeroFTP 시작이 꺼져 있습니다. 작업 관리자 > 시작 앱에서 켠 후 설정을 다시 여세요.",
+            "autostartStoreDisabledByPolicy": "장치 정책(그룹 정책)으로 인해 시작이 차단되었습니다. 관리자에게 문의하세요.",
+            "fileAssociationIntegrationStore": "파일 형식은 Microsoft Store 패키지에 의해 등록됩니다. 설정 > 앱 > 기본 앱에서 기본값을 변경하세요."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} ({percent}% 증가)",
             "extract_details": "{input} → {output} (압축 해제됨)",
             "download_details": "({size}, {seconds}초)",
-            "transfer_details": "({time} 동안 {size})"
+            "transfer_details": "({time} 동안 {size})",
+            "download_error_reason": "{filename} 다운로드 실패: {reason}",
+            "upload_error_reason": "{filename} 업로드 실패: {reason}"
         },
         "protocol": {
             "selectProtocol": "프로토콜 선택...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "InfiniCloud 노드 서버를 검색하는 중...",
             "rebexDemoDisclaimer": "Rebex가 제공하는 읽기 전용 데모 서버입니다. Rebex는 안전한 파일 전송(SFTP, FTP/S, SSH)을 위한 .NET 라이브러리와 서버를 개발합니다.",
             "discoverCustomS3": "S3 호환 스토리지 서비스에 연결",
+            "discoverSwiftGeneric": "자체 호스팅 OpenStack Swift 객체 스토리지 (Keystone v2 또는 TempAuth)",
             "discoverCustomWebdav": "WebDAV 호환 서버에 연결",
             "discoverAmazonS3": "Amazon Web Services S3 클라우드 오브젝트 스토리지",
             "discoverGoogleCloudStorage": "Google Cloud S3 호환 오브젝트 스토리지 (5 GB 무료)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "존재함 (~/.ssh/known_hosts)",
                 "snapPackage": "Snap 패키지",
                 "tauriRuntime": "Tauri 런타임",
-                "browser": "브라우저"
+                "browser": "브라우저",
+                "installFormat": "설치",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "모든 수준",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "URL에 연결...",
             "file": "파일",
             "edit": "편집",
             "view": "보기",

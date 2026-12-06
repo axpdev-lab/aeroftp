@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS access key ID AKIA বা ASIA দিয়ে শুরু হয় এবং 20 অক্ষরের হয়",
             "fieldR2AccountId": "Cloudflare account ID 32 হেক্সাডেসিমেল অক্ষর"
         },
+        "connectUrl": {
+            "title": "URL-এ সংযোগ করুন",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "সাইন ইন স্কিম মিলে যাওয়া সংরক্ষিত প্রোফাইল খোলে",
+            "password": "পাসওয়ার্ড (ঐচ্ছিক, ভল্টে সংরক্ষিত)",
+            "inlinePasswordWarning": "এই URL-এ পাসওয়ার্ড সরাসরি টেক্সট আকারে আছে। পাসওয়ার্ড ইনপুট বা সংরক্ষিত প্রোফাইল ব্যবহার করুন, যাতে গোপন তথ্যটি URL-এ না থাকে।",
+            "saveToServers": "আমার সার্ভারে সংরক্ষণ করুন",
+            "profileName": "প্রোফাইলের নাম",
+            "saveSignInHint": "সাইন ইন স্কিম একটি বিদ্যমান সংরক্ষিত প্রোফাইল খোলে"
+        },
         "browser": {
             "remote": "রিমোট",
             "local": "লোকাল",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "{count}টি স্থানান্তর পুনরুদ্ধার করা হয়েছে। পুনরায় শুরু করলে প্রয়োজনে সংরক্ষিত সার্ভারে সংযোগ করে, তারপর সেগুলো আবার চালায়। বাতিল করলে সেগুলো সরিয়ে দেয়।",
             "resumeRestoredAll": "সব পুনরায় শুরু করুন",
             "discardRestored": "বাতিল করুন",
-            "resumeConnectConfirm": "\"{name}\"-এ সংযোগ করে {count}টি স্থানান্তর পুনরায় শুরু করবেন?",
             "connectAndResume": "সংযোগ ও পুনরায় শুরু",
             "resumeNeedsConnection": "আগে একটি সার্ভারে সংযোগ করুন, তারপর এই স্থানান্তর পুনরায় শুরু করুন।",
             "resumeNoProfile": "এই স্থানান্তরের কোনো সংরক্ষিত সার্ভার প্রোফাইল নেই। ম্যানুয়ালি সংযোগ করুন, তারপর পুনরায় শুরু করুন।",
@@ -778,7 +787,9 @@
             "failedCount": "ব্যর্থ: {count}",
             "queuedForAnotherServer": "শুরু হয়নি: এই ট্রান্সফারটি অন্য একটি সার্ভার বা অ্যাকাউন্টের জন্য সারিতে ছিল। এর ট্যাবে ফিরে যান, তারপর আবার চেষ্টা করুন।",
             "queuedOverlayChanged": "শুরু হয়নি: যে এনক্রিপ্টেড ওভারলের অধীনে এই ট্রান্সফারটি সারিতে ছিল সেটি লক করা আছে বা আর এই ফোল্ডারকে কভার করে না। ওই সার্ভারে এটি আনলক করুন, তারপর আবার চেষ্টা করুন।",
-            "pasteFromAnotherServer": "পেস্ট হয়নি: এই ফাইলগুলো এমন একটি সার্ভার, অ্যাকাউন্ট বা এনক্রিপ্টেড ওভারলেতে কাট বা কপি করা হয়েছিল যা এখন সক্রিয় নয়। এর ট্যাবে ফিরে যান, তারপর আবার পেস্ট করুন।"
+            "pasteFromAnotherServer": "পেস্ট হয়নি: এই ফাইলগুলো এমন একটি সার্ভার, অ্যাকাউন্ট বা এনক্রিপ্টেড ওভারলেতে কাট বা কপি করা হয়েছিল যা এখন সক্রিয় নয়। এর ট্যাবে ফিরে যান, তারপর আবার পেস্ট করুন।",
+            "resumeConnectConfirm_one": "\"{name}\"-এ সংযোগ করে {count}টি স্থানান্তর পুনরায় শুরু করবেন?",
+            "resumeConnectConfirm_many": "\"{name}\"-এ সংযোগ করে {count}টি স্থানান্তর পুনরায় শুরু করবেন?"
         },
         "settings": {
             "title": "সেটিংস",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "{name} আমদানি করুন",
             "exportAccountUnbound": "প্রোফাইল তালিকাটি কোনো অ্যাকাউন্টের সাথে যুক্ত নয়; কিছুই রপ্তানি করা হয়নি।",
             "exportAccountChanged": "সক্রিয় অ্যাকাউন্ট বদলে গেছে; কিছুই রপ্তানি করা হয়নি।",
-            "exportAccountChangedDuringSave": "সেভ ডায়ালগ খোলা থাকাকালীন সক্রিয় অ্যাকাউন্ট বদলে গেছে; কিছুই রপ্তানি করা হয়নি।"
+            "exportAccountChangedDuringSave": "সেভ ডায়ালগ খোলা থাকাকালীন সক্রিয় অ্যাকাউন্ট বদলে গেছে; কিছুই রপ্তানি করা হয়নি।",
+            "autostartStoreDesc": "Microsoft Store সংস্করণে স্বয়ংক্রিয়ভাবে চালু হওয়ার বিষয়টি প্যাকেজ নিয়ন্ত্রণ করে (StartupTask)।",
+            "autostartStoreDisabledByUser": "Windows-এ AeroFTP-এর স্বয়ংক্রিয়ভাবে চালু হওয়া বন্ধ করা আছে। টাস্ক ম্যানেজার > স্টার্টআপ অ্যাপ থেকে এটি চালু করুন, তারপর সেটিংস আবার খুলুন।",
+            "autostartStoreDisabledByPolicy": "ডিভাইস নীতি (গোষ্ঠী নীতি) স্বয়ংক্রিয়ভাবে চালু হওয়া অবরুদ্ধ করেছে। আপনার প্রশাসকের সাথে যোগাযোগ করুন।",
+            "fileAssociationIntegrationStore": "ফাইলের ধরনগুলি Microsoft Store প্যাকেজ নিবন্ধন করে; পূর্বনির্ধারিত অ্যাপ পরিবর্তন করতে সেটিংস > অ্যাপ > পূর্বনির্ধারিত অ্যাপ-এ যান।"
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} ({percent}% বৃদ্ধি)",
             "extract_details": "{input} → {output} (প্রসারিত)",
             "download_details": "({seconds} সেকেন্ডে {size})",
-            "transfer_details": "({time}-এ {size})"
+            "transfer_details": "({time}-এ {size})",
+            "download_error_reason": "{filename}-এর ডাউনলোড ব্যর্থ: {reason}",
+            "upload_error_reason": "{filename}-এর আপলোড ব্যর্থ: {reason}"
         },
         "protocol": {
             "selectProtocol": "প্রোটোকল নির্বাচন করুন...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "InfiniCloud নোড সার্ভার আবিষ্কার করা হচ্ছে...",
             "rebexDemoDisclaimer": "Rebex-এর দেওয়া শুধুমাত্র পড়ার যোগ্য ডেমো সার্ভার। Rebex নিরাপদ ফাইল ট্রান্সফারের (SFTP, FTP/S, SSH) জন্য .NET লাইব্রেরি ও সার্ভার তৈরি করে।",
             "discoverCustomS3": "যেকোনো S3-সামঞ্জস্যপূর্ণ স্টোরেজ পরিষেবায় সংযোগ করুন",
+            "discoverSwiftGeneric": "স্ব-হোস্টেড OpenStack Swift অবজেক্ট স্টোরেজ (Keystone v2 বা TempAuth)",
             "discoverCustomWebdav": "যেকোনো WebDAV-সামঞ্জস্যপূর্ণ সার্ভারে সংযোগ করুন",
             "discoverAmazonS3": "Amazon Web Services S3 ক্লাউড অবজেক্ট স্টোরেজ",
             "discoverGoogleCloudStorage": "Google Cloud S3-সামঞ্জস্যপূর্ণ অবজেক্ট স্টোরেজ (5 GB বিনামূল্যে)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "বিদ্যমান (~/.ssh/known_hosts)",
                 "snapPackage": "Snap প্যাকেজ",
                 "tauriRuntime": "Tauri রানটাইম",
-                "browser": "ব্রাউজার"
+                "browser": "ব্রাউজার",
+                "installFormat": "স্থাপন",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "সব লেভেল",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "সংযোগ URL...",
             "file": "ফাইল",
             "edit": "সম্পাদনা",
             "view": "দেখুন",

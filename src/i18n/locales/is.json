@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS access key ID byrjar á AKIA eða ASIA og er 20 stafir",
             "fieldR2AccountId": "Cloudflare reikningsauðkennið er 32 sextándastafir"
         },
+        "connectUrl": {
+            "title": "Tengjast URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Innskráningarskemu opna samsvarandi vistað prófíl",
+            "password": "Aðgangsorð (valfrjálst, vistað í hvelfingunni)",
+            "inlinePasswordWarning": "Þessi URL inniheldur aðgangsorð í hreinum texta. Notaðu aðgangsorðareitinn eða vistað prófíl svo leyndarmálið lendi ekki í URL-inu.",
+            "saveToServers": "Vista í Þjónarnir mínir",
+            "profileName": "Prófílsheiti",
+            "saveSignInHint": "Innskráningarskemu opna núverandi vistað prófíl"
+        },
         "browser": {
             "remote": "Fjartengdur",
             "local": "Staðbundinn",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "{count} flutning(ar) voru endurheimt(ir). Halda áfram tengist vistaða þjóninum ef þörf krefur og keyrir þá síðan aftur. Fleygja fjarlægir þá.",
             "resumeRestoredAll": "Halda öllu áfram",
             "discardRestored": "Fleygja",
-            "resumeConnectConfirm": "Tengjast „{name}“ og halda áfram með {count} flutning(a)?",
             "connectAndResume": "Tengjast og halda áfram",
             "resumeNeedsConnection": "Tengstu fyrst við þjón, haltu síðan áfram með þennan flutning.",
             "resumeNoProfile": "Þessi flutningur hefur ekkert vistað þjónasnið. Tengstu handvirkt og haltu síðan áfram.",
@@ -778,7 +787,9 @@
             "failedCount": "Mistókst: {count}",
             "queuedForAnotherServer": "Ekki ræst: þessi flutningur var í biðröð fyrir annan netþjón eða reikning. Farðu aftur á flipa hans og reyndu aftur.",
             "queuedOverlayChanged": "Ekki hafið: dulkóðaða overlay-lagið sem þessi flutningur var settur í biðröð undir er læst eða nær ekki lengur yfir þessa möppu. Opnaðu það á þeim netþjóni og reyndu aftur.",
-            "pasteFromAnotherServer": "Ekki límt: þessar skrár voru klipptar eða afritaðar á netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og límdu aftur."
+            "pasteFromAnotherServer": "Ekki límt: þessar skrár voru klipptar eða afritaðar á netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og límdu aftur.",
+            "resumeConnectConfirm_one": "Tengjast \"{name}\" og haltu áfram {count} færslu?",
+            "resumeConnectConfirm_many": "Tengjast \"{name}\" og haltu áfram færslum ({count})?"
         },
         "settings": {
             "title": "Stillingar",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "Flytja inn {name}",
             "exportAccountUnbound": "Prófillistinn er ekki tengdur við reikning; ekkert var flutt út.",
             "exportAccountChanged": "Virkalegur reikningur breyttist; ekkert var flutt út.",
-            "exportAccountChangedDuringSave": "Virkalegur reikningur breyttist á meðan vista glugginn var opinn; ekkert var flutt út."
+            "exportAccountChangedDuringSave": "Virkalegur reikningur breyttist á meðan vista glugginn var opinn; ekkert var flutt út.",
+            "autostartStoreDesc": "Í Microsoft Store-útgáfunni stjórnar pakkinn ræsingu við innskráningu (StartupTask).",
+            "autostartStoreDisabledByUser": "Slökkt er á ræsingu AeroFTP í Windows. Kveiktu á henni í Verkefnastjóri > Ræsingarforrit og opnaðu síðan Stillingar aftur.",
+            "autostartStoreDisabledByPolicy": "Ræsing er læst af tækjastefnu (hópstefnu). Hafðu samband við kerfisstjórann þinn.",
+            "fileAssociationIntegrationStore": "Skráargerðir eru skráðar af Microsoft Store-pakkanum; breyttu sjálfgefnum stillingum í Stillingar > Forrit > Sjálfgefin forrit."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (stækkaði um {percent}%)",
             "extract_details": "{input} → {output} (afþjappað)",
             "download_details": "({size} á {seconds} sek.)",
-            "transfer_details": "({size} á {time})"
+            "transfer_details": "({size} á {time})",
+            "download_error_reason": "Niðurhal {filename} mistókst: {reason}",
+            "upload_error_reason": "Hleðsla {filename} mistókst: {reason}"
         },
         "protocol": {
             "selectProtocol": "Select protocol...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "Uppgötvar InfiniCloud hnútþjón...",
             "rebexDemoDisclaimer": "Kynningarþjónn með lesaðgangi eingöngu frá Rebex. Rebex þróar .NET söfn og þjóna fyrir öruggar skráaflutningar (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Tengdu við hvaða S3-samhæfða geymsluþjónustu sem er",
+            "discoverSwiftGeneric": "Sjálfshýst OpenStack Swift-hlutgeymsla (Keystone v2 eða TempAuth)",
             "discoverCustomWebdav": "Tengdu við hvaða WebDAV-samhæfðan þjón sem er",
             "discoverAmazonS3": "Amazon Web Services S3 skýjahlutageymla",
             "discoverGoogleCloudStorage": "Google Cloud S3-samhæfð hlutageymla (5 GB ókeypis)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "Til staðar (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Pakki",
                 "tauriRuntime": "Tauri Keyrslutími",
-                "browser": "Vafri"
+                "browser": "Vafri",
+                "installFormat": "Uppsetning",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Öll Stig",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Tengjast URL...",
             "file": "Skrá",
             "edit": "Breyta",
             "view": "Skoða",

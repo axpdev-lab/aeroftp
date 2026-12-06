@@ -407,6 +407,16 @@
             "fieldAwsAccessKeyId": "AWS access key ID AKIA या ASIA से शुरू होता है और 20 अक्षर का होता है",
             "fieldR2AccountId": "Cloudflare account ID में 32 हेक्साडेसिमल अक्षर होते हैं"
         },
+        "connectUrl": {
+            "title": "URL से कनेक्ट करें",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "साइन-इन योजनाएँ मिलान सहेजा गया प्रोफ़ाइल खोलती हैं",
+            "password": "पासवर्ड (वैकल्पिक, वॉल्ट में सहेजा जाता है)",
+            "inlinePasswordWarning": "इस URL में पासवर्ड सीधे शब्दों में है। पासवर्ड फ़ील्ड या सहेजा गया प्रोफ़ाइल का उपयोग करें ताकि पासवर्ड URL में न हो",
+            "saveToServers": "मेरे सर्वर में सहेजें",
+            "profileName": "प्रोफ़ाइल का नाम",
+            "saveSignInHint": "साइन-इन योजनाएँ पहले से सहेजा गया प्रोफ़ाइल खोलती हैं"
+        },
         "browser": {
             "remote": "दूरस्थ",
             "local": "स्थानीय",
@@ -710,7 +720,6 @@
             "restoredQueueDescription": "{count} स्थानांतरण पुनर्स्थापित किए गए। फिर से शुरू करने पर ज़रूरत पड़ने पर सहेजे गए सर्वर से कनेक्ट होता है, फिर उन्हें फिर से चलाता है। छोड़ने पर वे हट जाते हैं।",
             "resumeRestoredAll": "सभी फिर से शुरू करें",
             "discardRestored": "त्यागें",
-            "resumeConnectConfirm": "\"{name}\" से कनेक्ट करें और {count} स्थानांतरण फिर से शुरू करें?",
             "connectAndResume": "कनेक्ट और फिर से शुरू",
             "resumeNeedsConnection": "पहले किसी सर्वर से कनेक्ट करें, फिर यह स्थानांतरण फिर से शुरू करें।",
             "resumeNoProfile": "इस स्थानांतरण का कोई सहेजा हुआ सर्वर प्रोफ़ाइल नहीं है। मैन्युअल रूप से कनेक्ट करें, फिर फिर से शुरू करें।",
@@ -778,7 +787,9 @@
             "failedCount": "विफल: {count}",
             "queuedForAnotherServer": "शुरू नहीं हुआ: यह ट्रांसफ़र किसी दूसरे सर्वर या खाते के लिए कतार में था। उसके टैब पर वापस जाएँ, फिर दोबारा कोशिश करें।",
             "queuedOverlayChanged": "शुरू नहीं हुआ: जिस एन्क्रिप्टेड ओवरले के अंतर्गत यह ट्रांसफ़र कतार में लगाया गया था, वह लॉक है या अब इस फ़ोल्डर को कवर नहीं करता। उस सर्वर पर उसे अनलॉक करें, फिर दोबारा प्रयास करें।",
-            "pasteFromAnotherServer": "पेस्ट नहीं हुआ: ये फ़ाइलें ऐसे सर्वर, खाते या एन्क्रिप्टेड ओवरले पर कट या कॉपी की गई थीं जो अभी सक्रिय नहीं है। उसके टैब पर वापस जाएँ, फिर दोबारा पेस्ट करें।"
+            "pasteFromAnotherServer": "पेस्ट नहीं हुआ: ये फ़ाइलें ऐसे सर्वर, खाते या एन्क्रिप्टेड ओवरले पर कट या कॉपी की गई थीं जो अभी सक्रिय नहीं है। उसके टैब पर वापस जाएँ, फिर दोबारा पेस्ट करें।",
+            "resumeConnectConfirm_one": "\"{name}\" से कनेक्ट करें और {count} स्थानांतरण फिर से शुरू करें?",
+            "resumeConnectConfirm_many": "\"{name}\" से कनेक्ट करें और {count} स्थानांतरण फिर से शुरू करें?"
         },
         "settings": {
             "title": "सेटिंग्स",
@@ -1449,7 +1460,11 @@
             "templateSelectProfile": "{name} आयात करें",
             "exportAccountUnbound": "प्रोफ़ाइल सूची किसी खाते से बंधी नहीं है; कुछ भी निर्यात नहीं किया गया।",
             "exportAccountChanged": "सक्रिय खाता बदल गया; कुछ भी निर्यात नहीं किया गया।",
-            "exportAccountChangedDuringSave": "सहेजने का संवाद खुले रहते सक्रिय खाता बदल गया; कुछ भी निर्यात नहीं किया गया।"
+            "exportAccountChangedDuringSave": "सहेजने का संवाद खुले रहते सक्रिय खाता बदल गया; कुछ भी निर्यात नहीं किया गया।",
+            "autostartStoreDesc": "Microsoft Store संस्करण में स्वतः प्रारंभ का प्रबंधन पैकेज करता है (StartupTask)।",
+            "autostartStoreDisabledByUser": "Windows में AeroFTP के लिए स्वतः प्रारंभ बंद है। इसे टास्क मैनेजर > स्टार्टअप ऐप्स में चालू करें, फिर सेटिंग्स दोबारा खोलें।",
+            "autostartStoreDisabledByPolicy": "स्वतः प्रारंभ को डिवाइस नीति (समूह नीति) द्वारा अवरुद्ध किया गया है। अपने व्यवस्थापक से संपर्क करें।",
+            "fileAssociationIntegrationStore": "फ़ाइल प्रकार Microsoft Store पैकेज द्वारा पंजीकृत किए जाते हैं; डिफ़ॉल्ट को सेटिंग्स > ऐप्स > डिफ़ॉल्ट ऐप्स में बदलें।"
         },
         "devtools": {
             "title": "AeroTools",
@@ -2147,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} ({percent}% बढ़ा)",
             "extract_details": "{input} → {output} (विस्तारित)",
             "download_details": "({seconds} सेकंड में {size})",
-            "transfer_details": "({time} में {size})"
+            "transfer_details": "({time} में {size})",
+            "download_error_reason": "[Local] {filename} का डाउनलोड विफल रहा: {reason}",
+            "upload_error_reason": "[Remote] {filename} का अपलोड विफल रहा: {reason}"
         },
         "protocol": {
             "selectProtocol": "प्रोटोकॉल चुनें...",
@@ -2302,6 +2319,7 @@
             "infinicloudDiscovering": "InfiniCloud नोड सर्वर खोजा जा रहा है...",
             "rebexDemoDisclaimer": "Rebex द्वारा प्रदान किया गया केवल-पढ़ने योग्य डेमो सर्वर। Rebex सुरक्षित फ़ाइल ट्रांसफर (SFTP, FTP/S, SSH) के लिए .NET लाइब्रेरी और सर्वर विकसित करता है।",
             "discoverCustomS3": "किसी भी S3-संगत स्टोरेज सेवा से कनेक्ट करें",
+            "discoverSwiftGeneric": "स्व-होस्टेड OpenStack Swift ऑब्जेक्ट स्टोरेज (Keystone v2 या TempAuth)",
             "discoverCustomWebdav": "किसी भी WebDAV-संगत सर्वर से कनेक्ट करें",
             "discoverAmazonS3": "Amazon Web Services S3 क्लाउड ऑब्जेक्ट स्टोरेज",
             "discoverGoogleCloudStorage": "Google Cloud S3-संगत ऑब्जेक्ट स्टोरेज (5 GB मुफ्त)",
@@ -4552,7 +4570,9 @@
                 "knownHostsExists": "मौजूद है (~/.ssh/known_hosts)",
                 "snapPackage": "Snap पैकेज",
                 "tauriRuntime": "Tauri रनटाइम",
-                "browser": "ब्राउज़र"
+                "browser": "ब्राउज़र",
+                "installFormat": "स्थापना",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "सभी स्तर",
@@ -4618,6 +4638,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "URL से कनेक्ट करें...",
             "file": "फ़ाइल",
             "edit": "संपादित करें",
             "view": "दृश्य",

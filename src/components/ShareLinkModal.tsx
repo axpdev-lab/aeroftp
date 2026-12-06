@@ -36,6 +36,8 @@ interface ShareLinkInfo {
 
 interface ShareLinkModalProps {
   path: string;
+  /** The row is a folder: the backend refuses it where a link opens one file. */
+  isDir: boolean;
   fileName: string;
   providerName: string;
   providerIcon?: React.ReactNode;
@@ -80,7 +82,7 @@ export function formatShareExpiry(expiresAt: string, locale: string): string {
   return new Date(expiresAt).toLocaleString(locale);
 }
 
-export function ShareLinkModal({ path, fileName, providerName, providerIcon, onClose }: ShareLinkModalProps) {
+export function ShareLinkModal({ path, isDir, fileName, providerName, providerIcon, onClose }: ShareLinkModalProps) {
   const t = useTranslation();
   const modalDrag = useDraggableModal();
   const humanLog = useHumanizedLog();
@@ -174,7 +176,7 @@ export function ShareLinkModal({ path, fileName, providerName, providerIcon, onC
     const logId = log.logRaw('activity.share_link_creating', 'INFO', { provider: providerName, filename: fileName }, 'running');
 
     try {
-      const params: Record<string, unknown> = { path };
+      const params: Record<string, unknown> = { path, isDir };
       if (opts?.expiresInSecs) params.expiresInSecs = opts.expiresInSecs;
       if (opts?.password) params.password = opts.password;
       if (opts?.permissions && opts.permissions !== 'view') params.permissions = opts.permissions;
@@ -201,7 +203,7 @@ export function ShareLinkModal({ path, fileName, providerName, providerIcon, onC
     } finally {
       setCreating(false);
     }
-  }, [path, providerName, fileName, t]);
+  }, [path, isDir, providerName, fileName, t]);
 
   // Ask the provider what it offers: show the options when it has any,
   // otherwise create the link straight away. A modal closed before the answer
