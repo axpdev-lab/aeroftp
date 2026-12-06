@@ -266,16 +266,17 @@ fn decode_session(app: &[u8], opts: &FileListDecodeOptions, inc: bool) -> Vec<De
 
 /// The same session through [`FileListStreamDecoder`], fed `chunk` bytes at
 /// a time, with one codec state handed from segment to segment through
-/// `into_parts`. Returns each list's entries and the final state.
+/// `into_parts`. Returns each list's entries with the `io_error` of its
+/// terminator, and the final state.
 fn stream_session(
     app: &[u8],
     opts: FileListDecodeOptions,
     inc: bool,
     chunk: usize,
-) -> (Vec<Vec<FileListEntry>>, FileListCodecState) {
+) -> (Vec<(Vec<FileListEntry>, i32)>, FileListCodecState) {
     let placeholder = || FileListStreamDecoder::new(opts, FileListCodecState::new(), 0);
     let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), usize::MAX);
-    let mut lists = vec![Vec::new()];
+    let mut lists = vec![(Vec::new(), 0)];
     let mut between: Option<(FileListCodecState, Vec<u8>)> = None;
     let mut ndx_state = NdxState::new();
     for piece in app.chunks(chunk) {
@@ -297,16 +298,17 @@ fn stream_session(
                 assert!(ndx <= NDX_FLIST_OFFSET, "segment marker, got ndx {ndx}");
                 decoder = FileListStreamDecoder::new(opts, state, usize::MAX);
                 decoder.feed(&pending[n..]);
-                lists.push(Vec::new());
+                lists.push((Vec::new(), 0));
             }
             match decoder
                 .next_outcome()
                 .expect("no hard error while streaming")
             {
                 Some(FileListDecodeOutcome::Entry(entry)) => {
-                    lists.last_mut().expect("a list").push(entry)
+                    lists.last_mut().expect("a list").0.push(entry)
                 }
-                Some(FileListDecodeOutcome::EndOfList { .. }) => {
+                Some(FileListDecodeOutcome::EndOfList { io_error }) => {
+                    lists.last_mut().expect("a list").1 = io_error;
                     let (state, rest) = std::mem::replace(&mut decoder, placeholder()).into_parts();
                     if !inc {
                         return (lists, state);
@@ -1301,8 +1303,14 @@ fn b1_every_decodable_capture_round_trips_and_streams_byte_by_byte() {
 
         let chunk = if run.starts_with("p8") { 997 } else { 1 };
         let (streamed, state) = stream_session(app, opts, inc, chunk);
-        let expected: Vec<Vec<FileListEntry>> = lists.iter().map(|l| l.entries.clone()).collect();
-        assert_eq!(streamed, expected, "{run}: streamed lists");
+        let expected: Vec<(Vec<FileListEntry>, i32)> = lists
+            .iter()
+            .map(|l| (l.entries.clone(), l.io_error))
+            .collect();
+        assert_eq!(
+            streamed, expected,
+            "{run}: streamed lists and their io_error"
+        );
         let mut batch_state = FileListCodecState::new();
         for list in &lists {
             decode_list(app, list.start, &opts, &mut batch_state);
@@ -1570,20 +1578,243 @@ fn b1_protocol_below_30_is_refused_by_name() {
     );
 }
 
-/// A suffix above 255 bytes needs XMIT_LONG_NAME; without it the length
-/// would be cut to its low byte and the rest of the name read as fields.
+/// CodeRabbit CLI on #1645: a name suffix above 255 bytes is encoded with
+/// XMIT_LONG_NAME, set by the encoder as rsync's sender sets it, instead of
+/// a panic of the upload task. An NTFS or APFS name can be that long: 130
+/// times `é` plus `.bin` is 264 UTF-8 bytes. 255 bytes keeps the one-byte
+/// length; 256 takes the varint, in both flag dialects.
 #[test]
-#[should_panic(expected = "needs XMIT_LONG_NAME")]
-fn b1_encoder_refuses_a_long_suffix_without_long_name() {
+fn b1_encoder_sets_long_name_for_a_suffix_above_255_bytes() {
+    let ntfs = format!("{}.bin", "é".repeat(130));
+    assert_eq!(ntfs.len(), 264);
+    for varint in [true, false] {
+        let opts = FileListDecodeOptions {
+            xfer_flags_as_varint: varint,
+            ..options(false, false)
+        };
+        for path in [
+            "s".repeat(255).into_bytes(),
+            "s".repeat(256).into_bytes(),
+            ntfs.clone().into_bytes(),
+        ] {
+            let entry = FileListEntry {
+                path: path.clone(),
+                ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+            };
+            let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
+            let (outcome, used) =
+                decode_file_list_entry(&bytes, &opts, &mut FileListCodecState::new()).unwrap();
+            assert_eq!(used, bytes.len(), "varint={varint} len={}", path.len());
+            let FileListDecodeOutcome::Entry(decoded) = outcome else {
+                panic!("an entry, not the end of the list");
+            };
+            assert_eq!(decoded.path, path);
+            assert_eq!(
+                decoded.flags & XMIT_LONG_NAME != 0,
+                path.len() > 255,
+                "varint={varint} len={}",
+                path.len()
+            );
+        }
+    }
+}
+
+/// CodeRabbit CLI on #1645: rsync carries ids through a signed varint read
+/// back into the unsigned `id_t`, so uid 2147483648 is negative on the
+/// wire. The id list and the file list entry take it back unsigned and send
+/// it in the same bytes; the list's terminator still ends it.
+#[test]
+fn b1_ids_at_or_above_2_pow_31_cross_the_wire_unsigned() {
+    let high: i64 = 2_147_483_648;
+    let list = IdNameList {
+        names: vec![
+            (high, "big".to_string()),
+            (u32::MAX as i64, "top".to_string()),
+        ],
+        id0_name: None,
+    };
+    let bytes = encode_id_list(&list, false);
+    let mut expected = encode_varint(i32::MIN);
+    expected.extend_from_slice(&[3, b'b', b'i', b'g']);
+    expected.extend_from_slice(&encode_varint(-1));
+    expected.extend_from_slice(&[3, b't', b'o', b'p']);
+    expected.extend_from_slice(&encode_varint(0));
+    assert_eq!(bytes, expected);
+    let (decoded, used) = decode_id_list(&bytes, false).unwrap();
+    assert_eq!(used, bytes.len(), "the terminator ends the list");
+    assert_eq!(decoded, list);
+
+    let opts = options(true, false);
     let entry = FileListEntry {
-        path: "s".repeat(300).into_bytes(),
+        uid: Some(high),
+        gid: Some(u32::MAX as i64),
         ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
     };
-    encode_file_list_entry(
-        &entry,
-        &options(false, false),
-        &mut FileListCodecState::new(),
+    let mut enc = FileListCodecState::new();
+    let bytes = encode_file_list_entry(&entry, &opts, &mut enc);
+    let mut dec = FileListCodecState::new();
+    let (outcome, _) = decode_file_list_entry(&bytes, &opts, &mut dec).unwrap();
+    assert_eq!(outcome, FileListDecodeOutcome::Entry(entry));
+    assert_eq!(dec, enc);
+}
+
+/// CodeRabbit CLI on #1645: an entry with `-o` and no uid sends 0, and 0 is
+/// what the next entry inherits; the encoder used to keep the uid before it,
+/// so a later XMIT_SAME_UID entry carrying that uid passed its check while
+/// the peer inherited 0. Both ends now hold the same state after every
+/// entry. Same for the gid.
+#[test]
+fn b1_an_explicit_missing_id_is_the_one_inherited_next() {
+    let opts = options(true, false);
+    let entries = [
+        FileListEntry {
+            path: b"a".to_vec(),
+            uid: Some(1000),
+            gid: Some(1000),
+            ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+        },
+        FileListEntry {
+            path: b"b".to_vec(),
+            ..regular_entry(FILE_MODE, MTIME, XMIT_SAME_MODE | XMIT_SAME_TIME)
+        },
+        FileListEntry {
+            path: b"c".to_vec(),
+            ..regular_entry(
+                FILE_MODE,
+                MTIME,
+                XMIT_SAME_MODE | XMIT_SAME_TIME | XMIT_SAME_UID | XMIT_SAME_GID,
+            )
+        },
+    ];
+    let mut enc = FileListCodecState::new();
+    let mut dec = FileListCodecState::new();
+    let mut inherited = Vec::new();
+    for entry in &entries {
+        let bytes = encode_file_list_entry(entry, &opts, &mut enc);
+        let (outcome, _) = decode_file_list_entry(&bytes, &opts, &mut dec).unwrap();
+        let FileListDecodeOutcome::Entry(decoded) = outcome else {
+            panic!("an entry");
+        };
+        inherited.push((decoded.uid, decoded.gid));
+        assert_eq!(
+            dec,
+            enc,
+            "{:?}: both ends hold the same state",
+            entry.path_lossy()
+        );
+    }
+    assert_eq!(
+        inherited,
+        vec![
+            (Some(1000), Some(1000)),
+            (Some(0), Some(0)),
+            (Some(0), Some(0))
+        ]
     );
+}
+
+/// CodeRabbit CLI on #1645: an entry refused by the entry count limit used
+/// to move the cursor, the count and the inherited state first, so
+/// `into_parts` dropped its bytes. It now leaves all three as they were. A
+/// terminator right after the last allowed entry is still accepted.
+#[test]
+fn b1_an_entry_over_the_count_limit_is_not_consumed() {
+    let opts = options(false, false);
+    let first = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    let second = FileListEntry {
+        path: b"g".to_vec(),
+        ..regular_entry(FILE_MODE, MTIME, XMIT_SAME_MODE | XMIT_SAME_TIME)
+    };
+    let mut enc = FileListCodecState::new();
+    let first_bytes = encode_file_list_entry(&first, &opts, &mut enc);
+    let after_first = enc.clone();
+    let second_bytes = encode_file_list_entry(&second, &opts, &mut enc);
+
+    let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1);
+    decoder.feed(&first_bytes);
+    decoder.feed(&second_bytes);
+    assert!(matches!(
+        decoder.next_outcome(),
+        Ok(Some(FileListDecodeOutcome::Entry(_)))
+    ));
+    assert_eq!(
+        decoder.next_outcome(),
+        Err(RealWireError::FileListTooManyEntries { limit: 1 })
+    );
+    assert_eq!(decoder.entries_decoded(), 1);
+    let (state, rest) = decoder.into_parts();
+    assert_eq!(state, after_first);
+    assert_eq!(rest, second_bytes, "the refused entry's bytes are kept");
+
+    let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1);
+    decoder.feed(&first_bytes);
+    decoder.feed(&encode_file_list_terminator(&opts, 0));
+    assert!(matches!(
+        decoder.next_outcome(),
+        Ok(Some(FileListDecodeOutcome::Entry(_)))
+    ));
+    assert_eq!(
+        decoder.next_outcome(),
+        Ok(Some(FileListDecodeOutcome::EndOfList { io_error: 0 }))
+    );
+}
+
+/// CodeRabbit CLI on #1645: the per-entry byte ceiling applied only to an
+/// entry still incomplete, so the same oversized entry passed when it
+/// arrived in one chunk. It is refused however the stream is split, and a
+/// chunk holding several entries within the ceiling is accepted.
+#[test]
+fn b1_the_entry_byte_ceiling_does_not_depend_on_the_chunking() {
+    let opts = options(false, false);
+    let big = FileListEntry {
+        path: "p".repeat(3000).into_bytes(),
+        ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+    };
+    let bytes = encode_file_list_entry(&big, &opts, &mut FileListCodecState::new());
+    for chunk in [64, bytes.len()] {
+        let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), usize::MAX)
+            .with_max_entry_bytes(1024);
+        let mut refused = None;
+        for piece in bytes.chunks(chunk) {
+            decoder.feed(piece);
+            match decoder.next_outcome() {
+                Ok(None) => continue,
+                Ok(Some(outcome)) => panic!("chunk {chunk}: accepted {outcome:?}"),
+                Err(e) => {
+                    refused = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(
+            matches!(
+                refused,
+                Some(RealWireError::FileListEntryTooLarge { limit: 1024, .. })
+            ),
+            "chunk {chunk}: {refused:?}"
+        );
+        assert_eq!(decoder.entries_decoded(), 0, "chunk {chunk}");
+    }
+
+    let mut enc = FileListCodecState::new();
+    let mut several = Vec::new();
+    for name in ["a", "b", "c"] {
+        let entry = FileListEntry {
+            path: name.repeat(400).into_bytes(),
+            ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+        };
+        several.extend_from_slice(&encode_file_list_entry(&entry, &opts, &mut enc));
+    }
+    assert!(several.len() > 1024);
+    let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), usize::MAX)
+        .with_max_entry_bytes(1024);
+    decoder.feed(&several);
+    for _ in 0..3 {
+        assert!(matches!(
+            decoder.next_outcome(),
+            Ok(Some(FileListDecodeOutcome::Entry(_)))
+        ));
+    }
 }
 
 /// Without `-l` the peer expects no target: sending one would be read as

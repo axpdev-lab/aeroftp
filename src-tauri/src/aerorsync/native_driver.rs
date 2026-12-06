@@ -2620,6 +2620,15 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 match decode_file_list_entry(&flist_buf, &opts, &mut flist_state) {
                     Ok((FileListDecodeOutcome::Entry(entry), consumed)) => {
                         flist_buf.drain(..consumed);
+                        // One file was asked for, and everything after the
+                        // list (metadata, symlink target, commit) reads the
+                        // first entry: a second one is refused before any of
+                        // it, not left for `.first()` to ignore.
+                        if entry_seen {
+                            return Err(AerorsyncError::invalid_frame(
+                                "a single-file download received more than one file-list entry",
+                            ));
+                        }
                         // Same principle as the non-UTF-8 refusal below:
                         // refuse before any commit, with the error the codec
                         // itself used to raise on this shape, so the verdict
@@ -8045,6 +8054,74 @@ mod tests {
             classify_fallback(&err, d.committed()),
             FallbackVerdict::HardError
         );
+    }
+
+    /// CodeRabbit CLI on #1645: the codec keeps its state across entries, so
+    /// a second entry can borrow the first one's name prefix and pass every
+    /// check; a single-file download then read `.first()` and could install
+    /// the first entry's link at the destination. A second entry is now
+    /// refused before any data phase, with a regular file or a symlink
+    /// first.
+    #[tokio::test]
+    async fn driver_download_refuses_a_second_file_list_entry() {
+        use crate::aerorsync::fallback_policy::{classify_fallback, FallbackVerdict};
+        const XMIT_SAME_NAME: u32 = 1 << 5;
+        let opts = FileListDecodeOptions {
+            protocol: 31,
+            xfer_flags_as_varint: true,
+            always_checksum: true,
+            csum_len: 16,
+            preserve_uid: true,
+            preserve_gid: true,
+            preserve_acls: false,
+            preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+        };
+        let symlink = FileListEntry {
+            mode: 0o120_777,
+            checksum: Vec::new(),
+            symlink_target: Some(b"../../elsewhere".to_vec()),
+            ..sample_file_list_entry("target.bin")
+        };
+        for first in [sample_file_list_entry("target.bin"), symlink] {
+            let second = FileListEntry {
+                flags: sample_file_list_entry("x").flags | XMIT_SAME_NAME,
+                ..sample_file_list_entry("target.bin2")
+            };
+            let mut state = FileListCodecState::new();
+            let mut list = encode_file_list_entry(&first, &opts, &mut state);
+            list.extend_from_slice(&encode_file_list_entry(&second, &opts, &mut state));
+            let mut inbound = canonical_server_preamble_bytes();
+            inbound.extend_from_slice(&mux_frame(MuxTag::Data, &list));
+            inbound.extend_from_slice(&mux_frame(
+                MuxTag::Data,
+                &encode_file_list_terminator(&opts, 0),
+            ));
+            let mut d = make_driver(mock_transport_with_raw_inbound(inbound));
+            let mut sink = CollectingSink::default();
+            let err = d
+                .drive_download(
+                    RemoteCommandSpec::capture_download("/remote/target.bin"),
+                    &[],
+                    &MockSigAdapter::default(),
+                    &mut sink,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame, "{err:?}");
+            assert!(
+                err.detail.contains("more than one file-list entry"),
+                "{err:?}"
+            );
+            assert_eq!(d.file_list().len(), 1);
+            assert!(!d.committed());
+            assert_eq!(
+                classify_fallback(&err, d.committed()),
+                FallbackVerdict::HardError
+            );
+        }
     }
 
     /// CLAUDE-AV-B3-18: exact regression for the live xxh64 hang. The
