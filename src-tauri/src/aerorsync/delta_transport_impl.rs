@@ -125,8 +125,8 @@ pub struct AerorsyncDeltaTransport {
 
 /// What a classic download owes the file it writes after a native download
 /// gave up before commit (Codex L2 3528, 3532, 3536): the transport's
-/// metadata policy and, when a native session ran for the file, the
-/// transport that ran it.
+/// metadata policy and, when a fresh native session may be tried for the
+/// file, the transport to run it.
 ///
 /// The native download lands the remote `user.*` extended attributes and
 /// POSIX access ACL on its temporary file before the rename. A classic SFTP
@@ -141,19 +141,25 @@ pub struct AerorsyncDeltaTransport {
 /// download of the remote file onto the file the classic download staged,
 /// with that file as the basis. The bytes cost only their block signatures
 /// on the wire, and the content, the xattrs and the ACL all come from that
-/// one session: the sender reads the metadata and the data of the file in
-/// the same session, its whole-file checksum verifies the bytes, and the
-/// native commit sets the metadata on its temporary before the rename, as
-/// rsync keeps them. When no session can bind them, the metadata is lost:
-/// a warning, or under `fail_on_metadata_loss` a refusal.
+/// one session, whose whole-file checksum verifies the bytes; the native
+/// commit sets the metadata on its temporary before the rename, as rsync
+/// keeps them. One session is not a snapshot: stock rsync reads the
+/// metadata into the file list and opens the data afterwards, so a remote
+/// file replaced between the two reads can pair the old metadata with the
+/// new bytes, and nothing on the wire lets the receiver tell. This narrows
+/// the window to one session; it does not close it. When no session can
+/// bind them, the metadata is lost: a warning, or under
+/// `fail_on_metadata_loss` a refusal.
 #[derive(Clone)]
 pub struct FallbackMetadata {
     preserve_xattrs: bool,
     preserve_acls: bool,
     fail_on_metadata_loss: bool,
-    /// The transport whose native session ran for the file; `None` when
-    /// none ran (a failed probe, a batch that could not open), so nothing
-    /// can bind the metadata.
+    /// The transport a fresh native session can bind the metadata with:
+    /// the one whose session ran for the file, or the one a caller keeps
+    /// off the delta path on purpose. `None` when the delta path could not
+    /// start (a failed probe, a batch that could not open), so nothing can
+    /// bind the metadata.
     binder: Option<AerorsyncDeltaTransport>,
 }
 
@@ -192,8 +198,9 @@ impl FallbackMetadata {
         })
     }
 
-    /// Whether a native session ran for the file, so [`Self::bind`] can
-    /// run a fresh one.
+    /// Whether [`Self::bind`] may attempt a fresh native session for the
+    /// file. It says nothing about whether that session will connect: a
+    /// record whose first session was refused can still try one.
     pub fn can_bind(&self) -> bool {
         self.binder.is_some()
     }

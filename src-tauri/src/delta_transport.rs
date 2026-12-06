@@ -60,8 +60,10 @@ pub type DeltaProgressSink = Box<dyn FnMut(u64, u64) + Send>;
 /// ([`DeltaTransport::download_metadata_policy`]). The caller stages the
 /// classic download privately, binds the metadata to the staged file
 /// ([`Self::bind`]), and only then publishes it over the target
-/// (`delta_sync_rsync::ClassicFallbackStage`), so the result does not depend
-/// on which path finished the transfer and a refusal keeps the old target.
+/// (`delta_sync_rsync::ClassicFallbackStage`), so a refusal keeps the old
+/// target. When the metadata cannot be bound and the policy accepts the
+/// loss, the staged file is published without it, with a warning: only
+/// then does the result differ from what the native path would have left.
 ///
 /// No metadata value the failed session read is applied: a change to an ACL
 /// or an xattr leaves the size, the mtime and the bytes of the remote file
