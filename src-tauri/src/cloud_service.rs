@@ -912,6 +912,10 @@ impl CloudService {
                     &removed_paths,
                 )?;
                 crate::sync::save_sync_index_with_intents(&index, &tokens)?;
+                // Record the retirement immediately so even if establishing the
+                // active recovery fence below fails, error writeback strips the
+                // already-retired keys instead of failing stale-publication.
+                self.record_dropped_baseline(row);
             }
         }
         // Durable active recovery fence (active=1) that stays in place until

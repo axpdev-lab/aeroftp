@@ -17437,7 +17437,9 @@ async fn wait_for_draining_worker(epoch: u64) -> bool {
 /// replaced while draining (7AWzXp).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuitRefusal {
-    CycleInProgress,
+    CycleInProgress {
+        recover_epoch: Option<u64>,
+    },
     WorkerDraining {
         stop_epoch: u64,
         should_recover: bool,
@@ -17451,7 +17453,7 @@ enum QuitRefusal {
 impl QuitRefusal {
     fn message(self) -> String {
         match self {
-            QuitRefusal::CycleInProgress | QuitRefusal::WorkerDraining { .. } => {
+            QuitRefusal::CycleInProgress { .. } | QuitRefusal::WorkerDraining { .. } => {
                 "cloud_sync_in_progress".to_string()
             }
             QuitRefusal::PageLost { .. } => "quit_page_lost".to_string(),
@@ -17482,18 +17484,42 @@ static PREPARED_QUIT: std::sync::LazyLock<tokio::sync::Mutex<Option<PreparedQuit
 
 async fn prepare_quit_state(timeout: std::time::Duration) -> Result<(), QuitRefusal> {
     let page_gen = MAIN_PAGE_GENERATION.load(Ordering::SeqCst);
-    {
+    // If an older page generation left a stale PREPARED_QUIT behind before its
+    // page-loss cleanup acquired the lock, drop its CloudSyncGuard so we can
+    // re-prepare cleanly, while preserving its `(stopped_worker, stop_epoch)`
+    // recovery ownership so a later cancel never leaves AeroCloud permanently
+    // stopped (7AWzXp).
+    let inherited_stop_epoch = {
         let mut slot = PREPARED_QUIT.lock().await;
         if let Some(existing) = slot.as_ref() {
             if existing.page_gen == page_gen {
                 return Ok(());
             }
-            // Stale preparation from an older page generation: drop it so we
-            // prepare cleanly for the current page.
-            slot.take();
+            let stale = slot.take().unwrap();
+            stale.stopped_worker.then_some(stale.stop_epoch)
+        } else {
+            None
+        }
+    };
+    let mut state = match prepare_quit_for_cloud_sync(timeout).await {
+        Ok(state) => state,
+        Err(QuitRefusal::CycleInProgress { .. }) => {
+            return Err(QuitRefusal::CycleInProgress {
+                recover_epoch: inherited_stop_epoch,
+            });
+        }
+        Err(other) => return Err(other),
+    };
+    if !state.stopped_worker {
+        if let Some(old_epoch) = inherited_stop_epoch {
+            if BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) == old_epoch
+                && !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
+            {
+                state.stopped_worker = true;
+                state.stop_epoch = old_epoch;
+            }
         }
     }
-    let mut state = prepare_quit_for_cloud_sync(timeout).await?;
     state.page_gen = page_gen;
     let mut slot = PREPARED_QUIT.lock().await;
     if MAIN_PAGE_GENERATION.load(Ordering::SeqCst) != page_gen {
@@ -17601,6 +17627,9 @@ async fn prepare_quit_app(app: tauri::AppHandle) -> Result<(), String> {
                 QuitRefusal::PageLost {
                     stopped_worker: true,
                     stop_epoch,
+                }
+                | QuitRefusal::CycleInProgress {
+                    recover_epoch: Some(stop_epoch),
                 } => {
                     tokio::spawn(async move {
                         let _ = restart_if_epoch_unchanged(true, stop_epoch, |epoch| async move {
@@ -24783,7 +24812,9 @@ async fn ensure_no_unfinished_background_sync_worker() -> Result<(), String> {
 async fn prepare_quit_for_cloud_sync(
     timeout: std::time::Duration,
 ) -> Result<PreparedQuitState, QuitRefusal> {
-    let sync_guard = CloudSyncGuard::acquire().ok_or(QuitRefusal::CycleInProgress)?;
+    let sync_guard = CloudSyncGuard::acquire().ok_or(QuitRefusal::CycleInProgress {
+        recover_epoch: None,
+    })?;
     let (need_wait, stopped_worker, stop_epoch) = {
         let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
         let has_worker = guard.is_busy();
@@ -25930,6 +25961,55 @@ mod background_sync_quit_guard_tests {
             CloudSyncGuard::acquire().is_some(),
             "CloudSyncGuard must NOT stay leaked after rejected late publication"
         );
+    }
+
+    /// CodeRabbit #1685 (7AWzXp, reload -> immediate re-prepare -> cancel):
+    /// if the new page generation calls `prepare_quit_state` before the old
+    /// page's async cleanup runs, replacing the stale `PREPARED_QUIT` must
+    /// inherit its `(stopped_worker, stop_epoch)` recovery tuple so a
+    /// subsequent cancel still restarts AeroCloud instead of leaving it stopped.
+    #[tokio::test]
+    async fn reload_then_immediate_reprepare_and_cancel_still_restarts_sync() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Page generation G prepares quit and stops the idle worker.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker);
+
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("page G prepares quit");
+
+        // Page reloads to G+1 and immediately calls prepare_quit_state BEFORE
+        // cancel_prepared_quit_for_page_loss runs.
+        MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst);
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("page G+1 re-prepares quit cleanly");
+
+        // Page G+1 cancels quit (e.g. unsaved edit or active transfer): must
+        // inherit page G's stop ownership and restart AeroCloud.
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = restarts.clone();
+        let did_restart = cancel_prepared_quit_state(move |epoch| async move {
+            restarts_c.fetch_add(1, Ordering::SeqCst);
+            admit_background_sync_worker_for_epoch(Some(epoch), || tokio::spawn(async move {}))
+                .await
+                .map(|_| ())
+        })
+        .await;
+        assert!(
+            did_restart && restarts.load(Ordering::SeqCst) == 1,
+            "cancel after reload + immediate re-prepare must still restart AeroCloud"
+        );
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
     }
 
     /// CodeRabbit #1685 (7AWzXr): watcher edits queued in `ChangeBacklog`

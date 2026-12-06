@@ -1192,13 +1192,18 @@ pub async fn open_in_explorer(id: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to open file manager: {}", e))
 }
 
-/// Stop every active mount (used on app quit). Returns `Err(failures)` if any
-/// mount fails teardown so quit can stay retryable without restarting mounts
-/// that already stopped (outside-diff mount_manager.rs:958).
+/// Stop every active mount (used on app quit). Collects the union of `ACTIVE`
+/// and `STOPPING` (under `ACTIVE` then `STOPPING`, matching `stop_mount_outcome`
+/// lock order) so mounts already mid-teardown are also reported as failures and
+/// keep quit retryable without restarting mounts that already stopped
+/// (outside-diff mount_manager.rs:958).
 pub async fn stop_all() -> Result<(), Vec<String>> {
     let ids: Vec<String> = {
         let active = ACTIVE.lock().await;
-        active.keys().cloned().collect()
+        let stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+        let mut seen: std::collections::HashSet<String> = active.keys().cloned().collect();
+        seen.extend(stopping.iter().cloned());
+        seen.into_iter().collect()
     };
     let mut failures = Vec::new();
     for id in ids {
@@ -1484,6 +1489,10 @@ fn uninstall_autostart_platform(_id: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Serialize tests that touch global `ACTIVE`, `STOPPING`, or `stop_all()`
+    /// so parallel `cargo test` runs never interfere with each other's mounts.
+    static TEST_ACTIVE_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
+
     #[test]
     fn packaged_autostart_uses_the_windowsapps_alias() {
         let cli = std::path::Path::new(
@@ -1632,6 +1641,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_ownership_blocks_concurrent_stop_and_clears_on_success() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
         let id = "t-stop-ownership";
         let child = tokio::process::Command::new("sleep")
             .arg("30")
@@ -1685,6 +1695,7 @@ mod tests {
     /// Windows, where `validate_mountpoint` requires a drive letter.
     #[tokio::test]
     async fn stop_and_delete_removes_config_when_mount_not_running() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sidecar = dir.path().join("mounts.json");
         let cfg = test_mount("t-del", dir.path());
@@ -1713,6 +1724,7 @@ mod tests {
     /// configuration and stays retryable.
     #[tokio::test]
     async fn failed_teardown_keeps_config_even_when_error_text_contains_not_running() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sidecar = dir.path().join("mounts.json");
         // An id that would fool a substring match on "is not running".
@@ -1762,6 +1774,7 @@ mod tests {
     /// disk so a later retry can stop and delete it cleanly.
     #[tokio::test]
     async fn stop_and_delete_during_pending_stop_keeps_config() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let sidecar = dir.path().join("mounts.json");
         let id = "t-pending-stop";
@@ -2533,6 +2546,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_and_delete_rechecks_vault_after_teardown() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::sync::Arc;
 
@@ -2662,6 +2676,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn publish_active_mount_refuses_duplicate_when_active_or_stopping() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
         let id = "t-publish-dup-check";
         let spawn_sleeper = || {
             let mut cmd = tokio::process::Command::new("sleep");
@@ -2741,6 +2756,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_all_propagates_failure_keeps_stopped_mounts_stopped_and_stays_retryable() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
         let id_fail = "t-stop-all-fail";
         let id_ok = "t-stop-all-ok";
         let spawn_sleeper = || {
@@ -2801,6 +2817,71 @@ mod tests {
         // Retry stop_all: now stops the remaining mount cleanly.
         stop_all().await.expect("retry stop_all should succeed");
         assert!(!ACTIVE.lock().await.contains_key(id_fail));
+    }
+
+    /// CodeRabbit #1685 (outside-diff mount_manager.rs:958): a mount already
+    /// mid-teardown (moved out of `ACTIVE` and owned by `STOPPING`) must cause
+    /// `stop_all()` to fail with `already stopping` instead of returning `Ok(())`
+    /// and letting `exit_app` terminate mid-teardown.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_all_refuses_exit_while_mount_is_already_stopping() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        let id = "t-stop-all-in-stopping";
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30").kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap_or(0);
+        publish_active_mount(
+            id,
+            "InFlightStop",
+            ActiveMount {
+                child,
+                pid,
+                started_at: String::new(),
+                mountpoint: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let resume = std::sync::Arc::new(tokio::sync::Notify::new());
+        TEST_STOP_PAUSE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id.to_string(),
+                TestStopPause {
+                    entered: entered.clone(),
+                    resume: resume.clone(),
+                    force_teardown_failure: false,
+                },
+            );
+
+        let inflight = tokio::spawn(async move { stop_mount(id).await });
+        entered.notified().await;
+        assert!(!ACTIVE.lock().await.contains_key(id));
+        assert!(STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(id));
+
+        let errs = stop_all()
+            .await
+            .expect_err("stop_all must refuse while a mount is already in STOPPING");
+        assert!(
+            errs.iter()
+                .any(|e| e.contains(id) && e.contains("already stopping")),
+            "expected AlreadyStopping error for {id}, got: {errs:?}"
+        );
+
+        // Once the in-flight stop finishes, retrying stop_all succeeds.
+        resume.notify_one();
+        inflight.await.unwrap().expect("in-flight stop completes");
+        stop_all()
+            .await
+            .expect("retry stop_all after teardown completes must succeed");
     }
 
     #[cfg(windows)]
