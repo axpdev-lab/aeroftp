@@ -238,7 +238,19 @@ export const PINNED_FALLBACK_ATTRIBUTIONS: Record<string, FallbackAttribution> =
     author: 'Pierre-Étienne Meunier <pe@pijul.org>, Eugeny Pankov <e@ajenti.org>',
     source: 'https://github.com/warp-tech/russh/blob/main/Cargo.toml (Cargo.toml authors in parent russh crate; no copyright notice in repo)',
   },
+  'ml-dsa@0.1.2': {
+    author: 'RustCrypto Developers',
+    source: 'https://github.com/RustCrypto/signatures/tree/master/ml-dsa (README titles the crate RustCrypto ML-DSA; the published manifest has no authors field and no copyright notice)',
+  },
+  'russh-util@0.66.0': {
+    author: 'Pierre-Étienne Meunier <pe@pijul.org>, Eugeny Pankov <e@ajenti.org>',
+    source: 'https://github.com/warp-tech/russh/blob/main/Cargo.toml (Cargo.toml authors in parent russh crate; no copyright notice in repo)',
+  },
   'rustls-platform-verifier-android@0.1.1': {
+    author: 'The Rustls Project Developers',
+    source: 'https://github.com/rustls/rustls-platform-verifier (parent repository README and rustls organization project contributors; no copyright notice in repo)',
+  },
+  'rustls-platform-verifier-android@0.2.0': {
     author: 'The Rustls Project Developers',
     source: 'https://github.com/rustls/rustls-platform-verifier (parent repository README and rustls organization project contributors; no copyright notice in repo)',
   },

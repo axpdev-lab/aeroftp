@@ -116,6 +116,16 @@ updates:
       # which depends on num-bigint-dig 0.8. Unblock when rsa 0.10 stable.
       - dependency-name: "num-bigint-dig"
         versions: [">=0.9.0"]
+      # rsa 0.9.10 is the last 0.9 release. openidconnect 4.1.0 requires
+      # ^0.9.2, pgp 0.21.1 requires ^0.9.10, and vendor/proton-rpgp requires
+      # 0.9.10. None of those admit rsa 0.10, already present through russh.
+      # The security-update job has no patched 0.9 to move to, so it fails
+      # on every run. This 0.9 copy signs and verifies (Proton PGP, OIDC).
+      # It does not decrypt RSA. Same wait as num-bigint-dig above.
+      # dependency-name with no versions filter, because update-types does
+      # not apply to security updates. Remove when the three parents accept
+      # rsa 0.10. This also holds Dependabot bumps of the russh 0.10 copy.
+      - dependency-name: "rsa"
       # aes 0.9 is a breaking RustCrypto block-cipher bump. Direct
       # `aes-gcm-siv` 0.11, `aes-kw` 0.2, `aes-siv` 0.7 and
       # `chacha20poly1305` 0.10 (AeroVault v3 / aerocrypt) still depend

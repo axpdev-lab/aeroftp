@@ -242,7 +242,11 @@ mime_guess = "2"
 
 # SFTP Support (Sprint 3 - v1.3.0)
 # SFTP channel writes: see sftp-upload-0byte-bug.md in memory
-russh = { version = "0.65.1", features = ["ring"] }
+# 0.66 keeps default features (aws-lc-rs plus the algorithm set). `ring` stays
+# enabled beside them, as on 0.65. cipher-3des, key-dsa and kex-sntrup stay
+# off: they were already opt-in on 0.65 (`des` / `dsa` were not in our
+# feature list, and sntrup was not in the default kex order).
+russh = { version = "0.66.1", features = ["ring"] }
 russh-sftp = "2.1"
 ssh2 = { version = "0.9.5", features = ["vendored-openssl", "openssl-on-win32"] }
 
@@ -521,6 +525,18 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 # on a peer-controlled frame length), on the Windows agent path. The handler
 # API change of 0.65.0 touches only publickey auth on a server, which
 # `aeroftp-cli serve sftp` does not implement.
+#
+# 0.66.0 (locked at 0.66.1, which only adds `start_session`) closes
+# GHSA-x27v-4rm5-89m6 (OpenSSH cert type was not checked: a host cert could
+# authenticate a user, and a user cert could pass as a server host key) and
+# GHSA-x28r-6p66-v6mv (the agent server treated an empty-passphrase LOCK as
+# success). AeroFTP does not call `authenticate_openssh_cert` and does not
+# run the russh agent server. `Names.cipher` is now `client_cipher` /
+# `server_cipher`; this crate never reads `Names`. `Preferred.cipher` is
+# unchanged. Default features no longer turn on 3DES, DSA or sntrup; this
+# manifest does not opt in. The default host-key list gains ML-DSA, which
+# the shared client policy advertises because it starts from
+# `Preferred::default()` and only rewrites `kex`.
 #
 # There is no backport on the 0.62 line, and that is arithmetic rather than a
 # reading of a changelog: 0.62.7 was published 2026-08-17, four days BEFORE
