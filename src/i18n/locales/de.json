@@ -400,6 +400,16 @@
                 "copyKept": "Der Startordner {path} hat im Modus {mode} keine Entsprechung und wurde unverändert beibehalten."
             }
         },
+        "connectUrl": {
+            "title": "Mit URL verbinden",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Anmeldeschemata öffnen das passende gespeicherte Profil",
+            "password": "Passwort (optional, im Tresor gespeichert)",
+            "inlinePasswordWarning": "Diese URL enthält ein Passwort im Klartext. Verwenden Sie das Passwortfeld oder ein gespeichertes Profil, damit das Passwort nicht in der URL steht.",
+            "saveToServers": "In „Meine Server“ speichern",
+            "profileName": "Profilname",
+            "saveSignInHint": "Anmeldeschemata öffnen ein vorhandenes gespeichertes Profil"
+        },
         "browser": {
             "remote": "Remote",
             "local": "Lokal",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "{name} importieren",
             "exportAccountUnbound": "Die Profilliste ist mit keinem Konto verknüpft; es wurde nichts exportiert.",
             "exportAccountChanged": "Das aktive Konto hat sich geändert; es wurde nichts exportiert.",
-            "exportAccountChangedDuringSave": "Das aktive Konto hat sich geändert, während das Speicherdialogfenster geöffnet war; es wurde nichts exportiert."
+            "exportAccountChangedDuringSave": "Das aktive Konto hat sich geändert, während das Speicherdialogfenster geöffnet war; es wurde nichts exportiert.",
+            "autostartStoreDesc": "In der Microsoft Store-Version wird der Start vom Paket verwaltet (StartupTask).",
+            "autostartStoreDisabledByUser": "Der Start ist für AeroFTP in Windows deaktiviert. Aktivieren Sie ihn in Task-Manager > Start-Apps und öffnen Sie dann die Einstellungen erneut.",
+            "autostartStoreDisabledByPolicy": "Der Start wird durch eine Geräterichtlinie blockiert (Gruppenrichtlinie). Wenden Sie sich an Ihren Administrator.",
+            "fileAssociationIntegrationStore": "Dateitypen werden vom Microsoft Store-Paket registriert; ändern Sie die Standardeinstellungen unter Einstellungen > Apps > Standard-Apps."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "Vorhanden (~/.ssh/known_hosts)",
                 "snapPackage": "Snap-Paket",
                 "tauriRuntime": "Tauri-Laufzeitumgebung",
-                "browser": "Browser"
+                "browser": "Browser",
+                "installFormat": "Installation",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Alle Stufen",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Mit URL verbinden...",
             "file": "Datei",
             "edit": "Bearbeiten",
             "view": "Ansicht",

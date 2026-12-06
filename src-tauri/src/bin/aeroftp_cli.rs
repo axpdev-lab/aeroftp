@@ -7080,6 +7080,22 @@ fn record_update_check_at(
     }
 }
 
+/// The update notice wording depends on the install source: a Store (MSIX)
+/// build is updated from the Microsoft Store, every other build from GitHub.
+/// Pure so the choice is unit-testable off Windows; the caller passes the live
+/// `is_packaged()` answer.
+fn update_notice_message(packaged: bool, current: &str, latest: &str) -> String {
+    if packaged {
+        format!(
+            "Update available: v{current} -> v{latest} (GitHub release; check the Microsoft Store for the packaged update)"
+        )
+    } else {
+        format!(
+            "Update available: v{current} -> v{latest} (download the latest release from GitHub)"
+        )
+    }
+}
+
 async fn maybe_check_for_updates(cli: &Cli) {
     if cli.quiet {
         return;
@@ -7103,9 +7119,12 @@ async fn maybe_check_for_updates(cli: &Cli) {
     let fetched = fetch_latest_release_version().await;
     if let Some(latest_version) = record_update_check_at(&path, loaded, now, fetched) {
         eprintln!(
-            "Update available: v{} -> v{} (download the latest release from GitHub)",
-            env!("CARGO_PKG_VERSION"),
-            latest_version
+            "{}",
+            update_notice_message(
+                ftp_client_gui_lib::windows_packaging::is_packaged(),
+                env!("CARGO_PKG_VERSION"),
+                &latest_version
+            )
         );
     }
 }
@@ -7712,20 +7731,23 @@ fn render_pending_warnings(format: OutputFormat) {
     }
 }
 
+/// The exact JSON error payload `print_error` writes to stderr in --json mode.
+/// Pure so tests can assert the wire contract without capturing stderr.
+fn cli_error_json(msg: &str, code: i32) -> String {
+    serde_json::to_string(&CliError {
+        status: "error",
+        error: msg.to_string(),
+        code,
+    })
+    .unwrap()
+}
+
 fn print_error(format: OutputFormat, msg: &str, code: i32) {
     match format {
         OutputFormat::Text => eprintln!("Error: {}", sanitize_filename(msg)),
         OutputFormat::Json => {
             // JSON errors go to stderr so stdout remains clean for piping
-            eprintln!(
-                "{}",
-                serde_json::to_string(&CliError {
-                    status: "error",
-                    error: msg.to_string(),
-                    code,
-                })
-                .unwrap()
-            );
+            eprintln!("{}", cli_error_json(msg, code));
         }
     }
 }
@@ -48414,7 +48436,47 @@ fn path_dir_is_in_env(target: &Path) -> bool {
     std::env::split_paths(&raw_path).any(|entry| entry == target)
 }
 
+/// R19: in the Microsoft Store (MSIX) build the CLI aliases are declared in
+/// the package manifest, so `alias-toggle` has nothing to install. The shim
+/// path is unusable there: a file written outside the package would break on
+/// the first Store update (the WindowsApps install folder is versioned) and
+/// would be invisible to shells outside the package (AppData virtualization).
+/// Returns the refusal message when packaged, `None` to keep the opt-in toggle
+/// on MSI / NSIS / portable installs.
+fn alias_toggle_packaged_refusal(packaged: bool, name: &str) -> Option<String> {
+    if packaged {
+        Some(format!(
+            "alias-toggle is not supported in the Microsoft Store (MSIX) build; the package already provides the 'aeroftp-cli' and 'aftp' aliases. To define your own short name, add a PowerShell profile function, e.g. `function aero {{ aeroftp-cli @args }}`. No shim was created or changed for '{name}'."
+        ))
+    } else {
+        None
+    }
+}
+
 fn cmd_alias_toggle(name: &str, bin_dir: Option<&Path>, format: OutputFormat) -> i32 {
+    alias_toggle_impl(
+        name,
+        bin_dir,
+        format,
+        ftp_client_gui_lib::windows_packaging::is_packaged(),
+    )
+}
+
+/// `cmd_alias_toggle` with the packaged answer injected, so the Store refusal
+/// is testable off Windows.
+fn alias_toggle_impl(
+    name: &str,
+    bin_dir: Option<&Path>,
+    format: OutputFormat,
+    packaged: bool,
+) -> i32 {
+    // Store build (R19): refuse before any shim access or write, even with an
+    // explicit --bin-dir, and before the name check so no path is resolved.
+    if let Some(msg) = alias_toggle_packaged_refusal(packaged, name) {
+        print_error(format, &msg, 7);
+        return 7;
+    }
+
     if !is_valid_opt_in_alias_name(name) {
         print_error(
             format,
@@ -85196,6 +85258,65 @@ mod isolated_cli;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn update_notice_points_store_builds_at_the_store() {
+        assert_eq!(
+            super::update_notice_message(true, "4.2.8", "4.3.0"),
+            "Update available: v4.2.8 -> v4.3.0 (GitHub release; check the Microsoft Store for the packaged update)"
+        );
+        assert_eq!(
+            super::update_notice_message(false, "4.2.8", "4.3.0"),
+            "Update available: v4.2.8 -> v4.3.0 (download the latest release from GitHub)"
+        );
+    }
+
+    #[test]
+    fn alias_toggle_refuses_in_the_store_build_and_keeps_opt_in_elsewhere() {
+        // MSI / NSIS / portable installs keep the opt-in `aero` toggle.
+        assert_eq!(super::alias_toggle_packaged_refusal(false, "aero"), None);
+        // Packaged build: a refusal that names the manifest aliases, the Store
+        // build, and the requested alias, and never promises a shim file.
+        let msg = super::alias_toggle_packaged_refusal(true, "aero").expect("packaged refusal");
+        assert!(msg.contains("not supported"));
+        assert!(msg.contains("Microsoft Store (MSIX)"));
+        assert!(msg.contains("'aeroftp-cli'"));
+        assert!(msg.contains("'aftp'"));
+        // the self-made route is offered in the same message (and so in JSON)
+        assert!(msg.contains("function aero { aeroftp-cli @args }"));
+        assert!(msg.contains("'aero'"));
+        assert!(!msg.contains(".cmd"));
+    }
+
+    #[test]
+    fn alias_toggle_packaged_refusal_exits_7_and_writes_nothing() {
+        // R19: in the Store build the refusal happens before any filesystem
+        // access, for both output formats and even with an explicit --bin-dir.
+        let dir = std::env::temp_dir().join(format!(
+            "aeroftp-alias-toggle-packaged-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for format in [super::OutputFormat::Text, super::OutputFormat::Json] {
+            let rc = super::alias_toggle_impl("aero", Some(dir.as_path()), format, true);
+            assert_eq!(rc, 7);
+        }
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_toggle_packaged_refusal_json_payload_is_the_error_contract() {
+        // R19: in --json mode the refusal reaches stderr as the standard CLI
+        // error object; prove the exact payload, not just the exit code.
+        let msg = super::alias_toggle_packaged_refusal(true, "aero").expect("packaged refusal");
+        let payload = super::cli_error_json(&msg, 7);
+        let v: serde_json::Value = serde_json::from_str(&payload).expect("valid JSON");
+        assert_eq!(v["status"], "error");
+        assert_eq!(v["code"], 7);
+        assert_eq!(v["error"], msg);
+    }
+
     /// A relocation whose discard of the source's Proton session failed after
     /// the Move committed ends as that Move, with the error as a warning; any
     /// other error stays an error.

@@ -48,7 +48,9 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = if ($RepoRoot) { (Resolve-Path $RepoRoot).Path } else { Split-Path $PSScriptRoot -Parent }
 $identityName = 'AxpdevLab.AeroFTP'
 $publisher = 'CN=101E0981-0CA4-49D3-9879-EA38A732E602'
-$minVersion = '10.0.17763.0'
+# 1903: the first build that honors desktop6:FileSystemWriteVirtualization,
+# without which user data would live in the package and die on uninstall.
+$minVersion = '10.0.18362.0'
 
 # Unique per-run temp dir, valid both inside Actions (RUNNER_TEMP) and on a
 # plain Windows station (GetTempPath). Cleaned in finally, together with the

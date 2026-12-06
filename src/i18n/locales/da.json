@@ -400,6 +400,16 @@
                 "copyKept": "Startmappen {path} har ingen tilsvarende i {mode}-tilstand og er bevaret, som den er."
             }
         },
+        "connectUrl": {
+            "title": "Forbind til URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Login-skemaer åbner den matchende gemte profil",
+            "password": "Adgangskode (valgfri, gemmes i boksen)",
+            "inlinePasswordWarning": "Denne URL indeholder en adgangskode i klartekst. Brug adgangskodefeltet eller en gemt profil, så hemmeligheden ikke kommer i URL'en.",
+            "saveToServers": "Gem i Mine servere",
+            "profileName": "Profilnavn",
+            "saveSignInHint": "Login-skemaer åbner en eksisterende gemt profil"
+        },
         "browser": {
             "remote": "Ekstern",
             "local": "Lokal",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "Importér {name}",
             "exportAccountUnbound": "Profillisten er ikke knyttet til en konto; intet blev eksporteret.",
             "exportAccountChanged": "Den aktive konto ændrede sig; intet blev eksporteret.",
-            "exportAccountChangedDuringSave": "Den aktive konto ændrede sig, mens gem-dialogen var åben; intet blev eksporteret."
+            "exportAccountChangedDuringSave": "Den aktive konto ændrede sig, mens gem-dialogen var åben; intet blev eksporteret.",
+            "autostartStoreDesc": "I Microsoft Store-versionen håndteres opstart af pakken (StartupTask).",
+            "autostartStoreDisabledByUser": "Opstart er slået fra for AeroFTP i Windows. Aktivér det i Opgavehåndtering > Startapps, og åbn derefter Indstillinger igen.",
+            "autostartStoreDisabledByPolicy": "Opstart er blokeret af en enhedspolitik (gruppepolitik). Kontakt administratoren.",
+            "fileAssociationIntegrationStore": "Filtyper registreres af Microsoft Store-pakken; skift standarder i Indstillinger > Apps > Standardapps."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "Findes (~/.ssh/known_hosts)",
                 "snapPackage": "Snap-pakke",
                 "tauriRuntime": "Tauri-runtime",
-                "browser": "Browser"
+                "browser": "Browser",
+                "installFormat": "Installation",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Alle niveauer",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Forbind til URL...",
             "file": "Fil",
             "edit": "Redigér",
             "view": "Visning",

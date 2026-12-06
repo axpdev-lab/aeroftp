@@ -400,6 +400,16 @@
                 "copyKept": "Սկզբնական {path} թղթապանակը {mode} ռեժիմում համարժեք չունի և պահպանվել է անփոփոխ։"
             }
         },
+        "connectUrl": {
+            "title": "Կապվել URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Մուտքի սխեմաները բացում են համապատասխան պահված պրոֆիլը",
+            "password": "Գաղտնաբառ (ոչ պարտադիր, պահվում է պահոցում)",
+            "inlinePasswordWarning": "Այս URL-ը պարունակում է գաղտնաբառ։ Նախընտրեք Գաղտնաբառ դաշտը կամ պահված պրոֆիլը, որպեսզի գաղտնիքը չհայտնվի URL-ում։",
+            "saveToServers": "Պահել Իմ սերվերներում",
+            "profileName": "Պրոֆիլի անուն",
+            "saveSignInHint": "Մուտքի սխեմաները բացում են առկա պահված պրոֆիլը"
+        },
         "browser": {
             "remote": "Հեռավոր",
             "local": "Տեղական",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "Ներմուծել {name}",
             "exportAccountUnbound": "Պրոֆիլների ցանկը կապված չի հաշվի հետ; ոչինչ չի արտահանվեց։",
             "exportAccountChanged": "Ակտիվ Հաշիվը փոխվել է; ոչինչ չի արտահանվեց։",
-            "exportAccountChangedDuringSave": "Ակտիվ Հաշիվը փոխվել է, այս երկխոսության պահպանման բացվելուց հետո; ոչինչ չի արտահանվեց։"
+            "exportAccountChangedDuringSave": "Ակտիվ Հաշիվը փոխվել է, այս երկխոսության պահպանման բացվելուց հետո; ոչինչ չի արտահանվեց։",
+            "autostartStoreDesc": "Microsoft Store-ի տարբերակում ինքնագործարկումը կառավարվում է փաթեթի կողմից (StartupTask)։",
+            "autostartStoreDisabledByUser": "AeroFTP-ի ինքնագործարկումն անջատված է Windows-ում։ Միացրեք այն խնդիրների կառավարիչը > Գործարկման հավելվածներ բաժնում, ապա կրկին բացեք Կարգավորումները։",
+            "autostartStoreDisabledByPolicy": "Ինքնագործարկումն արգելափակված է սարքի քաղաքականությամբ (խմբային քաղաքականություն)։ Դիմեք ձեր ադմինիստրատորին։",
+            "fileAssociationIntegrationStore": "Ֆայլերի տեսակները գրանցում է Microsoft Store-ի փաթեթը։ Լռելյայն հավելվածները փոխեք ms-settings:defaultapps (բացեք «Բացել կարգավորումները» կոճակով)."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4542,7 +4556,9 @@
                 "knownHostsExists": "Գոյություն ունի (~/.ssh/known_hosts)",
                 "snapPackage": "Snap փաթեթ",
                 "tauriRuntime": "Tauri միջավայր",
-                "browser": "Բրաուզեր"
+                "browser": "Բրաուզեր",
+                "installFormat": "Տեղադրում",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Բոլոր մակարդակներ",
@@ -4608,6 +4624,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Կապվել URL...",
             "file": "Ֆայլ",
             "edit": "Խմբագրել",
             "view": "Դիտել",

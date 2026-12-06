@@ -2293,6 +2293,116 @@ pub fn replace_expected_server_profiles(
     })
 }
 
+/// Store `user_id`'s profile list and a vault credential in ONE step, under
+/// [`ProfileListLock`]: either both land or neither does. The account check,
+/// the revision check and the list write run inside one exclusive write
+/// transaction, so a non-exclusive lock cannot slip a concurrent save between
+/// the check and the write. A credential write that fails after the list
+/// landed rolls the list back to the rows it replaced, but only while the
+/// revision just written is still the current one: a concurrent save that
+/// committed in between is preserved, and the error says the rollback was
+/// skipped. The vault half undoes itself in [`store_vault_then_mirror`], so a
+/// previously saved profile keeps its previous credential, and a refused
+/// write changes nothing at all.
+///
+/// Crash-atomicity boundary: the rollback covers errors returned by the vault
+/// write. A process kill between the list commit and the credential write
+/// leaves the new list committed with the previous credential.
+#[allow(clippy::too_many_arguments)] // One atomic save call: list, revision guard and credential travel together.
+pub fn save_profiles_and_credential_at_revision(
+    conn: &mut Connection,
+    store: &CredentialStore,
+    root_key: &[u8; 32],
+    user_id: i64,
+    revision: Option<&str>,
+    profiles: &[Value],
+    credential_id: &str,
+    secret: &str,
+) -> Result<Vec<Value>, String> {
+    // The whole save (list write, credential write, rollback) runs under an
+    // EXCLUSIVE profile list lock: on a filesystem without file locks the
+    // save is refused, because a concurrent writer could commit a newer list
+    // between the credential write and the rollback, leaving a profile with
+    // a stale credential.
+    let lock = ProfileListLock::acquire(&*conn)?;
+    match &lock {
+        Some(lock) if lock.is_exclusive() => {}
+        _ => {
+            return Err(
+                "PROFILE_LIST_LOCK_NOT_EXCLUSIVE: the atomic profile+credential save needs an exclusive lock"
+                    .to_string(),
+            )
+        }
+    }
+    let _lock = lock;
+    if active_user_id(&*conn)? != Some(user_id) {
+        return Err(ACCOUNT_CHANGED.to_string());
+    }
+    let root_secret = user_crypto::secret_key_from_bytes(root_key);
+    // The account and revision checks run inside the exclusive write
+    // transaction, like replace_expected_server_profiles: a non-exclusive
+    // lock cannot slip a concurrent save between the check and the write.
+    let (stored, old_list, new_rev) =
+        with_user_dek(&*conn, &root_secret, user_id, |user_id, dek| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &*conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(|e| format!("Start atomic profile save: {e}"))?;
+            if active_user_id(&tx)? != Some(user_id) {
+                return Err(ACCOUNT_CHANGED.to_string());
+            }
+            let old_rows = read_profile_rows(&tx, user_id)?;
+            if let Some(expected) = revision {
+                if profile_rows_revision(&old_rows) != expected {
+                    return Err(PROFILES_CHANGED.to_string());
+                }
+            }
+            let old_list = decrypt_profile_rows(&old_rows, dek)?;
+            let stored = insert_profiles_with_dek(&tx, &root_secret, user_id, dek, profiles)?;
+            let new_rev = profile_rows_revision(&read_profile_rows(&tx, user_id)?);
+            tx.commit()
+                .map_err(|e| format!("Commit atomic profile save: {e}"))?;
+            Ok((stored, old_list, new_rev))
+        })?;
+    if let Err(err) = store_credential_dual_as(store, Some(user_id), credential_id, secret) {
+        // Roll the list back inside one exclusive transaction, with the
+        // revision check inside it: a second writer cannot commit between the
+        // check and the restore. Only a rollback that lands while the
+        // just-written revision is still current runs; a concurrent save is
+        // preserved and the error says the rollback was skipped. The previous
+        // credential is intact (the failed vault write undid itself).
+        let rollback = with_user_dek(&*conn, &root_secret, user_id, |user_id, dek| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &*conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(|e| format!("Start profile list rollback: {e}"))?;
+            let current_rev = profile_rows_revision(&read_profile_rows(&tx, user_id)?);
+            if current_rev != new_rev {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            run_dual_write_hook(&AFTER_ROLLBACK_REVISION_CHECK);
+            insert_profiles_with_dek(&tx, &root_secret, user_id, dek, &old_list)?;
+            tx.commit()
+                .map_err(|e| format!("Commit profile list rollback: {e}"))?;
+            Ok(true)
+        });
+        match rollback {
+            Ok(true) => Err(err),
+            Ok(false) => Err(format!(
+                "{err}; profile list rollback skipped: a concurrent save committed a newer revision in between"
+            )),
+            Err(rollback_err) => Err(format!(
+                "{err}; rolling the profile list back also failed: {rollback_err}"
+            )),
+        }
+    } else {
+        Ok(stored)
+    }
+}
+
 /// Read server profiles for a specific user id without changing active_user_id.
 /// This is the back-end for CLI `--user` per-invocation scoping (MU-3): the
 /// caller resolves the target user id (via `cli_find_user_by_name`) and the
@@ -8912,6 +9022,25 @@ pub fn active_user_for_save() -> Result<Option<i64>, String> {
     active_user_id_for_write()
 }
 
+/// The guard for a credential write whose caller bound its read to one
+/// account (`expected`): when the active account differs, the write is
+/// refused with `ACCOUNT_CHANGED` instead of landing the secret in the other
+/// account's partition. `None` binds to nothing and always passes.
+pub fn credential_write_user_guard(
+    active: Option<i64>,
+    expected: Option<i64>,
+) -> Result<(), String> {
+    if let Some(expected) = expected {
+        if Some(expected) != active {
+            return Err(
+                "ACCOUNT_CHANGED: the active account changed since the read; nothing was stored"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// [`store_active_credential_dual`] for `user_id`, the account active when the
 /// request arrived.
 pub fn store_credential_dual_as(
@@ -9002,6 +9131,11 @@ thread_local! {
     /// whose record is about to lift, between the checked record and its
     /// delete: another writer replacing the record in between.
     pub(crate) static BEFORE_BLOCKED_UNBLOCK: DualWriteHook = const { RefCell::new(None) };
+    /// Runs once on this thread in the next rollback of
+    /// [`save_profiles_and_credential_at_revision`], after its revision check
+    /// passed and before the restore writes: a concurrent writer trying to
+    /// commit at that point.
+    pub(crate) static AFTER_ROLLBACK_REVISION_CHECK: DualWriteHook = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -12549,6 +12683,59 @@ pub async fn user_partitions_save_active_server_profiles(
     Ok(stored)
 }
 
+/// [`user_partitions_save_active_server_profiles`] plus an optional vault
+/// credential, stored in ONE step ([`save_profiles_and_credential_at_revision`]):
+/// the profile list and the credential land together or not at all, bound to
+/// `expected_user_id` and `expected_revision`. A refused save leaves the
+/// previous profile and credential exactly as they were.
+pub async fn user_partitions_save_profiles_and_credential(
+    app: AppHandle,
+    mut profiles: Vec<Value>,
+    credential: Option<(String, String)>,
+    expected_user_id: Option<i64>,
+    expected_revision: Option<String>,
+) -> Result<Vec<Value>, String> {
+    crate::launch_url::launch_secret::strip_from_profiles(&mut profiles);
+    init_or_migrate(&app)?;
+    let store = CredentialStore::from_cache().ok_or_else(|| "STORE_NOT_READY".to_string())?;
+    let mut root_key = store.derive_user_partition_wrapping_key();
+    let mut conn = open_or_init(&app)?;
+    let expected = match expected_user_id {
+        Some(user) => user,
+        None => {
+            root_key.zeroize();
+            return Err("NO_ACTIVE_USER: no active account to save under".to_string());
+        }
+    };
+    let result = match &credential {
+        Some((account, secret)) => save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root_key,
+            expected,
+            expected_revision.as_deref(),
+            &profiles,
+            account,
+            secret,
+        ),
+        None => replace_expected_server_profiles(
+            &mut conn,
+            &root_key,
+            expected,
+            expected_revision.as_deref(),
+            &profiles,
+        ),
+    };
+    root_key.zeroize();
+    let stored = result?;
+    match active_user_id(&conn) {
+        Ok(Some(user)) => mirror_latest_profiles_to_legacy_blob(&store, user),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("Could not read the active account to mirror the list: {e}"),
+    }
+    Ok(stored)
+}
+
 /// Replace the active account's list with the legacy blob, for a keystore restore
 /// that holds [`ProfileListLock`]: what it left there is the list to keep. A load must
 /// not come first, since it mirrors the partition over the blob. `None` when the blob
@@ -13480,6 +13667,20 @@ mod tests {
     use rusqlite::params;
     use serde_json::json;
 
+    #[test]
+    fn credential_write_user_guard_refuses_a_different_active_account() {
+        // Unbound write: always passes.
+        assert!(credential_write_user_guard(Some(1), None).is_ok());
+        assert!(credential_write_user_guard(None, None).is_ok());
+        // Bound to the active account: passes.
+        assert!(credential_write_user_guard(Some(1), Some(1)).is_ok());
+        // Bound to another account, or to one while none is active: refused,
+        // and the error names the refusal without echoing any secret.
+        let err = credential_write_user_guard(Some(2), Some(1)).unwrap_err();
+        assert!(err.starts_with("ACCOUNT_CHANGED"), "{err}");
+        assert!(credential_write_user_guard(None, Some(1)).is_err());
+    }
+
     /// The locked legacy read answers in the camelCase the frontend reads:
     /// snake_case keys would leave `activeUserId`, `ownerUserId` and
     /// `accountsUnknown` undefined and silently unbind every list.
@@ -14056,6 +14257,676 @@ mod tests {
         let path = dir.join("vault.db");
         crate::credential_store::CredentialStore::write_test_vault(&path, &[0x24; 32]);
         CredentialStore::from_verified_key(&path, &[0x24; 32])
+    }
+
+    /// The atomic profile+credential save: a stale revision is refused and
+    /// changes nothing, neither the profile list nor the vault credential.
+    #[test]
+    fn profiles_and_credential_save_is_atomic_against_a_stale_revision() {
+        let _env = crate::test_env::lock();
+        let _guard = test_lock();
+        use crate::credential_store::CredentialStore;
+        let temporary = tempfile::tempdir().unwrap();
+        // Cross-OS isolation: the data root override, not XDG_CONFIG_HOME,
+        // which Windows ignores.
+        let _root = LegacyStoreDataRoot::new(temporary.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("atomic-save-pass").expect("bootstrap");
+        CredentialStore::unlock_with_master("atomic-save-pass", None).expect("unlock");
+        let store = CredentialStore::from_cache().expect("cached vault");
+        init_or_migrate_cli(&store).expect("init partitions");
+        let mut conn = open_or_init_cli().expect("partition DB");
+        let root = store.derive_user_partition_wrapping_key();
+        let user_id = active_user_id(&conn).unwrap().expect("legacy account");
+        let profiles = vec![serde_json::json!({"id":"srv_a","name":"A"})];
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        let stored = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &profiles,
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(store.get("server_srv_a").unwrap(), "first-secret");
+        // A list another writer saved since makes the revision stale: refused,
+        // and neither the list nor any credential changes.
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[serde_json::json!({"id":"srv_b","name":"B"})],
+            "server_srv_b",
+            "second-secret",
+        )
+        .unwrap_err();
+        assert!(err.contains("PROFILES_CHANGED"), "{err}");
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["id"], "srv_a");
+        assert!(store.get("server_srv_b").is_err());
+        assert_eq!(store.get("server_srv_a").unwrap(), "first-secret");
+    }
+
+    /// Shared setup for the atomic-save tests: an isolated data root, an
+    /// unlocked vault and the legacy account active.
+    fn atomic_save_fixture(
+        pass: &str,
+    ) -> (
+        std::sync::MutexGuard<'static, ()>,
+        TestLock,
+        LegacyStoreDataRoot,
+        tempfile::TempDir,
+        crate::credential_store::CredentialStore,
+        Connection,
+        [u8; 32],
+        i64,
+    ) {
+        let env = crate::test_env::lock();
+        let guard = test_lock();
+        use crate::credential_store::CredentialStore;
+        let temporary = tempfile::tempdir().unwrap();
+        let root_guard = LegacyStoreDataRoot::new(temporary.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password(pass).expect("bootstrap");
+        CredentialStore::unlock_with_master(pass, None).expect("unlock");
+        let store = CredentialStore::from_cache().expect("cached vault");
+        init_or_migrate_cli(&store).expect("init partitions");
+        let conn = open_or_init_cli().expect("partition DB");
+        let root = store.derive_user_partition_wrapping_key();
+        let user_id = active_user_id(&conn).unwrap().expect("legacy account");
+        (
+            env, guard, root_guard, temporary, store, conn, root, user_id,
+        )
+    }
+
+    /// A revision made stale by another writer is refused even when the save
+    /// rewrites the same profile id.
+    #[test]
+    fn atomic_save_refuses_a_stale_revision_for_the_same_profile_id() {
+        let (_env, _guard, _root, _tmp, store, mut conn, root, user_id) =
+            atomic_save_fixture("atomic-stale-pass");
+        let profiles = vec![json!({"id":"srv_a","name":"A"})];
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &profiles,
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap();
+        // Another writer replaces the same id, advancing the revision.
+        let rev1 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        replace_expected_server_profiles(
+            &mut conn,
+            &root,
+            user_id,
+            Some(&rev1),
+            &[json!({"id":"srv_a","name":"A2"})],
+        )
+        .unwrap();
+        // A save still holding rev0 is refused, and changes nothing.
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &profiles,
+            "server_srv_a",
+            "other-secret",
+        )
+        .unwrap_err();
+        assert!(err.contains("PROFILES_CHANGED"), "{err}");
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert_eq!(list[0]["name"], "A2");
+        assert_eq!(store.get("server_srv_a").unwrap(), "first-secret");
+    }
+
+    /// A save at the current revision replaces the profile and the credential.
+    #[test]
+    fn atomic_save_replaces_a_profile_at_the_current_revision() {
+        let (_env, _guard, _root, _tmp, store, mut conn, root, user_id) =
+            atomic_save_fixture("atomic-replace-pass");
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[json!({"id":"srv_a","name":"A"})],
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap();
+        let rev1 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        let stored = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev1),
+            &[json!({"id":"srv_a","name":"A2"})],
+            "server_srv_a",
+            "second-secret",
+        )
+        .unwrap();
+        assert_eq!(stored[0]["name"], "A2");
+        assert_eq!(store.get("server_srv_a").unwrap(), "second-secret");
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert_eq!(list[0]["name"], "A2");
+    }
+
+    /// When both the credential write and the list rollback fail, the error
+    /// says so instead of silently dropping the rollback failure.
+    #[test]
+    fn atomic_save_reports_a_failed_rollback_instead_of_dropping_it() {
+        let (_env, _guard, _root, _tmp, store, mut conn, root, user_id) =
+            atomic_save_fixture("atomic-rollback-pass");
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[json!({"id":"srv_a","name":"A"})],
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap();
+        let rev1 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        // After the vault write, the user key row disappears: the mirror
+        // fails, and so does the list rollback that needs the same key.
+        BEFORE_MIRROR.set(Some(Box::new(move || {
+            let conn = open_or_init_cli().unwrap();
+            conn.execute("DELETE FROM users WHERE id = ?1", params![user_id])
+                .unwrap();
+        })));
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev1),
+            &[json!({"id":"srv_b","name":"B"})],
+            "server_srv_b",
+            "second-secret",
+        )
+        .unwrap_err();
+        BEFORE_MIRROR.set(None);
+        // The rollback outcome is reported either way, never dropped.
+        assert!(err.contains("rolling the profile list back"), "{err}");
+        assert!(store.get("server_srv_b").is_err());
+    }
+
+    /// A vault whose file is gone: the credential write fails after the list
+    /// landed.
+    fn broken_vault() -> crate::credential_store::CredentialStore {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.db");
+        crate::credential_store::CredentialStore::write_test_vault(&path, &[0x24; 32]);
+        let store = crate::credential_store::CredentialStore::from_verified_key(&path, &[0x24; 32]);
+        drop(dir);
+        store
+    }
+
+    /// A credential write that fails after the list landed rolls the list
+    /// back to the previous rows.
+    #[test]
+    fn atomic_save_rolls_the_list_back_when_the_credential_write_fails() {
+        let (_env, _guard, _root, _tmp, store, mut conn, root, user_id) =
+            atomic_save_fixture("atomic-rb-ok-pass");
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[json!({"id":"srv_a","name":"A"})],
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap();
+        let broken = broken_vault();
+        let rev1 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &broken,
+            &root,
+            user_id,
+            Some(&rev1),
+            &[json!({"id":"srv_b","name":"B"})],
+            "server_srv_b",
+            "second-secret",
+        )
+        .unwrap_err();
+        assert!(err.contains("Store credential in vault"), "{err}");
+        // The list is back to the previous rows.
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["id"], "srv_a");
+    }
+
+    /// A credential write that fails after another writer committed a newer
+    /// revision skips the rollback: the concurrent save is preserved and the
+    /// error says so.
+    #[test]
+    fn atomic_save_skips_the_rollback_when_a_concurrent_save_committed() {
+        let (_env, _guard, _root, _tmp, store, mut conn, root, user_id) =
+            atomic_save_fixture("atomic-rb-race-pass");
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[json!({"id":"srv_a","name":"A"})],
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap();
+        let broken = broken_vault();
+        let rev1 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        // Between the list commit and the credential write, another writer
+        // commits a newer revision (without taking ProfileListLock, like a
+        // CLI writer would).
+        BEFORE_VAULT_WRITE.set(Some(Box::new(move || {
+            let conn = open_or_init_cli().unwrap();
+            let root_secret = user_crypto::secret_key_from_bytes(&root);
+            with_user_dek(&conn, &root_secret, user_id, |user_id, dek| {
+                let tx = rusqlite::Transaction::new_unchecked(
+                    &conn,
+                    rusqlite::TransactionBehavior::Immediate,
+                )
+                .unwrap();
+                insert_profiles_with_dek(
+                    &tx,
+                    &root_secret,
+                    user_id,
+                    dek,
+                    &[json!({"id":"srv_c","name":"C"})],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                Ok::<(), String>(())
+            })
+            .unwrap();
+        })));
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &broken,
+            &root,
+            user_id,
+            Some(&rev1),
+            &[json!({"id":"srv_b","name":"B"})],
+            "server_srv_b",
+            "second-secret",
+        )
+        .unwrap_err();
+        BEFORE_VAULT_WRITE.set(None);
+        assert!(err.contains("concurrent save"), "{err}");
+        // The concurrent save is still there, not overwritten by the rollback.
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["id"], "srv_c");
+    }
+
+    /// Rollback of a first-time save: the list goes back to empty.
+    #[test]
+    fn atomic_save_rollback_of_a_first_time_save_empties_the_list() {
+        let (_env, _guard, _root, _tmp, _store, mut conn, root, user_id) =
+            atomic_save_fixture("atomic-rb-first-pass");
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        let broken = broken_vault();
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &broken,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[json!({"id":"srv_a","name":"A"})],
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap_err();
+        assert!(err.contains("Store credential in vault"), "{err}");
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert!(list.is_empty(), "{list:?}");
+    }
+
+    /// Rollback of a replacement of the same profile id: the previous list
+    /// and the previous credential both stay.
+    #[test]
+    fn atomic_save_rollback_of_a_replacement_keeps_the_previous_credential() {
+        let (_env, _guard, _root, _tmp, store, mut conn, root, user_id) =
+            atomic_save_fixture("atomic-rb-sameid-pass");
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[json!({"id":"srv_a","name":"A"})],
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap();
+        let broken = broken_vault();
+        let rev1 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &broken,
+            &root,
+            user_id,
+            Some(&rev1),
+            &[json!({"id":"srv_a","name":"A2"})],
+            "server_srv_a",
+            "second-secret",
+        )
+        .unwrap_err();
+        assert!(err.contains("Store credential in vault"), "{err}");
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], "A");
+        // The previous credential was never replaced.
+        assert_eq!(store.get("server_srv_a").unwrap(), "first-secret");
+    }
+
+    /// The rollback's revision check and restore share one IMMEDIATE
+    /// transaction, and an IMMEDIATE transaction on the database blocks a
+    /// second writer: no write can commit between the check and the restore.
+    #[test]
+    fn an_immediate_transaction_blocks_concurrent_writers() {
+        let (_env, _guard, _root, _tmp, _store, mut conn, _root_key, _user_id) =
+            atomic_save_fixture("immediate-blocks-pass");
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let mut other = open_or_init_cli().unwrap();
+        assert!(
+            other
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .is_err(),
+            "a second writer must not start while the IMMEDIATE transaction is open"
+        );
+        drop(tx);
+        assert!(
+            other
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .is_ok(),
+            "once the transaction is committed the second writer proceeds"
+        );
+    }
+
+    /// A credential write that fails AFTER the vault copy was written (the
+    /// mirror is refused) undoes the vault write and rolls the profile list
+    /// back: both the previous profile and the previous credential survive.
+    #[test]
+    fn atomic_save_rollback_after_a_real_vault_write_restores_both() {
+        let (_env, _guard, _root, _tmp, store, mut conn, root, user_id) =
+            atomic_save_fixture("atomic-rb-vault-pass");
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[json!({"id":"srv_a","name":"A"})],
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap();
+        let rev1 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        // The vault write goes through, the partition mirror is refused: the
+        // vault half undoes itself and the list rolls back in one transaction.
+        PARTITION_WRITE_REFUSED_THREAD_LOCAL.set(true);
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev1),
+            &[json!({"id":"srv_a","name":"A2"})],
+            "server_srv_a",
+            "second-secret",
+        )
+        .unwrap_err();
+        PARTITION_WRITE_REFUSED_THREAD_LOCAL.set(false);
+        assert!(err.contains("refused"), "{err}");
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], "A");
+        // The vault copy was put back as it was.
+        assert_eq!(store.get("server_srv_a").unwrap(), "first-secret");
+    }
+
+    thread_local! {
+        /// Set by the hook installed in
+        /// `a_write_after_the_rollback_revision_check_cannot_commit_before_the_restore`:
+        /// whether the concurrent writer was refused while the rollback
+        /// transaction was still open.
+        static CONCURRENT_WRITE_AFTER_CHECK: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// A write attempted AFTER the rollback's revision check, while the
+    /// rollback's IMMEDIATE transaction is still open, cannot commit before
+    /// the restore: it is refused as busy, and the restored list is what
+    /// lands.
+    #[test]
+    fn a_write_after_the_rollback_revision_check_cannot_commit_before_the_restore() {
+        let (_env, _guard, _root, _tmp, store, mut conn, root, user_id) =
+            atomic_save_fixture("atomic-rb-after-check-pass");
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[json!({"id":"srv_a","name":"A"})],
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap();
+        let rev1 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        // The vault write goes through, the partition mirror is refused: the
+        // rollback runs. Right after its revision check and before the
+        // restore, another writer tries to start a write transaction: the
+        // open IMMEDIATE transaction refuses it.
+        PARTITION_WRITE_REFUSED_THREAD_LOCAL.set(true);
+        AFTER_ROLLBACK_REVISION_CHECK.set(Some(Box::new(|| {
+            let mut other = open_or_init_cli().unwrap();
+            other
+                .busy_timeout(std::time::Duration::from_millis(0))
+                .unwrap();
+            let started = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate);
+            CONCURRENT_WRITE_AFTER_CHECK.set(Some(started.is_err()));
+        })));
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev1),
+            &[json!({"id":"srv_a","name":"A2"})],
+            "server_srv_a",
+            "second-secret",
+        )
+        .unwrap_err();
+        AFTER_ROLLBACK_REVISION_CHECK.set(None);
+        PARTITION_WRITE_REFUSED_THREAD_LOCAL.set(false);
+        assert!(err.contains("refused"), "{err}");
+        assert_eq!(
+            CONCURRENT_WRITE_AFTER_CHECK.with(std::cell::Cell::get),
+            Some(true),
+            "a write attempted after the rollback revision check must be refused while the rollback transaction is open"
+        );
+        // The restore landed and was not overwritten: the previous profile
+        // and the previous credential survive.
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], "A");
+        assert_eq!(store.get("server_srv_a").unwrap(), "first-secret");
+    }
+
+    /// A concurrent save that RETAINS the profile (same id, new name) commits
+    /// between the list write and the credential write: the rollback is
+    /// skipped and the concurrent version is preserved.
+    #[test]
+    fn atomic_save_skips_rollback_when_a_concurrent_save_retains_the_profile() {
+        let (_env, _guard, _root, _tmp, store, mut conn, root, user_id) =
+            atomic_save_fixture("atomic-rb-retain-pass");
+        let rev0 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user_id,
+            Some(&rev0),
+            &[json!({"id":"srv_a","name":"A"})],
+            "server_srv_a",
+            "first-secret",
+        )
+        .unwrap();
+        let broken = broken_vault();
+        let rev1 = list_server_profiles_at_revision(&conn, &root, user_id)
+            .unwrap()
+            .1;
+        // Another writer retains the same profile id with a new name.
+        BEFORE_VAULT_WRITE.set(Some(Box::new(move || {
+            let conn = open_or_init_cli().unwrap();
+            let root_secret = user_crypto::secret_key_from_bytes(&root);
+            with_user_dek(&conn, &root_secret, user_id, |user_id, dek| {
+                let tx = rusqlite::Transaction::new_unchecked(
+                    &conn,
+                    rusqlite::TransactionBehavior::Immediate,
+                )
+                .unwrap();
+                insert_profiles_with_dek(
+                    &tx,
+                    &root_secret,
+                    user_id,
+                    dek,
+                    &[json!({"id":"srv_a","name":"A-concurrent"})],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                Ok::<(), String>(())
+            })
+            .unwrap();
+        })));
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &broken,
+            &root,
+            user_id,
+            Some(&rev1),
+            &[json!({"id":"srv_a","name":"A2"})],
+            "server_srv_a",
+            "second-secret",
+        )
+        .unwrap_err();
+        BEFORE_VAULT_WRITE.set(None);
+        assert!(err.contains("concurrent save"), "{err}");
+        // The concurrent save (same id, retained) is preserved, not rolled back.
+        let (list, _) = list_server_profiles_at_revision(&conn, &root, user_id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], "A-concurrent");
+    }
+
+    /// Without an exclusive profile list lock (an in-memory database has no
+    /// file lock) the atomic save is refused outright.
+    #[test]
+    fn atomic_save_is_refused_without_an_exclusive_profile_list_lock() {
+        let _env = crate::test_env::lock();
+        let _guard = test_lock();
+        use crate::credential_store::CredentialStore;
+        let temporary = tempfile::tempdir().unwrap();
+        let _root = LegacyStoreDataRoot::new(temporary.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("no-lock-pass").expect("bootstrap");
+        CredentialStore::unlock_with_master("no-lock-pass", None).expect("unlock");
+        let store = CredentialStore::from_cache().expect("cached vault");
+        init_or_migrate_cli(&store).expect("init partitions");
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db_schema(&conn).unwrap();
+        let root = store.derive_user_partition_wrapping_key();
+        let user = create_user(&mut conn, &root, "A", None, None, None).unwrap();
+        conn.execute(
+            "INSERT INTO global_state(key,value,updated_at) VALUES(?1,?2,1)",
+            params![ACTIVE_USER_KEY, user.id.to_string()],
+        )
+        .unwrap();
+        let err = save_profiles_and_credential_at_revision(
+            &mut conn,
+            &store,
+            &root,
+            user.id,
+            None,
+            &[json!({"id":"srv_a","name":"A"})],
+            "server_srv_a",
+            "secret",
+        )
+        .unwrap_err();
+        assert!(err.contains("NOT_EXCLUSIVE"), "{err}");
     }
 
     /// The account a save or delete mirrors into is read before the vault
