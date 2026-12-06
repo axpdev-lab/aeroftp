@@ -4304,6 +4304,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         self.stash_post_delta_into_summary_seed(&leftover);
         self.received_file_checksum = Some(decoder.file_checksum().to_vec());
         let reconstructed_len = hashing.written;
+        let announced = hashing.limit;
         let actual = hashing.into_digest();
         if actual.as_slice() != decoder.file_checksum() {
             // RemoteError, not InvalidFrame: the trailer is the SENDER's
@@ -4325,6 +4326,25 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     "delta whole-file checksum mismatch for {remote_name} ({}): \
                      reconstructed digest differs from the sender trailer",
                     self.effective_checksum_algo().unwrap_or("unknown")
+                ),
+            ));
+        }
+        // A sender whose data ends short of the size the file list announced
+        // (a longer one was refused while it wrote) does not get its file
+        // committed, even with a trailer that matches what it sent: the same
+        // rule as the tree path. Pre-commit, so the classic fallback reads
+        // the file as it is now.
+        if let Some(announced) = announced.filter(|&n| n != reconstructed_len) {
+            let remote_name = self
+                .file_list
+                .first()
+                .map(|e| e.path_lossy().into_owned())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            return Err(AerorsyncError::new(
+                AerorsyncErrorKind::RemoteError,
+                format!(
+                    "delta download of {remote_name} rebuilt {reconstructed_len} bytes, \
+                     the file list announced {announced}"
                 ),
             ));
         }
@@ -13287,6 +13307,46 @@ mod tests {
 
         let on_writer = captured.lock().expect("captured lock").clone();
         assert_eq!(on_writer, b"BLK1BLK2EXACT_TAIL");
+    }
+
+    /// CodeRabbit CLI on #1648, owner decision on the single-file path: a
+    /// reconstruction shorter than the announced size, with a trailer that
+    /// matches what was sent, is refused before commit as a longer one is.
+    #[tokio::test]
+    async fn driver_download_streaming_refuses_less_than_the_announced_size() {
+        use crate::aerorsync::engine_adapter::MemoryBaseline;
+
+        let literal = b"SHORT";
+        let announced = (8 + literal.len() + 3) as i64;
+        let inbound = streaming_fixture_inbound_announcing(b"BLK1BLK2", literal, announced);
+        let adapter = streaming_fixture_adapter();
+        let mut baseline = MemoryBaseline::new(b"BLK1BLK2".to_vec());
+        let (mut writer, _captured) = MockAsyncWriter::new();
+        let mut d = make_driver(mock_transport_with_raw_inbound(inbound));
+
+        let mut sink = CollectingSink::default();
+        let err = d
+            .drive_download_through_delta_streaming(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &mut baseline,
+                &mut writer,
+                &adapter,
+                &mut sink,
+            )
+            .await
+            .expect_err("output short of the announced size must be refused");
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError, "{}", err.detail);
+        assert!(
+            err.detail
+                .contains("rebuilt 13 bytes, the file list announced 16"),
+            "{}",
+            err.detail
+        );
+        assert!(!d.committed());
+        assert_eq!(
+            classify_fallback(&err, d.committed()),
+            FallbackVerdict::AttemptClassicSftpFallback
+        );
     }
 
     /// The bulk path shares the pump, so the same bound caps the
