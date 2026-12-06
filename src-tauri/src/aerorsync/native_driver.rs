@@ -9984,7 +9984,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", expected_recon.len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -10275,7 +10275,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry_sized("target.bin", expected_recon.len()),
+            &sample_file_list_entry("target.bin"),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -10573,7 +10573,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", b"BLK0".len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -10676,7 +10676,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry_sized("target.bin", b"BLK0".len()),
+            &sample_file_list_entry_sized("target.bin", expected_recon.len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -11189,7 +11189,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry_sized("target.bin", expected_recon.len()),
+            &sample_file_list_entry_sized("target.bin", b"BLK1NEW-LITERAL-BYTESBLK2".len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -11766,7 +11766,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry_sized("target.bin", b"BLK1NEW-LITERAL-BYTESBLK2".len()),
+            &sample_file_list_entry_sized("target.bin", b"BLK0".len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -12007,7 +12007,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry_sized("target.bin", b"BLK0".len()),
+            &sample_file_list_entry("target.bin"),
             &opts,
             &mut FileListCodecState::new(),
         );
