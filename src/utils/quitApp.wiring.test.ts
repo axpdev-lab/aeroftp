@@ -46,6 +46,7 @@ async function compileHandleQuit(deps: {
   transfersInFlightRef: { current: number };
   transferQueue: { hasActiveTransfersNow: () => boolean };
   cloudSyncing: boolean;
+  syncRunnerPendingRef?: { current: unknown };
   setShowActivityLog: (v: boolean) => void;
   quitApp: () => Promise<void>;
   t?: (key: string) => string;
@@ -58,6 +59,7 @@ async function compileHandleQuit(deps: {
   const context = {
     useLatestCallback: (fn: unknown) => fn,
     hasActiveTransfers,
+    syncRunnerPendingRef: { current: null },
     t: deps.t ?? ((key: string) => key),
     ...deps,
   };
@@ -423,5 +425,129 @@ describe('quit guard behavioral regressions', () => {
     expect(queue.getItemNow(restoredId)?.restored).toBe(false);
     handleQuit();
     expect(quitApp).not.toHaveBeenCalled();
+  });
+
+  it('7AOOvB: bulk retryAllFailed clears restored flag and makes hasActiveTransfersNow true synchronously', async () => {
+    let queue!: ReturnType<typeof useTransferQueue>;
+    const Probe = () => {
+      queue = useTransferQueue();
+      return null;
+    };
+    await act(async () => {
+      root!.render(createElement(Probe));
+    });
+
+    let failedRestoredId = '';
+    await act(async () => {
+      failedRestoredId = queue.addItem('bulk.bin', '/bulk.bin', 512, 'upload', { restored: true });
+      queue.failTransfer(failedRestoredId, 'Connection reset');
+    });
+    expect(queue.getItemNow(failedRestoredId)?.status).toBe('error');
+    expect(queue.getItemNow(failedRestoredId)?.restored).toBe(true);
+    expect(queue.hasActiveTransfersNow()).toBe(false);
+
+    let retriedIds: string[] = [];
+    await act(async () => {
+      retriedIds = queue.retryAllFailed();
+      expect(queue.getItemNow(failedRestoredId)?.restored).toBe(false);
+      expect(queue.hasActiveTransfersNow()).toBe(true);
+    });
+    expect(retriedIds).toEqual([failedRestoredId]);
+  });
+
+  it('7AOOu-: pending delete-only AeroSync runner refuses quit and settling it allows quit', async () => {
+    const syncRunnerPendingRef = { current: Promise.resolve() as Promise<void> | null };
+    const quitApp = vi.fn(async () => undefined);
+    const handleQuit = await compileHandleQuit({
+      activeTransferRef: { current: null },
+      batchOperationPendingRef: { current: null },
+      transfersInFlightRef: { current: 0 },
+      transferQueue: { hasActiveTransfersNow: () => false },
+      cloudSyncing: false,
+      syncRunnerPendingRef,
+      setShowActivityLog: vi.fn(),
+      quitApp,
+    });
+
+    handleQuit();
+    expect(quitApp).not.toHaveBeenCalled();
+
+    syncRunnerPendingRef.current = null;
+    handleQuit();
+    expect(quitApp).toHaveBeenCalledTimes(1);
+  });
+
+  it('7AOOvA: pending local-to-local copy refuses quit and settling it allows quit', async () => {
+    const genStart = APP.indexOf('  const withTransferGeneration =');
+    const genEnd = APP.indexOf('\n  // Staged Start (the effect below)', genStart);
+    const localStart = APP.indexOf('  const transferLocalSelectionAcrossPanels = useLatestCallback(');
+    const localEnd = APP.indexOf('\n  // Keep the F5/F6 forward ref', localStart);
+    expect(localStart).toBeGreaterThan(-1);
+    expect(localEnd).toBeGreaterThan(localStart);
+    const { code } = await transformWithOxc(
+      `${APP.slice(genStart, genEnd)}\n${APP.slice(localStart, localEnd)}`,
+      'local-transfer.ts',
+    );
+    const batchGenerationRef = { current: 0 };
+    const transfersInFlightRef = { current: 0 };
+    let resolveCopy!: () => void;
+    const invoke = vi.fn((cmd: string) => {
+      if (cmd === 'copy_local_file') {
+        return new Promise<void>((resolve) => {
+          resolveCopy = resolve;
+        });
+      }
+      return Promise.resolve([]);
+    });
+    const ctx = {
+      useLatestCallback: (fn: unknown) => fn,
+      batchGenerationRef,
+      transfersInFlightRef,
+      activeLocalPanelId: 'local',
+      selectedLocalFiles: new Set(['big.iso']),
+      selectedLocalFiles2: new Set<string>(),
+      localFiles: [{ name: 'big.iso', path: '/src/big.iso', is_dir: false, size: 100 }],
+      localFiles2: [],
+      sortedLocalFiles: [{ name: 'big.iso', path: '/src/big.iso', is_dir: false, size: 100 }],
+      sortedLocalFiles2: [],
+      currentLocalPath: '/src',
+      currentLocalPath2: '/dst',
+      selectedLocalTrees: (rows: unknown[]) => rows,
+      localRowNameClashes: () => [],
+      asLocalFileEntry: (r: unknown) => r,
+      invoke,
+      setConfirmDialog: vi.fn(),
+      loadLocalFiles: vi.fn(async () => undefined),
+      loadLocalFiles2: vi.fn(async () => undefined),
+      notify: { error: vi.fn(), success: vi.fn(), info: vi.fn() },
+      t: (k: string) => k,
+    };
+    const transferLocal = new Function(
+      ...Object.keys(ctx),
+      `${code}; return transferLocalSelectionAcrossPanels;`,
+    )(...Object.values(ctx)) as (mode: 'copy' | 'move') => Promise<void>;
+
+    const quitApp = vi.fn(async () => undefined);
+    const handleQuit = await compileHandleQuit({
+      activeTransferRef: { current: null },
+      batchOperationPendingRef: { current: null },
+      transfersInFlightRef,
+      transferQueue: { hasActiveTransfersNow: () => false },
+      cloudSyncing: false,
+      setShowActivityLog: vi.fn(),
+      quitApp,
+    });
+
+    const pendingCopy = transferLocal('copy');
+    await Promise.resolve();
+    expect(transfersInFlightRef.current).toBe(1);
+    handleQuit();
+    expect(quitApp).not.toHaveBeenCalled();
+
+    resolveCopy();
+    await pendingCopy;
+    expect(transfersInFlightRef.current).toBe(0);
+    handleQuit();
+    expect(quitApp).toHaveBeenCalledTimes(1);
   });
 });

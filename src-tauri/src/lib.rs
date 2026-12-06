@@ -17268,9 +17268,7 @@ fn set_close_to_tray(enabled: bool) {
 /// command: dispatch it onto the main thread, like the menu handler does.
 #[tauri::command]
 async fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
-    if quit_blocked_by_cloud_sync().await {
-        return Err("cloud_sync_in_progress".to_string());
-    }
+    prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2)).await?;
     let handle = app.clone();
     app.run_on_main_thread(move || exit_app(&handle))
         .map_err(|e| e.to_string())
@@ -24045,6 +24043,9 @@ async fn start_background_sync(
     if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
         return Ok("Background sync already running".to_string());
     }
+    // Never abort or replace an unfinished worker retained after a timed-out
+    // stop: aborting it mid-await could cut off an in-flight upload.
+    ensure_no_unfinished_background_sync_worker().await?;
 
     let config = cloud_config::load_cloud_config();
     if !config.enabled {
@@ -24072,16 +24073,19 @@ async fn start_background_sync(
     let app_clone = app.clone();
 
     // Spawn background worker and retain the JoinHandle so stop_background_sync
-    // can await a clean exit. If a previous handle is still around (e.g. the
-    // worker was mid-shutdown), abort it before overwriting.
-    let handle = tokio::spawn(async move {
-        background_sync_worker(app_clone).await;
-    });
+    // can await a clean exit. Refuse to overwrite if an unfinished worker
+    // raced in after our earlier check.
     {
         let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
-        if let Some(prev) = guard.take() {
-            prev.abort();
+        if matches!(guard.as_ref(), Some(prev) if !prev.is_finished()) {
+            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+            return Err(
+                "Previous background sync worker is still finishing an active transfer".to_string(),
+            );
         }
+        let handle = tokio::spawn(async move {
+            background_sync_worker(app_clone).await;
+        });
         *guard = Some(handle);
     }
 
@@ -24105,15 +24109,44 @@ async fn start_background_sync(
     ))
 }
 
-/// Whether an AeroCloud sync or an unfinished background sync worker is still
-/// running. Used by `quit_app` so even a worker that outlived the
-/// `stop_background_sync` timeout cannot be cut off mid-upload by `app.exit(0)`.
-async fn quit_blocked_by_cloud_sync() -> bool {
-    if SYNC_IN_PROGRESS.load(Ordering::SeqCst) {
-        return true;
+/// Refuse starting a new background sync worker while a previous worker
+/// retained after a timed-out stop has not finished yet.
+async fn ensure_no_unfinished_background_sync_worker() -> Result<(), String> {
+    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+    match guard.as_ref() {
+        Some(handle) if !handle.is_finished() => {
+            Err("Previous background sync worker is still finishing an active transfer".to_string())
+        }
+        Some(_) => {
+            guard.take();
+            Ok(())
+        }
+        None => Ok(()),
     }
-    let guard = BACKGROUND_SYNC_HANDLE.lock().await;
-    matches!(guard.as_ref(), Some(handle) if !handle.is_finished())
+}
+
+/// Quiesce an idle AeroCloud background sync worker before quitting, while
+/// refusing to terminate an active transfer or a draining worker that outlived
+/// its stop timeout.
+async fn prepare_quit_for_cloud_sync(timeout: std::time::Duration) -> Result<(), String> {
+    if SYNC_IN_PROGRESS.load(Ordering::SeqCst) {
+        return Err("cloud_sync_in_progress".to_string());
+    }
+    let has_worker = {
+        let guard = BACKGROUND_SYNC_HANDLE.lock().await;
+        matches!(guard.as_ref(), Some(handle) if !handle.is_finished())
+    };
+    if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) || has_worker {
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        cancel_background_sync_waits();
+        if !await_background_sync_stop(timeout).await {
+            return Err("cloud_sync_in_progress".to_string());
+        }
+    }
+    if SYNC_IN_PROGRESS.load(Ordering::SeqCst) {
+        return Err("cloud_sync_in_progress".to_string());
+    }
+    Ok(())
 }
 
 /// Wait up to `timeout` for the background sync worker handle to finish.
@@ -24193,12 +24226,41 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
 mod background_sync_quit_guard_tests {
     use super::*;
 
+    static TEST_SERIALIZE: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    /// CodeRabbit #1685 (7AOJg1 + 7AOOu1): an idle background sync worker
+    /// parked on its cancellation token must be quiesced cleanly by Quit so
+    /// File > Quit succeeds when AeroCloud is enabled and idle.
+    #[tokio::test]
+    async fn idle_background_sync_worker_is_quiesced_and_allows_quit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            *guard = Some(worker);
+        }
+
+        let res = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2)).await;
+        assert!(
+            res.is_ok(),
+            "idle AeroCloud worker must be quiesced so Quit proceeds: {res:?}"
+        );
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        assert!(BACKGROUND_SYNC_HANDLE.lock().await.is_none());
+    }
+
     /// CodeRabbit #1685 (7AKkGg + 7ALiVQ): when a background sync worker runs
     /// past the stop timeout, `await_background_sync_stop` must not detach the
-    /// handle or permit an `idle` emit, and `quit_blocked_by_cloud_sync` must
+    /// handle or permit an `idle` emit, and `prepare_quit_for_cloud_sync` must
     /// keep refusing quit until the worker actually finishes.
     #[tokio::test]
     async fn timed_out_background_sync_worker_keeps_quit_blocked_until_exit() {
+        let _serial = TEST_SERIALIZE.lock().await;
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
         let entered = std::sync::Arc::new(tokio::sync::Notify::new());
         let release_worker = release.clone();
@@ -24221,7 +24283,9 @@ mod background_sync_quit_guard_tests {
             "worker still running past timeout must not be reported as exited/idle"
         );
         assert!(
-            quit_blocked_by_cloud_sync().await,
+            prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30))
+                .await
+                .is_err(),
             "quit must remain blocked while timed-out background sync worker is still running"
         );
 
@@ -24229,9 +24293,82 @@ mod background_sync_quit_guard_tests {
         let exited_after = await_background_sync_stop(std::time::Duration::from_secs(2)).await;
         assert!(exited_after, "worker should exit once released");
         assert!(
-            !quit_blocked_by_cloud_sync().await,
+            prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30))
+                .await
+                .is_ok(),
             "quit must be allowed once the background sync worker has exited"
         );
+    }
+
+    /// CodeRabbit #1685 (7AOOu4): pin the handle-only quit guard with a worker
+    /// that does NOT hold `CloudSyncGuard`, proving the retained unfinished
+    /// handle itself blocks Quit until completion and allows Quit afterwards.
+    #[tokio::test]
+    async fn handle_only_unfinished_worker_blocks_quit_until_exit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        let worker = tokio::spawn(async move {
+            release_worker.notified().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            *guard = Some(worker);
+        }
+
+        assert!(
+            !SYNC_IN_PROGRESS.load(Ordering::SeqCst),
+            "precondition: no CloudSyncGuard held"
+        );
+        assert!(
+            prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30))
+                .await
+                .is_err(),
+            "retained unfinished worker handle must block quit even without CloudSyncGuard"
+        );
+
+        release.notify_one();
+        assert!(
+            prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+                .await
+                .is_ok(),
+            "quit must succeed once the handle-only worker finishes"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AOJgm + 7AOOu3): after a timed-out stop retains the
+    /// unfinished worker, restarting background sync must refuse instead of
+    /// aborting the still-running worker mid-transfer.
+    #[tokio::test]
+    async fn restart_refuses_while_timed_out_worker_is_still_running() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        let completed = std::sync::Arc::new(AtomicBool::new(false));
+        let completed_worker = completed.clone();
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            release_worker.notified().await;
+            completed_worker.store(true, Ordering::SeqCst);
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            *guard = Some(worker);
+        }
+
+        assert!(!await_background_sync_stop(std::time::Duration::from_millis(30)).await);
+        assert!(
+            ensure_no_unfinished_background_sync_worker().await.is_err(),
+            "restart must refuse while timed-out worker is still running"
+        );
+
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        assert!(
+            completed.load(Ordering::SeqCst),
+            "worker must finish cleanly without being aborted"
+        );
+        assert!(ensure_no_unfinished_background_sync_worker().await.is_ok());
     }
 }
 

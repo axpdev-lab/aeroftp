@@ -21,6 +21,7 @@ export interface TransferActivity {
   inFlight: number;
   queueActive: boolean;
   cloudSyncing?: boolean;
+  syncRunning?: boolean;
 }
 
 /**
@@ -35,7 +36,8 @@ export function hasActiveTransfers(a: TransferActivity): boolean {
     Boolean(a.batchPending) ||
     a.inFlight > 0 ||
     a.queueActive ||
-    Boolean(a.cloudSyncing)
+    Boolean(a.cloudSyncing) ||
+    Boolean(a.syncRunning)
   );
 }
 

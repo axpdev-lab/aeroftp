@@ -425,6 +425,14 @@ pub struct CloudService {
     /// landed baselines must advance to the new downloaded copy instead of
     /// falling back to the stale planning snapshot.
     keepboth_landed: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Relative paths whose KeepBoth download failed and whose original local
+    /// copy was successfully restored to its path (so error writeback may
+    /// re-establish the prior baseline for that copy with a fresh intent token).
+    keepboth_restored: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    #[cfg(test)]
+    before_keepboth_rename: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    fail_keepboth_index_save: bool,
     receipt_root_cache:
         std::sync::Mutex<Option<(PathBuf, LocalRootIdentity, Option<serde_json::Value>)>>,
     #[cfg(test)]
@@ -525,6 +533,11 @@ impl CloudService {
             revoked_receipts: Arc::default(),
             dropped_baselines: Arc::default(),
             keepboth_landed: Arc::default(),
+            keepboth_restored: Arc::default(),
+            #[cfg(test)]
+            before_keepboth_rename: None,
+            #[cfg(test)]
+            fail_keepboth_index_save: false,
             receipt_root_cache: std::sync::Mutex::new(None),
             #[cfg(test)]
             native_root_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -681,6 +694,9 @@ impl CloudService {
         if let Ok(mut kb) = self.keepboth_landed.lock() {
             kb.clear();
         }
+        if let Ok(mut kr) = self.keepboth_restored.lock() {
+            kr.clear();
+        }
     }
 
     /// Give the manual recovery route that the active direction policy allows.
@@ -787,15 +803,15 @@ impl CloudService {
 
     /// Record keys whose baseline must stay dropped if error writeback runs
     /// later in this cycle (KeepBoth failed to land and the original local
-    /// path could not be restored).
+    /// path was not restored). Drops only the spellings accepted for `row`,
+    /// never an unrelated stale `remote_spellings` entry.
     fn record_dropped_baseline(&self, row: &FileComparison) {
-        let norm = normalize_relative_key(&row.relative_path);
         let local = row
             .local_relative_path
             .as_deref()
             .unwrap_or(&row.relative_path);
         if let Ok(mut dropped) = self.dropped_baselines.lock() {
-            dropped.insert(norm);
+            dropped.insert(row.relative_path.clone());
             dropped.insert(local.to_string());
             if let Some(baseline) = row.baseline_key.as_deref() {
                 dropped.insert(baseline.to_string());
@@ -803,11 +819,13 @@ impl CloudService {
         }
     }
 
-    /// Drop the on-disk baseline and Cloud receipts for `row` (every spelling)
-    /// and save the index. Called before a KeepBoth rename + download: if the
-    /// process exits mid-download, the next cycle must read the file as never
-    /// synced, so the remote copy is re-downloaded instead of being deleted by
-    /// two-way delete propagation.
+    /// Drop the on-disk baseline and Cloud receipts for `row` (only the
+    /// spellings belonging to `row`, never a stale `remote_spellings` target)
+    /// and publish the index with an intent retirement so concurrent stale
+    /// snapshots cannot overwrite the drop. Called before a KeepBoth rename +
+    /// download: if the process exits mid-download, the next cycle must read
+    /// the file as never synced, so the remote copy is re-downloaded instead
+    /// of being deleted by two-way delete propagation.
     /// Fail-closed: an index that cannot be read, parsed, or saved stops the
     /// caller before any filesystem change, so KeepBoth never renames with the
     /// old baseline still on disk.
@@ -817,26 +835,33 @@ impl CloudService {
         let Some(mut index) = loaded else {
             return Ok(());
         };
-        let key = normalize_relative_key(&row.relative_path);
-        let spelling = index.remote_spellings.get(&key).cloned();
         let local = row
             .local_relative_path
             .as_deref()
             .unwrap_or(&row.relative_path);
-        let mut keys = vec![key.as_str(), local];
-        if let Some(spelling) = spelling.as_deref() {
-            keys.push(spelling);
-        }
+        let mut keys = vec![row.relative_path.as_str(), local];
         if let Some(baseline) = row.baseline_key.as_deref() {
             keys.push(baseline);
         }
-        let mut removed = false;
+        let mut removed_paths: Vec<String> = Vec::new();
         for key in keys {
-            removed |= index.files.remove(key).is_some();
-            removed |= index.cloud_receipts.remove(key).is_some();
+            let mut hit = index.files.remove(key).is_some();
+            hit |= index.cloud_receipts.remove(key).is_some();
+            if hit && !removed_paths.iter().any(|p| p == key) {
+                removed_paths.push(key.to_string());
+            }
         }
-        if removed {
-            save_sync_index(&index)?;
+        if !removed_paths.is_empty() {
+            #[cfg(test)]
+            if self.fail_keepboth_index_save {
+                return Err("injected KeepBoth index save failure".to_string());
+            }
+            let tokens = crate::sync::begin_sync_intents(
+                &index.local_path,
+                &index.remote_path,
+                &removed_paths,
+            )?;
+            crate::sync::save_sync_index_with_intents(&index, &tokens)?;
         }
         Ok(())
     }
@@ -1596,7 +1621,20 @@ impl CloudService {
             history_only_keys: Default::default(),
             read_seq: plan.index.as_ref().and_then(|index| index.read_seq),
         };
-        if let Err(e) = save_sync_index(&idx) {
+        let keepboth_tokens = {
+            let kb: Vec<String> = self
+                .keepboth_landed
+                .lock()
+                .map(|rows| rows.iter().cloned().collect())
+                .unwrap_or_default();
+            if kb.is_empty() {
+                Vec::new()
+            } else {
+                crate::sync::begin_sync_intents(&idx.local_path, &idx.remote_path, &kb)
+                    .unwrap_or_default()
+            }
+        };
+        if let Err(e) = crate::sync::save_sync_index_with_intents(&idx, &keepboth_tokens) {
             tracing::warn!("Failed to save AeroCloud sync index: {}", e);
         } else {
             tracing::debug!(
@@ -1671,16 +1709,12 @@ impl CloudService {
             idx.cloud_remote_metadata.remove(remote);
         }
         // KeepBoth rows whose download did not land and whose original local
-        // path stayed absent must not have their old baseline written back
-        // from the planning snapshot.
+        // path was not restored must not have their old baseline written back
+        // from the planning snapshot. Remove only the keys recorded for those
+        // rows, never an unrelated stale `remote_spellings` target.
         for key in &dropped {
             idx.files.remove(key);
             idx.cloud_receipts.remove(key);
-            if let Some(remote) = idx.remote_spellings.remove(key) {
-                idx.files.remove(&remote);
-                idx.cloud_receipts.remove(&remote);
-                idx.cloud_remote_metadata.remove(&remote);
-            }
             idx.cloud_remote_metadata.remove(key);
         }
         idx.cloud_remote_metadata =
@@ -1707,12 +1741,21 @@ impl CloudService {
         }
         // A failure elsewhere must not erase proof of transfers that really
         // completed. Advance landed identities for one-way update-only runs
-        // and for KeepBoth transfers whose prior baseline was dropped before
-        // the rename and whose new download landed.
+        // and (only while the local root identity matches the scan's root) for
+        // KeepBoth transfers whose prior baseline was dropped before the
+        // rename and whose new download landed.
+        let mut keepboth_publish_paths: Vec<String> = self
+            .keepboth_restored
+            .lock()
+            .map(|rows| rows.iter().cloned().collect())
+            .unwrap_or_default();
         if let Some((config, captured_root)) = transfer_context {
             let advance_all_landed =
                 config.update_only && config.sync_direction != CompareDirection::Bidirectional;
-            if advance_all_landed || !keepboth_landed.is_empty() {
+            let root_unchanged = captured_root.is_some()
+                && LocalRootIdentity::read(&config.local_folder) == captured_root;
+            let advance_keepboth = !keepboth_landed.is_empty() && root_unchanged;
+            if advance_all_landed || advance_keepboth {
                 let landed = self
                     .landed
                     .lock()
@@ -1723,7 +1766,8 @@ impl CloudService {
                     .iter()
                     .filter(|row| !row.is_dir && !row.name_match_blocked)
                 {
-                    if !advance_all_landed && !keepboth_landed.contains(&row.relative_path) {
+                    let is_kb = advance_keepboth && keepboth_landed.contains(&row.relative_path);
+                    if !advance_all_landed && !is_kb {
                         continue;
                     }
                     let Some(done) = landed
@@ -1751,6 +1795,12 @@ impl CloudService {
                             uploaded_at: None,
                         },
                     );
+                    if is_kb {
+                        keepboth_publish_paths.push(key.to_string());
+                        if key != row.relative_path {
+                            keepboth_publish_paths.push(row.relative_path.clone());
+                        }
+                    }
                     transferred.push(row.clone());
                 }
                 idx.remote_spellings = crate::sync::spellings_after_baseline(
@@ -1768,7 +1818,17 @@ impl CloudService {
             }
         }
         idx.profile_id = profile_id.map(str::to_string);
-        if let Err(e) = save_sync_index(&idx) {
+        let tokens = if keepboth_publish_paths.is_empty() {
+            Vec::new()
+        } else {
+            crate::sync::begin_sync_intents(
+                &idx.local_path,
+                &idx.remote_path,
+                &keepboth_publish_paths,
+            )
+            .unwrap_or_default()
+        };
+        if let Err(e) = crate::sync::save_sync_index_with_intents(&idx, &tokens) {
             tracing::warn!("Failed to save AeroCloud sync index: {}", e);
         }
     }
@@ -3633,6 +3693,10 @@ impl CloudService {
                 // locally, or two-way delete propagation would remove the
                 // remote copy.
                 self.drop_baseline_for(config, comparison)?;
+                #[cfg(test)]
+                if let Some(hook) = &self.before_keepboth_rename {
+                    hook();
+                }
                 // Rename local file with Dropbox-style conflict suffix to preserve both versions
                 let mut set_aside = None;
                 if local_path.exists() {
@@ -3667,9 +3731,10 @@ impl CloudService {
                         // which a two-way sync would carry to the remote copy. A
                         // file that appeared there meanwhile is not replaced.
                         let Some(copy) = &set_aside else {
-                            if !local_path.exists() {
-                                self.record_dropped_baseline(comparison);
-                            }
+                            // Never set aside an original local copy: keep the
+                            // baseline dropped unconditionally even if another
+                            // file appeared at `local_path` in the meantime.
+                            self.record_dropped_baseline(comparison);
                             return Err(format!("KeepBoth download failed: {}", e));
                         };
                         let restored = if local_path.exists() {
@@ -3678,7 +3743,20 @@ impl CloudService {
                             std::fs::rename(copy, &local_path).map_err(|why| why.to_string())
                         };
                         return Err(match restored {
-                            Ok(()) => format!("KeepBoth download failed: {}", e),
+                            Ok(()) => {
+                                if let Ok(mut kr) = self.keepboth_restored.lock() {
+                                    let local = comparison
+                                        .local_relative_path
+                                        .as_deref()
+                                        .unwrap_or(&comparison.relative_path);
+                                    kr.insert(local.to_string());
+                                    kr.insert(comparison.relative_path.clone());
+                                    if let Some(b) = comparison.baseline_key.as_deref() {
+                                        kr.insert(b.to_string());
+                                    }
+                                }
+                                format!("KeepBoth download failed: {}", e)
+                            }
                             Err(why) => {
                                 self.record_dropped_baseline(comparison);
                                 format!(
@@ -6475,18 +6553,26 @@ mod baseline_tests {
         assert_eq!(svc.take_unsettled(), vec!["f.txt"]);
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// Run `body` with an isolated AeroFTP data root on every platform (Linux,
+    /// macOS, Windows) under `crate::test_env::lock()`, restoring the previous
+    /// test data root even on unwind (7AOOuv).
     fn with_isolated_index(body: impl std::future::Future<Output = ()>) {
+        struct DataRootGuard(Option<PathBuf>);
+        impl Drop for DataRootGuard {
+            fn drop(&mut self) {
+                let _ = crate::portable::set_test_data_root(self.0.take());
+            }
+        }
+        let _env = crate::test_env::lock();
+        let data = tempfile::tempdir().unwrap();
+        let _guard = DataRootGuard(crate::portable::set_test_data_root(Some(
+            data.path().to_path_buf(),
+        )));
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime")
             .block_on(body);
-    }
-
-    #[cfg(target_os = "linux")]
-    fn with_isolated_index(body: impl std::future::Future<Output = ()>) {
-        with_scratch_index(body);
     }
 
     struct IndexCleanupGuard(Option<PathBuf>);
@@ -6501,7 +6587,10 @@ mod baseline_tests {
     /// Full review of #1685, Major data integrity: a KeepBoth download that a
     /// process exit interrupts after the local rename must not put the remote
     /// copy at risk on the next cycle. The baseline is dropped and SAVED
-    /// before the rename, so the next cycle re-downloads instead of deleting.
+    /// BEFORE the rename (pinned at the pre-rename seam, 7AOOux/7AOOuz), a
+    /// stale concurrent index snapshot is rejected (7AOOul), and a companion
+    /// file keeps the local side non-empty so the empty-side guard cannot mask
+    /// the dropped baseline.
     #[test]
     fn a_keepboth_interrupted_after_the_rename_keeps_the_remote_copy() {
         with_isolated_index(async {
@@ -6513,7 +6602,9 @@ mod baseline_tests {
                     .map(|dir| dir.join(crate::sync::index_filename(&local_str, "/remote"))),
             );
             let local = root.path().join("f.txt");
+            let companion = root.path().join("keep.txt");
             std::fs::write(&local, b"local-v1").unwrap();
+            std::fs::write(&companion, b"same-both-sides").unwrap();
             let mut config = cfg(
                 CompareDirection::Bidirectional,
                 false,
@@ -6528,7 +6619,8 @@ mod baseline_tests {
                 ..Default::default()
             };
             provider.put("/remote/f.txt", b"remote-v1");
-            // A prior cycle synced f.txt: the baseline on disk names it.
+            provider.put("/remote/keep.txt", b"same-both-sides");
+            // A prior cycle synced f.txt and keep.txt.
             let mut index = SyncIndex::new(local_str, config.remote_folder.clone());
             index.files.insert(
                 "f.txt".to_string(),
@@ -6539,9 +6631,53 @@ mod baseline_tests {
                     uploaded_at: None,
                 },
             );
+            index.files.insert(
+                "keep.txt".to_string(),
+                SyncIndexEntry {
+                    size: 15,
+                    modified: Some(Utc::now()),
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
             save_sync_index(&index).unwrap();
 
-            let svc = CloudService::new();
+            // Capture a stale snapshot read BEFORE KeepBoth drops f.txt.
+            let stale_snapshot = crate::sync::load_sync_index_for_profile(
+                &config.local_folder.to_string_lossy(),
+                &config.remote_folder,
+                None,
+            )
+            .unwrap()
+            .expect("stale snapshot");
+
+            // Pin persistence AT the pre-rename seam (7AOOuz): before rename
+            // runs, the on-disk index must already lack f.txt while local f.txt
+            // still exists at its original path.
+            let mut svc = CloudService::new();
+            let seam_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seam_hit_clone = seam_hit.clone();
+            let seam_cfg = config.clone();
+            let seam_local = local.clone();
+            svc.before_keepboth_rename = Some(Arc::new(move || {
+                assert!(
+                    seam_local.exists(),
+                    "seam must fire BEFORE std::fs::rename moves f.txt"
+                );
+                let on_disk = crate::sync::load_sync_index_for_profile(
+                    &seam_cfg.local_folder.to_string_lossy(),
+                    &seam_cfg.remote_folder,
+                    None,
+                )
+                .unwrap()
+                .expect("index on disk before rename");
+                assert!(
+                    !on_disk.files.contains_key("f.txt"),
+                    "f.txt baseline must already be persisted as dropped before rename"
+                );
+                seam_hit_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+
             let row = cmp(
                 SyncStatus::Conflict,
                 Some(fi(8, 1_900_000_000)),
@@ -6549,7 +6685,6 @@ mod baseline_tests {
                 true,
                 false,
             );
-            // The download never lands (as if the process exited mid-download).
             let action = svc
                 .process_comparison_with_provider(
                     &mut provider,
@@ -6562,22 +6697,29 @@ mod baseline_tests {
                 action.is_err(),
                 "the interrupted download reports the failure"
             );
-            // The baseline must already be gone from the ON-DISK index: dropped and
-            // saved before the rename, not only at the end of a clean cycle.
-            let reloaded = svc.load_index(&config).expect("index on disk");
             assert!(
-                !reloaded.files.contains_key("f.txt"),
-                "baseline must be dropped and saved before the KeepBoth rename"
+                seam_hit.load(std::sync::atomic::Ordering::SeqCst),
+                "pre-rename seam must have executed"
             );
 
-            // Simulate the kill after the rename: the original path is empty, the
-            // remote still holds its copy. Next cycle must re-download, not delete.
+            // A concurrent run publishing the stale snapshot read before the
+            // KeepBoth drop must be rejected (7AOOul).
+            let stale_res = save_sync_index(&stale_snapshot);
+            assert!(
+                stale_res.is_err(),
+                "stale snapshot restoring dropped KeepBoth baseline must be rejected"
+            );
+
+            // Simulate the kill after the rename: f.txt is empty while keep.txt
+            // remains present (so empty-side guard does not trigger). Next
+            // cycle must re-download f.txt, never delete remote.
             std::fs::remove_file(&local).unwrap();
             let mut next_provider = MemoryProvider {
                 cwd: "/remote".to_string(),
                 ..Default::default()
             };
             next_provider.put("/remote/f.txt", b"remote-v1");
+            next_provider.put("/remote/keep.txt", b"same-both-sides");
             let svc2 = CloudService::new();
             svc2.init(config.clone()).await;
             let result = svc2
@@ -6591,6 +6733,75 @@ mod baseline_tests {
             );
             assert!(local.exists(), "the remote copy must be re-downloaded");
             assert_eq!(std::fs::read(&local).unwrap(), b"remote-v1");
+        });
+    }
+
+    /// CodeRabbit #1685 (7AOOux): with a valid readable baseline, an injected
+    /// index save failure in `drop_baseline_for` must abort KeepBoth before
+    /// renaming `f.txt` so no conflict copy is created.
+    #[test]
+    fn keepboth_aborts_before_rename_on_index_save_error() {
+        with_isolated_index(async {
+            let root = tempfile::tempdir().unwrap();
+            let local_str = root.path().to_string_lossy().into_owned();
+            let local = root.path().join("f.txt");
+            std::fs::write(&local, b"local-v1").unwrap();
+            let mut config = cfg(
+                CompareDirection::Bidirectional,
+                false,
+                ConflictStrategy::KeepBoth,
+            );
+            config.enabled = true;
+            config.local_folder = root.path().to_path_buf();
+            config.remote_folder = "/remote".to_string();
+            let mut index = SyncIndex::new(local_str, config.remote_folder.clone());
+            index.files.insert(
+                "f.txt".to_string(),
+                SyncIndexEntry {
+                    size: 8,
+                    modified: Some(Utc::now()),
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+            save_sync_index(&index).unwrap();
+
+            let mut provider = MemoryProvider {
+                cwd: "/remote".to_string(),
+                ..Default::default()
+            };
+            provider.put("/remote/f.txt", b"remote-v1");
+
+            let mut svc = CloudService::new();
+            svc.fail_keepboth_index_save = true;
+            let row = cmp(
+                SyncStatus::Conflict,
+                Some(fi(8, 1_900_000_000)),
+                Some(fi(9, 1_900_000_001)),
+                true,
+                false,
+            );
+            let err = svc
+                .process_comparison_with_provider(
+                    &mut provider,
+                    &config,
+                    &row,
+                    UpdatePolicy::default(),
+                )
+                .await
+                .expect_err("index save error must abort KeepBoth before rename");
+            assert!(
+                err.contains("injected KeepBoth index save failure"),
+                "{err}"
+            );
+            assert!(local.exists(), "local file must remain untouched");
+            assert_eq!(std::fs::read(&local).unwrap(), b"local-v1");
+            let entries: Vec<_> = std::fs::read_dir(root.path()).unwrap().collect();
+            assert_eq!(
+                entries.len(),
+                1,
+                "no conflict copy may be created on save error"
+            );
         });
     }
 

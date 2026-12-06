@@ -712,12 +712,25 @@ pub async fn stop_mount(id: &str) -> Result<(), String> {
 
     // Wait up to 5s for graceful exit.
     let waited = tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await;
-    if waited.is_err() {
+    let exited = if matches!(waited, Ok(Ok(_))) {
+        true
+    } else {
         let _ = entry.child.start_kill();
         // Bound the post-kill wait too: exit_app runs this cleanup inside
         // block_on on the main thread, and an unreaped child would hang the
         // quit forever with the window unresponsive.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await;
+        matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await,
+            Ok(Ok(_))
+        )
+    };
+    if !exited {
+        let mut active = ACTIVE.lock().await;
+        active.insert(id.to_string(), entry);
+        return Err(format!(
+            "Mount '{}' did not exit in time; retry unmount",
+            id
+        ));
     }
 
     Ok(())

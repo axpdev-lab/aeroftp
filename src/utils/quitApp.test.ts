@@ -59,14 +59,15 @@ describe('isQuitShortcut', () => {
 
 describe('hasActiveTransfers', () => {
   it('is false when nothing is in flight', () => {
-    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: false, cloudSyncing: false })).toBe(false);
+    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: false, cloudSyncing: false, syncRunning: false })).toBe(false);
   });
 
   it('is true when any indicator reports activity', () => {
-    expect(hasActiveTransfers({ activeTransfer: { id: 'x' }, batchPending: null, inFlight: 0, queueActive: false, cloudSyncing: false })).toBe(true);
-    expect(hasActiveTransfers({ activeTransfer: null, batchPending: Promise.resolve(), inFlight: 0, queueActive: false, cloudSyncing: false })).toBe(true);
-    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 2, queueActive: false, cloudSyncing: false })).toBe(true);
-    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: true, cloudSyncing: false })).toBe(true);
-    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: false, cloudSyncing: true })).toBe(true);
+    expect(hasActiveTransfers({ activeTransfer: { id: 'x' }, batchPending: null, inFlight: 0, queueActive: false, cloudSyncing: false, syncRunning: false })).toBe(true);
+    expect(hasActiveTransfers({ activeTransfer: null, batchPending: Promise.resolve(), inFlight: 0, queueActive: false, cloudSyncing: false, syncRunning: false })).toBe(true);
+    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 2, queueActive: false, cloudSyncing: false, syncRunning: false })).toBe(true);
+    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: true, cloudSyncing: false, syncRunning: false })).toBe(true);
+    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: false, cloudSyncing: true, syncRunning: false })).toBe(true);
+    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: false, cloudSyncing: false, syncRunning: true })).toBe(true);
   });
 });

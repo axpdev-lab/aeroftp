@@ -3108,6 +3108,7 @@ const App: React.FC = () => {
         inFlight: transfersInFlightRef.current,
         queueActive: transferQueue.hasActiveTransfersNow(),
         cloudSyncing,
+        syncRunning: Boolean(syncRunnerPendingRef.current),
       })
     ) {
       refuseQuit();
@@ -13275,7 +13276,7 @@ const App: React.FC = () => {
    * the opposite local panel's current directory. Wired to F5 / F6 and to the
    * "Copy to other panel" / "Move to other panel" context menu items.
    */
-  const transferLocalSelectionAcrossPanels = useCallback(async (mode: 'copy' | 'move', sourceOverride?: 'local' | 'local2', staged?: StagedLocalTransfer) => {
+  const transferLocalSelectionAcrossPanels = useLatestCallback(withTransferGeneration(async (mode: 'copy' | 'move', sourceOverride?: 'local' | 'local2', staged?: StagedLocalTransfer) => {
     // sourceOverride lets the right-click context menu pin which panel
     // owns the selection at the moment the menu was opened, instead of
     // racing with React state updates: showLocalContextMenu does
@@ -13410,7 +13411,7 @@ const App: React.FC = () => {
     } else if (skipped > 0) {
       notify.info(t('overwrite.title') || 'File Already Exists', `${skipped} skipped`);
     }
-  }, [activeLocalPanelId, selectedLocalFiles, selectedLocalFiles2, localFiles, localFiles2, sortedLocalFiles, sortedLocalFiles2, currentLocalPath, currentLocalPath2, loadLocalFiles, loadLocalFiles2, notify, t]);
+  }));
   // Keep the F5/F6 forward ref pointing at the latest closure so the keyboard
   // shortcut handler always invokes the up-to-date implementation.
   React.useEffect(() => {
