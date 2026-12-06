@@ -5507,7 +5507,7 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
         && !remote_path.starts_with('/')
         && provider.provider_type() == crate::providers::ProviderType::Sftp
     {
-        match provider.absolute_remote_path(&remote_path).await {
+        match provider.server_absolute_path(&remote_path).await {
             Ok(absolute) => absolute,
             Err(error) => {
                 warn!(

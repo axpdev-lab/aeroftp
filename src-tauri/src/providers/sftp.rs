@@ -3325,7 +3325,7 @@ impl StorageProvider for SftpProvider {
     /// every SFTP read does, and its folder goes through the server's
     /// `realpath`; the last component is kept as named, so a link stays the
     /// link the user asked for.
-    async fn absolute_remote_path(&mut self, path: &str) -> Result<String, ProviderError> {
+    async fn server_absolute_path(&mut self, path: &str) -> Result<String, ProviderError> {
         if path.starts_with('/') {
             return Ok(path.to_string());
         }
@@ -11102,24 +11102,24 @@ mod tests {
         provider.current_dir = "/work".to_string();
         provider.home_dir = "/home/u".to_string();
         assert_eq!(
-            provider.absolute_remote_path("report.bin").await.unwrap(),
+            provider.server_absolute_path("report.bin").await.unwrap(),
             "/work/report.bin"
         );
         assert_eq!(
             provider
-                .absolute_remote_path("sub/report.bin")
+                .server_absolute_path("sub/report.bin")
                 .await
                 .unwrap(),
             "/work/sub/report.bin"
         );
         assert_eq!(
             provider
-                .absolute_remote_path("/abs/report.bin")
+                .server_absolute_path("/abs/report.bin")
                 .await
                 .unwrap(),
             "/abs/report.bin"
         );
-        assert!(provider.absolute_remote_path(".").await.is_err());
+        assert!(provider.server_absolute_path(".").await.is_err());
     }
 
     /// Only a cancellation counts as one: a real error whose text merely

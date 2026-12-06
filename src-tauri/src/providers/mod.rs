@@ -3357,7 +3357,7 @@ pub trait StorageProvider: Send + Sync {
     /// login folder, not this session's working directory, so it must be
     /// handed this path to read the same file. An absolute `path` comes back
     /// as is; a provider that cannot resolve a relative one says so.
-    async fn absolute_remote_path(&mut self, path: &str) -> Result<String, ProviderError> {
+    async fn server_absolute_path(&mut self, path: &str) -> Result<String, ProviderError> {
         if path.starts_with('/') {
             Ok(path.to_string())
         } else {
