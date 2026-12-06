@@ -49,6 +49,56 @@ use std::path::Path;
 /// pinned by `delta_transport::tests::aerorsync_delta_progress_sink_is_the_crate_progress_sink`.
 pub type DeltaProgressSink = Box<dyn FnMut(u64, u64) + Send>;
 
+/// Metadata a classic download owes the file it writes after a delta
+/// download gave up before commit.
+///
+/// A native delta download lands the remote extended attributes and access
+/// ACL on its temporary file before the rename; the classic download that
+/// takes over writes a fresh file without them. The transport hands this
+/// back with its failure ([`DeltaTransport::download_observed`]), or before
+/// any session when the delta path could not start
+/// ([`DeltaTransport::download_metadata_policy`]). The caller stages the
+/// classic download privately, binds the metadata to the staged file
+/// ([`Self::bind`]), and only then publishes it over the target
+/// (`delta_sync_rsync::ClassicFallbackStage`), so the result does not depend
+/// on which path finished the transfer and a refusal keeps the old target.
+///
+/// No metadata value the failed session read is applied: a change to an ACL
+/// or an xattr leaves the size, the mtime and the bytes of the remote file
+/// as they were, so nothing could tell such a value was stale by the time
+/// the classic download finished.
+#[async_trait]
+pub trait ClassicFallbackMetadata: Send + Sync + std::fmt::Debug {
+    /// The metadata the transport keeps, as a message names it.
+    fn kept(&self) -> &'static str;
+
+    /// Whether a native session ran for the file, so [`Self::bind`] can run
+    /// a fresh one. Without it a classic download loses the metadata.
+    fn can_bind(&self) -> bool;
+
+    /// Whether losing metadata must fail the transfer instead of warning.
+    fn fail_on_metadata_loss(&self) -> bool;
+
+    /// Bind the remote metadata to `staged`, the file the classic download
+    /// produced and has not published yet: a fresh native session reads the
+    /// remote file at `remote_path` again and, with `staged` as the basis,
+    /// replaces it atomically by the content, extended attributes and access
+    /// ACL of that one session. `Ok` carries the session's warnings. On
+    /// `Err` (no session can bind, or the session failed) `staged` holds a
+    /// complete file without the metadata.
+    async fn bind(&self, remote_path: &str, staged: &Path) -> Result<Vec<String>, RsyncError>;
+}
+
+/// Why a [`ClassicFallbackMetadata`] that cannot bind loses the metadata.
+pub const NO_BINDING_SESSION: &str = "no native session ran for the file";
+
+/// What [`DeltaTransport::download_observed`] returns: the outcome, plus on
+/// failure the metadata a classic download that takes over owes the file.
+pub type ObservedDownload = (
+    Result<RsyncStats, RsyncError>,
+    Option<std::sync::Arc<dyn ClassicFallbackMetadata>>,
+);
+
 /// Transport abstraction over any delta-capable sync mechanism.
 ///
 /// Implementations must be `Send + Sync` because a single instance is shared
@@ -94,6 +144,31 @@ pub trait DeltaTransport: Send + Sync {
     ) -> Result<RsyncStats, RsyncError> {
         let _ = progress;
         self.download(remote_path, local_path).await
+    }
+
+    /// What a classic download owes when this transport was asked to keep
+    /// remote metadata but no session learned it (a failed probe, a batch
+    /// that could not open): the policy, with every value unknown. `None`
+    /// when the transport keeps no metadata, which is the default.
+    fn download_metadata_policy(&self) -> Option<std::sync::Arc<dyn ClassicFallbackMetadata>> {
+        None
+    }
+
+    /// [`download_with_progress`](Self::download_with_progress), plus on
+    /// failure the metadata a classic download that takes over owes the
+    /// file ([`ClassicFallbackMetadata`]). The default owes nothing: only a
+    /// transport that lands remote metadata itself overrides it.
+    async fn download_observed(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        progress: Option<DeltaProgressSink>,
+    ) -> ObservedDownload {
+        (
+            self.download_with_progress(remote_path, local_path, progress)
+                .await,
+            None,
+        )
     }
 
     /// Upload with an optional per-byte progress sink. See
@@ -195,6 +270,17 @@ pub trait DeltaBatch: Send + Sync {
         remote_path: &str,
         local_path: &Path,
     ) -> Result<RsyncStats, RsyncError>;
+
+    /// [`download`](Self::download), plus on failure the metadata a classic
+    /// download that takes over owes the file. See
+    /// [`DeltaTransport::download_observed`].
+    async fn download_observed(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+    ) -> ObservedDownload {
+        (self.download(remote_path, local_path).await, None)
+    }
 
     /// Cooperative cancel. Idempotent: subsequent calls are no-ops.
     /// Cancel after [`finalize`] is also a no-op.

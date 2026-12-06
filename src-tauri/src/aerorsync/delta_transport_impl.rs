@@ -104,7 +104,10 @@ const ATOMIC_WRITE_CHUNK_SIZE: usize = 64 * 1024;
 ///
 /// One instance is cheap to construct and safe to share across many
 /// transfers; each `upload` / `download` call builds its own SSH session
-/// and driver so the trait methods can remain `&self`.
+/// and driver so the trait methods can remain `&self`. A clone is the same
+/// policy over the same endpoint: a [`FallbackMetadata`] keeps one to bind
+/// the metadata of a classic download later.
+#[derive(Clone)]
 pub struct AerorsyncDeltaTransport {
     ssh_config: SshTransportConfig,
     min_file_size: u64,
@@ -118,6 +121,112 @@ pub struct AerorsyncDeltaTransport {
     preserve_acls: bool,
     /// X.5: turn ENOTSUP / metadata-loss warnings into hard errors.
     fail_on_metadata_loss: bool,
+}
+
+/// What a classic download owes the file it writes after a native download
+/// gave up before commit (Codex L2 3528, 3532, 3536): the transport's
+/// metadata policy and, when a native session ran for the file, the
+/// transport that ran it.
+///
+/// The native download lands the remote `user.*` extended attributes and
+/// POSIX access ACL on its temporary file before the rename. A classic SFTP
+/// download that takes over writes a fresh file without them.
+///
+/// The record carries no metadata values. Values read by the failed session
+/// describe the remote file as it was then, and the classic download reads
+/// that file again later. A change to an ACL or an xattr leaves the size,
+/// the modification time and the bytes as they were, so no comparison of
+/// the two reads can tell that the values went stale: a revoked ACL entry
+/// would come back on the copy. Instead [`Self::bind`] runs a fresh native
+/// download of the remote file onto the file the classic download staged,
+/// with that file as the basis. The bytes cost only their block signatures
+/// on the wire, and the content, the xattrs and the ACL all come from that
+/// one session: the sender reads the metadata and the data of the file in
+/// the same session, its whole-file checksum verifies the bytes, and the
+/// native commit sets the metadata on its temporary before the rename, as
+/// rsync keeps them. When no session can bind them, the metadata is lost:
+/// a warning, or under `fail_on_metadata_loss` a refusal.
+#[derive(Clone)]
+pub struct FallbackMetadata {
+    preserve_xattrs: bool,
+    preserve_acls: bool,
+    fail_on_metadata_loss: bool,
+    /// The transport whose native session ran for the file; `None` when
+    /// none ran (a failed probe, a batch that could not open), so nothing
+    /// can bind the metadata.
+    binder: Option<AerorsyncDeltaTransport>,
+}
+
+impl std::fmt::Debug for FallbackMetadata {
+    // The transport holds the SSH configuration: only whether it is there
+    // is printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FallbackMetadata")
+            .field("preserve_xattrs", &self.preserve_xattrs)
+            .field("preserve_acls", &self.preserve_acls)
+            .field("fail_on_metadata_loss", &self.fail_on_metadata_loss)
+            .field("can_bind", &self.binder.is_some())
+            .finish()
+    }
+}
+
+impl FallbackMetadata {
+    /// What a classic download owes under this policy. `binder` is the
+    /// transport whose native session ran for the file, if one did. `None`
+    /// when the policy asks for no metadata, so a classic download owes
+    /// nothing.
+    pub(crate) fn for_policy(
+        preserve_xattrs: bool,
+        preserve_acls: bool,
+        fail_on_metadata_loss: bool,
+        binder: Option<AerorsyncDeltaTransport>,
+    ) -> Option<Self> {
+        if !preserve_xattrs && !preserve_acls {
+            return None;
+        }
+        Some(Self {
+            preserve_xattrs,
+            preserve_acls,
+            fail_on_metadata_loss,
+            binder,
+        })
+    }
+
+    /// Whether a native session ran for the file, so [`Self::bind`] can
+    /// run a fresh one.
+    pub fn can_bind(&self) -> bool {
+        self.binder.is_some()
+    }
+
+    /// Whether a loss must fail the transfer instead of warning.
+    pub fn fail_on_metadata_loss(&self) -> bool {
+        self.fail_on_metadata_loss
+    }
+
+    /// The metadata the policy keeps, as a message names it.
+    pub fn kept(&self) -> &'static str {
+        match (self.preserve_xattrs, self.preserve_acls) {
+            (true, true) => "extended attributes and access ACL",
+            (true, false) => "extended attributes",
+            _ => "access ACL",
+        }
+    }
+
+    /// Bind the remote metadata to `staged`, the file a classic download
+    /// produced and has **not** published yet: a native download of
+    /// `remote_path` onto `staged`, which it uses as the basis and replaces
+    /// atomically with the content, extended attributes and access ACL of
+    /// one session. `None` when no native session ran for the file. On
+    /// `Err` the native commit did not happen and `staged` is as the
+    /// classic download left it.
+    pub async fn bind(
+        &self,
+        remote_path: &str,
+        staged: &Path,
+    ) -> Option<Result<TransferReport, TransferError>> {
+        let binder = self.binder.as_ref()?;
+        Some(binder.download_inner(remote_path, staged, None).await)
+    }
 }
 
 /// What a batch moved, reported when it closes.
@@ -272,14 +381,21 @@ impl AerorsyncDeltaTransport {
     /// single-shot path without losing the file.
     pub(crate) async fn open_batch(&self) -> Result<AerorsyncBatch, AerorsyncError> {
         let transport = RusshSessionTransport::connect(self.ssh_config.clone()).await?;
+        Ok(self.batch_over(transport))
+    }
+
+    /// The batch this transport runs over `transport`: its metadata policy,
+    /// and itself to bind the metadata of a download that falls back.
+    fn batch_over(&self, transport: RusshSessionTransport) -> AerorsyncBatch {
         let (preserve_xattrs, preserve_acls, fail_on_metadata_loss) = self.metadata_policy();
-        Ok(AerorsyncBatch::new(
+        AerorsyncBatch::new(
             transport,
             self.min_file_size,
             preserve_xattrs,
             preserve_acls,
             fail_on_metadata_loss,
-        ))
+        )
+        .with_binder(self.clone())
     }
 
     /// Single-shot upload. Constructs a fresh `SshRemoteShellTransport`
@@ -703,6 +819,44 @@ impl AerorsyncDeltaTransport {
             )
             .await
         }
+    }
+
+    /// What a classic download owes when this transport keeps remote
+    /// metadata but no native session ran for the file: the policy alone,
+    /// with nothing to bind the metadata. `None` when the transport keeps
+    /// none.
+    pub(crate) fn unknown_fallback_metadata(&self) -> Option<FallbackMetadata> {
+        FallbackMetadata::for_policy(
+            self.preserve_xattrs,
+            self.preserve_acls,
+            self.fail_on_metadata_loss,
+            None,
+        )
+    }
+
+    /// [`Self::download_inner`], plus on failure what a classic download
+    /// that takes over owes the file ([`FallbackMetadata`]), with this
+    /// transport to bind the metadata.
+    pub(crate) async fn download_reporting_fallback(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        progress: Option<crate::aerorsync::progress::ProgressSink>,
+    ) -> (
+        Result<TransferReport, TransferError>,
+        Option<FallbackMetadata>,
+    ) {
+        let result = self.download_inner(remote_path, local_path, progress).await;
+        let fallback = match &result {
+            Ok(_) => None,
+            Err(_) => FallbackMetadata::for_policy(
+                self.preserve_xattrs,
+                self.preserve_acls,
+                self.fail_on_metadata_loss,
+                Some(self.clone()),
+            ),
+        };
+        (result, fallback)
     }
 }
 
@@ -1596,6 +1750,11 @@ pub struct AerorsyncBatch {
     /// Companion of `preserve_xattrs` (X.5): turns an ENOTSUP warning into
     /// a hard error. Carried for the same reason.
     fail_on_metadata_loss: bool,
+    /// The transport that opened this batch, handed to the record of a
+    /// download that fails so the classic download that takes over can bind
+    /// the metadata ([`FallbackMetadata::bind`]). `None` for a batch built
+    /// without one (tests): the record then carries the policy alone.
+    binder: Option<AerorsyncDeltaTransport>,
 }
 
 impl AerorsyncBatch {
@@ -1617,7 +1776,15 @@ impl AerorsyncBatch {
             preserve_xattrs,
             preserve_acls,
             fail_on_metadata_loss,
+            binder: None,
         }
+    }
+
+    /// Hand `transport` to the record of each download that fails
+    /// ([`Self::download_file_reporting_fallback`]).
+    pub(crate) fn with_binder(mut self, transport: AerorsyncDeltaTransport) -> Self {
+        self.binder = Some(transport);
+        self
     }
 
     /// Reconnect the shared SSH session, retrying with exponential
@@ -1769,6 +1936,30 @@ impl AerorsyncBatch {
             .saturating_add(report.session.bytes_received);
         self.bytes_on_wire.fetch_add(on_wire, Ordering::SeqCst);
         Ok(report)
+    }
+
+    /// [`Self::download_file`], plus on failure what a classic download that
+    /// takes over owes the file ([`FallbackMetadata`]), with the transport
+    /// that opened the batch to bind the metadata.
+    pub(crate) async fn download_file_reporting_fallback(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+    ) -> (
+        Result<TransferReport, TransferError>,
+        Option<FallbackMetadata>,
+    ) {
+        let result = self.download_file(remote_path, local_path).await;
+        let fallback = match &result {
+            Ok(_) => None,
+            Err(_) => FallbackMetadata::for_policy(
+                self.preserve_xattrs,
+                self.preserve_acls,
+                self.fail_on_metadata_loss,
+                self.binder.clone(),
+            ),
+        };
+        (result, fallback)
     }
 
     /// Batch download of one file, crate-owned outcome. Mirror of
@@ -2886,6 +3077,118 @@ mod tests {
             }
         }
         assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    /// Codex L2 3536: the record of a classic fallback is the metadata
+    /// policy and, at most, the transport that can bind the metadata in a
+    /// fresh session. It carries no value the failed session read, so no
+    /// revoked ACL entry or removed xattr can come back from it, and without
+    /// a transport it binds nothing and leaves the stage as it is.
+    #[tokio::test]
+    async fn fallback_metadata_is_the_policy_and_a_binder() {
+        use crate::aerorsync::russh_session_transport::test_dummy_config;
+
+        assert!(FallbackMetadata::for_policy(false, false, true, None).is_none());
+        let dir = fresh_tempdir();
+        let staged = dir.path().join("staged.bin");
+        std::fs::write(&staged, b"classic").expect("stage");
+        for ((xattrs, acls), kept) in [
+            ((true, false), "extended attributes"),
+            ((false, true), "access ACL"),
+            ((true, true), "extended attributes and access ACL"),
+        ] {
+            let owed = FallbackMetadata::for_policy(xattrs, acls, true, None).expect("asked");
+            assert_eq!(owed.kept(), kept);
+            assert!(owed.fail_on_metadata_loss());
+            assert!(!owed.can_bind());
+            assert!(
+                owed.bind("/remote/target.bin", &staged).await.is_none(),
+                "no native session ran, so none binds"
+            );
+        }
+        assert_eq!(std::fs::read(&staged).expect("stage"), b"classic");
+
+        let transport = AerorsyncDeltaTransport::new(test_dummy_config(), 0).with_acls(true);
+        let owed =
+            FallbackMetadata::for_policy(false, true, false, Some(transport)).expect("asked");
+        assert!(owed.can_bind());
+        assert!(!owed.fail_on_metadata_loss());
+        let debug = format!("{owed:?}");
+        assert!(
+            debug.contains("can_bind: true") && !debug.contains("127.0.0.1"),
+            "the record names its binder without printing the SSH config: {debug}"
+        );
+    }
+
+    /// A single download that fails hands its own transport to the record;
+    /// the policy-only record ([`AerorsyncDeltaTransport::unknown_fallback_metadata`])
+    /// has none. The endpoint refuses the connection, so the failure comes
+    /// before any byte.
+    #[tokio::test]
+    async fn a_failed_download_hands_its_transport_to_the_record() {
+        use crate::aerorsync::russh_session_transport::test_dummy_config;
+
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+        let port = refused.local_addr().expect("local addr").port();
+        drop(refused);
+        let mut config = test_dummy_config();
+        config.port = port;
+        config.connect_timeout_ms = 2_000;
+        let transport = AerorsyncDeltaTransport::new(config, 0)
+            .with_xattrs(true)
+            .with_fail_on_metadata_loss(true);
+        let dir = fresh_tempdir();
+        let local = dir.path().join("target.bin");
+        let (result, owed) = transport
+            .download_reporting_fallback("/remote/target.bin", &local, None)
+            .await;
+        assert!(result.is_err(), "nothing listens on {port}: {result:?}");
+        let owed = owed.expect("xattrs asked for");
+        assert!(owed.can_bind() && owed.fail_on_metadata_loss());
+        assert!(!local.exists());
+
+        let policy_only = transport.unknown_fallback_metadata().expect("asked");
+        assert!(!policy_only.can_bind());
+        assert!(AerorsyncDeltaTransport::new(test_dummy_config(), 0)
+            .unknown_fallback_metadata()
+            .is_none());
+    }
+
+    /// A batch download that fails hands the record the transport that
+    /// opened the batch ([`AerorsyncDeltaTransport::open_batch`] goes through
+    /// `batch_over`); a batch built without one hands the policy alone.
+    #[tokio::test]
+    async fn a_failed_batch_download_hands_the_opening_transport_to_the_record() {
+        use crate::aerorsync::russh_session_transport::test_dummy_config;
+
+        let dir = fresh_tempdir();
+        let local = dir.path().join("target.bin");
+        let opener = AerorsyncDeltaTransport::new(test_dummy_config(), 1)
+            .with_xattrs(true)
+            .with_fail_on_metadata_loss(true);
+        let opened = opener.batch_over(RusshSessionTransport::test_with_empty_handle(
+            test_dummy_config(),
+            1,
+        ));
+        let (result, owed) = opened
+            .download_file_reporting_fallback("/remote/target.bin", &local)
+            .await;
+        assert!(result.is_err(), "the test session has no live handle");
+        let owed = owed.expect("xattrs asked for");
+        assert!(owed.can_bind() && owed.fail_on_metadata_loss());
+
+        let bare = AerorsyncBatch::new(
+            RusshSessionTransport::test_with_empty_handle(test_dummy_config(), 1),
+            1,
+            true,
+            false,
+            true,
+        );
+        let (result, owed) = bare
+            .download_file_reporting_fallback("/remote/target.bin", &local)
+            .await;
+        assert!(result.is_err());
+        assert!(!owed.expect("xattrs asked for").can_bind());
     }
 
     /// Named unsupported checksum winners are rejected at preamble time.
@@ -4836,6 +5139,151 @@ PY"#
         let _ = lane3_ssh_testuser(&key_path, &format!("rm -f '{remote_path}'"));
     }
 
+    /// (5b) Download of values longer than `MAX_FULL_DATUM`. The file list
+    /// carries only a digest for those, and stock rsync sends the value
+    /// itself only when the generator asks for it: `ITEM_REPORT_XATTR` in
+    /// the iflags plus the request section (`generator.c::itemize`,
+    /// `sender.c::send_files`). Without the request every such file failed
+    /// the native commit as "unresolved". Names sort as long, short, long,
+    /// so the request walks with a relative skip of 2 as well as 1. Two
+    /// runs: a fresh target, then a delta against a basis whose bytes, long
+    /// value and attribute set all differ from the remote.
+    #[cfg(all(ci_lane3, unix))]
+    #[tokio::test]
+    async fn delta_download_xattr_oob_live_lane_3() {
+        use crate::aerorsync::real_wire::MAX_FULL_DATUM;
+        use crate::aerorsync::xattr_fs::read_user_xattrs;
+
+        if tokio::net::TcpStream::connect("127.0.0.1:2224")
+            .await
+            .is_err()
+        {
+            eprintln!("[lane3-xattr-oob] harness not reachable on 127.0.0.1:2224: skipping");
+            return;
+        }
+        let Some(key_path) = lane3_key_path() else {
+            return;
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let remote_path = format!("/workspace/lane3-xattr-dl-oob-{nanos}.bin");
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let payload: Vec<u8> = (0..24 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let long_a: Vec<u8> = (0..100u32).map(|i| (i * 37 % 251) as u8).collect();
+        let short_b: &[u8] = b"small";
+        let long_c: Vec<u8> = (0..1000u32).map(|i| (i % 7) as u8 + b'a').collect();
+        assert!(long_a.len() > MAX_FULL_DATUM && long_a.contains(&0));
+        assert!(short_b.len() <= MAX_FULL_DATUM);
+        assert!(long_c.len() > MAX_FULL_DATUM);
+        let expected = [
+            ("user.aeroftp.a-long", long_a.as_slice()),
+            ("user.aeroftp.b-short", short_b),
+            ("user.aeroftp.c-long", long_c.as_slice()),
+        ];
+
+        use base64::Engine as _;
+        let payload_b64 = base64::engine::general_purpose::STANDARD.encode(&payload);
+        lane3_ssh_testuser(
+            &key_path,
+            &format!(
+                r#"python3 - <<'PY'
+import base64
+open("{remote_path}", "wb").write(base64.b64decode("{payload_b64}"))
+print("seeded")
+PY"#
+            ),
+        );
+        for (name, value) in expected {
+            lane3_remote_set_xattr(&key_path, &remote_path, name, value);
+        }
+
+        let assert_local = |local: &Path, run: &str| {
+            assert_eq!(
+                std::fs::read(local).expect("read downloaded file"),
+                payload,
+                "{run}: content must match the remote"
+            );
+            let mut pairs = read_user_xattrs(local).unwrap_or_default();
+            pairs.sort_by(|a, b| a.name.cmp(&b.name));
+            let got: Vec<(&str, Option<&[u8]>)> = pairs
+                .iter()
+                .map(|p| (p.name.as_str(), p.datum.bytes()))
+                .collect();
+            let want: Vec<(&str, Option<&[u8]>)> =
+                expected.iter().map(|(n, v)| (*n, Some(*v))).collect();
+            assert_eq!(
+                got, want,
+                "{run}: local attribute set must equal the remote"
+            );
+        };
+
+        let dir = fresh_tempdir();
+        let local = dir.path().join("lane3-xattr-dl-oob.bin");
+        let transport =
+            AerorsyncDeltaTransport::new(lane3_ssh_config(key_path.clone()), 0).with_xattrs(true);
+
+        let report = transport
+            .download_inner(&remote_path, &local, None)
+            .await
+            .expect("fresh download of out-of-band xattrs against stock rsync");
+        assert_eq!(report.total_size, payload.len() as u64);
+        assert_local(&local, "fresh");
+
+        let mut basis = payload.clone();
+        for byte in &mut basis[8 * 1024..9 * 1024] {
+            *byte ^= 0x5A;
+        }
+        std::fs::write(&local, &basis).expect("reseed the basis");
+        lane3_local_set_user_xattr(&local, "user.aeroftp.a-long", &[b'z'; 100]);
+        lane3_local_set_user_xattr(&local, "user.aeroftp.local-only", b"stale");
+        xattr_remove_for_test(&local, "user.aeroftp.c-long").expect("drop c-long from the basis");
+
+        let report = transport
+            .download_inner(&remote_path, &local, None)
+            .await
+            .expect("delta download of out-of-band xattrs against stock rsync");
+        assert!(
+            report.session.copy_blocks > 0,
+            "the second run must reuse basis blocks, got copy_blocks={}",
+            report.session.copy_blocks
+        );
+        assert_local(&local, "delta");
+        eprintln!(
+            "[lane3-xattr-oob] fresh and delta downloads kept {} attributes ({} and {} bytes out of band)",
+            expected.len(),
+            long_a.len(),
+            long_c.len()
+        );
+
+        let _ = lane3_ssh_testuser(&key_path, &format!("rm -f '{remote_path}'"));
+    }
+
+    /// `removexattr` for the lane-3 fixtures; `Err` when the name is absent.
+    #[cfg(all(ci_lane3, unix))]
+    fn xattr_remove_for_test(path: &Path, name: &str) -> std::io::Result<()> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let p = CString::new(path.as_os_str().as_bytes()).expect("path has no NUL");
+        let n = CString::new(name).expect("name has no NUL");
+        // SAFETY: both pointers are valid NUL-terminated strings for the call.
+        let rc = unsafe { libc::removexattr(p.as_ptr(), n.as_ptr()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
     // ACL B3 covers regular-file access ACLs only. Directory default ACL is
     // out of B3: the single-file driver has no recursive entries, so the
     // default slot stays wire-only from B1. Apply-failure atomicity remains
@@ -4895,6 +5343,17 @@ PY"#
     /// (`testuser`) without mutating the image or requiring host root.
     #[cfg(all(ci_lane3, unix))]
     fn lane3_remote_set_named_acl(key_path: &Path, remote_path: &str) {
+        lane3_remote_set_acl_text(
+            key_path,
+            remote_path,
+            r"user::rw-\nuser:65534:r--\ngroup::r--\nmask::r--\nother::r--\n",
+        );
+    }
+
+    /// Set the access ACL of a remote file from its text form, written with
+    /// `\n` escapes as a Python bytes literal reads them.
+    #[cfg(all(ci_lane3, unix))]
+    fn lane3_remote_set_acl_text(key_path: &Path, remote_path: &str, acl_text: &str) {
         let command = format!(
             r#"python3 - <<'PY'
 import ctypes
@@ -4905,7 +5364,7 @@ lib.acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.c_void_p]
 lib.acl_set_file.restype = ctypes.c_int
 lib.acl_free.argtypes = [ctypes.c_void_p]
 lib.acl_free.restype = ctypes.c_int
-text = b"user::rw-\nuser:65534:r--\ngroup::r--\nmask::r--\nother::r--\n"
+text = b"{acl_text}"
 acl = lib.acl_from_text(text)
 if not acl:
     raise SystemExit("acl_from_text failed errno=%s" % ctypes.get_errno())
@@ -5051,6 +5510,254 @@ PY"#
         let local_acl = lane3_local_acl_text(&local);
         lane3_assert_named_acl(&local_acl, "download destination");
         eprintln!("[lane3-acl] download destination ACL:\n{local_acl}");
+
+        let _ = lane3_ssh_testuser(&key_path, &format!("rm -f '{remote_path}'"));
+    }
+
+    /// Size and nanosecond mtime of a remote file, as `os.stat` reports them.
+    #[cfg(all(ci_lane3, unix))]
+    fn lane3_remote_size_mtime(key_path: &Path, remote_path: &str) -> String {
+        lane3_ssh_testuser(
+            key_path,
+            &format!(
+                r#"python3 -c "import os; s = os.stat('{remote_path}'); print(s.st_size, s.st_mtime_ns)""#
+            ),
+        )
+    }
+
+    /// Seed a remote file with `payload`, streamed over the SSH channel's
+    /// stdin: a single command argument is capped at 128 KiB
+    /// (`MAX_ARG_STRLEN`), so a payload cannot travel inside the command.
+    #[cfg(all(ci_lane3, unix))]
+    fn lane3_remote_seed(key_path: &Path, remote_path: &str, payload: &[u8]) {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("ssh")
+            .args([
+                "-p",
+                "2224",
+                "-i",
+                key_path.to_str().expect("key path is UTF-8"),
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "BatchMode=yes",
+                "testuser@127.0.0.1",
+                &format!("cat > '{remote_path}' && echo seeded"),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn ssh to seed the remote file");
+        // Dropping the handle after the write closes stdin: `cat` sees EOF.
+        child
+            .stdin
+            .take()
+            .expect("ssh stdin")
+            .write_all(payload)
+            .expect("stream the payload");
+        let out = child.wait_with_output().expect("ssh seed finished");
+        assert!(
+            out.status.success(),
+            "seed {remote_path}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "seeded");
+    }
+
+    #[cfg(all(ci_lane3, unix))]
+    fn lane3_has_named_entry(acl_text: &str) -> bool {
+        acl_text
+            .lines()
+            .any(|line| line.starts_with("user:65534:") || line.starts_with("user:nobody:"))
+    }
+
+    /// Codex L2 3536, the blocker: revoking an ACL entry on the remote file
+    /// leaves its size, mtime and bytes as they were, so nothing the failed
+    /// native session saw can tell a classic fallback that the entry is gone.
+    /// The bind reads the ACL again in a fresh session against stock rsync:
+    /// first it lands the granted entry on what a classic download staged
+    /// (bytes, no ACL), with every block matched against the stage, then,
+    /// after the revocation, it drops the entry from a stage that still
+    /// carries it, the worst case for a replayed record.
+    #[cfg(all(ci_lane3, unix))]
+    #[tokio::test]
+    async fn fallback_bind_drops_a_revoked_acl_live_lane_3() {
+        if tokio::net::TcpStream::connect("127.0.0.1:2224")
+            .await
+            .is_err()
+        {
+            eprintln!("[lane3-bind] harness not reachable on 127.0.0.1:2224: skipping");
+            return;
+        }
+        let Some(key_path) = lane3_key_path() else {
+            return;
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let remote_path = format!("/workspace/lane3-bind-acl-{nanos}.bin");
+        let payload: Vec<u8> = (0..96 * 1024u32).map(|i| (i * 31 % 253) as u8).collect();
+        lane3_remote_seed(&key_path, &remote_path, &payload);
+        lane3_remote_set_named_acl(&key_path, &remote_path);
+        lane3_assert_named_acl(
+            &lane3_remote_acl_text(&key_path, &remote_path),
+            "bind source",
+        );
+
+        let dir = fresh_tempdir();
+        let staged = dir.path().join("lane3-bind-acl.bin");
+        std::fs::write(&staged, &payload).expect("what the classic download staged");
+        assert!(!lane3_has_named_entry(&lane3_local_acl_text(&staged)));
+        let transport = AerorsyncDeltaTransport::new(lane3_ssh_config(key_path.clone()), 0)
+            .with_acls(true)
+            .with_fail_on_metadata_loss(true);
+        let owed = FallbackMetadata::for_policy(false, true, true, Some(transport)).expect("asked");
+
+        let report = owed
+            .bind(&remote_path, &staged)
+            .await
+            .expect("a native session ran")
+            .expect("bind against stock rsync");
+        assert_eq!(std::fs::read(&staged).expect("bound stage"), payload);
+        lane3_assert_named_acl(&lane3_local_acl_text(&staged), "bound stage");
+        assert_eq!(
+            (report.session.literal_bytes, report.session.matched_bytes),
+            (0, payload.len() as u64),
+            "the bytes cost only their signatures"
+        );
+
+        let before = lane3_remote_size_mtime(&key_path, &remote_path);
+        lane3_remote_set_acl_text(
+            &key_path,
+            &remote_path,
+            r"user::rw-\ngroup::r--\nother::r--\n",
+        );
+        let revoked = lane3_remote_acl_text(&key_path, &remote_path);
+        assert!(!lane3_has_named_entry(&revoked), "revocation:\n{revoked}");
+        assert_eq!(
+            lane3_remote_size_mtime(&key_path, &remote_path),
+            before,
+            "the revocation leaves size and mtime as they were"
+        );
+
+        owed.bind(&remote_path, &staged)
+            .await
+            .expect("a native session ran")
+            .expect("second bind against stock rsync");
+        assert_eq!(std::fs::read(&staged).expect("bound stage"), payload);
+        let local = lane3_local_acl_text(&staged);
+        assert!(
+            !lane3_has_named_entry(&local),
+            "the revoked entry came back on the bound stage:\n{local}"
+        );
+        eprintln!("[lane3-bind] stage ACL after the revocation:\n{local}");
+
+        let _ = lane3_ssh_testuser(&key_path, &format!("rm -f '{remote_path}'"));
+    }
+
+    /// The bind takes the remote bytes too, not only the metadata: a remote
+    /// file replaced by other bytes of the same size with the same mtime
+    /// (what a quick check would call unchanged) overwrites what the classic
+    /// download staged, and the xattrs, one of them out of band, come from
+    /// the same session. In a download the quick check belongs to the
+    /// generator (`generator.c:1809` calls `quick_check_ok`, `:617`), which
+    /// is this side, and the aerorsync generator has none: it always asks
+    /// for the file with `ITEM_TRANSFER` and the basis signatures
+    /// (`native_driver.rs`, `A2_2_DOWNLOAD_IFLAGS`).
+    #[cfg(all(ci_lane3, unix))]
+    #[tokio::test]
+    async fn fallback_bind_takes_same_size_bytes_with_the_same_mtime_live_lane_3() {
+        use crate::aerorsync::real_wire::MAX_FULL_DATUM;
+        use crate::aerorsync::xattr_fs::read_user_xattrs;
+
+        if tokio::net::TcpStream::connect("127.0.0.1:2224")
+            .await
+            .is_err()
+        {
+            eprintln!("[lane3-bind] harness not reachable on 127.0.0.1:2224: skipping");
+            return;
+        }
+        let Some(key_path) = lane3_key_path() else {
+            return;
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let remote_path = format!("/workspace/lane3-bind-bytes-{nanos}.bin");
+        let remote_bytes: Vec<u8> = (0..32 * 1024u32).map(|i| (i % 211) as u8).collect();
+        let staged_bytes: Vec<u8> = remote_bytes.iter().map(|b| b ^ 0xA5).collect();
+        lane3_remote_seed(&key_path, &remote_path, &remote_bytes);
+        let long_value: Vec<u8> = (0..200u32).map(|i| (i % 26) as u8 + b'a').collect();
+        assert!(long_value.len() > MAX_FULL_DATUM);
+        lane3_remote_set_xattr(
+            &key_path,
+            &remote_path,
+            "user.aeroftp.bind-long",
+            &long_value,
+        );
+        lane3_remote_set_xattr(&key_path, &remote_path, "user.aeroftp.bind-short", b"v2");
+        let mtime_s = 1_700_000_000i64;
+        let out = lane3_ssh_testuser(
+            &key_path,
+            &format!(
+                r#"python3 -c "import os; os.utime('{remote_path}', ({mtime_s}, {mtime_s})); print('ok')""#
+            ),
+        );
+        assert_eq!(out, "ok");
+
+        let dir = fresh_tempdir();
+        let staged = dir.path().join("lane3-bind-bytes.bin");
+        std::fs::write(&staged, &staged_bytes).expect("an older classic copy");
+        lane3_local_set_user_xattr(&staged, "user.aeroftp.bind-short", b"v1");
+        lane3_local_set_user_xattr(&staged, "user.aeroftp.stale", b"gone on the remote");
+        filetime::set_file_mtime(&staged, filetime::FileTime::from_unix_time(mtime_s, 0))
+            .expect("same mtime as the remote");
+        assert_eq!(
+            lane3_remote_size_mtime(&key_path, &remote_path),
+            format!("{} {}", staged_bytes.len(), mtime_s as i128 * 1_000_000_000),
+            "size and mtime agree with the stage"
+        );
+
+        let transport = AerorsyncDeltaTransport::new(lane3_ssh_config(key_path.clone()), 0)
+            .with_xattrs(true)
+            .with_fail_on_metadata_loss(true);
+        let owed = FallbackMetadata::for_policy(true, false, true, Some(transport)).expect("asked");
+        let report = owed
+            .bind(&remote_path, &staged)
+            .await
+            .expect("a native session ran")
+            .expect("bind against stock rsync");
+        assert_eq!(
+            std::fs::read(&staged).expect("bound stage"),
+            remote_bytes,
+            "the bind takes the remote bytes"
+        );
+        assert_eq!(
+            (report.session.literal_bytes, report.session.matched_bytes),
+            (remote_bytes.len() as u64, 0),
+            "no block of the stage matches the remote bytes"
+        );
+        let mut pairs = read_user_xattrs(&staged).unwrap_or_default();
+        pairs.sort_by(|a, b| a.name.cmp(&b.name));
+        let got: Vec<(&str, Option<&[u8]>)> = pairs
+            .iter()
+            .map(|p| (p.name.as_str(), p.datum.bytes()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("user.aeroftp.bind-long", Some(long_value.as_slice())),
+                ("user.aeroftp.bind-short", Some(b"v2".as_slice())),
+            ],
+            "the stage carries exactly the remote attributes"
+        );
 
         let _ = lane3_ssh_testuser(&key_path, &format!("rm -f '{remote_path}'"));
     }

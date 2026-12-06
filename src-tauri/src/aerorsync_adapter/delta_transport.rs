@@ -21,12 +21,14 @@ use std::path::Path;
 use async_trait::async_trait;
 
 use crate::aerorsync::delta_transport_impl::{
-    AerorsyncBatch, AerorsyncDeltaTransport, AERORSYNC_TRANSPORT_NAME,
+    AerorsyncBatch, AerorsyncDeltaTransport, FallbackMetadata, AERORSYNC_TRANSPORT_NAME,
 };
 use crate::aerorsync_adapter::errors::{
     probe_error_to_rsync, probe_to_capability, report_to_rsync_stats, to_rsync_error,
 };
-use crate::delta_transport::{BatchStats, DeltaBatch, DeltaTransport};
+use crate::delta_transport::{
+    BatchStats, ClassicFallbackMetadata, DeltaBatch, DeltaTransport, ObservedDownload,
+};
 use crate::rsync_over_ssh::{RsyncCapability, RsyncError, RsyncStats};
 
 #[async_trait]
@@ -90,6 +92,25 @@ impl DeltaTransport for AerorsyncDeltaTransport {
             .await
             .map(report_to_rsync_stats)
             .map_err(to_rsync_error)
+    }
+
+    async fn download_observed(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        progress: Option<crate::aerorsync::progress::ProgressSink>,
+    ) -> ObservedDownload {
+        let (result, owed) = self
+            .download_reporting_fallback(remote_path, local_path, progress)
+            .await;
+        (
+            result.map(report_to_rsync_stats).map_err(to_rsync_error),
+            owed.map(owed_metadata),
+        )
+    }
+
+    fn download_metadata_policy(&self) -> Option<std::sync::Arc<dyn ClassicFallbackMetadata>> {
+        self.unknown_fallback_metadata().map(owed_metadata)
     }
 
     async fn upload(&self, local_path: &Path, remote_path: &str) -> Result<RsyncStats, RsyncError> {
@@ -168,6 +189,20 @@ impl DeltaBatch for AerorsyncBatch {
             .map_err(to_rsync_error)
     }
 
+    async fn download_observed(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+    ) -> ObservedDownload {
+        let (result, owed) = self
+            .download_file_reporting_fallback(remote_path, local_path)
+            .await;
+        (
+            result.map(report_to_rsync_stats).map_err(to_rsync_error),
+            owed.map(owed_metadata),
+        )
+    }
+
     fn cancel(&self) {
         self.cancel_batch();
     }
@@ -180,6 +215,37 @@ impl DeltaBatch for AerorsyncBatch {
             session_count: totals.session_count,
             partial: totals.partial,
         })
+    }
+}
+
+/// The module's [`FallbackMetadata`] as the application's
+/// [`ClassicFallbackMetadata`].
+fn owed_metadata(owed: FallbackMetadata) -> std::sync::Arc<dyn ClassicFallbackMetadata> {
+    std::sync::Arc::new(owed)
+}
+
+#[async_trait]
+impl ClassicFallbackMetadata for FallbackMetadata {
+    fn kept(&self) -> &'static str {
+        FallbackMetadata::kept(self)
+    }
+
+    fn can_bind(&self) -> bool {
+        FallbackMetadata::can_bind(self)
+    }
+
+    fn fail_on_metadata_loss(&self) -> bool {
+        FallbackMetadata::fail_on_metadata_loss(self)
+    }
+
+    async fn bind(&self, remote_path: &str, staged: &Path) -> Result<Vec<String>, RsyncError> {
+        match FallbackMetadata::bind(self, remote_path, staged).await {
+            Some(Ok(report)) => Ok(report.warnings),
+            Some(Err(e)) => Err(to_rsync_error(e)),
+            None => Err(RsyncError::ProbeFailed(
+                crate::delta_transport::NO_BINDING_SESSION.into(),
+            )),
+        }
     }
 }
 

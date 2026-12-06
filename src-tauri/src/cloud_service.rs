@@ -2742,7 +2742,6 @@ impl CloudService {
                     }
                 };
                 let path = entry.path();
-
                 // Use symlink_metadata to avoid following symlinks (CF-007)
                 let metadata = match path.symlink_metadata() {
                     Ok(m) => m,
@@ -2755,6 +2754,12 @@ impl CloudService {
                         continue;
                     }
                 };
+
+                if metadata.is_dir()
+                    && crate::providers::atomic_write::is_download_staging_name(&entry.file_name())
+                {
+                    continue;
+                }
 
                 // Skip symlinks entirely to prevent symlink-following attacks
                 if metadata.file_type().is_symlink() {
@@ -3127,6 +3132,11 @@ impl CloudService {
                 let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                     continue;
                 };
+                if crate::providers::atomic_write::is_download_staging_dir_name(&name)
+                    && entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                {
+                    continue;
+                }
                 let key = if prefix.is_empty() {
                     name
                 } else {
@@ -7099,6 +7109,42 @@ mod baseline_tests {
         // No prior baseline still wins: nothing was ever baselined, so there is
         // nothing to delete and nothing to protect.
         assert!(!CloudService::delete_safety_trips(0, false, false, 0, true));
+    }
+
+    /// Codex L2 3536: the full AeroCloud scan, and the probe that looks for a
+    /// real source file before a delete, leave a download's private stage
+    /// folder out at any depth, as the incremental scan and the watchers do.
+    /// No exclude is configured.
+    #[tokio::test]
+    async fn the_full_scan_and_the_source_probe_skip_a_download_stage_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join("album").join(".aeroftp-fallback-dl-Ab12");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        std::fs::write(stage.join("photo.jpg"), b"staged").unwrap();
+        std::fs::write(stage.join("nested").join("deep.jpg"), b"staged").unwrap();
+        let config = CloudConfig {
+            local_folder: root.path().to_path_buf(),
+            exclude_patterns: Vec::new(),
+            ..Default::default()
+        };
+        assert!(
+            !CloudService::local_source_has_syncable_file(&config).unwrap(),
+            "a staged file is no source"
+        );
+
+        std::fs::write(root.path().join("album").join("photo.jpg"), b"published").unwrap();
+        let (files, complete) = CloudService::new()
+            .scan_local_folder(&config)
+            .await
+            .unwrap();
+        assert!(complete);
+        assert!(files.contains_key("album/photo.jpg"), "{:?}", files.keys());
+        assert!(
+            files.keys().all(|key| !key.contains(".aeroftp-")),
+            "{:?}",
+            files.keys()
+        );
+        assert!(CloudService::local_source_has_syncable_file(&config).unwrap());
     }
 
     // ---- CLAUDE-AV-B3-16: local scan completeness ----

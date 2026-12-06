@@ -42,10 +42,11 @@ use crate::aerorsync::native_driver::{
     ITEM_REPORT_XATTR,
 };
 use crate::aerorsync::real_wire::{
-    decode_delta_stream, decode_id_list, decode_ndx, decode_varint, encode_item_flags, encode_ndx,
-    encode_varint, is_device_mode, is_directory_mode, is_regular_mode, is_special_mode,
-    is_symlink_mode, resolve_xattr_datum_section, FileListCodecState, FileListDecodeOutcome,
-    FileListEntry, FileListStreamDecoder, IdNameList, RealWireError, XattrPair,
+    decode_id_list, decode_ndx, decode_varint, encode_item_flags, encode_ndx,
+    encode_xattr_request_section, is_device_mode, is_directory_mode, is_regular_mode,
+    is_special_mode, is_symlink_mode, resolve_xattr_datum_section, DeltaStreamDecoder,
+    DeltaStreamGrammar, FileListCodecState, FileListDecodeOutcome, FileListEntry,
+    FileListStreamDecoder, IdNameList, RealWireError, SumHead, XattrPair,
     MAX_FILE_LIST_ENTRY_BYTES, NDX_DEL_STATS, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
 };
 use crate::aerorsync::session_state::{ResolvedMetadata, SessionTables};
@@ -753,26 +754,6 @@ const TREE_PHASE_NDX_DONE_COUNT: usize = 4;
 /// (sender.c:234-258): S + 3 in download, then stats, then one final one.
 const TREE_SENDER_ECHO_EXTRA: i32 = 3;
 
-/// Generator-side xattr request section (`xattrs.c::send_xattr_request`):
-/// one skip varint per over-threshold attribute (the distance from the
-/// previous one, starting from a notional -1, so the first record is
-/// always 1), then a single `varint(0)`. Sent between the iflags and the
-/// sum_head when the iflags carry `ITEM_REPORT_XATTR`; a set of small-only
-/// attributes still emits the bare terminator.
-fn encode_xattr_request_section(pairs: &[XattrPair]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut previous: isize = -1;
-    for (index, pair) in pairs.iter().enumerate() {
-        if !pair.datum.is_out_of_band() {
-            continue;
-        }
-        out.extend_from_slice(&encode_varint((index as isize - previous) as i32));
-        previous = index as isize;
-    }
-    out.extend_from_slice(&encode_varint(0));
-    out
-}
-
 fn ingest_segment(
     seg: &DirSegment,
     by_ndx: &mut std::collections::HashMap<i32, TreeEntry>,
@@ -1010,7 +991,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             }
             // Regular file: send ndx + iflags (+ xattr request section) +
             // sum_head, wait for the echo.
-            self.send_tree_file_request(dest_root, &entry, adapter)
+            let local_head = self
+                .send_tree_file_request(dest_root, &entry, adapter)
                 .await?;
             let want = entry.ndx;
             state.awaiting_file_echo = Some(want);
@@ -1042,6 +1024,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     dest_root,
                     &entry,
                     echo_iflags,
+                    &local_head,
                     &options,
                     adapter,
                     &mut state,
@@ -1129,8 +1112,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         dest_root: &Path,
         entry: &TreeEntry,
         adapter: &dyn crate::aerorsync::engine_adapter::DeltaEngineAdapter,
-    ) -> Result<(), AerorsyncError> {
-        use crate::aerorsync::real_wire::{encode_sum_block, encode_sum_head, SumBlock, SumHead};
+    ) -> Result<SumHead, AerorsyncError> {
+        use crate::aerorsync::real_wire::{encode_sum_block, encode_sum_head, SumBlock};
         let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
         let baseline: Vec<u8> = match tokio::fs::metadata(&local).await {
             Ok(md) if md.is_file() => tokio::fs::read(&local).await.unwrap_or_default(),
@@ -1200,7 +1183,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         for b in &sum_blocks {
             payload.extend_from_slice(&encode_sum_block(b));
         }
-        self.write_data_frame(&payload).await
+        self.write_data_frame(&payload).await?;
+        Ok(head)
     }
 
     /// Read until the echo of `want`: consume its ndx AND its 2-byte
@@ -1393,6 +1377,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         dest_root: &Path,
         entry: &TreeEntry,
         echo_iflags: u16,
+        local_head: &SumHead,
         options: &TreeDownloadOptions,
         adapter: &dyn crate::aerorsync::engine_adapter::DeltaEngineAdapter,
         state: &mut TreeListState,
@@ -1474,16 +1459,18 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 },
             }
         }
-        // The sender's answer carries its own sum_head after the iflags
-        // (already consumed by wait_tree_echo): skip it before the delta.
-        // The count feeds decode_delta_stream below as Some(head.count).
+        // The sender's answer carries its echo of our sum_head after the
+        // iflags (already consumed by wait_tree_echo). The range check
+        // below uses the count of the table WE sent, never the echo: an
+        // echo larger than our table must not let an index outside the
+        // baseline pass the parser. A disagreeing echo is a stream error.
         let sum_head_count: Option<i32> = loop {
             self.check_cancel("tree file sum_head")?;
             if !state.buffered.is_empty() {
                 match crate::aerorsync::real_wire::decode_sum_head(&state.buffered) {
-                    Ok((head, consumed)) => {
+                    Ok((echo, consumed)) => {
                         state.buffered.drain(..consumed);
-                        break Some(head.count);
+                        break Some(tree_sum_head_echo_count(local_head, &echo)?);
                     }
                     Err(RealWireError::TruncatedBuffer { .. }) => {}
                     Err(e) => return Err(map_realwire_error(e, "tree file sum_head")),
@@ -1492,33 +1479,50 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             let p = self.next_data_frame(sink).await?;
             state.buffered.extend_from_slice(&p);
         };
-        let (ops, file_checksum) = loop {
+        // Fused incremental decode (MRSYNC01 D-DL-QUAD): the decoder
+        // consumes `state.buffered` and each pulled frame exactly once,
+        // so the per-file cost is O(stream) instead of the old
+        // re-parse-everything-per-frame loop. Bytes past the checksum
+        // trailer come back through `take_leftover` and stay in
+        // `state.buffered` for the next entry (C1).
+        let delta_grammar = match grammar {
+            TreeDeltaGrammar::Compressed => DeltaStreamGrammar::Compressed,
+            TreeDeltaGrammar::Raw => DeltaStreamGrammar::Raw,
+        };
+        // Both grammars range-check matches against the sender's
+        // sum_head count (review R3).
+        let mut decoder = DeltaStreamDecoder::new(delta_grammar, file_checksum_len, sum_head_count);
+        // Known limit, tracked for B3.4: the tree path still collects
+        // this file's ops and applies them in one batch against a
+        // baseline read whole (`apply_delta` below), so its memory is
+        // O(file). Only the single-file paths stream end to end.
+        let mut ops = Vec::new();
+        'delta: loop {
             self.check_cancel("tree file delta")?;
             if !state.buffered.is_empty() {
-                let decoded = match grammar {
-                    // Compressed sessions share the single-file decoder;
-                    // there is no second copy of the grammar here.
-                    TreeDeltaGrammar::Compressed => {
-                        decode_delta_stream(&state.buffered, file_checksum_len, sum_head_count)
-                            .map(|(report, consumed)| (report.ops, report.file_checksum, consumed))
-                    }
-                    TreeDeltaGrammar::Raw => {
-                        decode_delta_stream_raw(&state.buffered, file_checksum_len)
-                    }
-                };
-                match decoded {
-                    Ok((ops, csum, consumed)) => {
-                        state.buffered.drain(..consumed);
-                        break (ops, csum);
-                    }
+                decoder.feed(&state.buffered);
+                state.buffered.clear();
+            }
+            loop {
+                match decoder.next_op() {
+                    Ok(Some(op)) => ops.push(op),
+                    Ok(None) => break 'delta,
                     Err(RealWireError::DeltaTokenTruncated { .. })
-                    | Err(RealWireError::TruncatedBuffer { .. }) => {}
-                    Err(e) => return Err(map_realwire_error(e, "tree file delta")),
+                    | Err(RealWireError::TruncatedBuffer { .. }) => break,
+                    Err(e) => {
+                        // Keep whatever the decoder already pulled past
+                        // the stream boundary available to the next
+                        // entry even on the error path.
+                        state.buffered = decoder.take_leftover();
+                        return Err(map_realwire_error(e, "tree file delta"));
+                    }
                 }
             }
             let p = self.next_data_frame(sink).await?;
-            state.buffered.extend_from_slice(&p);
-        };
+            decoder.feed(&p);
+        }
+        let file_checksum = decoder.file_checksum().to_vec();
+        state.buffered = decoder.take_leftover();
         let baseline: Vec<u8> = match tokio::fs::metadata(&local).await {
             Ok(md) if md.is_file() => tokio::fs::read(&local).await.unwrap_or_default(),
             _ => Vec::new(),
@@ -1590,83 +1594,45 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     }
 }
 
-/// Decode an uncompressed (no `-z`) delta token stream: int32 LE tokens,
-/// `0` = end of file data, `> 0` = literal of that many raw bytes,
-/// `< 0` = single-block match `-(tag + 1)`, then the `checksum_len`-byte
-/// whole-file checksum. Measured on the b0c0 no-`-z` captures
-/// (`capture/decode_rsync_wire.py`: `tok = int32; 0 end; >0 literal; <0 match`).
-/// Returns the ops, the file checksum and the consumed byte count.
 /// Which delta grammar the sender uses in this session. The choice comes
 /// from the negotiated compression alone, read through
-/// `AerorsyncDriver::literal_compression` (native_driver.rs:4123, over
-/// `negotiated_compression_algo` at native_driver.rs:4111), never from test
-/// argv: with a negotiated compressor the tokens follow the compressed
-/// grammar and the tree path shares the single-file decoder; without
-/// compression the tokens are raw int32 LE and `decode_delta_stream_raw`
-/// reads them.
+/// `AerorsyncDriver::literal_compression`, never from test argv: with a
+/// negotiated compressor the tokens follow the compressed grammar; without
+/// compression the tokens are raw int32 LE (`simple_send_token`). A
+/// compressor this client cannot decode (`zlib`, `lz4`) still makes the
+/// sender use the compressed grammar (`token.c` `send_token`), so it maps
+/// to `Compressed` and fails on its first literal with a named error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TreeDeltaGrammar {
     Compressed,
     Raw,
 }
 
-pub(crate) fn tree_delta_grammar(compression: &LiteralCompression) -> TreeDeltaGrammar {
-    match compression {
-        LiteralCompression::None | LiteralCompression::Unsupported(_) => TreeDeltaGrammar::Raw,
-        LiteralCompression::Zstd | LiteralCompression::Deflate => TreeDeltaGrammar::Compressed,
+/// The block count the delta of one tree entry may address: the count of
+/// the table this client sent. The sender echoes that sum_head before
+/// the delta (`sender.c` `write_sum_head`); an echo whose count or block
+/// length differs from what was sent is a stream error.
+pub(crate) fn tree_sum_head_echo_count(
+    local: &SumHead,
+    echo: &SumHead,
+) -> Result<i32, AerorsyncError> {
+    if echo.count != local.count || echo.block_length != local.block_length {
+        return Err(AerorsyncError::invalid_frame(format!(
+            "tree file sum_head echo (count {}, block length {}) differs from the \
+             request (count {}, block length {})",
+            echo.count, echo.block_length, local.count, local.block_length
+        )));
     }
+    Ok(local.count)
 }
 
-fn decode_delta_stream_raw(
-    buf: &[u8],
-    checksum_len: usize,
-) -> Result<(Vec<crate::aerorsync::real_wire::DeltaOp>, Vec<u8>, usize), RealWireError> {
-    use crate::aerorsync::real_wire::DeltaOp;
-    let mut cursor = 0usize;
-    let mut ops = Vec::new();
-    loop {
-        if buf.len() < cursor + 4 {
-            return Err(RealWireError::DeltaTokenTruncated {
-                at: "raw_token",
-                needed: 4,
-                available: buf.len() - cursor,
-            });
-        }
-        let tag = i32::from_le_bytes(buf[cursor..cursor + 4].try_into().unwrap());
-        cursor += 4;
-        if tag == 0 {
-            break;
-        }
-        if tag > 0 {
-            let len = tag as usize;
-            if buf.len() < cursor + len {
-                return Err(RealWireError::DeltaTokenTruncated {
-                    at: "raw_literal",
-                    needed: len,
-                    available: buf.len() - cursor,
-                });
-            }
-            ops.push(DeltaOp::Literal {
-                compressed_payload: buf[cursor..cursor + len].to_vec(),
-            });
-            cursor += len;
-        } else {
-            ops.push(DeltaOp::CopyRun {
-                start_token_index: -(tag + 1),
-                run_length: 1,
-            });
-        }
+pub(crate) fn tree_delta_grammar(compression: &LiteralCompression) -> TreeDeltaGrammar {
+    match compression {
+        LiteralCompression::None => TreeDeltaGrammar::Raw,
+        LiteralCompression::Zstd
+        | LiteralCompression::Deflate
+        | LiteralCompression::Unsupported(_) => TreeDeltaGrammar::Compressed,
     }
-    if buf.len() < cursor + checksum_len {
-        return Err(RealWireError::TruncatedBuffer {
-            at: "raw_checksum",
-            needed: checksum_len,
-            available: buf.len() - cursor,
-        });
-    }
-    let file_checksum = buf[cursor..cursor + checksum_len].to_vec();
-    cursor += checksum_len;
-    Ok((ops, file_checksum, cursor))
 }
 
 /// Best-effort mtime set (seconds + nanoseconds), like the single-file path.
@@ -1883,5 +1849,35 @@ mod tests {
             .expect("an io_error terminator must not abort the tree");
         assert_eq!(start.initial.entries.len(), 1);
         assert_eq!(start.state.io_error, 2);
+    }
+
+    /// Codex L2 review 3524, finding 7: the tree range check uses the
+    /// count of the table this client sent. An echo that claims more
+    /// blocks (or another block length) is refused instead of widening
+    /// the range the delta may address.
+    #[test]
+    fn tree_sum_head_echo_count_uses_the_local_table() {
+        let local = SumHead {
+            count: 3,
+            block_length: 700,
+            checksum_length: 2,
+            remainder_length: 100,
+        };
+        assert_eq!(tree_sum_head_echo_count(&local, &local).unwrap(), 3);
+        let wider = SumHead { count: 9, ..local };
+        let err = tree_sum_head_echo_count(&local, &wider).unwrap_err();
+        assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame);
+        let other_block = SumHead {
+            block_length: 1400,
+            ..local
+        };
+        assert!(tree_sum_head_echo_count(&local, &other_block).is_err());
+        let empty = SumHead {
+            count: 0,
+            block_length: 0,
+            checksum_length: 0,
+            remainder_length: 0,
+        };
+        assert_eq!(tree_sum_head_echo_count(&empty, &empty).unwrap(), 0);
     }
 }

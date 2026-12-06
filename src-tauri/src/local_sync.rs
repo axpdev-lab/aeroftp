@@ -172,14 +172,22 @@ async fn copy_file_with_global_bandwidth(src: &Path, temp: &Path) -> std::io::Re
 
 /// Whether the mirror walk enters or reports `entry`: an excluded directory is
 /// not entered (its subtree is excluded); an excluded file is still walked so
-/// the report lists it as skipped.
+/// the report lists it as skipped. A download's private stage folder is
+/// neither entered nor reported: it is not content yet.
 fn mirror_walk_keeps(
     source: &Path,
     entry: &walkdir::DirEntry,
     excludes: &crate::sync_exclude::ExcludeMatcher,
 ) -> bool {
-    entry.depth() == 0
-        || !entry.file_type().is_dir()
+    if entry.depth() == 0 {
+        return true;
+    }
+    if entry.file_type().is_dir()
+        && crate::providers::atomic_write::is_download_staging_name(entry.file_name())
+    {
+        return false;
+    }
+    !entry.file_type().is_dir()
         || !entry
             .path()
             .strip_prefix(source)
@@ -514,6 +522,21 @@ mod tests {
                 .unwrap();
         // app.js and notes.tmp (reported as skipped); nothing under Node_Modules.
         assert_eq!(count_mirror_files(root, &excludes), 2);
+    }
+
+    /// Codex L2 3536: with no exclude, the mirror walk neither enters nor
+    /// reports a download's private stage folder.
+    #[test]
+    fn the_mirror_walk_skips_a_download_stage_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let stage = root.join("web/.aeroftp-fallback-dl-Ab12");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        std::fs::write(stage.join("app.js"), b"x").unwrap();
+        std::fs::write(stage.join("nested/i.js"), b"x").unwrap();
+        std::fs::write(root.join("web/app.js"), b"x").unwrap();
+        let excludes = crate::sync::compile_excludes(&[]).unwrap();
+        assert_eq!(count_mirror_files(root, &excludes), 1);
     }
 
     #[test]

@@ -6685,6 +6685,12 @@ async fn prepare_ftp_upload_entries<R: tauri::Runtime>(
                 }
             };
 
+            // A download's private stage folder is not content yet.
+            if file_type.is_dir()
+                && crate::providers::atomic_write::is_download_staging_dir_name(&name)
+            {
+                continue;
+            }
             if file_type.is_symlink() {
                 result.files_skipped += 1;
                 crate::transfer_event_sink::emit_gui_transfer_event(
@@ -12260,6 +12266,15 @@ async fn copy_dir_recursive_cancellable(
             continue;
         }
         if metadata.is_dir() {
+            if crate::providers::atomic_write::is_download_staging_name(&entry.file_name()) {
+                if links == NestedLinks::Recreate {
+                    return Err(format!(
+                        "Cannot move a directory containing a download stage: {}",
+                        src_path.display()
+                    ));
+                }
+                continue;
+            }
             Box::pin(copy_dir_recursive_cancellable(
                 &src_path,
                 &dst_path,
@@ -12297,6 +12312,30 @@ mod local_link_tests {
         copy_dir_recursive, copy_local_file_with, copy_then_delete_local, local_delete_walks_into,
         remove_local_file_or_link,
     };
+
+    #[tokio::test]
+    async fn folder_copy_skips_stage_and_cross_device_move_keeps_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let stage = source.join(".aeroftp-fallback-dl-active");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("partial"), b"pending").unwrap();
+        std::fs::write(source.join(".aeroftp-fallback-dl-notes"), b"published").unwrap();
+        let copied = dir.path().join("copied");
+        copy_dir_recursive(&source, &copied, 0, super::NestedLinks::Skip)
+            .await
+            .unwrap();
+        assert!(!copied.join(".aeroftp-fallback-dl-active").exists());
+        assert_eq!(
+            std::fs::read(copied.join(".aeroftp-fallback-dl-notes")).unwrap(),
+            b"published"
+        );
+        assert!(copy_then_delete_local(&source, &dir.path().join("moved"))
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(stage.join("partial")).unwrap(), b"pending");
+        assert!(source.join(".aeroftp-fallback-dl-notes").is_file());
+    }
 
     /// Deep-scan 39, 40: a folder moved across devices arrives with the links
     /// inside it, as links, and their targets are left alone; a copy still
@@ -19187,7 +19226,8 @@ pub async fn get_local_files_recursive_checked(
                 .map(|p| crate::sync::normalize_relative_key(&p.to_string_lossy()))
                 .unwrap_or_else(|_| name.clone());
 
-            // Skip excluded paths
+            // Skip excluded paths, and a download's private stage folder with
+            // what it holds: it is not content yet.
             if excludes.is_excluded(&relative_path) {
                 continue;
             }
@@ -19216,6 +19256,9 @@ pub async fn get_local_files_recursive_checked(
             }
 
             let is_dir = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            if is_dir && crate::providers::atomic_write::is_download_staging_dir_name(&name) {
+                continue;
+            }
 
             let modified = metadata.as_ref().and_then(|m| {
                 m.modified().ok().map(|t| {
@@ -35383,6 +35426,27 @@ mod scan_completeness_gate_tests {
         get_local_files_recursive_checked(root, root, &[], false, None, None, None)
             .await
             .expect("walk should not hard-error")
+    }
+
+    /// Codex L2 3536: the GUI compare scan, which plans uploads, leaves a
+    /// download's private stage folder out at any depth, with no exclude,
+    /// and stays complete.
+    #[tokio::test]
+    async fn the_compare_scan_skips_a_download_stage_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("sub").join(".aeroftp-fallback-dl-Ab12");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        std::fs::write(stage.join("file.bin"), b"staged").unwrap();
+        std::fs::write(stage.join("nested").join("deep.bin"), b"staged").unwrap();
+        std::fs::write(dir.path().join("sub").join("file.bin"), b"published").unwrap();
+        let (files, completeness) = scan(dir.path().to_str().unwrap()).await;
+        assert!(completeness.is_complete());
+        assert!(files.contains_key("sub/file.bin"), "{:?}", files.keys());
+        assert!(
+            files.keys().all(|key| !key.contains(".aeroftp-")),
+            "{:?}",
+            files.keys()
+        );
     }
 
     #[cfg(unix)]
