@@ -4001,6 +4001,7 @@ mod b3_2_reactive {
                 ReplayEvent::Stats(b) => format!("Stats({})", b.len()),
                 ReplayEvent::FinalDone(_) => "FinalDone".to_string(),
                 ReplayEvent::Oob(b) => format!("Oob({})", b.len()),
+                ReplayEvent::Act(n, _) => format!("Act({n})"),
             })
             .collect()
     }
