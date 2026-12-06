@@ -400,6 +400,16 @@
                 "copyKept": "Upphafsmappan {path} á sér enga samsvörun í {mode}-ham og var haldið óbreyttri."
             }
         },
+        "connectUrl": {
+            "title": "Tengjast URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Innskráningarskemu opna samsvarandi vistað prófíl",
+            "password": "Aðgangsorð (valfrjálst, vistað í hvelfingunni)",
+            "inlinePasswordWarning": "Þessi URL inniheldur aðgangsorð í hreinum texta. Notaðu aðgangsorðareitinn eða vistað prófíl svo leyndarmálið lendi ekki í URL-inu.",
+            "saveToServers": "Vista í Þjónarnir mínir",
+            "profileName": "Prófílsheiti",
+            "saveSignInHint": "Innskráningarskemu opna núverandi vistað prófíl"
+        },
         "browser": {
             "remote": "Fjartengdur",
             "local": "Staðbundinn",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "Flytja inn {name}",
             "exportAccountUnbound": "Prófillistinn er ekki tengdur við reikning; ekkert var flutt út.",
             "exportAccountChanged": "Virkalegur reikningur breyttist; ekkert var flutt út.",
-            "exportAccountChangedDuringSave": "Virkalegur reikningur breyttist á meðan vista glugginn var opinn; ekkert var flutt út."
+            "exportAccountChangedDuringSave": "Virkalegur reikningur breyttist á meðan vista glugginn var opinn; ekkert var flutt út.",
+            "autostartStoreDesc": "Í Microsoft Store-útgáfunni stjórnar pakkinn ræsingu við innskráningu (StartupTask).",
+            "autostartStoreDisabledByUser": "Slökkt er á ræsingu AeroFTP í Windows. Kveiktu á henni í Verkefnastjóri > Ræsingarforrit og opnaðu síðan Stillingar aftur.",
+            "autostartStoreDisabledByPolicy": "Ræsing er læst af tækjastefnu (hópstefnu). Hafðu samband við kerfisstjórann þinn.",
+            "fileAssociationIntegrationStore": "Skráargerðir eru skráðar af Microsoft Store-pakkanum; breyttu sjálfgefnum stillingum í Stillingar > Forrit > Sjálfgefin forrit."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "Til staðar (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Pakki",
                 "tauriRuntime": "Tauri Keyrslutími",
-                "browser": "Vafri"
+                "browser": "Vafri",
+                "installFormat": "Uppsetning",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Öll Stig",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Tengjast URL...",
             "file": "Skrá",
             "edit": "Breyta",
             "view": "Skoða",

@@ -400,6 +400,16 @@
                 "copyKept": "प्रारंभिक फ़ोल्डर {path} का {mode} मोड में कोई समकक्ष नहीं है और उसे जैसा था वैसा ही रखा गया।"
             }
         },
+        "connectUrl": {
+            "title": "URL से कनेक्ट करें",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "साइन-इन योजनाएँ मिलान सहेजा गया प्रोफ़ाइल खोलती हैं",
+            "password": "पासवर्ड (वैकल्पिक, वॉल्ट में सहेजा जाता है)",
+            "inlinePasswordWarning": "इस URL में पासवर्ड सीधे शब्दों में है। पासवर्ड फ़ील्ड या सहेजा गया प्रोफ़ाइल का उपयोग करें ताकि पासवर्ड URL में न हो",
+            "saveToServers": "मेरे सर्वर में सहेजें",
+            "profileName": "प्रोफ़ाइल का नाम",
+            "saveSignInHint": "साइन-इन योजनाएँ पहले से सहेजा गया प्रोफ़ाइल खोलती हैं"
+        },
         "browser": {
             "remote": "दूरस्थ",
             "local": "स्थानीय",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "{name} आयात करें",
             "exportAccountUnbound": "प्रोफ़ाइल सूची किसी खाते से बंधी नहीं है; कुछ भी निर्यात नहीं किया गया।",
             "exportAccountChanged": "सक्रिय खाता बदल गया; कुछ भी निर्यात नहीं किया गया।",
-            "exportAccountChangedDuringSave": "सहेजने का संवाद खुले रहते सक्रिय खाता बदल गया; कुछ भी निर्यात नहीं किया गया।"
+            "exportAccountChangedDuringSave": "सहेजने का संवाद खुले रहते सक्रिय खाता बदल गया; कुछ भी निर्यात नहीं किया गया।",
+            "autostartStoreDesc": "Microsoft Store संस्करण में स्वतः प्रारंभ का प्रबंधन पैकेज करता है (StartupTask)।",
+            "autostartStoreDisabledByUser": "Windows में AeroFTP के लिए स्वतः प्रारंभ बंद है। इसे टास्क मैनेजर > स्टार्टअप ऐप्स में चालू करें, फिर सेटिंग्स दोबारा खोलें।",
+            "autostartStoreDisabledByPolicy": "स्वतः प्रारंभ को डिवाइस नीति (समूह नीति) द्वारा अवरुद्ध किया गया है। अपने व्यवस्थापक से संपर्क करें।",
+            "fileAssociationIntegrationStore": "फ़ाइल प्रकार Microsoft Store पैकेज द्वारा पंजीकृत किए जाते हैं; डिफ़ॉल्ट को सेटिंग्स > ऐप्स > डिफ़ॉल्ट ऐप्स में बदलें।"
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "मौजूद है (~/.ssh/known_hosts)",
                 "snapPackage": "Snap पैकेज",
                 "tauriRuntime": "Tauri रनटाइम",
-                "browser": "ब्राउज़र"
+                "browser": "ब्राउज़र",
+                "installFormat": "स्थापना",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "सभी स्तर",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "URL से कनेक्ट करें...",
             "file": "फ़ाइल",
             "edit": "संपादित करें",
             "view": "दृश्य",

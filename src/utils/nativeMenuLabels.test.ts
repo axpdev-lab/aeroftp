@@ -30,6 +30,25 @@ describe('the native menu follows the language', () => {
         expect(appSource).toContain("invoke('rebuild_menu', { labels: nativeMenuLabels(t) })");
     });
 
+    it('offers Connect to URL in both native File menu builders, wired to the dialog', () => {
+        // Each builder's own source slice carries the item, with the same id
+        // the menu-event handler switches on: the localized rebuild builder
+        // and the plain-English fallback inside run() (the accelerator table
+        // and its lookup are checked separately below).
+        const fnBody = (name: string) => {
+            const start = libRs.indexOf(`fn ${name}(`);
+            return libRs.slice(start, libRs.indexOf('\n}\n', start));
+        };
+        const rebuild = fnBody('rebuild_menu_on_main');
+        const run = fnBody('run');
+        expect(rebuild).toContain('"connect_url",');
+        expect(run).toContain('"connect_url",');
+        // The accelerator table binds it to CmdOrCtrl+L exactly once there.
+        expect(libRs).toContain('("connect_url", "CmdOrCtrl+L")');
+        expect(appSource).toContain("case 'connect_url':");
+        expect(appSource).toContain('setShowConnectUrlModal(true);');
+    });
+
     it('relabels the installed menu in place, with appmenu-gtk-module kept out', () => {
         // appmenu-gtk-module (in Ubuntu's default GTK_MODULES) recursed on the
         // app menu bar until the main thread overflowed its stack whenever a

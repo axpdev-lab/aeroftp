@@ -2074,6 +2074,16 @@
                 "copyKept": "The initial folder {path} has no equivalent in {mode} mode and was kept as it is."
             }
         },
+        "connectUrl": {
+            "title": "Connect to URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Sign-in schemes open the matching saved profile",
+            "password": "Password (optional, saved to the vault)",
+            "inlinePasswordWarning": "This URL carries a password inline. Prefer the Password field or a saved profile, so the secret stays out of the URL.",
+            "saveToServers": "Save to My Servers",
+            "profileName": "Profile name",
+            "saveSignInHint": "Sign-in schemes open an existing saved profile"
+        },
         "twoFactor": {
             "title": "Two-Factor Authentication Required",
             "description": "Enter the 6-digit code from your authenticator app to continue connecting.",
@@ -2536,6 +2546,8 @@
             },
             "system": {
                 "appVersion": "AeroFTP Version",
+                "installFormat": "Install",
+                "installStore": "Microsoft Store",
                 "browser": "Browser",
                 "configDir": "Config Directory",
                 "keyringBackend": "Keyring Backend",
@@ -3024,6 +3036,7 @@
         },
         "menu": {
             "about": "About AeroFTP",
+            "connectToUrl": "Connect to URL...",
             "debugMode": "Debug Mode",
             "delete": "Delete",
             "dependencies": "Dependencies...",
@@ -4243,6 +4256,9 @@
             "keystoreExportModeVaultOnlyDesc": "Just the encrypted credentials and server profiles. Smaller, faster, identical to pre-v3.7.8 exports. Useful when migrating servers between machines without dragging chat history along.",
             "launchOnStartup": "Launch on system startup",
             "launchOnStartupDesc": "Automatically start AeroFTP when your computer boots. Recommended if you use AeroCloud Sync.",
+            "autostartStoreDesc": "In the Microsoft Store build, startup is managed by the package (StartupTask).",
+            "autostartStoreDisabledByUser": "Startup is turned off for AeroFTP in Windows. Enable it in Task Manager > Startup apps, then reopen Settings.",
+            "autostartStoreDisabledByPolicy": "Startup is blocked by a device policy (group policy). Contact your administrator.",
             "startMinimizedOnAutostart": "Start minimized to tray",
             "startMinimizedOnAutostartDesc": "Hide the main window on autostart launch. AeroFTP keeps running in the system tray - open it from the tray icon when you need it.",
             "closeToTray": "Close to tray instead of quitting",
@@ -4510,6 +4526,7 @@
             "fileAssociationIntegrationDesc": "Changes take effect now and are kept during updates. Windows manages your default apps separately.",
             "fileAssociationIntegrationPortable": "Install AeroFTP to change Windows integration.",
             "fileAssociationIntegrationAdmin": "Windows may request administrator permission to change these options.",
+            "fileAssociationIntegrationStore": "File types are registered by the Microsoft Store package; change defaults in Settings > Apps > Default apps.",
             "migrationServerProfilesFound": "{count} server profiles found in unencrypted storage",
             "migrationAiSettingsFound": "AI configuration found in unencrypted storage",
             "migrationOauthFound": "{count} OAuth credentials found in unencrypted storage",

@@ -29,6 +29,11 @@ pub enum Provenance {
         access_key_id: String,
         key_from_url: bool,
     },
+    /// A password typed into the launch URL itself or into the Connect to
+    /// URL dialog's masked field: held here in the process, never serialized
+    /// into a request, a profile or a log, and never sent back to the
+    /// webview over IPC.
+    Inline(String),
 }
 
 #[derive(Clone)]
@@ -157,6 +162,12 @@ pub(crate) fn resolve_with(
                 },
             )
         }
+        // The secret was captured at parse time and lives only in this
+        // registry: the handle resolves to it for the bound connection only.
+        Provenance::Inline(secret) => Ok(Resolved {
+            secret,
+            session_token: None,
+        }),
     }
 }
 
@@ -239,7 +250,28 @@ pub fn secret_destination(config: &crate::providers::ProviderConfig) -> Result<S
                 .map_err(|err| err.to_string())?;
             origin(&swift.auth_url)?
         }
-        _ => config.host.trim().to_ascii_lowercase(),
+        // Every other provider dials host and port separately, so the
+        // destination names both: a handle bound to host:22 must not resolve
+        // for a connect to the same host on another port. The port is the
+        // configured one, else the provider's own default, exactly what the
+        // connection dials.
+        _ => {
+            let host = config.host.trim().to_ascii_lowercase();
+            // The effective port, the same one the connection dials: the
+            // configured one, else the provider preset's (a preset like
+            // hetzner-storage-box dials 23, not the protocol's 22), else the
+            // protocol's default.
+            let port = config.effective_port();
+            // WebDAV's transport is part of the address the secret travels
+            // on: a webdavs (https) handle must not resolve for a cleartext
+            // http connect to the same host and port.
+            match option("tls_mode") {
+                Some(scheme) if scheme == "http" || scheme == "https" => {
+                    format!("{scheme}://{host}:{port}")
+                }
+                _ => format!("{host}:{port}"),
+            }
+        }
     };
     Ok(format!("{:?} {destination}", config.provider_type))
 }
@@ -496,6 +528,173 @@ mod tests {
             Default::default,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn an_inline_secret_resolves_only_for_the_connection_it_was_bound_to() {
+        let handle = register(
+            "sftp",
+            "example.com",
+            Provenance::Inline("hunter2".to_string()),
+        );
+        let resolved = resolve_with(
+            &handle,
+            "sftp",
+            "example.com",
+            "bob",
+            |_| None,
+            Default::default,
+        )
+        .unwrap();
+        assert_eq!(resolved.secret, "hunter2");
+        assert_eq!(resolved.session_token, None);
+        // Another host, another scheme or an unknown handle all refuse, and
+        // an inline secret never falls back to reading the environment.
+        for (protocol, host) in [("sftp", "evil.example"), ("ftp", "example.com")] {
+            let err = resolve_with(
+                &handle,
+                protocol,
+                host,
+                "bob",
+                |name| Some(format!("env-{name}")),
+                Default::default,
+            )
+            .err()
+            .unwrap();
+            assert!(!err.contains("hunter2"), "{err}");
+            assert!(!err.contains("env-"), "{err}");
+        }
+        let err = resolve_with(
+            "00000000000000000000000000000000",
+            "sftp",
+            "example.com",
+            "bob",
+            |_| None,
+            Default::default,
+        )
+        .err()
+        .unwrap();
+        assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn a_generic_provider_destination_names_the_effective_port() {
+        let config = |port: Option<u16>| crate::providers::ProviderConfig {
+            name: String::new(),
+            provider_type: crate::providers::ProviderType::Sftp,
+            host: "Example.com ".to_string(),
+            port,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra: HashMap::new(),
+        };
+        // The configured port wins; absent, the provider's own default.
+        assert_eq!(
+            secret_destination(&config(Some(2222))).unwrap(),
+            "Sftp example.com:2222"
+        );
+        assert_eq!(
+            secret_destination(&config(None)).unwrap(),
+            "Sftp example.com:22"
+        );
+        // A provider preset's own port wins over the protocol default when
+        // no port is configured: hetzner-storage-box dials 23, not 22. A
+        // configured port of 0 counts as unset, exactly like the connect.
+        let preset_port = crate::connection_manifest::preset("hetzner-storage-box")
+            .and_then(|preset| preset.defaults.get("port"))
+            .and_then(|port| port.as_u64())
+            .and_then(|port| u16::try_from(port).ok())
+            .expect("hetzner-storage-box preset port");
+        assert_ne!(preset_port, 22);
+        for port in [None, Some(0)] {
+            let mut preset_config = config(port);
+            preset_config
+                .extra
+                .insert("provider_id".to_string(), "hetzner-storage-box".to_string());
+            assert_eq!(
+                secret_destination(&preset_config).unwrap(),
+                format!("Sftp example.com:{preset_port}")
+            );
+        }
+        // A handle bound to one port does not resolve for another port on
+        // the same host, and the original port still resolves.
+        let handle = register(
+            "sftp",
+            "Sftp example.com:22",
+            Provenance::Inline("hunter2".to_string()),
+        );
+        assert!(resolve_with(
+            &handle,
+            "sftp",
+            "Sftp example.com:22",
+            "bob",
+            |_| None,
+            Default::default
+        )
+        .is_ok());
+        let err = resolve_with(
+            &handle,
+            "sftp",
+            "Sftp example.com:2222",
+            "bob",
+            |_| None,
+            Default::default,
+        )
+        .err()
+        .unwrap();
+        assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn a_webdav_destination_names_the_transport() {
+        let config = |scheme: &str, port: Option<u16>| crate::providers::ProviderConfig {
+            name: String::new(),
+            provider_type: crate::providers::ProviderType::WebDav,
+            host: "dav.example.com".to_string(),
+            port,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra: HashMap::from([("tls_mode".to_string(), scheme.to_string())]),
+        };
+        // Same host and same port: only the transport differs.
+        assert_eq!(
+            secret_destination(&config("https", Some(8443))).unwrap(),
+            "WebDav https://dav.example.com:8443"
+        );
+        assert_eq!(
+            secret_destination(&config("http", Some(8443))).unwrap(),
+            "WebDav http://dav.example.com:8443"
+        );
+        // A webdavs handle does not resolve for a cleartext http connect to
+        // the same host on the same port, and it still resolves for its own
+        // transport.
+        let handle = register(
+            "webdav",
+            "WebDav https://dav.example.com:8443",
+            Provenance::Inline("hunter2".to_string()),
+        );
+        assert!(resolve_with(
+            &handle,
+            "webdav",
+            "WebDav https://dav.example.com:8443",
+            "bob",
+            |_| None,
+            Default::default
+        )
+        .is_ok());
+        let err = resolve_with(
+            &handle,
+            "webdav",
+            "WebDav http://dav.example.com:8443",
+            "bob",
+            |_| None,
+            Default::default,
+        )
+        .err()
+        .unwrap();
+        assert!(!err.contains("hunter2"), "{err}");
     }
 
     #[test]

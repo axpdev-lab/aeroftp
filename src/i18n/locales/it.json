@@ -550,6 +550,16 @@
                 "copyKept": "La cartella iniziale {path} non ha un equivalente in modalità {mode} ed è stata mantenuta così com'è."
             }
         },
+        "connectUrl": {
+            "title": "Connetti a URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Gli schemi di accesso aprono il profilo salvato corrispondente",
+            "password": "Password (opzionale, salvata nel vault)",
+            "inlinePasswordWarning": "Questo URL contiene una password in chiaro. Usa il campo Password o un profilo salvato, così il segreto resta fuori dall'URL.",
+            "saveToServers": "Salva in I miei server",
+            "profileName": "Nome profilo",
+            "saveSignInHint": "Gli schemi di accesso aprono un profilo salvato esistente"
+        },
         "twoFactor": {
             "title": "Autenticazione a due fattori richiesta",
             "description": "Inserisci il codice a 6 cifre dalla tua app authenticator per continuare la connessione.",
@@ -1931,7 +1941,11 @@
             "templateSelectProfile": "Importa {name}",
             "exportAccountUnbound": "L'elenco dei profili non è associato a un account; non è stato esportato nulla.",
             "exportAccountChanged": "L'account attivo è cambiato; non è stato esportato nulla.",
-            "exportAccountChangedDuringSave": "L'account attivo è cambiato mentre la finestra di salvataggio era aperta; non è stato esportato nulla."
+            "exportAccountChangedDuringSave": "L'account attivo è cambiato mentre la finestra di salvataggio era aperta; non è stato esportato nulla.",
+            "autostartStoreDesc": "Nella build di Microsoft Store, l'avvio è gestito dal pacchetto (StartupTask).",
+            "autostartStoreDisabledByUser": "L'avvio è disattivato per AeroFTP in Windows. Attivalo in Gestione attività > App di avvio, poi riapri Impostazioni.",
+            "autostartStoreDisabledByPolicy": "L'avvio è bloccato da un criterio del dispositivo (criteri di gruppo). Contatta l'amministratore.",
+            "fileAssociationIntegrationStore": "I tipi di file sono registrati dal pacchetto Microsoft Store; modifica i predefiniti in Impostazioni > App > App predefinite."
         },
         "appearance": {
             "patternCross": "Croce",
@@ -4998,7 +5012,9 @@
                 "knownHostsExists": "Presente (~/.ssh/known_hosts)",
                 "snapPackage": "Pacchetto Snap",
                 "tauriRuntime": "Runtime Tauri",
-                "browser": "Browser"
+                "browser": "Browser",
+                "installFormat": "Installazione",
+                "installStore": "Microsoft Store"
             },
             "bundle": {
                 "title": "Esporta bundle diagnostico (ZIP)"
@@ -5064,6 +5080,7 @@
             "title": "Debug"
         },
         "menu": {
+            "connectToUrl": "Connetti a URL...",
             "file": "File",
             "edit": "Modifica",
             "view": "Vista",

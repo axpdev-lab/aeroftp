@@ -400,6 +400,16 @@
                 "copyKept": "Aloituskansiolla {path} ei ole vastinetta {mode}-tilassa, ja se säilytettiin sellaisenaan."
             }
         },
+        "connectUrl": {
+            "title": "Yhdistä URL-osoitteeseen",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Kirjautumisskeemat avaavat vastaavan tallennetun profiilin",
+            "password": "Salasana (valinnainen, tallennetaan holviin)",
+            "inlinePasswordWarning": "Tämä URL sisältää salasanan selkokielisenä. Käytä salasanakenttää tai tallennettua profiilia, jotta salaisuus ei päädy URL-osoitteeseen.",
+            "saveToServers": "Tallenna Omiin palvelimiin",
+            "profileName": "Profiilin nimi",
+            "saveSignInHint": "Kirjautumisskeemat avaavat olemassa olevan tallennetun profiilin"
+        },
         "browser": {
             "remote": "Etä",
             "local": "Paikallinen",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "Tuo {name}",
             "exportAccountUnbound": "Profililista ei ole sidottu tiliin; mitään ei viety.",
             "exportAccountChanged": "Aktiivinen tili muuttui; mitään ei viety.",
-            "exportAccountChangedDuringSave": "Aktiivinen tili muuttui tallennusikkunan ollessa auki; mitään ei viety."
+            "exportAccountChangedDuringSave": "Aktiivinen tili muuttui tallennusikkunan ollessa auki; mitään ei viety.",
+            "autostartStoreDesc": "Microsoft Store -versiossa käynnistyksen hallitsee paketti (StartupTask).",
+            "autostartStoreDisabledByUser": "Käynnistys on pois käytöstä AeroFTP:lle Windowsissa. Ota se käyttöön Tehtävienhallinta > Käynnistyssovellukset, avaa sitten Asetukset uudelleen.",
+            "autostartStoreDisabledByPolicy": "Käynnistys on estetty laitteen käytännöllä (ryhmäkäytäntö). Ota yhteyttä järjestelmänvalvojaan.",
+            "fileAssociationIntegrationStore": "Tiedostotyypit rekisteröi Microsoft Store -paketti; muuta oletusasetuksia: Asetukset > Sovellukset > Oletussovellukset."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "Olemassa (~/.ssh/known_hosts)",
                 "snapPackage": "Snap-paketti",
                 "tauriRuntime": "Tauri-ajoympäristö",
-                "browser": "Selain"
+                "browser": "Selain",
+                "installFormat": "Asennus",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Kaikki tasot",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Yhdistä URL-osoitteeseen...",
             "file": "Tiedosto",
             "edit": "Muokkaa",
             "view": "Näytä",

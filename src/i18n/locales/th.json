@@ -400,6 +400,16 @@
                 "copyKept": "โฟลเดอร์เริ่มต้น {path} ไม่มีตำแหน่งที่เทียบเท่าในโหมด {mode} จึงคงไว้ตามเดิม"
             }
         },
+        "connectUrl": {
+            "title": "เชื่อมต่อไปยัง URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "สคีมเข้าสู่ระบบจะเปิดโปรไฟล์ที่บันทึกไว้ที่ตรงกัน",
+            "password": "รหัสผ่าน (ไม่บังคับ, จะถูกเก็บในตู้นิรภัย)",
+            "inlinePasswordWarning": "URL นี้มีรหัสผ่านแบบเป็นข้อความธรรมดา โปรดใช้ช่องรหัสผ่านหรือโปรไฟล์ที่บันทึกไว้ เพื่อไม่ให้รหัสผ่านอยู่ใน URL",
+            "saveToServers": "บันทึกไปยังเซิร์ฟเวอร์ของฉัน",
+            "profileName": "ชื่อโปรไฟล์",
+            "saveSignInHint": "สคีมเข้าสู่ระบบจะเปิดโปรไฟล์ที่บันทึกไว้แล้ว"
+        },
         "browser": {
             "remote": "ระยะไกล",
             "local": "ท้องถิ่น",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "นำเข้า {name}",
             "exportAccountUnbound": "รายการโปรไฟล์ไม่ได้เชื่อมโยงกับบัญชี จึงไม่มีการส่งออก",
             "exportAccountChanged": "บัญชีที่ใช้งานอยู่ถูกเปลี่ยนแปลง จึงไม่มีการส่งออก",
-            "exportAccountChangedDuringSave": "บัญชีที่ใช้งานอยู่ถูกเปลี่ยนแปลงขณะกล่องโต้ตอบการบันทึกเปิดอยู่ จึงไม่มีการส่งออก"
+            "exportAccountChangedDuringSave": "บัญชีที่ใช้งานอยู่ถูกเปลี่ยนแปลงขณะกล่องโต้ตอบการบันทึกเปิดอยู่ จึงไม่มีการส่งออก",
+            "autostartStoreDesc": "ในเวอร์ชัน Microsoft Store การเริ่มต้นจะถูกจัดการโดยแพคเกจ (StartupTask)",
+            "autostartStoreDisabledByUser": "การเริ่มต้นถูกปิดสำหรับ AeroFTP ใน Windows โปรดเปิดใน ตัวจัดการงาน > แอปเริ่มต้น จากนั้นเปิดการตั้งค่าอีกครั้ง",
+            "autostartStoreDisabledByPolicy": "การเริ่มต้นถูกบล็อกโดยนโยบายอุปกรณ์ (นโยบายกลุ่ม) โปรดติดต่อผู้ดูแลระบบของคุณ",
+            "fileAssociationIntegrationStore": "ชนิดไฟล์ได้รับการลงทะเบียนโดยแพคเกจ Microsoft Store; เปลี่ยนค่าเริ่มต้นใน การตั้งค่า > แอป > แอปเริ่มต้น"
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "มีอยู่ (~/.ssh/known_hosts)",
                 "snapPackage": "แพ็คเกจ Snap",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "เบราว์เซอร์"
+                "browser": "เบราว์เซอร์",
+                "installFormat": "การติดตั้ง",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "ทุกระดับ",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "เชื่อมต่อไปยัง URL...",
             "file": "ไฟล์",
             "edit": "แก้ไข",
             "view": "มุมมอง",

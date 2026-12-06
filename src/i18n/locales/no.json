@@ -400,6 +400,16 @@
                 "copyKept": "Startmappen {path} har ingen tilsvarende i {mode}-modus og ble beholdt som den er."
             }
         },
+        "connectUrl": {
+            "title": "Koble til URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Innloggings-URL-skjemaer åpner tilsvarende lagrede profil",
+            "password": "Passord (valgfritt, lagres i hvelvet)",
+            "inlinePasswordWarning": "Denne URL-en inneholder et passord i klartekst. Bruk passordfeltet eller en lagret profil, så hemmeligheten ikke havner i URL-en.",
+            "saveToServers": "Lagre i Mine servere",
+            "profileName": "Profilnavn",
+            "saveSignInHint": "Innloggings-URL-skjemaer åpner en eksisterende lagret profil"
+        },
         "browser": {
             "remote": "Ekstern",
             "local": "Lokal",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "Importer {name}",
             "exportAccountUnbound": "Profilisten er ikke knyttet til en konto; ingenting ble eksportert.",
             "exportAccountChanged": "Den aktive kontoen endret seg; ingenting ble eksportert.",
-            "exportAccountChangedDuringSave": "Den aktive kontoen endret seg mens lagringsdialogen var åpen; ingenting ble eksportert."
+            "exportAccountChangedDuringSave": "Den aktive kontoen endret seg mens lagringsdialogen var åpen; ingenting ble eksportert.",
+            "autostartStoreDesc": "I Microsoft Store-versjonen håndteres oppstart av pakken (StartupTask).",
+            "autostartStoreDisabledByUser": "Oppstart er slått av for AeroFTP i Windows. Aktiver det i Oppgavebehandling > Oppstartsapper, og åpne Innstillinger på nytt.",
+            "autostartStoreDisabledByPolicy": "Oppstart er blokkert av en enhetspolicy (gruppepolicy). Kontakt administratoren.",
+            "fileAssociationIntegrationStore": "Filtyper registreres av Microsoft Store-pakken; endre standarder i Innstillinger > Apper > Standardapper."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "Eksisterer (~/.ssh/known_hosts)",
                 "snapPackage": "Snap-pakke",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Nettleser"
+                "browser": "Nettleser",
+                "installFormat": "Installasjon",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Alle nivåer",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Koble til URL...",
             "file": "Fil",
             "edit": "Rediger",
             "view": "Vis",

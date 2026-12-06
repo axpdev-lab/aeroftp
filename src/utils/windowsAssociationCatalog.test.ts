@@ -139,6 +139,53 @@ describe('Windows installer / Settings registration contract', () => {
     expect(task.getAttribute('Enabled')).toBe('false');
     expect(task.getAttribute('Arguments')).toBeNull();
   });
+  it('keeps every persistent AppData root out of MSIX write virtualization (data survives uninstall)', () => {
+    const template = read('src-tauri/msix/AppxManifest.xml.in');
+    const doc = parseXml(template.replace('{{VERSION}}', '0.0.0.0').replace('{{ASSOCIATIONS}}', ''));
+    const pkg = doc.documentElement;
+    const VIRT = 'http://schemas.microsoft.com/appx/manifest/virtualization/windows10';
+    const DESKTOP6 = 'http://schemas.microsoft.com/appx/manifest/desktop/windows10/6';
+    const RESCAP = 'http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities';
+    // older builds must be able to skip the elements they do not know
+    const ignorable = (pkg.getAttribute('IgnorableNamespaces') ?? '').split(/\s+/);
+    expect(pkg.lookupPrefix(VIRT)).toBe('virtualization');
+    expect(pkg.lookupPrefix(DESKTOP6)).toBe('desktop6');
+    expect(ignorable).toEqual(expect.arrayContaining(['virtualization', 'desktop6', 'rescap']));
+    // both declarations live in Properties, as the schema requires
+    const props = pkg.getElementsByTagNameNS('*', 'Properties')[0];
+    const desktop6 = props.getElementsByTagNameNS(DESKTOP6, 'FileSystemWriteVirtualization');
+    expect(desktop6).toHaveLength(1);
+    expect(desktop6[0].textContent?.trim()).toBe('disabled');
+    expect(props.getElementsByTagNameNS(VIRT, 'FileSystemWriteVirtualization')).toHaveLength(1);
+    const excluded = Array.from(props.getElementsByTagNameNS(VIRT, 'ExcludedDirectory'))
+      .map(e => e.textContent?.trim());
+    // the folder names come from the code that writes them, never restated
+    const portable = read('src-tauri/src/portable.rs');
+    const constant = (name: string) => {
+      const m = portable.match(new RegExp(`const ${name}: &str = "([^"]+)";`));
+      expect(m, name).toBeTruthy();
+      return m![1];
+    };
+    const dataLeaf = constant('AEROFTP_DATA_RELEASE_LEAF');
+    const legacyId = constant('LEGACY_APP_IDENTIFIER');
+    const currentId = constant('APP_IDENTIFIER');
+    expect(JSON.parse(read('src-tauri/tauri.conf.json')).identifier).toBe(currentId);
+    expect(excluded.sort()).toEqual([
+      `$(KnownFolder:RoamingAppData)\\${dataLeaf}`,
+      `$(KnownFolder:RoamingAppData)\\${legacyId}`,
+      `$(KnownFolder:RoamingAppData)\\${currentId}`,
+      `$(KnownFolder:LocalAppData)\\${legacyId}`,
+    ].sort());
+    // both declarations are inert without the restricted capability
+    const rescaps = Array.from(pkg.getElementsByTagNameNS(RESCAP, 'Capability')).map(c => c.getAttribute('Name'));
+    expect(rescaps).toContain('unvirtualizedResources');
+    // 1903 is the first build that honors the desktop6 switch: an older
+    // MinVersion would install where user data still dies with the package
+    const minVersion = '10.0.18362.0';
+    expect(pkg.getElementsByTagNameNS('*', 'TargetDeviceFamily')[0].getAttribute('MinVersion')).toBe(minVersion);
+    expect(read('scripts/build-msix.ps1')).toContain(`$minVersion = '${minVersion}'`);
+  });
+
   it('ships every MSIX asset the build script requires, at its declared pixel size', () => {
     // mirrors $requiredAssets in scripts/build-msix.ps1, including the
     // unplated target-size variants the PRI index picks up by name
