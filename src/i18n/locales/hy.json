@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "Ակտիվ Հաշիվը փոխվել է; ոչինչ չի արտահանվեց։",
             "exportAccountChangedDuringSave": "Ակտիվ Հաշիվը փոխվել է, այս երկխոսության պահպանման բացվելուց հետո; ոչինչ չի արտահանվեց։",
             "autostartStoreDesc": "Microsoft Store-ի տարբերակում ինքնագործարկումը կառավարվում է փաթեթի կողմից (StartupTask)։",
-            "autostartStoreDisabledByUser": "AeroFTP-ի ինքնագործարկումն անջատված է Windows-ում։ Միացրեք այն Görceri vakpanel > Գործարկման հավելվածներ բաժնում, ապա կրկին բացեք Կարգավորումները։",
+            "autostartStoreDisabledByUser": "AeroFTP-ի ինքնագործարկումն անջատված է Windows-ում։ Միացրեք այն խնդիրների կառավարիչը > Գործարկման հավելվածներ բաժնում, ապա կրկին բացեք Կարգավորումները։",
             "autostartStoreDisabledByPolicy": "Ինքնագործարկումն արգելափակված է սարքի քաղաքականությամբ (խմբային քաղաքականություն)։ Դիմեք ձեր ադմինիստրատորին։",
-            "fileAssociationIntegrationStore": "Ֆայլերի տեսակները գրանցում է Microsoft Store-ի փաթեթը։ Լռելյայն հավելվածները փոխեք Parametrner > Havelvacner > Լռելյայն հավելվածներ բաժնում։"
+            "fileAssociationIntegrationStore": "Ֆայլերի տեսակները գրանցում է Microsoft Store-ի փաթեթը։ Լռելյայն հավելվածները փոխեք ms-settings:defaultapps."
         },
         "devtools": {
             "title": "AeroTools",

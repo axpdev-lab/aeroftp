@@ -28,8 +28,11 @@ describe('the Store guidance paths in every locale', () => {
         expect(en.fileAssociationIntegrationStore).toContain('Settings > Apps > Default apps');
     });
 
-    it('every locale carries the three-segment Apps path', () => {
+    it('every path-based locale carries the three-segment Apps path', () => {
         for (const loc of locales) {
+            // hy and ka have no attested Settings labels (partial language packs):
+            // they point at the documented invariant URI instead of a path.
+            if (loc === 'hy' || loc === 'ka') continue;
             const b = load(loc).translations.settings.fileAssociationIntegrationStore;
             // two ">" separators in the navigation path (Settings > Apps > Default apps)
             const tail = b.slice(b.lastIndexOf('>') - 80);
@@ -38,11 +41,37 @@ describe('the Store guidance paths in every locale', () => {
         }
     });
 
-    it('no non-English locale keeps the English Task Manager name', () => {
+    it('hy and ka point at the documented ms-settings:defaultapps URI', () => {
+        for (const loc of ['hy', 'ka']) {
+            const b = load(loc).translations.settings.fileAssociationIntegrationStore;
+            expect(b, loc).toContain('ms-settings:defaultapps');
+        }
+    });
+
+    it('no non-English locale keeps the English Task Manager name except ka, where the Georgian UI shows it in English', () => {
         for (const loc of locales) {
-            if (loc === 'en') continue;
+            // The Microsoft Georgian style guide (p.42) uses the literal English
+            // "Task Manager" in the Ctrl+Shift+Esc example: ka Windows displays it.
+            if (loc === 'en' || loc === 'ka') continue;
             const a = load(loc).translations.settings.autostartStoreDisabledByUser;
             expect(a.includes('Task Manager'), `${loc}: ${a}`).toBe(false);
         }
+    });
+
+    it('pins the verified Windows UI names for the partial language packs', () => {
+        // sr-Latn-RS documented by Microsoft: Postavke > Aplikacije > Podrazumevane aplikacije.
+        const sr = load('sr').translations.settings;
+        expect(sr.fileAssociationIntegrationStore).toContain('Postavke > Aplikacije > Podrazumevane aplikacije');
+        expect(sr.fileAssociationIntegrationStore).not.toContain('Подразумеване');
+        expect(sr.autostartStoreDisabledByUser).toContain('Menadžer zadataka > Aplikacije pri pokretanju');
+        expect(sr.autostartStoreDisabledByUser).not.toContain('Подешавања');
+        // Armenian Task Manager label attested by the Microsoft Armenian style guide (p.39).
+        const hy = load('hy').translations.settings;
+        expect(hy.autostartStoreDisabledByUser).toContain('խնդիրների կառավարիչը');
+        expect(hy.autostartStoreDisabledByUser).not.toContain('Görceri');
+        // Georgian UI keeps the English Task Manager name (MS ka style guide p.42).
+        const ka = load('ka').translations.settings;
+        expect(ka.autostartStoreDisabledByUser).toContain('Task Manager');
+        expect(ka.autostartStoreDisabledByUser).not.toContain('amocanebis');
     });
 });

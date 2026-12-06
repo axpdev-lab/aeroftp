@@ -1455,9 +1455,9 @@
             "exportAccountChanged": "აქტიური ანგარიში შეიცვალა; არაფერი ექსპორტირდა.",
             "exportAccountChangedDuringSave": "აქტიური ანგარიში შეიცვალა შენახვის დიალოგის ღია მდგომარეობისას; არაფერი ექსპორტირდა.",
             "autostartStoreDesc": "Microsoft Store-ის ვერსიაში ავტომატურ გაშვებას მართავს პაკეტი (StartupTask).",
-            "autostartStoreDisabledByUser": "AeroFTP-ის ავტომატური გაშვება გამორთულია Windows-ში. ჩართეთ ის amocanebis menejeri > გაშვების აპები განყოფილებაში, შემდეგ ხელახლა გახსენით პარამეტრები.",
+            "autostartStoreDisabledByUser": "AeroFTP-ის ავტომატური გაშვება გამორთულია Windows-ში. ჩართეთ ის Task Manager > გაშვების აპები განყოფილებაში, შემდეგ ხელახლა გახსენით პარამეტრები.",
             "autostartStoreDisabledByPolicy": "ავტომატური გაშვება დაბლოკილია მოწყობილობის პოლიტიკით (ჯგუფური პოლიტიკა). დაუკავშირდით თქვენს ადმინისტრატორს.",
-            "fileAssociationIntegrationStore": "ფაილის ტიპებს არეგისტრირებს Microsoft Store-ის პაკეტი; ნაგულისხმევი პარამეტრები შეცვალეთ parametrebi > aplikaciebi > ნაგულისხმევი აპები განყოფილებაში."
+            "fileAssociationIntegrationStore": "ფაილის ტიპებს არეგისტრირებს Microsoft Store-ის პაკეტი; ნაგულისხმევი პარამეტრები შეცვალეთ ms-settings:defaultapps."
         },
         "devtools": {
             "title": "AeroTools",
