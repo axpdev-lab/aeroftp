@@ -4410,7 +4410,42 @@ pub fn save_sync_index_from_page(
     )
 }
 
+#[cfg(test)]
+static FAIL_NEXT_INDEX_SAVE: std::sync::LazyLock<std::sync::Mutex<Option<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+#[cfg(test)]
+pub(crate) struct FailNextIndexSaveGuard;
+
+#[cfg(test)]
+impl Drop for FailNextIndexSaveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = FAIL_NEXT_INDEX_SAVE.lock() {
+            *slot = None;
+        }
+    }
+}
+
+/// Inject one failure at the `save_sync_index_with_intents` boundary so callers
+/// (`drop_baseline_for`) exercise real error propagation rather than returning
+/// before the save call (7AOzFj).
+#[cfg(test)]
+pub(crate) fn fail_next_sync_index_save_for_test(message: &str) -> FailNextIndexSaveGuard {
+    if let Ok(mut slot) = FAIL_NEXT_INDEX_SAVE.lock() {
+        *slot = Some(message.to_string());
+    }
+    FailNextIndexSaveGuard
+}
+
 pub fn save_sync_index_with_intents(index: &SyncIndex, tokens: &[String]) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(err) = FAIL_NEXT_INDEX_SAVE
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+    {
+        return Err(err);
+    }
     let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
     save_index_with_intents_in(&mut intent_connection()?, &path, index, tokens)
 }
@@ -15933,14 +15968,87 @@ mod sync_intent_tests {
             "the retired NFC entry must be refused: {refused:?}"
         );
 
-        // With the exact NFC entry still stored, the same publication shape
-        // succeeds: read through the loader, token for an unrelated path.
+        // Positive control (7AOzFo + 7AUFne): capture a snapshot BEFORE the
+        // retirement so `retired > read_seq`, record a retirement for `nfc`
+        // that leaves the exact `nfc` entry stored on disk, and publish with
+        // an unrelated token. Neither `completed` nor `retired <= earliest`
+        // exempts `nfc`; only the exact `stored_keys.contains(key)` check lets
+        // the publication succeed.
         save_index_with_intents_in(&mut conn, &path, &both, &[]).unwrap();
-        let fresh = load_index_with_intents_in(&mut conn, &path, "/local", "/remote", || Ok(None))
-            .unwrap()
+        let pre_retire =
+            load_index_with_intents_in(&mut conn, &path, "/local", "/remote", || Ok(None))
+                .unwrap()
+                .unwrap();
+        let pre_seq = pre_retire.read_seq.expect("indexed loader sets read_seq");
+        let kb_keep_tokens =
+            begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfc)).unwrap();
+        save_index_with_intents_in(&mut conn, &path, &both, &kb_keep_tokens).unwrap();
+        let retired_seq: i64 = conn
+            .query_row(
+                "SELECT seq FROM intent_retired WHERE pair=?1 AND path=?2",
+                rusqlite::params![&pair, &nfc],
+                |row| row.get(0),
+            )
             .unwrap();
+        assert!(
+            retired_seq > pre_seq,
+            "retirement ({retired_seq}) must be newer than the control read point ({pre_seq})"
+        );
         let unrelated2 = begin_intents_in(&mut conn, &pair, &["z2".into()]).unwrap();
-        save_index_with_intents_in(&mut conn, &path, &fresh, &unrelated2).unwrap();
+        save_index_with_intents_in(&mut conn, &path, &pre_retire, &unrelated2).unwrap();
+    }
+
+    /// CodeRabbit #1685 (7AUFnb): isolate an NFD stale key with NO NFC key in
+    /// the stale snapshot and NO matching stored key on disk, proving that the
+    /// `intent_retired` lookup normalizes the candidate key with `nfc_path`.
+    #[test]
+    fn a_stale_nfd_key_with_no_stored_twin_is_refused_by_nfc_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
+        let mut conn = intent_connection_in(&dir.path().join("intents.db")).unwrap();
+        let entry = SyncIndexEntry {
+            size: 4,
+            modified: None,
+            is_dir: false,
+            uploaded_at: None,
+        };
+        let nfc = "caf\u{00e9}.txt".to_string();
+        let nfd = "cafe\u{0301}.txt".to_string();
+        let pair = index_filename("/local", "/remote");
+
+        // Stored index holds ONLY the NFD spelling (no NFC key at all).
+        let mut only_nfd = SyncIndex::new("/local".into(), "/remote".into());
+        only_nfd.files.insert(nfd.clone(), entry.clone());
+        save_index_with_intents_in(&mut conn, &path, &only_nfd, &[]).unwrap();
+
+        // Stale publisher loads BEFORE retirement: snapshot contains ONLY NFD.
+        let stale_nfd =
+            load_index_with_intents_in(&mut conn, &path, "/local", "/remote", || Ok(None))
+                .unwrap()
+                .unwrap();
+        assert_eq!(stale_nfd.files.len(), 1);
+        assert!(stale_nfd.files.contains_key(&nfd));
+        assert!(!stale_nfd.files.contains_key(&nfc));
+
+        // KeepBoth retires the path (`begin_intents_in` stores the NFC form in
+        // `intent_retired`) and removes it from the stored index (no twin left).
+        let kb_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfd)).unwrap();
+        let empty = SyncIndex::new("/local".into(), "/remote".into());
+        save_index_with_intents_in(&mut conn, &path, &empty, &kb_tokens).unwrap();
+
+        // Both tokenless and unrelated-token stale saves of the isolated NFD
+        // key must be refused via NFC-normalized retirement lookup.
+        let tokenless = save_index_with_intents_in(&mut conn, &path, &stale_nfd, &[]);
+        assert!(
+            matches!(&tokenless, Err(message) if message.contains("compare again")),
+            "tokenless stale NFD key must be refused: {tokenless:?}"
+        );
+        let unrelated = begin_intents_in(&mut conn, &pair, &["other.txt".into()]).unwrap();
+        let with_unrelated = save_index_with_intents_in(&mut conn, &path, &stale_nfd, &unrelated);
+        assert!(
+            matches!(&with_unrelated, Err(message) if message.contains("compare again")),
+            "stale NFD key with unrelated token must be refused: {with_unrelated:?}"
+        );
     }
 
     /// CodeRabbit on #1561: a save already accepted keeps its check. A

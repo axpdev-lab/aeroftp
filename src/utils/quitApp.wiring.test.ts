@@ -6,19 +6,37 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { transformWithOxc } from 'vite';
+
+const tauriMocks = vi.hoisted(() => ({
+  invoke: vi.fn(async (_cmd: string, _args?: Record<string, unknown>) => undefined as unknown),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauriMocks.invoke }));
+vi.mock('../i18n', () => ({
+  useTranslation: () => (key: string) => key,
+  translate: (key: string) => key,
+  useI18n: () => ({ t: (key: string) => key, language: 'en' }),
+}));
+vi.mock('../hooks/useDraggableModal', () => ({
+  useDraggableModal: () => ({ panelProps: {}, dragHandleProps: {} }),
+}));
+
 import APP from '../App.tsx?raw';
 import TITLEBAR from '../components/CustomTitlebar.tsx?raw';
 import { useTransferQueue } from '../components/TransferQueue';
+import { UniversalPreview } from '../components/Preview/UniversalPreview';
+import { useDragAndDrop } from '../hooks/useDragAndDrop';
+import { runTrackedSync } from './completionRefresh';
 import { hasActiveTransfers } from './quitApp';
 
 /**
  * Wiring and behavioral guards for the File > Quit fix: the custom titlebar's
- * Quit must leave through the guarded quit handler (which ends in the
- * `quit_app` backend command, never `getCurrentWindow().close()`, which
- * CloseRequested turns into hide-to-tray when close-to-tray or AeroCloud is
- * on). The titlebar X button must keep `close()` so close-to-tray still works
- * there, and the Ctrl+Q useEffect must register and remove the same keydown
- * handler.
+ * Quit must leave through the guarded two-phase quit handler (prepare_quit_app,
+ * post-wait frontend recheck, cancel_prepared_quit on new work, or quit_app to
+ * exit, never `getCurrentWindow().close()`, which CloseRequested turns into
+ * hide-to-tray when close-to-tray or AeroCloud is on). The titlebar X button
+ * must keep `close()` so close-to-tray still works there, and the Ctrl+Q
+ * useEffect must register and remove the same keydown handler.
  */
 
 /** Extract the single useEffect that handles the quit shortcut. */
@@ -45,14 +63,18 @@ async function compileHandleQuit(deps: {
   batchOperationPendingRef: { current: unknown };
   transfersInFlightRef: { current: number };
   transferQueue: { hasActiveTransfersNow: () => boolean };
-  cloudSyncing: boolean;
+  cloudSyncing?: boolean;
+  cloudSyncingRef?: { current: boolean };
   syncRunnerPendingRef?: { current: unknown };
   previewDirtyRef?: { current: boolean };
-  localTransferActiveRef?: { current: boolean };
+  localTransferCountRef?: { current: number };
+  quitPendingRef?: { current: boolean };
   setShowActivityLog: (v: boolean) => void;
+  prepareQuitApp?: () => Promise<void>;
+  cancelPreparedQuit?: () => Promise<void>;
   quitApp: () => Promise<void>;
   t?: (key: string) => string;
-}): Promise<() => void> {
+}): Promise<() => Promise<void>> {
   const start = APP.indexOf('  const handleQuit = useLatestCallback(');
   expect(start).toBeGreaterThan(-1);
   const end = APP.indexOf('\n  useEffect(() => {\n    const onKeyDown =', start);
@@ -61,15 +83,19 @@ async function compileHandleQuit(deps: {
   const context = {
     useLatestCallback: (fn: unknown) => fn,
     hasActiveTransfers,
+    cloudSyncingRef: deps.cloudSyncingRef ?? { current: Boolean(deps.cloudSyncing) },
     syncRunnerPendingRef: { current: null },
     previewDirtyRef: { current: false },
-    localTransferActiveRef: { current: false },
+    localTransferCountRef: { current: 0 },
+    quitPendingRef: { current: false },
+    prepareQuitApp: deps.prepareQuitApp ?? vi.fn(async () => undefined),
+    cancelPreparedQuit: deps.cancelPreparedQuit ?? vi.fn(async () => undefined),
     t: deps.t ?? ((key: string) => key),
     ...deps,
   };
   return new Function(...Object.keys(context), `${code}; return handleQuit;`)(
     ...Object.values(context),
-  ) as () => void;
+  ) as () => Promise<void>;
 }
 
 /** Extract the `aeroftp-toast` listener effect from App.tsx and register it. */
@@ -142,6 +168,54 @@ async function compileSaveDevToolsFile(deps: {
   );
 }
 
+/** Extract the real `local_sync_run` branch of `executeUnifiedTransferPlan` from App.tsx. */
+async function compileLocalSyncExecutor(deps: {
+  syncRunnerPendingRef: { current: Promise<void> | null };
+  invoke: ReturnType<typeof vi.fn>;
+}): Promise<(plan: {
+  pairKind: 'local-local';
+  mode: 'sync' | 'backup' | 'mirror' | 'bisync';
+  engine: 'local-delta' | 'local-copy';
+  source: { kind: 'local'; panelId: 'local' | 'local2'; path: string };
+  destination: { kind: 'local'; panelId: 'local' | 'local2'; path: string };
+}) => Promise<void>> {
+  const start = APP.indexOf("      if (\n        plan.pairKind === 'local-local'\n        && (plan.mode === 'sync'");
+  expect(start).toBeGreaterThan(-1);
+  const endMarker = '          setPendingUnifiedTransferPlan(null);\n        }\n        return;\n      }';
+  const end = APP.indexOf(endMarker, start);
+  expect(end).toBeGreaterThan(start);
+  const branch = APP.slice(start, end + endMarker.length);
+  const wrapped = `async function runLocalSync(plan: any, pendingUnifiedTransferPlan: any) {\n${branch}\n}`;
+  const { code } = await transformWithOxc(wrapped, 'local-sync-branch.ts');
+  const context = {
+    runTrackedSync,
+    syncRunnerPendingRef: deps.syncRunnerPendingRef,
+    invoke: deps.invoke,
+    setPendingUnifiedTransferPlan: vi.fn(),
+    notify: { warning: vi.fn(), success: vi.fn(), error: vi.fn() },
+    t: (key: string) => key,
+    loadLocalFiles: vi.fn(async () => undefined),
+    loadLocalFiles2: vi.fn(async () => undefined),
+  };
+  const fn = new Function(...Object.keys(context), `${code}; return runLocalSync;`)(
+    ...Object.values(context),
+  ) as (plan: unknown, pending: unknown) => Promise<void>;
+  return (plan) => fn(plan, { plan, runtime: {} });
+}
+
+/** Extract the actual `onDirtyChange={...}` handler passed to `<UniversalPreview>` in App.tsx. */
+async function compileAppPreviewOnDirtyChange(previewDirtyRef: { current: boolean }): Promise<(dirty: boolean) => void> {
+  const previewTag = APP.indexOf('<UniversalPreview');
+  expect(previewTag).toBeGreaterThan(-1);
+  const closeTag = APP.indexOf('/>', previewTag);
+  expect(closeTag).toBeGreaterThan(previewTag);
+  const jsx = APP.slice(previewTag, closeTag);
+  const match = jsx.match(/onDirtyChange=\{\s*(\([\s\S]*?\}\s*)\}/);
+  expect(match, 'App.tsx must wire onDirtyChange on <UniversalPreview>').not.toBeNull();
+  const { code } = await transformWithOxc(`const handler = ${match![1]};`, 'preview-dirty-prop.ts');
+  return new Function('previewDirtyRef', `${code}; return handler;`)(previewDirtyRef) as (dirty: boolean) => void;
+}
+
 describe('quit wiring guards', () => {
   it('onQuit in App.tsx is the guarded handleQuit, never a window close', () => {
     const line = APP.split('\n').find((l) => l.includes('onQuit={'));
@@ -150,15 +224,17 @@ describe('quit wiring guards', () => {
     expect(line).not.toContain('close()');
   });
 
-  it('handleQuit refuses to quit during an active transfer and otherwise calls quitApp', () => {
+  it('handleQuit guards active work before and after prepareQuitApp and otherwise calls quitApp', () => {
     const at = APP.indexOf('const handleQuit =');
     expect(at).toBeGreaterThan(-1);
-    const end = APP.indexOf('});', APP.indexOf('quitApp()', at));
+    const end = APP.indexOf('\n  useEffect(() => {\n    const onKeyDown =', at);
     const body = APP.slice(at, end);
     expect(body).toContain('hasActiveTransfers({');
-    expect(body).toContain('cloudSyncing');
+    expect(body).toContain('cloudSyncingRef.current');
     expect(body).toContain('important: true');
     expect(body).toContain('transfer.crossProfile.transferInProgress');
+    expect(body).toContain('prepareQuitApp()');
+    expect(body).toContain('cancelPreparedQuit()');
     expect(body).toContain('quitApp()');
   });
 
@@ -192,6 +268,8 @@ describe('quit guard behavioral regressions', () => {
 
   beforeEach(() => {
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    tauriMocks.invoke.mockReset();
+    tauriMocks.invoke.mockImplementation(async () => undefined);
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
@@ -205,10 +283,11 @@ describe('quit guard behavioral regressions', () => {
   });
 
   it('7ALiVn & 7ALiVQ: active transfers or AeroCloud sync prevent quitApp(), idle calls it once', async () => {
+    const prepareQuitApp = vi.fn(async () => undefined);
     const quitApp = vi.fn(async () => undefined);
     const setShowActivityLog = vi.fn();
 
-    // Idle: quitApp() runs once.
+    // Idle: prepareQuitApp + quitApp run once.
     const idleQuit = await compileHandleQuit({
       activeTransferRef: { current: null },
       batchOperationPendingRef: { current: null },
@@ -216,13 +295,16 @@ describe('quit guard behavioral regressions', () => {
       transferQueue: { hasActiveTransfersNow: () => false },
       cloudSyncing: false,
       setShowActivityLog,
+      prepareQuitApp,
       quitApp,
     });
-    idleQuit();
+    await idleQuit();
+    expect(prepareQuitApp).toHaveBeenCalledTimes(1);
     expect(quitApp).toHaveBeenCalledTimes(1);
     expect(setShowActivityLog).not.toHaveBeenCalled();
 
-    // Active transfer: quitApp() is NOT called.
+    // Active transfer: neither prepareQuitApp nor quitApp is called.
+    prepareQuitApp.mockClear();
     quitApp.mockClear();
     const busyQuit = await compileHandleQuit({
       activeTransferRef: { current: { id: 't1' } },
@@ -231,13 +313,16 @@ describe('quit guard behavioral regressions', () => {
       transferQueue: { hasActiveTransfersNow: () => false },
       cloudSyncing: false,
       setShowActivityLog,
+      prepareQuitApp,
       quitApp,
     });
-    busyQuit();
+    await busyQuit();
+    expect(prepareQuitApp).not.toHaveBeenCalled();
     expect(quitApp).not.toHaveBeenCalled();
     expect(setShowActivityLog).toHaveBeenCalledWith(true);
 
-    // AeroCloud syncing: quitApp() is NOT called.
+    // AeroCloud syncing: neither prepareQuitApp nor quitApp is called.
+    prepareQuitApp.mockClear();
     quitApp.mockClear();
     setShowActivityLog.mockClear();
     const cloudQuit = await compileHandleQuit({
@@ -247,9 +332,11 @@ describe('quit guard behavioral regressions', () => {
       transferQueue: { hasActiveTransfersNow: () => false },
       cloudSyncing: true,
       setShowActivityLog,
+      prepareQuitApp,
       quitApp,
     });
-    cloudQuit();
+    await cloudQuit();
+    expect(prepareQuitApp).not.toHaveBeenCalled();
     expect(quitApp).not.toHaveBeenCalled();
     expect(setShowActivityLog).toHaveBeenCalledWith(true);
 
@@ -270,13 +357,13 @@ describe('quit guard behavioral regressions', () => {
         transferQueue: { hasActiveTransfersNow: () => false },
         cloudSyncing: false,
         setShowActivityLog,
-        quitApp: vi.fn(async () => {
+        prepareQuitApp: vi.fn(async () => {
           throw new Error('cloud_sync_in_progress');
         }),
+        quitApp,
       });
-      backendBlockedQuit();
-      await Promise.resolve();
-      await Promise.resolve();
+      await backendBlockedQuit();
+      expect(quitApp).not.toHaveBeenCalled();
       expect(setShowActivityLog).toHaveBeenCalledWith(true);
       expect(addToast).toHaveBeenCalledWith(
         'warning',
@@ -333,7 +420,7 @@ describe('quit guard behavioral regressions', () => {
       expect(transfersInFlightRef.current).toBe(1);
 
       // Quit while save_remote_file is pending must be refused.
-      handleQuit();
+      await handleQuit();
       expect(quitApp).not.toHaveBeenCalled();
 
       if (outcome === 'resolve') {
@@ -346,7 +433,7 @@ describe('quit guard behavioral regressions', () => {
       expect(transfersInFlightRef.current).toBe(0);
 
       // Once settled, Quit proceeds.
-      handleQuit();
+      await handleQuit();
       expect(quitApp).toHaveBeenCalledTimes(1);
     }
   });
@@ -376,7 +463,7 @@ describe('quit guard behavioral regressions', () => {
         setShowActivityLog: vi.fn(),
         quitApp,
       });
-      handleQuit();
+      await handleQuit();
       expect(quitApp).not.toHaveBeenCalled();
       expect(addToast).toHaveBeenCalledWith(
         'warning',
@@ -417,7 +504,7 @@ describe('quit guard behavioral regressions', () => {
     });
     expect(queue.getItemNow(restoredId)?.status).toBe('pending');
     expect(queue.getItemNow(restoredId)?.restored).toBe(true);
-    handleQuit();
+    await handleQuit();
     expect(quitApp).toHaveBeenCalledTimes(1);
 
     // Case 2: per-item retry on the restored entry, still queued as pending -> Quit refused.
@@ -427,7 +514,7 @@ describe('quit guard behavioral regressions', () => {
     });
     expect(queue.getItemNow(restoredId)?.status).toBe('pending');
     expect(queue.getItemNow(restoredId)?.restored).toBe(false);
-    handleQuit();
+    await handleQuit();
     expect(quitApp).not.toHaveBeenCalled();
   });
 
@@ -459,29 +546,93 @@ describe('quit guard behavioral regressions', () => {
     expect(retriedIds).toEqual([failedRestoredId]);
   });
 
-  it('7AOOu-: pending delete-only AeroSync runner refuses quit and settling it allows quit', async () => {
-    const syncRunnerPendingRef = { current: Promise.resolve() as Promise<void> | null };
-    const quitApp = vi.fn(async () => undefined);
-    const handleQuit = await compileHandleQuit({
-      activeTransferRef: { current: null },
-      batchOperationPendingRef: { current: null },
-      transfersInFlightRef: { current: 0 },
-      transferQueue: { hasActiveTransfersNow: () => false },
-      cloudSyncing: false,
-      syncRunnerPendingRef,
-      setShowActivityLog: vi.fn(),
-      quitApp,
-    });
+  it('7AUFni: pending local_sync_run through the real command path refuses quit until settled (resolve & reject)', async () => {
+    for (const outcome of ['resolve', 'reject'] as const) {
+      const syncRunnerPendingRef = { current: null as Promise<void> | null };
+      let resolveSync!: (report: Record<string, unknown>) => void;
+      let rejectSync!: (err: Error) => void;
+      const invoke = vi.fn((cmd: string) => {
+        if (cmd === 'local_sync_run') {
+          return new Promise((resolve, reject) => {
+            resolveSync = resolve;
+            rejectSync = reject;
+          });
+        }
+        return Promise.resolve(undefined);
+      });
+      const runLocalSync = await compileLocalSyncExecutor({ syncRunnerPendingRef, invoke });
+      const prepareQuitApp = vi.fn(async () => undefined);
+      const quitApp = vi.fn(async () => undefined);
+      const setShowActivityLog = vi.fn();
+      const addToast = vi.fn();
+      const unmountToast = await mountToastListener({
+        showToastNotifications: false,
+        addToast,
+        addToastWithAction: vi.fn(),
+      });
+      try {
+        const handleQuit = await compileHandleQuit({
+          activeTransferRef: { current: null },
+          batchOperationPendingRef: { current: null },
+          transfersInFlightRef: { current: 0 },
+          transferQueue: { hasActiveTransfersNow: () => false },
+          cloudSyncing: false,
+          syncRunnerPendingRef,
+          setShowActivityLog,
+          prepareQuitApp,
+          quitApp,
+        });
 
-    handleQuit();
-    expect(quitApp).not.toHaveBeenCalled();
+        const pendingSync = runLocalSync({
+          pairKind: 'local-local',
+          mode: 'sync',
+          engine: 'local-delta',
+          source: { kind: 'local', panelId: 'local', path: '/src' },
+          destination: { kind: 'local', panelId: 'local2', path: '/dst' },
+        });
+        await Promise.resolve();
+        expect(invoke).toHaveBeenCalledWith('local_sync_run', expect.any(Object));
+        expect(syncRunnerPendingRef.current).not.toBeNull();
 
-    syncRunnerPendingRef.current = null;
-    handleQuit();
-    expect(quitApp).toHaveBeenCalledTimes(1);
+        await handleQuit();
+        expect(prepareQuitApp).not.toHaveBeenCalled();
+        expect(quitApp).not.toHaveBeenCalled();
+        expect(setShowActivityLog).toHaveBeenCalledWith(true);
+        expect(addToast).toHaveBeenCalledWith(
+          'warning',
+          'transfer.crossProfile.transferInProgress',
+          undefined,
+          undefined,
+        );
+
+        if (outcome === 'resolve') {
+          resolveSync({
+            status: 'ok',
+            uploaded: 2,
+            skipped: 0,
+            errors: 0,
+            elapsed_ms: 12,
+            total_payload_bytes: 1024,
+            bytes_on_wire: 512,
+            savings_ratio: 0.5,
+            error_messages: [],
+          });
+        } else {
+          rejectSync(new Error('disk full'));
+        }
+        await pendingSync;
+        expect(syncRunnerPendingRef.current).toBeNull();
+
+        await handleQuit();
+        expect(prepareQuitApp).toHaveBeenCalledTimes(1);
+        expect(quitApp).toHaveBeenCalledTimes(1);
+      } finally {
+        unmountToast();
+      }
+    }
   });
 
-  it('7AOOvA: pending local-to-local copy refuses quit and settling it allows quit', async () => {
+  it('7AOOvA + 7AOzGJ + 7AKkGg + 7AU0a2: local copy started during a successful backend quit wait aborts quit and shows warning', async () => {
     const genStart = APP.indexOf('  const withTransferGeneration =');
     const genEnd = APP.indexOf('\n  // Staged Start (the effect below)', genStart);
     const localStart = APP.indexOf('  const transferLocalSelectionAcrossPanels = useCallback(');
@@ -532,32 +683,338 @@ describe('quit guard behavioral regressions', () => {
       `${code}; return transferLocalSelectionAcrossPanels;`,
     )(...Object.values(ctx)) as (mode: 'copy' | 'move') => Promise<void>;
 
-    const quitApp = vi.fn(async () => undefined);
-    const handleQuit = await compileHandleQuit({
-      activeTransferRef: { current: null },
-      batchOperationPendingRef: { current: null },
-      transfersInFlightRef,
-      transferQueue: { hasActiveTransfersNow: () => false },
-      cloudSyncing: false,
-      setShowActivityLog: vi.fn(),
-      quitApp,
+    const addToast = vi.fn();
+    const unmountToast = await mountToastListener({
+      showToastNotifications: false,
+      addToast,
+      addToastWithAction: vi.fn(),
     });
+    try {
+      let resolvePrepare!: () => void;
+      const prepareQuitApp = vi.fn(
+        () => new Promise<void>((resolve) => { resolvePrepare = resolve; }),
+      );
+      const cancelPreparedQuit = vi.fn(async () => undefined);
+      const quitApp = vi.fn(async () => undefined);
+      const setShowActivityLog = vi.fn();
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef,
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        setShowActivityLog,
+        prepareQuitApp,
+        cancelPreparedQuit,
+        quitApp,
+      });
 
-    const pendingCopy = transferLocal('copy');
-    await Promise.resolve();
-    expect(transfersInFlightRef.current).toBe(1);
-    handleQuit();
-    expect(quitApp).not.toHaveBeenCalled();
+      // Start Quit while idle: backend phase 1 waits on idle AeroCloud worker.
+      const pendingQuit = handleQuit();
+      expect(prepareQuitApp).toHaveBeenCalledTimes(1);
+      // Duplicate Quit click while phase 1 is pending is a no-op.
+      await handleQuit();
+      expect(prepareQuitApp).toHaveBeenCalledTimes(1);
 
-    resolveCopy();
-    await pendingCopy;
-    expect(transfersInFlightRef.current).toBe(0);
-    handleQuit();
-    expect(quitApp).toHaveBeenCalledTimes(1);
+      // While backend waits, user starts a real local copy.
+      const pendingCopy = transferLocal('copy');
+      await Promise.resolve();
+      expect(transfersInFlightRef.current).toBe(1);
+
+      // Backend worker finishes draining and prepare_quit_app SUCCEEDS.
+      resolvePrepare();
+      await pendingQuit;
+
+      // Post-wait recheck MUST catch the in-flight copy, cancel prepared quit,
+      // surface the warning, and NEVER call quitApp().
+      expect(cancelPreparedQuit).toHaveBeenCalledTimes(1);
+      expect(quitApp).not.toHaveBeenCalled();
+      expect(setShowActivityLog).toHaveBeenCalledWith(true);
+      expect(addToast).toHaveBeenCalledWith(
+        'warning',
+        'transfer.crossProfile.transferInProgress',
+        undefined,
+        undefined,
+      );
+
+      // Once the copy finishes, Quit succeeds cleanly.
+      resolveCopy();
+      await pendingCopy;
+      expect(transfersInFlightRef.current).toBe(0);
+      prepareQuitApp.mockImplementation(async () => undefined);
+      await handleQuit();
+      expect(quitApp).toHaveBeenCalledTimes(1);
+    } finally {
+      unmountToast();
+    }
   });
 
-  it('CodeRabbit on #1685: unsaved preview edits refuse quit; clearing them allows it', async () => {
+  it('7AU0a2 & 7AKkGg: queued upload started during a successful backend quit wait aborts quit', async () => {
+    let queue!: ReturnType<typeof useTransferQueue>;
+    const Probe = () => {
+      queue = useTransferQueue();
+      return null;
+    };
+    await act(async () => {
+      root!.render(createElement(Probe));
+    });
+
+    const addToast = vi.fn();
+    const unmountToast = await mountToastListener({
+      showToastNotifications: false,
+      addToast,
+      addToastWithAction: vi.fn(),
+    });
+    try {
+      let resolvePrepare!: () => void;
+      const prepareQuitApp = vi.fn(
+        () => new Promise<void>((resolve) => { resolvePrepare = resolve; }),
+      );
+      const cancelPreparedQuit = vi.fn(async () => undefined);
+      const quitApp = vi.fn(async () => undefined);
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef: { current: 0 },
+        transferQueue: queue,
+        cloudSyncing: false,
+        setShowActivityLog: vi.fn(),
+        prepareQuitApp,
+        cancelPreparedQuit,
+        quitApp,
+      });
+
+      const pendingQuit = handleQuit();
+      expect(prepareQuitApp).toHaveBeenCalledTimes(1);
+
+      // A new upload is queued while backend waits for the AeroCloud worker.
+      await act(async () => {
+        queue.addItem('report.bin', '/remote/report.bin', 4096, 'upload');
+      });
+      expect(queue.hasActiveTransfersNow()).toBe(true);
+
+      // Backend wait SUCCEEDS, yet post-wait check must abort quit.
+      resolvePrepare();
+      await pendingQuit;
+      expect(cancelPreparedQuit).toHaveBeenCalledTimes(1);
+      expect(quitApp).not.toHaveBeenCalled();
+      expect(addToast).toHaveBeenCalledWith(
+        'warning',
+        'transfer.crossProfile.transferInProgress',
+        undefined,
+        undefined,
+      );
+    } finally {
+      unmountToast();
+    }
+  });
+
+  it('7AUFns: unsaved preview edits refuse quit with dirty warning; clearing them allows quit', async () => {
     const previewDirtyRef = { current: true };
+    const prepareQuitApp = vi.fn(async () => undefined);
+    const quitApp = vi.fn(async () => undefined);
+    const setShowActivityLog = vi.fn();
+    const addToast = vi.fn();
+    const unmountToast = await mountToastListener({
+      showToastNotifications: false,
+      addToast,
+      addToastWithAction: vi.fn(),
+    });
+    try {
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef: { current: 0 },
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        previewDirtyRef,
+        setShowActivityLog,
+        prepareQuitApp,
+        quitApp,
+      });
+
+      await handleQuit();
+      expect(prepareQuitApp).not.toHaveBeenCalled();
+      expect(quitApp).not.toHaveBeenCalled();
+      expect(setShowActivityLog).toHaveBeenCalledWith(true);
+      expect(addToast).toHaveBeenCalledWith(
+        'warning',
+        'modalGuard.dirtyTitle',
+        undefined,
+        undefined,
+      );
+
+      addToast.mockClear();
+      previewDirtyRef.current = false;
+      await handleQuit();
+      expect(prepareQuitApp).toHaveBeenCalledTimes(1);
+      expect(quitApp).toHaveBeenCalledTimes(1);
+      expect(addToast).not.toHaveBeenCalled();
+    } finally {
+      unmountToast();
+    }
+  });
+
+  it('7AUFnq + 7AOzGS + 7AUFng + 7AU0a2: real ImageViewer -> UniversalPreview -> App.tsx onDirtyChange blocks quit both before and during a successful backend wait', async () => {
+    const previewDirtyRef = { current: false };
+    const appOnDirtyChange = await compileAppPreviewOnDirtyChange(previewDirtyRef);
+    const file = {
+      name: 'photo.png',
+      path: '/local/photo.png',
+      size: 1024,
+      isRemote: false,
+      blobUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    };
+
+    const addToast = vi.fn();
+    const unmountToast = await mountToastListener({
+      showToastNotifications: false,
+      addToast,
+      addToastWithAction: vi.fn(),
+    });
+
+    const prevDecode = HTMLImageElement.prototype.decode;
+    HTMLImageElement.prototype.decode = vi.fn(async () => undefined);
+    try {
+      await act(async () => {
+        root!.render(
+          createElement(UniversalPreview, {
+            isOpen: true,
+            file,
+            onClose: vi.fn(),
+            onDirtyChange: appOnDirtyChange,
+          }),
+        );
+      });
+
+      // Trigger real img onLoad so ImageViewer computes metadata and unlocks ImageEditor.
+      const img = host!.querySelector('img') as HTMLImageElement | null;
+      expect(img, 'real ImageViewer must render an <img>').not.toBeNull();
+      Object.defineProperty(img!, 'naturalWidth', { value: 200, configurable: true });
+      Object.defineProperty(img!, 'naturalHeight', { value: 120, configurable: true });
+      await act(async () => {
+        img!.dispatchEvent(new Event('load'));
+      });
+
+      // Enter real edit mode (still clean: no edit applied yet).
+      const editBtn = host!.querySelector('button[title="preview.image.edit.editImage"]') as HTMLButtonElement | null;
+      expect(editBtn, 'real ImageViewer edit button must be present').not.toBeNull();
+      await act(async () => {
+        editBtn!.click();
+      });
+      expect(previewDirtyRef.current).toBe(false);
+
+      // Sequence 1 (7AUFng / 7AOzGS / 7AU0a2): user starts Quit while clean
+      // (already in edit mode!), edits the image DURING the backend wait, and
+      // prepare_quit_app SUCCEEDS -> quit MUST cancel and show dirty warning!
+      let resolvePrepare!: () => void;
+      const prepareQuitApp = vi.fn(
+        () => new Promise<void>((resolve) => { resolvePrepare = resolve; }),
+      );
+      const cancelPreparedQuit = vi.fn(async () => undefined);
+      const quitApp = vi.fn(async () => undefined);
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef: { current: 0 },
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        previewDirtyRef,
+        setShowActivityLog: vi.fn(),
+        prepareQuitApp,
+        cancelPreparedQuit,
+        quitApp,
+      });
+
+      const pendingQuit = handleQuit();
+      expect(prepareQuitApp).toHaveBeenCalledTimes(1);
+
+      // Real edit click inside ImageEditor while prepare_quit_app is pending.
+      const rotateBtn = host!.querySelector('button[title="preview.image.edit.rotateCcw90Short"]') as HTMLButtonElement | null;
+      expect(rotateBtn, 'real ImageEditor rotate button must be present').not.toBeNull();
+      await act(async () => {
+        rotateBtn!.click();
+      });
+      expect(previewDirtyRef.current).toBe(true);
+
+      resolvePrepare();
+      await pendingQuit;
+      expect(cancelPreparedQuit).toHaveBeenCalledTimes(1);
+      expect(quitApp).not.toHaveBeenCalled();
+      expect(addToast).toHaveBeenCalledWith(
+        'warning',
+        'modalGuard.dirtyTitle',
+        undefined,
+        undefined,
+      );
+
+      // Sequence 2 (7AUFnq): while dirty, direct Quit is refused before backend wait.
+      prepareQuitApp.mockClear();
+      cancelPreparedQuit.mockClear();
+      addToast.mockClear();
+      await handleQuit();
+      expect(prepareQuitApp).not.toHaveBeenCalled();
+      expect(quitApp).not.toHaveBeenCalled();
+      expect(addToast).toHaveBeenCalledWith(
+        'warning',
+        'modalGuard.dirtyTitle',
+        undefined,
+        undefined,
+      );
+
+      // Sequence 3 (7AUFnq + 7AUFng clean control): reset/discard clears dirty
+      // through real ImageViewer -> UniversalPreview -> App.tsx onDirtyChange,
+      // and Quit now succeeds through prepareQuitApp -> quitApp.
+      const resetBtn = host!.querySelector('button[title="preview.image.edit.resetAll"]') as HTMLButtonElement | null;
+      expect(resetBtn, 'real ImageEditor reset button must be present').not.toBeNull();
+      await act(async () => {
+        resetBtn!.click();
+      });
+      expect(previewDirtyRef.current).toBe(false);
+
+      prepareQuitApp.mockImplementation(async () => undefined);
+      await handleQuit();
+      expect(prepareQuitApp).toHaveBeenCalledTimes(1);
+      expect(cancelPreparedQuit).not.toHaveBeenCalled();
+      expect(quitApp).toHaveBeenCalledTimes(1);
+    } finally {
+      HTMLImageElement.prototype.decode = prevDecode;
+      unmountToast();
+    }
+  });
+
+  it('7AUFnl & 7AU0a_: real useDragAndDrop overlapping local drops keep quit blocked until the last copy settles', async () => {
+    const localTransferCountRef = { current: 0 };
+    const copyResolvers: Array<() => void> = [];
+    tauriMocks.invoke.mockImplementation((cmd: string) => {
+      if (cmd === 'copy_local_file') {
+        return new Promise<void>((resolve) => {
+          copyResolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    let dnd!: ReturnType<typeof useDragAndDrop>;
+    const Probe = () => {
+      dnd = useDragAndDrop({
+        notify: { success: vi.fn(() => null), error: vi.fn(() => null) },
+        humanLog: { logStart: () => 'log-1', logSuccess: vi.fn(), logError: vi.fn() },
+        currentRemotePath: '/remote',
+        currentLocalPath: '/src',
+        currentLocalPath2: '/dst',
+        loadRemoteFiles: vi.fn(async () => undefined),
+        loadLocalFiles: vi.fn(async () => undefined),
+        loadLocalFiles2: vi.fn(async () => undefined),
+        localTransferCountRef,
+      });
+      return null;
+    };
+    await act(async () => {
+      root!.render(createElement(Probe));
+    });
+
+    const prepareQuitApp = vi.fn(async () => undefined);
     const quitApp = vi.fn(async () => undefined);
     const handleQuit = await compileHandleQuit({
       activeTransferRef: { current: null },
@@ -565,20 +1022,73 @@ describe('quit guard behavioral regressions', () => {
       transfersInFlightRef: { current: 0 },
       transferQueue: { hasActiveTransfersNow: () => false },
       cloudSyncing: false,
-      previewDirtyRef,
+      localTransferCountRef,
       setShowActivityLog: vi.fn(),
+      prepareQuitApp,
       quitApp,
     });
 
-    handleQuit();
+    const makeDragEvent = (ctrlKey: boolean) => ({
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+      ctrlKey,
+      dataTransfer: {
+        setData: vi.fn(),
+        effectAllowed: 'all',
+        dropEffect: 'copy',
+      },
+    }) as unknown as React.DragEvent;
+
+    const rowA = { name: 'folderA', path: '/src/folderA', is_dir: true };
+    const rowB = { name: 'folderB', path: '/src/folderB', is_dir: true };
+
+    // Drop #1: local -> local2 copy (held pending).
+    await act(async () => {
+      dnd.handleDragStart(makeDragEvent(true), rowA, 'local', new Set(['folderA']), [rowA, rowB]);
+    });
+    let drop1!: Promise<void>;
+    await act(async () => {
+      drop1 = dnd.handleDrop(makeDragEvent(true), '/dst', 'local2');
+    });
+    expect(copyResolvers).toHaveLength(1);
+    expect(localTransferCountRef.current).toBe(1);
+    await handleQuit();
+    expect(prepareQuitApp).not.toHaveBeenCalled();
     expect(quitApp).not.toHaveBeenCalled();
 
-    previewDirtyRef.current = false;
-    handleQuit();
+    // Overlapping Drop #2 while Drop #1 is still in flight.
+    await act(async () => {
+      dnd.handleDragStart(makeDragEvent(true), rowB, 'local', new Set(['folderB']), [rowA, rowB]);
+    });
+    let drop2!: Promise<void>;
+    await act(async () => {
+      drop2 = dnd.handleDrop(makeDragEvent(true), '/dst', 'local2');
+    });
+    expect(copyResolvers).toHaveLength(2);
+    expect(localTransferCountRef.current).toBe(2);
+
+    // Drop #1 finishes FIRST: counter must stay 1 and Quit must STILL be refused!
+    await act(async () => {
+      copyResolvers[0]();
+      await drop1;
+    });
+    expect(localTransferCountRef.current).toBe(1);
+    await handleQuit();
+    expect(prepareQuitApp).not.toHaveBeenCalled();
+    expect(quitApp).not.toHaveBeenCalled();
+
+    // Drop #2 finishes: counter reaches 0 and Quit now proceeds.
+    await act(async () => {
+      copyResolvers[1]();
+      await drop2;
+    });
+    expect(localTransferCountRef.current).toBe(0);
+    await handleQuit();
+    expect(prepareQuitApp).toHaveBeenCalledTimes(1);
     expect(quitApp).toHaveBeenCalledTimes(1);
   });
 
-  it('CodeRabbit on #1685: an edit landing while the backend waits on the worker is rechecked on refusal', async () => {
+  it('7AOzGS & 7AUFng: backend refusal while preview became dirty reports dirty warning', async () => {
     const previewDirtyRef = { current: false };
     const setShowActivityLog = vi.fn();
     const addToast = vi.fn();
@@ -588,10 +1098,11 @@ describe('quit guard behavioral regressions', () => {
       addToastWithAction: vi.fn(),
     });
     try {
-      let rejectQuit!: (e: Error) => void;
-      const quitApp = vi.fn(
-        () => new Promise<void>((_res, rej) => { rejectQuit = rej; }),
+      let rejectPrepare!: (e: Error) => void;
+      const prepareQuitApp = vi.fn(
+        () => new Promise<void>((_res, rej) => { rejectPrepare = rej; }),
       );
+      const quitApp = vi.fn(async () => undefined);
       const handleQuit = await compileHandleQuit({
         activeTransferRef: { current: null },
         batchOperationPendingRef: { current: null },
@@ -600,18 +1111,16 @@ describe('quit guard behavioral regressions', () => {
         cloudSyncing: false,
         previewDirtyRef,
         setShowActivityLog,
+        prepareQuitApp,
         quitApp,
       });
 
-      handleQuit();
-      expect(quitApp).toHaveBeenCalledTimes(1);
-      // The user edits the image while the backend waits on the worker.
+      const pending = handleQuit();
+      expect(prepareQuitApp).toHaveBeenCalledTimes(1);
       previewDirtyRef.current = true;
-      rejectQuit(new Error('cloud_sync_in_progress'));
-      await Promise.resolve();
-      await Promise.resolve();
-      // The refusal toast must be the dirty-preview one, not the generic
-      // in-progress one.
+      rejectPrepare(new Error('cloud_sync_in_progress'));
+      await pending;
+      expect(quitApp).not.toHaveBeenCalled();
       expect(addToast).toHaveBeenCalledWith(
         'warning',
         'modalGuard.dirtyTitle',
@@ -621,27 +1130,5 @@ describe('quit guard behavioral regressions', () => {
     } finally {
       unmountToast();
     }
-  });
-
-  it('CodeRabbit on #1685: a pending internal local drag copy refuses quit', async () => {
-    const localTransferActiveRef = { current: true };
-    const quitApp = vi.fn(async () => undefined);
-    const handleQuit = await compileHandleQuit({
-      activeTransferRef: { current: null },
-      batchOperationPendingRef: { current: null },
-      transfersInFlightRef: { current: 0 },
-      transferQueue: { hasActiveTransfersNow: () => false },
-      cloudSyncing: false,
-      localTransferActiveRef,
-      setShowActivityLog: vi.fn(),
-      quitApp,
-    });
-
-    handleQuit();
-    expect(quitApp).not.toHaveBeenCalled();
-
-    localTransferActiveRef.current = false;
-    handleQuit();
-    expect(quitApp).toHaveBeenCalledTimes(1);
   });
 });

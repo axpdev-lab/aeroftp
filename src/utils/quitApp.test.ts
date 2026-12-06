@@ -1,15 +1,21 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
-import { quitApp, isQuitShortcut, hasActiveTransfers } from './quitApp';
+import { prepareQuitApp, cancelPreparedQuit, quitApp, isQuitShortcut, hasActiveTransfers } from './quitApp';
 
 const backend = vi.hoisted(() => ({ invoke: vi.fn(async () => undefined) }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: backend.invoke }));
 
 describe('quitApp', () => {
-  it('quits through the quit_app backend command, never window.close()', async () => {
+  it('quits through the prepare_quit_app / cancel_prepared_quit / quit_app backend commands', async () => {
+    backend.invoke.mockClear();
+    await prepareQuitApp();
+    await cancelPreparedQuit();
     await quitApp();
-    expect(backend.invoke).toHaveBeenCalledTimes(1);
-    expect(backend.invoke).toHaveBeenCalledWith('quit_app');
+    expect(backend.invoke.mock.calls).toEqual([
+      ['prepare_quit_app'],
+      ['cancel_prepared_quit'],
+      ['quit_app'],
+    ]);
   });
 });
 
@@ -59,7 +65,7 @@ describe('isQuitShortcut', () => {
 
 describe('hasActiveTransfers', () => {
   it('is false when nothing is in flight', () => {
-    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: false, cloudSyncing: false, syncRunning: false })).toBe(false);
+    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: false, cloudSyncing: false, syncRunning: false, localDragCount: 0 })).toBe(false);
   });
 
   it('is true when any indicator reports activity', () => {
@@ -69,5 +75,7 @@ describe('hasActiveTransfers', () => {
     expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: true, cloudSyncing: false, syncRunning: false })).toBe(true);
     expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: false, cloudSyncing: true, syncRunning: false })).toBe(true);
     expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: false, cloudSyncing: false, syncRunning: true })).toBe(true);
+    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: false, cloudSyncing: false, syncRunning: false, localDragCount: 1 })).toBe(true);
+    expect(hasActiveTransfers({ activeTransfer: null, batchPending: null, inFlight: 0, queueActive: false, cloudSyncing: false, syncRunning: false, localDragCount: 2 })).toBe(true);
   });
 });

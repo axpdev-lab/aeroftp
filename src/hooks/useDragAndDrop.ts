@@ -77,10 +77,11 @@ interface UseDragAndDropParams {
     stopCount?: { current: number };
     captureRemoteTarget?: (check: () => void) => Promise<number>;
     /**
-     * Set true while an internal local drag copy/move is running, so the quit
-     * guard can refuse to exit mid-copy (CodeRabbit on #1685).
+     * Count of internal local drag copies/moves in progress, so overlapping
+     * drops each hold the quit guard until their own `finally` settles
+     * (CodeRabbit 7AUFnl, Greptile 7AU0a_).
      */
-    localTransferActiveRef?: { current: boolean };
+    localTransferCountRef?: { current: number };
 }
 
 export function useDragAndDrop({
@@ -100,7 +101,7 @@ export function useDragAndDrop({
     remoteActionGuard,
     stopCount,
     captureRemoteTarget,
-    localTransferActiveRef,
+    localTransferCountRef,
 }: UseDragAndDropParams) {
 
     const [dragData, setDragData] = useState<DragData | null>(null);
@@ -295,9 +296,10 @@ export function useDragAndDrop({
         // Refused while dragging (no drop effect); a drop that gets here anyway
         // does nothing rather than move or copy a folder into itself.
         if (dropsIntoItself(targetDir, sourcePaths)) return;
-        // The quit guard reads this ref: an internal drag copy must not be
-        // cut off by File > Quit mid-recursive-copy (CodeRabbit on #1685).
-        if (localTransferActiveRef) localTransferActiveRef.current = true;
+        // The quit guard reads this counter: an internal drag copy must not be
+        // cut off by File > Quit mid-recursive-copy, and overlapping drops must
+        // not clear the guard until the last drop settles (7AUFnl, 7AU0a_).
+        if (localTransferCountRef) localTransferCountRef.current += 1;
         try {
         // A Stop raised since the drop began starts no further copy or move
         // (K4); `stops` was taken before the drop's first await (M6).
@@ -329,9 +331,11 @@ export function useDragAndDrop({
         await refreshAfterLocal(sourceKey);
         if (sourceKey !== targetKey) await refreshAfterLocal(targetKey);
         } finally {
-            if (localTransferActiveRef) localTransferActiveRef.current = false;
+            if (localTransferCountRef) {
+                localTransferCountRef.current = Math.max(0, localTransferCountRef.current - 1);
+            }
         }
-    }, [humanLog, notify, refreshAfterLocal, stopCount, localTransferActiveRef]);
+    }, [humanLog, notify, refreshAfterLocal, stopCount, localTransferCountRef]);
 
     /**
      * Handle drop on a specific file/folder
@@ -388,46 +392,55 @@ export function useDragAndDrop({
         const expectedGuiTarget = remoteOwner?.epoch;
         // A Stop raised since the drop began starts no further move.
 
-        for (let i = 0; i < files.length; i++) {
-            if (stopCount && stopCount.current !== stops) break;
-            const fileName = files[i];
-            const sourcePath = sourcePaths[i];
-            const destPath = `${targetPath}/${fileName}`;
-            // A nested row dropped on the folder it is already in. `destPath`
-            // joins with `/`, and a Windows row path has `\`.
-            const alreadyThere = sourceIsRemote
-                ? destPath === sourcePath
-                : normalizeLocalPath(destPath) === normalizeLocalPath(sourcePath);
-            if (alreadyThere) continue;
+        if (!sourceIsRemote && localTransferCountRef) {
+            localTransferCountRef.current += 1;
+        }
+        try {
+            for (let i = 0; i < files.length; i++) {
+                if (stopCount && stopCount.current !== stops) break;
+                const fileName = files[i];
+                const sourcePath = sourcePaths[i];
+                const destPath = `${targetPath}/${fileName}`;
+                // A nested row dropped on the folder it is already in. `destPath`
+                // joins with `/`, and a Windows row path has `\`.
+                const alreadyThere = sourceIsRemote
+                    ? destPath === sourcePath
+                    : normalizeLocalPath(destPath) === normalizeLocalPath(sourcePath);
+                if (alreadyThere) continue;
 
-            const logId = humanLog.logStart('MOVE', { isRemote: sourceIsRemote, filename: fileName });
-            try {
-                if (sourceIsRemote) {
-                    onTarget?.();
-                    if (useProviderCmd) {
-                        await invoke('provider_rename', { from: sourcePath, to: destPath, expectedGuiTarget });
+                const logId = humanLog.logStart('MOVE', { isRemote: sourceIsRemote, filename: fileName });
+                try {
+                    if (sourceIsRemote) {
+                        onTarget?.();
+                        if (useProviderCmd) {
+                            await invoke('provider_rename', { from: sourcePath, to: destPath, expectedGuiTarget });
+                        } else {
+                            await invoke('rename_remote_file', { from: sourcePath, to: destPath, expectedGuiTarget });
+                        }
                     } else {
-                        await invoke('rename_remote_file', { from: sourcePath, to: destPath, expectedGuiTarget });
+                        // Never over an existing entry: a drop asks nothing first.
+                        await invoke('rename_local_file', { from: sourcePath, to: destPath, overwrite: false });
                     }
-                } else {
-                    // Never over an existing entry: a drop asks nothing first.
-                    await invoke('rename_local_file', { from: sourcePath, to: destPath, overwrite: false });
+                    humanLog.logSuccess('MOVE', { isRemote: sourceIsRemote, filename: fileName, destination: targetPath }, logId);
+                    notify.success(`Moved ${fileName}`, `→ ${targetPath}`);
+                } catch (err) {
+                    humanLog.logError('MOVE', { isRemote: sourceIsRemote, filename: fileName }, logId);
+                    notify.error(`Failed to move ${fileName}`, String(err));
+                    if (err instanceof QueuedTargetChangedError || isTargetChangedRefusal(err)) return;
                 }
-                humanLog.logSuccess('MOVE', { isRemote: sourceIsRemote, filename: fileName, destination: targetPath }, logId);
-                notify.success(`Moved ${fileName}`, `→ ${targetPath}`);
-            } catch (err) {
-                humanLog.logError('MOVE', { isRemote: sourceIsRemote, filename: fileName }, logId);
-                notify.error(`Failed to move ${fileName}`, String(err));
-                if (err instanceof QueuedTargetChangedError || isTargetChangedRefusal(err)) return;
+            }
+
+            if (sourceIsRemote) {
+                if (onTarget && expectedGuiTarget !== undefined) await loadRemoteFiles(undefined, true, undefined, { epoch: expectedGuiTarget, check: onTarget });
+            } else {
+                await refreshAfterLocal(sourceKey);
+            }
+        } finally {
+            if (!sourceIsRemote && localTransferCountRef) {
+                localTransferCountRef.current = Math.max(0, localTransferCountRef.current - 1);
             }
         }
-
-        if (sourceIsRemote) {
-            if (onTarget && expectedGuiTarget !== undefined) await loadRemoteFiles(undefined, true, undefined, { epoch: expectedGuiTarget, check: onTarget });
-        } else {
-            await refreshAfterLocal(sourceKey);
-        }
-    }, [dragData, isProvider, humanLog, notify, loadRemoteFiles, refreshAfterLocal, onCrossPanelDrop, performLocalLocalTransfer, remoteActionGuard, captureRemoteTarget, stopCount]);
+    }, [dragData, isProvider, humanLog, notify, loadRemoteFiles, refreshAfterLocal, onCrossPanelDrop, performLocalLocalTransfer, remoteActionGuard, captureRemoteTarget, stopCount, localTransferCountRef]);
 
     /**
      * Panel-level drag over (for cross-panel drops on empty space)

@@ -432,8 +432,6 @@ pub struct CloudService {
     #[cfg(test)]
     before_keepboth_rename: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
-    fail_keepboth_index_save: bool,
-    #[cfg(test)]
     fail_keepboth_intent_begin: bool,
     receipt_root_cache:
         std::sync::Mutex<Option<(PathBuf, LocalRootIdentity, Option<serde_json::Value>)>>,
@@ -538,8 +536,6 @@ impl CloudService {
             keepboth_restored: Arc::default(),
             #[cfg(test)]
             before_keepboth_rename: None,
-            #[cfg(test)]
-            fail_keepboth_index_save: false,
             #[cfg(test)]
             fail_keepboth_intent_begin: false,
             receipt_root_cache: std::sync::Mutex::new(None),
@@ -889,12 +885,6 @@ impl CloudService {
             let deduped = Self::dedup_intent_paths(removed_paths);
             let tokens =
                 crate::sync::begin_sync_intents(&index.local_path, &index.remote_path, &deduped)?;
-            // Inject the failure AT the save boundary, so the test exercises
-            // the same error propagation as production (7AOzFj).
-            #[cfg(test)]
-            if self.fail_keepboth_index_save {
-                return Err("injected KeepBoth index save failure".to_string());
-            }
             crate::sync::save_sync_index_with_intents(&index, &tokens)?;
         }
         Ok(())
@@ -1940,9 +1930,7 @@ impl CloudService {
                         e
                     ));
                     for key in &deduped_publish {
-                        idx.files.remove(key);
-                        idx.cloud_receipts.remove(key);
-                        idx.cloud_remote_metadata.remove(key);
+                        Self::drop_key_everywhere(&mut idx, key);
                     }
                     Vec::new()
                 }
@@ -6893,8 +6881,10 @@ mod baseline_tests {
             };
             provider.put("/remote/f.txt", b"remote-v1");
 
-            let mut svc = CloudService::new();
-            svc.fail_keepboth_index_save = true;
+            let svc = CloudService::new();
+            let _fail_save = crate::sync::fail_next_sync_index_save_for_test(
+                "injected KeepBoth index save failure",
+            );
             let row = cmp(
                 SyncStatus::Conflict,
                 Some(fi(8, 1_900_000_000)),
@@ -7396,101 +7386,188 @@ mod baseline_tests {
         });
     }
 
-    /// CodeRabbit #1685 (7AOzFr, clean path + 7AOzFw): on a clean cycle the
-    /// KeepBoth tokens follow the root check too, and a token-creation
-    /// failure is reported in the cycle result with no baseline published.
+    /// CodeRabbit #1685 (7AOzFr, clean path + 7AOzFw) & Greptile (7AT-n-):
+    /// on a clean cycle the KeepBoth tokens follow the root check too, and a
+    /// token-creation failure is reported in the cycle result with no baseline
+    /// published, including for NFD filenames whose normalized intent path
+    /// differs from the stored index key.
     #[test]
     fn clean_cycle_keepboth_publication_follows_root_and_reports_token_failure() {
         with_isolated_index(async {
-            for (swapped, fail_begin) in [(false, false), (true, false), (false, true)] {
-                let base = tempfile::tempdir().unwrap();
-                let root = base.path().join("active");
-                std::fs::create_dir(&root).unwrap();
-                let local_str = root.to_string_lossy().into_owned();
-                let _cleanup = IndexCleanupGuard(
-                    crate::sync::sync_index_dir()
-                        .ok()
-                        .map(|dir| dir.join(crate::sync::index_filename(&local_str, "/remote"))),
-                );
-                let local = root.join("f.txt");
-                std::fs::write(&local, b"local-v1").unwrap();
-                let mut config = cfg(
-                    CompareDirection::Bidirectional,
-                    false,
-                    ConflictStrategy::KeepBoth,
-                );
-                config.enabled = true;
-                config.local_folder = root.clone();
-                config.remote_folder = "/remote".to_string();
-                let mut provider = MemoryProvider {
-                    cwd: "/remote".to_string(),
-                    ..Default::default()
-                };
-                provider.put("/remote/f.txt", b"remote-v1");
-                let mut svc = CloudService::new();
-                svc.fail_keepboth_intent_begin = fail_begin;
-                svc.init(config.clone()).await;
-                let plan = svc
-                    .build_sync_plan_with_provider(&mut provider, &config, false)
-                    .await
-                    .unwrap();
-                for row in &plan.comparisons {
-                    svc.process_comparison_with_provider(
-                        &mut provider,
-                        &config,
-                        row,
-                        plan.update_policy,
-                    )
-                    .await
-                    .unwrap();
-                }
-                assert!(
-                    svc.keepboth_landed.lock().unwrap().contains("f.txt"),
-                    "KeepBoth must have landed ({swapped}, {fail_begin})"
-                );
-                if swapped {
-                    std::fs::rename(&root, base.path().join("original")).unwrap();
+            for filename in ["f.txt", "cafe\u{0301}.txt"] {
+                let nfc = crate::sync::nfc_path(filename);
+                for (swapped, fail_begin) in [(false, false), (true, false), (false, true)] {
+                    let base = tempfile::tempdir().unwrap();
+                    let root = base.path().join("active");
                     std::fs::create_dir(&root).unwrap();
+                    let local_str = root.to_string_lossy().into_owned();
+                    let _cleanup =
+                        IndexCleanupGuard(crate::sync::sync_index_dir().ok().map(|dir| {
+                            dir.join(crate::sync::index_filename(&local_str, "/remote"))
+                        }));
+                    let local = root.join(filename);
+                    std::fs::write(&local, b"local-v1").unwrap();
+                    let mut config = cfg(
+                        CompareDirection::Bidirectional,
+                        false,
+                        ConflictStrategy::KeepBoth,
+                    );
+                    config.enabled = true;
+                    config.local_folder = root.clone();
+                    config.remote_folder = "/remote".to_string();
+                    let mut provider = MemoryProvider {
+                        cwd: "/remote".to_string(),
+                        ..Default::default()
+                    };
+                    provider.put(&format!("/remote/{filename}"), b"remote-v1");
+                    let mut svc = CloudService::new();
+                    svc.fail_keepboth_intent_begin = fail_begin;
+                    svc.init(config.clone()).await;
+                    let plan = svc
+                        .build_sync_plan_with_provider(&mut provider, &config, false)
+                        .await
+                        .unwrap();
+                    for row in &plan.comparisons {
+                        svc.process_comparison_with_provider(
+                            &mut provider,
+                            &config,
+                            row,
+                            plan.update_policy,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    assert!(
+                        svc.keepboth_landed.lock().unwrap().contains(filename),
+                        "KeepBoth must have landed ({filename}, {swapped}, {fail_begin})"
+                    );
+                    if swapped {
+                        std::fs::rename(&root, base.path().join("original")).unwrap();
+                        std::fs::create_dir(&root).unwrap();
+                    }
+                    let mut result = SyncOperationResult {
+                        uploaded: 0,
+                        downloaded: 1,
+                        deleted: 0,
+                        skipped: 0,
+                        skipped_details: Vec::new(),
+                        conflicts: 0,
+                        errors: Vec::new(),
+                        duration_secs: 0,
+                        file_details: Vec::new(),
+                    };
+                    svc.save_post_sync_index(&plan, &mut result, &config);
+                    let saved = crate::sync::load_sync_index(&local_str, "/remote")
+                        .unwrap()
+                        .expect("index written");
+                    if swapped {
+                        assert!(
+                            !saved.files.contains_key(filename) && !saved.files.contains_key(&nfc),
+                            "root swap: clean path must not publish the KeepBoth baseline ({filename})"
+                        );
+                    } else if fail_begin {
+                        assert!(
+                            result
+                                .errors
+                                .iter()
+                                .any(|e| e.contains("KeepBoth intent creation failed")),
+                            "token creation failure must be reported: {result:?}"
+                        );
+                        assert!(
+                            !saved.files.contains_key(filename) && !saved.files.contains_key(&nfc),
+                            "no baseline may be published when intent tokens are missing ({filename})"
+                        );
+                    } else {
+                        assert!(
+                            saved.files.contains_key(filename),
+                            "unchanged root: landed KeepBoth baseline is published ({filename})"
+                        );
+                        assert!(result.errors.is_empty(), "{result:?}");
+                    }
                 }
-                let mut result = SyncOperationResult {
-                    uploaded: 0,
-                    downloaded: 1,
-                    deleted: 0,
-                    skipped: 0,
-                    skipped_details: Vec::new(),
-                    conflicts: 0,
-                    errors: Vec::new(),
-                    duration_secs: 0,
-                    file_details: Vec::new(),
-                };
-                svc.save_post_sync_index(&plan, &mut result, &config);
-                let saved = crate::sync::load_sync_index(&local_str, "/remote")
-                    .unwrap()
-                    .expect("index written");
-                if swapped {
-                    assert!(
-                        !saved.files.contains_key("f.txt"),
-                        "root swap: clean path must not publish the KeepBoth baseline"
-                    );
-                } else if fail_begin {
-                    assert!(
-                        result
-                            .errors
-                            .iter()
-                            .any(|e| e.contains("KeepBoth intent creation failed")),
-                        "token creation failure must be reported: {result:?}"
-                    );
-                    assert!(
-                        !saved.files.contains_key("f.txt"),
-                        "no baseline may be published when intent tokens are missing"
-                    );
-                } else {
-                    assert!(
-                        saved.files.contains_key("f.txt"),
-                        "unchanged root: landed KeepBoth baseline is published"
-                    );
-                    assert!(result.errors.is_empty(), "{result:?}");
-                }
+            }
+        });
+    }
+
+    /// CodeRabbit #1685 (7AOzFw) & Greptile (7AT-n-): on partial-error
+    /// writeback (`save_unsettled_into`), a KeepBoth intent-creation failure
+    /// must drop the NFD baseline key (not only the NFC-normalized spelling),
+    /// its receipt, and its remote metadata, and report the failure in errors.
+    #[test]
+    fn partial_error_keepboth_token_failure_drops_nfd_key_and_reports_error() {
+        with_isolated_index(async {
+            let root = tempfile::tempdir().unwrap();
+            let local_str = root.path().to_string_lossy().into_owned();
+            let _cleanup = IndexCleanupGuard(
+                crate::sync::sync_index_dir()
+                    .ok()
+                    .map(|dir| dir.join(crate::sync::index_filename(&local_str, "/remote"))),
+            );
+            let nfd = "cafe\u{0301}.txt".to_string();
+            let nfc = "caf\u{00e9}.txt".to_string();
+            let prior_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+            let local = root.path().join(&nfd);
+            std::fs::write(&local, b"local-v2-changed").unwrap();
+
+            let mut config = cfg(
+                CompareDirection::Bidirectional,
+                false,
+                ConflictStrategy::KeepBoth,
+            );
+            config.enabled = true;
+            config.local_folder = root.path().to_path_buf();
+            config.remote_folder = "/remote".to_string();
+
+            let mut prior = SyncIndex::new(local_str.clone(), "/remote".to_string());
+            prior.files.insert(
+                nfd.clone(),
+                SyncIndexEntry {
+                    size: 8,
+                    modified: Some(prior_time),
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+            save_sync_index(&prior).unwrap();
+
+            let mut provider = MemoryProvider {
+                cwd: "/remote".to_string(),
+                fail_download_path: Some("/remote/other.txt".to_string()),
+                ..Default::default()
+            };
+            provider.put(&format!("/remote/{nfd}"), b"remote-v2-changed");
+            provider.put("/remote/other.txt", b"fails-to-download");
+
+            let mut svc = CloudService::new();
+            svc.fail_keepboth_intent_begin = true;
+            svc.init(config.clone()).await;
+            let res = svc
+                .perform_full_sync_with_provider(&mut provider)
+                .await
+                .unwrap();
+
+            assert!(
+                res.errors
+                    .iter()
+                    .any(|e| e.contains("KeepBoth intent creation failed")),
+                "partial-error token creation failure must be reported: {res:?}"
+            );
+            let saved = crate::sync::load_sync_index(&local_str, "/remote")
+                .unwrap()
+                .expect("index written");
+            for key in [&nfd, &nfc] {
+                assert!(
+                    !saved.files.contains_key(key),
+                    "partial-error token failure must drop NFD/NFC baseline key ({key})"
+                );
+                assert!(
+                    !saved.cloud_receipts.contains_key(key),
+                    "partial-error token failure must drop receipt ({key})"
+                );
+                assert!(
+                    !saved.cloud_remote_metadata.contains_key(key),
+                    "partial-error token failure must drop remote metadata ({key})"
+                );
             }
         });
     }

@@ -4,6 +4,25 @@
 import { invoke } from '@tauri-apps/api/core';
 
 /**
+ * Phase 1 of explicit quit: quiesce any idle AeroCloud background worker and
+ * hold `CloudSyncGuard` without exiting yet, so the frontend can synchronously
+ * re-check transfers and unsaved image edits before calling `quitApp()`.
+ */
+export async function prepareQuitApp(): Promise<void> {
+  await invoke('prepare_quit_app');
+}
+
+/**
+ * Abort a prepared quit when the frontend's post-wait re-check detects work
+ * (a transfer, local copy, drag, sync, or unsaved image edit) that started
+ * while the backend waited on the AeroCloud worker. Releases `CloudSyncGuard`
+ * and restarts background sync when appropriate.
+ */
+export async function cancelPreparedQuit(): Promise<void> {
+  await invoke('cancel_prepared_quit');
+}
+
+/**
  * Quit the whole application through the `quit_app` backend command, which
  * runs the shared exit path (Cloud Filter cleanup, mount and vault unmount,
  * `app.exit(0)`) on the main thread. The custom titlebar's File > Quit uses
@@ -22,8 +41,8 @@ export interface TransferActivity {
   queueActive: boolean;
   cloudSyncing?: boolean;
   syncRunning?: boolean;
-  /** Internal local drag copy/move in progress (useDragAndDrop). */
-  localDragActive?: boolean;
+  /** Count of internal local drag copies/moves in progress (useDragAndDrop). */
+  localDragCount?: number;
 }
 
 /**
@@ -40,7 +59,7 @@ export function hasActiveTransfers(a: TransferActivity): boolean {
     a.queueActive ||
     Boolean(a.cloudSyncing) ||
     Boolean(a.syncRunning) ||
-    Boolean(a.localDragActive)
+    (a.localDragCount ?? 0) > 0
   );
 }
 

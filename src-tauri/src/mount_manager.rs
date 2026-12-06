@@ -121,6 +121,22 @@ static STOPPING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
 static TEST_STOP_OUTCOME: LazyLock<std::sync::Mutex<Option<StopOutcome>>> =
     LazyLock::new(|| std::sync::Mutex::new(None));
 
+/// Test hook: pause a real `stop_mount_outcome` right after it removes the
+/// entry from `ACTIVE` and claims `STOPPING`, so concurrent
+/// `stop_and_delete_config` calls can be tested against a live pending stop
+/// (7AUFnU).
+#[cfg(test)]
+struct TestStopPause {
+    id: String,
+    entered: std::sync::Arc<tokio::sync::Notify>,
+    resume: std::sync::Arc<tokio::sync::Notify>,
+    force_teardown_failure: bool,
+}
+
+#[cfg(test)]
+static TEST_STOP_PAUSE: LazyLock<std::sync::Mutex<Option<TestStopPause>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
+
 /// Serializes the load-mutate-save of the mount registry: the Tauri mount
 /// commands reach the `*_at` mutators concurrently and, without this, two
 /// upserts can each load the same registry and lose one update.
@@ -783,35 +799,95 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
         entry
     };
 
-    #[cfg(unix)]
-    unsafe {
-        if entry.pid > 0 {
-            // Graceful: send SIGTERM, the CLI shutdown_signal handler unmounts.
-            libc::kill(entry.pid as i32, libc::SIGTERM);
+    #[cfg(test)]
+    let force_teardown_failure = {
+        let pause = {
+            let mut slot = TEST_STOP_PAUSE.lock().unwrap_or_else(|p| p.into_inner());
+            if slot.as_ref().is_some_and(|p| p.id == id) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            pause.entered.notify_one();
+            pause.resume.notified().await;
+            pause.force_teardown_failure
+        } else {
+            false
         }
-    }
+    };
 
-    // On Windows, just kill the child; the WebDAV bridge teardown runs in CLI
-    // shutdown handler which won't fire under TerminateProcess. Best we can do:
-    // unmap the drive ourselves below if killing succeeds.
-    #[cfg(windows)]
-    {
-        let _ = entry.child.start_kill();
-    }
-
-    // Wait up to 5s for graceful exit.
-    let waited = tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await;
-    let exited = if matches!(waited, Ok(Ok(_))) {
-        true
+    #[cfg(test)]
+    let exited = if force_teardown_failure {
+        false
     } else {
-        let _ = entry.child.start_kill();
-        // Bound the post-kill wait too: exit_app runs this cleanup inside
-        // block_on on the main thread, and an unreaped child would hang the
-        // quit forever with the window unresponsive.
-        matches!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await,
-            Ok(Ok(_))
-        )
+        #[cfg(unix)]
+        unsafe {
+            if entry.pid > 0 {
+                // Graceful: send SIGTERM, the CLI shutdown_signal handler unmounts.
+                libc::kill(entry.pid as i32, libc::SIGTERM);
+            }
+        }
+
+        // On Windows, just kill the child; the WebDAV bridge teardown runs in CLI
+        // shutdown handler which won't fire under TerminateProcess. Best we can do:
+        // unmap the drive ourselves below if killing succeeds.
+        #[cfg(windows)]
+        {
+            let _ = entry.child.start_kill();
+        }
+
+        // Wait up to 5s for graceful exit.
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await;
+        if matches!(waited, Ok(Ok(_))) {
+            true
+        } else {
+            let _ = entry.child.start_kill();
+            // Bound the post-kill wait too: exit_app runs this cleanup inside
+            // block_on on the main thread, and an unreaped child would hang the
+            // quit forever with the window unresponsive.
+            matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await,
+                Ok(Ok(_))
+            )
+        }
+    };
+
+    #[cfg(not(test))]
+    let exited = {
+        #[cfg(unix)]
+        unsafe {
+            if entry.pid > 0 {
+                // Graceful: send SIGTERM, the CLI shutdown_signal handler unmounts.
+                libc::kill(entry.pid as i32, libc::SIGTERM);
+            }
+        }
+
+        // On Windows, just kill the child; the WebDAV bridge teardown runs in CLI
+        // shutdown handler which won't fire under TerminateProcess. Best we can do:
+        // unmap the drive ourselves below if killing succeeds.
+        #[cfg(windows)]
+        {
+            let _ = entry.child.start_kill();
+        }
+
+        // Wait up to 5s for graceful exit.
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await;
+        if matches!(waited, Ok(Ok(_))) {
+            true
+        } else {
+            let _ = entry.child.start_kill();
+            // Bound the post-kill wait too: exit_app runs this cleanup inside
+            // block_on on the main thread, and an unreaped child would hang the
+            // quit forever with the window unresponsive.
+            matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await,
+                Ok(Ok(_))
+            )
+        }
     };
     if !exited {
         let mut active = ACTIVE.lock().await;
@@ -1388,9 +1464,12 @@ mod tests {
         );
     }
 
-    /// CodeRabbit on #1685: while a stop owns the id (STOPPING, entry out of
-    /// ACTIVE), a concurrent `stop_and_delete_config` must not read that as
-    /// "not running" and delete the configuration the still-running stop needs.
+    /// CodeRabbit #1685 (7AUFnU): pause a REAL `stop_mount` after it removes
+    /// the entry from `ACTIVE` and claims `STOPPING`, request concurrent
+    /// `stop_and_delete_config_at`, then let the first stop's teardown fail.
+    /// The concurrent delete must be refused (`already stopping`), the child
+    /// must be restored into `ACTIVE`, and the configuration must remain on
+    /// disk so a later retry can stop and delete it cleanly.
     #[tokio::test]
     async fn stop_and_delete_during_pending_stop_keeps_config() {
         let dir = tempfile::tempdir().unwrap();
@@ -1399,29 +1478,102 @@ mod tests {
         let cfg = test_mount(id, dir.path());
         upsert_config_at(cfg, &sidecar, None).unwrap();
 
-        // Simulate the first stop mid-wait: id in STOPPING, not in ACTIVE.
-        STOPPING
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id.to_string());
+        #[cfg(unix)]
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let child = tokio::process::Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap_or(0);
+        {
+            let mut active = ACTIVE.lock().await;
+            active.insert(
+                id.to_string(),
+                ActiveMount {
+                    child,
+                    pid,
+                    started_at: String::new(),
+                },
+            );
+        }
 
-        let err = stop_and_delete_config_at(id, &sidecar, None)
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let resume = std::sync::Arc::new(tokio::sync::Notify::new());
+        *TEST_STOP_PAUSE.lock().unwrap_or_else(|p| p.into_inner()) = Some(TestStopPause {
+            id: id.to_string(),
+            entered: entered.clone(),
+            resume: resume.clone(),
+            force_teardown_failure: true,
+        });
+
+        let first_stop = tokio::spawn(async move { stop_mount(id).await });
+        entered.notified().await;
+
+        // Mid-stop invariant: entry is out of ACTIVE, id is owned by STOPPING.
+        assert!(
+            !ACTIVE.lock().await.contains_key(id),
+            "paused real stop must have removed the entry from ACTIVE"
+        );
+        assert!(
+            STOPPING
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(id),
+            "paused real stop must own id in STOPPING"
+        );
+
+        let del_err = stop_and_delete_config_at(id, &sidecar, None)
             .await
-            .expect_err("a pending stop must not read as not-running");
-        assert!(err.contains("already stopping"), "{err}");
+            .expect_err("a pending real stop must not read as not-running");
+        assert!(del_err.contains("already stopping"), "{del_err}");
+
+        // Release the paused stop and let teardown fail.
+        resume.notify_one();
+        let stop_err = first_stop
+            .await
+            .expect("stop task must not panic")
+            .expect_err("teardown failure must return Err");
+        assert!(stop_err.contains("did not exit in time"), "{stop_err}");
+
+        // The entry is restored to ACTIVE, STOPPING is cleared, and the config
+        // is preserved on disk so the mount stays listed and retryable.
+        assert!(
+            ACTIVE.lock().await.contains_key(id),
+            "failed teardown must restore the still-running child to ACTIVE"
+        );
+        assert!(
+            !STOPPING
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(id),
+            "failed teardown must release STOPPING"
+        );
         assert!(
             load_registry_strict_at(&sidecar, None)
                 .unwrap()
                 .mounts
                 .iter()
                 .any(|m| m.id == id),
-            "config must survive a concurrent delete during a pending stop"
+            "config must survive a concurrent delete when teardown fails"
         );
 
-        STOPPING
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(id);
+        // Retry now stops the real child and deletes the saved config.
+        stop_and_delete_config_at(id, &sidecar, None)
+            .await
+            .expect("retry after failed teardown must stop child and delete config");
+        assert!(!ACTIVE.lock().await.contains_key(id));
+        assert!(
+            !load_registry_strict_at(&sidecar, None)
+                .unwrap()
+                .mounts
+                .iter()
+                .any(|m| m.id == id),
+            "config must be removed once the retry stops the mount"
+        );
     }
 
     #[test]

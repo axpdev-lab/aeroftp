@@ -28,7 +28,7 @@ import * as React from 'react';
 import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, type Dispatch, type SetStateAction } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { quitApp, isQuitShortcut, hasActiveTransfers } from './utils/quitApp';
+import { prepareQuitApp, cancelPreparedQuit, quitApp, isQuitShortcut, hasActiveTransfers } from './utils/quitApp';
 import { useTauriListener, guardedUnlisten } from './hooks/useTauriListener';
 import { useSelectionFolderSizes } from './hooks/useSelectionFolderSizes';
 import type { BackendSwapDetail } from './hooks/useOAuth2';
@@ -3091,11 +3091,22 @@ const App: React.FC = () => {
   // True while the preview's AeroImage has unsaved edits (reported by
   // UniversalPreview): File > Quit must not discard them silently.
   const previewDirtyRef = useRef(false);
-  // True while an internal local drag copy/move runs (set by useDragAndDrop),
-  // so quit refuses to exit mid-copy (CodeRabbit on #1685).
-  const localTransferActiveRef = useRef(false);
+  // Count of internal local drag copies/moves in progress (maintained by
+  // useDragAndDrop), so overlapping drops keep quit blocked until the last
+  // drop settles (CodeRabbit 7AUFnl, Greptile 7AU0a_).
+  const localTransferCountRef = useRef(0);
+  // Live mirror of cloudSyncing so post-await quit rechecks never read a
+  // stale closure value.
+  const cloudSyncingRef = useRef(cloudSyncing);
+  useLayoutEffect(() => {
+    cloudSyncingRef.current = cloudSyncing;
+  }, [cloudSyncing]);
+  // Prevents concurrent File > Quit invocations while phase 1 awaits the
+  // backend worker.
+  const quitPendingRef = useRef(false);
 
-  const handleQuit = useLatestCallback(() => {
+  const handleQuit = useLatestCallback(async () => {
+    if (quitPendingRef.current) return;
     const refuseQuit = (title: string) => {
       setShowActivityLog(true);
       window.dispatchEvent(
@@ -3108,46 +3119,72 @@ const App: React.FC = () => {
         }),
       );
     };
-    if (previewDirtyRef.current) {
-      // Unsaved image edits: keep them, like the preview's own dirty guard.
-      refuseQuit(t('modalGuard.dirtyTitle'));
+    const refusalTitle = (): string | null => {
+      if (previewDirtyRef.current) {
+        // Unsaved image edits: keep them, like the preview's own dirty guard.
+        return t('modalGuard.dirtyTitle');
+      }
+      if (
+        hasActiveTransfers({
+          activeTransfer: activeTransferRef.current,
+          batchPending: batchOperationPendingRef.current,
+          inFlight: transfersInFlightRef.current,
+          queueActive: transferQueue.hasActiveTransfersNow(),
+          cloudSyncing: cloudSyncingRef.current,
+          syncRunning: Boolean(syncRunnerPendingRef.current),
+          localDragCount: localTransferCountRef.current,
+        })
+      ) {
+        return t('transfer.crossProfile.transferInProgress');
+      }
+      return null;
+    };
+    const initialRefusal = refusalTitle();
+    if (initialRefusal) {
+      refuseQuit(initialRefusal);
       return;
     }
-    if (
-      hasActiveTransfers({
-        activeTransfer: activeTransferRef.current,
-        batchPending: batchOperationPendingRef.current,
-        inFlight: transfersInFlightRef.current,
-        queueActive: transferQueue.hasActiveTransfersNow(),
-        cloudSyncing,
-        syncRunning: Boolean(syncRunnerPendingRef.current),
-        localDragActive: localTransferActiveRef.current,
-      })
-    ) {
-      refuseQuit(t('transfer.crossProfile.transferInProgress'));
-      return;
-    }
-    quitApp().catch((err) => {
-      if (String(err).includes('cloud_sync_in_progress')) {
-        // The backend waited on the draining worker before refusing: an
-        // image edit may have landed meanwhile, so recheck dirtiness before
-        // reporting the generic in-progress refusal (CodeRabbit on #1685).
-        if (previewDirtyRef.current) {
-          refuseQuit(t('modalGuard.dirtyTitle'));
-          return;
+    quitPendingRef.current = true;
+    try {
+      // Phase 1: quiesce any idle AeroCloud worker and hold CloudSyncGuard
+      // without exiting yet.
+      await prepareQuitApp();
+      // Phase 2 pre-commit check: re-read ALL live frontend guards after the
+      // backend wait, so any upload, local copy, drag, panel sync, or image
+      // edit started while waiting aborts quit and restores AeroCloud instead
+      // of being interrupted or discarded (7AKkGg, 7AOzGJ, 7AOzGS, 7AUFng,
+      // 7AU0a2).
+      const postWaitRefusal = refusalTitle();
+      if (postWaitRefusal) {
+        try {
+          await cancelPreparedQuit();
+        } catch (cancelErr) {
+          console.error('cancel_prepared_quit failed', cancelErr);
         }
-        refuseQuit(t('transfer.crossProfile.transferInProgress'));
+        refuseQuit(postWaitRefusal);
+        return;
+      }
+      await quitApp();
+    } catch (err) {
+      if (String(err).includes('cloud_sync_in_progress')) {
+        refuseQuit(
+          previewDirtyRef.current
+            ? t('modalGuard.dirtyTitle')
+            : t('transfer.crossProfile.transferInProgress'),
+        );
         return;
       }
       console.error('quit_app failed', err);
-    });
+    } finally {
+      quitPendingRef.current = false;
+    }
   });
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!isQuitShortcut(e)) return;
       e.preventDefault();
       e.stopPropagation();
-      handleQuit();
+      void handleQuit();
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
@@ -7864,7 +7901,7 @@ const App: React.FC = () => {
     remoteActionGuard: () => remoteActionGuard(),
     stopCount: stopCountRef,
     captureRemoteTarget: (check) => captureGuiTarget(check),
-    localTransferActiveRef,
+    localTransferCountRef,
   });
 
   // --- Connection step logging helpers ---
