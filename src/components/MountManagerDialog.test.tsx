@@ -136,4 +136,64 @@ describe('MountManagerDialog handleDelete (7AWzYE)', () => {
         expect(deleteIdx).toBeGreaterThanOrEqual(0);
         expect(uninstallIdx).toBeGreaterThan(deleteIdx);
     });
+
+    it('7AX0Qr: keeps retry unmount button visible after refresh when mount status is unmounting', async () => {
+        let cleared = false;
+        const calls: string[] = [];
+
+        mockedInvoke.mockImplementation(async (cmd: string) => {
+            calls.push(cmd);
+            if (cmd === 'mount_list') {
+                return {
+                    storage_mode: 'sidecar',
+                    mounts: [
+                        {
+                            config: SAMPLE_MOUNT.config,
+                            status: cleared
+                                ? SAMPLE_MOUNT.status
+                                : {
+                                      id: SAMPLE_MOUNT.config.id,
+                                      state: 'unmounting' as const,
+                                      pid: null,
+                                      started_at: null,
+                                      error: "Drive cleanup pending for 'Z:'; retry unmount",
+                                  },
+                        },
+                    ],
+                };
+            }
+            if (cmd === 'mount_autostart_available') {
+                return null;
+            }
+            if (cmd === 'mount_stop') {
+                cleared = true;
+                return undefined;
+            }
+            return undefined;
+        });
+
+        await act(async () => {
+            root.render(<MountManagerDialog onClose={() => {}} />);
+        });
+        await act(async () => {
+            await Promise.resolve();
+        });
+
+        expect(container.textContent).toContain("Drive cleanup pending for 'Z:'; retry unmount");
+        const retryStopBtn = container.querySelector(
+            'button[title="mountManager.stop"]'
+        ) as HTMLButtonElement | null;
+        expect(retryStopBtn).not.toBeNull();
+        expect(container.querySelector('button[title="mountManager.start"]')).toBeNull();
+
+        await act(async () => {
+            retryStopBtn!.click();
+        });
+        await act(async () => {
+            await Promise.resolve();
+        });
+
+        expect(calls).toContain('mount_stop');
+        expect(container.querySelector('button[title="mountManager.start"]')).not.toBeNull();
+    });
 });

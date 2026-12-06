@@ -79,9 +79,9 @@ pub struct MountRegistry {
 }
 
 /// Runtime state of an active mount.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[allow(dead_code)] // Failed / Unmounting reserved for richer state transitions
+#[allow(dead_code)] // Failed reserved for richer state transitions
 pub enum MountState {
     Stopped,
     Starting,
@@ -1212,7 +1212,10 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
 
 /// Snapshot of every known config + its current runtime state.
 pub async fn list_with_status() -> Vec<(MountConfig, MountStatus)> {
-    let registry = load_registry();
+    list_with_status_for(load_registry()).await
+}
+
+async fn list_with_status_for(registry: MountRegistry) -> Vec<(MountConfig, MountStatus)> {
     let mut out = Vec::with_capacity(registry.mounts.len());
     let mut active = ACTIVE.lock().await;
 
@@ -1228,7 +1231,10 @@ pub async fn list_with_status() -> Vec<(MountConfig, MountStatus)> {
     }
     drop(active);
 
+    // Lock order: ACTIVE -> STOPPING -> PENDING_UNMAP.
     let active = ACTIVE.lock().await;
+    let stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+    let pending_unmap = PENDING_UNMAP.lock().unwrap_or_else(|p| p.into_inner());
     for cfg in registry.mounts {
         let status = if let Some(am) = active.get(&cfg.id) {
             MountStatus {
@@ -1237,6 +1243,24 @@ pub async fn list_with_status() -> Vec<(MountConfig, MountStatus)> {
                 pid: Some(am.pid),
                 started_at: Some(am.started_at.clone()),
                 error: None,
+            }
+        } else if stopping.contains(&cfg.id) {
+            MountStatus {
+                id: cfg.id.clone(),
+                state: MountState::Unmounting,
+                pid: None,
+                started_at: None,
+                error: None,
+            }
+        } else if let Some(mp) = pending_unmap.get(&cfg.id) {
+            // Expose pending Windows drive cleanup so refreshing Mount Manager
+            // keeps the retry-unmount action visible (Greptile 7AX0Qr).
+            MountStatus {
+                id: cfg.id.clone(),
+                state: MountState::Unmounting,
+                pid: None,
+                started_at: None,
+                error: Some(format!("Drive cleanup pending for '{}'; retry unmount", mp)),
             }
         } else {
             MountStatus {
@@ -3081,6 +3105,81 @@ mod tests {
         stop_and_delete_config_at(id, &sidecar, None)
             .await
             .expect("delete succeeds after drive cleanup completed");
+    }
+
+    /// Greptile #1685 (7AX0Qr): after Windows drive cleanup fails, refreshing
+    /// `list_with_status` must report `MountState::Unmounting` (with an error
+    /// hint) instead of `Stopped` so Mount Manager keeps the retry unmount
+    /// button available; retrying unmount clears it back to `Stopped`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_drive_unmap_shows_unmounting_in_list_and_clears_on_retry() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let id = "t-unmap-list-status";
+        let cfg = MountConfig {
+            mountpoint: "Z:".to_string(),
+            ..test_mount(id, dir.path())
+        };
+        let registry = MountRegistry {
+            storage_mode: StorageMode::Sidecar,
+            mounts: vec![cfg],
+        };
+
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30").kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap_or(0);
+        publish_active_mount(
+            id,
+            "WinDriveList",
+            ActiveMount {
+                child,
+                pid,
+                started_at: String::new(),
+                mountpoint: "Z:".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        TEST_UNMAP_FAIL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string(), true);
+
+        assert!(stop_mount(id).await.is_err());
+
+        // Refreshed list reports Unmounting with cleanup hint (not Stopped).
+        let listed = list_with_status_for(registry.clone()).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].1.state, MountState::Unmounting);
+        assert!(
+            listed[0]
+                .1
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Z:")),
+            "expected cleanup hint in status.error, got: {:?}",
+            listed[0].1.error
+        );
+
+        // Retry unmount succeeds -> refreshed list reports Stopped cleanly.
+        TEST_UNMAP_FAIL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string(), false);
+        stop_mount(id)
+            .await
+            .expect("retry unmount succeeds once drive unmaps");
+        TEST_UNMAP_FAIL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+
+        let listed_after = list_with_status_for(registry).await;
+        assert_eq!(listed_after[0].1.state, MountState::Stopped);
+        assert!(listed_after[0].1.error.is_none());
     }
 
     #[cfg(windows)]
