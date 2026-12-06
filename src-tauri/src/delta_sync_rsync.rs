@@ -347,6 +347,21 @@ impl ClassicFallbackStage {
         let dir = builder
             .tempdir_in(parent)
             .map_err(|e| format!("stage the download of {}: {e}", target.display()))?;
+        // On macOS the ACL entries a folder inherits are evaluated before its
+        // mode, so 0700 alone leaves another account whatever the parent
+        // grants for inheritance. They are removed, and read back, while the
+        // stage is still empty, as a private copy folder does
+        // (`macos_acl::PrivateFolder`); a stage that cannot be emptied of
+        // them is refused before anything is written in it.
+        #[cfg(target_os = "macos")]
+        std::fs::File::open(dir.path())
+            .and_then(|folder| crate::macos_acl::clear(&folder))
+            .map_err(|e| {
+                format!(
+                    "stage the download of {}: the stage could not be kept private: {e}",
+                    target.display()
+                )
+            })?;
         Ok(Self {
             owed: Arc::clone(owed),
             staged: dir.path().join(name),
@@ -436,9 +451,28 @@ impl ClassicFallbackStage {
         if stopped() {
             return cancelled();
         }
+        #[cfg(target_os = "macos")]
+        self.inherit_target_access()?;
         std::fs::rename(&self.staged, &self.target)
             .map_err(|e| format!("publish {}: {e}", self.target.display()))?;
         Ok(warnings)
+    }
+
+    /// Give the staged file the ACL entries a new file next to the target
+    /// inherits, as a download written there would have: the stage was
+    /// emptied of its own ([`Self::open_owed`]), so nothing came from it.
+    /// A file the access cannot be given to is not published.
+    #[cfg(target_os = "macos")]
+    fn inherit_target_access(&self) -> Result<(), String> {
+        let failed = |e: std::io::Error| {
+            format!(
+                "publish {}: the access a new file there inherits could not be set: {e}",
+                self.target.display()
+            )
+        };
+        let inherited = crate::macos_acl::inherited_by_a_new_file(&self.target).map_err(failed)?;
+        let staged = std::fs::File::open(&self.staged).map_err(failed)?;
+        crate::macos_acl::restore(&staged, inherited).map_err(failed)
     }
 }
 
@@ -1384,6 +1418,58 @@ mod tests {
         let stage = ClassicFallbackStage::open_owed(owed, &target).expect("a stage");
         std::fs::write(stage.path(), classic).expect("classic writes the stage");
         (dir, target, stage)
+    }
+
+    /// CodeRabbit CLI on #1666: on macOS a stage made with mode 0700 still
+    /// held the ACL entries its parent grants for inheritance, which are
+    /// evaluated before the mode. The stage now has none, and the published
+    /// file gets what a new file next to the target inherits.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_macos_stage_holds_no_inherited_access_and_the_file_gets_it_back() {
+        let owed = owed(false, false);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let granted = std::process::Command::new("/bin/chmod")
+            .args([
+                "+a",
+                "user:nobody allow read,list,file_inherit,directory_inherit",
+            ])
+            .arg(dir.path())
+            .output()
+            .expect("chmod runs");
+        assert!(
+            granted.status.success(),
+            "chmod +a refused: {}",
+            String::from_utf8_lossy(&granted.stderr)
+        );
+        let target = dir.path().join("file.bin");
+        let stage = ClassicFallbackStage::open_owed(&owed, &target).expect("a stage");
+        let folder = stage.path().parent().unwrap().to_path_buf();
+        assert!(
+            crate::macos_acl::read(&std::fs::File::open(&folder).unwrap())
+                .unwrap()
+                .is_none(),
+            "the stage holds no ACL entry"
+        );
+        std::fs::write(stage.path(), b"new").expect("classic writes the stage");
+        assert!(
+            crate::macos_acl::read(&std::fs::File::open(stage.path()).unwrap())
+                .unwrap()
+                .is_none(),
+            "nothing inherited inside the stage"
+        );
+        stage.commit("/remote/file.bin").await.expect("published");
+        let published = crate::macos_acl::read(&std::fs::File::open(&target).unwrap())
+            .unwrap()
+            .expect("the published file inherits the folder's entry");
+        assert!(
+            crate::macos_acl::text(&published)
+                .unwrap()
+                .contains("nobody"),
+            "the inherited entry names the account"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!folder.exists(), "the stage is gone");
     }
 
     /// Codex L2 3528, 3536: only a fallback carries the metadata a classic
