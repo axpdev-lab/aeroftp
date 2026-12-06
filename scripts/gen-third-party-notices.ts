@@ -236,7 +236,7 @@ export const PINNED_FALLBACK_ATTRIBUTIONS: Record<string, FallbackAttribution> =
   },
   'russh-util@0.52.0': {
     author: 'Pierre-Étienne Meunier <pe@pijul.org>',
-    source: 'https://github.com/warp-tech/russh/blob/v0.52.0/russh/Cargo.toml (russh-util 0.52.0 has no authors field; the russh manifest on tag v0.52.0 lists this one author; no copyright notice in the repo)',
+    source: 'https://github.com/warp-tech/russh/blob/v0.52.0/russh/Cargo.toml (russh-util 0.52.0 has no authors field; the russh manifest on tag v0.52.0 lists this one author; no copyright notice in the published russh-util package)',
   },
   'ml-dsa@0.1.2': {
     author: 'RustCrypto Developers',
@@ -244,7 +244,7 @@ export const PINNED_FALLBACK_ATTRIBUTIONS: Record<string, FallbackAttribution> =
   },
   'russh-util@0.66.0': {
     author: 'Pierre-Étienne Meunier <pe@pijul.org>',
-    source: 'https://github.com/warp-tech/russh/blob/v0.66.1/russh/Cargo.toml (russh-util 0.66.0 has no authors field; the russh manifest on tag v0.66.1 lists this one author; no copyright notice in the repo)',
+    source: 'https://github.com/warp-tech/russh/blob/v0.66.1/russh/Cargo.toml (russh-util 0.66.0 has no authors field; the russh manifest on tag v0.66.1 lists this one author; no copyright notice in the published russh-util package)',
   },
   'rustls-platform-verifier-android@0.1.1': {
     author: 'The Rustls Project Developers',

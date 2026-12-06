@@ -4213,6 +4213,8 @@ test('russh-util fallback attributions name only the author on a versioned tag',
     assert.ok(entry, `${key} is pinned`);
     assert.equal(entry.author, 'Pierre-Étienne Meunier <pe@pijul.org>');
     assert.match(entry.source, new RegExp(`github.com/warp-tech/russh/blob/${tag}/russh/Cargo.toml`));
+    assert.match(entry.source, /published russh-util package/);
+    assert.doesNotMatch(entry.source, /in the repo|in the repository/);
     assert.doesNotMatch(entry.source, /blob\/main/);
     assert.doesNotMatch(entry.author, /Eugeny|Pankov/);
   }
