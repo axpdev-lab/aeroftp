@@ -41,6 +41,8 @@ export const UniversalPreview: React.FC<UniversalPreviewProps> = ({
     hasNext,
     hasPrevious,
     onDirtyChange,
+    editingLocked,
+    isEditingLocked,
 }) => {
     const { t } = useI18n();
     const modalDrag = useDraggableModal();
@@ -128,6 +130,7 @@ export const UniversalPreview: React.FC<UniversalPreviewProps> = ({
         switch (category) {
             case 'image':
                 return <ImageViewer file={file} onError={handleViewerError} onDirtyChange={setPreviewDirty} onImageSaved={onImageSaved}
+                    editingLocked={editingLocked} isEditingLocked={isEditingLocked}
                     onNext={onNext} onPrevious={onPrevious} hasNext={hasNext} hasPrevious={hasPrevious} />;
 
             case 'audio':

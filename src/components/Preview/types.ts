@@ -120,6 +120,11 @@ export interface UniversalPreviewProps {
     /** Reports AeroImage unsaved-edit state so app-level guards (File > Quit)
      *  can refuse to discard it. */
     onDirtyChange?: (dirty: boolean) => void;
+    /** Locks AeroImage editing while app shutdown is committing (7AUFng). */
+    editingLocked?: boolean;
+    /** Live synchronous check paired with `editingLocked` for edits arriving
+     *  in the same tick before React re-renders (7AUFng). */
+    isEditingLocked?: () => boolean;
 }
 
 // Viewer component base props

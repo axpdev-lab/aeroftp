@@ -430,6 +430,12 @@ pub struct CloudService {
     /// swap or intent-creation failure without collapsing independent Unicode
     /// twins (7AWzXe, 7AWzXk).
     keepboth_landed_owned: Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>,
+    /// Pre-rename recovery fence tokens created by `drop_baseline_for` for each
+    /// KeepBoth row (`relative_path` -> intent tokens). Retired once the
+    /// KeepBoth download lands locally so a subsequent baseline-publication
+    /// failure does not leave an active fence that would repeat KeepBoth on the
+    /// next cycle (7AOzFw).
+    keepboth_fence_tokens: Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>,
     /// Relative paths whose KeepBoth download failed and whose original local
     /// copy was successfully restored to its path (so error writeback may
     /// re-establish the prior baseline for that copy with a fresh intent token).
@@ -541,6 +547,7 @@ impl CloudService {
             dropped_baselines: Arc::default(),
             keepboth_landed: Arc::default(),
             keepboth_landed_owned: Arc::default(),
+            keepboth_fence_tokens: Arc::default(),
             keepboth_restored: Arc::default(),
             #[cfg(test)]
             before_keepboth_rename: None,
@@ -706,6 +713,9 @@ impl CloudService {
         }
         if let Ok(mut owned) = self.keepboth_landed_owned.lock() {
             owned.clear();
+        }
+        if let Ok(mut fences) = self.keepboth_fence_tokens.lock() {
+            fences.clear();
         }
         if let Ok(mut kr) = self.keepboth_restored.lock() {
             kr.clear();
@@ -922,7 +932,11 @@ impl CloudService {
         // KeepBoth lands, restores, or a later cycle completes a verified
         // transfer for this path (7AW0GU).
         let local_str = config.local_folder.to_string_lossy().into_owned();
-        crate::sync::begin_sync_intents(&local_str, &config.remote_folder, &owned)?;
+        let fence_tokens =
+            crate::sync::begin_sync_intents(&local_str, &config.remote_folder, &owned)?;
+        if let Ok(mut fences) = self.keepboth_fence_tokens.lock() {
+            fences.insert(row.relative_path.clone(), fence_tokens);
+        }
         Ok(())
     }
 
@@ -4038,6 +4052,32 @@ impl CloudService {
                     // records it (see `baseline_entry_for`).
                     if let Some(ref mtime) = remote_info.modified {
                         crate::preserve_remote_mtime_dt(&local_path, Some(*mtime));
+                    }
+                    // Retire the pre-rename active recovery fence now that the
+                    // conflict copy is on disk and the downloaded remote copy
+                    // has landed with preserved mtime. Even if final baseline
+                    // publication later fails, the next cycle sees equal local
+                    // and remote copies as `Identical` instead of re-running
+                    // KeepBoth and creating a duplicate conflict copy (7AOzFw).
+                    let fence_tokens = self
+                        .keepboth_fence_tokens
+                        .lock()
+                        .ok()
+                        .and_then(|mut fences| fences.remove(&comparison.relative_path))
+                        .unwrap_or_default();
+                    if !fence_tokens.is_empty() {
+                        let local_str = config.local_folder.to_string_lossy().into_owned();
+                        if let Err(e) = crate::sync::retire_sync_intent_tokens(
+                            &local_str,
+                            &config.remote_folder,
+                            &fence_tokens,
+                        ) {
+                            tracing::warn!(
+                                "AeroCloud: failed to retire landed KeepBoth fence for '{}': {}",
+                                comparison.relative_path,
+                                e
+                            );
+                        }
                     }
                     if let Ok(mut kb) = self.keepboth_landed.lock() {
                         kb.insert(comparison.relative_path.clone());
@@ -7646,6 +7686,73 @@ mod baseline_tests {
                         assert!(
                             !saved.files.contains_key(filename) && !saved.files.contains_key(&nfc),
                             "no baseline may be published when intent tokens are missing ({filename})"
+                        );
+                        // Subsequent cycle (7AOzFw): after a landed KeepBoth
+                        // transfer failed to publish its baseline, the next
+                        // comparison must classify the now-equal pair as
+                        // Identical (not Conflict) and must NOT repeat the
+                        // KeepBoth rename or create a second conflict copy.
+                        let conflict_copies_before: Vec<String> = std::fs::read_dir(&root)
+                            .unwrap()
+                            .filter_map(|e| e.ok())
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .filter(|n| n.contains("conflict"))
+                            .collect();
+                        assert_eq!(
+                            conflict_copies_before.len(),
+                            1,
+                            "cycle 1 must have created exactly one conflict copy ({filename}): {conflict_copies_before:?}"
+                        );
+                        let svc2 = CloudService::new();
+                        svc2.init(config.clone()).await;
+                        let plan2 = svc2
+                            .build_sync_plan_with_provider(&mut provider, &config, false)
+                            .await
+                            .unwrap();
+                        assert!(
+                            plan2
+                                .index
+                                .as_ref()
+                                .is_none_or(|idx| idx.pending_recovery_keys.is_empty()),
+                            "landed KeepBoth fence must be retired before next cycle ({filename}): {:?}",
+                            plan2.index.as_ref().map(|idx| &idx.pending_recovery_keys)
+                        );
+                        assert!(
+                            !plan2.comparisons.iter().any(|c| {
+                                c.relative_path == filename
+                                    || crate::sync::nfc_path(&c.relative_path) == nfc
+                            }),
+                            "subsequent cycle must classify landed KeepBoth pair as Identical (omitted from differences), not Conflict ({filename}): {:?}",
+                            plan2.comparisons
+                        );
+                        for r in &plan2.comparisons {
+                            svc2.process_comparison_with_provider(
+                                &mut provider,
+                                &config,
+                                r,
+                                plan2.update_policy,
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        assert!(
+                            svc2.keepboth_landed.lock().unwrap().is_empty(),
+                            "subsequent cycle must not re-run KeepBoth ({filename})"
+                        );
+                        let conflict_copies_after: Vec<String> = std::fs::read_dir(&root)
+                            .unwrap()
+                            .filter_map(|e| e.ok())
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .filter(|n| n.contains("conflict"))
+                            .collect();
+                        assert_eq!(
+                            conflict_copies_after, conflict_copies_before,
+                            "subsequent cycle must not create a duplicate conflict copy ({filename})"
+                        );
+                        assert_eq!(
+                            std::fs::read(&local).unwrap(),
+                            b"remote-v1",
+                            "original path must remain the downloaded remote copy ({filename})"
                         );
                     } else {
                         assert!(

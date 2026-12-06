@@ -4214,6 +4214,35 @@ pub fn begin_sync_intents(
     )
 }
 
+/// Retire previously-created active sync intent tokens (`active = 1 -> 0`)
+/// without publishing any index baseline. Used once a KeepBoth download has
+/// landed locally (with remote mtime preserved) so that if final baseline
+/// publication subsequently fails, the next sync cycle compares the now-equal
+/// local and remote copies as `Identical` rather than re-running KeepBoth and
+/// creating a duplicate conflict copy (7AOzFw).
+pub fn retire_sync_intent_tokens(
+    local: &str,
+    remote: &str,
+    tokens: &[String],
+) -> Result<(), String> {
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    let mut conn = intent_connection()?;
+    let pair = index_filename(local, remote);
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    for token in tokens {
+        tx.execute(
+            "UPDATE intents SET active=0 WHERE pair=?1 AND token=?2",
+            rusqlite::params![pair, token],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
 fn pending_intents_in(
     conn: &rusqlite::Connection,
     pair: &str,

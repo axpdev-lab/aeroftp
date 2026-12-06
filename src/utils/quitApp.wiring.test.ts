@@ -126,6 +126,7 @@ async function compileHandleQuit(deps: {
   devToolsDirtyRef?: { current: boolean };
   localTransferCountRef?: { current: number };
   quitPendingRef?: { current: boolean };
+  setQuitPending?: (v: boolean) => void;
   setShowActivityLog: (v: boolean) => void;
   prepareQuitApp?: () => Promise<void>;
   cancelPreparedQuit?: () => Promise<void>;
@@ -147,6 +148,7 @@ async function compileHandleQuit(deps: {
     devToolsDirtyRef: { current: false },
     localTransferCountRef: { current: 0 },
     quitPendingRef: { current: false },
+    setQuitPending: vi.fn(),
     prepareQuitApp: deps.prepareQuitApp ?? vi.fn(async () => undefined),
     cancelPreparedQuit: deps.cancelPreparedQuit ?? vi.fn(async () => undefined),
     t: deps.t ?? ((key: string) => key),
@@ -1507,20 +1509,279 @@ describe('quit guard behavioral regressions', () => {
     expect(quitApp).toHaveBeenCalledTimes(1);
   });
 
-  it('7AWzYf & review 6210811819 outside-diff: local cut/paste rename_local_file is tracked in transfersInFlightRef and paste/drop refuse new starts during quit', () => {
-    // Verify App.tsx wraps clipboard local cut/paste `rename_local_file` in
-    // `withTransferGeneration` so cross-FS moves block File > Quit.
-    const cutStart = APP.indexOf("const renameLocalPasted = withTransferGeneration(");
-    expect(cutStart).toBeGreaterThan(-1);
-    const cutSnippet = APP.slice(cutStart, cutStart + 350);
-    expect(cutSnippet).toContain("invoke('rename_local_file'");
+  it('7AUFng: editing in ImageViewer is locked while quitApp() awaits mount teardown and unlocks if quit aborts', async () => {
+    const previewDirtyRef = { current: false };
+    const quitPendingRef = { current: false };
+    const appOnDirtyChange = await compileAppPreviewOnDirtyChange(previewDirtyRef);
+    const file = {
+      name: 'photo.png',
+      path: '/local/photo.png',
+      size: 1024,
+      isRemote: false,
+      blobUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    };
 
-    // Verify pasteStopped and OS-drop copy guard check quitPendingRef.current.
-    expect(APP).toContain('const pasteStopped = () => stopCountRef.current !== stops || quitPendingRef.current;');
-    const dropIdx = APP.indexOf("webview.onDragDropEvent(async (event) => {");
-    expect(dropIdx).toBeGreaterThan(-1);
-    const dropSnippet = APP.slice(dropIdx, dropIdx + 1400);
-    expect(dropSnippet).toContain('if (quitPendingRef.current) return;');
-    expect(dropSnippet).toContain('if (stopCountRef.current !== stops || quitPendingRef.current) break;');
+    // Confirm App.tsx wires both editingLocked and isEditingLocked to UniversalPreview.
+    const previewIdx = APP.indexOf('<UniversalPreview');
+    expect(previewIdx).toBeGreaterThan(-1);
+    const previewBlock = APP.slice(previewIdx, previewIdx + 700);
+    expect(previewBlock).toContain('editingLocked={quitPending}');
+    expect(previewBlock).toContain('isEditingLocked={() => quitPendingRef.current}');
+
+    let lockedState = false;
+    const renderPreview = () =>
+      createElement(UniversalPreview, {
+        isOpen: true,
+        file,
+        onClose: vi.fn(),
+        onDirtyChange: appOnDirtyChange,
+        editingLocked: lockedState,
+        isEditingLocked: () => quitPendingRef.current,
+      });
+
+    const addToast = vi.fn();
+    const unmountToast = await mountToastListener({
+      showToastNotifications: false,
+      addToast,
+      addToastWithAction: vi.fn(),
+    });
+
+    const prevDecode = HTMLImageElement.prototype.decode;
+    HTMLImageElement.prototype.decode = vi.fn(async () => undefined);
+    try {
+      await act(async () => {
+        root!.render(renderPreview());
+      });
+
+      const img = host!.querySelector('img') as HTMLImageElement | null;
+      expect(img).not.toBeNull();
+      Object.defineProperty(img!, 'naturalWidth', { value: 200, configurable: true });
+      Object.defineProperty(img!, 'naturalHeight', { value: 120, configurable: true });
+      await act(async () => {
+        img!.dispatchEvent(new Event('load'));
+      });
+
+      // Enter edit mode while clean (dirty === false).
+      const editBtn = host!.querySelector('[data-image-edit-toggle]') as HTMLButtonElement | null;
+      expect(editBtn).not.toBeNull();
+      await act(async () => {
+        editBtn!.click();
+      });
+      expect(previewDirtyRef.current).toBe(false);
+
+      // Prepare succeeds immediately; quitApp() stays pending (simulating slow mount teardown).
+      let rejectQuit!: (err: Error) => void;
+      const prepareQuitApp = vi.fn(async () => undefined);
+      const cancelPreparedQuit = vi.fn(async () => undefined);
+      const quitApp = vi.fn(
+        () => new Promise<void>((_, reject) => { rejectQuit = reject; }),
+      );
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef: { current: 0 },
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        previewDirtyRef,
+        quitPendingRef,
+        setQuitPending: (v: boolean) => {
+          lockedState = v;
+          root!.render(renderPreview());
+        },
+        setShowActivityLog: vi.fn(),
+        prepareQuitApp,
+        cancelPreparedQuit,
+        quitApp,
+      });
+
+      let pendingQuit!: Promise<void>;
+      await act(async () => {
+        pendingQuit = handleQuit();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(prepareQuitApp).toHaveBeenCalledTimes(1);
+      expect(quitApp).toHaveBeenCalledTimes(1);
+      expect(quitPendingRef.current).toBe(true);
+      expect(lockedState).toBe(true);
+
+      // While quitApp() is pending, the editor shell is locked and edit clicks
+      // are refused so no user edit can be accepted and silently discarded.
+      const shell = host!.querySelector('[data-image-editor-shell]') as HTMLElement | null;
+      expect(shell?.getAttribute('aria-disabled')).toBe('true');
+      const rotateBtn = host!.querySelector('button[title="preview.image.edit.rotateCcw90Short"]') as HTMLButtonElement | null;
+      expect(rotateBtn).not.toBeNull();
+      await act(async () => {
+        rotateBtn!.click();
+      });
+      expect(previewDirtyRef.current).toBe(false);
+
+      // If mount teardown fails, quitApp() rejects and unlocks the editor.
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        await act(async () => {
+          rejectQuit(new Error('Mount m1 did not exit in time'));
+          await pendingQuit;
+        });
+      } finally {
+        errSpy.mockRestore();
+      }
+      expect(quitPendingRef.current).toBe(false);
+      expect(lockedState).toBe(false);
+      expect(shell?.getAttribute('aria-disabled')).toBeNull();
+
+      // Now that quit aborted, editing works again and marks previewDirtyRef=true,
+      // which blocks the next File > Quit with the dirty-edits warning.
+      await act(async () => {
+        rotateBtn!.click();
+      });
+      expect(previewDirtyRef.current).toBe(true);
+
+      prepareQuitApp.mockClear();
+      quitApp.mockClear();
+      addToast.mockClear();
+      await handleQuit();
+      expect(prepareQuitApp).not.toHaveBeenCalled();
+      expect(quitApp).not.toHaveBeenCalled();
+      expect(addToast).toHaveBeenCalledWith(
+        'warning',
+        'modalGuard.dirtyTitle',
+        undefined,
+        undefined,
+      );
+    } finally {
+      HTMLImageElement.prototype.decode = prevDecode;
+      unmountToast();
+    }
+  });
+
+  it('7AWzYf & review 6210811819 outside-diff: pending clipboard local cut/paste rename_local_file blocks quit both immediately and across prepareQuitApp', async () => {
+    // Compile real `withTransferGeneration` and the real `renameLocalPasted`
+    // wrapper from App.tsx and hold `invoke('rename_local_file', ...)` pending
+    // through real compiled `handleQuit` decisions.
+    const genStart = APP.indexOf('  const withTransferGeneration =');
+    const genEnd = APP.indexOf('\n  // Staged Start (the effect below)', genStart);
+    expect(genStart).toBeGreaterThan(-1);
+    expect(genEnd).toBeGreaterThan(genStart);
+
+    const cutStart = APP.indexOf('        const renameLocalPasted = withTransferGeneration(');
+    expect(cutStart).toBeGreaterThan(-1);
+    const cutEnd = APP.indexOf('        });', cutStart) + '        });'.length;
+    expect(cutEnd).toBeGreaterThan(cutStart);
+
+    const { code } = await transformWithOxc(
+      `${APP.slice(genStart, genEnd)}\n${APP.slice(cutStart, cutEnd)}\nreturn renameLocalPasted;`,
+      'rename-local-pasted.ts',
+    );
+
+    const transfersInFlightRef = { current: 0 };
+    const batchGenerationRef = { current: 0 };
+    const quitPendingRef = { current: false };
+    const resolvers: Array<() => void> = [];
+    const invoke = vi.fn(
+      (_cmd: string, _args: Record<string, unknown>) =>
+        new Promise<void>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+    const renameLocalPasted = new Function(
+      'transfersInFlightRef',
+      'batchGenerationRef',
+      'invoke',
+      code,
+    )(
+      transfersInFlightRef,
+      batchGenerationRef,
+      invoke,
+    ) as (from: string, to: string) => Promise<void>;
+
+    const setShowActivityLog = vi.fn();
+    const prepareQuitApp = vi.fn<() => Promise<void>>(async () => undefined);
+    const cancelPreparedQuit = vi.fn<() => Promise<void>>(async () => undefined);
+    const quitApp = vi.fn<() => Promise<void>>(async () => undefined);
+    const addToast = vi.fn();
+    const unmountToast = await mountToastListener({
+      showToastNotifications: false,
+      addToast,
+      addToastWithAction: vi.fn(),
+    });
+
+    try {
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef,
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        quitPendingRef,
+        setShowActivityLog,
+        prepareQuitApp,
+        cancelPreparedQuit,
+        quitApp,
+      });
+
+      // Phase 1: hold `rename_local_file` pending -> File > Quit must be refused.
+      const pendingRename1 = renameLocalPasted('/src/a.bin', '/dst/a.bin');
+      expect(invoke).toHaveBeenCalledWith('rename_local_file', {
+        from: '/src/a.bin',
+        to: '/dst/a.bin',
+        overwrite: false,
+      });
+      expect(transfersInFlightRef.current).toBe(1);
+
+      await handleQuit();
+      expect(prepareQuitApp).not.toHaveBeenCalled();
+      expect(quitApp).not.toHaveBeenCalled();
+      expect(setShowActivityLog).toHaveBeenCalledWith(true);
+      expect(addToast).toHaveBeenCalledWith(
+        'warning',
+        'transfer.crossProfile.transferInProgress',
+        undefined,
+        undefined,
+      );
+
+      // Resolve the rename -> transfersInFlightRef returns to 0.
+      resolvers.shift()!();
+      await pendingRename1;
+      expect(transfersInFlightRef.current).toBe(0);
+
+      // Phase 2: a local cut/paste rename starts while prepareQuitApp() is pending
+      // -> post-wait recheck cancels prepared quit and never calls quitApp().
+      let resolvePrepare!: () => void;
+      prepareQuitApp.mockImplementationOnce(
+        () => new Promise<void>((resolve) => { resolvePrepare = resolve; }),
+      );
+      addToast.mockClear();
+      const pendingQuit = handleQuit();
+      expect(prepareQuitApp).toHaveBeenCalledTimes(1);
+
+      const pendingRename2 = renameLocalPasted('/src/b.bin', '/dst/b.bin');
+      expect(transfersInFlightRef.current).toBe(1);
+
+      resolvePrepare();
+      await pendingQuit;
+      expect(cancelPreparedQuit).toHaveBeenCalledTimes(1);
+      expect(quitApp).not.toHaveBeenCalled();
+
+      // Finish the second rename -> Quit now proceeds cleanly.
+      resolvers.shift()!();
+      await pendingRename2;
+      expect(transfersInFlightRef.current).toBe(0);
+
+      prepareQuitApp.mockClear();
+      await handleQuit();
+      expect(prepareQuitApp).toHaveBeenCalledTimes(1);
+      expect(quitApp).toHaveBeenCalledTimes(1);
+
+      // Paste and OS-drop loops still guard against starting new items during quit.
+      expect(APP).toContain('const pasteStopped = () => stopCountRef.current !== stops || quitPendingRef.current;');
+      const dropIdx = APP.indexOf("webview.onDragDropEvent(async (event) => {");
+      expect(dropIdx).toBeGreaterThan(-1);
+      const dropSnippet = APP.slice(dropIdx, dropIdx + 1400);
+      expect(dropSnippet).toContain('if (quitPendingRef.current) return;');
+      expect(dropSnippet).toContain('if (stopCountRef.current !== stops || quitPendingRef.current) break;');
+    } finally {
+      unmountToast();
+    }
   });
 });

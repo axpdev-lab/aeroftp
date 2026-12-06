@@ -3107,9 +3107,11 @@ const App: React.FC = () => {
   useLayoutEffect(() => {
     cloudSyncingRef.current = cloudSyncing;
   }, [cloudSyncing]);
-  // Prevents concurrent File > Quit invocations while phase 1 awaits the
-  // backend worker.
+  // Prevents concurrent File > Quit invocations while phase 1/2 awaits the
+  // backend worker or mount teardown, and locks AeroImage editing so no edit
+  // can be accepted and discarded while quit is committing (7AUFng).
   const quitPendingRef = useRef(false);
+  const [quitPending, setQuitPending] = useState(false);
 
   const handleQuit = useLatestCallback(async () => {
     if (quitPendingRef.current) return;
@@ -3151,6 +3153,7 @@ const App: React.FC = () => {
       return;
     }
     quitPendingRef.current = true;
+    setQuitPending(true);
     let prepared = false;
     try {
       // Phase 1: quiesce any idle AeroCloud worker and hold CloudSyncGuard
@@ -3184,7 +3187,10 @@ const App: React.FC = () => {
           console.error('cancel_prepared_quit failed', cancelErr);
         }
       }
-      if (String(err).includes('cloud_sync_in_progress')) {
+      if (
+        String(err).includes('cloud_sync_in_progress') ||
+        String(err).includes('Active file transfer')
+      ) {
         refuseQuit(
           previewDirtyRef.current || devToolsDirtyRef.current
             ? t('modalGuard.dirtyTitle')
@@ -3195,6 +3201,7 @@ const App: React.FC = () => {
       console.error('quit_app failed', err);
     } finally {
       quitPendingRef.current = false;
+      setQuitPending(false);
     }
   });
   useEffect(() => {
@@ -21418,6 +21425,8 @@ const App: React.FC = () => {
           hasNext={hasPreviewNext}
           hasPrevious={hasPreviewPrevious}
           onDirtyChange={(dirty) => { previewDirtyRef.current = dirty; }}
+          editingLocked={quitPending}
+          isEditingLocked={() => quitPendingRef.current}
           onEdit={universalPreviewFile ? () => {
             const pf = universalPreviewFile;
             closeUniversalPreview();

@@ -99,8 +99,40 @@ pub struct MountStatus {
     pub error: Option<String>,
 }
 
+enum MountChild {
+    Process(tokio::process::Child),
+    #[cfg(test)]
+    NeverResolves(std::sync::Arc<std::sync::atomic::AtomicUsize>),
+    #[cfg(test)]
+    ExitsImmediately,
+}
+
+impl MountChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            MountChild::Process(c) => c.try_wait(),
+            #[cfg(test)]
+            MountChild::NeverResolves(_) | MountChild::ExitsImmediately => Ok(None),
+        }
+    }
+
+    #[cfg(windows)]
+    fn start_kill(&mut self) -> std::io::Result<()> {
+        match self {
+            MountChild::Process(c) => c.start_kill(),
+            #[cfg(test)]
+            MountChild::NeverResolves(kills) => {
+                kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            #[cfg(test)]
+            MountChild::ExitsImmediately => Ok(()),
+        }
+    }
+}
+
 struct ActiveMount {
-    child: tokio::process::Child,
+    child: MountChild,
     pid: u32,
     started_at: String,
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -862,7 +894,7 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
         id,
         &cfg.name,
         ActiveMount {
-            child,
+            child: MountChild::Process(child),
             pid,
             started_at: started_at.clone(),
             mountpoint: cfg.mountpoint.clone(),
@@ -922,12 +954,39 @@ trait StoppableChild {
     fn force_kill(&mut self);
 }
 
-impl StoppableChild for tokio::process::Child {
+impl StoppableChild for MountChild {
     async fn wait_exit(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        self.wait().await
+        match self {
+            MountChild::Process(c) => c.wait().await,
+            #[cfg(test)]
+            MountChild::NeverResolves(_) => std::future::pending().await,
+            #[cfg(test)]
+            MountChild::ExitsImmediately => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    Ok(std::process::ExitStatus::from_raw(0))
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::ExitStatusExt;
+                    Ok(std::process::ExitStatus::from_raw(0))
+                }
+            }
+        }
     }
     fn force_kill(&mut self) {
-        let _ = self.start_kill();
+        match self {
+            MountChild::Process(c) => {
+                let _ = c.start_kill();
+            }
+            #[cfg(test)]
+            MountChild::NeverResolves(kills) => {
+                kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            #[cfg(test)]
+            MountChild::ExitsImmediately => {}
+        }
     }
 }
 
@@ -1770,7 +1829,7 @@ mod tests {
             active.insert(
                 id.to_string(),
                 ActiveMount {
-                    child,
+                    child: MountChild::Process(child),
                     pid,
                     started_at: String::new(),
                     mountpoint: String::new(),
@@ -1914,7 +1973,7 @@ mod tests {
             active.insert(
                 id.to_string(),
                 ActiveMount {
-                    child,
+                    child: MountChild::Process(child),
                     pid,
                     started_at: String::new(),
                     mountpoint: String::new(),
@@ -2692,7 +2751,7 @@ mod tests {
                 active.insert(
                     id.clone(),
                     ActiveMount {
-                        child,
+                        child: MountChild::Process(child),
                         pid,
                         started_at: String::new(),
                         mountpoint: String::new(),
@@ -2801,7 +2860,7 @@ mod tests {
             let child = cmd.spawn().unwrap();
             let pid = child.id().unwrap_or(0);
             ActiveMount {
-                child,
+                child: MountChild::Process(child),
                 pid,
                 started_at: String::new(),
                 mountpoint: String::new(),
@@ -2882,7 +2941,7 @@ mod tests {
             let child = cmd.spawn().unwrap();
             let pid = child.id().unwrap_or(0);
             ActiveMount {
-                child,
+                child: MountChild::Process(child),
                 pid,
                 started_at: String::new(),
                 mountpoint: String::new(),
@@ -2953,7 +3012,7 @@ mod tests {
             id,
             "InFlightStop",
             ActiveMount {
-                child,
+                child: MountChild::Process(child),
                 pid,
                 started_at: String::new(),
                 mountpoint: String::new(),
@@ -3042,7 +3101,7 @@ mod tests {
             id,
             "WinDriveMount",
             ActiveMount {
-                child,
+                child: MountChild::Process(child),
                 pid,
                 started_at: String::new(),
                 mountpoint: "Z:".to_string(),
@@ -3134,7 +3193,7 @@ mod tests {
             id,
             "WinDriveList",
             ActiveMount {
-                child,
+                child: MountChild::Process(child),
                 pid,
                 started_at: String::new(),
                 mountpoint: "Z:".to_string(),
@@ -3180,6 +3239,101 @@ mod tests {
         let listed_after = list_with_status_for(registry).await;
         assert_eq!(listed_after[0].1.state, MountState::Stopped);
         assert!(listed_after[0].1.error.is_none());
+    }
+
+    /// CodeRabbit #1685 (7AWzYU): drive a never-resolving child through the
+    /// FULL production `stop_mount` and `stop_all` paths under a paused tokio
+    /// clock (no TEST_STOP_PAUSE bypass), verifying:
+    /// 1) `stop_mount` finishes in bounded time (`STOP_GRACEFUL_TIMEOUT +
+    ///    STOP_KILL_TIMEOUT`), invokes `force_kill`, restores the mount to
+    ///    `ACTIVE`, clears `STOPPING`, and returns an error.
+    /// 2) `stop_all` likewise completes in bounded time and surfaces the error
+    ///    without hanging.
+    /// 3) Retrying `stop_mount` once the child exits cleanly removes it from
+    ///    `ACTIVE` and `STOPPING`.
+    #[tokio::test(start_paused = true)]
+    async fn stop_mount_and_stop_all_handle_never_resolving_child_end_to_end() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        let id = "t-never-resolving-e2e";
+        let kills = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        publish_active_mount(
+            id,
+            "NeverResolves",
+            ActiveMount {
+                child: MountChild::NeverResolves(std::sync::Arc::clone(&kills)),
+                pid: 0,
+                started_at: String::new(),
+                mountpoint: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let t0 = tokio::time::Instant::now();
+        let err = stop_mount(id)
+            .await
+            .expect_err("never-resolving child must fail stop_mount boundedly");
+        let elapsed = t0.elapsed();
+        assert!(err.contains("did not exit in time"), "{err}");
+        assert!(
+            elapsed >= STOP_GRACEFUL_TIMEOUT + STOP_KILL_TIMEOUT
+                && elapsed
+                    < STOP_GRACEFUL_TIMEOUT + STOP_KILL_TIMEOUT + std::time::Duration::from_secs(1),
+            "full stop_mount path must complete right after graceful + kill timeouts, got {elapsed:?}"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            kills.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "force_kill must fire once on Unix"
+        );
+        #[cfg(windows)]
+        assert!(
+            kills.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "force_kill must fire on Windows"
+        );
+        assert!(
+            ACTIVE.lock().await.contains_key(id),
+            "failed stop must restore entry to ACTIVE for retry"
+        );
+        assert!(
+            !STOPPING
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(id),
+            "STOPPING must be cleared after failed stop"
+        );
+
+        // Drive the same stuck mount through `stop_all` too.
+        let t1 = tokio::time::Instant::now();
+        let errs = stop_all()
+            .await
+            .expect_err("stop_all must report the unresponsive mount");
+        let elapsed_all = t1.elapsed();
+        assert!(
+            errs.iter().any(|e| e.contains(id)),
+            "stop_all errors must name stuck mount: {errs:?}"
+        );
+        assert!(
+            elapsed_all >= STOP_GRACEFUL_TIMEOUT + STOP_KILL_TIMEOUT
+                && elapsed_all
+                    < STOP_GRACEFUL_TIMEOUT + STOP_KILL_TIMEOUT + std::time::Duration::from_secs(1),
+            "stop_all must stay bounded too, got {elapsed_all:?}"
+        );
+
+        // Replace stuck child with one that exits cleanly, then verify retry succeeds.
+        {
+            let mut active = ACTIVE.lock().await;
+            active.get_mut(id).unwrap().child = MountChild::ExitsImmediately;
+        }
+        stop_mount(id)
+            .await
+            .expect("retry stop_mount succeeds once child exits");
+        assert!(!ACTIVE.lock().await.contains_key(id));
+        assert!(!STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(id));
     }
 
     #[cfg(windows)]

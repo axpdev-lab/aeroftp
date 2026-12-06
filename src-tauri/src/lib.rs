@@ -2210,14 +2210,18 @@ impl SpeedLimits {
 }
 
 /// Guard to ensure exit cleanup runs at most once.
-static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static EXITING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-/// Wait boundedly for any admitted native sync/copy work to finish after
-/// `EXITING` has refused new admissions (7AWzYf).
-async fn wait_for_native_work_settled(timeout: std::time::Duration) -> bool {
+/// Wait boundedly for any admitted native sync/copy/upload work to finish after
+/// `EXITING` has refused new admissions (7AWzYf, 7AKkGg, 7AOzGJ).
+async fn wait_for_native_work_settled_with(
+    is_settled: impl Fn() -> bool,
+    timeout: std::time::Duration,
+) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if crate::sync_run_lease::native_work_settled() {
+        if is_settled() {
             return true;
         }
         let now = tokio::time::Instant::now();
@@ -2231,14 +2235,64 @@ async fn wait_for_native_work_settled(timeout: std::time::Duration) -> bool {
     }
 }
 
-/// Shared quit teardown core: marks `EXITING`, waits boundedly for admitted
-/// native copies/renames to settle, then stops GUI mounts and vault mounts.
-/// If any mount teardown fails, clears `EXITING` and returns `Err` so the app
-/// stays open and quit remains retryable without disturbing mounts that already
-/// stopped (outside-diff mount_manager.rs:958, 7AWzYf).
+/// Shared quit teardown core: marks `exiting`, waits boundedly for admitted
+/// native uploads/copies/renames to settle (aborting without touching mounts if
+/// work is still active past the timeout, 7AOzGJ), stops GUI mounts and vault
+/// mounts, then rechecks native work before committing exit (7AKkGg).
+/// If native work does not settle or any mount teardown fails, clears `exiting`
+/// and returns `Err` so the app stays open and quit remains retryable without
+/// disturbing mounts that already stopped (outside-diff mount_manager.rs:958,
+/// 7AWzYf).
 ///
 /// Returns `Ok(true)` when this caller completed teardown and should terminate
 /// the process, or `Ok(false)` if another quit is already in progress.
+async fn run_exit_teardown_on<S, M, MFut, V, VFut>(
+    exiting: &std::sync::atomic::AtomicBool,
+    is_settled: S,
+    stop_mounts: M,
+    stop_vaults: V,
+    native_wait: std::time::Duration,
+) -> Result<bool, String>
+where
+    S: Fn() -> bool,
+    M: FnOnce() -> MFut,
+    MFut: std::future::Future<Output = Result<(), Vec<String>>>,
+    V: FnOnce() -> VFut,
+    VFut: std::future::Future<Output = Result<(), Vec<String>>>,
+{
+    if exiting.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Ok(false);
+    }
+    info!("exit_app: explicit quit requested, shutting down");
+    if !wait_for_native_work_settled_with(&is_settled, native_wait).await {
+        exiting.store(false, std::sync::atomic::Ordering::SeqCst);
+        let msg = "Active file transfer did not finish in time; wait for it to finish and try quitting again".to_string();
+        warn!("exit_app: {msg}");
+        return Err(msg);
+    }
+    let mut failures = Vec::new();
+    if let Err(mut mount_errs) = stop_mounts().await {
+        failures.append(&mut mount_errs);
+    }
+    if let Err(mut vault_errs) = stop_vaults().await {
+        failures.append(&mut vault_errs);
+    }
+    if !failures.is_empty() {
+        exiting.store(false, std::sync::atomic::Ordering::SeqCst);
+        let msg = failures.join("; ");
+        warn!("exit_app: mount teardown failed, keeping app open for retry: {msg}");
+        return Err(msg);
+    }
+    // Recheck native work after stopping mounts as defense in depth (7AKkGg).
+    if !wait_for_native_work_settled_with(&is_settled, native_wait).await {
+        exiting.store(false, std::sync::atomic::Ordering::SeqCst);
+        let msg = "Active file transfer did not finish in time; wait for it to finish and try quitting again".to_string();
+        warn!("exit_app: {msg}");
+        return Err(msg);
+    }
+    Ok(true)
+}
+
 async fn run_exit_teardown_with<M, MFut, V, VFut>(
     stop_mounts: M,
     stop_vaults: V,
@@ -2250,27 +2304,14 @@ where
     V: FnOnce() -> VFut,
     VFut: std::future::Future<Output = Result<(), Vec<String>>>,
 {
-    if EXITING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return Ok(false);
-    }
-    info!("exit_app: explicit quit requested, shutting down");
-    if !wait_for_native_work_settled(native_wait).await {
-        warn!("exit_app: native file work did not settle within timeout before shutdown");
-    }
-    let mut failures = Vec::new();
-    if let Err(mut mount_errs) = stop_mounts().await {
-        failures.append(&mut mount_errs);
-    }
-    if let Err(mut vault_errs) = stop_vaults().await {
-        failures.append(&mut vault_errs);
-    }
-    if !failures.is_empty() {
-        EXITING.store(false, std::sync::atomic::Ordering::SeqCst);
-        let msg = failures.join("; ");
-        warn!("exit_app: mount teardown failed, keeping app open for retry: {msg}");
-        return Err(msg);
-    }
-    Ok(true)
+    run_exit_teardown_on(
+        &EXITING,
+        crate::sync_run_lease::native_work_settled,
+        stop_mounts,
+        stop_vaults,
+        native_wait,
+    )
+    .await
 }
 
 async fn run_exit_teardown() -> Result<bool, String> {
@@ -9612,13 +9653,16 @@ async fn rename_local_file_inner(
     to: &str,
     overwrite: Option<bool>,
 ) -> Result<(), String> {
-    if EXITING.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err("Application is quitting".to_string());
-    }
-    let _native_work = crate::sync_run_lease::admit(None)?;
-    if EXITING.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err("Application is quitting".to_string());
-    }
+    let native_work = crate::sync_run_lease::admit(None)?;
+    rename_local_file_admitted(native_work, from, to, overwrite).await
+}
+
+async fn rename_local_file_admitted(
+    _native_work: crate::sync_run_lease::NativeWork,
+    from: &str,
+    to: &str,
+    overwrite: Option<bool>,
+) -> Result<(), String> {
     let (from, to) = (from.to_string(), to.to_string());
     validate_path(&from)?;
     validate_path(&to)?;
@@ -9686,14 +9730,17 @@ async fn copy_local_file_with(
     overwrite: Option<bool>,
     sync_run_lease: Option<String>,
 ) -> Result<(), String> {
-    if EXITING.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err("Application is quitting".to_string());
-    }
     let native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
-    if EXITING.load(std::sync::atomic::Ordering::SeqCst) {
-        drop(native_work);
-        return Err("Application is quitting".to_string());
-    }
+    copy_local_file_admitted(native_work, cancel, from, to, overwrite).await
+}
+
+async fn copy_local_file_admitted(
+    native_work: crate::sync_run_lease::NativeWork,
+    cancel: Arc<AtomicBool>,
+    from: String,
+    to: String,
+    overwrite: Option<bool>,
+) -> Result<(), String> {
     validate_path(&from)?;
     validate_path(&to)?;
     let from_path = std::path::Path::new(&from);
@@ -26106,9 +26153,12 @@ mod background_sync_quit_guard_tests {
     #[tokio::test]
     async fn exit_teardown_failure_keeps_quit_retryable_then_retry_exits() {
         let _serial = TEST_SERIALIZE.lock().await;
-        EXITING.store(false, Ordering::SeqCst);
+        let exiting = AtomicBool::new(false);
+        let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        let err = run_exit_teardown_with(
+        let err = run_exit_teardown_on(
+            &exiting,
+            || work.load(Ordering::SeqCst) == 0,
             || async { Err(vec!["Mount 'm1' did not exit in time".to_string()]) },
             || async { Ok(()) },
             std::time::Duration::from_millis(50),
@@ -26117,11 +26167,13 @@ mod background_sync_quit_guard_tests {
         .expect_err("teardown failure must abort exit");
         assert!(err.contains("m1"), "{err}");
         assert!(
-            !EXITING.load(Ordering::SeqCst),
+            !exiting.load(Ordering::SeqCst),
             "EXITING guard must be cleared after failed teardown so user can retry"
         );
 
-        let should_exit = run_exit_teardown_with(
+        let should_exit = run_exit_teardown_on(
+            &exiting,
+            || work.load(Ordering::SeqCst) == 0,
             || async { Ok(()) },
             || async { Ok(()) },
             std::time::Duration::from_millis(50),
@@ -26129,7 +26181,6 @@ mod background_sync_quit_guard_tests {
         .await
         .expect("retry teardown should succeed");
         assert!(should_exit, "successful retry must proceed to exit");
-        EXITING.store(false, Ordering::SeqCst);
     }
 
     /// CodeRabbit #1685 (7AWzYf): once EXITING is set, new native local copy
@@ -26143,19 +26194,33 @@ mod background_sync_quit_guard_tests {
         let dst = dir.path().join("dst.txt");
         std::fs::write(&src, b"hello").unwrap();
 
-        EXITING.store(true, Ordering::SeqCst);
-        let copy_res = copy_local_file_with(
-            Arc::new(AtomicBool::new(false)),
-            src.to_string_lossy().into_owned(),
-            dst.to_string_lossy().into_owned(),
-            Some(false),
-            None,
-        )
-        .await;
-        let rename_res =
-            rename_local_file_inner(&src.to_string_lossy(), &dst.to_string_lossy(), Some(false))
-                .await;
-        EXITING.store(false, Ordering::SeqCst);
+        let exiting = AtomicBool::new(true);
+        let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let copy_res = match crate::sync_run_lease::admit_with_counters(None, &exiting, &work) {
+            Ok(guard) => {
+                copy_local_file_admitted(
+                    guard,
+                    Arc::new(AtomicBool::new(false)),
+                    src.to_string_lossy().into_owned(),
+                    dst.to_string_lossy().into_owned(),
+                    Some(false),
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        let rename_res = match crate::sync_run_lease::admit_with_counters(None, &exiting, &work) {
+            Ok(guard) => {
+                rename_local_file_admitted(
+                    guard,
+                    &src.to_string_lossy(),
+                    &dst.to_string_lossy(),
+                    Some(false),
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
 
         assert!(
             copy_res.is_err() && copy_res.unwrap_err().contains("quitting"),
@@ -26169,6 +26234,194 @@ mod background_sync_quit_guard_tests {
             !dst.exists(),
             "refused operations must not create destination"
         );
+        assert_eq!(work.load(Ordering::SeqCst), 0);
+    }
+
+    /// CodeRabbit #1685 (7AKkGg): an upload attempted via `provider_upload_file`
+    /// while mount teardown is waiting is refused because `sync_run_lease::admit`
+    /// checks `EXITING`; an upload admitted right before `EXITING` holds back
+    /// mount teardown until it settles; and the post-mount native-work recheck
+    /// refuses to exit if work is still unsettled after mounts stop.
+    #[tokio::test(start_paused = true)]
+    async fn provider_upload_refused_during_mount_teardown_and_post_mount_rechecked() {
+        use tauri::Manager;
+        let _serial = TEST_SERIALIZE.lock().await;
+        let exiting = Arc::new(AtomicBool::new(false));
+        let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Phase A: upload starts after frontend check, just before EXITING.
+        let pre_exit_upload =
+            crate::sync_run_lease::admit_with_counters(None, &exiting, &work).unwrap();
+        let mounts_entered = Arc::new(tokio::sync::Notify::new());
+        let mounts_release = Arc::new(tokio::sync::Notify::new());
+        let mounts_started = Arc::new(AtomicBool::new(false));
+
+        let exiting_t = Arc::clone(&exiting);
+        let work_t = Arc::clone(&work);
+        let entered_t = Arc::clone(&mounts_entered);
+        let release_t = Arc::clone(&mounts_release);
+        let started_t = Arc::clone(&mounts_started);
+        let teardown = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &exiting_t,
+                || work_t.load(Ordering::SeqCst) == 0,
+                || async move {
+                    started_t.store(true, Ordering::SeqCst);
+                    entered_t.notify_one();
+                    release_t.notified().await;
+                    Ok(())
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        });
+
+        // Give teardown a few ticks: pre-exit upload keeps stop_mounts waiting.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(exiting.load(Ordering::SeqCst), "EXITING must be set");
+        assert!(
+            !mounts_started.load(Ordering::SeqCst),
+            "stop_mounts must wait for already-admitted upload"
+        );
+
+        // Release pre-exit upload; teardown now enters mount stop and pauses there.
+        drop(pre_exit_upload);
+        mounts_entered.notified().await;
+        assert!(mounts_started.load(Ordering::SeqCst));
+
+        // While mount teardown is waiting, `provider_upload_file` must refuse admission.
+        let app = tauri::test::mock_app();
+        app.manage(crate::provider_commands::ProviderState::new());
+        let upload_err = crate::provider_commands::provider_upload_file_with_counters(
+            app.handle().clone(),
+            app.state::<crate::provider_commands::ProviderState>(),
+            "/tmp/local.bin".to_string(),
+            "/remote/local.bin".to_string(),
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &exiting,
+            &work,
+        )
+        .await
+        .expect_err("provider_upload_file must refuse upload during mount teardown");
+        assert!(
+            upload_err.contains("quitting"),
+            "unexpected error: {upload_err}"
+        );
+        assert_eq!(
+            work.load(Ordering::SeqCst),
+            0,
+            "refused upload must not leave NATIVE_WORK incremented"
+        );
+
+        // Phase B: simulate unsettled native work detected on post-mount recheck.
+        work.fetch_add(1, Ordering::SeqCst);
+        mounts_release.notify_one();
+        let err = teardown
+            .await
+            .unwrap()
+            .expect_err("post-mount unsettled native work must abort exit");
+        assert!(err.contains("Active file transfer"), "{err}");
+        assert!(
+            !exiting.load(Ordering::SeqCst),
+            "EXITING must clear when post-mount recheck aborts exit"
+        );
+
+        // Once work settles, retry succeeds cleanly.
+        work.fetch_sub(1, Ordering::SeqCst);
+        let ok = run_exit_teardown_on(
+            &exiting,
+            || work.load(Ordering::SeqCst) == 0,
+            || async { Ok(()) },
+            || async { Ok(()) },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("retry after work settles must succeed");
+        assert!(ok);
+    }
+
+    /// CodeRabbit #1685 (7AOzGJ): a local copy admitted after the final
+    /// frontend check and before `EXITING` is set blocks teardown. If it ends
+    /// within the 5s wait, teardown proceeds; if it is still running after the
+    /// 5s timeout, teardown aborts without stopping mounts or exiting and clears
+    /// `EXITING` so the copy finishes unharmed and quit stays retryable.
+    #[tokio::test(start_paused = true)]
+    async fn local_copy_started_before_exiting_waits_and_aborts_teardown_on_timeout() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let exiting = Arc::new(AtomicBool::new(false));
+        let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Case 1: copy still running past the 5s native-work timeout -> abort.
+        let long_copy = crate::sync_run_lease::admit_with_counters(None, &exiting, &work).unwrap();
+        let mounts_called = Arc::new(AtomicBool::new(false));
+        let mounts_called_c = Arc::clone(&mounts_called);
+        let t0 = tokio::time::Instant::now();
+        let err = run_exit_teardown_on(
+            &exiting,
+            || work.load(Ordering::SeqCst) == 0,
+            || async move {
+                mounts_called_c.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || async { Ok(()) },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect_err("still-running local copy past timeout must abort quit");
+        assert!(
+            t0.elapsed() >= std::time::Duration::from_secs(5),
+            "must wait the full 5s native-work window before aborting"
+        );
+        assert!(err.contains("Active file transfer"), "{err}");
+        assert!(
+            !mounts_called.load(Ordering::SeqCst),
+            "mounts must not be torn down when native work timed out"
+        );
+        assert!(
+            !exiting.load(Ordering::SeqCst),
+            "EXITING must be cleared so copy finishes and quit stays retryable"
+        );
+        // Copy finishes cleanly.
+        drop(long_copy);
+
+        // Case 2: copy admitted before EXITING finishes within the 5s window -> exits cleanly.
+        let short_copy = crate::sync_run_lease::admit_with_counters(None, &exiting, &work).unwrap();
+        let exiting_t = Arc::clone(&exiting);
+        let work_t = Arc::clone(&work);
+        let mounts_called2 = Arc::new(AtomicBool::new(false));
+        let mounts_called2_c = Arc::clone(&mounts_called2);
+        let teardown = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &exiting_t,
+                || work_t.load(Ordering::SeqCst) == 0,
+                || async move {
+                    mounts_called2_c.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !mounts_called2.load(Ordering::SeqCst),
+            "teardown must wait while short local copy is still active"
+        );
+        drop(short_copy);
+        let exited = teardown.await.unwrap().expect("teardown should succeed");
+        assert!(exited);
+        assert!(mounts_called2.load(Ordering::SeqCst));
     }
 }
 
