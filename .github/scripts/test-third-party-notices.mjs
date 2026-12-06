@@ -1110,7 +1110,7 @@ test('standard SPDX texts: every term of the chosen license needs its text, an o
   };
   try {
     const slotOut = generateNoticesMarkdown([comp('slot-pkg', 'MIT AND BSD-3-Clause', [['LICENSE-MIT', mit]])], []);
-    assert.match(slotOut, /No copyright notice is shipped upstream; authors per https:\/\/example\.com\/slot-pkg: Reviewed BSD Author \(slot-pkg\)/);
+    assert.match(slotOut, /No copyright notice is shipped in the package; authors per https:\/\/example\.com\/slot-pkg: Reviewed BSD Author \(slot-pkg\)/);
     const bsdSection = slotOut.slice(slotOut.indexOf('### Standard License: BSD-3-Clause'));
     const bsdText = bsdSection.slice(bsdSection.indexOf('```text'));
     assert.doesNotMatch(bsdText.slice(0, bsdText.indexOf('\n```\n')), /`LICENSE-MIT`/);
@@ -2011,11 +2011,11 @@ test('standard-license fallback: a holder is inserted literally, a "$&" or "$1" 
   const comp = { name: 'test-literal-holder', version: '1.0.0', license: 'BSD-3-Clause', source: 'cargo', licenseFiles: [], noticeFiles: [], authors: ['Research $& Development $1'] };
   const reviewed = { ...PINNED_FALLBACK_ATTRIBUTIONS, 'test-literal-holder@1.0.0': { author: 'Research $& Development $1', source: 'test fixture' } };
   const md = generateNoticesMarkdown([comp], [], SPDX_STANDARD_LICENSES_FILE, KNOWN_NON_FREE_EXCEPTIONS, undefined, reviewed);
-  assert.match(md, /\nNo copyright notice is shipped upstream; authors per test fixture: Research \$& Development \$1 \(test-literal-holder\)\n/, 'the holder appears as written in the license block');
+  assert.match(md, /\nNo copyright notice is shipped in the package; authors per test fixture: Research \$& Development \$1 \(test-literal-holder\)\n/, 'the holder appears as written in the license block');
   // Control: a plain holder is inserted the same way.
   const reviewedPlain = { ...PINNED_FALLBACK_ATTRIBUTIONS, 'test-literal-holder@1.0.0': { author: 'Plain Holder', source: 'test fixture' } };
   const plain = generateNoticesMarkdown([{ ...comp, authors: ['Plain Holder'] }], [], SPDX_STANDARD_LICENSES_FILE, KNOWN_NON_FREE_EXCEPTIONS, undefined, reviewedPlain);
-  assert.match(plain, /\nNo copyright notice is shipped upstream; authors per test fixture: Plain Holder \(test-literal-holder\)\n/);
+  assert.match(plain, /\nNo copyright notice is shipped in the package; authors per test fixture: Plain Holder \(test-literal-holder\)\n/);
 });
 
 test('standard-license fallback: choices come from the parsed expression, a conjunct is never dropped, an exception keeps its text', () => {
@@ -4108,7 +4108,7 @@ test('fallback placeholders: no <copyright holders> or unpopulated placeholders 
   );
   assert.doesNotMatch(
     content,
-    /No copyright notice is shipped upstream; authors.*\(cx448\)/
+    /No copyright notice is shipped in the package; authors.*\(cx448\)/
   );
 });
 
@@ -4222,12 +4222,28 @@ test('russh-util fallback attributions name only the author on a versioned tag',
 
 test('fallback attributions do not claim a missing copyright for a whole repository', () => {
   // "in repo" states more than a scan of the published crate. The class is
-  // every pinned source: none may still say that.
-  const broad = [];
-  for (const [key, entry] of Object.entries(PINNED_FALLBACK_ATTRIBUTIONS)) {
-    if (String(entry.source).includes('in repo')) broad.push(key);
+  // every pinned source, including "in the repo" and "in the repository".
+  const repoClaim = /\bin\s+(?:the\s+)?repo(?:sitory)?\b/i;
+  const claims = (table) => {
+    const found = [];
+    for (const [key, entry] of Object.entries(table)) {
+      if (repoClaim.test(String(entry.source))) found.push(key);
+    }
+    return found;
+  };
+  assert.deepEqual(claims(PINNED_FALLBACK_ATTRIBUTIONS), []);
+  const outside = 'ml-dsa@0.1.2';
+  const original = PINNED_FALLBACK_ATTRIBUTIONS[outside];
+  assert.ok(original, `${outside} is pinned and is outside the published-package list`);
+  try {
+    PINNED_FALLBACK_ATTRIBUTIONS[outside] = {
+      ...original,
+      source: `${original.source} (no copyright notice in the repo)`,
+    };
+    assert.deepEqual(claims(PINNED_FALLBACK_ATTRIBUTIONS), [outside]);
+  } finally {
+    PINNED_FALLBACK_ATTRIBUTIONS[outside] = original;
   }
-  assert.deepEqual(broad, []);
   const published = [
     'dispatch2@0.3.1',
     'jni-macros@0.22.4',

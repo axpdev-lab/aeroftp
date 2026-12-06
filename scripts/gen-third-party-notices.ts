@@ -3530,8 +3530,7 @@ export function renderNotices(
             attributionLines.push(`Notice file shipped: ${comp.noticeFiles.map((f) => f.filename).join(', ')} (${comp.name})`);
           } else {
             const srcStr = pinned?.source ? ` per ${pinned.source}` : '';
-            const noNotice = vendoredFolders(comp).length > 0 ? noOwnNoticeLine(comp) : 'No copyright notice is shipped upstream';
-            attributionLines.push(`${noNotice}; authors${srcStr}: ${author} (${comp.name})`);
+            attributionLines.push(`${noOwnNoticeLine(comp)}; authors${srcStr}: ${author} (${comp.name})`);
           }
         }
         // A callback, so a holder is inserted literally: a string replacement
