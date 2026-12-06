@@ -405,7 +405,7 @@
             "fieldExpectsEmail": "Това поле очаква имейл адреса на вашия акаунт",
             "fieldNotEmail": "Използвайте потребителското си име тук, не имейл адрес",
             "fieldAwsAccessKeyId": "AWS access key ID започва с AKIA или ASIA и има 20 символа",
-            "fieldR2AccountId": "Account ID на Cloudflare е 32 шестнадесетични символа"
+            "fieldR2AccountId": "ID на акаунта в Cloudflare се състои от 32 шестнадесетични знака"
         },
         "connectUrl": {
             "title": "Свързване към URL",

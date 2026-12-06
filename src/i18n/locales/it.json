@@ -257,7 +257,7 @@
             "disconnected": "Disconnesso",
             "connectionFailed": "Connessione fallita",
             "reconnecting": "Riconnessione in corso...",
-            "puterUsernameIsEmail": "Questo è un indirizzo email: Puter vuole il tuo username Puter (Settings > Account > Username)",
+            "puterUsernameIsEmail": "Questo è un indirizzo email: Puter richiede il tuo nome utente Puter (Settings > Account > Username)",
             "quickConnect": "Connessione Rapida",
             "saveServer": "Salva Server",
             "serverName": "Nome Server",

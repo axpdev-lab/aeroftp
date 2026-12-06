@@ -400,10 +400,10 @@
                 "copyKept": "Folderul inițial {path} nu are echivalent în modul {mode} și a fost păstrat ca atare."
             },
             "fieldPatternInvalid": "Această valoare nu pare corectă pentru acest câmp",
-            "puterUsernameIsEmail": "Aceasta este o adresă de e-mail: Puter are nevoie de numele tău de utilizator Puter (Settings > Account > Username)",
+            "puterUsernameIsEmail": "Aceasta este o adresă de e-mail: Puter are nevoie de numele dumneavoastră de utilizator Puter (Settings > Account > Username)",
             "resetEndpointToDefault": "Resetează la valorile implicite",
-            "fieldExpectsEmail": "Acest câmp așteaptă adresa de e-mail a contului tău",
-            "fieldNotEmail": "Folosește aici numele de utilizator, nu e-mailul",
+            "fieldExpectsEmail": "Acest câmp necesită adresa de e-mail a contului dumneavoastră",
+            "fieldNotEmail": "Folosiți aici numele de utilizator, nu adresa de e-mail",
             "fieldAwsAccessKeyId": "Un access key ID AWS începe cu AKIA sau ASIA și are 20 de caractere",
             "fieldR2AccountId": "ID-ul contului Cloudflare are 32 de caractere hexazecimale"
         },

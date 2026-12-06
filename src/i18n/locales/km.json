@@ -399,13 +399,13 @@
                 "copyKeptTitle": "បានរក្សាថតដំបូង",
                 "copyKept": "ថតដំបូង {path} គ្មានសមមូលក្នុងរបៀប {mode} ទេ ហើយត្រូវបានរក្សាទុកដដែល។"
             },
-            "fieldPatternInvalid": "មិនត្រឹមត្រូវ",
-            "puterUsernameIsEmail": "អាសយដ្ឋានអ៊ីមែល: Puter ឈ្មោះអ្នកប្រើ (Settings > Account > Username)",
+            "fieldPatternInvalid": "តម្លៃនេះមើលទៅមិនត្រឹមត្រូវសម្រាប់វាលនេះទេ",
+            "puterUsernameIsEmail": "នេះជាអាសយដ្ឋានអ៊ីមែល៖ Puter ត្រូវការឈ្មោះអ្នកប្រើ Puter របស់អ្នក (Settings > Account > Username)",
             "resetEndpointToDefault": "កំណត់ឡើងវិញទៅលំនាំដើម",
             "fieldExpectsEmail": "វាលនេះរំពឹងថាអ៊ីមែលគណនីរបស់អ្នក",
             "fieldNotEmail": "ប្រើឈ្មោះអ្នកប្រើប្រាស់របស់អ្នកនៅទីនេះ មិនមែនអ៊ីមែលទេ",
             "fieldAwsAccessKeyId": "AWS access key ID ចាប់ផ្តើមដោយ AKIA ឬ ASIA និងមាន 20 តួអក្សរ",
-            "fieldR2AccountId": "លេខសម្គាល់គណនី Cloudflare មាន 32 តួអ heksadesimal heksadesimal"
+            "fieldR2AccountId": "លេខសម្គាល់គណនី Cloudflare មាន 32 តួអក្សរគោលដប់ប្រាំមួយ"
         },
         "connectUrl": {
             "title": "ភ្ជាប់ទៅ URL",

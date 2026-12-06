@@ -405,7 +405,7 @@
             "fieldExpectsEmail": "Αυτό το πεδίο αναμένει το email του λογαριασμού σας",
             "fieldNotEmail": "Χρησιμοποιήστε εδώ το όνομα χρήστη σας, όχι το email",
             "fieldAwsAccessKeyId": "Ένα AWS access key ID ξεκινά με AKIA ή ASIA και έχει 20 χαρακτήρες",
-            "fieldR2AccountId": "Το Cloudflare account ID έχει 32 δεκαεξαδικούς χαρακτήρες"
+            "fieldR2AccountId": "Το ID λογαριασμού Cloudflare έχει 32 δεκαεξαδικούς χαρακτήρες"
         },
         "connectUrl": {
             "title": "Σύνδεση με URL",

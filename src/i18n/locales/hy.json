@@ -399,13 +399,13 @@
                 "copyKeptTitle": "Սկզբնական թղթապանակը պահպանվել է",
                 "copyKept": "Սկզբնական {path} թղթապանակը {mode} ռեժիմում համարժեք չունի և պահպանվել է անփոփոխ։"
             },
-            "fieldPatternInvalid": "սա արպեքը արեւ Անվավեր համար դաշմը",
-            "puterUsernameIsEmail": "սա արեւ Էլ. փոստի հասցե: Puter պեթ դզեր Puter Օգտանուն (Settings > Account > Username)",
-            "resetEndpointToDefault": "Վերականգնել parcel",
-            "fieldExpectsEmail": "սա Էլ. փոստի հասցե",
-            "fieldNotEmail": "Օգտանուն, not Էլ. փոստի",
-            "fieldAwsAccessKeyId": "AWS access key ID AKIA/ASIA, 20",
-            "fieldR2AccountId": "Cloudflare account ID 32"
+            "fieldPatternInvalid": "Այս արժեքը այս դաշտի համար ճիշտ չի թվում",
+            "puterUsernameIsEmail": "Սա էլփոստի հասցե է, իսկ Puter-ին անհրաժեշտ է Ձեր Puter օգտանունը (Settings > Account > Username)",
+            "resetEndpointToDefault": "Վերականգնել լռելյայն արժեքը",
+            "fieldExpectsEmail": "Այս դաշտում պետք է մուտքագրել Ձեր հաշվի էլփոստի հասցեն",
+            "fieldNotEmail": "Այստեղ օգտագործեք Ձեր օգտանունը, ոչ թե էլփոստի հասցեն",
+            "fieldAwsAccessKeyId": "AWS մուտքի բանալու ID-ն սկսվում է AKIA կամ ASIA տառերով և ունի 20 նիշ",
+            "fieldR2AccountId": "Cloudflare հաշվի ID-ն բաղկացած է 32 տասնվեցական նիշից"
         },
         "connectUrl": {
             "title": "Կապվել URL",
