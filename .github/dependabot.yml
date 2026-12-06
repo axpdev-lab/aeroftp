@@ -116,6 +116,32 @@ updates:
       # which depends on num-bigint-dig 0.8. Unblock when rsa 0.10 stable.
       - dependency-name: "num-bigint-dig"
         versions: [">=0.9.0"]
+      # rsa 0.9.10 is the last 0.9 release. No patched 0.9 exists, so the
+      # security-update job cannot move the copy. Index requirements:
+      # openidconnect 4.1.0 wants rsa ^0.9.2, pgp 0.21.1 wants ^0.9.10,
+      # vendor/proton-rpgp wants 0.9.10. A 0.9 caret does not admit 0.10.
+      # russh already links a separate rsa 0.10 for SSH publickey signing.
+      #
+      # What each parent does:
+      # openidconnect verifies JWTs (sigstore bundle check). It does not
+      # decrypt with rsa.
+      # pgp and vendor/proton-rpgp do decrypt, locally, when a Proton
+      # address key is RSA (KeyGeneratorAlgorithm::RSA; new keys are ECC).
+      # open_with passes every address private key to decrypt_key for the
+      # share passphrase (client.rs:353, function at :319). Node passphrases
+      # use the same function (client.rs:658). Content keys call
+      # decrypt_session_key (drive_crypto.rs:157, decrypt_content_key at
+      # :147). message_session_key (drive_crypto.rs:128) does the same.
+      # Those functions return to the caller. They send no network
+      # response, and open_with calls decrypt_key only after the My Files
+      # body is already parsed. The ciphertexts are fields Proton's API
+      # already returned over authenticated TLS. Accepted as a tolerable
+      # risk, not as unused code. Remove when the three parents accept
+      # rsa 0.10. Same wait as num-bigint-dig above.
+      # dependency-name with no versions filter, because update-types does
+      # not apply to security updates. This also holds Dependabot bumps
+      # of the russh rsa 0.10 copy.
+      - dependency-name: "rsa"
       # aes 0.9 is a breaking RustCrypto block-cipher bump. Direct
       # `aes-gcm-siv` 0.11, `aes-kw` 0.2, `aes-siv` 0.7 and
       # `chacha20poly1305` 0.10 (AeroVault v3 / aerocrypt) still depend
