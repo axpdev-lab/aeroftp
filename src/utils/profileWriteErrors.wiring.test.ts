@@ -431,6 +431,50 @@ describe('saved profile write rejection in production handlers', () => {
         expect(f.context.autostartOsWriteCount.current).toBe(1);
     });
 
+    const readEffect = () => {
+        const anchor = settingsSource.indexOf('const read = msix');
+        const start = settingsSource.lastIndexOf('let disposed = false;', anchor);
+        const end = settingsSource.indexOf('return () => { disposed = true; };', start);
+        return settingsSource.slice(start, end);
+    };
+    const readFixture = (storeStartupTaskState: ReturnType<typeof vi.fn>) => ({
+        autostartEditRevision: { current: 0 }, autostartAtOpen: { current: null },
+        setAutostartHintKey: vi.fn(), setSettings: vi.fn(), installFormat: 'msix',
+        isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey,
+        storeStartupTaskState, isAutostartEnabled: vi.fn(), logger: { debug: vi.fn() },
+    });
+
+    it('MSIX Settings shows the translated Unknown label when the StartupTask read fails', async () => {
+        const ctx = readFixture(vi.fn(async () => null));
+        await snippet(readEffect(), ctx);
+        // An unreadable state must not look like "disabled": the checkbox keeps
+        // its saved value and the already-translated Unknown label is shown.
+        expect(ctx.setAutostartHintKey).toHaveBeenCalledWith('settings.fileAssociationUnknown');
+        expect(ctx.autostartAtOpen.current).toBeNull();
+        expect(ctx.setSettings).not.toHaveBeenCalled();
+    });
+
+    it('MSIX Settings shows no Unknown label when an edit happened during the failed read', async () => {
+        let resolveState!: (info: null) => void;
+        const ctx = readFixture(vi.fn(() => new Promise<null>(resolve => { resolveState = resolve; })));
+        const pending = snippet(readEffect(), ctx);
+        await vi.waitFor(() => expect(ctx.storeStartupTaskState).toHaveBeenCalledOnce());
+        ctx.autostartEditRevision.current++;
+        resolveState(null);
+        await pending;
+        expect(ctx.setAutostartHintKey).not.toHaveBeenCalled();
+        expect(ctx.autostartAtOpen.current).toBeNull();
+        expect(ctx.setSettings).not.toHaveBeenCalled();
+    });
+
+    it('a successful MSIX read publishes the verified value and clears the Unknown label', async () => {
+        const ctx = readFixture(vi.fn(async () => ({ taskId: 'AeroFTPStartup', state: 'enabled', canEnable: true })));
+        await snippet(readEffect(), ctx);
+        expect(ctx.setAutostartHintKey).toHaveBeenCalledWith(null);
+        expect(ctx.autostartAtOpen.current).toBe(true);
+        expect(ctx.setSettings).toHaveBeenCalledWith(expect.any(Function));
+    });
+
     it.each(['handleDuplicate', 'handleRenameSubmit', 'confirmDelete', 'handleDrop'] as const)('IntroHub %s never publishes unpersisted state', async name => {
         const f = fixture();
         const fn = await execute(hub, [name], f.context);

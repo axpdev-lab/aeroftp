@@ -829,10 +829,18 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                 .catch(() => ({ hintKey: null as string | null, enabled: null as boolean | null }));
         read
             .then(({ hintKey, enabled }) => {
-                if (enabled === null || enabled === undefined) return;
                 // A checkbox edit or an import refresh made during the read is newer.
                 if (disposed || autostartEditRevision.current !== revision) return;
-                if (hintKey) setAutostartHintKey(hintKey);
+                if (enabled === null || enabled === undefined) {
+                    // On the Store build an unreadable or "unknown" StartupTask
+                    // state must not look like "disabled": surface the already
+                    // translated Unknown label and keep the checkbox usable for
+                    // an explicit choice. The next successful read or save
+                    // republishes the verified value and clears this hint.
+                    if (msix) setAutostartHintKey('settings.fileAssociationUnknown');
+                    return;
+                }
+                setAutostartHintKey(hintKey);
                 autostartAtOpen.current = enabled;
                 setSettings(prev => ({ ...prev, launchOnStartup: enabled }));
             })
