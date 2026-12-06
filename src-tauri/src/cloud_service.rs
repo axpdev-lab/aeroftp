@@ -420,6 +420,11 @@ pub struct CloudService {
     /// Error writeback (`save_unsettled_into`) strips these from the planning
     /// snapshot so it never restores a baseline for an empty local path.
     dropped_baselines: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Relative paths whose KeepBoth download landed in this cycle. Even if
+    /// another file in the cycle fails and `save_unsettled_into` runs, these
+    /// landed baselines must advance to the new downloaded copy instead of
+    /// falling back to the stale planning snapshot.
+    keepboth_landed: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     receipt_root_cache:
         std::sync::Mutex<Option<(PathBuf, LocalRootIdentity, Option<serde_json::Value>)>>,
     #[cfg(test)]
@@ -519,6 +524,7 @@ impl CloudService {
             connection_account: None,
             revoked_receipts: Arc::default(),
             dropped_baselines: Arc::default(),
+            keepboth_landed: Arc::default(),
             receipt_root_cache: std::sync::Mutex::new(None),
             #[cfg(test)]
             native_root_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -671,6 +677,9 @@ impl CloudService {
         }
         if let Ok(mut dropped) = self.dropped_baselines.lock() {
             dropped.clear();
+        }
+        if let Ok(mut kb) = self.keepboth_landed.lock() {
+            kb.clear();
         }
     }
 
@@ -1623,7 +1632,16 @@ impl CloudService {
             .lock()
             .map(|keys| keys.clone())
             .unwrap_or_default();
-        if unsettled.is_empty() && revoked.is_empty() && dropped.is_empty() {
+        let keepboth_landed = self
+            .keepboth_landed
+            .lock()
+            .map(|keys| keys.clone())
+            .unwrap_or_default();
+        if unsettled.is_empty()
+            && revoked.is_empty()
+            && dropped.is_empty()
+            && keepboth_landed.is_empty()
+        {
             return;
         }
         let mut idx = prior_index.cloned().unwrap_or_else(|| SyncIndex {
@@ -1688,54 +1706,66 @@ impl CloudService {
             );
         }
         // A failure elsewhere must not erase proof of transfers that really
-        // completed. Advance only those landed identities, never Skip/history.
-        if let Some((config, captured_root)) = transfer_context.filter(|(config, _)| {
-            config.update_only && config.sync_direction != CompareDirection::Bidirectional
-        }) {
-            let landed = self
-                .landed
-                .lock()
-                .map(|rows| rows.clone())
-                .unwrap_or_default();
-            let mut transferred = Vec::new();
-            for row in comparisons
-                .iter()
-                .filter(|row| !row.is_dir && !row.name_match_blocked)
-            {
-                let Some(done) = landed
-                    .get(&row.relative_path)
-                    .filter(|done| done.modified != UNSETTLED_BASELINE)
-                else {
-                    continue;
-                };
-                let Some(size) = done.size else {
-                    continue;
-                };
-                let key = row
-                    .local_relative_path
-                    .as_deref()
-                    .unwrap_or(&row.relative_path);
-                if let Some(old) = row.baseline_key.as_ref().filter(|old| old.as_str() != key) {
-                    idx.files.remove(old);
+        // completed. Advance landed identities for one-way update-only runs
+        // and for KeepBoth transfers whose prior baseline was dropped before
+        // the rename and whose new download landed.
+        if let Some((config, captured_root)) = transfer_context {
+            let advance_all_landed =
+                config.update_only && config.sync_direction != CompareDirection::Bidirectional;
+            if advance_all_landed || !keepboth_landed.is_empty() {
+                let landed = self
+                    .landed
+                    .lock()
+                    .map(|rows| rows.clone())
+                    .unwrap_or_default();
+                let mut transferred = Vec::new();
+                for row in comparisons
+                    .iter()
+                    .filter(|row| !row.is_dir && !row.name_match_blocked)
+                {
+                    if !advance_all_landed && !keepboth_landed.contains(&row.relative_path) {
+                        continue;
+                    }
+                    let Some(done) = landed
+                        .get(&row.relative_path)
+                        .filter(|done| done.modified != UNSETTLED_BASELINE)
+                    else {
+                        continue;
+                    };
+                    let Some(size) = done.size else {
+                        continue;
+                    };
+                    let key = row
+                        .local_relative_path
+                        .as_deref()
+                        .unwrap_or(&row.relative_path);
+                    if let Some(old) = row.baseline_key.as_ref().filter(|old| old.as_str() != key) {
+                        idx.files.remove(old);
+                    }
+                    idx.files.insert(
+                        key.to_string(),
+                        SyncIndexEntry {
+                            size,
+                            modified: Some(done.modified),
+                            is_dir: false,
+                            uploaded_at: None,
+                        },
+                    );
+                    transferred.push(row.clone());
                 }
-                idx.files.insert(
-                    key.to_string(),
-                    SyncIndexEntry {
-                        size,
-                        modified: Some(done.modified),
-                        is_dir: false,
-                        uploaded_at: None,
-                    },
+                idx.remote_spellings = crate::sync::spellings_after_baseline(
+                    &transferred,
+                    Some(&idx.remote_spellings),
+                    &idx.files,
                 );
-                transferred.push(row.clone());
+                idx.cloud_receipts = self.receipts_after(
+                    &transferred,
+                    config,
+                    Some(&idx),
+                    &idx.files,
+                    captured_root,
+                );
             }
-            idx.remote_spellings = crate::sync::spellings_after_baseline(
-                &transferred,
-                Some(&idx.remote_spellings),
-                &idx.files,
-            );
-            idx.cloud_receipts =
-                self.receipts_after(&transferred, config, Some(&idx), &idx.files, captured_root);
         }
         idx.profile_id = profile_id.map(str::to_string);
         if let Err(e) = save_sync_index(&idx) {
@@ -3665,6 +3695,9 @@ impl CloudService {
                     // records it (see `baseline_entry_for`).
                     if let Some(ref mtime) = remote_info.modified {
                         crate::preserve_remote_mtime_dt(&local_path, Some(*mtime));
+                    }
+                    if let Ok(mut kb) = self.keepboth_landed.lock() {
+                        kb.insert(comparison.relative_path.clone());
                     }
                 }
             }
@@ -6750,6 +6783,66 @@ mod baseline_tests {
             assert!(
                 reloaded2.files.contains_key("f.txt"),
                 "error writeback must keep old baseline when local copy was restored"
+            );
+
+            // Case 3: KeepBoth transfer LANDS while another row in the same
+            // cycle fails -> error writeback must advance f.txt to its new
+            // landed baseline (size of remote-v2-changed = 17, not old 8).
+            let root3 = tempfile::tempdir().unwrap();
+            let local_str3 = root3.path().to_string_lossy().into_owned();
+            let _cleanup3 = IndexCleanupGuard(
+                crate::sync::sync_index_dir()
+                    .ok()
+                    .map(|dir| dir.join(crate::sync::index_filename(&local_str3, "/remote"))),
+            );
+            let local3 = root3.path().join("f.txt");
+            std::fs::write(&local3, b"local-v2-changed").unwrap();
+            let mut config3 = cfg(
+                CompareDirection::Bidirectional,
+                false,
+                ConflictStrategy::KeepBoth,
+            );
+            config3.enabled = true;
+            config3.local_folder = root3.path().to_path_buf();
+            config3.remote_folder = "/remote".to_string();
+            let mut idx3 = SyncIndex::new(local_str3, config3.remote_folder.clone());
+            idx3.files.insert(
+                "f.txt".to_string(),
+                SyncIndexEntry {
+                    size: 8,
+                    modified: Some(prior_time),
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+            save_sync_index(&idx3).unwrap();
+
+            let mut provider3 = MemoryProvider {
+                cwd: "/remote".to_string(),
+                fail_download_path: Some("/remote/other.txt".to_string()),
+                ..Default::default()
+            };
+            provider3.put("/remote/f.txt", b"remote-v2-changed");
+            provider3.put("/remote/other.txt", b"fails-to-download");
+            let svc3 = CloudService::new();
+            svc3.init(config3.clone()).await;
+            let res3 = svc3
+                .perform_full_sync_with_provider(&mut provider3)
+                .await
+                .unwrap();
+            assert!(
+                !res3.errors.is_empty(),
+                "sibling download failure expected: {res3:?}"
+            );
+            assert_eq!(std::fs::read(&local3).unwrap(), b"remote-v2-changed");
+            let reloaded3 = svc3.load_index(&config3).expect("index on disk");
+            let entry3 = reloaded3
+                .files
+                .get("f.txt")
+                .expect("landed KeepBoth row must keep a baseline on partial error");
+            assert_eq!(
+                entry3.size, 17,
+                "error writeback must advance landed KeepBoth baseline to the downloaded copy"
             );
         });
     }

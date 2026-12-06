@@ -17261,10 +17261,16 @@ fn set_close_to_tray(enabled: bool) {
 
 /// Quit the whole application from the frontend (custom titlebar File > Quit,
 /// and the Ctrl+Q shortcut on platforms whose menu accelerators are dropped).
+/// Refuses to terminate while an AeroCloud sync (including a background worker
+/// that timed out during stop) is still active so an in-flight upload is never
+/// cut off mid-write.
 /// `exit_app` blocks on the async runtime, so it must not run inside an async
 /// command: dispatch it onto the main thread, like the menu handler does.
 #[tauri::command]
 async fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
+    if quit_blocked_by_cloud_sync().await {
+        return Err("cloud_sync_in_progress".to_string());
+    }
     let handle = app.clone();
     app.run_on_main_thread(move || exit_app(&handle))
         .map_err(|e| e.to_string())
@@ -24099,6 +24105,51 @@ async fn start_background_sync(
     ))
 }
 
+/// Whether an AeroCloud sync or an unfinished background sync worker is still
+/// running. Used by `quit_app` so even a worker that outlived the
+/// `stop_background_sync` timeout cannot be cut off mid-upload by `app.exit(0)`.
+async fn quit_blocked_by_cloud_sync() -> bool {
+    if SYNC_IN_PROGRESS.load(Ordering::SeqCst) {
+        return true;
+    }
+    let guard = BACKGROUND_SYNC_HANDLE.lock().await;
+    matches!(guard.as_ref(), Some(handle) if !handle.is_finished())
+}
+
+/// Wait up to `timeout` for the background sync worker handle to finish.
+/// Returns `true` when the worker has exited (or no worker was registered).
+/// When the timeout expires while the worker is still running, the handle is
+/// retained in `BACKGROUND_SYNC_HANDLE` (never silently detached) and `false`
+/// is returned so callers do not emit a misleading `idle` status.
+async fn await_background_sync_stop(timeout: std::time::Duration) -> bool {
+    let maybe_handle = {
+        let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+        guard.take()
+    };
+    let Some(mut handle) = maybe_handle else {
+        return true;
+    };
+    match tokio::time::timeout(timeout, &mut handle).await {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) if e.is_cancelled() => true,
+        Ok(Err(e)) => {
+            warn!("background sync worker join error: {}", e);
+            true
+        }
+        Err(_) => {
+            warn!(
+                "background sync worker did not exit within {}s; keeping handle tracked and skipping idle status",
+                timeout.as_secs()
+            );
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            if guard.is_none() {
+                *guard = Some(handle);
+            }
+            false
+        }
+    }
+}
+
 #[tauri::command]
 async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
     if !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
@@ -24108,30 +24159,18 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
     BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
     cancel_background_sync_waits();
 
-    // Await the worker with a bounded grace window. If it finishes cleanly
-    // no events will fire after the status emit below. If it takes too long
-    // (stuck provider I/O) we abort so the command returns deterministically.
-    let maybe_handle = {
-        let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
-        guard.take()
-    };
-    if let Some(handle) = maybe_handle {
-        match tokio::time::timeout(std::time::Duration::from_secs(5), handle).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) if e.is_cancelled() => {}
-            Ok(Err(e)) => warn!("background sync worker join error: {}", e),
-            Err(_) => {
-                warn!("background sync worker did not exit within 5s, aborting");
-                // Re-fetch via a short-lived guard to abort if still present;
-                // the worker may race us by completing naturally.
-                // (handle was already taken above; nothing to abort here.)
-            }
-        }
-    }
+    // Await the worker with a bounded grace window. Only emit `idle` when the
+    // worker actually exited; if it is still running past the timeout, keep
+    // the handle tracked so the quit guard still refuses exit until it drains.
+    let worker_exited = await_background_sync_stop(std::time::Duration::from_secs(5)).await;
 
     // Stop badge server and clear sync roots
     sync_badge::stop_badge_server().await;
     sync_badge::clear_all_states().await;
+
+    if !worker_exited {
+        return Err("Background sync worker is still finishing an active transfer".to_string());
+    }
 
     // Reset tray badge to default (no badge)
     tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
@@ -24148,6 +24187,52 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
     info!("Background sync stopped");
 
     Ok("Background sync stopped".to_string())
+}
+
+#[cfg(test)]
+mod background_sync_quit_guard_tests {
+    use super::*;
+
+    /// CodeRabbit #1685 (7AKkGg + 7ALiVQ): when a background sync worker runs
+    /// past the stop timeout, `await_background_sync_stop` must not detach the
+    /// handle or permit an `idle` emit, and `quit_blocked_by_cloud_sync` must
+    /// keep refusing quit until the worker actually finishes.
+    #[tokio::test]
+    async fn timed_out_background_sync_worker_keeps_quit_blocked_until_exit() {
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        let entered_worker = entered.clone();
+
+        let worker = tokio::spawn(async move {
+            let _guard = CloudSyncGuard::acquire();
+            entered_worker.notify_one();
+            release_worker.notified().await;
+        });
+        entered.notified().await;
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            *guard = Some(worker);
+        }
+
+        let exited = await_background_sync_stop(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !exited,
+            "worker still running past timeout must not be reported as exited/idle"
+        );
+        assert!(
+            quit_blocked_by_cloud_sync().await,
+            "quit must remain blocked while timed-out background sync worker is still running"
+        );
+
+        release.notify_one();
+        let exited_after = await_background_sync_stop(std::time::Duration::from_secs(2)).await;
+        assert!(exited_after, "worker should exit once released");
+        assert!(
+            !quit_blocked_by_cloud_sync().await,
+            "quit must be allowed once the background sync worker has exited"
+        );
+    }
 }
 
 #[tauri::command]

@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use serde::Serialize;
 use tokio::sync::Mutex as AsyncMutex;
@@ -44,9 +44,10 @@ struct ActiveVaultMount {
     #[cfg(unix)]
     pid: u32,
     teardown_failed: bool,
+    exited: bool,
 }
 
-static VAULT_MOUNTS: LazyLock<AsyncMutex<HashMap<String, ActiveVaultMount>>> =
+static VAULT_MOUNTS: LazyLock<AsyncMutex<HashMap<String, Arc<AsyncMutex<ActiveVaultMount>>>>> =
     LazyLock::new(|| AsyncMutex::new(HashMap::new()));
 
 /// A live vault mount, surfaced to the GUI.
@@ -168,18 +169,31 @@ pub async fn start(
     }
 
     {
-        let mut active = VAULT_MOUNTS.lock().await;
-        if let Some(m) = active.get_mut(&key) {
-            if m.teardown_failed {
+        let existing = {
+            let active = VAULT_MOUNTS.lock().await;
+            active.get(&key).cloned()
+        };
+        if let Some(entry_arc) = existing {
+            let mut m = entry_arc.lock().await;
+            if m.exited {
+                // Concurrent stop finished while we waited; fall through to fresh start.
+            } else if m.teardown_failed {
                 if !matches!(m.child.try_wait(), Ok(Some(_))) {
                     return Err(
                         "Previous vault mount failed to stop and is still running".to_string()
                     );
                 }
-                let stale = active.remove(&key);
-                if let Some(stale) = stale {
-                    let _ = std::fs::remove_dir(&stale.mountpoint);
+                m.exited = true;
+                let stale_mp = m.mountpoint.clone();
+                drop(m);
+                let mut active = VAULT_MOUNTS.lock().await;
+                if active
+                    .get(&key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &entry_arc))
+                {
+                    active.remove(&key);
                 }
+                let _ = std::fs::remove_dir(&stale_mp);
             } else {
                 return Ok(VaultMountInfo {
                     key: key.clone(),
@@ -274,14 +288,15 @@ pub async fn start(
     };
     VAULT_MOUNTS.lock().await.insert(
         key,
-        ActiveVaultMount {
+        Arc::new(AsyncMutex::new(ActiveVaultMount {
             child,
             mountpoint,
             kind,
             display_name,
             pid,
             teardown_failed: false,
-        },
+            exited: false,
+        })),
     );
     Ok(info)
 }
@@ -312,13 +327,20 @@ where
     )
         -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>,
 {
-    let entry = {
-        let mut active = VAULT_MOUNTS.lock().await;
-        active.remove(key)
+    // Keep the entry in VAULT_MOUNTS while teardown runs so a concurrent stop
+    // serializes on the entry mutex instead of observing a missing key and
+    // returning Ok while the first teardown is still waiting.
+    let entry_arc = {
+        let active = VAULT_MOUNTS.lock().await;
+        active.get(key).cloned()
     };
-    let Some(mut entry) = entry else {
+    let Some(entry_arc) = entry_arc else {
         return Ok(());
     };
+    let mut entry = entry_arc.lock().await;
+    if entry.exited {
+        return Ok(());
+    }
     let exited = if entry.teardown_failed && matches!(entry.child.try_wait(), Ok(Some(_))) {
         true
     } else {
@@ -326,23 +348,34 @@ where
     };
     if !exited {
         entry.teardown_failed = true;
-        VAULT_MOUNTS.lock().await.insert(key.to_string(), entry);
         return Err(
             "Vault mount process did not exit in time; retry stop before remounting".to_string(),
         );
     }
-    let _ = std::fs::remove_dir(&entry.mountpoint);
+    entry.exited = true;
+    let mp = entry.mountpoint.clone();
+    drop(entry);
+    let mut active = VAULT_MOUNTS.lock().await;
+    if active
+        .get(key)
+        .is_some_and(|cur| Arc::ptr_eq(cur, &entry_arc))
+    {
+        active.remove(key);
+    }
+    let _ = std::fs::remove_dir(&mp);
     Ok(())
 }
 
 /// Stop every active vault mount (app quit).
 pub async fn stop_all() {
-    let drained: Vec<(String, ActiveVaultMount)> = {
+    let drained: Vec<(String, Arc<AsyncMutex<ActiveVaultMount>>)> = {
         let mut active = VAULT_MOUNTS.lock().await;
         active.drain().collect()
     };
-    for (_key, mut entry) in drained {
-        if terminate(&mut entry).await {
+    for (_key, entry_arc) in drained {
+        let mut entry = entry_arc.lock().await;
+        if !entry.exited && terminate(&mut entry).await {
+            entry.exited = true;
             let _ = std::fs::remove_dir(&entry.mountpoint);
         }
     }
@@ -377,12 +410,19 @@ async fn terminate(entry: &mut ActiveVaultMount) -> bool {
 
 /// Open the mountpoint for `key` in the OS file manager.
 pub async fn open_in_file_manager(key: &str) -> Result<(), String> {
-    let mp = {
+    let entry_arc = {
         let active = VAULT_MOUNTS.lock().await;
         active
             .get(key)
-            .map(|m| m.mountpoint.clone())
+            .cloned()
             .ok_or_else(|| "Vault is not mounted".to_string())?
+    };
+    let mp = {
+        let entry = entry_arc.lock().await;
+        if entry.exited {
+            return Err("Vault is not mounted".to_string());
+        }
+        entry.mountpoint.clone()
     };
     #[cfg(target_os = "linux")]
     let result = std::process::Command::new("xdg-open").arg(&mp).spawn();
@@ -457,14 +497,15 @@ mod tests {
 
         VAULT_MOUNTS.lock().await.insert(
             key.clone(),
-            ActiveVaultMount {
+            Arc::new(AsyncMutex::new(ActiveVaultMount {
                 child,
                 mountpoint: mp.clone(),
                 kind: "aerovault".to_string(),
                 display_name: "Test Vault".to_string(),
                 pid,
                 teardown_failed: false,
-            },
+                exited: false,
+            })),
         );
 
         // Simulate both bounded waits timing out while the child is still alive.
@@ -475,9 +516,12 @@ mod tests {
         );
         {
             let active = VAULT_MOUNTS.lock().await;
-            let kept = active
+            let kept_arc = active
                 .get(&key)
+                .cloned()
                 .expect("entry must remain tracked after timed-out teardown");
+            drop(active);
+            let kept = kept_arc.lock().await;
             assert!(kept.teardown_failed);
             assert!(mp.exists(), "mountpoint dir must not be removed on failure");
         }
@@ -504,5 +548,70 @@ mod tests {
             !VAULT_MOUNTS.lock().await.contains_key(&key),
             "entry should be removed once child exits"
         );
+    }
+
+    /// CodeRabbit #1685 (7ALiVO follow-up): a concurrent `stop` while a first
+    /// `stop` is awaiting termination must wait for the in-flight teardown
+    /// rather than observing a missing map entry and returning Ok early.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn concurrent_stop_waits_for_in_flight_teardown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp = dir.path().join("vault-concurrent-mp");
+        std::fs::create_dir_all(&mp).unwrap();
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id().unwrap_or(0);
+        let key = format!("vault-concurrent-test-{}-{}", std::process::id(), pid);
+
+        VAULT_MOUNTS.lock().await.insert(
+            key.clone(),
+            Arc::new(AsyncMutex::new(ActiveVaultMount {
+                child,
+                mountpoint: mp.clone(),
+                kind: "aerovault".to_string(),
+                display_name: "Concurrent Test Vault".to_string(),
+                pid,
+                teardown_failed: false,
+                exited: false,
+            })),
+        );
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started1 = started.clone();
+        let release1 = release.clone();
+        let key1 = key.clone();
+        let first = tokio::spawn(async move {
+            stop_with_terminator(&key1, move |entry| {
+                Box::pin(async move {
+                    started1.notify_one();
+                    release1.notified().await;
+                    terminate(entry).await
+                })
+            })
+            .await
+        });
+
+        // Wait until first stop is actively inside teardown.
+        started.notified().await;
+
+        let key2 = key.clone();
+        let mut second = tokio::spawn(async move { stop(&key2).await });
+
+        // Second stop must NOT return Ok while first stop is still waiting.
+        let early = tokio::time::timeout(std::time::Duration::from_millis(50), &mut second).await;
+        assert!(
+            early.is_err(),
+            "concurrent stop must wait while first teardown is still in flight"
+        );
+
+        release.notify_one();
+        assert!(first.await.unwrap().is_ok());
+        assert!(second.await.unwrap().is_ok());
+        assert!(!VAULT_MOUNTS.lock().await.contains_key(&key));
     }
 }

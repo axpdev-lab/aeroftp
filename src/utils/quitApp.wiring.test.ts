@@ -246,6 +246,41 @@ describe('quit guard behavioral regressions', () => {
     cloudQuit();
     expect(quitApp).not.toHaveBeenCalled();
     expect(setShowActivityLog).toHaveBeenCalledWith(true);
+
+    // Backend refusal (cloud_sync_in_progress, e.g. worker still running past stop timeout):
+    // surfaces Activity Log + important warning toast.
+    setShowActivityLog.mockClear();
+    const addToast = vi.fn();
+    const unmountToast = await mountToastListener({
+      showToastNotifications: false,
+      addToast,
+      addToastWithAction: vi.fn(),
+    });
+    try {
+      const backendBlockedQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef: { current: 0 },
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        setShowActivityLog,
+        quitApp: vi.fn(async () => {
+          throw new Error('cloud_sync_in_progress');
+        }),
+      });
+      backendBlockedQuit();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(setShowActivityLog).toHaveBeenCalledWith(true);
+      expect(addToast).toHaveBeenCalledWith(
+        'warning',
+        'transfer.crossProfile.transferInProgress',
+        undefined,
+        undefined,
+      );
+    } finally {
+      unmountToast();
+    }
   });
 
   it('7ALiVU: pending save_remote_file refuses quit and settling it allows quit (resolve and reject)', async () => {

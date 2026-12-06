@@ -3089,15 +3089,7 @@ const App: React.FC = () => {
   // menu bar is hidden by default, so its accelerator never fires. The
   // EXITING guard in exit_app makes a double fire harmless.
   const handleQuit = useLatestCallback(() => {
-    if (
-      hasActiveTransfers({
-        activeTransfer: activeTransferRef.current,
-        batchPending: batchOperationPendingRef.current,
-        inFlight: transfersInFlightRef.current,
-        queueActive: transferQueue.hasActiveTransfersNow(),
-        cloudSyncing,
-      })
-    ) {
+    const refuseQuit = () => {
       setShowActivityLog(true);
       window.dispatchEvent(
         new CustomEvent('aeroftp-toast', {
@@ -3108,9 +3100,26 @@ const App: React.FC = () => {
           },
         }),
       );
+    };
+    if (
+      hasActiveTransfers({
+        activeTransfer: activeTransferRef.current,
+        batchPending: batchOperationPendingRef.current,
+        inFlight: transfersInFlightRef.current,
+        queueActive: transferQueue.hasActiveTransfersNow(),
+        cloudSyncing,
+      })
+    ) {
+      refuseQuit();
       return;
     }
-    quitApp().catch((err) => console.error('quit_app failed', err));
+    quitApp().catch((err) => {
+      if (String(err).includes('cloud_sync_in_progress')) {
+        refuseQuit();
+        return;
+      }
+      console.error('quit_app failed', err);
+    });
   });
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
