@@ -117,6 +117,9 @@ export interface UniversalPreviewProps {
     onPrevious?: () => void;
     hasNext?: boolean;
     hasPrevious?: boolean;
+    /** Reports AeroImage unsaved-edit state so app-level guards (File > Quit)
+     *  can refuse to discard it. */
+    onDirtyChange?: (dirty: boolean) => void;
 }
 
 // Viewer component base props

@@ -103,3 +103,53 @@ describe('CryptomatorBrowser decrypt guard', () => {
         expect(onClose).toHaveBeenCalledTimes(1);
     });
 });
+
+describe('CryptomatorBrowser lock failure keeps retryable state (7AOzFz)', () => {
+    const lockButton = () => [...host.querySelectorAll('button')].find(b => b.textContent?.includes('cryptomator.lock'))!;
+
+    it('keeps vault entries and error on teardown failure, clears on retry success', async () => {
+        await unlockAndList();
+        expect(host.textContent).toContain('a.txt');
+
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'cryptomator_lock') throw new Error('Mount vault did not exit in time; retry unmount');
+            if (command === 'cryptomator_unlock') return { vaultId: 'v1', name: 'vault', format: 8 };
+            if (command === 'cryptomator_list') return entries;
+            return undefined;
+        });
+        await React.act(async () => lockButton().click());
+        await React.act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        // Teardown failed: the vault view stays, the error is shown.
+        expect(host.textContent).toContain('a.txt');
+        expect(host.textContent).toContain('did not exit in time');
+
+        // Retry succeeds: the UI clears back to the unlock form.
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'cryptomator_lock') return undefined;
+            if (command === 'cryptomator_unlock') return { vaultId: 'v1', name: 'vault', format: 8 };
+            if (command === 'cryptomator_list') return entries;
+            return undefined;
+        });
+        await React.act(async () => lockButton().click());
+        await React.act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        expect(host.textContent).not.toContain('a.txt');
+        expect(host.querySelector('input[type="password"]')).not.toBeNull();
+        // The previous attempt's error must be cleared by the retry, not
+        // linger under the unlock form (CodeRabbit on #1685).
+        expect(host.textContent).not.toContain('did not exit in time');
+    });
+
+    it('clears the UI when the backend no longer holds the vault', async () => {
+        await unlockAndList();
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'cryptomator_lock') throw new Error('Vault not found or already locked');
+            if (command === 'cryptomator_unlock') return { vaultId: 'v1', name: 'vault', format: 8 };
+            if (command === 'cryptomator_list') return entries;
+            return undefined;
+        });
+        await React.act(async () => lockButton().click());
+        await React.act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        expect(host.textContent).not.toContain('a.txt');
+        expect(host.querySelector('input[type="password"]')).not.toBeNull();
+    });
+});

@@ -4119,18 +4119,22 @@ fn refuse_a_stale_publication(
     let Some(earliest) = index.read_seq.or(earliest) else {
         return Ok(());
     };
+    // The stored-key exemption uses EXACT spellings: a surviving NFD twin of a
+    // retired NFC entry must not count as the retired entry, or a stale
+    // publication writes the retired baseline back (7AOzFo). The retirement
+    // rows themselves are stored NFC-normalized, so that query keeps the NFC
+    // form of the key.
     let stored_keys: std::collections::HashSet<String> = stored
-        .map(|stored| stored.files.keys().map(|key| nfc_path(key)).collect())
+        .map(|stored| stored.files.keys().cloned().collect())
         .unwrap_or_default();
     for key in index.files.keys() {
-        let key = nfc_path(key);
-        if completed.contains(&key) || stored_keys.contains(&key) {
+        if completed.contains(&nfc_path(key)) || stored_keys.contains(key) {
             continue;
         }
         let retired: Option<i64> = db
             .query_row(
                 "SELECT seq FROM intent_retired WHERE pair=?1 AND path=?2",
-                rusqlite::params![pair, key],
+                rusqlite::params![pair, nfc_path(key)],
                 |row| row.get(0),
             )
             .optional()
@@ -4465,7 +4469,7 @@ fn current_pair_converged(local: &FileInfo, remote: &FileInfo, options: &Compare
             .is_some_and(|(l, r)| l.timestamp() == r.timestamp())
 }
 
-fn nfc_path(path: &str) -> String {
+pub(crate) fn nfc_path(path: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     path.nfc().collect()
 }
@@ -15875,6 +15879,68 @@ mod sync_intent_tests {
         let stored = read_sync_index_file(&path).unwrap().unwrap();
         assert!(stored.files.contains_key("x"));
         assert!(!stored.files.contains_key("y"));
+    }
+
+    /// CodeRabbit #1685 (7AOzFo): the stored-key exemption in
+    /// `refuse_a_stale_publication` uses exact spellings, so a surviving NFD
+    /// twin does not vouch for a retired NFC entry, while a publication whose
+    /// exact NFC entry is still stored still succeeds.
+    #[test]
+    fn a_retired_nfc_entry_is_refused_by_exact_spelling_but_a_stored_twin_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
+        let mut conn = intent_connection_in(&dir.path().join("intents.db")).unwrap();
+        let entry = SyncIndexEntry {
+            size: 4,
+            modified: None,
+            is_dir: false,
+            uploaded_at: None,
+        };
+        let nfc = "caf\u{00e9}.txt".to_string();
+        let nfd = "cafe\u{0301}.txt".to_string();
+        let pair = index_filename("/local", "/remote");
+
+        // The stored index keeps both spellings as independent exact entries.
+        let mut both = SyncIndex::new("/local".into(), "/remote".into());
+        both.files.insert(nfc.clone(), entry.clone());
+        both.files.insert(nfd.clone(), entry.clone());
+        save_index_with_intents_in(&mut conn, &path, &both, &[]).unwrap();
+
+        // The stale publisher reads its snapshot through the indexed loader
+        // BEFORE the retirement, so `read_seq` is set and the retirement is
+        // later than its read point.
+        let stale = load_index_with_intents_in(&mut conn, &path, "/local", "/remote", || Ok(None))
+            .unwrap()
+            .unwrap();
+        assert!(stale.read_seq.is_some());
+
+        // KeepBoth retires only the NFC baseline: a publisher completes the
+        // NFC path, so `intent_retired` holds exactly the NFC spelling.
+        let kb_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfc)).unwrap();
+        let mut without_nfc = SyncIndex::new("/local".into(), "/remote".into());
+        without_nfc.files.insert(nfd.clone(), entry.clone());
+        save_index_with_intents_in(&mut conn, &path, &without_nfc, &kb_tokens).unwrap();
+
+        // The stale save carries only an UNRELATED path's token, so
+        // `completed` exempts neither spelling and the stored-key exemption
+        // (exact) is the only thing that can vouch for a key: the NFD twin no
+        // longer counts as the retired NFC entry, and the retirement query
+        // (NFC) still finds the retired row.
+        let unrelated = begin_intents_in(&mut conn, &pair, &["z".into()]).unwrap();
+        let refused = save_index_with_intents_in(&mut conn, &path, &stale, &unrelated);
+        assert!(
+            matches!(&refused, Err(message) if message.contains("compare again")),
+            "the retired NFC entry must be refused: {refused:?}"
+        );
+
+        // With the exact NFC entry still stored, the same publication shape
+        // succeeds: read through the loader, token for an unrelated path.
+        save_index_with_intents_in(&mut conn, &path, &both, &[]).unwrap();
+        let fresh = load_index_with_intents_in(&mut conn, &path, "/local", "/remote", || Ok(None))
+            .unwrap()
+            .unwrap();
+        let unrelated2 = begin_intents_in(&mut conn, &pair, &["z2".into()]).unwrap();
+        save_index_with_intents_in(&mut conn, &path, &fresh, &unrelated2).unwrap();
     }
 
     /// CodeRabbit on #1561: a save already accepted keeps its check. A

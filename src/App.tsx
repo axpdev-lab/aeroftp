@@ -28,6 +28,7 @@ import * as React from 'react';
 import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, type Dispatch, type SetStateAction } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { quitApp, isQuitShortcut, hasActiveTransfers } from './utils/quitApp';
 import { useTauriListener, guardedUnlisten } from './hooks/useTauriListener';
 import { useSelectionFolderSizes } from './hooks/useSelectionFolderSizes';
 import type { BackendSwapDetail } from './hooks/useOAuth2';
@@ -3078,6 +3079,80 @@ const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [cancelActiveConnect]);
 
+  // File > Quit and the Ctrl+Q shortcut share one guarded handler. Quitting
+  // while a transfer is in flight would end the process immediately
+  // (exit_app), and an interrupted upload that writes the final remote name
+  // can truncate the remote file, so the quit is refused and the activity log
+  // is surfaced with the existing "Transfer in progress" string (no new i18n
+  // keys). The keydown binds the shortcut on every platform except macOS
+  // (whose app-global menu delivers Cmd+Q natively); on Windows the native
+  // menu bar is hidden by default, so its accelerator never fires. The
+  // EXITING guard in exit_app makes a double fire harmless.
+  // True while the preview's AeroImage has unsaved edits (reported by
+  // UniversalPreview): File > Quit must not discard them silently.
+  const previewDirtyRef = useRef(false);
+  // True while an internal local drag copy/move runs (set by useDragAndDrop),
+  // so quit refuses to exit mid-copy (CodeRabbit on #1685).
+  const localTransferActiveRef = useRef(false);
+
+  const handleQuit = useLatestCallback(() => {
+    const refuseQuit = (title: string) => {
+      setShowActivityLog(true);
+      window.dispatchEvent(
+        new CustomEvent('aeroftp-toast', {
+          detail: {
+            type: 'warning',
+            title,
+            important: true,
+          },
+        }),
+      );
+    };
+    if (previewDirtyRef.current) {
+      // Unsaved image edits: keep them, like the preview's own dirty guard.
+      refuseQuit(t('modalGuard.dirtyTitle'));
+      return;
+    }
+    if (
+      hasActiveTransfers({
+        activeTransfer: activeTransferRef.current,
+        batchPending: batchOperationPendingRef.current,
+        inFlight: transfersInFlightRef.current,
+        queueActive: transferQueue.hasActiveTransfersNow(),
+        cloudSyncing,
+        syncRunning: Boolean(syncRunnerPendingRef.current),
+        localDragActive: localTransferActiveRef.current,
+      })
+    ) {
+      refuseQuit(t('transfer.crossProfile.transferInProgress'));
+      return;
+    }
+    quitApp().catch((err) => {
+      if (String(err).includes('cloud_sync_in_progress')) {
+        // The backend waited on the draining worker before refusing: an
+        // image edit may have landed meanwhile, so recheck dirtiness before
+        // reporting the generic in-progress refusal (CodeRabbit on #1685).
+        if (previewDirtyRef.current) {
+          refuseQuit(t('modalGuard.dirtyTitle'));
+          return;
+        }
+        refuseQuit(t('transfer.crossProfile.transferInProgress'));
+        return;
+      }
+      console.error('quit_app failed', err);
+    });
+  });
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isQuitShortcut(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      handleQuit();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [handleQuit]);
+
   // Issue #215: cross-component toast bus. Any component can dispatch a
   // `CustomEvent('aeroftp-toast', { detail: {...} })` to surface a toast
   // without plumbing the useToast handle through props. Used by
@@ -3145,6 +3220,10 @@ const App: React.FC = () => {
     previewNext, previewPrevious, hasPreviewNext, hasPreviewPrevious,
     viewMode, setViewMode,
   } = preview;
+  // Clear the unsaved-image-edit flag when the preview closes.
+  useEffect(() => {
+    if (!universalPreviewOpen) previewDirtyRef.current = false;
+  }, [universalPreviewOpen]);
   const [devToolsMaximized, setDevToolsMaximized] = useState(false);
   const toggleDualLocalPanel = useCallback(() => {
     setShowDualLocalPanel(prev => {
@@ -6560,6 +6639,14 @@ const App: React.FC = () => {
       if (!dest || !event.payload.paths.length) return;
       let copied = 0;
       const failures: string[] = [];
+      // Each OS-drop copy counts as an in-flight transfer while it runs, so
+      // File > Quit refuses while the import is mid-copy instead of exiting
+      // mid-write.
+      const copyDropped = withTransferGeneration(async (from: string, to: string) => {
+        // Safe-fail rather than silently overwriting a same-named file already
+        // in the drop target (irreversible, no trash). (audit C-F01)
+        await invoke('copy_local_file', { from, to, overwrite: false });
+      });
       // A Stop raised during this import starts no further copy (K4).
       const stops = stopCountRef.current;
       for (const src of event.payload.paths) {
@@ -6568,9 +6655,7 @@ const App: React.FC = () => {
         const to = localDropTarget(src, dest);
         if (!to) continue;
         try {
-          // Safe-fail rather than silently overwriting a same-named file already
-          // in the drop target (irreversible, no trash). (audit C-F01)
-          await invoke('copy_local_file', { from: src, to, overwrite: false });
+          await copyDropped(src, to);
           copied++;
         } catch {
           failures.push(base);
@@ -7779,6 +7864,7 @@ const App: React.FC = () => {
     remoteActionGuard: () => remoteActionGuard(),
     stopCount: stopCountRef,
     captureRemoteTarget: (check) => captureGuiTarget(check),
+    localTransferActiveRef,
   });
 
   // --- Connection step logging helpers ---
@@ -12658,7 +12744,7 @@ const App: React.FC = () => {
 
   /** The editor's save: a local file to its path, a remote one to its own
    *  server only (see `PreviewFile.target`). */
-  const saveDevToolsFile = useLatestCallback(async (content: string, file: PreviewFile) => {
+  const saveDevToolsFile = useLatestCallback(withTransferGeneration(async (content: string, file: PreviewFile) => {
     // A remote file is its server's: saved after a switch to another
     // tab, the content went to the file at the same path there.
     // A refused or failed save rejects, so the editor keeps the buffer
@@ -12706,7 +12792,7 @@ const App: React.FC = () => {
     } catch {
       // The panel shows its own error; the file was saved.
     }
-  });
+  }));
 
   // `requireOverlay` is the caller's: before the connect no session can place
   // a scope under the login folder, so a default read here left it unplaced.
@@ -13221,7 +13307,7 @@ const App: React.FC = () => {
    * the opposite local panel's current directory. Wired to F5 / F6 and to the
    * "Copy to other panel" / "Move to other panel" context menu items.
    */
-  const transferLocalSelectionAcrossPanels = useCallback(async (mode: 'copy' | 'move', sourceOverride?: 'local' | 'local2', staged?: StagedLocalTransfer) => {
+  const transferLocalSelectionAcrossPanels = useCallback(withTransferGeneration(async (mode: 'copy' | 'move', sourceOverride?: 'local' | 'local2', staged?: StagedLocalTransfer) => {
     // sourceOverride lets the right-click context menu pin which panel
     // owns the selection at the moment the menu was opened, instead of
     // racing with React state updates: showLocalContextMenu does
@@ -13356,7 +13442,7 @@ const App: React.FC = () => {
     } else if (skipped > 0) {
       notify.info(t('overwrite.title') || 'File Already Exists', `${skipped} skipped`);
     }
-  }, [activeLocalPanelId, selectedLocalFiles, selectedLocalFiles2, localFiles, localFiles2, sortedLocalFiles, sortedLocalFiles2, currentLocalPath, currentLocalPath2, loadLocalFiles, loadLocalFiles2, notify, t]);
+  }), [activeLocalPanelId, selectedLocalFiles, selectedLocalFiles2, localFiles, localFiles2, sortedLocalFiles, sortedLocalFiles2, currentLocalPath, currentLocalPath2, loadLocalFiles, loadLocalFiles2, notify, t]);
   // Keep the F5/F6 forward ref pointing at the latest closure so the keyboard
   // shortcut handler always invokes the up-to-date implementation.
   React.useEffect(() => {
@@ -13526,32 +13612,37 @@ const App: React.FC = () => {
         && (plan.mode === 'sync' || plan.mode === 'backup' || plan.mode === 'mirror' || plan.mode === 'bisync')
       ) {
         try {
-          const report = await invoke<{
-            status: string;
-            uploaded: number;
-            skipped: number;
-            errors: number;
-            elapsed_ms: number;
-            total_payload_bytes: number;
-            bytes_on_wire: number;
-            savings_ratio: number;
-            error_messages: string[];
-          }>('local_sync_run', {
-            request: {
-              source: plan.source.path,
-              destination: plan.destination.path,
-              exclude: [],
-              no_delta: plan.engine !== 'local-delta',
-              dry_run: false,
-              // CO-1: forward the Plan tab knobs when present so the
-              // Rust planner can apply post-copy verification (and,
-              // in a future slice, parallelism). When absent
-              // (Plan-tab-less invocations) the backend defaults
-              // remain unchanged via #[serde(default)].
-              speed_mode: pendingUnifiedTransferPlan.runtime?.speedMode,
-              verify_policy: pendingUnifiedTransferPlan.runtime?.verifyPolicy,
-            },
-          });
+          // Tracked like the remote sync runners below: while this command is
+          // pending the quit guard refuses, so File > Quit cannot stop a
+          // multi-file panel-to-panel sync halfway.
+          const report = await runTrackedSync(syncRunnerPendingRef, () =>
+            invoke<{
+              status: string;
+              uploaded: number;
+              skipped: number;
+              errors: number;
+              elapsed_ms: number;
+              total_payload_bytes: number;
+              bytes_on_wire: number;
+              savings_ratio: number;
+              error_messages: string[];
+            }>('local_sync_run', {
+              request: {
+                source: plan.source.path,
+                destination: plan.destination.path,
+                exclude: [],
+                no_delta: plan.engine !== 'local-delta',
+                dry_run: false,
+                // CO-1: forward the Plan tab knobs when present so the
+                // Rust planner can apply post-copy verification (and,
+                // in a future slice, parallelism). When absent
+                // (Plan-tab-less invocations) the backend defaults
+                // remain unchanged via #[serde(default)].
+                speed_mode: pendingUnifiedTransferPlan.runtime?.speedMode,
+                verify_policy: pendingUnifiedTransferPlan.runtime?.verifyPolicy,
+              },
+            }),
+          );
           setPendingUnifiedTransferPlan(null);
           if (report.errors > 0) {
             notify.warning(
@@ -15043,7 +15134,14 @@ const App: React.FC = () => {
         // Copy files within same panel
         if (!targetIsRemote) {
           // Local copy: a Stop raised during this paste starts no further
-          // copy (the one in flight runs to its end) (K4).
+          // copy (the one in flight runs to its end) (K4). Each clipboard
+          // copy counts as an in-flight transfer while it runs, so File >
+          // Quit refuses mid-copy instead of exiting mid-write.
+          const copyPasted = withTransferGeneration(async (from: string, to: string, overwrite?: boolean) => {
+            // Safe-fail instead of silently overwriting an existing file in
+            // the target directory. (audit C-F01)
+            await invoke('copy_local_file', { from, to, ...(overwrite === undefined ? {} : { overwrite }) });
+          });
           for (const file of files) {
             if (pasteStopped()) break;
             const sep = targetDir.includes('\\') ? '\\' : '/';
@@ -15055,15 +15153,13 @@ const App: React.FC = () => {
               const copyName = `${baseName} (copy)${ext}`;
               const copyDest = `${targetDir}${targetDir.endsWith(sep) ? '' : sep}${copyName}`;
               try {
-                await invoke('copy_local_file', { from: file.path, to: copyDest });
+                await copyPasted(file.path, copyDest);
               } catch (e) {
                 notify.error(t('toast.copyFailed'), `${file.name}: ${String(e)}`);
               }
             } else {
               try {
-                // Safe-fail instead of silently overwriting an existing file in
-                // the target directory. (audit C-F01)
-                await invoke('copy_local_file', { from: file.path, to: destPath, overwrite: false });
+                await copyPasted(file.path, destPath, false);
               } catch (e) {
                 notify.error(t('toast.copyFailed'), `${file.name}: ${String(e)}`);
               }
@@ -20231,7 +20327,7 @@ const App: React.FC = () => {
           onToggleActivityLog={() => setShowActivityLog(v => !v)}
           onToggleDebugPanel={() => setShowDebugPanel(v => !v)}
           onShowAeroSync={openAeroSync}
-          onQuit={async () => { try { await getCurrentWindow().close(); } catch { /* noop */ } }}
+          onQuit={handleQuit}
           onCheckForUpdates={() => checkForUpdate(true)}
           hasActivity={hasActivity || hasQueueActivity}
           cardLayout={cardLayout}
@@ -21259,6 +21355,7 @@ const App: React.FC = () => {
           onPrevious={previewPrevious}
           hasNext={hasPreviewNext}
           hasPrevious={hasPreviewPrevious}
+          onDirtyChange={(dirty) => { previewDirtyRef.current = dirty; }}
           onEdit={universalPreviewFile ? () => {
             const pf = universalPreviewFile;
             closeUniversalPreview();

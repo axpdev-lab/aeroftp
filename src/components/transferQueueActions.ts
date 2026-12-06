@@ -138,6 +138,7 @@ export function retryAllFailed(items: TransferItem[]): { next: TransferItem[]; i
             return {
                 ...item,
                 status: 'pending' as TransferStatus,
+                restored: false,
                 error: undefined,
                 progress: undefined,
                 startTime: Date.now(),
@@ -331,6 +332,15 @@ export function statusCounts(items: TransferItem[]): StatusCounts {
 }
 
 // ---- TQ-7c: startup resume-queue prompt helpers ----
+
+/** Whether a queue row represents work that can be interrupted by quitting
+ *  (actively transferring, or queued by the user; excludes staged entries and
+ *  idle journal-restored entries that have not been retried or resumed). */
+export function isInterruptibleTransfer(
+    item: Pick<TransferItem, 'status' | 'restored'>,
+): boolean {
+    return item.status === 'transferring' || (item.status === 'pending' && !item.restored);
+}
 
 /** Pending items restored from the journal after restart (banner target). */
 export function listRestoredPendingIds(items: ReadonlyArray<TransferItem>): string[] {

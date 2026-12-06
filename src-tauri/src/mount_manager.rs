@@ -108,6 +108,19 @@ struct ActiveMount {
 static ACTIVE: LazyLock<AsyncMutex<HashMap<String, ActiveMount>>> =
     LazyLock::new(|| AsyncMutex::new(HashMap::new()));
 
+/// Ids with a stop in progress. A pending stop keeps ownership of its id:
+/// `start_mount` refuses the id until the stop completes, and the timeout
+/// reinsert must not replace an entry another start created (7AOzGE).
+/// Lock order everywhere: ACTIVE first, then STOPPING.
+static STOPPING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Test hook: the next `stop_mount_outcome` returns this forced outcome, so a
+/// teardown failure can be exercised without a child that survives SIGKILL.
+#[cfg(test)]
+static TEST_STOP_OUTCOME: LazyLock<std::sync::Mutex<Option<StopOutcome>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
+
 /// Serializes the load-mutate-save of the mount registry: the Tauri mount
 /// commands reach the `*_at` mutators concurrently and, without this, two
 /// upserts can each load the same registry and lose one update.
@@ -538,10 +551,42 @@ fn upsert_config_at(
     Ok(config)
 }
 
-/// Delete a mount config (does not affect running mounts).
-pub fn delete_config(id: &str) -> Result<(), String> {
+/// Outcome of a stop attempt, classified structurally: never by searching the
+/// error text, because a timeout error quotes the mount id and an id may
+/// itself contain "is not running".
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StopOutcome {
+    Stopped,
+    NotRunning,
+    /// Another stop owns the id (it sits in `STOPPING` while its entry is out
+    /// of `ACTIVE`): the mount is still being torn down, not gone.
+    AlreadyStopping,
+    Failed(String),
+}
+
+/// Stop the mount, then delete its saved configuration. A not-running stop
+/// result still allows deletion; any other error (including a pending stop
+/// owned by another caller) is a failed teardown of a still-running child,
+/// and the configuration is kept so the mount stays listed and retryable
+/// (7AOzGG).
+pub async fn stop_and_delete_config(id: &str) -> Result<(), String> {
     let store = CredentialStore::from_cache();
-    delete_config_at(id, &sidecar_path(), store.as_ref())
+    stop_and_delete_config_at(id, &sidecar_path(), store.as_ref()).await
+}
+
+async fn stop_and_delete_config_at(
+    id: &str,
+    sidecar: &Path,
+    store: Option<&CredentialStore>,
+) -> Result<(), String> {
+    match stop_mount_outcome(id).await {
+        StopOutcome::Stopped | StopOutcome::NotRunning => {}
+        StopOutcome::AlreadyStopping => {
+            return Err(format!("Mount '{}' is already stopping", id));
+        }
+        StopOutcome::Failed(e) => return Err(e),
+    }
+    delete_config_at(id, sidecar, store)
 }
 
 fn delete_config_at(
@@ -621,6 +666,17 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
         if active.contains_key(id) {
             return Err(format!("Mount '{}' is already running", cfg.name));
         }
+        // A stop in progress still owns the id: refuse until it completes.
+        if STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(id)
+        {
+            return Err(format!(
+                "Mount '{}' is stopping; retry once it finishes",
+                cfg.name
+            ));
+        }
     }
 
     // On Linux, ensure the mountpoint exists and is empty.
@@ -688,11 +744,44 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
 
 /// Stop an active mount via SIGTERM (CLI handles graceful FUSE unmount).
 pub async fn stop_mount(id: &str) -> Result<(), String> {
-    let mut active = ACTIVE.lock().await;
-    let mut entry = active
-        .remove(id)
-        .ok_or_else(|| format!("Mount '{}' is not running", id))?;
-    drop(active);
+    match stop_mount_outcome(id).await {
+        StopOutcome::Stopped => Ok(()),
+        StopOutcome::NotRunning => Err(format!("Mount '{}' is not running", id)),
+        StopOutcome::AlreadyStopping => Err(format!("Mount '{}' is already stopping", id)),
+        StopOutcome::Failed(e) => Err(e),
+    }
+}
+
+/// [`stop_mount`] with a structured outcome, so callers never classify a stop
+/// by searching the error text (a timeout error quotes the id).
+async fn stop_mount_outcome(id: &str) -> StopOutcome {
+    #[cfg(test)]
+    if let Some(forced) = TEST_STOP_OUTCOME
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+    {
+        return forced;
+    }
+    let mut entry = {
+        let mut active = ACTIVE.lock().await;
+        let Some(entry) = active.remove(id) else {
+            // A pending stop owns the id: its entry is out of ACTIVE but the
+            // id is in STOPPING, so the mount is stopping, not gone.
+            let stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+            if stopping.contains(id) {
+                return StopOutcome::AlreadyStopping;
+            }
+            return StopOutcome::NotRunning;
+        };
+        let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+        if !stopping.insert(id.to_string()) {
+            // Another stop owns the id: put the entry back and bail.
+            active.insert(id.to_string(), entry);
+            return StopOutcome::AlreadyStopping;
+        }
+        entry
+    };
 
     #[cfg(unix)]
     unsafe {
@@ -712,12 +801,41 @@ pub async fn stop_mount(id: &str) -> Result<(), String> {
 
     // Wait up to 5s for graceful exit.
     let waited = tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await;
-    if waited.is_err() {
+    let exited = if matches!(waited, Ok(Ok(_))) {
+        true
+    } else {
         let _ = entry.child.start_kill();
-        let _ = entry.child.wait().await;
+        // Bound the post-kill wait too: exit_app runs this cleanup inside
+        // block_on on the main thread, and an unreaped child would hang the
+        // quit forever with the window unresponsive.
+        matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await,
+            Ok(Ok(_))
+        )
+    };
+    if !exited {
+        let mut active = ACTIVE.lock().await;
+        // Never replace an entry another start created: while STOPPING holds
+        // the id no start can, but check anyway (7AOzGE).
+        if !active.contains_key(id) {
+            active.insert(id.to_string(), entry);
+        }
+        drop(active);
+        STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        return StopOutcome::Failed(format!(
+            "Mount '{}' did not exit in time; retry unmount",
+            id
+        ));
     }
+    STOPPING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(id);
 
-    Ok(())
+    StopOutcome::Stopped
 }
 
 /// Snapshot of every known config + its current runtime state.
@@ -1116,6 +1234,194 @@ mod tests {
         let s = suggest_mountpoint("My Server / Test");
         // Should not crash; should produce something parseable.
         assert!(!s.is_empty());
+    }
+
+    /// exit_app runs stop_mount inside block_on on the main thread: a child
+    /// that survives SIGKILL must not hang the quit. Every start_kill in
+    /// stop_mount is followed by a bounded wait.
+    #[test]
+    fn stop_mount_bounds_every_post_kill_wait() {
+        let src = include_str!("mount_manager.rs");
+        let start = src
+            .find("async fn stop_mount_outcome")
+            .expect("stop_mount_outcome");
+        let end = src[start..]
+            .find("\n}\n")
+            .map(|i| start + i)
+            .expect("stop_mount_outcome body");
+        let body = &src[start..end];
+        assert!(
+            !body.contains("let _ = entry.child.wait().await;"),
+            "unbounded wait after start_kill in stop_mount_outcome"
+        );
+        let kills = body.matches("start_kill()").count();
+        let bounded = body
+            .matches("tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait())")
+            .count();
+        assert!(kills >= 1, "stop_mount should still kill on timeout");
+        assert_eq!(
+            kills, bounded,
+            "every start_kill must be followed by a bounded wait"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AOzGE): a pending stop keeps ownership of its id.
+    /// A second stop for the same id is refused and the entry stays in ACTIVE;
+    /// a clean stop clears both ACTIVE and STOPPING.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_ownership_blocks_concurrent_stop_and_clears_on_success() {
+        let id = "t-stop-ownership";
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap_or(0);
+        {
+            let mut active = ACTIVE.lock().await;
+            active.insert(
+                id.to_string(),
+                ActiveMount {
+                    child,
+                    pid,
+                    started_at: String::new(),
+                },
+            );
+        }
+        // Simulate another stop in progress for the same id.
+        STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string());
+
+        let err = stop_mount(id)
+            .await
+            .expect_err("concurrent stop must be refused");
+        assert!(err.contains("already stopping"), "{err}");
+        assert!(
+            ACTIVE.lock().await.contains_key(id),
+            "the entry must stay tracked while a stop owns the id"
+        );
+
+        // The owning stop finishes: the id leaves STOPPING and a clean stop
+        // clears ACTIVE too.
+        STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        stop_mount(id).await.expect("clean stop");
+        assert!(!ACTIVE.lock().await.contains_key(id));
+        assert!(!STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(id));
+    }
+
+    /// CodeRabbit #1685 (7AOzGG): deleting a mount that is not running removes
+    /// its saved configuration; the command path is `stop_and_delete_config`.
+    /// The mountpoint comes from `test_mount`, so the test also runs on
+    /// Windows, where `validate_mountpoint` requires a drive letter.
+    #[tokio::test]
+    async fn stop_and_delete_removes_config_when_mount_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("mounts.json");
+        let cfg = test_mount("t-del", dir.path());
+        upsert_config_at(cfg, &sidecar, None).unwrap();
+        assert!(load_registry_strict_at(&sidecar, None)
+            .unwrap()
+            .mounts
+            .iter()
+            .any(|m| m.id == "t-del"));
+        stop_and_delete_config_at("t-del", &sidecar, None)
+            .await
+            .expect("not-running stop must allow deletion");
+        assert!(
+            !load_registry_strict_at(&sidecar, None)
+                .unwrap()
+                .mounts
+                .iter()
+                .any(|m| m.id == "t-del"),
+            "config must be gone after delete of a stopped mount"
+        );
+    }
+
+    /// CodeRabbit on #1685: a teardown failure whose error text contains the
+    /// id (even an id that itself contains "is not running") is classified
+    /// structurally, never by substring, so `stop_and_delete_config` keeps the
+    /// configuration and stays retryable.
+    #[tokio::test]
+    async fn failed_teardown_keeps_config_even_when_error_text_contains_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("mounts.json");
+        // An id that would fool a substring match on "is not running".
+        let id = "backup is not running";
+        let cfg = test_mount(id, dir.path());
+        upsert_config_at(cfg, &sidecar, None).unwrap();
+
+        *TEST_STOP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()) = Some(StopOutcome::Failed(
+            format!("Mount '{id}' did not exit in time; retry unmount"),
+        ));
+        let err = stop_and_delete_config_at(id, &sidecar, None)
+            .await
+            .expect_err("a failed teardown must not delete the config");
+        assert!(err.contains("did not exit in time"), "{err}");
+        assert!(
+            load_registry_strict_at(&sidecar, None)
+                .unwrap()
+                .mounts
+                .iter()
+                .any(|m| m.id == id),
+            "config must survive a failed teardown"
+        );
+
+        // Retryable: once the mount is really not running, deletion succeeds.
+        stop_and_delete_config_at(id, &sidecar, None)
+            .await
+            .expect("retry after the child is gone must delete the config");
+        assert!(
+            !load_registry_strict_at(&sidecar, None)
+                .unwrap()
+                .mounts
+                .iter()
+                .any(|m| m.id == id),
+            "config must be gone after a successful retry"
+        );
+    }
+
+    /// CodeRabbit on #1685: while a stop owns the id (STOPPING, entry out of
+    /// ACTIVE), a concurrent `stop_and_delete_config` must not read that as
+    /// "not running" and delete the configuration the still-running stop needs.
+    #[tokio::test]
+    async fn stop_and_delete_during_pending_stop_keeps_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("mounts.json");
+        let id = "t-pending-stop";
+        let cfg = test_mount(id, dir.path());
+        upsert_config_at(cfg, &sidecar, None).unwrap();
+
+        // Simulate the first stop mid-wait: id in STOPPING, not in ACTIVE.
+        STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string());
+
+        let err = stop_and_delete_config_at(id, &sidecar, None)
+            .await
+            .expect_err("a pending stop must not read as not-running");
+        assert!(err.contains("already stopping"), "{err}");
+        assert!(
+            load_registry_strict_at(&sidecar, None)
+                .unwrap()
+                .mounts
+                .iter()
+                .any(|m| m.id == id),
+            "config must survive a concurrent delete during a pending stop"
+        );
+
+        STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
     }
 
     #[test]
