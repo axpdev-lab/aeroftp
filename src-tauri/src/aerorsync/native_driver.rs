@@ -13392,6 +13392,7 @@ mod tests {
     #[tokio::test]
     async fn driver_download_streaming_refuses_less_than_the_announced_size() {
         use crate::aerorsync::engine_adapter::MemoryBaseline;
+        use crate::aerorsync::fallback_policy::{classify_fallback, FallbackVerdict};
 
         let literal = b"SHORT";
         let announced = (8 + literal.len() + 3) as i64;
