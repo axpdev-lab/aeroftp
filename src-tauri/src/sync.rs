@@ -4465,7 +4465,7 @@ fn current_pair_converged(local: &FileInfo, remote: &FileInfo, options: &Compare
             .is_some_and(|(l, r)| l.timestamp() == r.timestamp())
 }
 
-fn nfc_path(path: &str) -> String {
+pub(crate) fn nfc_path(path: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     path.nfc().collect()
 }

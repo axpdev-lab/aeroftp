@@ -17268,10 +17268,13 @@ fn set_close_to_tray(enabled: bool) {
 /// command: dispatch it onto the main thread, like the menu handler does.
 #[tauri::command]
 async fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
-    prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2)).await?;
+    let sync_guard = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2)).await?;
     let handle = app.clone();
-    app.run_on_main_thread(move || exit_app(&handle))
-        .map_err(|e| e.to_string())
+    app.run_on_main_thread(move || {
+        let _sync_guard = sync_guard;
+        exit_app(&handle);
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Timestamp when splash screen was created: used to enforce minimum display time.
@@ -23192,6 +23195,7 @@ static SYNC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 /// RAII guard ensuring SYNC_IN_PROGRESS is always reset to false when the
 /// owning scope ends (success, error return, or panic unwind). Acquire via
 /// `acquire()` which returns None (and does nothing) if already held.
+#[derive(Debug)]
 pub(crate) struct CloudSyncGuard(());
 
 impl CloudSyncGuard {
@@ -24128,25 +24132,31 @@ async fn ensure_no_unfinished_background_sync_worker() -> Result<(), String> {
 /// Quiesce an idle AeroCloud background sync worker before quitting, while
 /// refusing to terminate an active transfer or a draining worker that outlived
 /// its stop timeout.
-async fn prepare_quit_for_cloud_sync(timeout: std::time::Duration) -> Result<(), String> {
-    if SYNC_IN_PROGRESS.load(Ordering::SeqCst) {
-        return Err("cloud_sync_in_progress".to_string());
-    }
+/// Acquires `CloudSyncGuard` FIRST so a running sync cycle immediately refuses
+/// quit without clearing `BACKGROUND_SYNC_RUNNING`, and no new cycle can start
+/// while an idle worker is being quiesced or while `exit_app` runs.
+async fn prepare_quit_for_cloud_sync(
+    timeout: std::time::Duration,
+) -> Result<CloudSyncGuard, String> {
+    let sync_guard =
+        CloudSyncGuard::acquire().ok_or_else(|| "cloud_sync_in_progress".to_string())?;
     let has_worker = {
         let guard = BACKGROUND_SYNC_HANDLE.lock().await;
         matches!(guard.as_ref(), Some(handle) if !handle.is_finished())
     };
-    if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) || has_worker {
+    let was_running = BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst);
+    if was_running || has_worker {
         BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
         cancel_background_sync_waits();
         if !await_background_sync_stop(timeout).await {
+            if was_running {
+                reset_background_sync_cancel_token();
+                BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            }
             return Err("cloud_sync_in_progress".to_string());
         }
     }
-    if SYNC_IN_PROGRESS.load(Ordering::SeqCst) {
-        return Err("cloud_sync_in_progress".to_string());
-    }
-    Ok(())
+    Ok(sync_guard)
 }
 
 /// Wait up to `timeout` for the background sync worker handle to finish.
@@ -24369,6 +24379,31 @@ mod background_sync_quit_guard_tests {
             "worker must finish cleanly without being aborted"
         );
         assert!(ensure_no_unfinished_background_sync_worker().await.is_ok());
+    }
+
+    /// Greptile #1685 (7AOb2t): a Quit refused during an active sync cycle
+    /// must NOT clear `BACKGROUND_SYNC_RUNNING` or cancel the background
+    /// worker's token, so syncing continues normally after the cycle ends.
+    #[tokio::test]
+    async fn refused_quit_during_active_sync_keeps_background_sync_running() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let active_guard = CloudSyncGuard::acquire().expect("acquire active sync guard");
+
+        let res = prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30)).await;
+        assert!(res.is_err(), "active sync must refuse quit");
+        assert!(
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "refused quit must leave BACKGROUND_SYNC_RUNNING true"
+        );
+        assert!(
+            !stop_token.is_cancelled(),
+            "refused quit must not cancel the background sync worker token"
+        );
+
+        drop(active_guard);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
     }
 }
 

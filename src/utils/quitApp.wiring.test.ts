@@ -480,7 +480,7 @@ describe('quit guard behavioral regressions', () => {
   it('7AOOvA: pending local-to-local copy refuses quit and settling it allows quit', async () => {
     const genStart = APP.indexOf('  const withTransferGeneration =');
     const genEnd = APP.indexOf('\n  // Staged Start (the effect below)', genStart);
-    const localStart = APP.indexOf('  const transferLocalSelectionAcrossPanels = useLatestCallback(');
+    const localStart = APP.indexOf('  const transferLocalSelectionAcrossPanels = useCallback(');
     const localEnd = APP.indexOf('\n  // Keep the F5/F6 forward ref', localStart);
     expect(localStart).toBeGreaterThan(-1);
     expect(localEnd).toBeGreaterThan(localStart);
@@ -500,6 +500,7 @@ describe('quit guard behavioral regressions', () => {
       return Promise.resolve([]);
     });
     const ctx = {
+      useCallback: (fn: unknown) => fn,
       useLatestCallback: (fn: unknown) => fn,
       batchGenerationRef,
       transfersInFlightRef,

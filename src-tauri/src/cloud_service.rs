@@ -801,6 +801,22 @@ impl CloudService {
         self.load_index_checked(config).ok().flatten()
     }
 
+    /// Normalize and deduplicate paths under `sync::nfc_path` before calling
+    /// `begin_sync_intents`, so composed (NFC) and decomposed (NFD) Unicode
+    /// spellings of the same filename never mint two competing tokens that
+    /// overwrite each other (Greptile 7AOb2u).
+    fn dedup_intent_paths(paths: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for path in paths {
+            let norm = crate::sync::nfc_path(&path);
+            if seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        }
+        out
+    }
+
     /// Record keys whose baseline must stay dropped if error writeback runs
     /// later in this cycle (KeepBoth failed to land and the original local
     /// path was not restored). Drops only the spellings accepted for `row`,
@@ -856,11 +872,9 @@ impl CloudService {
             if self.fail_keepboth_index_save {
                 return Err("injected KeepBoth index save failure".to_string());
             }
-            let tokens = crate::sync::begin_sync_intents(
-                &index.local_path,
-                &index.remote_path,
-                &removed_paths,
-            )?;
+            let deduped = Self::dedup_intent_paths(removed_paths);
+            let tokens =
+                crate::sync::begin_sync_intents(&index.local_path, &index.remote_path, &deduped)?;
             crate::sync::save_sync_index_with_intents(&index, &tokens)?;
         }
         Ok(())
@@ -1622,11 +1636,12 @@ impl CloudService {
             read_seq: plan.index.as_ref().and_then(|index| index.read_seq),
         };
         let keepboth_tokens = {
-            let kb: Vec<String> = self
-                .keepboth_landed
-                .lock()
-                .map(|rows| rows.iter().cloned().collect())
-                .unwrap_or_default();
+            let kb = Self::dedup_intent_paths(
+                self.keepboth_landed
+                    .lock()
+                    .map(|rows| rows.iter().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            );
             if kb.is_empty() {
                 Vec::new()
             } else {
@@ -1818,15 +1833,12 @@ impl CloudService {
             }
         }
         idx.profile_id = profile_id.map(str::to_string);
-        let tokens = if keepboth_publish_paths.is_empty() {
+        let deduped_publish = Self::dedup_intent_paths(keepboth_publish_paths);
+        let tokens = if deduped_publish.is_empty() {
             Vec::new()
         } else {
-            crate::sync::begin_sync_intents(
-                &idx.local_path,
-                &idx.remote_path,
-                &keepboth_publish_paths,
-            )
-            .unwrap_or_default()
+            crate::sync::begin_sync_intents(&idx.local_path, &idx.remote_path, &deduped_publish)
+                .unwrap_or_default()
         };
         if let Err(e) = crate::sync::save_sync_index_with_intents(&idx, &tokens) {
             tracing::warn!("Failed to save AeroCloud sync index: {}", e);
@@ -6802,6 +6814,40 @@ mod baseline_tests {
                 1,
                 "no conflict copy may be created on save error"
             );
+        });
+    }
+
+    /// Greptile #1685 (7AOb2u): NFC and NFD spellings of the same filename must
+    /// deduplicate to a single intent token before `begin_sync_intents`, so
+    /// restoring a KeepBoth file with composed/decomposed spellings saves its
+    /// baseline cleanly without rejecting a superseded duplicate token.
+    #[test]
+    fn keepboth_intent_paths_deduplicate_nfc_and_nfd_spellings() {
+        with_isolated_index(async {
+            let root = tempfile::tempdir().unwrap();
+            let local_str = root.path().to_string_lossy().into_owned();
+            let nfc = "caf\u{00e9}.txt".to_string();
+            let nfd = "cafe\u{0301}.txt".to_string();
+            let deduped = CloudService::dedup_intent_paths(vec![nfc.clone(), nfd.clone()]);
+            assert_eq!(
+                deduped.len(),
+                1,
+                "NFC and NFD must collapse to one intent path"
+            );
+            let mut idx = SyncIndex::new(local_str.clone(), "/remote".to_string());
+            idx.files.insert(
+                nfc,
+                SyncIndexEntry {
+                    size: 10,
+                    modified: Some(Utc::now()),
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+            let tokens = crate::sync::begin_sync_intents(&local_str, "/remote", &deduped).unwrap();
+            assert_eq!(tokens.len(), 1);
+            crate::sync::save_sync_index_with_intents(&idx, &tokens)
+                .expect("deduplicated NFC/NFD intent token must save cleanly");
         });
     }
 
