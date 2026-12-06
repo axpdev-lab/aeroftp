@@ -60,6 +60,7 @@ async function compileHandleQuit(deps: {
     useLatestCallback: (fn: unknown) => fn,
     hasActiveTransfers,
     syncRunnerPendingRef: { current: null },
+    previewDirtyRef: { current: false },
     t: deps.t ?? ((key: string) => key),
     ...deps,
   };

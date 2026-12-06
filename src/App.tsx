@@ -3088,19 +3088,28 @@ const App: React.FC = () => {
   // (whose app-global menu delivers Cmd+Q natively); on Windows the native
   // menu bar is hidden by default, so its accelerator never fires. The
   // EXITING guard in exit_app makes a double fire harmless.
+  // True while the preview's AeroImage has unsaved edits (reported by
+  // UniversalPreview): File > Quit must not discard them silently.
+  const previewDirtyRef = useRef(false);
+
   const handleQuit = useLatestCallback(() => {
-    const refuseQuit = () => {
+    const refuseQuit = (title: string) => {
       setShowActivityLog(true);
       window.dispatchEvent(
         new CustomEvent('aeroftp-toast', {
           detail: {
             type: 'warning',
-            title: t('transfer.crossProfile.transferInProgress'),
+            title,
             important: true,
           },
         }),
       );
     };
+    if (previewDirtyRef.current) {
+      // Unsaved image edits: keep them, like the preview's own dirty guard.
+      refuseQuit(t('modalGuard.dirtyTitle'));
+      return;
+    }
     if (
       hasActiveTransfers({
         activeTransfer: activeTransferRef.current,
@@ -3111,12 +3120,12 @@ const App: React.FC = () => {
         syncRunning: Boolean(syncRunnerPendingRef.current),
       })
     ) {
-      refuseQuit();
+      refuseQuit(t('transfer.crossProfile.transferInProgress'));
       return;
     }
     quitApp().catch((err) => {
       if (String(err).includes('cloud_sync_in_progress')) {
-        refuseQuit();
+        refuseQuit(t('transfer.crossProfile.transferInProgress'));
         return;
       }
       console.error('quit_app failed', err);
@@ -3200,6 +3209,10 @@ const App: React.FC = () => {
     previewNext, previewPrevious, hasPreviewNext, hasPreviewPrevious,
     viewMode, setViewMode,
   } = preview;
+  // Clear the unsaved-image-edit flag when the preview closes.
+  useEffect(() => {
+    if (!universalPreviewOpen) previewDirtyRef.current = false;
+  }, [universalPreviewOpen]);
   const [devToolsMaximized, setDevToolsMaximized] = useState(false);
   const toggleDualLocalPanel = useCallback(() => {
     setShowDualLocalPanel(prev => {
@@ -6615,6 +6628,14 @@ const App: React.FC = () => {
       if (!dest || !event.payload.paths.length) return;
       let copied = 0;
       const failures: string[] = [];
+      // Each OS-drop copy counts as an in-flight transfer while it runs, so
+      // File > Quit refuses while the import is mid-copy instead of exiting
+      // mid-write.
+      const copyDropped = withTransferGeneration(async (from: string, to: string) => {
+        // Safe-fail rather than silently overwriting a same-named file already
+        // in the drop target (irreversible, no trash). (audit C-F01)
+        await invoke('copy_local_file', { from, to, overwrite: false });
+      });
       // A Stop raised during this import starts no further copy (K4).
       const stops = stopCountRef.current;
       for (const src of event.payload.paths) {
@@ -6623,9 +6644,7 @@ const App: React.FC = () => {
         const to = localDropTarget(src, dest);
         if (!to) continue;
         try {
-          // Safe-fail rather than silently overwriting a same-named file already
-          // in the drop target (irreversible, no trash). (audit C-F01)
-          await invoke('copy_local_file', { from: src, to, overwrite: false });
+          await copyDropped(src, to);
           copied++;
         } catch {
           failures.push(base);
@@ -15098,7 +15117,14 @@ const App: React.FC = () => {
         // Copy files within same panel
         if (!targetIsRemote) {
           // Local copy: a Stop raised during this paste starts no further
-          // copy (the one in flight runs to its end) (K4).
+          // copy (the one in flight runs to its end) (K4). Each clipboard
+          // copy counts as an in-flight transfer while it runs, so File >
+          // Quit refuses mid-copy instead of exiting mid-write.
+          const copyPasted = withTransferGeneration(async (from: string, to: string, overwrite?: boolean) => {
+            // Safe-fail instead of silently overwriting an existing file in
+            // the target directory. (audit C-F01)
+            await invoke('copy_local_file', { from, to, ...(overwrite === undefined ? {} : { overwrite }) });
+          });
           for (const file of files) {
             if (pasteStopped()) break;
             const sep = targetDir.includes('\\') ? '\\' : '/';
@@ -15110,15 +15136,13 @@ const App: React.FC = () => {
               const copyName = `${baseName} (copy)${ext}`;
               const copyDest = `${targetDir}${targetDir.endsWith(sep) ? '' : sep}${copyName}`;
               try {
-                await invoke('copy_local_file', { from: file.path, to: copyDest });
+                await copyPasted(file.path, copyDest);
               } catch (e) {
                 notify.error(t('toast.copyFailed'), `${file.name}: ${String(e)}`);
               }
             } else {
               try {
-                // Safe-fail instead of silently overwriting an existing file in
-                // the target directory. (audit C-F01)
-                await invoke('copy_local_file', { from: file.path, to: destPath, overwrite: false });
+                await copyPasted(file.path, destPath, false);
               } catch (e) {
                 notify.error(t('toast.copyFailed'), `${file.name}: ${String(e)}`);
               }
@@ -21314,6 +21338,7 @@ const App: React.FC = () => {
           onPrevious={previewPrevious}
           hasNext={hasPreviewNext}
           hasPrevious={hasPreviewPrevious}
+          onDirtyChange={(dirty) => { previewDirtyRef.current = dirty; }}
           onEdit={universalPreviewFile ? () => {
             const pf = universalPreviewFile;
             closeUniversalPreview();

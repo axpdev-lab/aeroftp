@@ -108,6 +108,13 @@ struct ActiveMount {
 static ACTIVE: LazyLock<AsyncMutex<HashMap<String, ActiveMount>>> =
     LazyLock::new(|| AsyncMutex::new(HashMap::new()));
 
+/// Ids with a stop in progress. A pending stop keeps ownership of its id:
+/// `start_mount` refuses the id until the stop completes, and the timeout
+/// reinsert must not replace an entry another start created (7AOzGE).
+/// Lock order everywhere: ACTIVE first, then STOPPING.
+static STOPPING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
 /// Serializes the load-mutate-save of the mount registry: the Tauri mount
 /// commands reach the `*_at` mutators concurrently and, without this, two
 /// upserts can each load the same registry and lose one update.
@@ -538,10 +545,26 @@ fn upsert_config_at(
     Ok(config)
 }
 
-/// Delete a mount config (does not affect running mounts).
-pub fn delete_config(id: &str) -> Result<(), String> {
+/// Stop the mount, then delete its saved configuration. A "not running" stop
+/// result still allows deletion; any other error is a failed teardown of a
+/// still-running child, and the configuration is kept so the mount stays
+/// listed and retryable (7AOzGG).
+pub async fn stop_and_delete_config(id: &str) -> Result<(), String> {
     let store = CredentialStore::from_cache();
-    delete_config_at(id, &sidecar_path(), store.as_ref())
+    stop_and_delete_config_at(id, &sidecar_path(), store.as_ref()).await
+}
+
+async fn stop_and_delete_config_at(
+    id: &str,
+    sidecar: &Path,
+    store: Option<&CredentialStore>,
+) -> Result<(), String> {
+    match stop_mount(id).await {
+        Ok(()) => {}
+        Err(e) if e.contains("is not running") => {}
+        Err(e) => return Err(e),
+    }
+    delete_config_at(id, sidecar, store)
 }
 
 fn delete_config_at(
@@ -621,6 +644,17 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
         if active.contains_key(id) {
             return Err(format!("Mount '{}' is already running", cfg.name));
         }
+        // A stop in progress still owns the id: refuse until it completes.
+        if STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(id)
+        {
+            return Err(format!(
+                "Mount '{}' is stopping; retry once it finishes",
+                cfg.name
+            ));
+        }
     }
 
     // On Linux, ensure the mountpoint exists and is empty.
@@ -688,11 +722,19 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
 
 /// Stop an active mount via SIGTERM (CLI handles graceful FUSE unmount).
 pub async fn stop_mount(id: &str) -> Result<(), String> {
-    let mut active = ACTIVE.lock().await;
-    let mut entry = active
-        .remove(id)
-        .ok_or_else(|| format!("Mount '{}' is not running", id))?;
-    drop(active);
+    let mut entry = {
+        let mut active = ACTIVE.lock().await;
+        let entry = active
+            .remove(id)
+            .ok_or_else(|| format!("Mount '{}' is not running", id))?;
+        let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+        if !stopping.insert(id.to_string()) {
+            // Another stop owns the id: put the entry back and bail.
+            active.insert(id.to_string(), entry);
+            return Err(format!("Mount '{}' is already stopping", id));
+        }
+        entry
+    };
 
     #[cfg(unix)]
     unsafe {
@@ -726,12 +768,25 @@ pub async fn stop_mount(id: &str) -> Result<(), String> {
     };
     if !exited {
         let mut active = ACTIVE.lock().await;
-        active.insert(id.to_string(), entry);
+        // Never replace an entry another start created: while STOPPING holds
+        // the id no start can, but check anyway (7AOzGE).
+        if !active.contains_key(id) {
+            active.insert(id.to_string(), entry);
+        }
+        drop(active);
+        STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
         return Err(format!(
             "Mount '{}' did not exit in time; retry unmount",
             id
         ));
     }
+    STOPPING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(id);
 
     Ok(())
 }
@@ -1111,6 +1166,95 @@ mod tests {
         assert_eq!(
             kills, bounded,
             "every start_kill must be followed by a bounded wait"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AOzGE): a pending stop keeps ownership of its id.
+    /// A second stop for the same id is refused and the entry stays in ACTIVE;
+    /// a clean stop clears both ACTIVE and STOPPING.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_ownership_blocks_concurrent_stop_and_clears_on_success() {
+        let id = "t-stop-ownership";
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap_or(0);
+        {
+            let mut active = ACTIVE.lock().await;
+            active.insert(
+                id.to_string(),
+                ActiveMount {
+                    child,
+                    pid,
+                    started_at: String::new(),
+                },
+            );
+        }
+        // Simulate another stop in progress for the same id.
+        STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string());
+
+        let err = stop_mount(id)
+            .await
+            .expect_err("concurrent stop must be refused");
+        assert!(err.contains("already stopping"), "{err}");
+        assert!(
+            ACTIVE.lock().await.contains_key(id),
+            "the entry must stay tracked while a stop owns the id"
+        );
+
+        // The owning stop finishes: the id leaves STOPPING and a clean stop
+        // clears ACTIVE too.
+        STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        stop_mount(id).await.expect("clean stop");
+        assert!(!ACTIVE.lock().await.contains_key(id));
+        assert!(!STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(id));
+    }
+
+    /// CodeRabbit #1685 (7AOzGG): deleting a mount that is not running removes
+    /// its saved configuration; the command path is `stop_and_delete_config`.
+    #[tokio::test]
+    async fn stop_and_delete_removes_config_when_mount_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("mounts.json");
+        let cfg = MountConfig {
+            id: "t-del".to_string(),
+            name: "t-del".to_string(),
+            profile: "p".to_string(),
+            remote_path: "/".to_string(),
+            mountpoint: "/tmp/t-del".to_string(),
+            read_only: false,
+            cache_ttl: DEFAULT_CACHE_TTL,
+            allow_other: false,
+            auto_start: false,
+            created_at: String::new(),
+        };
+        upsert_config_at(cfg, &sidecar, None).unwrap();
+        assert!(load_registry_strict_at(&sidecar, None)
+            .unwrap()
+            .mounts
+            .iter()
+            .any(|m| m.id == "t-del"));
+        stop_and_delete_config_at("t-del", &sidecar, None)
+            .await
+            .expect("not-running stop must allow deletion");
+        assert!(
+            !load_registry_strict_at(&sidecar, None)
+                .unwrap()
+                .mounts
+                .iter()
+                .any(|m| m.id == "t-del"),
+            "config must be gone after delete of a stopped mount"
         );
     }
 

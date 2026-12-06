@@ -17266,15 +17266,56 @@ fn set_close_to_tray(enabled: bool) {
 /// cut off mid-write.
 /// `exit_app` blocks on the async runtime, so it must not run inside an async
 /// command: dispatch it onto the main thread, like the menu handler does.
+/// After a refused Quit the running flag stays false while the draining
+/// worker exits (7AOzF9); restart background sync through the normal
+/// admission path once the retained worker has finished, so later file
+/// changes keep syncing instead of stopping silently (Greptile 7AOb2t).
+fn restart_background_sync_after_refused_quit(app: tauri::AppHandle) {
+    tokio::spawn(async move {
+        // Wait (bounded) for a retained draining worker to finish.
+        for _ in 0..50 {
+            let finished = {
+                let guard = BACKGROUND_SYNC_HANDLE.lock().await;
+                guard.as_ref().map(|h| h.is_finished()).unwrap_or(true)
+            };
+            if finished {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            if guard.as_ref().map(|h| h.is_finished()).unwrap_or(true) {
+                guard.take();
+            }
+        }
+        if let Err(e) = do_start_background_sync(app).await {
+            warn!("failed to restart background sync after refused quit: {e}");
+        }
+    });
+}
+
 #[tauri::command]
 async fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
-    let sync_guard = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2)).await?;
-    let handle = app.clone();
-    app.run_on_main_thread(move || {
-        let _sync_guard = sync_guard;
-        exit_app(&handle);
-    })
-    .map_err(|e| e.to_string())
+    let was_running = BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst);
+    match prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2)).await {
+        Ok(sync_guard) => {
+            let handle = app.clone();
+            app.run_on_main_thread(move || {
+                let _sync_guard = sync_guard;
+                exit_app(&handle);
+            })
+            .map_err(|e| e.to_string())
+        }
+        Err(e) => {
+            // Only restart when sync was running: a handle-only worker with
+            // the flag already false means the user had stopped sync.
+            if was_running {
+                restart_background_sync_after_refused_quit(app);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Timestamp when splash screen was created: used to enforce minimum display time.
@@ -24040,10 +24081,27 @@ async fn background_sync_worker(app: AppHandle) {
 // See FIX-4.)
 
 #[tauri::command]
-async fn start_background_sync(
-    app: AppHandle,
-    _state: tauri::State<'_, AppState>,
-) -> Result<String, String> {
+/// Admission decision and flag write in one locked section: only the start
+/// that publishes the worker sets `BACKGROUND_SYNC_RUNNING`, and a refused
+/// concurrent start never touches the flag (7AOzF5). Never aborts or replaces
+/// an unfinished worker retained after a timed-out stop (7AOOu3): aborting it
+/// mid-await could cut off an in-flight upload.
+async fn admit_background_sync_worker<F>(spawn: F) -> Result<(), String>
+where
+    F: FnOnce() -> tokio::task::JoinHandle<()>,
+{
+    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+    if matches!(guard.as_ref(), Some(prev) if !prev.is_finished()) {
+        return Err(
+            "Previous background sync worker is still finishing an active transfer".to_string(),
+        );
+    }
+    BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+    *guard = Some(spawn());
+    Ok(())
+}
+
+async fn do_start_background_sync(app: AppHandle) -> Result<String, String> {
     if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
         return Ok("Background sync already running".to_string());
     }
@@ -24061,10 +24119,22 @@ async fn start_background_sync(
 
     reset_background_sync_cancel_token();
 
-    // Set flag before spawning
-    BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+    // Clone app handle for the spawned task
+    let app_clone = app.clone();
 
-    // Start badge server for file manager integration (Nautilus/Nemo)
+    // Spawn the background worker and retain the JoinHandle so
+    // stop_background_sync can await a clean exit. The admission decision and
+    // the flag write happen inside the same locked section.
+    admit_background_sync_worker(move || {
+        tokio::spawn(async move {
+            background_sync_worker(app_clone).await;
+        })
+    })
+    .await?;
+
+    // Badge server for file manager integration (Nautilus/Nemo) and the sync
+    // root registration run only for the admitted start, after the worker is
+    // published (7AOzF5).
     if let Err(e) = sync_badge::start_badge_server(app.clone()).await {
         warn!("Badge server failed to start (non-fatal): {}", e);
     }
@@ -24072,26 +24142,6 @@ async fn start_background_sync(
     // Register sync root so files in local folder show green badge
     let local_folder = std::path::PathBuf::from(&config.local_folder);
     sync_badge::register_sync_root(local_folder).await;
-
-    // Clone app handle for the spawned task
-    let app_clone = app.clone();
-
-    // Spawn background worker and retain the JoinHandle so stop_background_sync
-    // can await a clean exit. Refuse to overwrite if an unfinished worker
-    // raced in after our earlier check.
-    {
-        let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
-        if matches!(guard.as_ref(), Some(prev) if !prev.is_finished()) {
-            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
-            return Err(
-                "Previous background sync worker is still finishing an active transfer".to_string(),
-            );
-        }
-        let handle = tokio::spawn(async move {
-            background_sync_worker(app_clone).await;
-        });
-        *guard = Some(handle);
-    }
 
     // Emit status
     let _ = app.emit(
@@ -24111,6 +24161,14 @@ async fn start_background_sync(
         "Background sync started (interval: {}s)",
         config.sync_interval_secs
     ))
+}
+
+#[tauri::command]
+async fn start_background_sync(
+    app: AppHandle,
+    _state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    do_start_background_sync(app).await
 }
 
 /// Refuse starting a new background sync worker while a previous worker
@@ -24149,10 +24207,11 @@ async fn prepare_quit_for_cloud_sync(
         BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
         cancel_background_sync_waits();
         if !await_background_sync_stop(timeout).await {
-            if was_running {
-                reset_background_sync_cancel_token();
-                BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
-            }
+            // Leave the flag false after a refused quit: restoring it here
+            // races with the draining worker's own exit and can strand the
+            // flag true with no worker (7AOzF9). quit_app restarts background
+            // sync through the normal admission path once the worker exits
+            // (7AOb2t).
             return Err("cloud_sync_in_progress".to_string());
         }
     }
@@ -24403,6 +24462,73 @@ mod background_sync_quit_guard_tests {
         );
 
         drop(active_guard);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// CodeRabbit #1685 (7AOzF9): when the quit wait times out, the refused
+    /// quit must leave `BACKGROUND_SYNC_RUNNING` false (no flag/token restore),
+    /// and a later admission must succeed once the retained worker has exited.
+    #[tokio::test]
+    async fn timed_out_refused_quit_leaves_flag_false_and_restart_succeeds() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            release_worker.notified().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            *guard = Some(worker);
+        }
+
+        let res = prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30)).await;
+        assert!(res.is_err(), "timed-out worker must refuse quit");
+        assert!(
+            !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "refused quit must leave the running flag false"
+        );
+
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        admit_background_sync_worker(|| tokio::spawn(async move {}))
+            .await
+            .expect("admission must succeed once the retained worker exited");
+        assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        // cleanup
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// CodeRabbit #1685 (7AOzF5): a refused concurrent start must not clear
+    /// the flag of the admitted worker; admission and flag write are in the
+    /// same locked section.
+    #[tokio::test]
+    async fn refused_concurrent_start_does_not_clear_admitted_flag() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .expect("first start must be admitted");
+        assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        let res = admit_background_sync_worker(|| tokio::spawn(async move {})).await;
+        assert!(res.is_err(), "concurrent start must be refused");
+        assert!(
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "refused start must not clear the admitted worker's flag"
+        );
+
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
         BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
     }
 }
@@ -28149,8 +28275,8 @@ async fn mount_save_config(
 
 #[tauri::command]
 async fn mount_delete_config(id: String) -> Result<(), String> {
-    let _ = mount_manager::stop_mount(&id).await;
-    mount_manager::delete_config(&id)
+    // Keeps the saved configuration when the mount is still running (7AOzGG).
+    mount_manager::stop_and_delete_config(&id).await
 }
 
 #[tauri::command]

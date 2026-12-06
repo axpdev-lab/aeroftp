@@ -121,7 +121,18 @@ export const CryptomatorBrowser: React.FC<CryptomatorBrowserProps> = ({ onClose,
         if (!vaultInfo) return;
         try {
             await invoke('cryptomator_lock', { vaultId: vaultInfo.vaultId });
-        } catch (_) { /* ignore */ }
+        } catch (e) {
+            const msg = String(e);
+            if (msg.includes('not found') || msg.includes('already locked')) {
+                // The backend no longer holds the vault: clear the UI.
+            } else {
+                // Teardown failed (e.g. the mount child did not exit): the
+                // backend still holds the vault, so keep vaultInfo, entries
+                // and password and let the user retry the lock (7AOzFz).
+                setError(msg);
+                return;
+            }
+        }
         setVaultInfo(null);
         setEntries([]);
         setBreadcrumb([{ name: t('cryptomator.root'), dirId: '' }]);

@@ -4119,12 +4119,15 @@ fn refuse_a_stale_publication(
     let Some(earliest) = index.read_seq.or(earliest) else {
         return Ok(());
     };
+    // The stored-key exemption uses EXACT spellings: a surviving NFD twin of a
+    // retired NFC entry must not count as the retired entry, or a stale
+    // publication writes the retired baseline back (7AOzFo). Completed intent
+    // tokens are NFC paths, so that check keeps the NFC form.
     let stored_keys: std::collections::HashSet<String> = stored
-        .map(|stored| stored.files.keys().map(|key| nfc_path(key)).collect())
+        .map(|stored| stored.files.keys().cloned().collect())
         .unwrap_or_default();
     for key in index.files.keys() {
-        let key = nfc_path(key);
-        if completed.contains(&key) || stored_keys.contains(&key) {
+        if completed.contains(&nfc_path(key)) || stored_keys.contains(key) {
             continue;
         }
         let retired: Option<i64> = db
@@ -15875,6 +15878,60 @@ mod sync_intent_tests {
         let stored = read_sync_index_file(&path).unwrap().unwrap();
         assert!(stored.files.contains_key("x"));
         assert!(!stored.files.contains_key("y"));
+    }
+
+    /// CodeRabbit #1685 (7AOzFo): the stored-key exemption in
+    /// `refuse_a_stale_publication` uses exact spellings, so a surviving NFD
+    /// twin does not vouch for a retired NFC entry, while a publication whose
+    /// exact NFC entry is still stored still succeeds.
+    #[test]
+    fn a_retired_nfc_entry_is_refused_by_exact_spelling_but_a_stored_twin_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
+        let mut conn = intent_connection_in(&dir.path().join("intents.db")).unwrap();
+        let entry = SyncIndexEntry {
+            size: 4,
+            modified: None,
+            is_dir: false,
+            uploaded_at: None,
+        };
+        let nfc = "caf\u{00e9}.txt".to_string();
+        let nfd = "cafe\u{0301}.txt".to_string();
+        let pair = index_filename("/local", "/remote");
+
+        // The stored index keeps both spellings as independent exact entries.
+        let mut both = SyncIndex::new("/local".into(), "/remote".into());
+        both.files.insert(nfc.clone(), entry.clone());
+        both.files.insert(nfd.clone(), entry.clone());
+        save_index_with_intents_in(&mut conn, &path, &both, &[]).unwrap();
+
+        // KeepBoth retires only the NFC baseline: a publisher completes the
+        // NFC path, so `intent_retired` holds exactly the NFC spelling.
+        let kb_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfc)).unwrap();
+        let mut without_nfc = SyncIndex::new("/local".into(), "/remote".into());
+        without_nfc.files.insert(nfd.clone(), entry.clone());
+        save_index_with_intents_in(&mut conn, &path, &without_nfc, &kb_tokens).unwrap();
+
+        // A stale snapshot still holding the NFC entry (token only for the
+        // surviving NFD twin) must be refused: the NFD twin no longer counts
+        // as the retired NFC entry.
+        let twin_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfd)).unwrap();
+        let mut stale = SyncIndex::new("/local".into(), "/remote".into());
+        stale.files.insert(nfc.clone(), entry.clone());
+        stale.files.insert(nfd.clone(), entry.clone());
+        let refused = save_index_with_intents_in(&mut conn, &path, &stale, &twin_tokens);
+        assert!(
+            matches!(&refused, Err(message) if message.contains("compare again")),
+            "the retired NFC entry must be refused: {refused:?}"
+        );
+
+        // With the exact NFC entry still stored, the same publication shape
+        // succeeds.
+        save_index_with_intents_in(&mut conn, &path, &both, &[]).unwrap();
+        let mut fresh = SyncIndex::new("/local".into(), "/remote".into());
+        fresh.files.insert(nfc.clone(), entry.clone());
+        fresh.files.insert(nfd.clone(), entry.clone());
+        save_index_with_intents_in(&mut conn, &path, &fresh, &[]).unwrap();
     }
 
     /// CodeRabbit on #1561: a save already accepted keeps its check. A
