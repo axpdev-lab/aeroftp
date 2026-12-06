@@ -76,6 +76,11 @@ interface UseDragAndDropParams {
     /** App's count of Stops: a Stop during a drop starts no further item. */
     stopCount?: { current: number };
     captureRemoteTarget?: (check: () => void) => Promise<number>;
+    /**
+     * Set true while an internal local drag copy/move is running, so the quit
+     * guard can refuse to exit mid-copy (CodeRabbit on #1685).
+     */
+    localTransferActiveRef?: { current: boolean };
 }
 
 export function useDragAndDrop({
@@ -95,6 +100,7 @@ export function useDragAndDrop({
     remoteActionGuard,
     stopCount,
     captureRemoteTarget,
+    localTransferActiveRef,
 }: UseDragAndDropParams) {
 
     const [dragData, setDragData] = useState<DragData | null>(null);
@@ -289,6 +295,10 @@ export function useDragAndDrop({
         // Refused while dragging (no drop effect); a drop that gets here anyway
         // does nothing rather than move or copy a folder into itself.
         if (dropsIntoItself(targetDir, sourcePaths)) return;
+        // The quit guard reads this ref: an internal drag copy must not be
+        // cut off by File > Quit mid-recursive-copy (CodeRabbit on #1685).
+        if (localTransferActiveRef) localTransferActiveRef.current = true;
+        try {
         // A Stop raised since the drop began starts no further copy or move
         // (K4); `stops` was taken before the drop's first await (M6).
         for (let i = 0; i < files.length; i++) {
@@ -318,7 +328,10 @@ export function useDragAndDrop({
         }
         await refreshAfterLocal(sourceKey);
         if (sourceKey !== targetKey) await refreshAfterLocal(targetKey);
-    }, [humanLog, notify, refreshAfterLocal, stopCount]);
+        } finally {
+            if (localTransferActiveRef) localTransferActiveRef.current = false;
+        }
+    }, [humanLog, notify, refreshAfterLocal, stopCount, localTransferActiveRef]);
 
     /**
      * Handle drop on a specific file/folder

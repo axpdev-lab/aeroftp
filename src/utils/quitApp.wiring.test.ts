@@ -47,6 +47,8 @@ async function compileHandleQuit(deps: {
   transferQueue: { hasActiveTransfersNow: () => boolean };
   cloudSyncing: boolean;
   syncRunnerPendingRef?: { current: unknown };
+  previewDirtyRef?: { current: boolean };
+  localTransferActiveRef?: { current: boolean };
   setShowActivityLog: (v: boolean) => void;
   quitApp: () => Promise<void>;
   t?: (key: string) => string;
@@ -61,6 +63,7 @@ async function compileHandleQuit(deps: {
     hasActiveTransfers,
     syncRunnerPendingRef: { current: null },
     previewDirtyRef: { current: false },
+    localTransferActiveRef: { current: false },
     t: deps.t ?? ((key: string) => key),
     ...deps,
   };
@@ -549,6 +552,95 @@ describe('quit guard behavioral regressions', () => {
     resolveCopy();
     await pendingCopy;
     expect(transfersInFlightRef.current).toBe(0);
+    handleQuit();
+    expect(quitApp).toHaveBeenCalledTimes(1);
+  });
+
+  it('CodeRabbit on #1685: unsaved preview edits refuse quit; clearing them allows it', async () => {
+    const previewDirtyRef = { current: true };
+    const quitApp = vi.fn(async () => undefined);
+    const handleQuit = await compileHandleQuit({
+      activeTransferRef: { current: null },
+      batchOperationPendingRef: { current: null },
+      transfersInFlightRef: { current: 0 },
+      transferQueue: { hasActiveTransfersNow: () => false },
+      cloudSyncing: false,
+      previewDirtyRef,
+      setShowActivityLog: vi.fn(),
+      quitApp,
+    });
+
+    handleQuit();
+    expect(quitApp).not.toHaveBeenCalled();
+
+    previewDirtyRef.current = false;
+    handleQuit();
+    expect(quitApp).toHaveBeenCalledTimes(1);
+  });
+
+  it('CodeRabbit on #1685: an edit landing while the backend waits on the worker is rechecked on refusal', async () => {
+    const previewDirtyRef = { current: false };
+    const setShowActivityLog = vi.fn();
+    const addToast = vi.fn();
+    const unmountToast = await mountToastListener({
+      showToastNotifications: false,
+      addToast,
+      addToastWithAction: vi.fn(),
+    });
+    try {
+      let rejectQuit!: (e: Error) => void;
+      const quitApp = vi.fn(
+        () => new Promise<void>((_res, rej) => { rejectQuit = rej; }),
+      );
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef: { current: 0 },
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        previewDirtyRef,
+        setShowActivityLog,
+        quitApp,
+      });
+
+      handleQuit();
+      expect(quitApp).toHaveBeenCalledTimes(1);
+      // The user edits the image while the backend waits on the worker.
+      previewDirtyRef.current = true;
+      rejectQuit(new Error('cloud_sync_in_progress'));
+      await Promise.resolve();
+      await Promise.resolve();
+      // The refusal toast must be the dirty-preview one, not the generic
+      // in-progress one.
+      expect(addToast).toHaveBeenCalledWith(
+        'warning',
+        'modalGuard.dirtyTitle',
+        undefined,
+        undefined,
+      );
+    } finally {
+      unmountToast();
+    }
+  });
+
+  it('CodeRabbit on #1685: a pending internal local drag copy refuses quit', async () => {
+    const localTransferActiveRef = { current: true };
+    const quitApp = vi.fn(async () => undefined);
+    const handleQuit = await compileHandleQuit({
+      activeTransferRef: { current: null },
+      batchOperationPendingRef: { current: null },
+      transfersInFlightRef: { current: 0 },
+      transferQueue: { hasActiveTransfersNow: () => false },
+      cloudSyncing: false,
+      localTransferActiveRef,
+      setShowActivityLog: vi.fn(),
+      quitApp,
+    });
+
+    handleQuit();
+    expect(quitApp).not.toHaveBeenCalled();
+
+    localTransferActiveRef.current = false;
     handleQuit();
     expect(quitApp).toHaveBeenCalledTimes(1);
   });

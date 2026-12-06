@@ -134,6 +134,9 @@ describe('CryptomatorBrowser lock failure keeps retryable state (7AOzFz)', () =>
         await React.act(async () => { await Promise.resolve(); await Promise.resolve(); });
         expect(host.textContent).not.toContain('a.txt');
         expect(host.querySelector('input[type="password"]')).not.toBeNull();
+        // The previous attempt's error must be cleared by the retry, not
+        // linger under the unlock form (CodeRabbit on #1685).
+        expect(host.textContent).not.toContain('did not exit in time');
     });
 
     it('clears the UI when the backend no longer holds the vault', async () => {

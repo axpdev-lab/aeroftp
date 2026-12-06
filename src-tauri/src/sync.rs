@@ -15906,6 +15906,14 @@ mod sync_intent_tests {
         both.files.insert(nfd.clone(), entry.clone());
         save_index_with_intents_in(&mut conn, &path, &both, &[]).unwrap();
 
+        // The stale publisher reads its snapshot through the indexed loader
+        // BEFORE the retirement, so `read_seq` is set and the retirement is
+        // later than its read point.
+        let stale = load_index_with_intents_in(&mut conn, &path, "/local", "/remote", || Ok(None))
+            .unwrap()
+            .unwrap();
+        assert!(stale.read_seq.is_some());
+
         // KeepBoth retires only the NFC baseline: a publisher completes the
         // NFC path, so `intent_retired` holds exactly the NFC spelling.
         let kb_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfc)).unwrap();
@@ -15913,26 +15921,26 @@ mod sync_intent_tests {
         without_nfc.files.insert(nfd.clone(), entry.clone());
         save_index_with_intents_in(&mut conn, &path, &without_nfc, &kb_tokens).unwrap();
 
-        // A stale snapshot still holding the NFC entry (token only for the
-        // surviving NFD twin) must be refused: the NFD twin no longer counts
-        // as the retired NFC entry.
-        let twin_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfd)).unwrap();
-        let mut stale = SyncIndex::new("/local".into(), "/remote".into());
-        stale.files.insert(nfc.clone(), entry.clone());
-        stale.files.insert(nfd.clone(), entry.clone());
-        let refused = save_index_with_intents_in(&mut conn, &path, &stale, &twin_tokens);
+        // The stale save carries only an UNRELATED path's token, so
+        // `completed` exempts neither spelling and the stored-key exemption
+        // (exact) is the only thing that can vouch for a key: the NFD twin no
+        // longer counts as the retired NFC entry, and the retirement query
+        // (NFC) still finds the retired row.
+        let unrelated = begin_intents_in(&mut conn, &pair, &["z".into()]).unwrap();
+        let refused = save_index_with_intents_in(&mut conn, &path, &stale, &unrelated);
         assert!(
             matches!(&refused, Err(message) if message.contains("compare again")),
             "the retired NFC entry must be refused: {refused:?}"
         );
 
         // With the exact NFC entry still stored, the same publication shape
-        // succeeds.
+        // succeeds: read through the loader, token for an unrelated path.
         save_index_with_intents_in(&mut conn, &path, &both, &[]).unwrap();
-        let mut fresh = SyncIndex::new("/local".into(), "/remote".into());
-        fresh.files.insert(nfc.clone(), entry.clone());
-        fresh.files.insert(nfd.clone(), entry.clone());
-        save_index_with_intents_in(&mut conn, &path, &fresh, &[]).unwrap();
+        let fresh = load_index_with_intents_in(&mut conn, &path, "/local", "/remote", || Ok(None))
+            .unwrap()
+            .unwrap();
+        let unrelated2 = begin_intents_in(&mut conn, &pair, &["z2".into()]).unwrap();
+        save_index_with_intents_in(&mut conn, &path, &fresh, &unrelated2).unwrap();
     }
 
     /// CodeRabbit on #1561: a save already accepted keeps its check. A

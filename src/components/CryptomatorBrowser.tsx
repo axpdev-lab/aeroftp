@@ -119,6 +119,9 @@ export const CryptomatorBrowser: React.FC<CryptomatorBrowserProps> = ({ onClose,
 
     const handleLock = async () => {
         if (!vaultInfo) return;
+        // Clear a previous attempt's error up front: a retry that succeeds
+        // must not leave the old "did not exit in time" message visible.
+        setError(null);
         try {
             await invoke('cryptomator_lock', { vaultId: vaultInfo.vaultId });
         } catch (e) {

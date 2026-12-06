@@ -22,6 +22,8 @@ export interface TransferActivity {
   queueActive: boolean;
   cloudSyncing?: boolean;
   syncRunning?: boolean;
+  /** Internal local drag copy/move in progress (useDragAndDrop). */
+  localDragActive?: boolean;
 }
 
 /**
@@ -37,7 +39,8 @@ export function hasActiveTransfers(a: TransferActivity): boolean {
     a.inFlight > 0 ||
     a.queueActive ||
     Boolean(a.cloudSyncing) ||
-    Boolean(a.syncRunning)
+    Boolean(a.syncRunning) ||
+    Boolean(a.localDragActive)
   );
 }
 

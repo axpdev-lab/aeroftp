@@ -3091,6 +3091,9 @@ const App: React.FC = () => {
   // True while the preview's AeroImage has unsaved edits (reported by
   // UniversalPreview): File > Quit must not discard them silently.
   const previewDirtyRef = useRef(false);
+  // True while an internal local drag copy/move runs (set by useDragAndDrop),
+  // so quit refuses to exit mid-copy (CodeRabbit on #1685).
+  const localTransferActiveRef = useRef(false);
 
   const handleQuit = useLatestCallback(() => {
     const refuseQuit = (title: string) => {
@@ -3118,6 +3121,7 @@ const App: React.FC = () => {
         queueActive: transferQueue.hasActiveTransfersNow(),
         cloudSyncing,
         syncRunning: Boolean(syncRunnerPendingRef.current),
+        localDragActive: localTransferActiveRef.current,
       })
     ) {
       refuseQuit(t('transfer.crossProfile.transferInProgress'));
@@ -3125,6 +3129,13 @@ const App: React.FC = () => {
     }
     quitApp().catch((err) => {
       if (String(err).includes('cloud_sync_in_progress')) {
+        // The backend waited on the draining worker before refusing: an
+        // image edit may have landed meanwhile, so recheck dirtiness before
+        // reporting the generic in-progress refusal (CodeRabbit on #1685).
+        if (previewDirtyRef.current) {
+          refuseQuit(t('modalGuard.dirtyTitle'));
+          return;
+        }
         refuseQuit(t('transfer.crossProfile.transferInProgress'));
         return;
       }
@@ -7853,6 +7864,7 @@ const App: React.FC = () => {
     remoteActionGuard: () => remoteActionGuard(),
     stopCount: stopCountRef,
     captureRemoteTarget: (check) => captureGuiTarget(check),
+    localTransferActiveRef,
   });
 
   // --- Connection step logging helpers ---
@@ -13600,32 +13612,37 @@ const App: React.FC = () => {
         && (plan.mode === 'sync' || plan.mode === 'backup' || plan.mode === 'mirror' || plan.mode === 'bisync')
       ) {
         try {
-          const report = await invoke<{
-            status: string;
-            uploaded: number;
-            skipped: number;
-            errors: number;
-            elapsed_ms: number;
-            total_payload_bytes: number;
-            bytes_on_wire: number;
-            savings_ratio: number;
-            error_messages: string[];
-          }>('local_sync_run', {
-            request: {
-              source: plan.source.path,
-              destination: plan.destination.path,
-              exclude: [],
-              no_delta: plan.engine !== 'local-delta',
-              dry_run: false,
-              // CO-1: forward the Plan tab knobs when present so the
-              // Rust planner can apply post-copy verification (and,
-              // in a future slice, parallelism). When absent
-              // (Plan-tab-less invocations) the backend defaults
-              // remain unchanged via #[serde(default)].
-              speed_mode: pendingUnifiedTransferPlan.runtime?.speedMode,
-              verify_policy: pendingUnifiedTransferPlan.runtime?.verifyPolicy,
-            },
-          });
+          // Tracked like the remote sync runners below: while this command is
+          // pending the quit guard refuses, so File > Quit cannot stop a
+          // multi-file panel-to-panel sync halfway.
+          const report = await runTrackedSync(syncRunnerPendingRef, () =>
+            invoke<{
+              status: string;
+              uploaded: number;
+              skipped: number;
+              errors: number;
+              elapsed_ms: number;
+              total_payload_bytes: number;
+              bytes_on_wire: number;
+              savings_ratio: number;
+              error_messages: string[];
+            }>('local_sync_run', {
+              request: {
+                source: plan.source.path,
+                destination: plan.destination.path,
+                exclude: [],
+                no_delta: plan.engine !== 'local-delta',
+                dry_run: false,
+                // CO-1: forward the Plan tab knobs when present so the
+                // Rust planner can apply post-copy verification (and,
+                // in a future slice, parallelism). When absent
+                // (Plan-tab-less invocations) the backend defaults
+                // remain unchanged via #[serde(default)].
+                speed_mode: pendingUnifiedTransferPlan.runtime?.speedMode,
+                verify_policy: pendingUnifiedTransferPlan.runtime?.verifyPolicy,
+              },
+            }),
+          );
           setPendingUnifiedTransferPlan(null);
           if (report.errors > 0) {
             notify.warning(
