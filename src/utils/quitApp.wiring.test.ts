@@ -1321,6 +1321,114 @@ describe('quit guard behavioral regressions', () => {
     }
   });
 
+  it('7AXqT1: typing in CodeEditor while onSave is pending keeps dirty state true and blocks File > Quit', async () => {
+    const prevResizeObserver = (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver;
+    (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+    const devToolsDirtyRef = { current: false };
+    try {
+      const prepareQuitApp = vi.fn(async () => undefined);
+      const quitApp = vi.fn(async () => undefined);
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef: { current: 0 },
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        devToolsDirtyRef,
+        setShowActivityLog: vi.fn(),
+        prepareQuitApp,
+        quitApp,
+      });
+
+      let resolveFirstSave!: () => void;
+      let saveCall = 0;
+      const onSave = vi.fn(() => {
+        saveCall += 1;
+        if (saveCall === 1) {
+          return new Promise<void>((resolve) => {
+            resolveFirstSave = resolve;
+          });
+        }
+        return Promise.resolve();
+      });
+
+      await act(async () => {
+        root!.render(
+          createElement(CodeEditor, {
+            file: {
+              name: 'app.ts',
+              path: '/src/app.ts',
+              content: 'v1',
+              mimeType: 'text/typescript',
+              size: 2,
+              isRemote: false,
+            },
+            onSave,
+            onClose: vi.fn(),
+            onDirtyChange: (dirty: boolean) => {
+              devToolsDirtyRef.current = dirty;
+            },
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      const textarea = host!.querySelector('[data-testid="mock-monaco-editor"]') as HTMLTextAreaElement;
+      const setEditorValue = (next: string) => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+        setter?.call(textarea, next);
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+
+      // Edit to v2 and start saving (kept pending).
+      await act(async () => {
+        setEditorValue('v2');
+      });
+      const saveBtn = Array.from(host!.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('devtools.editorPanel.save'),
+      ) as HTMLButtonElement;
+      await act(async () => {
+        saveBtn.click();
+      });
+      expect(onSave).toHaveBeenCalledWith('v2');
+
+      // Type v3 WHILE save of v2 is still pending.
+      await act(async () => {
+        setEditorValue('v3-newer');
+      });
+      // Finish saving v2: v3-newer is NOT saved yet, so dirty must stay true!
+      await act(async () => {
+        resolveFirstSave();
+        await Promise.resolve();
+      });
+      expect(devToolsDirtyRef.current).toBe(true);
+
+      await handleQuit();
+      expect(prepareQuitApp).not.toHaveBeenCalled();
+      expect(quitApp).not.toHaveBeenCalled();
+
+      // Saving v3-newer now clears dirty and allows File > Quit.
+      const saveBtn2 = Array.from(host!.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('devtools.editorPanel.save'),
+      ) as HTMLButtonElement;
+      await act(async () => {
+        saveBtn2.click();
+        await Promise.resolve();
+      });
+      expect(onSave).toHaveBeenCalledWith('v3-newer');
+      expect(devToolsDirtyRef.current).toBe(false);
+
+      await handleQuit();
+      expect(quitApp).toHaveBeenCalledTimes(1);
+    } finally {
+      (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver = prevResizeObserver;
+    }
+  });
+
   it('7AWzYd: AeroSync Sync-tab local_sync_run refuses File > Quit while pending and allows it after settlement', async () => {
     const aeroSyncBusyRef = { current: false };
     let resolveLocalSync!: (report: Record<string, unknown>) => void;

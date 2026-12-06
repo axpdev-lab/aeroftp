@@ -521,9 +521,16 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         try {
             await onSave(content);
             setOriginalContent(content);
-            setHasChanges(false);
+            // If the user typed while `onSave` was pending, only `content` was
+            // saved: keep the buffer marked modified so File > Quit does not
+            // discard newer unsaved edits (Greptile 7AXqT1).
+            const stillDirty =
+                typeof editorRef.current?.getValue === 'function'
+                    ? editorRef.current.getValue() !== content
+                    : false;
+            setHasChanges(stillDirty);
             if (typeof onDirtyChangeRef !== 'undefined') {
-                onDirtyChangeRef.current?.(false);
+                onDirtyChangeRef.current?.(stillDirty);
             }
         } catch {
             // Refused or failed (the caller has said why): the buffer is

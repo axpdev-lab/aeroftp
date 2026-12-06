@@ -113,9 +113,22 @@ static ACTIVE: LazyLock<AsyncMutex<HashMap<String, ActiveMount>>> =
 /// Ids with a stop in progress. A pending stop keeps ownership of its id:
 /// `start_mount` refuses the id until the stop completes, and the timeout
 /// reinsert must not replace an entry another start created (7AOzGE).
-/// Lock order everywhere: ACTIVE first, then STOPPING.
+/// Lock order everywhere: ACTIVE -> STOPPING -> PENDING_UNMAP.
 static STOPPING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Mounts whose child exited during stop, but whose Windows drive unmap
+/// (`net use <drive> /delete /yes`) failed (Greptile 7AXqTx, 7AXqT5).
+/// Tracked only for mounts this manager started and stopped, so deleting an
+/// unrelated stopped mount never disconnects another network share, while a
+/// failed unmap stays retryable through `stop_mount`, `stop_and_delete_config`,
+/// and `stop_all`.
+static PENDING_UNMAP: LazyLock<std::sync::Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+static TEST_UNMAP_FAIL: LazyLock<std::sync::Mutex<HashMap<String, bool>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Test hook: the next `stop_mount_outcome(id)` for a matching mount id returns
 /// this forced outcome, scoped by id so parallel tests never steal each other's
@@ -662,16 +675,6 @@ where
         }
         StorageMode::Sidecar => sidecar_registry,
     };
-    #[cfg(windows)]
-    if outcome == StopOutcome::NotRunning {
-        if let Some(cfg) = registry.mounts.iter().find(|m| m.id == id) {
-            if let Some(drive) = windows_drive_letter(&cfg.mountpoint) {
-                if std::path::Path::new(&format!("{}\\", drive)).exists() {
-                    unmap_windows_drive(&cfg.mountpoint)?;
-                }
-            }
-        }
-    }
     let before = registry.mounts.len();
     registry.mounts.retain(|m| m.id != id);
     if registry.mounts.len() == before {
@@ -790,7 +793,7 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
         if active.contains_key(id) {
             return Err(format!("Mount '{}' is already running", cfg.name));
         }
-        // A stop in progress still owns the id: refuse until it completes.
+        // A stop or pending Windows drive cleanup still owns the id: refuse until it completes.
         if STOPPING
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -798,6 +801,16 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
         {
             return Err(format!(
                 "Mount '{}' is stopping; retry once it finishes",
+                cfg.name
+            ));
+        }
+        if PENDING_UNMAP
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(id)
+        {
+            return Err(format!(
+                "Mount '{}' still has pending drive cleanup; retry unmount first",
                 cfg.name
             ));
         }
@@ -882,6 +895,16 @@ async fn publish_active_mount(id: &str, name: &str, mount: ActiveMount) -> Resul
     {
         return Err(format!(
             "Mount '{}' is stopping; retry once it finishes",
+            name
+        ));
+    }
+    if PENDING_UNMAP
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(id)
+    {
+        return Err(format!(
+            "Mount '{}' still has pending drive cleanup; retry unmount first",
             name
         ));
     }
@@ -1003,6 +1026,38 @@ fn unmap_windows_drive(mountpoint: &str) -> Result<(), String> {
     )
 }
 
+fn finish_post_exit_unmap(id: &str, mountpoint: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(should_fail) = TEST_UNMAP_FAIL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id)
+        .copied()
+    {
+        return unmap_windows_drive_with(
+            mountpoint,
+            |_| {
+                if should_fail {
+                    Err("injected drive unmap failure".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| should_fail,
+        );
+    }
+    #[cfg(windows)]
+    {
+        let _ = id;
+        unmap_windows_drive(mountpoint)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, mountpoint);
+        Ok(())
+    }
+}
+
 /// Stop an active mount via SIGTERM (CLI handles graceful FUSE unmount).
 pub async fn stop_mount(id: &str) -> Result<(), String> {
     match stop_mount_outcome(id).await {
@@ -1029,9 +1084,39 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
         let Some(entry) = active.remove(id) else {
             // A pending stop owns the id: its entry is out of ACTIVE but the
             // id is in STOPPING, so the mount is stopping, not gone.
-            let stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+            let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
             if stopping.contains(id) {
                 return StopOutcome::AlreadyStopping;
+            }
+            // Retry pending Windows drive cleanup for a mount this manager
+            // previously stopped whose `net use /delete` failed (7AXqT5).
+            let pending_mp = PENDING_UNMAP
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(id)
+                .cloned();
+            if let Some(mp) = pending_mp {
+                stopping.insert(id.to_string());
+                drop(stopping);
+                drop(active);
+                return match finish_post_exit_unmap(id, &mp) {
+                    Ok(()) => {
+                        let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+                        PENDING_UNMAP
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(id);
+                        stopping.remove(id);
+                        StopOutcome::Stopped
+                    }
+                    Err(e) => {
+                        STOPPING
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(id);
+                        StopOutcome::Failed(e)
+                    }
+                };
             }
             return StopOutcome::NotRunning;
         };
@@ -1104,18 +1189,23 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
             id
         ));
     }
-    #[cfg(windows)]
-    if let Err(e) = unmap_windows_drive(&entry.mountpoint) {
-        STOPPING
+    if let Err(e) = finish_post_exit_unmap(id, &entry.mountpoint) {
+        let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+        PENDING_UNMAP
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string(), entry.mountpoint);
+        stopping.remove(id);
+        return StopOutcome::Failed(e);
+    }
+    {
+        let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+        PENDING_UNMAP
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(id);
-        return StopOutcome::Failed(e);
+        stopping.remove(id);
     }
-    STOPPING
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(id);
 
     StopOutcome::Stopped
 }
@@ -1192,17 +1282,20 @@ pub async fn open_in_explorer(id: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to open file manager: {}", e))
 }
 
-/// Stop every active mount (used on app quit). Collects the union of `ACTIVE`
-/// and `STOPPING` (under `ACTIVE` then `STOPPING`, matching `stop_mount_outcome`
-/// lock order) so mounts already mid-teardown are also reported as failures and
-/// keep quit retryable without restarting mounts that already stopped
-/// (outside-diff mount_manager.rs:958).
+/// Stop every active mount (used on app quit). Collects the union of `ACTIVE`,
+/// `STOPPING`, and `PENDING_UNMAP` (under `ACTIVE` -> `STOPPING` ->
+/// `PENDING_UNMAP` lock order) so mounts already mid-teardown or with failed
+/// Windows drive cleanup remain retryable and keep quit open without restarting
+/// mounts that already stopped (outside-diff mount_manager.rs:958, Greptile
+/// 7AXqT5).
 pub async fn stop_all() -> Result<(), Vec<String>> {
     let ids: Vec<String> = {
         let active = ACTIVE.lock().await;
         let stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+        let pending_unmap = PENDING_UNMAP.lock().unwrap_or_else(|p| p.into_inner());
         let mut seen: std::collections::HashSet<String> = active.keys().cloned().collect();
         seen.extend(stopping.iter().cloned());
+        seen.extend(pending_unmap.keys().cloned());
         seen.into_iter().collect()
     };
     let mut failures = Vec::new();
@@ -2882,6 +2975,112 @@ mod tests {
         stop_all()
             .await
             .expect("retry stop_all after teardown completes must succeed");
+    }
+
+    /// Greptile #1685 (7AXqT5 + 7AXqTx):
+    /// 1) When Windows drive unmap fails after the child exits, the mount stays
+    ///    tracked in `PENDING_UNMAP` so `stop_mount`, `stop_and_delete_config`,
+    ///    and `stop_all` all retry the unmap until it succeeds.
+    /// 2) Deleting an unrelated stopped mount (never in `PENDING_UNMAP`) never
+    ///    attempts to unmap another drive assigned to that letter.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_drive_unmap_stays_tracked_and_retries_through_stop_all() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("mounts.json");
+        let id = "t-pending-unmap-retry";
+        let stopped_id = "t-unrelated-stopped";
+        upsert_config_at(test_mount(id, dir.path()), &sidecar, None).unwrap();
+        upsert_config_at(test_mount(stopped_id, dir.path()), &sidecar, None).unwrap();
+
+        // 1) Deleting an unrelated stopped mount must never run unmap even if
+        // TEST_UNMAP_FAIL would fail for its id (7AXqTx).
+        TEST_UNMAP_FAIL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(stopped_id.to_string(), true);
+        stop_and_delete_config_at(stopped_id, &sidecar, None)
+            .await
+            .expect("unrelated stopped mount must delete without touching any drive mapping");
+        TEST_UNMAP_FAIL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(stopped_id);
+
+        // 2) Active mount stops its child, but drive unmap fails -> stays
+        // tracked in PENDING_UNMAP, blocks delete and stop_all until retry succeeds (7AXqT5).
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30").kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap_or(0);
+        publish_active_mount(
+            id,
+            "WinDriveMount",
+            ActiveMount {
+                child,
+                pid,
+                started_at: String::new(),
+                mountpoint: "Z:".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        TEST_UNMAP_FAIL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string(), true);
+
+        let err = stop_mount(id)
+            .await
+            .expect_err("failed drive unmap must return Err");
+        assert!(err.contains("Z:"), "{err}");
+        assert!(
+            PENDING_UNMAP
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(id),
+            "failed drive unmap must stay tracked in PENDING_UNMAP"
+        );
+
+        // Deleting while unmap still fails must keep the saved config.
+        let del_err = stop_and_delete_config_at(id, &sidecar, None)
+            .await
+            .expect_err("delete must refuse while drive unmap still fails");
+        assert!(del_err.contains("Z:"), "{del_err}");
+        assert!(load_registry_at(&sidecar, None)
+            .mounts
+            .iter()
+            .any(|m| m.id == id));
+
+        // stop_all must ALSO see the pending unmap and fail while unmap fails.
+        let all_errs = stop_all()
+            .await
+            .expect_err("stop_all must retry pending drive cleanup and fail while unmap fails");
+        assert!(all_errs.iter().any(|e| e.contains("Z:")), "{all_errs:?}");
+
+        // Once unmap succeeds, retrying stop_all clears PENDING_UNMAP cleanly.
+        TEST_UNMAP_FAIL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string(), false);
+        stop_all()
+            .await
+            .expect("retry stop_all must succeed once drive unmap succeeds");
+        assert!(!PENDING_UNMAP
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(id));
+        TEST_UNMAP_FAIL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+
+        // Now deleting the config succeeds.
+        stop_and_delete_config_at(id, &sidecar, None)
+            .await
+            .expect("delete succeeds after drive cleanup completed");
     }
 
     #[cfg(windows)]
