@@ -275,11 +275,6 @@ pub enum RealWireError {
     FileListTooManyEntries {
         limit: usize,
     },
-    /// A uid/gid list (sent after the file list when incremental
-    /// recursion is off) declared a negative id.
-    InvalidIdListId {
-        id: i64,
-    },
     /// A path or a symlink target at or beyond [`MAXPATHLEN`]. rsync's
     /// `recv_file_entry` exits with "overflow" on the same condition,
     /// before reading a single byte of the name: it is a structural
@@ -471,9 +466,6 @@ impl fmt::Display for RealWireError {
             }
             RealWireError::FileListTooManyEntries { limit } => {
                 write!(f, "file list exceeds the {limit} entry limit")
-            }
-            RealWireError::InvalidIdListId { id } => {
-                write!(f, "uid/gid list declares negative id {id}")
             }
             RealWireError::PathTooLong {
                 field,
@@ -1685,15 +1677,23 @@ impl FileListCodecState {
         self.name = Some(entry.path.clone());
         self.mode = entry.mode;
         self.mtime = entry.mtime;
+        // The inherited id is the one last sent on the wire: an entry
+        // without XMIT_SAME_UID that has no uid sends 0, and 0 is what the
+        // next entry inherits, on both sides. `None` under XMIT_SAME_UID is
+        // the inheritance itself. Same for the gid.
         if options.preserve_uid {
-            if let Some(uid) = entry.uid {
-                self.uid = uid;
-            }
+            self.uid = match entry.uid {
+                Some(uid) => uid,
+                None if entry.flags & XMIT_SAME_UID != 0 => self.uid,
+                None => 0,
+            };
         }
         if options.preserve_gid {
-            if let Some(gid) = entry.gid {
-                self.gid = gid;
-            }
+            self.gid = match entry.gid {
+                Some(gid) => gid,
+                None if entry.flags & XMIT_SAME_GID != 0 => self.gid,
+                None => 0,
+            };
         }
         if let Some(rdev) = entry.rdev {
             self.rdev_major = rdev.major;
@@ -2814,7 +2814,7 @@ pub fn decode_file_list_entry(
         } else {
             None
         };
-        (Some(uid_raw), name)
+        (Some(wire_id(uid_raw)), name)
     };
 
     // --- 8. gid (varint) + optional GROUP_NAME_FOLLOWS ---------------------
@@ -2824,6 +2824,7 @@ pub fn decode_file_list_entry(
         (Some(state.gid), None)
     } else {
         let (gid_raw, consumed) = decode_varint(&buf[cursor..])?;
+        let gid_raw = wire_id(gid_raw);
         cursor += consumed;
         let name = if flags & XMIT_GROUP_NAME_FOLLOWS != 0 {
             if cursor >= buf.len() {
@@ -3343,6 +3344,19 @@ pub fn encode_file_list_entry(
         );
     }
 
+    // The name suffix decides XMIT_LONG_NAME, which goes out with the flags:
+    // rsync's sender sets it for any suffix above 255 bytes
+    // (`flist.c::send_file_entry`: `if (l2 > 255) xflags |= XMIT_LONG_NAME`),
+    // so a name that long is encoded, never refused. An NTFS or APFS name
+    // can exceed 255 UTF-8 bytes within its filesystem's limit.
+    let same_name = (entry.flags & XMIT_SAME_NAME) != 0;
+    let (l1, suffix) = compute_flist_name_split(&entry.path, state.previous_name(), same_name);
+    let flags = if suffix.len() > u8::MAX as usize {
+        entry.flags | XMIT_LONG_NAME
+    } else {
+        entry.flags
+    };
+
     // --- 1. Flags ---------------------------------------------------------
     // The bytes rsync's sender writes (`flist.c::send_file_entry`):
     //   varint:  write_varint(f, xflags ? xflags : XMIT_EXTENDED_FLAGS);
@@ -3360,10 +3374,10 @@ pub fn encode_file_list_entry(
     // (a directory with no other flag) has, and must go back out in the
     // same two bytes.
     if options.xfer_flags_as_varint {
-        let xflags = if entry.flags == 0 {
+        let xflags = if flags == 0 {
             XMIT_EXTENDED_FLAGS
         } else {
-            entry.flags
+            flags
         };
         out.extend_from_slice(&encode_varint(xflags as i32));
     } else {
@@ -3381,12 +3395,12 @@ pub fn encode_file_list_entry(
         // (an assert, not a debug_assert: release builds must not ship the
         // truncation either).
         assert!(
-            entry.flags <= 0xFFFF,
+            flags <= 0xFFFF,
             "entry {:?} has flags {:#x}, wider than the classic two-byte encoding",
             entry.path,
-            entry.flags
+            flags
         );
-        let mut xflags = entry.flags;
+        let mut xflags = flags;
         if xflags == 0 && !is_directory_mode(entry.mode) {
             xflags |= XMIT_TOP_DIR;
         }
@@ -3404,23 +3418,14 @@ pub fn encode_file_list_entry(
     }
 
     // --- 2. Name length + suffix bytes -----------------------------------
-    let same_name = (entry.flags & XMIT_SAME_NAME) != 0;
-    let (l1, suffix) = compute_flist_name_split(&entry.path, state.previous_name(), same_name);
+    // A suffix above 255 bytes always has XMIT_LONG_NAME here (see above),
+    // so the one-byte length never cuts it.
     if same_name {
         out.push(l1 as u8);
     }
-    if (entry.flags & XMIT_LONG_NAME) != 0 {
+    if (flags & XMIT_LONG_NAME) != 0 {
         out.extend_from_slice(&encode_varint(suffix.len() as i32));
     } else {
-        // rsync sets XMIT_LONG_NAME for any suffix above 255 bytes; without
-        // it the length would be cut to its low byte and the rest of the
-        // name read as the next field.
-        assert!(
-            suffix.len() <= u8::MAX as usize,
-            "entry {:?}: a name suffix of {} bytes needs XMIT_LONG_NAME",
-            entry.path_lossy(),
-            suffix.len()
-        );
         out.push(suffix.len() as u8);
     }
     out.extend_from_slice(suffix);
@@ -3447,7 +3452,7 @@ pub fn encode_file_list_entry(
     // --- 7. uid + optional name ------------------------------------------
     if options.preserve_uid && (entry.flags & XMIT_SAME_UID) == 0 {
         let uid_value = entry.uid.unwrap_or(0);
-        out.extend_from_slice(&encode_varint(uid_value as i32));
+        out.extend_from_slice(&encode_varint(id_on_wire(uid_value)));
         if (entry.flags & XMIT_USER_NAME_FOLLOWS) != 0 {
             let name = entry.uid_name.as_deref().unwrap_or("");
             assert!(
@@ -3463,7 +3468,7 @@ pub fn encode_file_list_entry(
     // --- 8. gid + optional name ------------------------------------------
     if options.preserve_gid && (entry.flags & XMIT_SAME_GID) == 0 {
         let gid_value = entry.gid.unwrap_or(0);
-        out.extend_from_slice(&encode_varint(gid_value as i32));
+        out.extend_from_slice(&encode_varint(id_on_wire(gid_value)));
         if (entry.flags & XMIT_GROUP_NAME_FOLLOWS) != 0 {
             let name = entry.gid_name.as_deref().unwrap_or("");
             assert!(
@@ -3683,6 +3688,22 @@ fn read_byte_len_name(
     Ok((name, 1 + len))
 }
 
+/// A uid or gid as read off the wire. rsync sends ids through a signed
+/// 32-bit varint and reads them back into the unsigned `id_t`
+/// (`uidlist.c::recv_id_list`, `flist.c::recv_file_entry`), so an id at or
+/// above 2^31 arrives negative: it is taken back as the same 32 bits,
+/// unsigned.
+pub(crate) fn wire_id(raw: i64) -> i64 {
+    i64::from(raw as i32 as u32)
+}
+
+/// The signed 32-bit varint value a uid or gid goes out as, the inverse of
+/// [`wire_id`]: the low 32 bits of the id, an id at or above 2^31 included.
+/// Ids come from the 32-bit `uid_t` and `gid_t`.
+pub(crate) fn id_on_wire(id: i64) -> i32 {
+    id as u32 as i32
+}
+
 /// Decode one uid or gid list. `id0_names` is the negotiated
 /// `CF_ID0_NAMES` compat flag. Returns the list and the bytes consumed.
 pub fn decode_id_list(buf: &[u8], id0_names: bool) -> Result<(IdNameList, usize), RealWireError> {
@@ -3694,9 +3715,7 @@ pub fn decode_id_list(buf: &[u8], id0_names: bool) -> Result<(IdNameList, usize)
         if id == 0 {
             break;
         }
-        if id < 0 {
-            return Err(RealWireError::InvalidIdListId { id });
-        }
+        let id = wire_id(id);
         let (name, consumed) = read_byte_len_name(buf, cursor, "id_list_name_len")?;
         cursor += consumed;
         list.names.push((id, name));
@@ -3723,10 +3742,10 @@ pub fn encode_id_list(list: &IdNameList, id0_names: bool) -> Vec<u8> {
     };
     for (id, name) in &list.names {
         assert!(
-            *id > 0 && *id <= i64::from(i32::MAX),
-            "id list entry {id} is not a positive varint id (0 terminates the list)"
+            *id > 0 && *id <= i64::from(u32::MAX),
+            "id list entry {id} is not a 32-bit id other than 0 (0 terminates the list)"
         );
-        out.extend_from_slice(&encode_varint(*id as i32));
+        out.extend_from_slice(&encode_varint(id_on_wire(*id)));
         push_name(&mut out, name);
     }
     out.extend_from_slice(&encode_varint(0));
@@ -3893,20 +3912,33 @@ impl FileListStreamDecoder {
             return Ok(None);
         }
         let buf = &self.pending[self.start..];
-        match decode_file_list_entry(buf, &self.options, &mut self.state) {
+        // Decoded against a copy of the state: an entry refused by a limit
+        // leaves the cursor, the count and the inherited state where they
+        // were, so `into_parts` still returns its bytes. Both limits hold
+        // however the sender split the stream: a complete entry is measured
+        // by what it consumed, as an incomplete one is by what is buffered.
+        let mut next = self.state.clone();
+        match decode_file_list_entry(buf, &self.options, &mut next) {
             Ok((outcome, consumed)) => {
-                self.start += consumed;
                 match outcome {
                     FileListDecodeOutcome::EndOfList { .. } => self.finished = true,
                     FileListDecodeOutcome::Entry(_) => {
-                        self.entries += 1;
-                        if self.entries > self.max_entries {
+                        if consumed > self.max_entry_bytes {
+                            return Err(RealWireError::FileListEntryTooLarge {
+                                limit: self.max_entry_bytes,
+                                buffered: consumed,
+                            });
+                        }
+                        if self.entries >= self.max_entries {
                             return Err(RealWireError::FileListTooManyEntries {
                                 limit: self.max_entries,
                             });
                         }
+                        self.entries += 1;
                     }
                 }
+                self.start += consumed;
+                self.state = next;
                 Ok(Some(outcome))
             }
             Err(err) if is_incomplete_entry(&err) => {

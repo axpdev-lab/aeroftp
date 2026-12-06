@@ -276,16 +276,17 @@ fn decode_session(app: &[u8], opts: &FileListDecodeOptions, inc: bool) -> Vec<De
 
 /// The same session through [`FileListStreamDecoder`], fed `chunk` bytes at
 /// a time, with one codec state handed from segment to segment through
-/// `into_parts`. Returns each list's entries and the final state.
+/// `into_parts`. Returns each list's entries with the `io_error` of its
+/// terminator, and the final state.
 fn stream_session(
     app: &[u8],
     opts: FileListDecodeOptions,
     inc: bool,
     chunk: usize,
-) -> (Vec<Vec<FileListEntry>>, FileListCodecState) {
+) -> (Vec<(Vec<FileListEntry>, i32)>, FileListCodecState) {
     let placeholder = || FileListStreamDecoder::new(opts, FileListCodecState::new(), 0);
     let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), usize::MAX);
-    let mut lists = vec![Vec::new()];
+    let mut lists = vec![(Vec::new(), 0)];
     let mut between: Option<(FileListCodecState, Vec<u8>)> = None;
     let mut ndx_state = NdxState::new();
     for piece in app.chunks(chunk) {
@@ -307,16 +308,17 @@ fn stream_session(
                 assert!(ndx <= NDX_FLIST_OFFSET, "segment marker, got ndx {ndx}");
                 decoder = FileListStreamDecoder::new(opts, state, usize::MAX);
                 decoder.feed(&pending[n..]);
-                lists.push(Vec::new());
+                lists.push((Vec::new(), 0));
             }
             match decoder
                 .next_outcome()
                 .expect("no hard error while streaming")
             {
                 Some(FileListDecodeOutcome::Entry(entry)) => {
-                    lists.last_mut().expect("a list").push(entry)
+                    lists.last_mut().expect("a list").0.push(entry)
                 }
-                Some(FileListDecodeOutcome::EndOfList { .. }) => {
+                Some(FileListDecodeOutcome::EndOfList { io_error }) => {
+                    lists.last_mut().expect("a list").1 = io_error;
                     let (state, rest) = std::mem::replace(&mut decoder, placeholder()).into_parts();
                     if !inc {
                         return (lists, state);
@@ -1311,8 +1313,14 @@ fn b1_every_decodable_capture_round_trips_and_streams_byte_by_byte() {
 
         let chunk = if run.starts_with("p8") { 997 } else { 1 };
         let (streamed, state) = stream_session(app, opts, inc, chunk);
-        let expected: Vec<Vec<FileListEntry>> = lists.iter().map(|l| l.entries.clone()).collect();
-        assert_eq!(streamed, expected, "{run}: streamed lists");
+        let expected: Vec<(Vec<FileListEntry>, i32)> = lists
+            .iter()
+            .map(|l| (l.entries.clone(), l.io_error))
+            .collect();
+        assert_eq!(
+            streamed, expected,
+            "{run}: streamed lists and their io_error"
+        );
         let mut batch_state = FileListCodecState::new();
         for list in &lists {
             decode_list(app, list.start, &opts, &mut batch_state);
@@ -1580,20 +1588,243 @@ fn b1_protocol_below_30_is_refused_by_name() {
     );
 }
 
-/// A suffix above 255 bytes needs XMIT_LONG_NAME; without it the length
-/// would be cut to its low byte and the rest of the name read as fields.
+/// CodeRabbit CLI on #1645: a name suffix above 255 bytes is encoded with
+/// XMIT_LONG_NAME, set by the encoder as rsync's sender sets it, instead of
+/// a panic of the upload task. An NTFS or APFS name can be that long: 130
+/// times `é` plus `.bin` is 264 UTF-8 bytes. 255 bytes keeps the one-byte
+/// length; 256 takes the varint, in both flag dialects.
 #[test]
-#[should_panic(expected = "needs XMIT_LONG_NAME")]
-fn b1_encoder_refuses_a_long_suffix_without_long_name() {
+fn b1_encoder_sets_long_name_for_a_suffix_above_255_bytes() {
+    let ntfs = format!("{}.bin", "é".repeat(130));
+    assert_eq!(ntfs.len(), 264);
+    for varint in [true, false] {
+        let opts = FileListDecodeOptions {
+            xfer_flags_as_varint: varint,
+            ..options(false, false)
+        };
+        for path in [
+            "s".repeat(255).into_bytes(),
+            "s".repeat(256).into_bytes(),
+            ntfs.clone().into_bytes(),
+        ] {
+            let entry = FileListEntry {
+                path: path.clone(),
+                ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+            };
+            let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
+            let (outcome, used) =
+                decode_file_list_entry(&bytes, &opts, &mut FileListCodecState::new()).unwrap();
+            assert_eq!(used, bytes.len(), "varint={varint} len={}", path.len());
+            let FileListDecodeOutcome::Entry(decoded) = outcome else {
+                panic!("an entry, not the end of the list");
+            };
+            assert_eq!(decoded.path, path);
+            assert_eq!(
+                decoded.flags & XMIT_LONG_NAME != 0,
+                path.len() > 255,
+                "varint={varint} len={}",
+                path.len()
+            );
+        }
+    }
+}
+
+/// CodeRabbit CLI on #1645: rsync carries ids through a signed varint read
+/// back into the unsigned `id_t`, so uid 2147483648 is negative on the
+/// wire. The id list and the file list entry take it back unsigned and send
+/// it in the same bytes; the list's terminator still ends it.
+#[test]
+fn b1_ids_at_or_above_2_pow_31_cross_the_wire_unsigned() {
+    let high: i64 = 2_147_483_648;
+    let list = IdNameList {
+        names: vec![
+            (high, "big".to_string()),
+            (u32::MAX as i64, "top".to_string()),
+        ],
+        id0_name: None,
+    };
+    let bytes = encode_id_list(&list, false);
+    let mut expected = encode_varint(i32::MIN);
+    expected.extend_from_slice(&[3, b'b', b'i', b'g']);
+    expected.extend_from_slice(&encode_varint(-1));
+    expected.extend_from_slice(&[3, b't', b'o', b'p']);
+    expected.extend_from_slice(&encode_varint(0));
+    assert_eq!(bytes, expected);
+    let (decoded, used) = decode_id_list(&bytes, false).unwrap();
+    assert_eq!(used, bytes.len(), "the terminator ends the list");
+    assert_eq!(decoded, list);
+
+    let opts = options(true, false);
     let entry = FileListEntry {
-        path: "s".repeat(300).into_bytes(),
+        uid: Some(high),
+        gid: Some(u32::MAX as i64),
         ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
     };
-    encode_file_list_entry(
-        &entry,
-        &options(false, false),
-        &mut FileListCodecState::new(),
+    let mut enc = FileListCodecState::new();
+    let bytes = encode_file_list_entry(&entry, &opts, &mut enc);
+    let mut dec = FileListCodecState::new();
+    let (outcome, _) = decode_file_list_entry(&bytes, &opts, &mut dec).unwrap();
+    assert_eq!(outcome, FileListDecodeOutcome::Entry(entry));
+    assert_eq!(dec, enc);
+}
+
+/// CodeRabbit CLI on #1645: an entry with `-o` and no uid sends 0, and 0 is
+/// what the next entry inherits; the encoder used to keep the uid before it,
+/// so a later XMIT_SAME_UID entry carrying that uid passed its check while
+/// the peer inherited 0. Both ends now hold the same state after every
+/// entry. Same for the gid.
+#[test]
+fn b1_an_explicit_missing_id_is_the_one_inherited_next() {
+    let opts = options(true, false);
+    let entries = [
+        FileListEntry {
+            path: b"a".to_vec(),
+            uid: Some(1000),
+            gid: Some(1000),
+            ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+        },
+        FileListEntry {
+            path: b"b".to_vec(),
+            ..regular_entry(FILE_MODE, MTIME, XMIT_SAME_MODE | XMIT_SAME_TIME)
+        },
+        FileListEntry {
+            path: b"c".to_vec(),
+            ..regular_entry(
+                FILE_MODE,
+                MTIME,
+                XMIT_SAME_MODE | XMIT_SAME_TIME | XMIT_SAME_UID | XMIT_SAME_GID,
+            )
+        },
+    ];
+    let mut enc = FileListCodecState::new();
+    let mut dec = FileListCodecState::new();
+    let mut inherited = Vec::new();
+    for entry in &entries {
+        let bytes = encode_file_list_entry(entry, &opts, &mut enc);
+        let (outcome, _) = decode_file_list_entry(&bytes, &opts, &mut dec).unwrap();
+        let FileListDecodeOutcome::Entry(decoded) = outcome else {
+            panic!("an entry");
+        };
+        inherited.push((decoded.uid, decoded.gid));
+        assert_eq!(
+            dec,
+            enc,
+            "{:?}: both ends hold the same state",
+            entry.path_lossy()
+        );
+    }
+    assert_eq!(
+        inherited,
+        vec![
+            (Some(1000), Some(1000)),
+            (Some(0), Some(0)),
+            (Some(0), Some(0))
+        ]
     );
+}
+
+/// CodeRabbit CLI on #1645: an entry refused by the entry count limit used
+/// to move the cursor, the count and the inherited state first, so
+/// `into_parts` dropped its bytes. It now leaves all three as they were. A
+/// terminator right after the last allowed entry is still accepted.
+#[test]
+fn b1_an_entry_over_the_count_limit_is_not_consumed() {
+    let opts = options(false, false);
+    let first = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    let second = FileListEntry {
+        path: b"g".to_vec(),
+        ..regular_entry(FILE_MODE, MTIME, XMIT_SAME_MODE | XMIT_SAME_TIME)
+    };
+    let mut enc = FileListCodecState::new();
+    let first_bytes = encode_file_list_entry(&first, &opts, &mut enc);
+    let after_first = enc.clone();
+    let second_bytes = encode_file_list_entry(&second, &opts, &mut enc);
+
+    let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1);
+    decoder.feed(&first_bytes);
+    decoder.feed(&second_bytes);
+    assert!(matches!(
+        decoder.next_outcome(),
+        Ok(Some(FileListDecodeOutcome::Entry(_)))
+    ));
+    assert_eq!(
+        decoder.next_outcome(),
+        Err(RealWireError::FileListTooManyEntries { limit: 1 })
+    );
+    assert_eq!(decoder.entries_decoded(), 1);
+    let (state, rest) = decoder.into_parts();
+    assert_eq!(state, after_first);
+    assert_eq!(rest, second_bytes, "the refused entry's bytes are kept");
+
+    let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1);
+    decoder.feed(&first_bytes);
+    decoder.feed(&encode_file_list_terminator(&opts, 0));
+    assert!(matches!(
+        decoder.next_outcome(),
+        Ok(Some(FileListDecodeOutcome::Entry(_)))
+    ));
+    assert_eq!(
+        decoder.next_outcome(),
+        Ok(Some(FileListDecodeOutcome::EndOfList { io_error: 0 }))
+    );
+}
+
+/// CodeRabbit CLI on #1645: the per-entry byte ceiling applied only to an
+/// entry still incomplete, so the same oversized entry passed when it
+/// arrived in one chunk. It is refused however the stream is split, and a
+/// chunk holding several entries within the ceiling is accepted.
+#[test]
+fn b1_the_entry_byte_ceiling_does_not_depend_on_the_chunking() {
+    let opts = options(false, false);
+    let big = FileListEntry {
+        path: "p".repeat(3000).into_bytes(),
+        ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+    };
+    let bytes = encode_file_list_entry(&big, &opts, &mut FileListCodecState::new());
+    for chunk in [64, bytes.len()] {
+        let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), usize::MAX)
+            .with_max_entry_bytes(1024);
+        let mut refused = None;
+        for piece in bytes.chunks(chunk) {
+            decoder.feed(piece);
+            match decoder.next_outcome() {
+                Ok(None) => continue,
+                Ok(Some(outcome)) => panic!("chunk {chunk}: accepted {outcome:?}"),
+                Err(e) => {
+                    refused = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(
+            matches!(
+                refused,
+                Some(RealWireError::FileListEntryTooLarge { limit: 1024, .. })
+            ),
+            "chunk {chunk}: {refused:?}"
+        );
+        assert_eq!(decoder.entries_decoded(), 0, "chunk {chunk}");
+    }
+
+    let mut enc = FileListCodecState::new();
+    let mut several = Vec::new();
+    for name in ["a", "b", "c"] {
+        let entry = FileListEntry {
+            path: name.repeat(400).into_bytes(),
+            ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+        };
+        several.extend_from_slice(&encode_file_list_entry(&entry, &opts, &mut enc));
+    }
+    assert!(several.len() > 1024);
+    let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), usize::MAX)
+        .with_max_entry_bytes(1024);
+    decoder.feed(&several);
+    for _ in 0..3 {
+        assert!(matches!(
+            decoder.next_outcome(),
+            Ok(Some(FileListDecodeOutcome::Entry(_)))
+        ));
+    }
 }
 
 /// Without `-l` the peer expects no target: sending one would be read as
@@ -2837,6 +3068,10 @@ mod b3_2_reactive {
         /// One raw out-of-band mux frame (e.g. MSG_NO_SEND), released
         /// eagerly in event order, for hand-built fixtures.
         Oob(Vec<u8>),
+        /// A change to the local tree, run once our outbound carries the
+        /// request for ndx and before the next event: what another local
+        /// process does while the receiver waits for the sender.
+        Act(i32, LocalAct),
     }
 
     /// The client's (generator's) app stream from `capture_in.bin`.
@@ -3384,6 +3619,15 @@ mod b3_2_reactive {
     /// unlocks at our k-th NDX_DONE (never at the capture's offset), and a
     /// segment unlocks when we have sent at least as many NDX_DONE as echoes
     /// precede it in the capture's sender stream (the lookahead model, Q2).
+    /// The change a [`ReplayEvent::Act`] makes.
+    struct LocalAct(Box<dyn FnOnce() + Send>);
+
+    impl std::fmt::Debug for LocalAct {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("LocalAct")
+        }
+    }
+
     async fn run_feeder(
         tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         preamble: Vec<u8>,
@@ -3441,6 +3685,10 @@ mod b3_2_reactive {
                     let need = echo_total + 2;
                     wait_for(&outbound, run, |_, dones| dones >= need as i32).await;
                     let _ = tx.send(mux_frame_pub(&bytes)).await;
+                }
+                ReplayEvent::Act(n, act) => {
+                    wait_for(&outbound, run, |req, _| req.contains(&n)).await;
+                    (act.0)();
                 }
             }
         }
@@ -4030,6 +4278,16 @@ mod b3_2_reactive {
         }
 
         async fn run_session(inc: bool, events: Vec<ReplayEvent>, echo_total: usize) -> Session {
+            run_session_in(inc, events, echo_total, tempfile::tempdir().unwrap()).await
+        }
+
+        /// [`run_session`] into a destination the test prepared.
+        async fn run_session_in(
+            inc: bool,
+            events: Vec<ReplayEvent>,
+            echo_total: usize,
+            dest: tempfile::TempDir,
+        ) -> Session {
             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
             let outbound: SharedOutbound = Arc::new(Mutex::new(Vec::new()));
             let feeder_outbound = outbound.clone();
@@ -4048,7 +4306,6 @@ mod b3_2_reactive {
             d.perform_preamble_exchange(31, "xxh128", "none")
                 .await
                 .unwrap();
-            let dest = tempfile::tempdir().unwrap();
             let dl_opts = TreeDownloadOptions::default();
             let mut sink = CollectingSink::default();
             let res = tokio::time::timeout(
@@ -4066,6 +4323,203 @@ mod b3_2_reactive {
 
         fn ndx_done_bytes(ndx_state: &mut NdxState) -> Vec<u8> {
             encode_ndx(NDX_DONE, ndx_state)
+        }
+
+        /// The closing frames of a noinc session with no directory: the
+        /// three NDX_DONE echoes, the summary for `total_size`, the final
+        /// NDX_DONE. With `coalesce` the last echo and the summary share
+        /// one MSG_DATA frame.
+        fn closing_events(total_size: i64, coalesce: bool, ns: &mut NdxState) -> Vec<ReplayEvent> {
+            let mut events = Vec::new();
+            for i in 0..3 {
+                let mut bytes = ndx_done_bytes(ns);
+                if coalesce && i == 2 {
+                    bytes.extend_from_slice(&summary_bytes(total_size));
+                }
+                events.push(ReplayEvent::Echo(bytes));
+            }
+            if !coalesce {
+                events.push(ReplayEvent::Stats(summary_bytes(total_size)));
+            }
+            events.push(ReplayEvent::FinalDone(ndx_done_bytes(ns)));
+            events
+        }
+
+        fn row(outcome: &TreeDownloadOutcome, ndx: i32) -> EntryResult {
+            outcome
+                .results
+                .iter()
+                .find(|(n, _)| *n == ndx)
+                .unwrap_or_else(|| panic!("row for ndx {ndx}"))
+                .1
+        }
+
+        /// CodeRabbit CLI on #1648: when the last NDX_DONE echo and the
+        /// summary arrive in one MSG_DATA frame, the summary bytes the echo
+        /// loop left unread must reach the summary reader; the session used
+        /// to wait for a frame that never came. Separate frames still work.
+        #[tokio::test]
+        async fn a_summary_sharing_the_last_echo_frame_is_read() {
+            let content = b"one file".to_vec();
+            for coalesce in [true, false] {
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[file_entry(
+                    "a.bin", &content,
+                )]))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    file_answer(0, &content, &mut ns),
+                ));
+                events.extend(closing_events(content.len() as i64, coalesce, &mut ns));
+                let s = run_session(false, events, 3).await;
+                let outcome = s
+                    .outcome
+                    .unwrap_or_else(|e| panic!("coalesce={coalesce}: {e:?}"));
+                assert_eq!(row(&outcome, 0), EntryResult::Committed);
+                assert_eq!(outcome.summary.total_size, content.len() as i64);
+                assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), content);
+            }
+        }
+
+        /// CodeRabbit CLI on #1648: data that rebuilds a file of another
+        /// size than the list announced, with a trailer that matches it,
+        /// was published as Committed. It now fails that entry and the old
+        /// local file stays.
+        #[tokio::test]
+        async fn a_file_rebuilt_at_another_size_is_not_published() {
+            let announced = b"eight by".to_vec();
+            let sent = b"six by".to_vec();
+            let dest = tempfile::tempdir().unwrap();
+            std::fs::write(dest.path().join("a.bin"), b"old").unwrap();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[file_entry(
+                "a.bin", &announced,
+            )]))];
+            events.push(ReplayEvent::ItemAnswer(0, file_answer(0, &sent, &mut ns)));
+            events.extend(closing_events(announced.len() as i64, false, &mut ns));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session goes on past the entry");
+            assert_eq!(
+                row(&outcome, 0),
+                EntryResult::Failed(EntryFailure::SizeMismatch {
+                    announced: 8,
+                    received: 6
+                })
+            );
+            assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), b"old");
+        }
+
+        /// CodeRabbit CLI on #1648: a directory entry over a regular file of
+        /// the same name took AlreadyExists for success, set the
+        /// directory's mode and date on the file and reported Committed.
+        /// The file is now left as it was and the entry fails naming the
+        /// conflict; an existing directory is still this entry.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_directory_entry_over_a_regular_file_leaves_the_file() {
+            use std::os::unix::fs::PermissionsExt;
+            for file_there in [true, false] {
+                let dest = tempfile::tempdir().unwrap();
+                let local = dest.path().join("reports");
+                let old_mtime = std::time::SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(1_600_000_000);
+                if file_there {
+                    std::fs::write(&local, b"keep").unwrap();
+                    std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&local)
+                        .unwrap()
+                        .set_modified(old_mtime)
+                        .unwrap();
+                } else {
+                    std::fs::create_dir(&local).unwrap();
+                }
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[dir_entry("reports")]))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    echo(0, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                events.extend(closing_events(0, false, &mut ns));
+                let s = run_session_in(false, events, 3, dest).await;
+                let outcome = s.outcome.expect("the session goes on past the entry");
+                if file_there {
+                    assert_eq!(
+                        row(&outcome, 0),
+                        EntryResult::Failed(EntryFailure::NotADirectoryLocally)
+                    );
+                    let meta = std::fs::symlink_metadata(&local).unwrap();
+                    assert!(meta.is_file());
+                    assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+                    assert_eq!(meta.modified().unwrap(), old_mtime);
+                    assert_eq!(std::fs::read(&local).unwrap(), b"keep");
+                } else {
+                    assert_eq!(row(&outcome, 0), EntryResult::Committed);
+                    assert!(local.is_dir());
+                }
+            }
+        }
+
+        /// CodeRabbit CLI on #1648: the delta was applied to the local file
+        /// as it was when the sender answered, read again, at a block size
+        /// computed again. A file replaced while the request was out (here
+        /// emptied) made the sender's copy tokens point past it and the
+        /// error closed the whole session after other files were published.
+        /// The delta now applies to the basis the request was signed from,
+        /// and the other file of the session lands as well.
+        #[tokio::test]
+        async fn a_basis_changed_while_the_request_is_out_fails_nothing_else() {
+            let content_a = b"first file of the session".to_vec();
+            let basis = b"BASIS-CONTENT-0123456789".to_vec();
+            let tail = b"+tail".to_vec();
+            let mut content_b = basis.clone();
+            content_b.extend_from_slice(&tail);
+            let dest = tempfile::tempdir().unwrap();
+            let local_b = dest.path().join("b.bin");
+            std::fs::write(&local_b, &basis).unwrap();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                file_entry("a.bin", &content_a),
+                file_entry("b.bin", &content_b),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                file_answer(0, &content_a, &mut ns),
+            ));
+            let emptied = local_b.clone();
+            events.push(ReplayEvent::Act(
+                1,
+                LocalAct(Box::new(move || std::fs::write(&emptied, b"").unwrap())),
+            ));
+            // The answer for b: echo, an empty sum_head, then raw tokens:
+            // a match of block 0 (token -1), the tail as a literal, the end
+            // token, and the whole-file trailer.
+            let mut answer_b = echo(1, TRANSFER_IFLAGS, &mut ns);
+            answer_b.extend_from_slice(&[0u8; 16]);
+            answer_b.extend_from_slice(&(-1i32).to_le_bytes());
+            answer_b.extend_from_slice(&(tail.len() as i32).to_le_bytes());
+            answer_b.extend_from_slice(&tail);
+            answer_b.extend_from_slice(&0i32.to_le_bytes());
+            answer_b.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&content_b)));
+            events.push(ReplayEvent::ItemAnswer(1, answer_b));
+            events.extend(closing_events(
+                (content_a.len() + content_b.len()) as i64,
+                false,
+                &mut ns,
+            ));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s
+                .outcome
+                .expect("one changed basis does not end the session");
+            assert_eq!(row(&outcome, 0), EntryResult::Committed);
+            assert_eq!(row(&outcome, 1), EntryResult::Committed);
+            assert_eq!(
+                std::fs::read(s.dest.path().join("a.bin")).unwrap(),
+                content_a
+            );
+            assert_eq!(std::fs::read(&local_b).unwrap(), content_b);
         }
 
         #[tokio::test]
