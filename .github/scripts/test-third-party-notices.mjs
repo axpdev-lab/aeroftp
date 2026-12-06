@@ -4200,6 +4200,24 @@ test('THIRD-PARTY-NOTICES.md contains expected critical crates and packages with
   assert.doesNotMatch(content, /\| aws-lc-fips-sys \|/);
 });
 
+test('russh-util fallback attributions name only the author on a versioned tag', () => {
+  // russh-util publishes no authors of its own. The parent russh manifest
+  // on the tag that contains that russh-util version lists one author.
+  // v0.66.1 is the tag whose russh-util crate is 0.66.0.
+  const expected = [
+    ['russh-util@0.52.0', 'v0.52.0'],
+    ['russh-util@0.66.0', 'v0.66.1'],
+  ];
+  for (const [key, tag] of expected) {
+    const entry = PINNED_FALLBACK_ATTRIBUTIONS[key];
+    assert.ok(entry, `${key} is pinned`);
+    assert.equal(entry.author, 'Pierre-Étienne Meunier <pe@pijul.org>');
+    assert.match(entry.source, new RegExp(`github.com/warp-tech/russh/blob/${tag}/russh/Cargo.toml`));
+    assert.doesNotMatch(entry.source, /blob\/main/);
+    assert.doesNotMatch(entry.author, /Eugeny|Pankov/);
+  }
+});
+
 test('fallback attributions: every pinned entry declares a non-empty source and fail fast if missing', () => {
   // No fixed count: a new dependency that needs a reviewed attribution adds
   // an entry, and each entry is checked for its source.
