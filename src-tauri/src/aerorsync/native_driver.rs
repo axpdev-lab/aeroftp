@@ -5919,6 +5919,15 @@ mod tests {
     /// SAME_UID/SAME_GID gating uid/gid out).
     /// The flags include `XMIT_LONG_NAME` so the suffix length is encoded
     /// as a varint: which the path length (9 chars) still fits in.
+    /// [`sample_file_list_entry`] announcing `size` bytes: a download
+    /// commits only a file rebuilt at the size its file list announced.
+    fn sample_file_list_entry_sized(path: &str, size: usize) -> FileListEntry {
+        FileListEntry {
+            size: size as i64,
+            ..sample_file_list_entry(path)
+        }
+    }
+
     fn sample_file_list_entry(path: &str) -> FileListEntry {
         // Flags: XMIT_LONG_NAME (0x0040) | XMIT_SAME_TIME (0x0080) |
         //        XMIT_SAME_UID (0x0008) | XMIT_SAME_GID (0x0010)
@@ -7875,7 +7884,7 @@ mod tests {
             preserve_devices: false,
             preserve_specials: false,
         };
-        let entry = sample_file_list_entry("target.bin");
+        let entry = sample_file_list_entry_sized("target.bin", 0);
         let entry_bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
         let term_bytes = encode_file_list_terminator(&opts, 0);
 
@@ -7913,7 +7922,7 @@ mod tests {
         assert_eq!(d.phase(), AerorsyncSessionPhase::Stub);
         assert_eq!(d.file_list().len(), 1);
         assert_eq!(d.file_list()[0].path, b"target.bin");
-        assert_eq!(d.file_list()[0].size, 4096);
+        assert_eq!(d.file_list()[0].size, 0);
         assert!(!d.committed());
     }
 
@@ -8873,7 +8882,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", 0),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -10266,7 +10275,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", expected_recon.len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -10667,7 +10676,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", b"BLK0".len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -11180,7 +11189,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", expected_recon.len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -11757,7 +11766,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", b"BLK1NEW-LITERAL-BYTESBLK2".len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -11998,7 +12007,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", b"BLK0".len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -12106,7 +12115,7 @@ mod tests {
             preserve_specials: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", b"BLK0".len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -13231,7 +13240,11 @@ mod tests {
     /// the sender trailer is the md5 of `baseline + literal`, so the
     /// fixture stays valid for a test that supplies its own baseline.
     fn streaming_fixture_inbound_over(baseline: &[u8], literal: &[u8]) -> Vec<u8> {
-        streaming_fixture_inbound_announcing(baseline, literal, 4096)
+        streaming_fixture_inbound_announcing(
+            baseline,
+            literal,
+            (baseline.len() + literal.len()) as i64,
+        )
     }
 
     /// `streaming_fixture_inbound_over` with an explicit file-list size
