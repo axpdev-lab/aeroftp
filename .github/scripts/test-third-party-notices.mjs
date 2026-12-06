@@ -4220,6 +4220,52 @@ test('russh-util fallback attributions name only the author on a versioned tag',
   }
 });
 
+test('fallback attributions do not claim a missing copyright for a whole repository', () => {
+  // "in repo" states more than a scan of the published crate. The class is
+  // every pinned source: none may still say that.
+  const broad = [];
+  for (const [key, entry] of Object.entries(PINNED_FALLBACK_ATTRIBUTIONS)) {
+    if (String(entry.source).includes('in repo')) broad.push(key);
+  }
+  assert.deepEqual(broad, []);
+  const published = [
+    'dispatch2@0.3.1',
+    'jni-macros@0.22.4',
+    'libappindicator-sys@0.9.0',
+    'objc2-app-kit@0.3.2',
+    'objc2-cloud-kit@0.3.2',
+    'objc2-core-data@0.3.2',
+    'objc2-core-foundation@0.3.2',
+    'objc2-core-graphics@0.3.2',
+    'objc2-core-image@0.3.2',
+    'objc2-core-location@0.3.2',
+    'objc2-core-services@0.3.2',
+    'objc2-core-text@0.3.2',
+    'objc2-core-wlan@0.3.2',
+    'objc2-encode@4.1.0',
+    'objc2-exception-helper@0.1.1',
+    'objc2-foundation@0.3.2',
+    'objc2-quartz-core@0.3.2',
+    'objc2-security@0.3.2',
+    'objc2-security-foundation@0.3.2',
+    'objc2-system-configuration@0.3.2',
+    'objc2-ui-kit@0.3.2',
+    'objc2-user-notifications@0.3.2',
+    'objc2-web-kit@0.3.2',
+    'rustls-platform-verifier-android@0.1.1',
+    'rustls-platform-verifier-android@0.2.0',
+    'webview2-com@0.38.2',
+    'webview2-com-macros@0.8.1',
+    'webview2-com-sys@0.38.2',
+  ];
+  for (const key of published) {
+    const name = key.slice(0, key.indexOf('@'));
+    const entry = PINNED_FALLBACK_ATTRIBUTIONS[key];
+    assert.ok(entry, `${key} is pinned`);
+    assert.match(entry.source, new RegExp(`no copyright notice in the published ${name} package`));
+  }
+});
+
 test('fallback attributions: every pinned entry declares a non-empty source and fail fast if missing', () => {
   // No fixed count: a new dependency that needs a reviewed attribution adds
   // an entry, and each entry is checked for its source.
