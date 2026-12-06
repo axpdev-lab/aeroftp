@@ -5,9 +5,7 @@
 // Dropbox-style real-time change detection using notify 9 + notify-debouncer-full 0.8
 // Replaces dead watcher.rs (226 lines) with production-grade implementation
 
-#[cfg(test)]
-use notify::event::{CreateKind, RemoveKind};
-use notify::event::{ModifyKind, RenameMode};
+use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{
     Config, EventKind, EventKindMask, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher,
 };
