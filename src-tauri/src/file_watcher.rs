@@ -280,6 +280,9 @@ fn collect_changes<'a>(events: impl IntoIterator<Item = &'a notify::Event>) -> B
             }
         }
         for path in &event.paths {
+            if is_download_stage_event(&event.kind, path) {
+                continue;
+            }
             if !should_exclude_path(path) && seen.insert(path.clone()) {
                 changes.paths.push(path.clone());
             }
@@ -287,6 +290,32 @@ fn collect_changes<'a>(events: impl IntoIterator<Item = &'a notify::Event>) -> B
     }
 
     changes
+}
+
+/// Whether an event is about a download stage folder itself (what it holds
+/// is already dropped through its parent). [`should_exclude_path`] can only
+/// tell a stage from a file of the same name while the folder exists, and a
+/// stage is often created and removed inside one debounce window, so its
+/// events arrive after it is gone. The event kind says it when the backend
+/// knows (inotify and FSEvents report folders as such): a folder is a stage,
+/// a file with the reserved prefix is reported. A backend that does not say
+/// (`Any`, as on Windows) falls back to the path, and a name with the
+/// reserved prefix that no longer exists is taken for a stage.
+fn is_download_stage_event(kind: &EventKind, path: &Path) -> bool {
+    if !path
+        .file_name()
+        .is_some_and(crate::providers::atomic_write::is_download_staging_name)
+    {
+        return false;
+    }
+    match kind {
+        EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => true,
+        EventKind::Create(CreateKind::File) | EventKind::Remove(RemoveKind::File) => false,
+        _ => match path.symlink_metadata() {
+            Ok(meta) => meta.is_dir(),
+            Err(_) => true,
+        },
+    }
 }
 
 /// Whether a watcher error means events were lost. A path that vanished
@@ -862,6 +891,32 @@ mod tests {
         let changes = collect_changes(events.iter());
         assert!(changes.renames.is_empty());
         assert_eq!(changes.paths, vec![PathBuf::from("/sync/report.txt")]);
+    }
+
+    /// CodeRabbit CLI on #1666: a download stage created and removed inside
+    /// one debounce window is gone when the batch is read, and its events
+    /// used to pass the filter. A folder event with the reserved prefix is
+    /// dropped whether or not the folder still exists; a regular file with
+    /// the same prefix is still a change.
+    #[test]
+    fn a_stage_already_removed_is_not_a_change() {
+        let stage = "/sync/no-such-dir/.aeroftp-fallback-dl-Ab12";
+        let events = [
+            event(EventKind::Create(CreateKind::Folder), &[stage]),
+            event(EventKind::Remove(RemoveKind::Folder), &[stage]),
+            event(EventKind::Remove(RemoveKind::Any), &[stage]),
+            event(
+                EventKind::Remove(RemoveKind::File),
+                &["/sync/no-such-dir/.aeroftp-proton-dl-notes.txt"],
+            ),
+        ];
+        let changes = collect_changes(events.iter());
+        assert_eq!(
+            changes.paths,
+            vec![PathBuf::from(
+                "/sync/no-such-dir/.aeroftp-proton-dl-notes.txt"
+            )]
+        );
     }
 
     /// The kernel's overflow arrives as a rescan event with no path. It used
