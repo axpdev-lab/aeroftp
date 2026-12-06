@@ -178,6 +178,7 @@ pub mod peer;
 pub mod peer_commands;
 pub mod peer_identity;
 pub mod portable;
+pub mod store_startup_task;
 pub mod windows_packaging;
 
 /// Every command that saves a remote folder the user wrote refuses a `..`
@@ -3525,6 +3526,10 @@ struct PortableInfo {
     /// when they belong to the running exe: the About dialog opens them
     /// first. Never those of another exe.
     pending_notices: Option<String>,
+    /// How the app was installed (deb, msi, portable, msix, ...). The Settings
+    /// panel uses `msix` to drive the StartupTask commands instead of the
+    /// autostart plugin; the Debug panel shows it as the install source.
+    install_format: String,
 }
 
 #[tauri::command]
@@ -3558,6 +3563,7 @@ fn portable_info_blocking() -> PortableInfo {
         } else {
             None
         },
+        install_format: detect_install_format(),
     }
 }
 
@@ -7256,6 +7262,9 @@ struct SystemInfo {
     vault_exists: bool,
     known_hosts_exists: bool,
     dep_versions: std::collections::HashMap<String, String>,
+    /// Install source (deb, msi, portable, msix, ...); `msix` shows as
+    /// "Microsoft Store" in the Debug panel.
+    install_format: String,
 }
 
 #[tauri::command]
@@ -7349,6 +7358,7 @@ fn get_system_info_blocking() -> SystemInfo {
         vault_exists,
         known_hosts_exists,
         dep_versions,
+        install_format: detect_install_format(),
     }
 }
 
@@ -17267,7 +17277,21 @@ static SPLASH_CREATED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::O
 /// Detected by the `--autostart` arg passed by tauri-plugin-autostart.
 #[tauri::command]
 fn is_autostart_launch() -> bool {
-    std::env::args().any(|a| a == "--autostart")
+    if std::env::args().any(|a| a == "--autostart") {
+        return true;
+    }
+    // Packaged (MSIX) builds: the manifest StartupTask maps to
+    // ActivationKind::StartupTask, read once via AppInstance::GetActivatedEventArgs
+    // at the top of run() (deterministic on 1809+, NAS 3765/3767; no boot-uptime
+    // heuristic). The classic --autostart arg above covers unpackaged builds.
+    #[cfg(windows)]
+    {
+        store_startup_task::startup_task_activation_cached()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn should_show_splash(autostart_launch: bool) -> bool {
@@ -29003,6 +29027,15 @@ fn initial_menu_accelerator(id: &str) -> Option<&'static str> {
 }
 
 pub fn run() {
+    // WinRT activation arguments are returned only on the FIRST call of the
+    // process, so record the StartupTask activation kind before anything else
+    // (single-instance plugin, window builder, any other WinRT activation code).
+    #[cfg(windows)]
+    if crate::windows_packaging::is_packaged() {
+        // is_packaged is a cached GetCurrentPackageFullName size query (no
+        // WinRT): classic MSI/NSIS/portable launches never touch AppInstance.
+        store_startup_task::record_activation_kind_early();
+    }
     // The WKWebView page-load self-test (U11): a build made with this
     // feature (CI, on demand) runs it on the main thread and exits. Never in
     // a release build.
@@ -30383,6 +30416,10 @@ pub fn run() {
             parse_launch_url,
             file_associations::file_associations_set_default,
             file_associations::file_associations_open_settings,
+            // Microsoft Store (MSIX) autostart via the manifest StartupTask
+            store_startup_task::store_startup_task_state,
+            store_startup_task::store_startup_task_enable,
+            store_startup_task::store_startup_task_disable,
             ftp_read_file_base64,
             read_local_file,
             read_local_file_base64,
