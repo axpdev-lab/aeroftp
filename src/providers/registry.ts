@@ -1833,10 +1833,11 @@ export const PROVIDERS: ProviderConfig[] = [
             },
             {
                 ...COMMON_FIELDS.username,
-                label: 'User ID (Email)',
-                placeholder: 'email@example.com',
-                pattern: '^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$',
-                patternMessageKey: 'connection.fieldExpectsEmail',
+                // The WebDAV Connection ID is the InfiniCLOUD User ID, not the
+                // account email (InfiniCLOUD help, Apps Connection page).
+                label: 'User ID',
+                placeholder: 'your-user-id',
+                helpText: 'My Page → Apps Connection → Connection ID (your InfiniCLOUD User ID)',
             },
             {
                 ...COMMON_FIELDS.password,

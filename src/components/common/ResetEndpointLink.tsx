@@ -20,6 +20,12 @@ interface ResetEndpointLinkProps {
     params: EndpointParamsLike;
     /** Port used when neither the params nor the preset name one. */
     fallbackPort?: number;
+    /**
+     * Whether the endpoint input displays the preset default when its value is
+     * blank. Where it does, a blank value already reads as the default; where
+     * the field stays visibly empty, the link must stay available to restore it.
+     */
+    blankShowsDefault: boolean;
     /** Applies the default to the connection params; does not touch anything else. */
     onReset: (def: EndpointDefault) => void;
 }
@@ -30,10 +36,10 @@ interface ResetEndpointLinkProps {
  * preset default (trailing slash not a difference; server and port both
  * compared), so it appears exactly when a reset would change something.
  */
-export function ResetEndpointLink({ provider, params, fallbackPort, onReset }: ResetEndpointLinkProps) {
+export function ResetEndpointLink({ provider, params, fallbackPort, blankShowsDefault, onReset }: ResetEndpointLinkProps) {
     const t = useTranslation();
     const def = presetEndpointDefault(provider, params);
-    if (!def || !isEndpointCustomized(provider, params, fallbackPort)) return null;
+    if (!def || !isEndpointCustomized(provider, params, fallbackPort, blankShowsDefault)) return null;
     // A legacy Puter profile keeps its account only in the host path; the
     // template would expand to `/-token` and drop it, so no reset is offered.
     if (isLegacyPuterTokenProfile(provider?.id, params.username)) return null;

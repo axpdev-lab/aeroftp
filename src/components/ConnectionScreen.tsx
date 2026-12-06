@@ -80,6 +80,17 @@ import { isProtonNative, useProtonNativeAvailable } from '../utils/protonNative'
 import { useProtonSignIn } from '../hooks/useProtonSignIn';
 import { protocolDisplayName } from '../utils/protocolDisplayName';
 
+/**
+ * Native protocol forms whose account credential is the one a registry preset
+ * describes: the preset's username shape pattern applies to the native form
+ * too (same account, same email). OpenDrive is absent on purpose: its pattern
+ * sits on the WebDAV preset only, with no source for the native login shape.
+ */
+const NATIVE_FORM_CREDENTIAL_PRESET: Partial<Record<string, string>> = {
+    mega: 'mega',
+    koofr: 'koofr',
+};
+
 const PROTOCOL_COLORS: Record<string, string> = {
     ftp: 'from-blue-500 to-cyan-400',
     ftps: 'from-green-500 to-emerald-400',
@@ -448,8 +459,14 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         || (activeProviderId ? getProviderById(activeProviderId) : null)
         || (protocol === 'swift' ? getProviderById('blomp') : null);
 
-    const usernameField = formProvider?.fields?.find(f => f.key === 'username');
-    const passwordField = formProvider?.fields?.find(f => f.key === 'password');
+    // A native protocol tile opens its dedicated form without a preset id, yet
+    // it asks for the same account credential as the preset of that service,
+    // so the username shape check reads that preset's fields.
+    const nativeCredentialPreset = protocol ? NATIVE_FORM_CREDENTIAL_PRESET[protocol] : undefined;
+    const credentialProvider = formProvider
+        || (nativeCredentialPreset ? getProviderById(nativeCredentialPreset) : null);
+    const usernameField = credentialProvider?.fields?.find(f => f.key === 'username');
+    const passwordField = credentialProvider?.fields?.find(f => f.key === 'password');
     const usernamePatternIssue = fieldPatternIssue(usernameField, connectionParams.username);
     const passwordPatternIssue = fieldPatternIssue(passwordField, connectionParams.password);
     // A preset's own text names a control of this form by reference, resolved
@@ -4758,10 +4775,14 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                     server: 'app.koofr.net',
                                                     port: 443,
                                                 })}
-                                                className="w-full px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:ring-2 focus:ring-green-500 focus:border-green-500"
+                                                className={`w-full px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border ${usernamePatternIssue ? 'border-amber-500' : 'border-gray-300 dark:border-gray-600'} rounded-lg text-sm focus:ring-2 focus:ring-green-500 focus:border-green-500`}
                                                 placeholder={t('connection.koofrEmailPlaceholder')}
+                                                aria-invalid={!!usernamePatternIssue}
                                                 autoFocus
                                             />
+                                            {usernamePatternIssue && (
+                                                <p className="mt-1.5 text-xs text-amber-600 dark:text-amber-400" role="alert">{t(usernamePatternIssue)}</p>
+                                            )}
                                         </div>
                                         <div>
                                             {renderPasswordLabel(t('connection.koofrAppPassword'))}
@@ -5730,10 +5751,14 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                     server: 'mega.nz', // Force dummy server for internal logic
                                                     port: 443
                                                 })}
-                                                className="w-full px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:ring-2 focus:ring-red-500 focus:border-red-500"
+                                                className={`w-full px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border ${usernamePatternIssue ? 'border-amber-500' : 'border-gray-300 dark:border-gray-600'} rounded-lg text-sm focus:ring-2 focus:ring-red-500 focus:border-red-500`}
                                                 placeholder={t('connection.megaEmailPlaceholder')}
+                                                aria-invalid={!!usernamePatternIssue}
                                                 autoFocus
                                             />
+                                            {usernamePatternIssue && (
+                                                <p className="mt-1.5 text-xs text-amber-600 dark:text-amber-400" role="alert">{t(usernamePatternIssue)}</p>
+                                            )}
                                         </div>
                                         <div>
                                             {renderPasswordLabel()}
@@ -6049,10 +6074,14 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                     ...connectionParams,
                                                     username: e.target.value,
                                                 })}
-                                                className="w-full px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
+                                                className={`w-full px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border ${usernamePatternIssue ? 'border-amber-500' : 'border-gray-300 dark:border-gray-600'} rounded-lg text-sm focus:ring-2 focus:ring-purple-500 focus:border-purple-500`}
                                                 placeholder="your@blomp.com"
+                                                aria-invalid={!!usernamePatternIssue}
                                                 autoFocus
                                             />
+                                            {usernamePatternIssue && (
+                                                <p className="mt-1.5 text-xs text-amber-600 dark:text-amber-400" role="alert">{t(usernamePatternIssue)}</p>
+                                            )}
                                         </div>
                                         <div>
                                             {renderPasswordLabel()}
@@ -6117,6 +6146,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                     provider={selectedProvider}
                                                     params={connectionParams}
                                                     fallbackPort={443}
+                                                    // The Swift auth URL input stays empty while blank.
+                                                    blankShowsDefault={false}
                                                     onReset={(def) => onConnectionParamsChange({
                                                         ...connectionParams,
                                                         server: def.server,
@@ -6514,6 +6545,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                         provider={selectedProvider}
                                                         params={connectionParams}
                                                         fallbackPort={443}
+                                                        // This server input stays empty while blank.
+                                                        blankShowsDefault={false}
                                                         onReset={(def) => onConnectionParamsChange({
                                                             ...connectionParams,
                                                             server: def.server,
@@ -6598,6 +6631,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                                 provider={selectedProvider}
                                                                 params={connectionParams}
                                                                 fallbackPort={getDefaultPort(protocol)}
+                                                                // The input above shows the default while blank.
+                                                                blankShowsDefault
                                                                 onReset={(def) => onConnectionParamsChange({
                                                                     ...connectionParams,
                                                                     server: def.server,

@@ -81,7 +81,6 @@ describe('approved username/key shape patterns (MPUT01 R2 Part B)', () => {
         { provider: '4shared-webdav', fieldKey: 'username', accept: 'user@example.com', reject: 'plainname' },
         { provider: 'opendrive-webdav', fieldKey: 'username', accept: 'user@example.com', reject: 'plainname' },
         { provider: 'blomp', fieldKey: 'username', accept: 'user@blomp.com', reject: 'plainname' },
-        { provider: 'infinicloud', fieldKey: 'username', accept: 'user@example.com', reject: 'plainname' },
         { provider: 'cloudme', fieldKey: 'username', accept: 'plainname', reject: 'user@example.com' },
         { provider: 'amazon-s3', fieldKey: 'username', accept: 'AKIAIOSFODNN7EXAMPLE', reject: 'AKIAIOSFODNN7EXAMPL' },
         { provider: 'cloudflare-r2', fieldKey: 'accountId', accept: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4', reject: 'a1b2c3d4' },
@@ -97,7 +96,7 @@ describe('approved username/key shape patterns (MPUT01 R2 Part B)', () => {
     }
     it('the email rows share one message key and the shapes their own', () => {
         const keyOf = (id: string, key: string) => PROVIDERS.find(p => p.id === id)?.fields?.find(f => f.key === key)?.patternMessageKey;
-        for (const id of ['koofr', 'mega', '4shared-webdav', 'opendrive-webdav', 'blomp', 'infinicloud']) {
+        for (const id of ['koofr', 'mega', '4shared-webdav', 'opendrive-webdav', 'blomp']) {
             expect(keyOf(id, 'username')).toBe('connection.fieldExpectsEmail');
         }
         expect(keyOf('cloudme', 'username')).toBe('connection.fieldNotEmail');
@@ -105,9 +104,24 @@ describe('approved username/key shape patterns (MPUT01 R2 Part B)', () => {
         expect(keyOf('cloudflare-r2', 'accountId')).toBe('connection.fieldR2AccountId');
     });
     it('all email rows share the very same pattern string', () => {
-        const pats = ['koofr', 'mega', '4shared-webdav', 'opendrive-webdav', 'blomp', 'infinicloud']
+        const pats = ['koofr', 'mega', '4shared-webdav', 'opendrive-webdav', 'blomp']
             .map(id => PROVIDERS.find(p => p.id === id)?.fields?.find(f => f.key === 'username')?.pattern);
         expect(new Set(pats).size).toBe(1);
         expect(pats[0]).toMatch(/@/);
+    });
+});
+
+describe('InfiniCLOUD WebDAV username', () => {
+    // The Apps Connection page names the WebDAV Connection ID "Your InfiniCLOUD
+    // User ID": a user ID that is not an email must not draw a warning.
+    const field = PROVIDERS.find(p => p.id === 'infinicloud')?.fields?.find(f => f.key === 'username');
+    it('carries no email pattern and accepts a plain User ID', () => {
+        expect(field?.pattern).toBeUndefined();
+        expect(fieldPatternIssue(field, 'aeroftp123')).toBeNull();
+    });
+    it('is labelled as a User ID, not an email', () => {
+        expect(field?.label).toBe('User ID');
+        expect(field?.label).not.toMatch(/email/i);
+        expect(field?.placeholder ?? '').not.toContain('@');
     });
 });

@@ -1420,6 +1420,8 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                         provider={providerConfig}
                                         params={{ options }}
                                         fallbackPort={443}
+                                        // The input above shows the default while blank.
+                                        blankShowsDefault
                                         onReset={(def) => onChange({ ...options, endpoint: def.server })}
                                     />
                                 </div>

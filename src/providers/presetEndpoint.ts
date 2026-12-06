@@ -64,19 +64,23 @@ export function currentEndpointValue(
 
 /**
  * Whether the current endpoint differs from the preset default: the link
- * "Reset to default" is shown only in that case. A blank server counts as the
- * default (the form displays the default in its place), a trailing slash is
- * not a difference, and a `{username}` template also matches its expansion
- * with the current username. Server and port are both compared.
+ * "Reset to default" is shown only in that case. A blank value counts as the
+ * default only where the form displays the default in its place
+ * (`blankShowsDefault`); where the field stays visibly empty, a blank value is
+ * a change the user can reset. A trailing slash is not a difference, and a
+ * `{username}` template also matches its expansion with the current username.
+ * Server and port are both compared.
  */
 export function isEndpointCustomized(
     provider: ProviderConfig | null | undefined,
     params: EndpointParamsLike,
     fallbackPort?: number,
+    blankShowsDefault = true,
 ): boolean {
     const def = presetEndpointDefault(provider, params);
     if (!def) return false;
     const current = stripTrailingSlashes(currentEndpointValue(provider, params));
+    if (current === '' && !blankShowsDefault) return true;
     if (current !== '') {
         const defServer = stripTrailingSlashes(def.server);
         const expanded = stripTrailingSlashes(expandUsernameInPath(def.server, params.username ?? ''));

@@ -18,7 +18,7 @@ vi.mock('../../i18n', () => ({
 
 // The same wiring the WebDAV Advanced block uses: an endpoint input whose
 // state lives in connectionParams, plus the reset link.
-function Harness({ providerId, initialServer, username = 'alice' }: { providerId: string; initialServer: string; username?: string }) {
+function Harness({ providerId, initialServer, username = 'alice', blankShowsDefault = false }: { providerId: string; initialServer: string; username?: string; blankShowsDefault?: boolean }) {
     const provider = getProviderById(providerId);
     const [params, setParams] = useState({ server: initialServer, port: 443, username });
     return (
@@ -32,6 +32,7 @@ function Harness({ providerId, initialServer, username = 'alice' }: { providerId
                 provider={provider}
                 params={params}
                 fallbackPort={443}
+                blankShowsDefault={blankShowsDefault}
                 onReset={(def: EndpointDefault) => setParams({ ...params, server: def.server, port: def.port ?? 443 })}
             />
         </div>
@@ -117,6 +118,7 @@ describe('ResetEndpointLink', () => {
                     provider={portlessPreset}
                     params={params}
                     fallbackPort={443}
+                    blankShowsDefault={false}
                     onReset={(def: EndpointDefault) => setParams({ ...params, server: def.server, port: def.port ?? 443 })}
                 />
             </div>
@@ -146,5 +148,34 @@ describe('ResetEndpointLink', () => {
     it('is still offered for the same customized endpoint once the username is the account', async () => {
         await render(<Harness providerId="puter-webdav" initialServer="https://dav.puter.com/alice/Documents" username="alice" />);
         expect(link()).not.toBeNull();
+    });
+
+    const typeInto = async (value: string) => {
+        await act(async () => {
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+            setter.call(input(), value);
+            input().dispatchEvent(new Event('input', { bubbles: true }));
+        });
+    };
+
+    it('stays available on a field that remains empty once cleared, and the click restores the default', async () => {
+        // The Swift auth URL and the plain server inputs show the raw value, so
+        // a cleared field is visibly empty: the user must be able to restore it.
+        await render(<Harness providerId="puter-webdav" initialServer="https://dav.puter.com/{username}" />);
+        expect(link()).toBeNull();
+        await typeInto('');
+        expect(input().value).toBe('');
+        expect(link()).not.toBeNull();
+        await act(async () => {
+            link()!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        });
+        expect(input().value).toBe('https://dav.puter.com/{username}');
+        expect(link()).toBeNull();
+    });
+
+    it('is not offered for a blank value where the field displays the default in its place', async () => {
+        await render(<Harness providerId="puter-webdav" initialServer="https://dav.puter.com/{username}" blankShowsDefault />);
+        await typeInto('');
+        expect(link()).toBeNull();
     });
 });

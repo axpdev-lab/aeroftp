@@ -70,4 +70,14 @@ describe('isEndpointCustomized', () => {
     it('is false for generic providers (nothing to reset to)', () => {
         expect(isEndpointCustomized(getProviderById('custom-webdav'), { server: 'anything.example.com' }, 443)).toBe(false);
     });
+
+    it('a blank endpoint counts as the default only where the field shows the default in its place', () => {
+        const puter = getProviderById('puter-webdav');
+        const blank = { server: '', port: 443, username: 'alice' };
+        expect(isEndpointCustomized(puter, blank, 443)).toBe(false);
+        expect(isEndpointCustomized(puter, blank, 443, true)).toBe(false);
+        expect(isEndpointCustomized(puter, blank, 443, false)).toBe(true);
+        // No preset default: nothing to reset to, blank or not.
+        expect(isEndpointCustomized(getProviderById('custom-webdav'), { server: '' }, 443, false)).toBe(false);
+    });
 });
