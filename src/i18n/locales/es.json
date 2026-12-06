@@ -1453,7 +1453,11 @@
             "templateSelectProfile": "Importar {name}",
             "exportAccountUnbound": "La lista de perfiles no está vinculada a ninguna cuenta; no se exportó nada.",
             "exportAccountChanged": "La cuenta activa cambió; no se exportó nada.",
-            "exportAccountChangedDuringSave": "La cuenta activa cambió mientras el diálogo de guardado estaba abierto; no se exportó nada."
+            "exportAccountChangedDuringSave": "La cuenta activa cambió mientras el diálogo de guardado estaba abierto; no se exportó nada.",
+            "autostartStoreDesc": "En la versión de Microsoft Store, el inicio lo gestiona el paquete (StartupTask).",
+            "autostartStoreDisabledByUser": "El inicio está desactivado para AeroFTP en Windows. Actívelo en Administrador de tareas > Aplicaciones de inicio y vuelva a abrir Configuración.",
+            "autostartStoreDisabledByPolicy": "El inicio está bloqueado por una directiva del dispositivo (directiva de grupo). Póngase en contacto con el administrador.",
+            "fileAssociationIntegrationStore": "El paquete de Microsoft Store registra los tipos de archivo; cambie los valores predeterminados en Configuración > Aplicaciones > Aplicaciones predeterminadas."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4560,7 +4564,9 @@
                 "knownHostsExists": "Existe (~/.ssh/known_hosts)",
                 "snapPackage": "Paquete Snap",
                 "tauriRuntime": "Runtime de Tauri",
-                "browser": "Navegador"
+                "browser": "Navegador",
+                "installFormat": "Instalación",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Todos los niveles",

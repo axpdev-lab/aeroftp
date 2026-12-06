@@ -1453,7 +1453,11 @@
             "templateSelectProfile": "{name} öğesini içe aktar",
             "exportAccountUnbound": "Profil listesi bir hesaba bağlı değil; hiçbir şey dışa aktarılmadı.",
             "exportAccountChanged": "Etkin hesap değişti; hiçbir şey dışa aktarılmadı.",
-            "exportAccountChangedDuringSave": "Kaydetme iletişim kutusu açıkken etkin hesap değişti; hiçbir şey dışa aktarılmadı."
+            "exportAccountChangedDuringSave": "Kaydetme iletişim kutusu açıkken etkin hesap değişti; hiçbir şey dışa aktarılmadı.",
+            "autostartStoreDesc": "Microsoft Store sürümünde başlatma, paket (StartupTask) tarafından yönetilir.",
+            "autostartStoreDisabledByUser": "Windows'ta AeroFTP için başlatma kapalı. Görev Yöneticisi > Başlangıç uygulamaları bölümünden açın, sonra Ayarlar'ı yeniden açın.",
+            "autostartStoreDisabledByPolicy": "Başlatma bir cihaz ilkesiyle (grup ilkesi) engellendi. Yöneticinizle iletişime geçin.",
+            "fileAssociationIntegrationStore": "Dosya türleri Microsoft Store paketi tarafından kaydedilir; varsayılanları Ayarlar > Uygulamalar > Varsayılan uygulamalar bölümünden değiştirin."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4560,7 +4564,9 @@
                 "knownHostsExists": "Mevcut (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Paketi",
                 "tauriRuntime": "Tauri Çalışma Zamanı",
-                "browser": "Tarayıcı"
+                "browser": "Tarayıcı",
+                "installFormat": "Kurulum",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Tüm Seviyeler",

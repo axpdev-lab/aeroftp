@@ -1453,7 +1453,11 @@
             "templateSelectProfile": "Tuo {name}",
             "exportAccountUnbound": "Profililista ei ole sidottu tiliin; mitään ei viety.",
             "exportAccountChanged": "Aktiivinen tili muuttui; mitään ei viety.",
-            "exportAccountChangedDuringSave": "Aktiivinen tili muuttui tallennusikkunan ollessa auki; mitään ei viety."
+            "exportAccountChangedDuringSave": "Aktiivinen tili muuttui tallennusikkunan ollessa auki; mitään ei viety.",
+            "autostartStoreDesc": "Microsoft Store -versiossa käynnistyksen hallitsee paketti (StartupTask).",
+            "autostartStoreDisabledByUser": "Käynnistys on pois käytöstä AeroFTP:lle Windowsissa. Ota se käyttöön Tehtävienhallinta > Käynnistyssovellukset, avaa sitten Asetukset uudelleen.",
+            "autostartStoreDisabledByPolicy": "Käynnistys on estetty laitteen käytännöllä (ryhmäkäytäntö). Ota yhteyttä järjestelmänvalvojaan.",
+            "fileAssociationIntegrationStore": "Tiedostotyypit rekisteröi Microsoft Store -paketti; muuta oletusasetuksia: Asetukset > Sovellukset > Oletussovellukset."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4560,7 +4564,9 @@
                 "knownHostsExists": "Olemassa (~/.ssh/known_hosts)",
                 "snapPackage": "Snap-paketti",
                 "tauriRuntime": "Tauri-ajoympäristö",
-                "browser": "Selain"
+                "browser": "Selain",
+                "installFormat": "Asennus",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Kaikki tasot",

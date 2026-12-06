@@ -1453,7 +1453,11 @@
             "templateSelectProfile": "Mewnforio {name}",
             "exportAccountUnbound": "Nid yw y rhestr proffiliau'n gysylltiedig â chyfrif; does dim byd wedi'i allforio.",
             "exportAccountChanged": "Newidiwyd y cyfrif yn weithredol; does dim byd wedi'i allforio.",
-            "exportAccountChangedDuringSave": "Newidiwyd y cyfrif yn weithredol tra dangosai'r deialog cadw; does dim byd wedi'i allforio."
+            "exportAccountChangedDuringSave": "Newidiwyd y cyfrif yn weithredol tra dangosai'r deialog cadw; does dim byd wedi'i allforio.",
+            "autostartStoreDesc": "Yn fersiwn Microsoft Store, mae'r pecyn yn rheoli cychwyn wrth fewngofnodi (StartupTask).",
+            "autostartStoreDisabledByUser": "Mae cychwyn wedi'i ddiffodd ar gyfer AeroFTP yn Windows. Galluogwch ef yn Rheolwr Tasgau > Apiau cychwyn, yna ailagorwch y Gosodiadau.",
+            "autostartStoreDisabledByPolicy": "Mae cychwyn wedi'i rwystro gan bolisi dyfais (polisi grŵp). Cysylltwch â'ch gweinyddwr.",
+            "fileAssociationIntegrationStore": "Mae mathau o ffeiliau wedi'u cofrestru gan becyn Microsoft Store; newidiwch y rhagosodiadau yn Gosodiadau > Apiau > Apiau rhagosodedig."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4560,7 +4564,9 @@
                 "knownHostsExists": "Yn bodoli (~/.ssh/known_hosts)",
                 "snapPackage": "Pecyn Snap",
                 "tauriRuntime": "Amser Rhedeg Tauri",
-                "browser": "Porwr"
+                "browser": "Porwr",
+                "installFormat": "Gosodiad",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Pob Lefel",

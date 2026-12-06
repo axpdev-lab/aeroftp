@@ -1453,7 +1453,11 @@
             "templateSelectProfile": "Ներմուծել {name}",
             "exportAccountUnbound": "Պրոֆիլների ցանկը կապված չի հաշվի հետ; ոչինչ չի արտահանվեց։",
             "exportAccountChanged": "Ակտիվ Հաշիվը փոխվել է; ոչինչ չի արտահանվեց։",
-            "exportAccountChangedDuringSave": "Ակտիվ Հաշիվը փոխվել է, այս երկխոսության պահպանման բացվելուց հետո; ոչինչ չի արտահանվեց։"
+            "exportAccountChangedDuringSave": "Ակտիվ Հաշիվը փոխվել է, այս երկխոսության պահպանման բացվելուց հետո; ոչինչ չի արտահանվեց։",
+            "autostartStoreDesc": "Microsoft Store-ի տարբերակում ինքնագործարկումը կառավարվում է փաթեթի կողմից (StartupTask)։",
+            "autostartStoreDisabledByUser": "AeroFTP-ի ինքնագործարկումն անջատված է Windows-ում։ Միացրեք այն խնդիրների կառավարիչը > Գործարկման հավելվածներ բաժնում, ապա կրկին բացեք Կարգավորումները։",
+            "autostartStoreDisabledByPolicy": "Ինքնագործարկումն արգելափակված է սարքի քաղաքականությամբ (խմբային քաղաքականություն)։ Դիմեք ձեր ադմինիստրատորին։",
+            "fileAssociationIntegrationStore": "Ֆայլերի տեսակները գրանցում է Microsoft Store-ի փաթեթը։ Լռելյայն հավելվածները փոխեք ms-settings:defaultapps (բացեք «Բացել կարգավորումները» կոճակով)."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4553,7 +4557,9 @@
                 "knownHostsExists": "Գոյություն ունի (~/.ssh/known_hosts)",
                 "snapPackage": "Snap փաթեթ",
                 "tauriRuntime": "Tauri միջավայր",
-                "browser": "Բրաուզեր"
+                "browser": "Բրաուզեր",
+                "installFormat": "Տեղադրում",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Բոլոր մակարդակներ",

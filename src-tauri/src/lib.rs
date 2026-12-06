@@ -178,6 +178,7 @@ pub mod peer;
 pub mod peer_commands;
 pub mod peer_identity;
 pub mod portable;
+pub mod store_startup_task;
 pub mod windows_packaging;
 
 /// Every command that saves a remote folder the user wrote refuses a `..`
@@ -1042,6 +1043,7 @@ mod speech {
 }
 #[cfg(windows)]
 mod cloud_filter_badge;
+pub mod cloud_filter_policy;
 mod image_edit;
 pub mod server_health;
 pub mod settings;
@@ -3524,6 +3526,10 @@ struct PortableInfo {
     /// when they belong to the running exe: the About dialog opens them
     /// first. Never those of another exe.
     pending_notices: Option<String>,
+    /// How the app was installed (deb, msi, portable, msix, ...). The Settings
+    /// panel uses `msix` to drive the StartupTask commands instead of the
+    /// autostart plugin; the Debug panel shows it as the install source.
+    install_format: String,
 }
 
 #[tauri::command]
@@ -3557,6 +3563,7 @@ fn portable_info_blocking() -> PortableInfo {
         } else {
             None
         },
+        install_format: detect_install_format(),
     }
 }
 
@@ -7255,6 +7262,9 @@ struct SystemInfo {
     vault_exists: bool,
     known_hosts_exists: bool,
     dep_versions: std::collections::HashMap<String, String>,
+    /// Install source (deb, msi, portable, msix, ...); `msix` shows as
+    /// "Microsoft Store" in the Debug panel.
+    install_format: String,
 }
 
 #[tauri::command]
@@ -7348,6 +7358,7 @@ fn get_system_info_blocking() -> SystemInfo {
         vault_exists,
         known_hosts_exists,
         dep_versions,
+        install_format: detect_install_format(),
     }
 }
 
@@ -17266,7 +17277,21 @@ static SPLASH_CREATED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::O
 /// Detected by the `--autostart` arg passed by tauri-plugin-autostart.
 #[tauri::command]
 fn is_autostart_launch() -> bool {
-    std::env::args().any(|a| a == "--autostart")
+    if std::env::args().any(|a| a == "--autostart") {
+        return true;
+    }
+    // Packaged (MSIX) builds: the manifest StartupTask maps to
+    // ActivationKind::StartupTask, read once via AppInstance::GetActivatedEventArgs
+    // at the top of run() (deterministic on 1809+, NAS 3765/3767; no boot-uptime
+    // heuristic). The classic --autostart arg above covers unpackaged builds.
+    #[cfg(windows)]
+    {
+        store_startup_task::startup_task_activation_cached()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn should_show_splash(autostart_launch: bool) -> bool {
@@ -21926,10 +21951,20 @@ async fn save_cloud_config_cmd(
     config: CloudConfig,
     read_as: CloudConfig,
 ) -> Result<CloudConfig, String> {
+    let old_local_folder = read_as.local_folder.clone();
     let saved =
         tokio::task::spawn_blocking(move || save_cloud_config_cmd_blocking(config, read_as))
             .await
             .unwrap_or_else(|err| Err(format!("save_cloud_config_cmd task failed: {err}")))?;
+    // A root change while enabled moves the Cloud Filter sync root (tracker
+    // #237): the old root is deregistered only if verified as ours; the new
+    // one is registered by the next start_background_sync.
+    if saved.enabled && saved.local_folder != old_local_folder {
+        #[cfg(windows)]
+        let _ = cloud_filter_badge::unregister_if_owned(&old_local_folder);
+        #[cfg(not(windows))]
+        let _ = &old_local_folder;
+    }
     tray_badge::set_tray_cloud_actions_enabled(&app, saved.enabled);
     Ok(saved)
 }
@@ -22835,8 +22870,31 @@ async fn resume_aerocloud(
 /// defaults. Re-enabling requires going through the setup wizard again.
 #[tauri::command]
 async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    let previous = cloud_config::load_cloud_config();
     if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
         let _ = stop_background_sync(app.clone()).await;
+    }
+
+    // Deregister the Cloud Filter roots this install registered (tracker
+    // #237): a root outlives its process, and Disable must not leave an
+    // orphan behind. Only roots verified as ours are removed.
+    #[cfg(windows)]
+    {
+        let _ = sync_badge::stop_badge_server().await;
+        let extra = vec![previous.local_folder.clone()];
+        let heal = cloud_filter_badge::heal_orphan_roots(&extra, &[], &[]);
+        // On heal error the sidecar may not have been written: resetting the
+        // config now could lose the last persisted reference to a root whose
+        // deregistration failed, making a retry impossible. Refuse to disable.
+        if !cloud_filter_policy::disable_may_reset_after_heal(&heal) {
+            let e = heal.unwrap_err();
+            warn!("Cloud Filter heal on Disable failed: {}", e);
+            return Err(format!(
+                "Cloud Filter cleanup failed, AeroCloud not disabled: {}",
+                e
+            ));
+        }
     }
 
     // Explicit reset to defaults: may overwrite even an unreadable file.
@@ -28963,6 +29021,15 @@ fn initial_menu_accelerator(id: &str) -> Option<&'static str> {
 }
 
 pub fn run() {
+    // WinRT activation arguments are returned only on the FIRST call of the
+    // process, so record the StartupTask activation kind before anything else
+    // (single-instance plugin, window builder, any other WinRT activation code).
+    #[cfg(windows)]
+    if crate::windows_packaging::is_packaged() {
+        // is_packaged is a cached GetCurrentPackageFullName size query (no
+        // WinRT): classic MSI/NSIS/portable launches never touch AppInstance.
+        store_startup_task::record_activation_kind_early();
+    }
     // The WKWebView page-load self-test (U11): a build made with this
     // feature (CI, on demand) runs it on the main thread and exits. Never in
     // a release build.
@@ -29223,6 +29290,12 @@ pub fn run() {
             // (e.g. the MEGAcmd warmup notice in the provider layer) can emit
             // frontend events without threading a handle through every call.
             crate::app_events::register_app_handle(app.handle().clone());
+
+            // Heal Cloud Filter sync roots owned by AeroFTP (tracker #237): in
+            // the Store package no root is registered, but a root left behind by
+            // an unpackaged 4.2.x install must be removed. Foreign roots are
+            // never touched. Off the startup critical path.
+            tauri::async_runtime::spawn(sync_badge::heal_cloud_roots_on_startup());
 
             // Remove staging leftovers of a crash or a killed transfer from
             // the on-disk scratch folder: since #1199 the crypt and compress
@@ -30337,6 +30410,10 @@ pub fn run() {
             parse_launch_url,
             file_associations::file_associations_set_default,
             file_associations::file_associations_open_settings,
+            // Microsoft Store (MSIX) autostart via the manifest StartupTask
+            store_startup_task::store_startup_task_state,
+            store_startup_task::store_startup_task_enable,
+            store_startup_task::store_startup_task_disable,
             ftp_read_file_base64,
             read_local_file,
             read_local_file_base64,

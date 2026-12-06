@@ -1453,7 +1453,11 @@
             "templateSelectProfile": "{name} importeren",
             "exportAccountUnbound": "De profielenlijst is niet gekoppeld aan een account; er is niets geëxporteerd.",
             "exportAccountChanged": "Het actieve account is gewijzigd; er is niets geëxporteerd.",
-            "exportAccountChangedDuringSave": "Het actieve account is gewijzigd terwijl het opslaandialoogvenster open was; er is niets geëxporteerd."
+            "exportAccountChangedDuringSave": "Het actieve account is gewijzigd terwijl het opslaandialoogvenster open was; er is niets geëxporteerd.",
+            "autostartStoreDesc": "In de Microsoft Store-versie wordt het opstarten beheerd door het pakket (StartupTask).",
+            "autostartStoreDisabledByUser": "Opstarten is uitgeschakeld voor AeroFTP in Windows. Schakel het in via Taakbeheer > Opstart-apps en open Instellingen daarna opnieuw.",
+            "autostartStoreDisabledByPolicy": "Opstarten wordt geblokkeerd door een apparaatbeleid (groepsbeleid). Neem contact op met uw beheerder.",
+            "fileAssociationIntegrationStore": "Bestandstypen worden geregistreerd door het Microsoft Store-pakket; wijzig de standaardwaarden in Instellingen > Apps > Standaard-apps."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4560,7 +4564,9 @@
                 "knownHostsExists": "Bestaat (~/.ssh/known_hosts)",
                 "snapPackage": "Snap-pakket",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Browser"
+                "browser": "Browser",
+                "installFormat": "Installatie",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Alle niveaus",

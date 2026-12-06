@@ -1453,7 +1453,11 @@
             "templateSelectProfile": "Impordi {name}",
             "exportAccountUnbound": "Profiilide loend pole kontoga seotud; midagi ei eksporditud.",
             "exportAccountChanged": "Aktiivne konto muutus; midagi ei eksporditud.",
-            "exportAccountChangedDuringSave": "Aktiivne konto muutus salvestusdialoogi avatud olemise ajal; midagi ei eksporditud."
+            "exportAccountChangedDuringSave": "Aktiivne konto muutus salvestusdialoogi avatud olemise ajal; midagi ei eksporditud.",
+            "autostartStoreDesc": "Microsoft Store'i versioonis haldab käivitust pakett (StartupTask).",
+            "autostartStoreDisabledByUser": "AeroFTP käivitus on Windowsis keelatud. Lubage see Tegumihaldur > Käivitusrakendused, seejärel avage Seaded uuesti.",
+            "autostartStoreDisabledByPolicy": "Käivitus on seadme poliitikaga (rühmapoliitikaga) blokeeritud. Võtke ühendust administraatoriga.",
+            "fileAssociationIntegrationStore": "Failitüübid registreerib Microsoft Store'i pakett; muutke vaikeväärtusi: Seaded > Rakendused > Vaikerakendused."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4560,7 +4564,9 @@
                 "knownHostsExists": "Olemas (~/.ssh/known_hosts)",
                 "snapPackage": "Snap pakett",
                 "tauriRuntime": "Tauri käivituskeskkond",
-                "browser": "Brauser"
+                "browser": "Brauser",
+                "installFormat": "Installimine",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Kõik tasemed",
