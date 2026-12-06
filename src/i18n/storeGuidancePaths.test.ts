@@ -58,6 +58,14 @@ describe('the Store guidance paths in every locale', () => {
         }
     });
 
+    it('pins the verified Finnish Windows UI names', () => {
+        // CodeRabbit confirmed fi.json against support.microsoft.com/fi-fi
+        // (startup apps page); pin the two labels explicitly.
+        const fi = load('fi').translations.settings;
+        expect(fi.autostartStoreDisabledByUser).toContain('Tehtävienhallinta > Käynnistyssovellukset');
+        expect(fi.fileAssociationIntegrationStore).toContain('Asetukset > Sovellukset > Oletussovellukset');
+    });
+
     it('pins the verified Windows UI names for the partial language packs', () => {
         // sr-Latn-RS documented by Microsoft: Postavke > Aplikacije > Podrazumevane aplikacije.
         const sr = load('sr').translations.settings;
