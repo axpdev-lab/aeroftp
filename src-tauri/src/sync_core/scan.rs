@@ -488,7 +488,9 @@ pub struct UnseenPath {
     pub rel_path: String,
     /// Why it was not seen: `depth_limit`, `list_error` or `unreadable`; or,
     /// for a folder a listing named that the walk did not list (see
-    /// [`WalkStep::reason`]), `loops_back`, `outside_root` or `already_listed`.
+    /// [`WalkStep::reason`]), `loops_back`, `outside_root` or `already_listed`;
+    /// or `download_stage`, a remote folder named like a download's private
+    /// stage, which the local scan leaves out.
     pub reason: &'static str,
     /// Whether the path stands where a directory does, for the same reason
     /// [`SkippedLink::is_dir`] carries it: only the walk knows, and a consumer
