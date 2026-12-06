@@ -37225,8 +37225,14 @@ async fn cmd_get(
                 write_path,
                 read_time.as_deref().or(remote_modified.as_deref()),
             );
+            // Ctrl-C while the bind session runs keeps the old file, as it
+            // does during the classic download.
             let committed = match stage {
-                Some(stage) => stage.commit(remote).await,
+                Some(stage) => {
+                    stage
+                        .commit_until(remote, || cancelled.load(Ordering::Relaxed))
+                        .await
+                }
                 None => Ok(Vec::new()),
             };
             match committed {
@@ -37236,6 +37242,12 @@ async fn cmd_get(
                             eprintln!("Warning: {warning}");
                         }
                     }
+                }
+                Err(_) if cancelled.load(Ordering::Relaxed) => {
+                    if let Some(pb) = pb {
+                        pb.finish_and_clear();
+                    }
+                    return interrupted_exit(Some(&mut *provider), format, NOT_FINISHED).await;
                 }
                 Err(e) => {
                     if let Some(pb) = pb {

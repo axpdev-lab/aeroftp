@@ -353,12 +353,43 @@ impl ClassicFallbackStage {
     /// classic file is published and the loss is a warning. `Ok` carries the
     /// warnings. A security refusal or cancellation always leaves the target untouched.
     pub async fn commit(self, remote_path: &str) -> Result<Vec<String>, String> {
-        let bound = if self.owed.can_bind() {
-            self.owed.bind(remote_path, &self.staged).await
-        } else {
-            Err(RsyncError::ProbeFailed(
-                crate::delta_transport::NO_BINDING_SESSION.into(),
-            ))
+        self.commit_until(remote_path, || false).await
+    }
+
+    /// [`Self::commit`] for a transfer the user can stop: `stopped` says
+    /// whether Stop was pressed. It is polled while the bind runs, and a
+    /// Stop abandons the bind (its session is dropped with the future) and
+    /// the stage, so the old target stays. It is asked once more right
+    /// before the rename, so a Stop that came while the bind finished does
+    /// not publish either. Either way the result is the `Err` of
+    /// [`RsyncError::Cancelled`].
+    pub async fn commit_until(
+        self,
+        remote_path: &str,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Vec<String>, String> {
+        let cancelled = || Err(RsyncError::Cancelled.to_string());
+        if stopped() {
+            return cancelled();
+        }
+        let bind = async {
+            if self.owed.can_bind() {
+                self.owed.bind(remote_path, &self.staged).await
+            } else {
+                Err(RsyncError::ProbeFailed(
+                    crate::delta_transport::NO_BINDING_SESSION.into(),
+                ))
+            }
+        };
+        let stop = async {
+            while !stopped() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let bound = tokio::select! {
+            biased;
+            () = stop => return cancelled(),
+            bound = bind => bound,
         };
         let warnings = match bound {
             Ok(warnings) => warnings,
@@ -367,12 +398,16 @@ impl ClassicFallbackStage {
             {
                 return Err(sanitize_rsync_message(&msg));
             }
-            Err(RsyncError::Cancelled) => return Err(RsyncError::Cancelled.to_string()),
+            Err(RsyncError::Cancelled) => return cancelled(),
             Err(e) => {
+                // The error can carry what the peer printed: the same
+                // redaction as every other message this module surfaces,
+                // plus the credential scrub.
                 let loss = format!(
-                    "could not keep the remote {} of {}: {e}",
+                    "could not keep the remote {} of {}: {}",
                     self.owed.kept(),
-                    self.target.display()
+                    self.target.display(),
+                    crate::ai::sanitize_error_message(&sanitize_rsync_message(&e.to_string()))
                 );
                 if self.owed.fail_on_metadata_loss() {
                     return Err(format!("{loss}; the loss is refused"));
@@ -380,6 +415,9 @@ impl ClassicFallbackStage {
                 vec![loss]
             }
         };
+        if stopped() {
+            return cancelled();
+        }
         std::fs::rename(&self.staged, &self.target)
             .map_err(|e| format!("publish {}: {e}", self.target.display()))?;
         Ok(warnings)
@@ -3244,5 +3282,126 @@ mod tests {
             1,
             "the second file reads the cached refusal"
         );
+    }
+
+    /// A bind that waits until the test lets it go, and can raise Stop as it
+    /// returns: the second native session the user can still stop.
+    #[derive(Debug)]
+    struct GatedBind {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        /// Raised by the bind right before it returns, as a Stop that lands
+        /// while the bind finishes.
+        stop_on_return: Option<Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::delta_transport::ClassicFallbackMetadata for GatedBind {
+        fn kept(&self) -> &'static str {
+            "extended attributes"
+        }
+        fn can_bind(&self) -> bool {
+            true
+        }
+        fn fail_on_metadata_loss(&self) -> bool {
+            true
+        }
+        async fn bind(&self, _remote_path: &str, staged: &Path) -> Result<Vec<String>, RsyncError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            std::fs::write(staged, b"bound").map_err(RsyncError::Io)?;
+            if let Some(stop) = &self.stop_on_return {
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    /// CodeRabbit CLI on #1666: Stop pressed while the fallback bind runs
+    /// abandons it. The old target stays, the private stage is gone, and the
+    /// result is the cancellation, not a publish.
+    #[tokio::test]
+    async fn stop_during_the_fallback_bind_keeps_the_old_target() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(GatedBind {
+            entered: entered.clone(),
+            release: release.clone(),
+            stop_on_return: None,
+        });
+        let (dir, target, stage) = staged_over_old(&owed, b"classic");
+        let folder = stage.path().parent().expect("stage folder").to_path_buf();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let commit = tokio::spawn(async move {
+            stage
+                .commit_until("/remote/file.bin", || {
+                    flag.load(std::sync::atomic::Ordering::SeqCst)
+                })
+                .await
+        });
+        entered.notified().await;
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = tokio::time::timeout(Duration::from_secs(5), commit)
+            .await
+            .expect("Stop ends the commit while the bind still waits")
+            .expect("commit task");
+        release.notify_one();
+        assert_eq!(result, Err(RsyncError::Cancelled.to_string()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert!(!folder.exists(), "the stage is removed");
+        drop(dir);
+    }
+
+    /// The same Stop landing while the bind returns: nothing is renamed over
+    /// the target.
+    #[tokio::test]
+    async fn stop_as_the_fallback_bind_returns_does_not_publish() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(GatedBind {
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: release.clone(),
+            stop_on_return: Some(stop.clone()),
+        });
+        let (_dir, target, stage) = staged_over_old(&owed, b"classic");
+        let folder = stage.path().parent().expect("stage folder").to_path_buf();
+        release.notify_one();
+        let flag = stop.clone();
+        let result = stage
+            .commit_until("/remote/file.bin", || {
+                flag.load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .await;
+        assert_eq!(result, Err(RsyncError::Cancelled.to_string()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert!(!folder.exists(), "the stage is removed");
+    }
+
+    /// CodeRabbit CLI on #1666: a recoverable bind failure reaches the
+    /// warning sink, so what the peer printed goes through the same
+    /// redaction as every other message of this module, credentials
+    /// included.
+    #[tokio::test]
+    async fn a_soft_bind_loss_is_redacted_before_it_is_logged() {
+        fn leaky() -> RsyncError {
+            RsyncError::ProbeFailed(
+                "peer said Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789 \
+                 reading /home/alice/secret.bin"
+                    .into(),
+            )
+        }
+        let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(Owed {
+            refuse: Some(leaky),
+            ..owed_record(true, false)
+        });
+        let (_dir, target, stage) = staged_over_old(&owed, b"classic");
+        let warnings = stage.commit("/remote/file.bin").await.expect("a soft loss publishes");
+        assert_eq!(std::fs::read(&target).unwrap(), b"classic");
+        assert_eq!(warnings.len(), 1);
+        let warning = &warnings[0];
+        assert!(warning.contains("could not keep the remote extended attributes"));
+        assert!(!warning.contains("abcdefghijklmnopqrstuvwxyz0123456789"), "{warning}");
+        assert!(!warning.contains("alice"), "{warning}");
     }
 }

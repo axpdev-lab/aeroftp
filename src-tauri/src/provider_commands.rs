@@ -5943,8 +5943,15 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
                 }
             }
             crate::preserve_remote_mtime(&local_path, modified.as_deref());
+            // The bind is a second native session after the classic write: a
+            // Stop pressed while it runs, or while it finishes, must keep the
+            // old target as the first attempt's Stop does.
+            let stop_token = state.current_cancel_token().await;
+            let stopped = || {
+                stop_token.is_cancelled() || dl_cancel.load(std::sync::atomic::Ordering::Relaxed)
+            };
             let committed = match fallback_stage {
-                Some(stage) => stage.commit(&remote_path).await,
+                Some(stage) => stage.commit_until(&remote_path, stopped).await,
                 None => Ok(Vec::new()),
             };
             match committed {
@@ -5954,9 +5961,13 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
                     }
                 }
                 Err(message) => {
-                    let error = crate::sync::IpcError::of(
-                        &crate::providers::ProviderError::TransferFailed(message),
-                    );
+                    let error = if stopped() {
+                        crate::sync::IpcError::Cancelled
+                    } else {
+                        crate::sync::IpcError::of(
+                            &crate::providers::ProviderError::TransferFailed(message),
+                        )
+                    };
                     crate::provider_commands::emit_runner_error_event(
                         "provider_download_file",
                         &app,
