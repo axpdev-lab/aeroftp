@@ -2,6 +2,8 @@
 // Copyright (c) 2024-2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
 
 /** Puter's preset id and its default WebDAV root template. */
+import { expandUsernameInPath } from './usernameTemplate';
+
 export const PUTER_PROVIDER_ID = 'puter-webdav';
 export const PUTER_HOST_TEMPLATE = 'https://dav.puter.com/{username}';
 
@@ -43,6 +45,19 @@ export function legacyPuterProfileForEdit(
         return null;
     }
     if (!account || account === '{username}' || account === '-token') return null;
+    // The new form must accept the account and rebuild the very same root:
+    // the backend refuses an `@` in a Puter username (puter_wire_user), and
+    // the template must expand back to this path, so an encoded `/` or any
+    // other form the template cannot reproduce keeps the profile as it is.
+    if (account.includes('@')) return null;
+    let rebuilt: URL;
+    try {
+        rebuilt = new URL(expandUsernameInPath(PUTER_HOST_TEMPLATE, account));
+    } catch {
+        return null;
+    }
+    const trimSlash = (path: string) => path.replace(/\/+$/, '');
+    if (trimSlash(rebuilt.pathname) !== trimSlash(url.pathname)) return null;
     return { server: PUTER_HOST_TEMPLATE, username: account };
 }
 

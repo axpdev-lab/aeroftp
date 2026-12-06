@@ -74,6 +74,27 @@ describe('legacyPuterProfileForEdit', () => {
     });
 });
 
+describe('legacyPuterProfileForEdit, accounts the new form cannot carry', () => {
+    it('keeps a profile whose path account decodes to an email: the backend refuses @ in the new form', () => {
+        // Returning null leaves both fields as saved (host with %40, user -token),
+        // and the backend keeps sending -token for that profile.
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com/a%40b', '-token')).toBeNull();
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com/a@b', '-token')).toBeNull();
+    });
+
+    it('keeps a profile whose account the template cannot rebuild into the same path', () => {
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com/a%2Fb', '-token')).toBeNull();
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com/%41lice', '-token')).toBeNull();
+    });
+
+    it('still converts an account the template rebuilds exactly, encoded space included', () => {
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com/Ali%20ce', '-token')).toEqual({
+            server: PUTER_HOST_TEMPLATE,
+            username: 'Ali ce',
+        });
+    });
+});
+
 describe('isLegacyPuterTokenProfile', () => {
     it('is true only for Puter with the -token wire user', () => {
         expect(isLegacyPuterTokenProfile(PUTER_PROVIDER_ID, '-token')).toBe(true);
