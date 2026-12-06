@@ -4225,14 +4225,49 @@ mod b3_2_reactive {
         /// whole-file xxh128 trailer in xxh128_wire_bytes layout;
         /// `simple_send_token` shape).
         fn file_answer(ndx: i32, content: &[u8], ndx_state: &mut NdxState) -> Vec<u8> {
+            file_answer_over(ndx, 0, content, ndx_state)
+        }
+
+        /// [`file_answer`] for an entry whose local basis has `basis_len`
+        /// bytes: the sender echoes the sum_head it was sent.
+        fn file_answer_over(
+            ndx: i32,
+            basis_len: usize,
+            content: &[u8],
+            ndx_state: &mut NdxState,
+        ) -> Vec<u8> {
             let mut delta = (content.len() as i32).to_le_bytes().to_vec();
             delta.extend_from_slice(content);
             delta.extend_from_slice(&0i32.to_le_bytes());
             delta.extend_from_slice(&xxh128_wire_bytes(xxh3_128(content)));
             let mut out = echo(ndx, TRANSFER_IFLAGS, ndx_state);
-            out.extend_from_slice(&[0u8; 16]);
+            out.extend_from_slice(&signed_head(basis_len));
             out.extend_from_slice(&delta);
             out
+        }
+
+        /// The sum_head the driver sends for a local basis of `len` bytes,
+        /// which the sender echoes before the delta (`sender.c`
+        /// `write_sum_head`); all zeros with no basis.
+        fn signed_head(len: usize) -> Vec<u8> {
+            use crate::aerorsync::real_wire::{encode_sum_head, SumHead};
+            if len == 0 {
+                return encode_sum_head(&SumHead {
+                    count: 0,
+                    block_length: 0,
+                    checksum_length: 0,
+                    remainder_length: 0,
+                })
+                .to_vec();
+            }
+            let block = crate::aerorsync::delta_engine::compute_block_size(len as u64);
+            encode_sum_head(&SumHead {
+                count: len.div_ceil(block) as i32,
+                block_length: block as i32,
+                checksum_length: crate::aerorsync::native_driver::A2_2_DOWNLOAD_S2LENGTH,
+                remainder_length: (len % block) as i32,
+            })
+            .to_vec()
         }
 
         fn preamble(inc: bool) -> Vec<u8> {
@@ -4389,7 +4424,10 @@ mod b3_2_reactive {
             let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[file_entry(
                 "a.bin", &announced,
             )]))];
-            events.push(ReplayEvent::ItemAnswer(0, file_answer(0, &sent, &mut ns)));
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                file_answer_over(0, b"old".len(), &sent, &mut ns),
+            ));
             events.extend(closing_events(announced.len() as i64, false, &mut ns));
             let s = run_session_in(false, events, 3, dest).await;
             let outcome = s.outcome.expect("the session goes on past the entry");
@@ -4487,11 +4525,11 @@ mod b3_2_reactive {
                 1,
                 LocalAct(Box::new(move || std::fs::write(&emptied, b"").unwrap())),
             ));
-            // The answer for b: echo, an empty sum_head, then raw tokens:
-            // a match of block 0 (token -1), the tail as a literal, the end
-            // token, and the whole-file trailer.
+            // The answer for b: echo, the echo of the sum_head signed from
+            // the basis, then raw tokens: a match of block 0 (token -1), the
+            // tail as a literal, the end token, and the whole-file trailer.
             let mut answer_b = echo(1, TRANSFER_IFLAGS, &mut ns);
-            answer_b.extend_from_slice(&[0u8; 16]);
+            answer_b.extend_from_slice(&signed_head(basis.len()));
             answer_b.extend_from_slice(&(-1i32).to_le_bytes());
             answer_b.extend_from_slice(&(tail.len() as i32).to_le_bytes());
             answer_b.extend_from_slice(&tail);
