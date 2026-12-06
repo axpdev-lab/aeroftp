@@ -3446,12 +3446,18 @@ mod tests {
             ..owed_record(true, false)
         });
         let (_dir, target, stage) = staged_over_old(&owed, b"classic");
-        let warnings = stage.commit("/remote/file.bin").await.expect("a soft loss publishes");
+        let warnings = stage
+            .commit("/remote/file.bin")
+            .await
+            .expect("a soft loss publishes");
         assert_eq!(std::fs::read(&target).unwrap(), b"classic");
         assert_eq!(warnings.len(), 1);
         let warning = &warnings[0];
         assert!(warning.contains("could not keep the remote extended attributes"));
-        assert!(!warning.contains("abcdefghijklmnopqrstuvwxyz0123456789"), "{warning}");
+        assert!(
+            !warning.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{warning}"
+        );
         assert!(!warning.contains("alice"), "{warning}");
     }
 }

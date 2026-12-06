@@ -12412,7 +12412,10 @@ mod local_link_tests {
                 b"old",
                 "the stage in {with_stage}: the destination keeps its file"
             );
-            assert!(!moved.join(with_stage).exists(), "nothing new at the destination");
+            assert!(
+                !moved.join(with_stage).exists(),
+                "nothing new at the destination"
+            );
             assert_eq!(
                 std::fs::read(source.join(with_file).join("report.txt")).unwrap(),
                 b"new"

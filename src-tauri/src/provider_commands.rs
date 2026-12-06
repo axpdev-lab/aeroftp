@@ -5990,9 +5990,9 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
                     let error = if stopped() {
                         crate::sync::IpcError::Cancelled
                     } else {
-                        crate::sync::IpcError::of(
-                            &crate::providers::ProviderError::TransferFailed(message),
-                        )
+                        crate::sync::IpcError::of(&crate::providers::ProviderError::TransferFailed(
+                            message,
+                        ))
                     };
                     crate::provider_commands::emit_runner_error_event(
                         "provider_download_file",

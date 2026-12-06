@@ -11106,11 +11106,17 @@ mod tests {
             "/work/report.bin"
         );
         assert_eq!(
-            provider.absolute_remote_path("sub/report.bin").await.unwrap(),
+            provider
+                .absolute_remote_path("sub/report.bin")
+                .await
+                .unwrap(),
             "/work/sub/report.bin"
         );
         assert_eq!(
-            provider.absolute_remote_path("/abs/report.bin").await.unwrap(),
+            provider
+                .absolute_remote_path("/abs/report.bin")
+                .await
+                .unwrap(),
             "/abs/report.bin"
         );
         assert!(provider.absolute_remote_path(".").await.is_err());
