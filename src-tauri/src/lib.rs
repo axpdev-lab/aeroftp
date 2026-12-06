@@ -12197,6 +12197,39 @@ async fn copy_dir_recursive(
     copy_dir_recursive_cancellable(src, dst, depth, links, None, LocalPublish::Replace).await
 }
 
+/// The first download stage folder below `dir`, without following links.
+async fn find_download_stage(
+    dir: &std::path::Path,
+    depth: u32,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if depth > 50 {
+        return Err("Directory nesting too deep (max 50 levels)".to_string());
+    }
+    let mut entries = tokio::fs::read_dir(dir)
+        .await
+        .map_err(|e| format!("Failed to read directory: {}", e))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| format!("Failed to read entry: {}", e))?
+    {
+        let path = entry.path();
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|e| format!("Failed to read metadata: {}", e))?;
+        if !metadata.is_dir() {
+            continue;
+        }
+        if crate::providers::atomic_write::is_download_staging_name(&entry.file_name()) {
+            return Ok(Some(path));
+        }
+        if let Some(stage) = Box::pin(find_download_stage(&path, depth + 1)).await? {
+            return Ok(Some(stage));
+        }
+    }
+    Ok(None)
+}
+
 /// [`copy_dir_recursive`] that observes `cancel` between entries and copies
 /// each file with [`copy_file_cancellable`] (run on the blocking pool by its
 /// caller, `copy_local_file`).
@@ -12210,6 +12243,18 @@ async fn copy_dir_recursive_cancellable(
 ) -> Result<(), String> {
     if depth > 50 {
         return Err("Directory nesting too deep (max 50 levels)".to_string());
+    }
+    // A move refuses a folder that holds a download stage. It must refuse
+    // before it writes anything: found halfway, the files copied so far
+    // would already have replaced the destination's. The check in the loop
+    // below still catches a stage made after this walk.
+    if depth == 0 && links == NestedLinks::Recreate {
+        if let Some(stage) = find_download_stage(src, 0).await? {
+            return Err(format!(
+                "Cannot move a directory containing a download stage: {}",
+                stage.display()
+            ));
+        }
     }
     refuse_link_destination(dst)?;
     match publish {
@@ -12335,6 +12380,45 @@ mod local_link_tests {
             .is_err());
         assert_eq!(std::fs::read(stage.join("partial")).unwrap(), b"pending");
         assert!(source.join(".aeroftp-fallback-dl-notes").is_file());
+    }
+
+    /// CodeRabbit CLI on #1666: a move that meets a download stage refuses
+    /// before it writes. The destination keeps its files whatever order the
+    /// folder lists in: both layouts put the stage in one subfolder and a
+    /// file the destination already has in the other.
+    #[tokio::test]
+    async fn a_move_refused_for_a_stage_leaves_both_trees_unchanged() {
+        for (with_file, with_stage) in [("a", "b"), ("b", "a")] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            let stage = source.join(with_stage).join(".aeroftp-fallback-dl-active");
+            std::fs::create_dir_all(&stage).unwrap();
+            std::fs::write(stage.join("partial"), b"pending").unwrap();
+            std::fs::create_dir_all(source.join(with_file)).unwrap();
+            std::fs::write(source.join(with_file).join("report.txt"), b"new").unwrap();
+            let moved = dir.path().join("moved");
+            std::fs::create_dir_all(moved.join(with_file)).unwrap();
+            std::fs::write(moved.join(with_file).join("report.txt"), b"old").unwrap();
+
+            let refused = copy_then_delete_local(&source, &moved).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.contains("download stage")),
+                "{with_stage}: {refused:?}"
+            );
+            assert_eq!(
+                std::fs::read(moved.join(with_file).join("report.txt")).unwrap(),
+                b"old",
+                "the stage in {with_stage}: the destination keeps its file"
+            );
+            assert!(!moved.join(with_stage).exists(), "nothing new at the destination");
+            assert_eq!(
+                std::fs::read(source.join(with_file).join("report.txt")).unwrap(),
+                b"new"
+            );
+            assert_eq!(std::fs::read(stage.join("partial")).unwrap(), b"pending");
+        }
     }
 
     /// Deep-scan 39, 40: a folder moved across devices arrives with the links
