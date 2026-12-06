@@ -834,6 +834,19 @@ impl AerorsyncDeltaTransport {
         )
     }
 
+    /// What a classic download owes when the delta path is not used for it
+    /// by choice (error correction keeps a sync's downloads classic), with
+    /// this transport to bind the metadata in a fresh native session. `None`
+    /// when the transport keeps none.
+    pub(crate) fn binding_fallback_metadata(&self) -> Option<FallbackMetadata> {
+        FallbackMetadata::for_policy(
+            self.preserve_xattrs,
+            self.preserve_acls,
+            self.fail_on_metadata_loss,
+            Some(self.clone()),
+        )
+    }
+
     /// [`Self::download_inner`], plus on failure what a classic download
     /// that takes over owes the file ([`FallbackMetadata`]), with this
     /// transport to bind the metadata.
@@ -3151,6 +3164,30 @@ mod tests {
         assert!(!policy_only.can_bind());
         assert!(AerorsyncDeltaTransport::new(test_dummy_config(), 0)
             .unknown_fallback_metadata()
+            .is_none());
+    }
+
+    /// CodeRabbit CLI on #1666: a sync with error correction keeps its
+    /// downloads off the delta path, and they still owe the transport's
+    /// metadata. The record they get can bind it in a fresh native session;
+    /// the policy-only record of a failed probe cannot.
+    #[test]
+    fn a_download_kept_classic_on_purpose_can_still_bind() {
+        let transport = AerorsyncDeltaTransport::new(test_dummy_config(), 0)
+            .with_xattrs(true)
+            .with_fail_on_metadata_loss(true);
+        assert!(!transport
+            .unknown_fallback_metadata()
+            .expect("asked")
+            .can_bind());
+        let binding = transport.binding_fallback_metadata().expect("asked");
+        assert!(binding.can_bind() && binding.fail_on_metadata_loss());
+        let as_delta: &dyn crate::delta_transport::DeltaTransport = &transport;
+        assert!(as_delta
+            .download_binding_policy()
+            .is_some_and(|owed| owed.can_bind() && owed.fail_on_metadata_loss()));
+        assert!(AerorsyncDeltaTransport::new(test_dummy_config(), 0)
+            .binding_fallback_metadata()
             .is_none());
     }
 

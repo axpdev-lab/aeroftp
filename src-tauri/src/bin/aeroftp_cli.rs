@@ -61258,6 +61258,20 @@ async fn cmd_sync(
         )
         .await;
     }
+    // Error correction keeps a sync's downloads off the delta batch, not out
+    // of what they owe: with a transport that keeps remote xattrs or ACLs,
+    // each download goes through its own stage and a native session binds
+    // the metadata before it is published, as a fallen-back one does.
+    #[cfg(feature = "aerorsync")]
+    if use_aerorsync_batch && error_correction_enabled {
+        if let Some(policy) =
+            ftp_client_gui_lib::delta_sync_rsync::download_binding_policy(provider.as_mut())
+        {
+            for (relative, _, _, _) in &leftover_download_jobs {
+                owed_by_relative.insert(relative.clone(), policy.clone());
+            }
+        }
+    }
     // The files that owe remote metadata leave the classic stream: each goes
     // through its own stage below, published only with that metadata set.
     #[cfg(feature = "aerorsync")]

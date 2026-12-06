@@ -154,6 +154,14 @@ pub trait DeltaTransport: Send + Sync {
         None
     }
 
+    /// [`download_metadata_policy`](Self::download_metadata_policy) for a
+    /// classic download the caller routes past the delta path on purpose:
+    /// the same policy, able to bind the metadata in a fresh native session
+    /// ([`ClassicFallbackMetadata::bind`]). `None` by default.
+    fn download_binding_policy(&self) -> Option<std::sync::Arc<dyn ClassicFallbackMetadata>> {
+        None
+    }
+
     /// [`download_with_progress`](Self::download_with_progress), plus on
     /// failure the metadata a classic download that takes over owes the
     /// file ([`ClassicFallbackMetadata`]). The default owes nothing: only a

@@ -113,6 +113,10 @@ impl DeltaTransport for AerorsyncDeltaTransport {
         self.unknown_fallback_metadata().map(owed_metadata)
     }
 
+    fn download_binding_policy(&self) -> Option<std::sync::Arc<dyn ClassicFallbackMetadata>> {
+        self.binding_fallback_metadata().map(owed_metadata)
+    }
+
     async fn upload(&self, local_path: &Path, remote_path: &str) -> Result<RsyncStats, RsyncError> {
         self.upload_inner(local_path, remote_path, None)
             .await

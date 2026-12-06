@@ -266,6 +266,24 @@ pub fn download_metadata_policy(
         .download_metadata_policy()
 }
 
+/// [`download_metadata_policy`] for downloads the caller keeps off the delta
+/// path on purpose (error correction): the same policy, able to bind the
+/// metadata in a fresh native session, so each download goes through a
+/// [`ClassicFallbackStage`] instead of publishing without it.
+pub fn download_binding_policy(
+    provider: &mut dyn crate::providers::StorageProvider,
+) -> Option<Arc<dyn crate::delta_transport::ClassicFallbackMetadata>> {
+    #[cfg(test)]
+    if let Some((transport, _)) = BATCH_LOGIN_FOR_TEST.with(|login| login.borrow().clone()) {
+        return transport.download_binding_policy();
+    }
+    provider
+        .as_any_mut()
+        .downcast_mut::<crate::providers::sftp::SftpProvider>()?
+        .delta_transport()?
+        .download_binding_policy()
+}
+
 /// Where a classic download that owes remote metadata writes its file, so
 /// the metadata is set before anything is published.
 ///
@@ -1774,6 +1792,38 @@ mod tests {
     /// old target and removes the stage, permissive publishes the classic
     /// file with the failure in its warning. The policy-only record of the
     /// same transport never tries a session.
+    /// CodeRabbit CLI on #1666: `sync --delta` with error correction keeps
+    /// its downloads off the delta batch. What the CLI asks for those
+    /// downloads must be able to bind the metadata the transport keeps, so
+    /// each one goes through a stage instead of publishing without it; the
+    /// record of a failed probe stays policy-only.
+    #[cfg(feature = "aerorsync")]
+    #[test]
+    fn a_download_kept_off_the_delta_path_owes_a_bindable_record() {
+        use crate::aerorsync::delta_transport_impl::AerorsyncDeltaTransport;
+
+        let transport = AerorsyncDeltaTransport::new(
+            crate::aerorsync::russh_session_transport::test_dummy_config(),
+            0,
+        )
+        .with_acls(true)
+        .with_fail_on_metadata_loss(true);
+        let mut provider = crate::sync_core::scan::tests::WalkTreeProvider::new(
+            std::collections::HashMap::new(),
+            false,
+        );
+        log_batches_in_through_for_test(Some((
+            Arc::new(transport),
+            "test-binding-policy".to_string(),
+        )));
+        let policy_only = download_metadata_policy(&mut provider);
+        let binding = download_binding_policy(&mut provider);
+        log_batches_in_through_for_test(None);
+        assert!(policy_only.is_some_and(|owed| !owed.can_bind()));
+        assert!(binding.is_some_and(|owed| owed.can_bind() && owed.fail_on_metadata_loss()));
+        assert!(download_binding_policy(&mut provider).is_none());
+    }
+
     #[cfg(feature = "aerorsync")]
     #[tokio::test]
     async fn a_real_record_that_cannot_bind_loses_the_metadata_as_the_policy_says() {
