@@ -4121,8 +4121,9 @@ fn refuse_a_stale_publication(
     };
     // The stored-key exemption uses EXACT spellings: a surviving NFD twin of a
     // retired NFC entry must not count as the retired entry, or a stale
-    // publication writes the retired baseline back (7AOzFo). Completed intent
-    // tokens are NFC paths, so that check keeps the NFC form.
+    // publication writes the retired baseline back (7AOzFo). The retirement
+    // rows themselves are stored NFC-normalized, so that query keeps the NFC
+    // form of the key.
     let stored_keys: std::collections::HashSet<String> = stored
         .map(|stored| stored.files.keys().cloned().collect())
         .unwrap_or_default();
@@ -4133,7 +4134,7 @@ fn refuse_a_stale_publication(
         let retired: Option<i64> = db
             .query_row(
                 "SELECT seq FROM intent_retired WHERE pair=?1 AND path=?2",
-                rusqlite::params![pair, key],
+                rusqlite::params![pair, nfc_path(key)],
                 |row| row.get(0),
             )
             .optional()

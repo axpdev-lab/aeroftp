@@ -821,6 +821,20 @@ impl CloudService {
         out
     }
 
+    /// Drop `key` from the files/receipts/metadata maps of `idx` under every
+    /// spelling of it. KeepBoth intent paths are deduplicated under
+    /// `sync::nfc_path`, but the index keys keep their original spelling, so
+    /// an exact-key `remove` would leave an NFD twin of the key (and its old
+    /// folder history) behind in the outgoing snapshot.
+    fn drop_key_everywhere(idx: &mut SyncIndex, key: &str) {
+        let target = crate::sync::nfc_path(key);
+        idx.files.retain(|k, _| crate::sync::nfc_path(k) != target);
+        idx.cloud_receipts
+            .retain(|k, _| crate::sync::nfc_path(k) != target);
+        idx.cloud_remote_metadata
+            .retain(|k, _| crate::sync::nfc_path(k) != target);
+    }
+
     /// Record keys whose baseline must stay dropped if error writeback runs
     /// later in this cycle (KeepBoth failed to land and the original local
     /// path was not restored). Drops only the spellings accepted for `row`,
@@ -1674,11 +1688,10 @@ impl CloudService {
                 Vec::new()
             } else if !root_unchanged {
                 // Root changed: publish no KeepBoth tokens and drop those keys
-                // (and their old entries) from the outgoing snapshot.
+                // (and their old entries, under every spelling) from the
+                // outgoing snapshot.
                 for key in &kb {
-                    idx.files.remove(key);
-                    idx.cloud_receipts.remove(key);
-                    idx.cloud_remote_metadata.remove(key);
+                    Self::drop_key_everywhere(&mut idx, key);
                 }
                 Vec::new()
             } else {
@@ -1694,9 +1707,7 @@ impl CloudService {
                             e
                         ));
                         for key in &kb {
-                            idx.files.remove(key);
-                            idx.cloud_receipts.remove(key);
-                            idx.cloud_remote_metadata.remove(key);
+                            Self::drop_key_everywhere(&mut idx, key);
                         }
                         Vec::new()
                     }
@@ -1808,9 +1819,7 @@ impl CloudService {
             if root_unchanged && keepboth_restored.contains(key) {
                 continue;
             }
-            idx.files.remove(key);
-            idx.cloud_receipts.remove(key);
-            idx.cloud_remote_metadata.remove(key);
+            Self::drop_key_everywhere(&mut idx, key);
         }
         idx.cloud_remote_metadata =
             self.retain_remote_observations(idx.cloud_remote_metadata, comparisons);
@@ -1845,9 +1854,7 @@ impl CloudService {
             keepboth_restored.iter().cloned().collect()
         } else {
             for key in &keepboth_restored {
-                idx.files.remove(key);
-                idx.cloud_receipts.remove(key);
-                idx.cloud_remote_metadata.remove(key);
+                Self::drop_key_everywhere(&mut idx, key);
             }
             Vec::new()
         };
@@ -7282,6 +7289,109 @@ mod baseline_tests {
                         "unchanged root: restored KeepBoth baseline is kept"
                     );
                 }
+            }
+        });
+    }
+
+    /// Greptile P1 on the KeepBoth root-swap drop: the drop keys are
+    /// NFC-deduplicated while index keys keep their original spelling, so the
+    /// removal must match under every spelling or an NFD twin (and its old
+    /// folder history) survives in the outgoing snapshot.
+    #[test]
+    fn root_swap_drops_keepboth_key_under_every_spelling() {
+        with_isolated_index(async {
+            let entry = SyncIndexEntry {
+                size: 8,
+                modified: Some(Utc::now()),
+                is_dir: false,
+                uploaded_at: None,
+            };
+            let base = tempfile::tempdir().unwrap();
+            let root = base.path().join("active");
+            std::fs::create_dir(&root).unwrap();
+            let local_str = root.to_string_lossy().into_owned();
+            let _cleanup = IndexCleanupGuard(
+                crate::sync::sync_index_dir()
+                    .ok()
+                    .map(|dir| dir.join(crate::sync::index_filename(&local_str, "/kb-root"))),
+            );
+            let config = CloudConfig {
+                enabled: true,
+                local_folder: root.clone(),
+                remote_folder: "/kb-root".into(),
+                ..Default::default()
+            };
+            let captured = LocalRootIdentity::read(&root);
+            // NFD spelling of the NFC key recorded for the KeepBoth row.
+            let nfd = "e\u{301}.txt".to_string();
+            let nfc = crate::sync::nfc_path(&nfd);
+            assert_ne!(nfd, nfc, "test needs a decomposable spelling");
+            let receipt = CloudTransferReceipt {
+                scope: "test".into(),
+                remote_key: nfd.clone(),
+                destination_side: CompareDirection::Bidirectional,
+                destination: entry.clone(),
+                utc_remote_time: true,
+            };
+            let mut prior = SyncIndex::new(local_str.clone(), "/kb-root".into());
+            prior.files.insert(nfd.clone(), entry.clone());
+            prior.cloud_receipts.insert(nfd.clone(), receipt);
+            prior.cloud_remote_metadata.insert(
+                nfd.clone(),
+                CloudRemoteObservation {
+                    scope: "test".into(),
+                    listed: FileInfo {
+                        name: nfd.clone(),
+                        path: format!("/kb-root/{nfd}"),
+                        size: 8,
+                        modified: Some(Utc::now()),
+                        is_dir: false,
+                        checksum: None,
+                        checksum_alg: None,
+                    },
+                    logical: FileInfo {
+                        name: nfd.clone(),
+                        path: format!("/kb-root/{nfd}"),
+                        size: 8,
+                        modified: Some(Utc::now()),
+                        is_dir: false,
+                        checksum: None,
+                        checksum_alg: None,
+                    },
+                    local_key: nfd.clone(),
+                    local: entry.clone(),
+                },
+            );
+            let svc = CloudService::new();
+            svc.keepboth_restored.lock().unwrap().insert(nfc.clone());
+            std::fs::rename(&root, base.path().join("original")).unwrap();
+            std::fs::create_dir(&root).unwrap();
+            let mut errors = Vec::new();
+            svc.save_unsettled_into(
+                &local_str,
+                "/kb-root",
+                &[],
+                Some(&prior),
+                None,
+                Some((&config, captured)),
+                &mut errors,
+            );
+            let saved = crate::sync::load_sync_index(&local_str, "/kb-root")
+                .unwrap()
+                .expect("index written");
+            for key in [&nfd, &nfc] {
+                assert!(
+                    !saved.files.contains_key(key),
+                    "root swap: KeepBoth key must be dropped under every spelling (files: {key})"
+                );
+                assert!(
+                    !saved.cloud_receipts.contains_key(key),
+                    "root swap: receipt must be dropped under every spelling ({key})"
+                );
+                assert!(
+                    !saved.cloud_remote_metadata.contains_key(key),
+                    "root swap: remote metadata must be dropped under every spelling ({key})"
+                );
             }
         });
     }
