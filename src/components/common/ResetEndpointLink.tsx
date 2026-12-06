@@ -11,6 +11,7 @@ import {
     type EndpointDefault,
     type EndpointParamsLike,
 } from '../../providers/presetEndpoint';
+import { isLegacyPuterTokenProfile } from '../../utils/puterProfile';
 
 interface ResetEndpointLinkProps {
     /** The selected preset; generic providers have no default and render nothing. */
@@ -33,6 +34,9 @@ export function ResetEndpointLink({ provider, params, fallbackPort, onReset }: R
     const t = useTranslation();
     const def = presetEndpointDefault(provider, params);
     if (!def || !isEndpointCustomized(provider, params, fallbackPort)) return null;
+    // A legacy Puter profile keeps its account only in the host path; the
+    // template would expand to `/-token` and drop it, so no reset is offered.
+    if (isLegacyPuterTokenProfile(provider?.id, params.username)) return null;
     return (
         <button
             type="button"

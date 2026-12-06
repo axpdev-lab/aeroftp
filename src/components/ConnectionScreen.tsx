@@ -2370,13 +2370,17 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
 
         // A Puter profile saved in the old token form shows the account in the
         // username field and saves back in the new form (owner, 2026-11-27).
+        // Both form updates below (now and after the vaulted secret hydrates)
+        // use this identity, so the conversion survives the hydration.
         const puterLegacy = legacyPuterProfileForEdit(profile.providerId, profile.host, profile.username);
+        const editServer = puterLegacy?.server ?? profile.host;
+        const editUsername = puterLegacy?.username ?? profile.username;
 
         // Immediately update form with new profile data (password empty initially)
         onConnectionParamsChange({
-            server: puterLegacy?.server ?? profile.host,
+            server: editServer,
             port: profile.port,
-            username: puterLegacy?.username ?? profile.username,
+            username: editUsername,
             password: profile.password || '', // Set immediately, will be updated if stored
             protocol: effectiveProtocol,
             providerId: profile.providerId,
@@ -2490,9 +2494,9 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         if (editingProfileIdRef.current === targetProfileId
             && (hydratedPassword !== (profile.password || '') || hydratedOptions !== profileOptions)) {
             onConnectionParamsChange({
-                server: profile.host,
+                server: editServer,
                 port: profile.port,
-                username: profile.username,
+                username: editUsername,
                 password: hydratedPassword,
                 protocol: effectiveProtocol,
                 providerId: profile.providerId,

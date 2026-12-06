@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it } from 'vitest';
-import { legacyPuterProfileForEdit, PUTER_HOST_TEMPLATE, PUTER_PROVIDER_ID } from './puterProfile';
+import { isLegacyPuterTokenProfile, legacyPuterProfileForEdit, PUTER_HOST_TEMPLATE, PUTER_PROVIDER_ID } from './puterProfile';
 
 describe('legacyPuterProfileForEdit', () => {
     it('moves the account from the host into the username field and keeps its case', () => {
@@ -52,5 +52,34 @@ describe('legacyPuterProfileForEdit', () => {
     it('returns null when the path account is -token or empty', () => {
         expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com/-token', '-token')).toBeNull();
         expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com/', '-token')).toBeNull();
+    });
+
+    it('converts only the canonical endpoint: an explicit port, a subdomain or a query is left as it is', () => {
+        // The template cannot express these, so converting would silently move
+        // the connection (e.g. port 8443 back to 443 when the profile port is 443).
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com:8443/AeroFTP', '-token')).toBeNull();
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://eu.dav.puter.com/AeroFTP', '-token')).toBeNull();
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com/AeroFTP?region=eu', '-token')).toBeNull();
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com/AeroFTP#root', '-token')).toBeNull();
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'http://dav.puter.com/AeroFTP', '-token')).toBeNull();
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://user:pw@dav.puter.com/AeroFTP', '-token')).toBeNull();
+    });
+
+    it('still converts the canonical endpoint written with its default port or in upper case', () => {
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://dav.puter.com:443/AeroFTP', '-token')).toEqual({
+            server: PUTER_HOST_TEMPLATE,
+            username: 'AeroFTP',
+        });
+        expect(legacyPuterProfileForEdit(PUTER_PROVIDER_ID, 'https://DAV.Puter.com/AeroFTP', '-token')?.username).toBe('AeroFTP');
+    });
+});
+
+describe('isLegacyPuterTokenProfile', () => {
+    it('is true only for Puter with the -token wire user', () => {
+        expect(isLegacyPuterTokenProfile(PUTER_PROVIDER_ID, '-token')).toBe(true);
+        expect(isLegacyPuterTokenProfile(PUTER_PROVIDER_ID, ' -token ')).toBe(true);
+        expect(isLegacyPuterTokenProfile(PUTER_PROVIDER_ID, 'alice')).toBe(false);
+        expect(isLegacyPuterTokenProfile(PUTER_PROVIDER_ID, undefined)).toBe(false);
+        expect(isLegacyPuterTokenProfile('nextcloud', '-token')).toBe(false);
     });
 });

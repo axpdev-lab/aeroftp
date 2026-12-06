@@ -18,9 +18,9 @@ vi.mock('../../i18n', () => ({
 
 // The same wiring the WebDAV Advanced block uses: an endpoint input whose
 // state lives in connectionParams, plus the reset link.
-function Harness({ providerId, initialServer }: { providerId: string; initialServer: string }) {
+function Harness({ providerId, initialServer, username = 'alice' }: { providerId: string; initialServer: string; username?: string }) {
     const provider = getProviderById(providerId);
-    const [params, setParams] = useState({ server: initialServer, port: 443, username: 'alice' });
+    const [params, setParams] = useState({ server: initialServer, port: 443, username });
     return (
         <div>
             <input
@@ -133,5 +133,18 @@ describe('ResetEndpointLink', () => {
         expect(input().value).toBe('https://dav.portless.example.com');
         expect(container.querySelector('[aria-label="port"]')!.textContent).toBe('443');
         expect(link()).toBeNull(); // no longer customized
+    });
+
+    it('is hidden on a legacy Puter profile whose account lives only in the host path', async () => {
+        // The username is still the wire user -token: resetting to the
+        // {username} template would target /-token and drop the account.
+        await render(<Harness providerId="puter-webdav" initialServer="https://dav.puter.com/alice/Documents" username="-token" />);
+        expect(link()).toBeNull();
+        expect(input().value).toBe('https://dav.puter.com/alice/Documents');
+    });
+
+    it('is still offered for the same customized endpoint once the username is the account', async () => {
+        await render(<Harness providerId="puter-webdav" initialServer="https://dav.puter.com/alice/Documents" username="alice" />);
+        expect(link()).not.toBeNull();
     });
 });

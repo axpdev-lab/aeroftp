@@ -25,8 +25,12 @@ export function legacyPuterProfileForEdit(
     } catch {
         return null;
     }
-    const host_ = url.hostname.toLowerCase();
-    if (host_ !== 'dav.puter.com' && !host_.endsWith('.dav.puter.com')) return null;
+    // Only the canonical endpoint converts: exactly `https://dav.puter.com`,
+    // default port, no query, fragment or credentials. Anything else (an
+    // explicit port, a subdomain, a query) is a customized endpoint that the
+    // template cannot express, so the profile is left as it is.
+    if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'dav.puter.com') return null;
+    if (url.port !== '' || url.search !== '' || url.hash !== '' || url.username !== '' || url.password !== '') return null;
     // Exactly one path segment is the account. A subpath (`/AeroFTP/Documents`)
     // is a custom root: rewriting the host to the template would silently drop
     // it, so the profile is left as it is.
@@ -40,4 +44,14 @@ export function legacyPuterProfileForEdit(
     }
     if (!account || account === '{username}' || account === '-token') return null;
     return { server: PUTER_HOST_TEMPLATE, username: account };
+}
+
+/**
+ * Whether a Puter profile still carries the old wire user `-token` in its
+ * username field. Its account lives only in the host path, so the endpoint
+ * must not be reset to the `{username}` template: the template would expand
+ * to `/-token` and the profile would lose its account.
+ */
+export function isLegacyPuterTokenProfile(providerId: string | undefined, username: string | undefined): boolean {
+    return providerId === PUTER_PROVIDER_ID && (username ?? '').trim() === '-token';
 }
