@@ -362,9 +362,20 @@ impl ClassicFallbackStage {
                     target.display()
                 )
             })?;
+        let staged = dir.path().join(name);
+        // A part an earlier attempt left for the target goes on in the stage:
+        // the stage's name is new at every attempt, so it would never be
+        // found there otherwise. It goes back when the stage closes
+        // unpublished (`Drop`).
+        if let Err(e) = crate::providers::atomic_write::hand_over_resumable_part(target, &staged) {
+            tracing::warn!(
+                "the partial download of {} could not be resumed in its stage: {e}",
+                target.display()
+            );
+        }
         Ok(Self {
             owed: Arc::clone(owed),
-            staged: dir.path().join(name),
+            staged,
             target: target.to_path_buf(),
             _dir: dir,
         })
@@ -473,6 +484,23 @@ impl ClassicFallbackStage {
         let inherited = crate::macos_acl::inherited_by_a_new_file(&self.target).map_err(failed)?;
         let staged = std::fs::File::open(&self.staged).map_err(failed)?;
         crate::macos_acl::restore(&staged, inherited).map_err(failed)
+    }
+}
+
+/// A stage that closes unpublished hands the part its download left back to
+/// the target, where the next attempt's stage takes it again
+/// ([`ClassicFallbackStage::open_owed`]); the folder, with anything else in
+/// it, is removed after this runs.
+impl Drop for ClassicFallbackStage {
+    fn drop(&mut self) {
+        if let Err(e) =
+            crate::providers::atomic_write::hand_over_resumable_part(&self.staged, &self.target)
+        {
+            tracing::warn!(
+                "the partial download of {} could not be kept for a resume: {e}",
+                self.target.display()
+            );
+        }
     }
 }
 
@@ -1470,6 +1498,32 @@ mod tests {
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert!(!folder.exists(), "the stage is gone");
+    }
+
+    /// CodeRabbit CLI on #1666: a stage's name is new at every attempt, so
+    /// the part an interrupted classic download left in it was never found
+    /// again and a retry started from zero. The part now follows the stage:
+    /// taken in when it opens, handed back when it closes unpublished.
+    #[test]
+    fn a_partial_download_survives_an_unpublished_stage() {
+        let owed = owed(true, false);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("file.bin");
+        let part = dir.path().join("file.bin.aerotmp");
+        let record = dir.path().join("file.bin.aerosrctmp");
+        std::fs::write(&part, b"first half").unwrap();
+        std::fs::write(&record, b"record").unwrap();
+        let stage = ClassicFallbackStage::open_owed(&owed, &target).expect("a stage");
+        let staged_part = crate::util::temp_name::sibling(stage.path(), ".aerotmp");
+        assert_eq!(std::fs::read(&staged_part).unwrap(), b"first half");
+        assert!(!part.exists() && !record.exists());
+        std::fs::write(&staged_part, b"first half, more").unwrap();
+        let folder = stage.path().parent().unwrap().to_path_buf();
+        drop(stage);
+        assert!(!folder.exists(), "the stage is gone");
+        assert_eq!(std::fs::read(&part).unwrap(), b"first half, more");
+        assert_eq!(std::fs::read(&record).unwrap(), b"record");
+        assert!(!target.exists(), "nothing was published");
     }
 
     /// Codex L2 3528, 3536: only a fallback carries the metadata a classic

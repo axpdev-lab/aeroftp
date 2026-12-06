@@ -498,6 +498,60 @@ pub async fn resumable_part_len(final_path: &Path) -> u64 {
     0
 }
 
+/// Hand the resumable part of a download into `from` (its `.aerotmp` and the
+/// record of the version it was started from) over to a download into `to`,
+/// so that one goes on from it. A classic download that owes a failed delta
+/// download its remote metadata writes into a private stage
+/// (`delta_sync_rsync::ClassicFallbackStage`) whose name is new at every
+/// attempt: the part is handed into the stage when it opens and back to the
+/// target when it closes unpublished, so a retry still resumes. Whether the
+/// part may be resumed is decided later, as for any part
+/// ([`resumable_part_len`] and the provider's version check).
+///
+/// `Ok(false)`, with nothing moved, when there is no part with a record, or
+/// when `to` already has a part or a record. A part another writer holds is
+/// refused by its claim.
+pub fn hand_over_resumable_part(from: &Path, to: &Path) -> std::io::Result<bool> {
+    let is_file = |path: &Path| -> std::io::Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let is_there = |path: &Path| -> std::io::Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let (temp_from, temp_to) = (
+        AtomicFile::temp_path_for(from),
+        AtomicFile::temp_path_for(to),
+    );
+    let (record_from, record_to) = (part_record_path_for(from), part_record_path_for(to));
+    if !is_file(&temp_from)? || !is_file(&record_from)? {
+        return Ok(false);
+    }
+    if is_there(&temp_to)? || is_there(&record_to)? {
+        return Ok(false);
+    }
+    let claim = temp_claim::open_to_append(&temp_from)?;
+    // Only Unix claims take a lock, which follows the file when it is
+    // renamed; elsewhere an open file may not be renamed.
+    #[cfg(not(unix))]
+    drop(claim);
+    std::fs::rename(&record_from, &record_to)?;
+    if let Err(e) = std::fs::rename(&temp_from, &temp_to) {
+        let _ = std::fs::rename(&record_to, &record_from);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    drop(claim);
+    Ok(true)
+}
+
 /// How a download claims its temporary.
 ///
 /// `AtomicFile` and `ResumableFile` write `<final>.aerotmp`, and so does the
@@ -2829,6 +2883,34 @@ mod tests {
         assert!(!part_record_path_for(Path::new(path)).exists());
         let part = ResumableFile::open_for(path, &sized_only).await.unwrap();
         assert_eq!(part.offset(), 0);
+    }
+
+    /// CodeRabbit CLI on #1666: a recorded part handed to another final
+    /// path is measured there and gone from where it was; one with no
+    /// record, or a destination that already has a part, moves nothing.
+    #[tokio::test]
+    async fn a_recorded_part_can_be_handed_to_another_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("f.bin");
+        let stage = dir.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let to = stage.join("f.bin");
+        let v1 = version(100, Some("\"v1\""), None);
+        leave_part(from.to_str().unwrap(), &v1, &[b'a'; 40]).await;
+        assert!(hand_over_resumable_part(&from, &to).unwrap());
+        assert_eq!(resumable_part_len(&to).await, 40);
+        assert_eq!(resumable_part_len(&from).await, 0);
+        assert!(hand_over_resumable_part(&to, &from).unwrap());
+        assert_eq!(resumable_part_len(&from).await, 40);
+
+        std::fs::write(stage.join("f.bin.aerotmp"), b"other").unwrap();
+        assert!(!hand_over_resumable_part(&from, &to).unwrap());
+        assert_eq!(resumable_part_len(&from).await, 40);
+
+        let bare = dir.path().join("g.bin");
+        std::fs::write(dir.path().join("g.bin.aerotmp"), [b'b'; 8]).unwrap();
+        assert!(!hand_over_resumable_part(&bare, &stage.join("g.bin")).unwrap());
+        assert!(dir.path().join("g.bin.aerotmp").exists());
     }
 
     /// The callers that measure a part before asking a provider to go on
