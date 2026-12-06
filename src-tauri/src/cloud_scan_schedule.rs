@@ -395,6 +395,48 @@ impl ChangeBacklog {
             );
         }
     }
+
+    /// Merge another backlog into `self`, preserving every pending path and
+    /// rename. Used to carry queued watcher changes across a Quit-triggered
+    /// worker restart (7AWzXr). Returns true if merging exceeded the cap and
+    /// requires a full scan instead.
+    pub fn merge_from(&mut self, other: ChangeBacklog) -> bool {
+        for (path, pending) in other.paths {
+            self.paths.entry(path).or_insert(pending);
+        }
+        for (rename, covered) in other.renames {
+            self.renames.entry(rename).or_insert(covered);
+        }
+        if self.paths.len() > BACKLOG_PATH_CAP || self.renames.len() > BACKLOG_PATH_CAP {
+            self.paths.clear();
+            self.renames.clear();
+            return true;
+        }
+        false
+    }
+}
+
+static PRESERVED_BACKLOG: LazyLock<Mutex<ChangeBacklog>> = LazyLock::new(Mutex::default);
+
+/// Stash unsynced watcher changes when a background worker exits so a
+/// restarted worker (after Quit cancel or timeout recovery) syncs them without
+/// waiting for a second filesystem event (7AWzXr).
+pub fn preserve_backlog(backlog: ChangeBacklog) -> bool {
+    if backlog.is_empty() {
+        return false;
+    }
+    let mut slot = PRESERVED_BACKLOG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slot.merge_from(backlog)
+}
+
+/// Take any watcher changes preserved from a previous worker exit.
+pub fn take_preserved_backlog() -> ChangeBacklog {
+    let mut slot = PRESERVED_BACKLOG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *slot)
 }
 
 /// What one pair does in a cycle.

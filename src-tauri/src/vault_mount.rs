@@ -366,18 +366,60 @@ where
     Ok(())
 }
 
-/// Stop every active vault mount (app quit).
-pub async fn stop_all() {
-    let drained: Vec<(String, Arc<AsyncMutex<ActiveVaultMount>>)> = {
-        let mut active = VAULT_MOUNTS.lock().await;
-        active.drain().collect()
+/// Stop every active vault mount (app quit). Failed teardowns stay tracked in
+/// `VAULT_MOUNTS` and return `Err(failures)` so quit can stay retryable without
+/// disturbing mounts that already stopped (outside-diff mount_manager.rs:958).
+pub async fn stop_all() -> Result<(), Vec<String>> {
+    let entries: Vec<(String, Arc<AsyncMutex<ActiveVaultMount>>)> = {
+        let active = VAULT_MOUNTS.lock().await;
+        active
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect()
     };
-    for (_key, entry_arc) in drained {
+    let mut failures = Vec::new();
+    for (key, entry_arc) in entries {
         let mut entry = entry_arc.lock().await;
-        if !entry.exited && terminate(&mut entry).await {
-            entry.exited = true;
-            let _ = std::fs::remove_dir(&entry.mountpoint);
+        if entry.exited {
+            drop(entry);
+            let mut active = VAULT_MOUNTS.lock().await;
+            if active
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &entry_arc))
+            {
+                active.remove(&key);
+            }
+            continue;
         }
+        let exited = if entry.teardown_failed && matches!(entry.child.try_wait(), Ok(Some(_))) {
+            true
+        } else {
+            terminate(&mut entry).await
+        };
+        if exited {
+            entry.exited = true;
+            let mp = entry.mountpoint.clone();
+            drop(entry);
+            let mut active = VAULT_MOUNTS.lock().await;
+            if active
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &entry_arc))
+            {
+                active.remove(&key);
+            }
+            let _ = std::fs::remove_dir(&mp);
+        } else {
+            entry.teardown_failed = true;
+            failures.push(format!(
+                "Vault mount '{}' did not exit in time; retry quit",
+                key
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures)
     }
 }
 

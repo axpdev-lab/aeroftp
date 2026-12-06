@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
+
+// @vitest-environment jsdom
+
+import React from 'react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createRoot, type Root } from 'react-dom/client';
+import { act } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+
+vi.mock('@tauri-apps/api/core', () => ({
+    invoke: vi.fn(),
+}));
+
+vi.mock('../i18n', () => ({
+    useTranslation: () => (key: string) => key,
+}));
+
+vi.mock('../utils/serverProfileStore', () => ({
+    loadSavedServerProfiles: vi.fn(async () => []),
+}));
+
+import { MountManagerDialog } from './MountManagerDialog';
+
+const mockedInvoke = vi.mocked(invoke);
+
+const SAMPLE_MOUNT = {
+    config: {
+        id: 'mnt-autostart-1',
+        name: 'Office Drive',
+        profile: 'office',
+        remote_path: '/',
+        mountpoint: '/tmp/office',
+        read_only: false,
+        cache_ttl: 30,
+        allow_other: false,
+        auto_start: true,
+        created_at: '2026-01-01T00:00:00Z',
+    },
+    status: {
+        id: 'mnt-autostart-1',
+        state: 'stopped' as const,
+        pid: null,
+        started_at: null,
+        error: null,
+    },
+};
+
+describe('MountManagerDialog handleDelete (7AWzYE)', () => {
+    let container: HTMLDivElement;
+    let root: Root;
+
+    beforeEach(() => {
+        (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
+            true;
+        container = document.createElement('div');
+        document.body.appendChild(container);
+        root = createRoot(container);
+        mockedInvoke.mockReset();
+        vi.spyOn(window, 'confirm').mockReturnValue(true);
+    });
+
+    afterEach(async () => {
+        await act(async () => {
+            root.unmount();
+        });
+        container.remove();
+        vi.restoreAllMocks();
+    });
+
+    it('preserves autostart when deletion is refused and removes it on successful retry', async () => {
+        const calls: string[] = [];
+        let deleteAttempt = 0;
+
+        mockedInvoke.mockImplementation(async (cmd: string) => {
+            calls.push(cmd);
+            if (cmd === 'mount_list') {
+                return {
+                    storage_mode: 'sidecar',
+                    mounts: deleteAttempt >= 2 ? [] : [SAMPLE_MOUNT],
+                };
+            }
+            if (cmd === 'mount_autostart_available') {
+                return null;
+            }
+            if (cmd === 'mount_delete_config') {
+                deleteAttempt += 1;
+                if (deleteAttempt === 1) {
+                    throw new Error('Mount is still stopping');
+                }
+                return undefined;
+            }
+            if (cmd === 'mount_uninstall_autostart') {
+                return undefined;
+            }
+            return undefined;
+        });
+
+        await act(async () => {
+            root.render(<MountManagerDialog onClose={() => {}} />);
+        });
+        await act(async () => {
+            await Promise.resolve();
+        });
+
+        const deleteBtn = container.querySelector(
+            'button[title="common.delete"]'
+        ) as HTMLButtonElement | null;
+        expect(deleteBtn).not.toBeNull();
+
+        // First delete attempt fails -> autostart must NOT be uninstalled.
+        calls.length = 0;
+        await act(async () => {
+            deleteBtn!.click();
+        });
+        await act(async () => {
+            await Promise.resolve();
+        });
+
+        expect(calls).toEqual(['mount_delete_config']);
+        expect(calls).not.toContain('mount_uninstall_autostart');
+        expect(container.textContent).toContain('Mount is still stopping');
+
+        // Retry succeeds -> delete runs first, then autostart is uninstalled.
+        calls.length = 0;
+        await act(async () => {
+            deleteBtn!.click();
+        });
+        await act(async () => {
+            await Promise.resolve();
+        });
+
+        const deleteIdx = calls.indexOf('mount_delete_config');
+        const uninstallIdx = calls.indexOf('mount_uninstall_autostart');
+        expect(deleteIdx).toBeGreaterThanOrEqual(0);
+        expect(uninstallIdx).toBeGreaterThan(deleteIdx);
+    });
+});

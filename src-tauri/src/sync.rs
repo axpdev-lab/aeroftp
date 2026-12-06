@@ -3963,6 +3963,8 @@ fn intent_connection_in(path: &Path) -> Result<rusqlite::Connection, String> {
         seq INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS intent_begun(token TEXT PRIMARY KEY, pair TEXT NOT NULL,
         seq INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS intent_exact(token TEXT NOT NULL, pair TEXT NOT NULL,
+        exact_path TEXT NOT NULL, PRIMARY KEY(token, exact_path));
         CREATE TABLE IF NOT EXISTS intent_retired(pair TEXT NOT NULL, path TEXT NOT NULL,
         seq INTEGER NOT NULL, PRIMARY KEY(pair,path));",
     )
@@ -4119,16 +4121,16 @@ fn refuse_a_stale_publication(
     let Some(earliest) = index.read_seq.or(earliest) else {
         return Ok(());
     };
-    // The stored-key exemption uses EXACT spellings: a surviving NFD twin of a
-    // retired NFC entry must not count as the retired entry, or a stale
-    // publication writes the retired baseline back (7AOzFo). The retirement
-    // rows themselves are stored NFC-normalized, so that query keeps the NFC
-    // form of the key.
+    // Both exemptions use EXACT spellings: a surviving NFD twin of a retired
+    // NFC entry must not count as the retired entry (7AOzFo), and a completed
+    // token for the NFD twin must not exempt a stale NFC entry that another
+    // writer retired (7AWzYV). The retirement rows themselves are stored
+    // NFC-normalized, so that query keeps the NFC form of the key.
     let stored_keys: std::collections::HashSet<String> = stored
         .map(|stored| stored.files.keys().cloned().collect())
         .unwrap_or_default();
     for key in index.files.keys() {
-        if completed.contains(&nfc_path(key)) || stored_keys.contains(key) {
+        if completed.contains(key) || stored_keys.contains(key) {
             continue;
         }
         let retired: Option<i64> = db
@@ -4155,13 +4157,29 @@ fn begin_intents_in(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let begun = next_intent_tick(&tx)?;
-    let mut tokens = Vec::with_capacity(paths.len());
+    // Group exact spellings by NFC key so composed/decomposed forms passed in
+    // one batch share a single intent token instead of superseding each other,
+    // while `intent_exact` retains the exact keys that token is allowed to
+    // publish (7AWzYV, 7AOb2u).
+    let mut order: Vec<String> = Vec::new();
+    let mut by_nfc: HashMap<String, Vec<String>> = HashMap::new();
     for path in paths {
+        let norm = nfc_path(path);
+        let group = by_nfc.entry(norm.clone()).or_insert_with(|| {
+            order.push(norm);
+            Vec::new()
+        });
+        if !group.iter().any(|existing| existing == path) {
+            group.push(path.clone());
+        }
+    }
+    let mut tokens = Vec::with_capacity(order.len());
+    for norm in order {
         let token = uuid::Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO intents(pair,path,token,active) VALUES(?1,?2,?3,1)
             ON CONFLICT(pair,path) DO UPDATE SET token=excluded.token,active=1",
-            rusqlite::params![pair, nfc_path(path), token],
+            rusqlite::params![pair, norm, token],
         )
         .map_err(|e| e.to_string())?;
         tx.execute(
@@ -4169,6 +4187,15 @@ fn begin_intents_in(
             rusqlite::params![token, pair, begun],
         )
         .map_err(|e| e.to_string())?;
+        if let Some(exact_paths) = by_nfc.get(&norm) {
+            for exact in exact_paths {
+                tx.execute(
+                    "INSERT OR IGNORE INTO intent_exact(token,pair,exact_path) VALUES(?1,?2,?3)",
+                    rusqlite::params![token, pair, exact],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
         tokens.push(token);
     }
     tx.commit().map_err(|e| e.to_string())?;
@@ -4258,9 +4285,12 @@ fn save_index_with_trust_in(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     use rusqlite::OptionalExtension;
-    // The paths whose transfer this save completes: explicit evidence that
-    // the run re-established them, whatever their metadata.
+    // The paths whose transfer this save completes: `completed` keeps NFC
+    // paths for retirement and migration bookkeeping, while `completed_exact`
+    // restricts stale-publication exemption to the exact keys the completed
+    // intent rows actually own (7AWzYV).
     let mut completed = std::collections::HashSet::new();
+    let mut completed_exact = std::collections::HashSet::new();
     for token in tokens {
         let path: Option<String> = tx
             .query_row(
@@ -4272,6 +4302,21 @@ fn save_index_with_trust_in(
             .map_err(|e| e.to_string())?;
         match path {
             Some(path) => {
+                let exact_rows: Vec<String> = {
+                    let mut stmt = tx
+                        .prepare("SELECT exact_path FROM intent_exact WHERE pair=?1 AND token=?2")
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map(rusqlite::params![pair, token], |row| row.get(0))
+                        .map_err(|e| e.to_string())?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?
+                };
+                if exact_rows.is_empty() {
+                    completed_exact.insert(path.clone());
+                } else {
+                    completed_exact.extend(exact_rows);
+                }
                 completed.insert(path);
             }
             None => return Err("Sync intent was superseded; compare again".into()),
@@ -4282,7 +4327,7 @@ fn save_index_with_trust_in(
     // otherwise republish it as a version-2 baseline (see
     // `retire_unproven_baselines`).
     let mut stored = read_sync_index_file(path)?;
-    refuse_a_stale_publication(&tx, &pair, index, stored.as_ref(), tokens, &completed)?;
+    refuse_a_stale_publication(&tx, &pair, index, stored.as_ref(), tokens, &completed_exact)?;
     let mut index = index.clone();
     // Only a page save records the target; any other publisher's index says
     // nothing of which server it describes.
@@ -4326,6 +4371,12 @@ fn save_index_with_trust_in(
     // the intent rows.
     tx.execute(
         "DELETE FROM intent_begun WHERE pair=?1
+         AND token NOT IN (SELECT token FROM intents WHERE pair=?1)",
+        rusqlite::params![pair],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM intent_exact WHERE pair=?1
          AND token NOT IN (SELECT token FROM intents WHERE pair=?1)",
         rusqlite::params![pair],
     )
@@ -16247,5 +16298,72 @@ mod sync_intent_tests {
             )
             .unwrap();
         assert_eq!(token, b[0]);
+    }
+
+    /// CodeRabbit #1685 (7AWzYV): a valid intent token for an independent NFD
+    /// twin must not exempt a stale NFC entry that another writer retired after
+    /// the publisher read its snapshot. Control: once the stale NFC entry is
+    /// omitted, the same NFD token saves cleanly.
+    #[test]
+    fn nfd_token_does_not_exempt_stale_retired_nfc_twin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
+        let nfc = "caf\u{00e9}.txt".to_string();
+        let nfd = "cafe\u{0301}.txt".to_string();
+        assert_ne!(nfc, nfd);
+
+        let entry = SyncIndexEntry {
+            size: 10,
+            modified: Some(Utc::now()),
+            is_dir: false,
+            uploaded_at: None,
+        };
+        let mut initial = SyncIndex::new("/local".into(), "/remote".into());
+        initial.files.insert(nfc.clone(), entry.clone());
+        initial.files.insert(nfd.clone(), entry.clone());
+        let pair = index_filename(&initial.local_path, &initial.remote_path);
+        let mut conn = intent_connection_in(&dir.path().join("intents.db")).unwrap();
+        save_index_with_intents_in(&mut conn, &path, &initial, &[]).unwrap();
+
+        // Run A reads its planning snapshot (both NFC and NFD present) before
+        // run B retires the NFC entry.
+        let mut run_a_stale =
+            load_index_with_intents_in(&mut conn, &path, "/local", "/remote", || Ok(None))
+                .unwrap()
+                .unwrap();
+
+        // Run B retires NFC and publishes the index with only NFD remaining.
+        let b_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfc)).unwrap();
+        let mut after_b = initial.clone();
+        after_b.files.remove(&nfc);
+        save_index_with_intents_in(&mut conn, &path, &after_b, &b_tokens).unwrap();
+
+        // Run A now completes KeepBoth for the independent NFD twin and tries
+        // to publish its stale snapshot that still carries the retired NFC key.
+        let a_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfd)).unwrap();
+        let mut updated_nfd = entry.clone();
+        updated_nfd.size = 24;
+        run_a_stale.files.insert(nfd.clone(), updated_nfd.clone());
+
+        let err = save_index_with_intents_in(&mut conn, &path, &run_a_stale, &a_tokens)
+            .expect_err("NFD token must not exempt retired NFC twin");
+        assert!(
+            err.contains("compare again"),
+            "expected stale-publication refusal, got: {err}"
+        );
+        let on_disk = read_sync_index_file(&path).unwrap().unwrap();
+        assert!(
+            !on_disk.files.contains_key(&nfc),
+            "refused save must not resurrect retired NFC baseline"
+        );
+
+        // Control: dropping the stale NFC entry lets the NFD token publish.
+        let mut run_a_clean = run_a_stale.clone();
+        run_a_clean.files.remove(&nfc);
+        save_index_with_intents_in(&mut conn, &path, &run_a_clean, &a_tokens)
+            .expect("exact NFD token should publish when stale NFC twin is absent");
+        let committed = read_sync_index_file(&path).unwrap().unwrap();
+        assert!(!committed.files.contains_key(&nfc));
+        assert_eq!(committed.files.get(&nfd).map(|e| e.size), Some(24));
     }
 }

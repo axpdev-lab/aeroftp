@@ -247,6 +247,8 @@ interface CodeEditorProps {
     theme?: EditorTheme;
     /** Send selected code to AeroAgent AI chat */
     onAskAgent?: (code: string, fileName: string) => void;
+    /** Report unsaved buffer state to host (e.g. File > Quit guard, 7AWzYY) */
+    onDirtyChange?: (dirty: boolean) => void;
 }
 
 export const CodeEditor: React.FC<CodeEditorProps> = ({
@@ -256,12 +258,14 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     className = '',
     theme: themeProp = 'tokyo-night',
     onAskAgent,
+    onDirtyChange,
 }) => {
     const t = useTranslation();
     const editorRef = useRef<any>(null);
     const monacoRef = useRef<any>(null);
     const containerRef = useRef<HTMLDivElement>(null);
     const onAskAgentRef = useRef(onAskAgent);
+    const onDirtyChangeRef = useRef(onDirtyChange);
     const fileRef = useRef(file);
     const handleSaveRef = useRef<() => Promise<void>>(async () => { /* set after declaration */ });
     // Monaco IDisposable handles: every `addAction`, `defineTheme`, and
@@ -274,11 +278,27 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     const [originalContent, setOriginalContent] = useState('');
     const theme = themeProp; // Use prop directly
 
+    const updateHasChanges = (dirty: boolean) => {
+        setHasChanges(dirty);
+        onDirtyChangeRef.current?.(dirty);
+    };
+
     // Keep refs in sync so Monaco closure always has latest values
     useEffect(() => {
         onAskAgentRef.current = onAskAgent;
+        onDirtyChangeRef.current = onDirtyChange;
         fileRef.current = file;
-    }, [onAskAgent, file]);
+    }, [onAskAgent, onDirtyChange, file]);
+
+    // Sync dirty state when the open file changes or the editor unmounts.
+    useEffect(() => {
+        onDirtyChangeRef.current?.(file ? hasChanges : false);
+    }, [file, hasChanges]);
+    useEffect(() => {
+        return () => {
+            onDirtyChangeRef.current?.(false);
+        };
+    }, []);
 
     const handleEditorDidMount: OnMount = (editor, monaco) => {
         editorRef.current = editor;
@@ -435,7 +455,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
                     // Update content
                     editor.setValue(content);
                     setOriginalContent(content);
-                    setHasChanges(false);
+                    updateHasChanges(false);
                     // Restore cursor position
                     if (position) {
                         editor.setPosition(position);
@@ -467,7 +487,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
             editor.pushUndoStop();
             editor.executeEdits('aeroagent-apply', [{ range: model.getFullModelRange(), text: detail.content }]);
             editor.pushUndoStop();
-            setHasChanges(detail.content !== originalContent);
+            updateHasChanges(detail.content !== originalContent);
             detail.accept();
         };
         const handleRead = (e: Event) => {
@@ -486,9 +506,9 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
 
     const handleChange = (value: string | undefined) => {
         if (value !== undefined && value !== originalContent) {
-            setHasChanges(true);
+            updateHasChanges(true);
         } else {
-            setHasChanges(false);
+            updateHasChanges(false);
         }
     };
 
@@ -520,7 +540,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     const handleReset = () => {
         if (editorRef.current && originalContent) {
             editorRef.current.setValue(originalContent);
-            setHasChanges(false);
+            updateHasChanges(false);
         }
     };
 

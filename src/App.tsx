@@ -1288,6 +1288,12 @@ const App: React.FC = () => {
   } | null>(null);
   // A sync or a restore runs inside the window, which owns their state.
   const [aeroSyncBusy, setAeroSyncBusy] = useState(false);
+  const aeroSyncBusyRef = useRef(false);
+  const devToolsDirtyRef = useRef(false);
+  const handleAeroSyncBusyChange = useCallback((busy: boolean) => {
+    aeroSyncBusyRef.current = busy;
+    setAeroSyncBusy(busy);
+  }, []);
   // CO-5: SFTP delta eligibility prompt. When the unified runner is
   // about to execute a connected-SFTP preset, we run
   // `sftp_probe_delta_eligibility`; if the verdict is "not eligible",
@@ -3120,8 +3126,8 @@ const App: React.FC = () => {
       );
     };
     const refusalTitle = (): string | null => {
-      if (previewDirtyRef.current) {
-        // Unsaved image edits: keep them, like the preview's own dirty guard.
+      if (previewDirtyRef.current || devToolsDirtyRef.current) {
+        // Unsaved image or DevTools code edits: keep them instead of exiting (7AWzYY).
         return t('modalGuard.dirtyTitle');
       }
       if (
@@ -3131,7 +3137,7 @@ const App: React.FC = () => {
           inFlight: transfersInFlightRef.current,
           queueActive: transferQueue.hasActiveTransfersNow(),
           cloudSyncing: cloudSyncingRef.current,
-          syncRunning: Boolean(syncRunnerPendingRef.current),
+          syncRunning: Boolean(syncRunnerPendingRef.current) || aeroSyncBusyRef.current,
           localDragCount: localTransferCountRef.current,
         })
       ) {
@@ -3180,7 +3186,7 @@ const App: React.FC = () => {
       }
       if (String(err).includes('cloud_sync_in_progress')) {
         refuseQuit(
-          previewDirtyRef.current
+          previewDirtyRef.current || devToolsDirtyRef.current
             ? t('modalGuard.dirtyTitle')
             : t('transfer.crossProfile.transferInProgress'),
         );
@@ -6683,6 +6689,7 @@ const App: React.FC = () => {
     const webview = getCurrentWebview();
     return guardedUnlisten(webview.onDragDropEvent(async (event) => {
       if (event.payload.type !== 'drop') return;
+      if (quitPendingRef.current) return;
       if (nativeDropOwnerAt(event.payload.position)) return;
       const dest = currentLocalPathRef.current;
       if (!dest || !event.payload.paths.length) return;
@@ -6696,10 +6703,10 @@ const App: React.FC = () => {
         // in the drop target (irreversible, no trash). (audit C-F01)
         await invoke('copy_local_file', { from, to, overwrite: false });
       });
-      // A Stop raised during this import starts no further copy (K4).
+      // A Stop or Quit raised during this import starts no further copy (K4, 7AWzYf).
       const stops = stopCountRef.current;
       for (const src of event.payload.paths) {
-        if (stopCountRef.current !== stops) break;
+        if (stopCountRef.current !== stops || quitPendingRef.current) break;
         const base = localPathBasename(src);
         const to = localDropTarget(src, dest);
         if (!to) continue;
@@ -14953,7 +14960,7 @@ const App: React.FC = () => {
     // after it. `runFileBatch` resets `batchCancelledRef` when it starts, so
     // the Stop count taken here is what tells.
     const stops = stopCountRef.current;
-    const pasteStopped = () => stopCountRef.current !== stops;
+    const pasteStopped = () => stopCountRef.current !== stops || quitPendingRef.current;
     // The paste's own scope: each native delete of a cut source carries it,
     // so the Cancel of the toast a folder delete shows stops the delete in
     // flight and starts none after it (L2).
@@ -15141,9 +15148,17 @@ const App: React.FC = () => {
         const protocol = liveConnectionParams.protocol;
         const useProvider = usesProviderApi(protocol);
         const isAeroVaultOverlay = targetIsRemote && !!aeroVaultSessionRef.current?.sessionId;
+        // Local cut/paste can fall back to cross-device copy-then-delete, so
+        // count it as an in-flight transfer for File > Quit (outside-diff
+        // review 6210811819).
+        const renameLocalPasted = withTransferGeneration(async (from: string, to: string) => {
+          // Safe-fail instead of silently overwriting a same-named file in
+          // the target directory (irreversible, no trash). (audit C-F01)
+          await invoke('rename_local_file', { from, to, overwrite: false });
+        });
 
         for (const file of files) {
-          // This gesture's Stop starts no further move (K4 twin).
+          // This gesture's Stop or Quit starts no further move (K4 twin, 7AWzYf).
           if (pasteStopped()) break;
           if (targetIsRemote && pasteRetargeted()) break;
           const sep = targetIsRemote ? '/' : (targetDir.includes('\\') ? '\\' : '/');
@@ -15162,9 +15177,7 @@ const App: React.FC = () => {
                 await invoke('rename_remote_file', { from: file.path, to: destPath, expectedGuiTarget });
               }
             } else {
-              // Safe-fail instead of silently overwriting a same-named file in
-              // the target directory (irreversible, no trash). (audit C-F01)
-              await invoke('rename_local_file', { from: file.path, to: destPath, overwrite: false });
+              await renameLocalPasted(file.path, destPath);
             }
             moveFinished.add(file.path);
           } catch (e) {
@@ -20682,7 +20695,7 @@ const App: React.FC = () => {
             initialTab={aeroSync.initialTab}
             context={aeroSync.context}
             onClose={() => setAeroSync(null)}
-            onBusyChange={setAeroSyncBusy}
+            onBusyChange={handleAeroSyncBusyChange}
             onApplyMirrorLeftToRight={handleCompareMirrorLeftToRight}
             onApplyMirrorRightToLeft={handleCompareMirrorRightToLeft}
             onExecutePreset={executeSyncPresetPlan}
@@ -24107,6 +24120,7 @@ const App: React.FC = () => {
           onMaximizeChange={setDevToolsMaximized}
           onClose={() => setDevToolsOpen(false)}
           onClearFile={() => setDevToolsPreviewFile(null)}
+          onDirtyChange={(dirty) => { devToolsDirtyRef.current = dirty; }}
           editorTheme={getMonacoTheme(theme, isDark)}
           appTheme={getEffectiveTheme(theme, isDark)}
           providerType={liveConnectionParams.protocol}

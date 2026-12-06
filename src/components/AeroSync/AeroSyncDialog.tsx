@@ -70,6 +70,11 @@ export const AeroSyncDialog: React.FC<AeroSyncDialogProps> = ({
         }
     }, [isOpen, activeTab]);
 
+    const handleSyncRunningChange = React.useCallback((running: boolean) => {
+        setSyncRunning(running);
+        onBusyChange?.(running || restoreRunning);
+    }, [onBusyChange, restoreRunning]);
+
     React.useEffect(() => { onBusyChange?.(syncRunning || restoreRunning); }, [onBusyChange, syncRunning, restoreRunning]);
     React.useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
 
@@ -388,7 +393,7 @@ export const AeroSyncDialog: React.FC<AeroSyncDialogProps> = ({
                             pairKind={context.pairKind}
                             activeProfileId={context.activeProfileId}
                             initialExcludePatterns={excludePatterns}
-                            onRunningChange={setSyncRunning}
+                            onRunningChange={handleSyncRunningChange}
                         />
                     )}
                     {isConnectedRemote && AERO_SYNC_TOOL_TABS.map(tool => (

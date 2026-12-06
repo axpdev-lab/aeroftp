@@ -12,6 +12,59 @@ const tauriMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauriMocks.invoke }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async () => () => undefined),
+}));
+vi.mock('@monaco-editor/react', async () => {
+  const React = await import('react');
+  return {
+    default: ({
+      defaultValue,
+      value,
+      onChange,
+      onMount,
+    }: {
+      defaultValue?: string;
+      value?: string;
+      onChange?: (val: string) => void;
+      onMount?: (editor: unknown, monaco: unknown) => void;
+    }) => {
+      const valRef = React.useRef(value ?? defaultValue ?? '');
+      React.useEffect(() => {
+        if (!onMount) return;
+        const editor = {
+          getValue: () => valRef.current,
+          setValue: (v: string) => { valRef.current = v; },
+          addAction: () => ({ dispose: () => undefined }),
+          layout: () => undefined,
+          focus: () => undefined,
+          getSelection: () => null,
+          getModel: () => null,
+          getPosition: () => null,
+          setPosition: () => undefined,
+          revealPositionInCenter: () => undefined,
+          pushUndoStop: () => undefined,
+          executeEdits: () => undefined,
+        };
+        const monaco = {
+          editor: { defineTheme: () => undefined, setTheme: () => undefined },
+          KeyMod: { CtrlCmd: 1, Shift: 2 },
+          KeyCode: { KeyA: 1, KeyS: 2 },
+          Range: class {},
+        };
+        onMount(editor, monaco);
+      }, []);
+      return React.createElement('textarea', {
+        'data-testid': 'mock-monaco-editor',
+        defaultValue: value ?? defaultValue ?? '',
+        onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+          valRef.current = e.target.value;
+          onChange?.(e.target.value);
+        },
+      });
+    },
+  };
+});
 vi.mock('../i18n', () => ({
   useTranslation: () => (key: string) => key,
   translate: (key: string) => key,
@@ -25,6 +78,8 @@ import APP from '../App.tsx?raw';
 import TITLEBAR from '../components/CustomTitlebar.tsx?raw';
 import { useTransferQueue } from '../components/TransferQueue';
 import { UniversalPreview } from '../components/Preview/UniversalPreview';
+import { CodeEditor } from '../components/DevTools/CodeEditor';
+import { SyncTabContent } from '../components/AeroSync/SyncTabContent';
 import { useDragAndDrop } from '../hooks/useDragAndDrop';
 import { runTrackedSync } from './completionRefresh';
 import { hasActiveTransfers } from './quitApp';
@@ -66,7 +121,9 @@ async function compileHandleQuit(deps: {
   cloudSyncing?: boolean;
   cloudSyncingRef?: { current: boolean };
   syncRunnerPendingRef?: { current: unknown };
+  aeroSyncBusyRef?: { current: boolean };
   previewDirtyRef?: { current: boolean };
+  devToolsDirtyRef?: { current: boolean };
   localTransferCountRef?: { current: number };
   quitPendingRef?: { current: boolean };
   setShowActivityLog: (v: boolean) => void;
@@ -85,7 +142,9 @@ async function compileHandleQuit(deps: {
     hasActiveTransfers,
     cloudSyncingRef: deps.cloudSyncingRef ?? { current: Boolean(deps.cloudSyncing) },
     syncRunnerPendingRef: { current: null },
+    aeroSyncBusyRef: { current: false },
     previewDirtyRef: { current: false },
+    devToolsDirtyRef: { current: false },
     localTransferCountRef: { current: 0 },
     quitPendingRef: { current: false },
     prepareQuitApp: deps.prepareQuitApp ?? vi.fn(async () => undefined),
@@ -1162,5 +1221,198 @@ describe('quit guard behavioral regressions', () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+
+  it('7AWzYY: unsaved DevTools CodeEditor edits block File > Quit until saved or reverted', async () => {
+    const prevResizeObserver = (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver;
+    (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+    const devToolsDirtyRef = { current: false };
+    const addToast = vi.fn();
+    const unmountToast = await mountToastListener({
+      showToastNotifications: false,
+      addToast,
+      addToastWithAction: vi.fn(),
+    });
+    try {
+      const prepareQuitApp = vi.fn(async () => undefined);
+      const quitApp = vi.fn(async () => undefined);
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef: { current: 0 },
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        devToolsDirtyRef,
+        setShowActivityLog: vi.fn(),
+        prepareQuitApp,
+        quitApp,
+      });
+
+      const onSave = vi.fn(async () => undefined);
+      await act(async () => {
+        root!.render(
+          createElement(CodeEditor, {
+            file: {
+              name: 'app.ts',
+              path: '/src/app.ts',
+              content: 'const x = 1;',
+              mimeType: 'text/typescript',
+              size: 12,
+              isRemote: false,
+            },
+            onSave,
+            onClose: vi.fn(),
+            onDirtyChange: (dirty: boolean) => {
+              devToolsDirtyRef.current = dirty;
+            },
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // Clean editor allows quit.
+      expect(devToolsDirtyRef.current).toBe(false);
+      await handleQuit();
+      expect(quitApp).toHaveBeenCalledTimes(1);
+
+      // Typing into the editor marks DevTools dirty and refuses File > Quit.
+      quitApp.mockClear();
+      prepareQuitApp.mockClear();
+      const textarea = host!.querySelector('[data-testid="mock-monaco-editor"]') as HTMLTextAreaElement | null;
+      expect(textarea).not.toBeNull();
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+        setter?.call(textarea, 'const x = 2; // unsaved');
+        textarea!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(devToolsDirtyRef.current).toBe(true);
+
+      await handleQuit();
+      expect(prepareQuitApp).not.toHaveBeenCalled();
+      expect(quitApp).not.toHaveBeenCalled();
+      expect(addToast).toHaveBeenCalledWith(
+        'warning',
+        'modalGuard.dirtyTitle',
+        undefined,
+        undefined,
+      );
+
+      // Saving clears the dirty flag and allows File > Quit again.
+      const saveBtn = Array.from(host!.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('devtools.editorPanel.save'),
+      ) as HTMLButtonElement | undefined;
+      expect(saveBtn).toBeDefined();
+      await act(async () => {
+        saveBtn!.click();
+        await Promise.resolve();
+      });
+      expect(onSave).toHaveBeenCalledWith('const x = 2; // unsaved');
+      expect(devToolsDirtyRef.current).toBe(false);
+
+      await handleQuit();
+      expect(quitApp).toHaveBeenCalledTimes(1);
+    } finally {
+      unmountToast();
+      (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver = prevResizeObserver;
+    }
+  });
+
+  it('7AWzYd: AeroSync Sync-tab local_sync_run refuses File > Quit while pending and allows it after settlement', async () => {
+    const aeroSyncBusyRef = { current: false };
+    let resolveLocalSync!: (report: Record<string, unknown>) => void;
+    tauriMocks.invoke.mockImplementation((cmd: string) => {
+      if (cmd === 'local_sync_run') {
+        return new Promise((resolve) => {
+          resolveLocalSync = resolve;
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const prepareQuitApp = vi.fn(async () => undefined);
+    const quitApp = vi.fn(async () => undefined);
+    const handleQuit = await compileHandleQuit({
+      activeTransferRef: { current: null },
+      batchOperationPendingRef: { current: null },
+      transfersInFlightRef: { current: 0 },
+      transferQueue: { hasActiveTransfersNow: () => false },
+      cloudSyncing: false,
+      aeroSyncBusyRef,
+      setShowActivityLog: vi.fn(),
+      prepareQuitApp,
+      quitApp,
+    });
+
+    await act(async () => {
+      root!.render(
+        createElement(SyncTabContent, {
+          initialSource: '/local/src',
+          initialDestination: '/local/dst',
+          pairKind: 'local-local',
+          onRunningChange: (running: boolean) => {
+            aeroSyncBusyRef.current = running;
+          },
+        }),
+      );
+    });
+
+    const startBtn = Array.from(host!.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('aerosync.sync.start'),
+    ) as HTMLButtonElement | undefined;
+    expect(startBtn).toBeDefined();
+
+    // Start local_sync_run and keep it pending.
+    await act(async () => {
+      startBtn!.click();
+    });
+    expect(tauriMocks.invoke).toHaveBeenCalledWith('local_sync_run', expect.any(Object));
+    expect(aeroSyncBusyRef.current).toBe(true);
+
+    // Quit must be refused while local_sync_run is pending.
+    await handleQuit();
+    expect(prepareQuitApp).not.toHaveBeenCalled();
+    expect(quitApp).not.toHaveBeenCalled();
+
+    // Settle local_sync_run -> aeroSyncBusyRef clears -> Quit proceeds.
+    await act(async () => {
+      resolveLocalSync({
+        status: 'ok',
+        uploaded: 1,
+        skipped: 0,
+        errors: 0,
+        elapsed_ms: 10,
+        total_payload_bytes: 100,
+        bytes_on_wire: 50,
+        savings_ratio: 0.5,
+        error_messages: [],
+      });
+      await Promise.resolve();
+    });
+    expect(aeroSyncBusyRef.current).toBe(false);
+
+    await handleQuit();
+    expect(prepareQuitApp).toHaveBeenCalledTimes(1);
+    expect(quitApp).toHaveBeenCalledTimes(1);
+  });
+
+  it('7AWzYf & review 6210811819 outside-diff: local cut/paste rename_local_file is tracked in transfersInFlightRef and paste/drop refuse new starts during quit', () => {
+    // Verify App.tsx wraps clipboard local cut/paste `rename_local_file` in
+    // `withTransferGeneration` so cross-FS moves block File > Quit.
+    const cutStart = APP.indexOf("const renameLocalPasted = withTransferGeneration(");
+    expect(cutStart).toBeGreaterThan(-1);
+    const cutSnippet = APP.slice(cutStart, cutStart + 350);
+    expect(cutSnippet).toContain("invoke('rename_local_file'");
+
+    // Verify pasteStopped and OS-drop copy guard check quitPendingRef.current.
+    expect(APP).toContain('const pasteStopped = () => stopCountRef.current !== stops || quitPendingRef.current;');
+    const dropIdx = APP.indexOf("webview.onDragDropEvent(async (event) => {");
+    expect(dropIdx).toBeGreaterThan(-1);
+    const dropSnippet = APP.slice(dropIdx, dropIdx + 1400);
+    expect(dropSnippet).toContain('if (quitPendingRef.current) return;');
+    expect(dropSnippet).toContain('if (stopCountRef.current !== stops || quitPendingRef.current) break;');
   });
 });

@@ -103,6 +103,8 @@ struct ActiveMount {
     child: tokio::process::Child,
     pid: u32,
     started_at: String,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    mountpoint: String,
 }
 
 static ACTIVE: LazyLock<AsyncMutex<HashMap<String, ActiveMount>>> =
@@ -585,11 +587,29 @@ enum StopOutcome {
 /// owned by another caller) is a failed teardown of a still-running child,
 /// and the configuration is kept so the mount stays listed and retryable
 /// (7AOzGG).
+///
+/// The credential store is NOT captured before awaiting teardown: acquiring it
+/// only after the child exits and checking the vault cache generation ensures
+/// that a Lock Now or relock during teardown invalidates the pending delete
+/// instead of writing with a stale cached key (7AWzYH).
 pub async fn stop_and_delete_config(id: &str) -> Result<(), String> {
-    let store = CredentialStore::from_cache();
-    stop_and_delete_config_at(id, &sidecar_path(), store.as_ref()).await
+    let initial_gen = CredentialStore::cache_generation();
+    stop_and_delete_config_with(
+        id,
+        &sidecar_path(),
+        Some(initial_gen),
+        || {
+            (
+                CredentialStore::from_cache(),
+                CredentialStore::cache_generation(),
+            )
+        },
+        true,
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn stop_and_delete_config_at(
     id: &str,
     sidecar: &Path,
@@ -605,6 +625,94 @@ async fn stop_and_delete_config_at(
     delete_config_at(id, sidecar, store)
 }
 
+async fn stop_and_delete_config_with<F>(
+    id: &str,
+    sidecar: &Path,
+    expected_gen: Option<u64>,
+    resolve_store: F,
+    use_cached_generation_write: bool,
+) -> Result<(), String>
+where
+    F: FnOnce() -> (Option<CredentialStore>, u64),
+{
+    let outcome = stop_mount_outcome(id).await;
+    match outcome {
+        StopOutcome::Stopped | StopOutcome::NotRunning => {}
+        StopOutcome::AlreadyStopping => {
+            return Err(format!("Mount '{}' is already stopping", id));
+        }
+        StopOutcome::Failed(e) => return Err(e),
+    }
+    let _guard = MOUNT_REGISTRY_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (store, current_gen) = resolve_store();
+    let sidecar_registry = load_from_sidecar_strict_at(sidecar)?;
+    let mut registry = match sidecar_registry.storage_mode {
+        StorageMode::Vault => {
+            let store_ref = store
+                .as_ref()
+                .ok_or_else(|| "Vault is locked".to_string())?;
+            if expected_gen.is_some_and(|g| g != current_gen) {
+                return Err(
+                    "Vault lock state changed during mount teardown; retry delete".to_string(),
+                );
+            }
+            registry_from_vault_store(store_ref)?
+        }
+        StorageMode::Sidecar => sidecar_registry,
+    };
+    #[cfg(windows)]
+    if outcome == StopOutcome::NotRunning {
+        if let Some(cfg) = registry.mounts.iter().find(|m| m.id == id) {
+            if let Some(drive) = windows_drive_letter(&cfg.mountpoint) {
+                if std::path::Path::new(&format!("{}\\", drive)).exists() {
+                    unmap_windows_drive(&cfg.mountpoint)?;
+                }
+            }
+        }
+    }
+    let before = registry.mounts.len();
+    registry.mounts.retain(|m| m.id != id);
+    if registry.mounts.len() == before {
+        return Err(format!("Mount config '{}' not found", id));
+    }
+    if registry.storage_mode == StorageMode::Vault && use_cached_generation_write {
+        let gen = expected_gen.unwrap_or(current_gen);
+        save_to_vault_for_generation(gen, &registry, sidecar)
+    } else {
+        save_registry_at(&registry, sidecar, store.as_ref())
+    }
+}
+
+fn save_to_vault_for_generation(
+    expected_gen: u64,
+    registry: &MountRegistry,
+    sidecar: &Path,
+) -> Result<(), String> {
+    let json =
+        serde_json::to_string(registry).map_err(|e| format!("Mount registry serialize: {}", e))?;
+    let previous =
+        CredentialStore::store_cached_for_generation(expected_gen, VAULT_REGISTRY_KEY, &json)
+            .map_err(|e| format!("Mount registry vault store: {}", e))?;
+    let stub = MountRegistry {
+        storage_mode: StorageMode::Vault,
+        mounts: Vec::new(),
+    };
+    if let Err(stub_err) = save_to_sidecar_at(&stub, sidecar) {
+        if let Some(prev) = previous {
+            let _ = CredentialStore::store_cached_for_generation(
+                expected_gen,
+                VAULT_REGISTRY_KEY,
+                &prev,
+            );
+        }
+        return Err(stub_err);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn delete_config_at(
     id: &str,
     sidecar: &Path,
@@ -737,17 +845,17 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
     let pid = child.id().unwrap_or(0);
     let started_at = Utc::now().to_rfc3339();
 
-    {
-        let mut active = ACTIVE.lock().await;
-        active.insert(
-            id.to_string(),
-            ActiveMount {
-                child,
-                pid,
-                started_at: started_at.clone(),
-            },
-        );
-    }
+    publish_active_mount(
+        id,
+        &cfg.name,
+        ActiveMount {
+            child,
+            pid,
+            started_at: started_at.clone(),
+            mountpoint: cfg.mountpoint.clone(),
+        },
+    )
+    .await?;
 
     Ok(MountStatus {
         id: id.to_string(),
@@ -756,6 +864,143 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
         started_at: Some(started_at),
         error: None,
     })
+}
+
+/// Publish a freshly spawned mount under `ACTIVE`, re-checking both `ACTIVE`
+/// and `STOPPING` while holding the lock so overlapping `start_mount` calls
+/// cannot publish a duplicate or displace a pending stop (7AW0GW). Returning
+/// `Err` drops `mount` whose child has `kill_on_drop(true)`.
+async fn publish_active_mount(id: &str, name: &str, mount: ActiveMount) -> Result<(), String> {
+    let mut active = ACTIVE.lock().await;
+    if active.contains_key(id) {
+        return Err(format!("Mount '{}' is already running", name));
+    }
+    if STOPPING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(id)
+    {
+        return Err(format!(
+            "Mount '{}' is stopping; retry once it finishes",
+            name
+        ));
+    }
+    active.insert(id.to_string(), mount);
+    Ok(())
+}
+
+const STOP_GRACEFUL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const STOP_KILL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+trait StoppableChild {
+    fn wait_exit(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>;
+    fn force_kill(&mut self);
+}
+
+impl StoppableChild for tokio::process::Child {
+    async fn wait_exit(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.wait().await
+    }
+    fn force_kill(&mut self) {
+        let _ = self.start_kill();
+    }
+}
+
+/// Wait up to `graceful` for the child to exit; on timeout invoke `force_kill`
+/// and wait up to `after_kill`. Returns `true` only when the child exited
+/// within those bounds (7AWzYU).
+async fn wait_for_child_exit_bounded<C: StoppableChild>(
+    child: &mut C,
+    graceful: std::time::Duration,
+    after_kill: std::time::Duration,
+) -> bool {
+    if matches!(
+        tokio::time::timeout(graceful, child.wait_exit()).await,
+        Ok(Ok(_))
+    ) {
+        return true;
+    }
+    child.force_kill();
+    matches!(
+        tokio::time::timeout(after_kill, child.wait_exit()).await,
+        Ok(Ok(_))
+    )
+}
+
+/// Normalize a Windows drive-letter mountpoint (e.g. `"Z"`, `"Z:"`, `"Z:\\"`)
+/// to `"Z:"`. Returns `None` for non-drive paths.
+#[cfg(any(windows, test))]
+fn windows_drive_letter(mountpoint: &str) -> Option<String> {
+    let trimmed = mountpoint.trim().trim_end_matches(['\\', '/']);
+    let letter = trimmed.strip_suffix(':').unwrap_or(trimmed);
+    if letter.len() == 1
+        && letter
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        Some(format!("{}:", letter.to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// Unmap a Windows drive letter after a forced child kill so the drive letter
+/// does not stay bound to a dead WebDAV bridge (7AWzYM). Fails closed if the
+/// unmap command fails while the drive letter is still mapped.
+#[cfg(any(windows, test))]
+fn unmap_windows_drive_with<F, G>(
+    mountpoint: &str,
+    run_unmap: F,
+    still_mapped: G,
+) -> Result<(), String>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+    G: FnOnce(&str) -> bool,
+{
+    let Some(drive) = windows_drive_letter(mountpoint) else {
+        return Ok(());
+    };
+    match run_unmap(&drive) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if !still_mapped(&drive) {
+                return Ok(());
+            }
+            Err(format!(
+                "Failed to unmap Windows drive '{}': {}; retry unmount",
+                drive, err
+            ))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn unmap_windows_drive(mountpoint: &str) -> Result<(), String> {
+    unmap_windows_drive_with(
+        mountpoint,
+        |drive| {
+            let output = crate::hidden_command("net")
+                .args(["use", drive, "/delete", "/yes"])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                Err(if detail.is_empty() {
+                    format!("net use exited with {}", output.status)
+                } else {
+                    detail
+                })
+            }
+        },
+        |drive| std::path::Path::new(&format!("{}\\", drive)).exists(),
+    )
 }
 
 /// Stop an active mount via SIGTERM (CLI handles graceful FUSE unmount).
@@ -827,29 +1072,20 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
             }
         }
 
-        // On Windows, just kill the child; the WebDAV bridge teardown runs in CLI
-        // shutdown handler which won't fire under TerminateProcess. Best we can do:
-        // unmap the drive ourselves below if killing succeeds.
+        // On Windows, kill the child; the WebDAV bridge teardown runs in CLI's
+        // shutdown handler which won't fire under TerminateProcess, so we unmap
+        // the drive letter via `net use <drive> /delete /yes` once the child is
+        // reaped below (7AWzYM).
         #[cfg(windows)]
         {
             let _ = entry.child.start_kill();
         }
 
-        // Wait up to 5s for graceful exit.
-        let waited =
-            tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await;
-        if matches!(waited, Ok(Ok(_))) {
-            true
-        } else {
-            let _ = entry.child.start_kill();
-            // Bound the post-kill wait too: exit_app runs this cleanup inside
-            // block_on on the main thread, and an unreaped child would hang the
-            // quit forever with the window unresponsive.
-            matches!(
-                tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await,
-                Ok(Ok(_))
-            )
-        }
+        // Wait up to 5s for graceful exit, then force-kill and wait up to 5s:
+        // exit_app runs teardown inside quit, so an unreaped child must never
+        // hang indefinitely (7AWzYU).
+        wait_for_child_exit_bounded(&mut entry.child, STOP_GRACEFUL_TIMEOUT, STOP_KILL_TIMEOUT)
+            .await
     };
     if !exited {
         let mut active = ACTIVE.lock().await;
@@ -867,6 +1103,14 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
             "Mount '{}' did not exit in time; retry unmount",
             id
         ));
+    }
+    #[cfg(windows)]
+    if let Err(e) = unmap_windows_drive(&entry.mountpoint) {
+        STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        return StopOutcome::Failed(e);
     }
     STOPPING
         .lock()
@@ -948,14 +1192,28 @@ pub async fn open_in_explorer(id: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to open file manager: {}", e))
 }
 
-/// Stop every active mount (used on app quit).
-pub async fn stop_all() {
+/// Stop every active mount (used on app quit). Returns `Err(failures)` if any
+/// mount fails teardown so quit can stay retryable without restarting mounts
+/// that already stopped (outside-diff mount_manager.rs:958).
+pub async fn stop_all() -> Result<(), Vec<String>> {
     let ids: Vec<String> = {
         let active = ACTIVE.lock().await;
         active.keys().cloned().collect()
     };
+    let mut failures = Vec::new();
     for id in ids {
-        let _ = stop_mount(&id).await;
+        match stop_mount_outcome(&id).await {
+            StopOutcome::Stopped | StopOutcome::NotRunning => {}
+            StopOutcome::AlreadyStopping => {
+                failures.push(format!("Mount '{}' is already stopping", id));
+            }
+            StopOutcome::Failed(e) => failures.push(e),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures)
     }
 }
 
@@ -1274,33 +1532,98 @@ mod tests {
         assert!(!s.is_empty());
     }
 
-    /// exit_app runs stop_mount inside block_on on the main thread: a child
-    /// that survives SIGKILL must not hang the quit. Every start_kill in
-    /// stop_mount is followed by a bounded wait.
-    #[test]
-    fn stop_mount_bounds_every_post_kill_wait() {
-        let src = include_str!("mount_manager.rs");
-        let start = src
-            .find("async fn stop_mount_outcome")
-            .expect("stop_mount_outcome");
-        let end = src[start..]
-            .find("\n}\n")
-            .map(|i| start + i)
-            .expect("stop_mount_outcome body");
-        let body = &src[start..end];
+    /// CodeRabbit #1685 (7AWzYU): test the production bounded wait logic with a
+    /// controlled tokio clock:
+    /// 1) A wait that never resolves invokes force_kill once and returns false
+    ///    after bounded waits without hanging.
+    /// 2) A wait that resolves before the graceful deadline returns true
+    ///    without calling force_kill.
+    /// 3) A wait that resolves after force_kill returns true.
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_child_exit_bounded_handles_never_resolving_and_timely_exits() {
+        enum Mode {
+            NeverResolves,
+            GracefulIn(std::time::Duration),
+            ExitsAfterKillIn(std::time::Duration),
+        }
+        struct FakeChild {
+            mode: Mode,
+            kills: usize,
+        }
+        fn ok_status() -> std::process::ExitStatus {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                std::process::ExitStatus::from_raw(0)
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::ExitStatusExt;
+                std::process::ExitStatus::from_raw(0)
+            }
+        }
+        impl StoppableChild for FakeChild {
+            async fn wait_exit(&mut self) -> std::io::Result<std::process::ExitStatus> {
+                match self.mode {
+                    Mode::NeverResolves => std::future::pending().await,
+                    Mode::GracefulIn(d) => {
+                        tokio::time::sleep(d).await;
+                        Ok(ok_status())
+                    }
+                    Mode::ExitsAfterKillIn(d) => {
+                        if self.kills == 0 {
+                            std::future::pending().await
+                        } else {
+                            tokio::time::sleep(d).await;
+                            Ok(ok_status())
+                        }
+                    }
+                }
+            }
+            fn force_kill(&mut self) {
+                self.kills += 1;
+            }
+        }
+
+        // Case 1: never resolves -> kill invoked once, returns false within bounded time.
+        let mut stuck = FakeChild {
+            mode: Mode::NeverResolves,
+            kills: 0,
+        };
+        let t0 = tokio::time::Instant::now();
+        let exited =
+            wait_for_child_exit_bounded(&mut stuck, STOP_GRACEFUL_TIMEOUT, STOP_KILL_TIMEOUT).await;
+        let elapsed = t0.elapsed();
+        assert!(!exited, "unresponsive child must return false");
+        assert_eq!(stuck.kills, 1, "force_kill must be invoked exactly once");
         assert!(
-            !body.contains("let _ = entry.child.wait().await;"),
-            "unbounded wait after start_kill in stop_mount_outcome"
+            elapsed >= STOP_GRACEFUL_TIMEOUT + STOP_KILL_TIMEOUT
+                && elapsed
+                    < STOP_GRACEFUL_TIMEOUT + STOP_KILL_TIMEOUT + std::time::Duration::from_secs(1),
+            "bounded wait should complete right after graceful + kill timeouts, got {elapsed:?}"
         );
-        let kills = body.matches("start_kill()").count();
-        let bounded = body
-            .matches("tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait())")
-            .count();
-        assert!(kills >= 1, "stop_mount should still kill on timeout");
-        assert_eq!(
-            kills, bounded,
-            "every start_kill must be followed by a bounded wait"
+
+        // Case 2: graceful exit before deadline -> returns true, no force_kill.
+        let mut timely = FakeChild {
+            mode: Mode::GracefulIn(std::time::Duration::from_secs(1)),
+            kills: 0,
+        };
+        assert!(
+            wait_for_child_exit_bounded(&mut timely, STOP_GRACEFUL_TIMEOUT, STOP_KILL_TIMEOUT)
+                .await
         );
+        assert_eq!(timely.kills, 0, "timely exit must not call force_kill");
+
+        // Case 3: exits after force_kill -> returns true.
+        let mut after_kill = FakeChild {
+            mode: Mode::ExitsAfterKillIn(std::time::Duration::from_secs(1)),
+            kills: 0,
+        };
+        assert!(
+            wait_for_child_exit_bounded(&mut after_kill, STOP_GRACEFUL_TIMEOUT, STOP_KILL_TIMEOUT)
+                .await
+        );
+        assert_eq!(after_kill.kills, 1);
     }
 
     /// CodeRabbit #1685 (7AOzGE): a pending stop keeps ownership of its id.
@@ -1323,6 +1646,7 @@ mod tests {
                     child,
                     pid,
                     started_at: String::new(),
+                    mountpoint: String::new(),
                 },
             );
         }
@@ -1463,6 +1787,7 @@ mod tests {
                     child,
                     pid,
                     started_at: String::new(),
+                    mountpoint: String::new(),
                 },
             );
         }
@@ -2199,6 +2524,283 @@ mod tests {
     #[test]
     fn validate_no_shell_specials_accepts_unicode() {
         assert!(validate_no_shell_specials("Profile name", "Nas \u{00E9}t\u{00E9}").is_ok());
+    }
+
+    /// CodeRabbit #1685 (7AWzYH): recheck the credential vault AFTER mount
+    /// teardown completes. If Lock Now or a relock happens while waiting for
+    /// the child to exit, deletion must fail and leave the vault-backed mount
+    /// configuration intact; without locking, deletion succeeds.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_and_delete_rechecks_vault_after_teardown() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        for scenario in ["locked", "relocked", "unlocked"] {
+            let data = tempfile::tempdir().unwrap();
+            let sidecar = data.path().join("mounts.json");
+            let vault_path = data.path().join("vault.db");
+            let key = [0x42u8; 32];
+            CredentialStore::write_test_vault(&vault_path, &key);
+            let store = CredentialStore::from_verified_key(&vault_path, &key);
+            let id = format!("t-vault-recheck-{scenario}");
+            let cfg = test_mount(&id, data.path());
+            let initial_registry = MountRegistry {
+                storage_mode: StorageMode::Vault,
+                mounts: vec![cfg],
+            };
+            save_to_vault_with(&store, &initial_registry, &sidecar).unwrap();
+
+            let child = tokio::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap_or(0);
+            {
+                let mut active = ACTIVE.lock().await;
+                active.insert(
+                    id.clone(),
+                    ActiveMount {
+                        child,
+                        pid,
+                        started_at: String::new(),
+                        mountpoint: String::new(),
+                    },
+                );
+            }
+
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let resume = Arc::new(tokio::sync::Notify::new());
+            TEST_STOP_PAUSE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(
+                    id.clone(),
+                    TestStopPause {
+                        entered: entered.clone(),
+                        resume: resume.clone(),
+                        force_teardown_failure: false,
+                    },
+                );
+
+            let vault_unlocked = Arc::new(AtomicBool::new(true));
+            let vault_gen = Arc::new(AtomicU64::new(10));
+            let unlocked_for_task = vault_unlocked.clone();
+            let gen_for_task = vault_gen.clone();
+            let sidecar_for_task = sidecar.clone();
+            let vault_path_for_task = vault_path.clone();
+            let id_for_task = id.clone();
+
+            let del_task = tokio::spawn(async move {
+                stop_and_delete_config_with(
+                    &id_for_task,
+                    &sidecar_for_task,
+                    Some(10),
+                    move || {
+                        let s = if unlocked_for_task.load(Ordering::SeqCst) {
+                            Some(CredentialStore::from_verified_key(
+                                &vault_path_for_task,
+                                &key,
+                            ))
+                        } else {
+                            None
+                        };
+                        (s, gen_for_task.load(Ordering::SeqCst))
+                    },
+                    false,
+                )
+                .await
+            });
+
+            // Pause mid-teardown and apply the vault state change.
+            entered.notified().await;
+            match scenario {
+                "locked" => {
+                    vault_unlocked.store(false, Ordering::SeqCst);
+                    vault_gen.fetch_add(1, Ordering::SeqCst);
+                }
+                "relocked" => {
+                    vault_gen.fetch_add(2, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            resume.notify_one();
+
+            let res = del_task.await.unwrap();
+            let remaining = registry_from_vault_store(&store).unwrap();
+            match scenario {
+                "locked" => {
+                    let err = res.expect_err("locked vault must refuse delete");
+                    assert!(err.contains("Vault is locked"), "{err}");
+                    assert!(
+                        remaining.mounts.iter().any(|m| m.id == id),
+                        "config must stay intact when vault locked during teardown"
+                    );
+                }
+                "relocked" => {
+                    let err = res.expect_err("relocked vault must refuse delete");
+                    assert!(err.contains("Vault lock state changed"), "{err}");
+                    assert!(
+                        remaining.mounts.iter().any(|m| m.id == id),
+                        "config must stay intact when vault relocked during teardown"
+                    );
+                }
+                _ => {
+                    res.expect("unlocked unchanged vault must allow deletion");
+                    assert!(
+                        !remaining.mounts.iter().any(|m| m.id == id),
+                        "config must be deleted when vault stayed unlocked"
+                    );
+                }
+            }
+        }
+    }
+
+    /// CodeRabbit #1685 (7AW0GW): publish_active_mount must re-check both
+    /// ACTIVE and STOPPING under the ACTIVE lock so overlapping starts cannot
+    /// publish a duplicate or overwrite a pending stop.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publish_active_mount_refuses_duplicate_when_active_or_stopping() {
+        let id = "t-publish-dup-check";
+        let spawn_sleeper = || {
+            let mut cmd = tokio::process::Command::new("sleep");
+            cmd.arg("30").kill_on_drop(true);
+            let child = cmd.spawn().unwrap();
+            let pid = child.id().unwrap_or(0);
+            ActiveMount {
+                child,
+                pid,
+                started_at: String::new(),
+                mountpoint: String::new(),
+            }
+        };
+
+        // 1) Refused while STOPPING holds the id.
+        STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string());
+        let err = publish_active_mount(id, "DupMount", spawn_sleeper())
+            .await
+            .expect_err("must refuse publish while STOPPING owns id");
+        assert!(err.contains("is stopping"), "{err}");
+        assert!(!ACTIVE.lock().await.contains_key(id));
+        STOPPING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+
+        // 2) First publish succeeds; second publish while ACTIVE is refused.
+        publish_active_mount(id, "DupMount", spawn_sleeper())
+            .await
+            .expect("first publish succeeds");
+        let err2 = publish_active_mount(id, "DupMount", spawn_sleeper())
+            .await
+            .expect_err("second publish must be refused while ACTIVE");
+        assert!(err2.contains("already running"), "{err2}");
+
+        // Cleanup the first child cleanly.
+        stop_mount(id).await.expect("clean stop");
+    }
+
+    /// CodeRabbit #1685 (7AWzYM): Windows drive unmap fails closed when the
+    /// drive letter remains mapped, and succeeds when unmap succeeds or the
+    /// drive is already gone.
+    #[test]
+    fn windows_drive_unmap_keeps_config_retryable_on_failure() {
+        assert_eq!(windows_drive_letter("z:"), Some("Z:".to_string()));
+        assert_eq!(windows_drive_letter("Z:\\"), Some("Z:".to_string()));
+        assert_eq!(windows_drive_letter("/tmp/mnt"), None);
+
+        // Non-drive mountpoint is a no-op.
+        assert!(unmap_windows_drive_with("/tmp/mnt", |_| Err("boom".into()), |_| true).is_ok());
+        // Unmap succeeds.
+        let mut called_with = String::new();
+        assert!(unmap_windows_drive_with(
+            "z",
+            |drive| {
+                called_with = drive.to_string();
+                Ok(())
+            },
+            |_| true
+        )
+        .is_ok());
+        assert_eq!(called_with, "Z:");
+        // Unmap returns error, drive already unmapped -> Ok.
+        assert!(unmap_windows_drive_with("Z:", |_| Err("not found".into()), |_| false).is_ok());
+        // Unmap returns error while drive is STILL mapped -> Err (keeps config retryable).
+        let err = unmap_windows_drive_with("Z:", |_| Err("access denied".into()), |_| true)
+            .expect_err("must fail when drive stays mapped");
+        assert!(err.contains("Z:") && err.contains("access denied"), "{err}");
+    }
+
+    /// CodeRabbit #1685 (outside-diff mount_manager.rs:958): stop_all must
+    /// propagate teardown failures instead of discarding them, while keeping
+    /// already-stopped mounts stopped and failed mounts tracked for retry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_all_propagates_failure_keeps_stopped_mounts_stopped_and_stays_retryable() {
+        let id_fail = "t-stop-all-fail";
+        let id_ok = "t-stop-all-ok";
+        let spawn_sleeper = || {
+            let mut cmd = tokio::process::Command::new("sleep");
+            cmd.arg("30").kill_on_drop(true);
+            let child = cmd.spawn().unwrap();
+            let pid = child.id().unwrap_or(0);
+            ActiveMount {
+                child,
+                pid,
+                started_at: String::new(),
+                mountpoint: String::new(),
+            }
+        };
+
+        publish_active_mount(id_fail, "FailMount", spawn_sleeper())
+            .await
+            .unwrap();
+        publish_active_mount(id_ok, "OkMount", spawn_sleeper())
+            .await
+            .unwrap();
+
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let resume = std::sync::Arc::new(tokio::sync::Notify::new());
+        resume.notify_one();
+        TEST_STOP_PAUSE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id_fail.to_string(),
+                TestStopPause {
+                    entered,
+                    resume,
+                    force_teardown_failure: true,
+                },
+            );
+
+        let failures = stop_all()
+            .await
+            .expect_err("stop_all must report teardown failure");
+        assert!(
+            failures.iter().any(|e| e.contains(id_fail)),
+            "expected failure for {id_fail}, got: {failures:?}"
+        );
+        // The mount that succeeded stays stopped; the failed mount stays in ACTIVE.
+        {
+            let active = ACTIVE.lock().await;
+            assert!(
+                !active.contains_key(id_ok),
+                "already-stopped mount must stay stopped"
+            );
+            assert!(
+                active.contains_key(id_fail),
+                "failed mount must stay tracked for retry"
+            );
+        }
+
+        // Retry stop_all: now stops the remaining mount cleanly.
+        stop_all().await.expect("retry stop_all should succeed");
+        assert!(!ACTIVE.lock().await.contains_key(id_fail));
     }
 
     #[cfg(windows)]

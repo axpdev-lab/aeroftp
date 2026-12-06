@@ -342,14 +342,14 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
         if (!confirm(t('mountManager.confirmDelete', { name }))) return;
         setBusy(id);
         try {
-            // Best-effort autostart cleanup; do not block deletion if the OS
-            // entry is missing or the helper command fails.
+            await invoke('mount_delete_config', { id });
+            // Best-effort autostart cleanup only after deletion succeeds so a
+            // refused teardown preserves login autostart (7AWzYE).
             try {
                 await invoke('mount_uninstall_autostart', { id });
             } catch {
                 // ignore
             }
-            await invoke('mount_delete_config', { id });
             await refresh();
         } catch (e) {
             setError(String(e));
