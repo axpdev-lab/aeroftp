@@ -3180,6 +3180,7 @@ mod tests {
     /// the policy-only record of a failed probe cannot.
     #[test]
     fn a_download_kept_classic_on_purpose_can_still_bind() {
+        use crate::aerorsync::russh_session_transport::test_dummy_config;
         let transport = AerorsyncDeltaTransport::new(test_dummy_config(), 0)
             .with_xattrs(true)
             .with_fail_on_metadata_loss(true);
