@@ -428,6 +428,10 @@ jobs:
         working-directory: src-tauri
         env:
           RUSTFLAGS: '--cfg ci_lane3'
+          # A lane-3 test that cannot reach the harness or find the capture
+          # key returns early and libtest reports it as passed; this makes
+          # that early return a panic, so the step fails instead.
+          AERORSYNC_LANE3_REQUIRED: '1'
         # All filters go after `--`: cargo itself takes a single
         # positional TESTNAME, libtest ORs multiple filters.
         run: |

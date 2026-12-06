@@ -4435,7 +4435,9 @@ mod tests {
         if key_path.exists() {
             Some(key_path)
         } else {
-            eprintln!("[lane3-symlink] ssh key not found at {key_path:?}: skipping");
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-symlink] ssh key not found at {key_path:?}: skipping"
+            ));
             None
         }
     }
@@ -4510,7 +4512,9 @@ mod tests {
             .await
             .is_err()
         {
-            eprintln!("[lane3-symlink] harness not reachable on 127.0.0.1:2224: skipping");
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-symlink] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
             return;
         }
         let Some(key_path) = lane3_key_path() else {
@@ -4570,7 +4574,9 @@ mod tests {
             .await
             .is_err()
         {
-            eprintln!("[lane3-symlink] harness not reachable on 127.0.0.1:2224: skipping");
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-symlink] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
             return;
         }
         let Some(key_path) = lane3_key_path() else {
@@ -4639,9 +4645,9 @@ mod tests {
             .await
             .is_err()
         {
-            eprintln!(
+            crate::aerorsync::lane3_skip(format_args!(
                 "[lane3-unsupported-compressor] harness not reachable on 127.0.0.1:2224: skipping"
-            );
+            ));
             return;
         }
         let Some(key_path) = lane3_key_path() else {
@@ -4730,9 +4736,9 @@ mod tests {
             .await
             .is_err()
         {
-            eprintln!(
+            crate::aerorsync::lane3_skip(format_args!(
                 "[lane3-unsupported-checksum] harness not reachable on 127.0.0.1:2224: skipping"
-            );
+            ));
             return;
         }
         let Some(key_path) = lane3_key_path() else {
@@ -4974,7 +4980,9 @@ PY"#
             .await
             .is_err()
         {
-            eprintln!("[lane3-xattr] harness not reachable on 127.0.0.1:2224: skipping");
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-xattr] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
             return;
         }
         let Some(key_path) = lane3_key_path() else {
@@ -5113,7 +5121,9 @@ PY"#
             .await
             .is_err()
         {
-            eprintln!("[lane3-xattr] harness not reachable on 127.0.0.1:2224: skipping");
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-xattr] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
             return;
         }
         let Some(key_path) = lane3_key_path() else {
@@ -5185,7 +5195,7 @@ PY"#
     /// so the request walks with a relative skip of 2 as well as 1. Two
     /// runs: a fresh target, then a delta against a basis whose bytes, long
     /// value and attribute set all differ from the remote.
-    #[cfg(all(ci_lane3, unix))]
+    #[cfg(all(ci_lane3, any(target_os = "linux", target_os = "macos")))]
     #[tokio::test]
     async fn delta_download_xattr_oob_live_lane_3() {
         use crate::aerorsync::real_wire::MAX_FULL_DATUM;
@@ -5195,7 +5205,9 @@ PY"#
             .await
             .is_err()
         {
-            eprintln!("[lane3-xattr-oob] harness not reachable on 127.0.0.1:2224: skipping");
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-xattr-oob] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
             return;
         }
         let Some(key_path) = lane3_key_path() else {
@@ -5306,14 +5318,22 @@ PY"#
     }
 
     /// `removexattr` for the lane-3 fixtures; `Err` when the name is absent.
-    #[cfg(all(ci_lane3, unix))]
+    /// Linux and macOS only: the two have different signatures, and the
+    /// other unix targets have no `removexattr`.
+    #[cfg(all(ci_lane3, any(target_os = "linux", target_os = "macos")))]
     fn xattr_remove_for_test(path: &Path, name: &str) -> std::io::Result<()> {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         let p = CString::new(path.as_os_str().as_bytes()).expect("path has no NUL");
         let n = CString::new(name).expect("name has no NUL");
         // SAFETY: both pointers are valid NUL-terminated strings for the call.
+        #[cfg(target_os = "linux")]
         let rc = unsafe { libc::removexattr(p.as_ptr(), n.as_ptr()) };
+        // macOS takes an options word as well; 0 follows a final symlink,
+        // as the Linux call does.
+        // SAFETY: as above.
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::removexattr(p.as_ptr(), n.as_ptr(), 0) };
         if rc == 0 {
             Ok(())
         } else {
@@ -5455,7 +5475,9 @@ PY"#
             .await
             .is_err()
         {
-            eprintln!("[lane3-acl] harness not reachable on 127.0.0.1:2224: skipping");
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-acl] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
             return;
         }
         let Some(key_path) = lane3_key_path() else {
@@ -5502,7 +5524,9 @@ PY"#
             .await
             .is_err()
         {
-            eprintln!("[lane3-acl] harness not reachable on 127.0.0.1:2224: skipping");
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-acl] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
             return;
         }
         let Some(key_path) = lane3_key_path() else {
@@ -5626,7 +5650,9 @@ PY"#
             .await
             .is_err()
         {
-            eprintln!("[lane3-bind] harness not reachable on 127.0.0.1:2224: skipping");
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-bind] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
             return;
         }
         let Some(key_path) = lane3_key_path() else {
@@ -5716,7 +5742,9 @@ PY"#
             .await
             .is_err()
         {
-            eprintln!("[lane3-bind] harness not reachable on 127.0.0.1:2224: skipping");
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-bind] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
             return;
         }
         let Some(key_path) = lane3_key_path() else {
@@ -5825,7 +5853,9 @@ PY"#
             .await
             .is_err()
         {
-            eprintln!("[lane3-xattr-batch] harness not reachable on 127.0.0.1:2224: skipping");
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-xattr-batch] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
             return;
         }
         let Some(key_path) = lane3_key_path() else {
@@ -5970,7 +6000,9 @@ PY"#
             .await
             .is_err()
         {
-            eprintln!("[lane3-xattr-symlink] harness not reachable on 127.0.0.1:2224: skipping");
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-xattr-symlink] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
             return;
         }
         let Some(key_path) = lane3_key_path() else {

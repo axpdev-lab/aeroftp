@@ -8530,7 +8530,9 @@ mod tests {
             .await
             .is_err()
         {
-            eprintln!("lane 3 Docker harness not reachable on 127.0.0.1:2224: skipping");
+            crate::aerorsync::lane3_skip(format_args!(
+                "lane 3 Docker harness not reachable on 127.0.0.1:2224: skipping"
+            ));
             return;
         }
 
@@ -8631,9 +8633,9 @@ mod tests {
             .await
             .is_err()
         {
-            eprintln!(
+            crate::aerorsync::lane3_skip(format_args!(
                 "lane 3 Docker harness not reachable on 127.0.0.1:2224: skipping streaming variant"
-            );
+            ));
             return;
         }
 
