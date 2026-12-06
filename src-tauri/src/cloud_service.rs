@@ -6883,6 +6883,8 @@ mod baseline_tests {
 
             let svc = CloudService::new();
             let _fail_save = crate::sync::fail_next_sync_index_save_for_test(
+                &index.local_path,
+                &index.remote_path,
                 "injected KeepBoth index save failure",
             );
             let row = cmp(
@@ -7551,6 +7553,12 @@ mod baseline_tests {
                     .iter()
                     .any(|e| e.contains("KeepBoth intent creation failed")),
                 "partial-error token creation failure must be reported: {res:?}"
+            );
+            assert!(
+                !res.errors
+                    .iter()
+                    .any(|e| e.contains("Failed to save AeroCloud sync index")),
+                "save_unsettled_into must save cleanly after dropping the NFD key under every spelling: {res:?}"
             );
             let saved = crate::sync::load_sync_index(&local_str, "/remote")
                 .unwrap()

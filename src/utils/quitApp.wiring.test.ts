@@ -1131,4 +1131,36 @@ describe('quit guard behavioral regressions', () => {
       unmountToast();
     }
   });
+
+  it('cancels prepared quit if quitApp rejects after prepareQuitApp succeeds (no CloudSyncGuard leak)', async () => {
+    const quitPendingRef = { current: false };
+    const prepareQuitApp = vi.fn(async () => undefined);
+    const cancelPreparedQuit = vi.fn(async () => undefined);
+    const quitApp = vi.fn(async () => {
+      throw new Error('ipc transport error');
+    });
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef: { current: 0 },
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        quitPendingRef,
+        setShowActivityLog: vi.fn(),
+        prepareQuitApp,
+        cancelPreparedQuit,
+        quitApp,
+      });
+
+      await handleQuit();
+      expect(prepareQuitApp).toHaveBeenCalledTimes(1);
+      expect(quitApp).toHaveBeenCalledTimes(1);
+      expect(cancelPreparedQuit).toHaveBeenCalledTimes(1);
+      expect(quitPendingRef.current).toBe(false);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
 });

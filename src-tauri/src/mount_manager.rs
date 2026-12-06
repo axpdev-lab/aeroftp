@@ -115,27 +115,27 @@ static ACTIVE: LazyLock<AsyncMutex<HashMap<String, ActiveMount>>> =
 static STOPPING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-/// Test hook: the next `stop_mount_outcome` returns this forced outcome, so a
-/// teardown failure can be exercised without a child that survives SIGKILL.
+/// Test hook: the next `stop_mount_outcome(id)` for a matching mount id returns
+/// this forced outcome, scoped by id so parallel tests never steal each other's
+/// injection.
 #[cfg(test)]
-static TEST_STOP_OUTCOME: LazyLock<std::sync::Mutex<Option<StopOutcome>>> =
-    LazyLock::new(|| std::sync::Mutex::new(None));
+static TEST_STOP_OUTCOME: LazyLock<std::sync::Mutex<HashMap<String, StopOutcome>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Test hook: pause a real `stop_mount_outcome` right after it removes the
-/// entry from `ACTIVE` and claims `STOPPING`, so concurrent
+/// entry from `ACTIVE` and claims `STOPPING`, scoped by mount id so concurrent
 /// `stop_and_delete_config` calls can be tested against a live pending stop
-/// (7AUFnU).
+/// without interfering with parallel tests (7AUFnU).
 #[cfg(test)]
 struct TestStopPause {
-    id: String,
     entered: std::sync::Arc<tokio::sync::Notify>,
     resume: std::sync::Arc<tokio::sync::Notify>,
     force_teardown_failure: bool,
 }
 
 #[cfg(test)]
-static TEST_STOP_PAUSE: LazyLock<std::sync::Mutex<Option<TestStopPause>>> =
-    LazyLock::new(|| std::sync::Mutex::new(None));
+static TEST_STOP_PAUSE: LazyLock<std::sync::Mutex<HashMap<String, TestStopPause>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Serializes the load-mutate-save of the mount registry: the Tauri mount
 /// commands reach the `*_at` mutators concurrently and, without this, two
@@ -775,7 +775,7 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
     if let Some(forced) = TEST_STOP_OUTCOME
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .take()
+        .remove(id)
     {
         return forced;
     }
@@ -801,14 +801,10 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
 
     #[cfg(test)]
     let force_teardown_failure = {
-        let pause = {
-            let mut slot = TEST_STOP_PAUSE.lock().unwrap_or_else(|p| p.into_inner());
-            if slot.as_ref().is_some_and(|p| p.id == id) {
-                slot.take()
-            } else {
-                None
-            }
-        };
+        let pause = TEST_STOP_PAUSE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
         if let Some(pause) = pause {
             pause.entered.notify_one();
             pause.resume.notified().await;
@@ -817,46 +813,12 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
             false
         }
     };
+    #[cfg(not(test))]
+    let force_teardown_failure = false;
 
-    #[cfg(test)]
     let exited = if force_teardown_failure {
         false
     } else {
-        #[cfg(unix)]
-        unsafe {
-            if entry.pid > 0 {
-                // Graceful: send SIGTERM, the CLI shutdown_signal handler unmounts.
-                libc::kill(entry.pid as i32, libc::SIGTERM);
-            }
-        }
-
-        // On Windows, just kill the child; the WebDAV bridge teardown runs in CLI
-        // shutdown handler which won't fire under TerminateProcess. Best we can do:
-        // unmap the drive ourselves below if killing succeeds.
-        #[cfg(windows)]
-        {
-            let _ = entry.child.start_kill();
-        }
-
-        // Wait up to 5s for graceful exit.
-        let waited =
-            tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await;
-        if matches!(waited, Ok(Ok(_))) {
-            true
-        } else {
-            let _ = entry.child.start_kill();
-            // Bound the post-kill wait too: exit_app runs this cleanup inside
-            // block_on on the main thread, and an unreaped child would hang the
-            // quit forever with the window unresponsive.
-            matches!(
-                tokio::time::timeout(std::time::Duration::from_secs(5), entry.child.wait()).await,
-                Ok(Ok(_))
-            )
-        }
-    };
-
-    #[cfg(not(test))]
-    let exited = {
         #[cfg(unix)]
         unsafe {
             if entry.pid > 0 {
@@ -1434,9 +1396,13 @@ mod tests {
         let cfg = test_mount(id, dir.path());
         upsert_config_at(cfg, &sidecar, None).unwrap();
 
-        *TEST_STOP_OUTCOME.lock().unwrap_or_else(|p| p.into_inner()) = Some(StopOutcome::Failed(
-            format!("Mount '{id}' did not exit in time; retry unmount"),
-        ));
+        TEST_STOP_OUTCOME
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id.to_string(),
+                StopOutcome::Failed(format!("Mount '{id}' did not exit in time; retry unmount")),
+            );
         let err = stop_and_delete_config_at(id, &sidecar, None)
             .await
             .expect_err("a failed teardown must not delete the config");
@@ -1503,12 +1469,17 @@ mod tests {
 
         let entered = std::sync::Arc::new(tokio::sync::Notify::new());
         let resume = std::sync::Arc::new(tokio::sync::Notify::new());
-        *TEST_STOP_PAUSE.lock().unwrap_or_else(|p| p.into_inner()) = Some(TestStopPause {
-            id: id.to_string(),
-            entered: entered.clone(),
-            resume: resume.clone(),
-            force_teardown_failure: true,
-        });
+        TEST_STOP_PAUSE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id.to_string(),
+                TestStopPause {
+                    entered: entered.clone(),
+                    resume: resume.clone(),
+                    force_teardown_failure: true,
+                },
+            );
 
         let first_stop = tokio::spawn(async move { stop_mount(id).await });
         entered.notified().await;

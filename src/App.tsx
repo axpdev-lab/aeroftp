@@ -3145,10 +3145,12 @@ const App: React.FC = () => {
       return;
     }
     quitPendingRef.current = true;
+    let prepared = false;
     try {
       // Phase 1: quiesce any idle AeroCloud worker and hold CloudSyncGuard
       // without exiting yet.
       await prepareQuitApp();
+      prepared = true;
       // Phase 2 pre-commit check: re-read ALL live frontend guards after the
       // backend wait, so any upload, local copy, drag, panel sync, or image
       // edit started while waiting aborts quit and restores AeroCloud instead
@@ -3156,6 +3158,7 @@ const App: React.FC = () => {
       // 7AU0a2).
       const postWaitRefusal = refusalTitle();
       if (postWaitRefusal) {
+        prepared = false;
         try {
           await cancelPreparedQuit();
         } catch (cancelErr) {
@@ -3165,7 +3168,16 @@ const App: React.FC = () => {
         return;
       }
       await quitApp();
+      prepared = false;
     } catch (err) {
+      if (prepared) {
+        prepared = false;
+        try {
+          await cancelPreparedQuit();
+        } catch (cancelErr) {
+          console.error('cancel_prepared_quit failed', cancelErr);
+        }
+      }
       if (String(err).includes('cloud_sync_in_progress')) {
         refuseQuit(
           previewDirtyRef.current

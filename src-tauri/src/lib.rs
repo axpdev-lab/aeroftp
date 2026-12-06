@@ -24303,12 +24303,13 @@ async fn background_sync_worker(app: AppHandle) {
 // the unified cloud_service::sync_one_config + pair resolution path directly.
 // See FIX-4.)
 
-/// Admission decision, optional stop-epoch check, and flag write in one locked
-/// section: only the start that publishes the worker sets
-/// `BACKGROUND_SYNC_RUNNING`, and a refused concurrent start or superseded
-/// recovery never touches the flag (7AOzF5, 7AUFnH). Never aborts or replaces
-/// an unfinished worker retained after a timed-out stop (7AOOu3): aborting it
-/// mid-await could cut off an in-flight upload.
+/// Admission decision, optional stop-epoch check, cancel-token reset, and flag
+/// write in one locked section: only the start that publishes the worker resets
+/// the cancel token and sets `BACKGROUND_SYNC_RUNNING`, and a refused
+/// concurrent start or superseded recovery never touches either (7AOzF5,
+/// 7AUFnH). Never aborts or replaces an unfinished worker retained after a
+/// timed-out stop (7AOOu3): aborting it mid-await could cut off an in-flight
+/// upload.
 async fn admit_background_sync_worker_for_epoch<F>(
     expected_epoch: Option<u64>,
     spawn: F,
@@ -24331,6 +24332,7 @@ where
             "Previous background sync worker is still finishing an active transfer".to_string(),
         );
     }
+    reset_background_sync_cancel_token();
     BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
     *guard = Some(spawn());
     Ok(())
@@ -24372,15 +24374,13 @@ async fn do_start_background_sync_for_epoch(
         return Ok("Background sync paused".to_string());
     }
 
-    reset_background_sync_cancel_token();
-
     // Clone app handle for the spawned task
     let app_clone = app.clone();
 
     // Spawn the background worker and retain the JoinHandle so
     // stop_background_sync can await a clean exit. The admission decision,
-    // epoch check (for refused-quit recovery), and flag write happen inside
-    // the same locked section.
+    // epoch check (for refused-quit recovery), cancel-token reset, and flag
+    // write happen inside the same locked section.
     admit_background_sync_worker_for_epoch(expected_epoch, move || {
         tokio::spawn(async move {
             background_sync_worker(app_clone).await;
@@ -24453,29 +24453,29 @@ async fn prepare_quit_for_cloud_sync(
     timeout: std::time::Duration,
 ) -> Result<PreparedQuitState, QuitRefusal> {
     let sync_guard = CloudSyncGuard::acquire().ok_or(QuitRefusal::CycleInProgress)?;
-    let has_worker = {
+    // Serialize worker inspection, epoch bump, flag clear, and wait cancellation
+    // under BACKGROUND_SYNC_HANDLE so a concurrent admit can never interleave
+    // between the epoch check and `BACKGROUND_SYNC_RUNNING.store(true)`.
+    let (stopped_worker, stop_epoch) = {
         let guard = BACKGROUND_SYNC_HANDLE.lock().await;
-        matches!(guard.as_ref(), Some(handle) if !handle.is_finished())
-    };
-    let was_running = BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst);
-    let mut stopped_worker = false;
-    let mut stop_epoch = BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst);
-    if was_running || has_worker {
-        // This quit attempt begins tearing the worker down: capture the exact
-        // stop epoch synchronously so recovery and cancel cannot race with a
-        // later stop or pause (7AUFnH).
-        stop_epoch = note_background_sync_stop();
-        stopped_worker = true;
-        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
-        cancel_background_sync_waits();
-        if !await_background_sync_stop(timeout).await {
-            // Leave the flag false after a refused quit: restoring it here
-            // races with the draining worker's own exit and can strand the
-            // flag true with no worker (7AOzF9). quit_app/prepare_quit_app
-            // restarts background sync through the normal admission path once
-            // the worker exits (7AOb2t).
-            return Err(QuitRefusal::WorkerDraining { stop_epoch });
+        let has_worker = matches!(guard.as_ref(), Some(handle) if !handle.is_finished());
+        let was_running = BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst);
+        if was_running || has_worker {
+            let epoch = note_background_sync_stop();
+            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+            cancel_background_sync_waits();
+            (true, epoch)
+        } else {
+            (false, BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst))
         }
+    };
+    if stopped_worker && !await_background_sync_stop(timeout).await {
+        // Leave the flag false after a refused quit: restoring it here races
+        // with the draining worker's own exit and can strand the flag true
+        // with no worker (7AOzF9). quit_app/prepare_quit_app restarts
+        // background sync through the normal admission path once the worker
+        // exits (7AOb2t).
+        return Err(QuitRefusal::WorkerDraining { stop_epoch });
     }
     Ok(PreparedQuitState {
         _sync_guard: sync_guard,
@@ -24526,21 +24526,28 @@ enum StopWorkerState {
 }
 
 /// Core stop transition shared by `stop_background_sync`, `pause_aerocloud`,
-/// and `disable_aerocloud`. Always advances `BACKGROUND_SYNC_STOP_EPOCH` first,
-/// even when `BACKGROUND_SYNC_RUNNING` is already false (e.g. a draining worker
-/// retained after a refused quit), so any pending refused-quit recovery is
-/// cancelled before any await or config save (7AUFnH).
+/// and `disable_aerocloud`. Performs the epoch bump, flag clear, worker check,
+/// and wait cancellation inside one `BACKGROUND_SYNC_HANDLE` lock so it can
+/// never race with `admit_background_sync_worker_for_epoch` and strand
+/// `BACKGROUND_SYNC_RUNNING == true` with no worker, and always advances
+/// `BACKGROUND_SYNC_STOP_EPOCH` even when `BACKGROUND_SYNC_RUNNING` is already
+/// false (7AUFnH).
 async fn stop_background_sync_worker_state(timeout: std::time::Duration) -> StopWorkerState {
-    note_background_sync_stop();
-    let was_running = BACKGROUND_SYNC_RUNNING.swap(false, Ordering::SeqCst);
-    let has_worker = {
+    let should_wait = {
         let guard = BACKGROUND_SYNC_HANDLE.lock().await;
-        matches!(guard.as_ref(), Some(handle) if !handle.is_finished())
+        note_background_sync_stop();
+        let was_running = BACKGROUND_SYNC_RUNNING.swap(false, Ordering::SeqCst);
+        let has_worker = matches!(guard.as_ref(), Some(handle) if !handle.is_finished());
+        if !was_running && !has_worker {
+            false
+        } else {
+            cancel_background_sync_waits();
+            true
+        }
     };
-    if !was_running && !has_worker {
+    if !should_wait {
         return StopWorkerState::NotRunning;
     }
-    cancel_background_sync_waits();
     if await_background_sync_stop(timeout).await {
         StopWorkerState::Stopped
     } else {
@@ -25070,6 +25077,65 @@ mod background_sync_quit_guard_tests {
             "cancel after stop/pause must not restart sync"
         );
         BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// Regression for concurrent stop vs admit (Apollo L2 R1): stop acquires
+    /// `BACKGROUND_SYNC_HANDLE` before bumping the epoch and clearing
+    /// `BACKGROUND_SYNC_RUNNING`, so a concurrent admit can never leave
+    /// `BACKGROUND_SYNC_RUNNING == true` with `BACKGROUND_SYNC_HANDLE == None`,
+    /// and a refused admit never overwrites the live worker's cancel token.
+    #[tokio::test]
+    async fn stop_and_admit_race_never_strands_running_flag_or_clobbers_cancel_token() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = None;
+
+        // Part 1: refused admit must not clobber the active worker's cancel token.
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        admit_background_sync_worker_for_epoch(None, move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .expect("initial admit must succeed");
+        let live_token = background_sync_cancel_token();
+        let refused =
+            admit_background_sync_worker_for_epoch(None, || tokio::spawn(async move {})).await;
+        assert!(refused.is_err(), "concurrent admit must be refused");
+        cancel_background_sync_waits();
+        assert!(
+            live_token.is_cancelled(),
+            "refused admit must not have replaced the live worker's cancel token"
+        );
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+
+        // Part 2: concurrent admit + stop loop must never end with
+        // BACKGROUND_SYNC_RUNNING == true and BACKGROUND_SYNC_HANDLE == None.
+        for _ in 0..32 {
+            let epoch = BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst);
+            let admit_fut = admit_background_sync_worker_for_epoch(Some(epoch), || {
+                let tok = background_sync_cancel_token();
+                tokio::spawn(async move {
+                    tok.cancelled().await;
+                })
+            });
+            let stop_fut = stop_background_sync_worker_state(std::time::Duration::from_secs(2));
+            let (_admit_res, _stop_res) = tokio::join!(admit_fut, stop_fut);
+            let running = BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst);
+            let has_handle = BACKGROUND_SYNC_HANDLE.lock().await.is_some();
+            assert!(
+                !(running && !has_handle),
+                "stop/admit race must never strand BACKGROUND_SYNC_RUNNING=true with no handle"
+            );
+            // Clean up any worker admitted after stop completed.
+            if running || has_handle {
+                let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+            }
+        }
     }
 }
 

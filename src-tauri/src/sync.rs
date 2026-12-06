@@ -4411,40 +4411,52 @@ pub fn save_sync_index_from_page(
 }
 
 #[cfg(test)]
-static FAIL_NEXT_INDEX_SAVE: std::sync::LazyLock<std::sync::Mutex<Option<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+static FAIL_NEXT_INDEX_SAVE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(test)]
-pub(crate) struct FailNextIndexSaveGuard;
+pub(crate) struct FailNextIndexSaveGuard {
+    pair_key: String,
+}
 
 #[cfg(test)]
 impl Drop for FailNextIndexSaveGuard {
     fn drop(&mut self) {
-        if let Ok(mut slot) = FAIL_NEXT_INDEX_SAVE.lock() {
-            *slot = None;
+        if let Ok(mut map) = FAIL_NEXT_INDEX_SAVE.lock() {
+            map.remove(&self.pair_key);
         }
     }
 }
 
-/// Inject one failure at the `save_sync_index_with_intents` boundary so callers
-/// (`drop_baseline_for`) exercise real error propagation rather than returning
-/// before the save call (7AOzFj).
+/// Inject one failure at the `save_sync_index_with_intents` boundary scoped to
+/// `(local_path, remote_path)`, so callers (`drop_baseline_for`) exercise real
+/// error propagation without interfering with unrelated parallel tests
+/// (7AOzFj).
 #[cfg(test)]
-pub(crate) fn fail_next_sync_index_save_for_test(message: &str) -> FailNextIndexSaveGuard {
-    if let Ok(mut slot) = FAIL_NEXT_INDEX_SAVE.lock() {
-        *slot = Some(message.to_string());
+pub(crate) fn fail_next_sync_index_save_for_test(
+    local_path: &str,
+    remote_path: &str,
+    message: &str,
+) -> FailNextIndexSaveGuard {
+    let pair_key = index_filename(local_path, remote_path);
+    if let Ok(mut map) = FAIL_NEXT_INDEX_SAVE.lock() {
+        map.insert(pair_key.clone(), message.to_string());
     }
-    FailNextIndexSaveGuard
+    FailNextIndexSaveGuard { pair_key }
 }
 
 pub fn save_sync_index_with_intents(index: &SyncIndex, tokens: &[String]) -> Result<(), String> {
     #[cfg(test)]
-    if let Some(err) = FAIL_NEXT_INDEX_SAVE
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take())
     {
-        return Err(err);
+        let pair_key = index_filename(&index.local_path, &index.remote_path);
+        if let Some(err) = FAIL_NEXT_INDEX_SAVE
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&pair_key))
+        {
+            return Err(err);
+        }
     }
     let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
     save_index_with_intents_in(&mut intent_connection()?, &path, index, tokens)
