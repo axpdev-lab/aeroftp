@@ -6553,6 +6553,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             protocol={protocol || 'ftp'}
                                             options={connectionParams.options || {}}
                                             server={connectionParams.server}
+                                            port={connectionParams.port}
+                                            onEndpointReset={(options, port) => onConnectionParamsChange({ ...connectionParams, options, port })}
                                             onChange={(options) => onConnectionParamsChange({ ...connectionParams, options })}
                                             disabled={loading}
                                             onBrowseKeyFile={isSshProtocol(protocol) ? handleBrowseSshKey : undefined}

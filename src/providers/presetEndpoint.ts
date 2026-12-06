@@ -86,6 +86,25 @@ export function s3ShownEndpoint(
     return typed.trim() ? typed : s3BlankEndpoint(provider, options, server);
 }
 
+/**
+ * The port an S3 connection applies to an endpoint, as `normalize_s3_endpoint`
+ * in Rust does: an endpoint that names its own port keeps it and the
+ * configured port is ignored (undefined here), otherwise the configured port
+ * is added. The reset link compares this, so a parent-owned port such as 9000
+ * left behind by an imported host still reads as a change to reset.
+ */
+export function s3ConnectionPort(endpoint: string, port: number | undefined): number | undefined {
+    const trimmed = endpoint.trim();
+    if (!trimmed) return port;
+    try {
+        const url = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`);
+        if (url.port !== '') return undefined;
+    } catch {
+        // Not a URL: the configured port applies as it is.
+    }
+    return port;
+}
+
 /** The endpoint value currently held by the connection params. */
 export function currentEndpointValue(
     provider: ProviderConfig | null | undefined,

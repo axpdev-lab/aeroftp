@@ -36,7 +36,7 @@ import { resolvePresetText } from '../providers/presetText';
 import { fieldPatternIssue } from '../providers/fieldValidation';
 import { CopyLinkButton } from './common/CopyLinkButton';
 import { ResetEndpointLink } from './common/ResetEndpointLink';
-import { s3ShownEndpoint } from '../providers/presetEndpoint';
+import { s3ConnectionPort, s3ShownEndpoint } from '../providers/presetEndpoint';
 import { Bucket } from './connectionMethodIcons';
 import { DiscoverableTargetField, type ConnectionTarget } from './common/DiscoverableTargetField';
 import { GoogleDriveLogo, GooglePhotosLogo, DropboxLogo, OneDriveLogo, BoxLogo, PCloudLogo, AzureLogo, FilenLogo, FourSharedLogo, ZohoWorkDriveLogo, InternxtLogo, ProtonDriveLogo, KDriveLogo, JottacloudLogo, DrimeCloudLogo, FileLuLogo, KoofrLogo, OpenDriveLogo, YandexDiskLogo, GitHubLogo, GitLabLogo, BlompLogo, FeliCloudLogo, TabDigitalLogo, ImmichLogo, TwakeLogo, ImageKitLogo, UploadcareLogo, CloudinaryLogo } from './ProviderLogos';
@@ -745,6 +745,10 @@ interface ProtocolFieldsProps {
     s3DiscoveryResetKey?: string;
     /** The connection's server: an imported S3 profile can carry its endpoint there. */
     server?: string;
+    /** The connection's port, which an S3 endpoint without its own port connects with. */
+    port?: number;
+    /** Restores the S3 preset endpoint and the parent-owned port in one update. */
+    onEndpointReset: (options: ProtocolFieldsProps['options'], port: number) => void;
 }
 
 export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
@@ -761,6 +765,8 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
     canDiscoverS3Targets = false,
     s3DiscoveryResetKey,
     server,
+    port,
+    onEndpointReset,
 }) => {
     const t = useTranslation();
     const providerConfig = selectedProviderId ? getProviderById(selectedProviderId) : null;
@@ -988,6 +994,8 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
         // another destination, and the reset link compares that same value
         // (blankShowsDefault below).
         const s3EndpointShown = s3ShownEndpoint(providerConfig, options, server);
+        // The port that endpoint connects with, which the reset compares and restores too.
+        const s3EndpointPort = s3ConnectionPort(s3EndpointShown, port);
 
         // Path-Style URLs belongs inside the Advanced menu on every preset,
         // not just the fixed-endpoint ones: on presets whose endpoint the user
@@ -1430,11 +1438,11 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                     )}
                                     <ResetEndpointLink
                                         provider={providerConfig}
-                                        params={{ options: { ...options, endpoint: s3EndpointShown } }}
+                                        params={{ port: s3EndpointPort, options: { ...options, endpoint: s3EndpointShown } }}
                                         fallbackPort={443}
                                         // The input above shows the fallback endpoint while blank.
                                         blankShowsDefault
-                                        onReset={(def) => onChange({ ...options, endpoint: def.server })}
+                                        onReset={(def) => onEndpointReset({ ...options, endpoint: def.server }, def.port ?? 443)}
                                     />
                                 </div>
                                 )}

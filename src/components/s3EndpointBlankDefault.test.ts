@@ -7,7 +7,7 @@ import screenSource from './ConnectionScreen.tsx?raw';
 import { withoutComments } from '../utils/jsxTag';
 import { getProviderById } from '../providers';
 import { PROVIDERS, resolveProfileS3Location } from '../providers/registry';
-import { isEndpointCustomized, s3BlankEndpoint, s3ShownEndpoint } from '../providers/presetEndpoint';
+import { isEndpointCustomized, presetEndpointDefault, s3BlankEndpoint, s3ConnectionPort, s3ShownEndpoint } from '../providers/presetEndpoint';
 
 // The S3 Advanced endpoint passes blankShowsDefault to its reset link, so a
 // blank value must display what the connection really reaches: a template
@@ -18,17 +18,21 @@ const code = withoutComments(source);
 const screen = withoutComments(screenSource);
 
 /** What the reset link sees: the field's value, the blank fallback included, as the binding passes it. */
-const resetShown = (id: string, options: Record<string, string>, server?: string) => {
+const resetShown = (id: string, options: Record<string, string>, server?: string, port?: number) => {
     const provider = getProviderById(id);
     const shown = s3ShownEndpoint(provider, options, server);
-    return isEndpointCustomized(provider, { options: { ...options, endpoint: shown } }, 443, true);
+    return isEndpointCustomized(provider, { port: s3ConnectionPort(shown, port), options: { ...options, endpoint: shown } }, 443, true);
 };
 
 describe('S3 Advanced endpoint shows the destination it connects to while blank', () => {
     it('binds the input and the reset link to the connect rule, with the connection server', () => {
         expect(code).toContain('const s3EndpointShown = s3ShownEndpoint(providerConfig, options, server);');
         expect(code).toContain('value={s3EndpointShown}');
-        expect(code).toContain('params={{ options: { ...options, endpoint: s3EndpointShown } }}');
+        expect(code).toContain('const s3EndpointPort = s3ConnectionPort(s3EndpointShown, port);');
+        expect(code).toContain('params={{ port: s3EndpointPort, options: { ...options, endpoint: s3EndpointShown } }}');
+        expect(code).toContain('onReset={(def) => onEndpointReset({ ...options, endpoint: def.server }, def.port ?? 443)}');
+        expect(screen).toMatch(/<ProtocolFields[^>]*port=\{connectionParams\.port\}/);
+        expect(screen).toContain('onEndpointReset={(options, port) => onConnectionParamsChange({ ...connectionParams, options, port })}');
         expect(screen).toMatch(/<ProtocolFields[^>]*server=\{connectionParams\.server\}/);
     });
 
@@ -55,6 +59,28 @@ describe('S3 Advanced endpoint shows the destination it connects to while blank'
         expect(resetShown('wasabi', options, server)).toBe(true);
         // A typed endpoint is shown as typed.
         expect(s3ShownEndpoint(wasabi, { ...options, endpoint: 'https://s3.custom.example.org' }, server)).toBe('https://s3.custom.example.org');
+    });
+
+    it('a nondefault port left by an imported host is part of the reset: offered, then restored to 443', () => {
+        const server = 'https://s3.storage.example.net';
+        const cleared = { region: 'eu-central-1', endpoint: '' };
+        expect(resetShown('wasabi', cleared, server, 9000)).toBe(true);
+        const def = presetEndpointDefault(getProviderById('wasabi'), { options: cleared });
+        expect(def?.port).toBe(443);
+        // The preset endpoint with port 9000 still connects to :9000 (normalize_s3_endpoint), so the reset stays.
+        const presetEndpoint = { ...cleared, endpoint: def!.server };
+        expect(resetShown('wasabi', presetEndpoint, server, 9000)).toBe(true);
+        // After the reset restores endpoint and port together, nothing is left to reset.
+        expect(resetShown('wasabi', presetEndpoint, server, def!.port)).toBe(false);
+    });
+
+    it('an endpoint that names its own port ignores the configured one, as the connection does', () => {
+        expect(s3ConnectionPort('https://s3.storage.example.net:9000', 443)).toBeUndefined();
+        expect(s3ConnectionPort('s3.storage.example.net:9000', 443)).toBeUndefined();
+        expect(s3ConnectionPort('https://s3.storage.example.net', 9000)).toBe(9000);
+        expect(s3ConnectionPort('https://s3.storage.example.net:443', 9000)).toBe(9000);
+        // The preset endpoint with the default port and no configured port: nothing to reset.
+        expect(resetShown('wasabi', { region: 'eu-central-1', endpoint: 'https://s3.eu-central-1.wasabisys.com' }, '', undefined)).toBe(false);
     });
 
     it('an AWS host in the server is not an explicit endpoint: the preset default shows', () => {
