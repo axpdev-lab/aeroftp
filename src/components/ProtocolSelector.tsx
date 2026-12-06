@@ -36,7 +36,7 @@ import { resolvePresetText } from '../providers/presetText';
 import { fieldPatternIssue } from '../providers/fieldValidation';
 import { CopyLinkButton } from './common/CopyLinkButton';
 import { ResetEndpointLink } from './common/ResetEndpointLink';
-import { s3BlankEndpoint } from '../providers/presetEndpoint';
+import { s3ShownEndpoint } from '../providers/presetEndpoint';
 import { Bucket } from './connectionMethodIcons';
 import { DiscoverableTargetField, type ConnectionTarget } from './common/DiscoverableTargetField';
 import { GoogleDriveLogo, GooglePhotosLogo, DropboxLogo, OneDriveLogo, BoxLogo, PCloudLogo, AzureLogo, FilenLogo, FourSharedLogo, ZohoWorkDriveLogo, InternxtLogo, ProtonDriveLogo, KDriveLogo, JottacloudLogo, DrimeCloudLogo, FileLuLogo, KoofrLogo, OpenDriveLogo, YandexDiskLogo, GitHubLogo, GitLabLogo, BlompLogo, FeliCloudLogo, TabDigitalLogo, ImmichLogo, TwakeLogo, ImageKitLogo, UploadcareLogo, CloudinaryLogo } from './ProviderLogos';
@@ -983,10 +983,11 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
         // What a blank Advanced endpoint connects to, by the connect path's
         // rule with the same server: an imported profile's explicit host, else
         // the preset's static endpoint or the one its template builds for the
-        // region. The field shows it while blank, so a cleared field never
-        // reads empty or names another destination, and the reset link
-        // compares that same value (blankShowsDefault below).
-        const s3EndpointDefault = s3BlankEndpoint(providerConfig, options, server);
+        // region. The field shows it while blank (after trimming, as the
+        // resolver reads it), so a cleared field never reads empty or names
+        // another destination, and the reset link compares that same value
+        // (blankShowsDefault below).
+        const s3EndpointShown = s3ShownEndpoint(providerConfig, options, server);
 
         // Path-Style URLs belongs inside the Advanced menu on every preset,
         // not just the fixed-endpoint ones: on presets whose endpoint the user
@@ -1418,7 +1419,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                     </label>
                                     <input
                                         type="text"
-                                        value={options.endpoint || s3EndpointDefault || ''}
+                                        value={s3EndpointShown}
                                         onChange={(e) => onChange({ ...options, endpoint: e.target.value })}
                                         disabled={disabled || advancedLocked}
                                         className={`w-full px-3 py-2 border rounded-lg text-sm ${advancedLocked ? 'bg-gray-100 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-400 dark:text-gray-500 cursor-not-allowed' : 'bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600'}`}
@@ -1429,9 +1430,9 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                     )}
                                     <ResetEndpointLink
                                         provider={providerConfig}
-                                        params={{ options: { ...options, endpoint: options.endpoint || s3EndpointDefault } }}
+                                        params={{ options: { ...options, endpoint: s3EndpointShown } }}
                                         fallbackPort={443}
-                                        // The input above shows s3EndpointDefault while blank.
+                                        // The input above shows the fallback endpoint while blank.
                                         blankShowsDefault
                                         onReset={(def) => onChange({ ...options, endpoint: def.server })}
                                     />

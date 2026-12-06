@@ -71,6 +71,21 @@ export function s3BlankEndpoint(
         || '';
 }
 
+/**
+ * What the S3 Advanced endpoint field shows and its reset link compares: the
+ * typed endpoint, or `s3BlankEndpoint` when it is blank. Blank means blank
+ * after trimming, as `resolveProfileS3Location` reads it, so an endpoint of
+ * spaces shows the destination it really falls back to instead of masking it.
+ */
+export function s3ShownEndpoint(
+    provider: ProviderConfig | null | undefined,
+    options: ProviderOptions | null | undefined,
+    server: string | null | undefined,
+): string {
+    const typed = typeof options?.endpoint === 'string' ? options.endpoint : '';
+    return typed.trim() ? typed : s3BlankEndpoint(provider, options, server);
+}
+
 /** The endpoint value currently held by the connection params. */
 export function currentEndpointValue(
     provider: ProviderConfig | null | undefined,

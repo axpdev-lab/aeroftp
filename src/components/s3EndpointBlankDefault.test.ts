@@ -7,7 +7,7 @@ import screenSource from './ConnectionScreen.tsx?raw';
 import { withoutComments } from '../utils/jsxTag';
 import { getProviderById } from '../providers';
 import { PROVIDERS, resolveProfileS3Location } from '../providers/registry';
-import { isEndpointCustomized, s3BlankEndpoint } from '../providers/presetEndpoint';
+import { isEndpointCustomized, s3BlankEndpoint, s3ShownEndpoint } from '../providers/presetEndpoint';
 
 // The S3 Advanced endpoint passes blankShowsDefault to its reset link, so a
 // blank value must display what the connection really reaches: a template
@@ -20,15 +20,15 @@ const screen = withoutComments(screenSource);
 /** What the reset link sees: the field's value, the blank fallback included, as the binding passes it. */
 const resetShown = (id: string, options: Record<string, string>, server?: string) => {
     const provider = getProviderById(id);
-    const shown = options.endpoint || s3BlankEndpoint(provider, options, server);
+    const shown = s3ShownEndpoint(provider, options, server);
     return isEndpointCustomized(provider, { options: { ...options, endpoint: shown } }, 443, true);
 };
 
 describe('S3 Advanced endpoint shows the destination it connects to while blank', () => {
     it('binds the input and the reset link to the connect rule, with the connection server', () => {
-        expect(code).toContain('const s3EndpointDefault = s3BlankEndpoint(providerConfig, options, server);');
-        expect(code).toContain('value={options.endpoint || s3EndpointDefault || \'\'}');
-        expect(code).toContain('params={{ options: { ...options, endpoint: options.endpoint || s3EndpointDefault } }}');
+        expect(code).toContain('const s3EndpointShown = s3ShownEndpoint(providerConfig, options, server);');
+        expect(code).toContain('value={s3EndpointShown}');
+        expect(code).toContain('params={{ options: { ...options, endpoint: s3EndpointShown } }}');
         expect(screen).toMatch(/<ProtocolFields[^>]*server=\{connectionParams\.server\}/);
     });
 
@@ -44,6 +44,17 @@ describe('S3 Advanced endpoint shows the destination it connects to while blank'
         const restored = { ...options, endpoint: 'https://s3.eu-central-1.wasabisys.com' };
         expect(resolveProfileS3Location('wasabi', restored, server).endpoint).toBe(restored.endpoint);
         expect(resetShown('wasabi', restored, server)).toBe(false);
+    });
+
+    it('an endpoint of spaces is blank, as the resolver reads it: the host shows and the reset is offered', () => {
+        const wasabi = getProviderById('wasabi');
+        const server = 'https://s3.storage.example.net';
+        const options = { region: 'eu-central-1', endpoint: '   ' };
+        expect(resolveProfileS3Location('wasabi', options, server).endpoint).toBe(server);
+        expect(s3ShownEndpoint(wasabi, options, server)).toBe(server);
+        expect(resetShown('wasabi', options, server)).toBe(true);
+        // A typed endpoint is shown as typed.
+        expect(s3ShownEndpoint(wasabi, { ...options, endpoint: 'https://s3.custom.example.org' }, server)).toBe('https://s3.custom.example.org');
     });
 
     it('an AWS host in the server is not an explicit endpoint: the preset default shows', () => {
