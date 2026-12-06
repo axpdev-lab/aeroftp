@@ -400,6 +400,16 @@
                 "copyKept": "Folda ya mwanzo {path} haina kilinganishi katika hali ya {mode} na imehifadhiwa kama ilivyo."
             }
         },
+        "connectUrl": {
+            "title": "Unganisha kwa URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Mifumo ya kuingia hufungua wasifu unaolingana",
+            "password": "Nenosiri (hiari, huhifadhiwa kwenye hazina)",
+            "inlinePasswordWarning": "URL hii ina nenosiri kwa maandishi wazi. Tumia sehemu ya Nenosiri au wasifu ulioshifadhiwa ili siri isiendelee kwenye URL.",
+            "saveToServers": "Hifadhi kwa Seva Zangu",
+            "profileName": "Jina la wasifu",
+            "saveSignInHint": "Mifumo ya kuingia hufungua wasifu uliohifadhiwa"
+        },
         "browser": {
             "remote": "Mbali",
             "local": "Ya Karibu",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "Leta {name}",
             "exportAccountUnbound": "Orodha ya wasifu haijafungwa na akaunti; hakuna kilichochukuliwa nje.",
             "exportAccountChanged": "Akaunti hai ilibadilika; hakuna kilichochukuliwa nje.",
-            "exportAccountChangedDuringSave": "Akaunti hai ilibadilika wakati dirisha la kuhifadhi lilipokuwa wazi; hakuna kilichochukuliwa nje."
+            "exportAccountChangedDuringSave": "Akaunti hai ilibadilika wakati dirisha la kuhifadhi lilipokuwa wazi; hakuna kilichochukuliwa nje.",
+            "autostartStoreDesc": "Katika toleo la Microsoft Store, uanzishaji wakati wa kuingia husimamiwa na kifurushi (StartupTask).",
+            "autostartStoreDisabledByUser": "Uanzishaji wa AeroFTP umezimwa katika Windows. Uwashe katika Kidhibiti cha Kazi > Programu za kuanzisha, kisha ufungue Mipangilio tena.",
+            "autostartStoreDisabledByPolicy": "Uanzishaji umezuiwa na sera ya kifaa (sera ya kikundi). Wasiliana na msimamizi wako.",
+            "fileAssociationIntegrationStore": "Aina za faili husajiliwa na kifurushi cha Microsoft Store; badilisha chaguo-msingi katika Mipangilio > Programu > Programu chaguo-msingi."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "Ipo (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Package",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Kivinjari"
+                "browser": "Kivinjari",
+                "installFormat": "Usakinishaji",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Viwango Vyote",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Unganisha kwa URL...",
             "file": "Faili",
             "edit": "Hariri",
             "view": "Mtazamo",

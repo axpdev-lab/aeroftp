@@ -400,6 +400,16 @@
                 "copyKept": "Началната папка {path} няма съответствие в режим {mode} и е запазена без промяна."
             }
         },
+        "connectUrl": {
+            "title": "Свързване към URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Схемите за вход отварят съответния запазен профил",
+            "password": "Парола (по избор, запазена в трезора)",
+            "inlinePasswordWarning": "Този URL съдържа парола в ясен текст. Използвайте полето за парола или запазен профил, за да не попада паролата в URL.",
+            "saveToServers": "Запазване в Моите сървъри",
+            "profileName": "Име на профила",
+            "saveSignInHint": "Схемите за вход отварят съществуващ запазен профил"
+        },
         "browser": {
             "remote": "Отдалечен",
             "local": "Локален",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "Импортиране на {name}",
             "exportAccountUnbound": "Списък с профили не е свързан с акаунт; нищо не беше експортирано.",
             "exportAccountChanged": "Активният акаунт се промени; нищо не беше експортирано.",
-            "exportAccountChangedDuringSave": "Активният акаунт се промени, откакто този диалог за запазване беше отворен; нищо не беше експортирано."
+            "exportAccountChangedDuringSave": "Активният акаунт се промени, откакто този диалог за запазване беше отворен; нищо не беше експортирано.",
+            "autostartStoreDesc": "В версията от Microsoft Store стартирането се управлява от пакета (StartupTask).",
+            "autostartStoreDisabledByUser": "Стартирането на AeroFTP в Windows е изключено. Включете го в Диспечер на задачи > Стартиращи приложения, след което отворете отново Настройки.",
+            "autostartStoreDisabledByPolicy": "Стартирането е блокирано от политика на устройството (групова политика). Свържете се с администратора.",
+            "fileAssociationIntegrationStore": "Файловите типове се регистрират от пакета на Microsoft Store; променете настройките по подразбиране в Настройки > Приложения > Приложения по подразбиране."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "Съществува (~/.ssh/known_hosts)",
                 "snapPackage": "Snap пакет",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Браузър"
+                "browser": "Браузър",
+                "installFormat": "Инсталация",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Всички нива",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Свързване към URL...",
             "file": "Файл",
             "edit": "Редактиране",
             "view": "Изглед",

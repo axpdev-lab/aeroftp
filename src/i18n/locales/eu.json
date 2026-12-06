@@ -400,6 +400,16 @@
                 "copyKept": "{path} hasierako karpetak ez du baliokiderik {mode} moduan, eta dagoen bezala mantendu da."
             }
         },
+        "connectUrl": {
+            "title": "Konektatu URL batera",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Saioa hasteko eskemek dagokion gordetako profila irekitzen dute",
+            "password": "Pasahitza (hautazkoa, kutxan gordea)",
+            "inlinePasswordWarning": "URL honek pasahitza testu irekian darama. Erabili pasahitzaren eremua edo gordetako profil bat, sekretua URL-an ez izateko.",
+            "saveToServers": "Gorde Nire zerbitzarietan",
+            "profileName": "Profilaren izena",
+            "saveSignInHint": "Saioa hasteko eskemek gordetako profil bat irekitzen dute"
+        },
         "browser": {
             "remote": "Urrunekoa",
             "local": "Tokikoa",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "Inportatu {name}",
             "exportAccountUnbound": "Profilen zerrenda ez dago kontu bati lotuta; ezer ez da esportatu.",
             "exportAccountChanged": "Kontu aktiboa aldatu da; ezer ez da esportatu.",
-            "exportAccountChangedDuringSave": "Kontu aktiboa aldatu da gorde elkarrizketa irekitakoan; ezer ez da esportatu."
+            "exportAccountChangedDuringSave": "Kontu aktiboa aldatu da gorde elkarrizketa irekitakoan; ezer ez da esportatu.",
+            "autostartStoreDesc": "Microsoft Store bertsioan, saioa hastean abiaraztea paketeak kudeatzen du (StartupTask).",
+            "autostartStoreDisabledByUser": "AeroFTP-ren abiaraztea desaktibatuta dago Windows-en. Aktibatu Ataza-kudeatzailea > Abioko aplikazioak atalean, eta ireki berriro Ezarpenak.",
+            "autostartStoreDisabledByPolicy": "Abiaraztea gailuaren gidalerro batek blokeatu du (talde-gidalerroa). Jarri harremanetan administratzailearekin.",
+            "fileAssociationIntegrationStore": "Fitxategi motak Microsoft Store paketeak erregistratzen ditu; aldatu lehenetsiak Ezarpenak > Aplikazioak > Aplikazio lehenetsiak atalean."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "Existitzen da (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Paketea",
                 "tauriRuntime": "Tauri Exekuzio-ingurunea",
-                "browser": "Nabigatzailea"
+                "browser": "Nabigatzailea",
+                "installFormat": "Instalazioa",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Maila Guztiak",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Konektatu URL batera...",
             "file": "Fitxategia",
             "edit": "Editatu",
             "view": "Ikusi",

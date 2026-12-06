@@ -400,6 +400,16 @@
                 "copyKept": "Thư mục ban đầu {path} không có tương đương trong chế độ {mode} và được giữ nguyên."
             }
         },
+        "connectUrl": {
+            "title": "Kết nối tới URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Các lược đồ đăng nhập sẽ mở hồ sơ đã lưu tương ứng",
+            "password": "Mật khẩu (tùy chọn, lưu trong két sắt)",
+            "inlinePasswordWarning": "URL này chứa mật khẩu dạng văn bản thuần. Hãy dùng ô Mật khẩu hoặc hồ sơ đã lưu để bí mật không nằm trong URL.",
+            "saveToServers": "Lưu vào Máy chủ của tôi",
+            "profileName": "Tên hồ sơ",
+            "saveSignInHint": "Các lược đồ đăng nhập sẽ mở một hồ sơ đã lưu hiện có"
+        },
         "browser": {
             "remote": "Từ xa",
             "local": "Cục bộ",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "Nhập {name}",
             "exportAccountUnbound": "Danh sách hồ sơ không được liên kết với tài khoản; không có gì được xuất.",
             "exportAccountChanged": "Tài khoản đang hoạt động đã thay đổi; không có gì được xuất.",
-            "exportAccountChangedDuringSave": "Tài khoản đang hoạt động đã thay đổi trong khi hộp thoại lưu đang mở; không có gì được xuất."
+            "exportAccountChangedDuringSave": "Tài khoản đang hoạt động đã thay đổi trong khi hộp thoại lưu đang mở; không có gì được xuất.",
+            "autostartStoreDesc": "Trong bản Microsoft Store, quá trình khởi động do gói (StartupTask) quản lý.",
+            "autostartStoreDisabledByUser": "Khởi động đã bị tắt cho AeroFTP trong Windows. Bật trong Trình quản lý tác vụ > Ứng dụng khởi động, sau đó mở lại Cài đặt.",
+            "autostartStoreDisabledByPolicy": "Khởi động bị chặn bởi chính sách thiết bị (chính sách nhóm). Hãy liên hệ quản trị viên của bạn.",
+            "fileAssociationIntegrationStore": "Các loại tệp được đăng ký bởi gói Microsoft Store; thay đổi mặc định trong Cài đặt > Ứng dụng > Ứng dụng mặc định."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "Tồn tại (~/.ssh/known_hosts)",
                 "snapPackage": "Gói Snap",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Trình duyệt"
+                "browser": "Trình duyệt",
+                "installFormat": "Cài đặt",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Tất cả mức",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Kết nối tới URL...",
             "file": "Tệp",
             "edit": "Chỉnh sửa",
             "view": "Xem",

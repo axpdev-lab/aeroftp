@@ -18,6 +18,7 @@ import { AppearanceModeControls } from './settings/AppearanceModeControls';
 import { useIconTheme } from '../hooks/useIconTheme';
 import { getIconThemeProvider, type IconTheme } from '../utils/iconThemes';
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
+import { isKnownStartupTaskState, isMsixInstall, startupTaskEnabled, startupTaskHintKey, storeStartupTaskSet, storeStartupTaskState } from '../utils/storeAutostart';
 import { ServerProfile } from '../types';
 import { LanguageSelector } from './LanguageSelector';
 import { PROVIDER_LOGOS } from './ProviderLogos';
@@ -397,8 +398,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
     useLayoutEffect(() => { panelOpen.current = isOpen; }, [isOpen]);
     const settingsLoadRevision = useRef(0);
     const [portableMode, setPortableMode] = useState<boolean | null>(null);
+    // Install source from portable_info; 'msix' drives the StartupTask commands
+    // instead of the autostart plugin (the package manifest owns autostart).
+    const [installFormat, setInstallFormat] = useState<string | null>(null);
+    const [autostartHintKey, setAutostartHintKey] = useState<string | null>(null);
     const autostartAtOpen = useRef<boolean | null>(null);
     const autostartEditRevision = useRef(0);
+    // Counts completed OS autostart writes: a post-import read that started
+    // before one of them is discarded whole, whatever the edit revision.
+    const autostartOsWriteCount = useRef(0);
     // Whether the user changed the autostart checkbox since the panel opened:
     // Save Changes writes the OS state only for such an edit.
     const autostartTouched = useRef(false);
@@ -669,8 +677,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
 
     useEffect(() => {
         let disposed = false;
-        invoke<{ is_portable: boolean }>('portable_info')
-            .then(info => { if (!disposed) setPortableMode(info.is_portable); })
+        invoke<{ is_portable: boolean; install_format?: string }>('portable_info')
+            .then(info => {
+                if (disposed) return;
+                setPortableMode(info.is_portable);
+                setInstallFormat(info.install_format ?? null);
+            })
             .catch(e => logger.debug('Portable mode detection failed:', e));
         return () => { disposed = true; };
     }, []);
@@ -794,19 +806,47 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
     useEffect(() => {
         autostartAtOpen.current = null;
         autostartTouched.current = false;
+        setAutostartHintKey(null);
         if (!isOpen || portableMode !== false) return;
         let disposed = false;
         const revision = autostartEditRevision.current;
-        isAutostartEnabled()
-            .then(enabled => {
+        const msix = isMsixInstall(installFormat);
+        const read = msix
+            ? storeStartupTaskState().then(info => {
+                // An unreadable or out-of-range ("unknown") state is not
+                // "disabled": leave the checkbox untouched. The hint rides
+                // along with the value and is published only after the
+                // revision guard below, so a stale read cannot overwrite the
+                // hint of a newer edit.
+                const known = !!info && isKnownStartupTaskState(info.state);
+                return {
+                    hintKey: known ? startupTaskHintKey(info!.state) : null,
+                    enabled: known ? startupTaskEnabled(info!.state) : null,
+                };
+              })
+            : isAutostartEnabled()
+                .then(enabled => ({ hintKey: null as string | null, enabled: enabled as boolean | null }))
+                .catch(() => ({ hintKey: null as string | null, enabled: null as boolean | null }));
+        read
+            .then(({ hintKey, enabled }) => {
                 // A checkbox edit or an import refresh made during the read is newer.
                 if (disposed || autostartEditRevision.current !== revision) return;
+                if (enabled === null || enabled === undefined) {
+                    // On the Store build an unreadable or "unknown" StartupTask
+                    // state must not look like "disabled": surface the already
+                    // translated Unknown label and keep the checkbox usable for
+                    // an explicit choice. The next successful read or save
+                    // republishes the verified value and clears this hint.
+                    if (msix) setAutostartHintKey('settings.fileAssociationUnknown');
+                    return;
+                }
+                setAutostartHintKey(hintKey);
                 autostartAtOpen.current = enabled;
                 setSettings(prev => ({ ...prev, launchOnStartup: enabled }));
             })
             .catch(e => logger.debug('Autostart status check failed:', e));
         return () => { disposed = true; };
-    }, [isOpen, portableMode]);
+    }, [isOpen, portableMode, installFormat]);
 
     useEffect(() => {
         if (isOpen) return;
@@ -866,6 +906,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
         const base = settingsBase.current;
         const captured = { ...settings, guiPresentation: normalizeGuiPresentation(settings.guiPresentation), fontSize: clampAppFontSize(settings.fontSize),
             fontFamily: normalizeAppFontFamily(settings.fontFamily), introHubIconSize: clampIntroHubIconSize(settings.introHubIconSize) };
+        // Capture the autostart edit revision and touched flag together with
+        // the draft: an edit made during the OAuth awaits below is newer than
+        // the captured draft and must not be written under this revision.
+        const autostartRevisionAtCapture = autostartEditRevision.current;
+        const autostartTouchedAtCapture = autostartTouched.current;
         try {
             const scope = await bindSettingsScope(new ConnectScope(() => { if (!panelOpen.current) throw new GuiError('lease_interrupted'); }));
             // A partition that cannot be read refuses the save. The list itself is
@@ -898,33 +943,95 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
             // Only a checkbox edit writes the OS state, and only when it differs
             // from the state read at open; with no state read (the read failed)
             // the edit is applied as it is.
-            if (portableMode === false && autostartTouched.current && captured.launchOnStartup !== autostartAtOpen.current) {
-                const revision = autostartEditRevision.current;
+            // A failed or OS-refused autostart change must not be reported
+            // as a successful save: the other preferences stay persisted,
+            // but the panel stays open with the error feedback.
+            let autostartFailed = false;
+            let autostartFailureMessage: string | null = null;
+            if (portableMode === false && autostartTouchedAtCapture && captured.launchOnStartup !== autostartAtOpen.current) {
+                const revision = autostartRevisionAtCapture;
                 try {
-                    if (captured.launchOnStartup) {
-                        await enableAutostart();
+                    if (isMsixInstall(installFormat)) {
+                        // Store build: drive the manifest StartupTask; the OS may
+                        // refuse (DisabledByUser/Policy), which the hint shows.
+                        // A failed command throws: the catch below re-reads the
+                        // real OS state instead of reporting "disabled".
+                        const state = await storeStartupTaskSet(captured.launchOnStartup);
+                        if (!isKnownStartupTaskState(state)) throw new Error(`unknown StartupTask state "${state}"`);
+                        const enabled = startupTaskEnabled(state);
+                        autostartAtOpen.current = enabled;
+                        autostartOsWriteCount.current++;
+                        if (autostartEditRevision.current === revision) {
+                            setAutostartHintKey(startupTaskHintKey(state));
+                            setSettings((prev) => ({ ...prev, launchOnStartup: enabled }));
+                        }
+                        // The OS answered but with a different state than
+                        // requested: a refusal of this single choice, not a
+                        // successful toggle.
+                        if (enabled !== captured.launchOnStartup) {
+                            autostartFailed = true;
+                            const hintKey = startupTaskHintKey(state);
+                            // Specific hint when one exists; otherwise the generic
+                            // Store autostart description with the existing
+                            // saveFailed title. The raw state goes to the debug log.
+                            autostartFailureMessage = hintKey ? t(hintKey) : t('settings.autostartStoreDesc');
+                            logger.debug('Autostart refused by the OS, state:', state);
+                        }
                     } else {
-                        await disableAutostart();
+                        if (captured.launchOnStartup) {
+                            await enableAutostart();
+                        } else {
+                            await disableAutostart();
+                        }
+                        autostartAtOpen.current = captured.launchOnStartup;
+                        autostartOsWriteCount.current++;
                     }
-                    autostartAtOpen.current = captured.launchOnStartup;
                 } catch (e) {
                     logger.debug('Autostart toggle failed:', e);
-                    const actual = await isAutostartEnabled().catch(() => null);
+                    autostartFailed = true;
+                    autostartFailureMessage = e instanceof Error ? e.message : String(e);
+                    // Re-read the OS state after a failure, but keep an
+                    // unreadable state distinct from "disabled": never
+                    // overwrite a known state with a default.
+                    const msix = isMsixInstall(installFormat);
+                    const info = msix ? await storeStartupTaskState() : null;
+                    const known = msix && !!info && isKnownStartupTaskState(info!.state);
+                    const actual = msix
+                        ? known ? startupTaskEnabled(info!.state) : null
+                        : await isAutostartEnabled().catch(() => null);
                     autostartAtOpen.current = actual;
-                    if (actual !== null && autostartEditRevision.current === revision) {
-                        setSettings((prev) => ({ ...prev, launchOnStartup: actual }));
+                    // A recovery re-read after a write error is authoritative too:
+                    // bump the OS write count so a stale import read cannot win.
+                    autostartOsWriteCount.current++;
+                    if (autostartEditRevision.current === revision) {
+                        if (msix) setAutostartHintKey(startupTaskHintKey(known ? info!.state : null));
+                        if (actual !== null) {
+                            setSettings((prev) => ({ ...prev, launchOnStartup: actual }));
+                        }
                     }
                 }
             }
             // Keep edits made while saving; only the captured draft has been persisted.
             const stillEdited = JSON.stringify(settingsDraft.current) !== JSON.stringify(committed);
-            setHasChanges(stillEdited);
-            setSaveState('saved');
-            // Brief "saved" feedback then close
-            setTimeout(() => {
+            // A failed autostart write whose recovery re-read is inconclusive
+            // (unknown OS state) leaves the change unpersisted: keep the panel
+            // dirty so Save stays enabled and the user can retry.
+            setHasChanges(stillEdited || (autostartFailed && autostartAtOpen.current === null));
+            if (autostartFailed) {
+                // Same feedback path as a failed save, but the preferences
+                // already committed stay saved and the panel stays open.
+                window.dispatchEvent(new CustomEvent('aeroftp-toast', {
+                    detail: { type: 'error', title: t('toast.saveFailed'), message: autostartFailureMessage ?? '', important: true },
+                }));
                 setSaveState('idle');
-                if (!stillEdited) onClose();
-            }, 600);
+            } else {
+                setSaveState('saved');
+                // Brief "saved" feedback then close
+                setTimeout(() => {
+                    setSaveState('idle');
+                    if (!stillEdited) onClose();
+                }, 600);
+            }
         } catch (e) {
             logger.warn('Settings save failed:', e);
             window.dispatchEvent(new CustomEvent('aeroftp-toast', {
@@ -1346,6 +1453,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                                                                 <div>
                                                                     <p className="text-sm">{t('settings.launchOnStartup')}</p>
                                                                     <p className="text-xs text-gray-500">{t('settings.launchOnStartupDesc')}</p>
+                                                                    {isMsixInstall(installFormat) && (
+                                                                        <p className="text-xs text-gray-500">{t('settings.autostartStoreDesc')}</p>
+                                                                    )}
+                                                                    {autostartHintKey && (
+                                                                        <p className="text-xs text-amber-600 dark:text-amber-400">{t(autostartHintKey)}</p>
+                                                                    )}
                                                                 </div>
                                                             }
                                                         />
@@ -3827,11 +3940,36 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
                                                                                 if (portableMode === false) {
                                                                                     try {
                                                                                         const revision = autostartEditRevision.current;
-                                                                                        const enabled = await isAutostartEnabled();
-                                                                                        autostartAtOpen.current = enabled;
-                                                                                        if (autostartEditRevision.current === revision) {
-                                                                                            autostartEditRevision.current++;
-                                                                                            setSettings(prev => ({ ...prev, launchOnStartup: enabled }));
+                                                                                        const osWrites = autostartOsWriteCount.current;
+                                                                                        const msix = isMsixInstall(installFormat);
+                                                                                        const info = msix ? await storeStartupTaskState() : null;
+                                                                                        // A packaged build never falls back to the
+                                                                                        // autostart plugin when the StartupTask read
+                                                                                        // fails: the toggle keeps its current value
+                                                                                        // instead of showing a wrong one.
+                                                                                        const known = msix && !!info && isKnownStartupTaskState(info.state);
+                                                                                        const enabled = msix
+                                                                                            ? known ? startupTaskEnabled(info!.state) : null
+                                                                                            : await isAutostartEnabled().catch(() => null);
+                                                                                        // A completed OS write since this read started invalidates the whole
+                                                                                        // result: baseline, hint and checkbox stay at the saved values. The
+                                                                                        // rest of the import handler must still run (vault count, modal,
+                                                                                        // server list), so this is a plain conditional, never an early return.
+                                                                                        if (autostartOsWriteCount.current === osWrites && enabled !== null) {
+                                                                                            autostartAtOpen.current = enabled;
+                                                                                            // The hint and the checkbox follow the edit revision only: a checkbox
+                                                                                            // edit made during the read is newer.
+                                                                                            if (autostartEditRevision.current === revision) {
+                                                                                                autostartEditRevision.current++;
+                                                                                                if (msix && known) setAutostartHintKey(startupTaskHintKey(info!.state));
+                                                                                                setSettings(prev => ({ ...prev, launchOnStartup: enabled }));
+                                                                                            }
+                                                                                        } else if (autostartOsWriteCount.current === osWrites && enabled === null) {
+                                                                                            // The refresh read is unavailable and no newer OS write completed
+                                                                                            // during it: the baseline becomes unknown so a later save cannot
+                                                                                            // skip the OS command against a stale saved value. The checkbox
+                                                                                            // stays unchanged.
+                                                                                            autostartAtOpen.current = null;
                                                                                         }
                                                                                     } catch {
                                                                                         /* plugin unavailable: ignore */

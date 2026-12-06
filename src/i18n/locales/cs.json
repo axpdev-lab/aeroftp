@@ -400,6 +400,16 @@
                 "copyKept": "Počáteční složka {path} nemá v režimu {mode} žádný ekvivalent a zůstala beze změny."
             }
         },
+        "connectUrl": {
+            "title": "Připojit k URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Schémata přihlášení otevírají odpovídající uložený profil",
+            "password": "Heslo (volitelné, uloženo v trezoru)",
+            "inlinePasswordWarning": "Toto URL obsahuje heslo přímo v textu. Použijte pole Heslo nebo uložený profil, aby heslo nezůstalo v URL.",
+            "saveToServers": "Uložit do Mých serverů",
+            "profileName": "Název profilu",
+            "saveSignInHint": "Schémata přihlášení otevírají existující uložený profil"
+        },
         "browser": {
             "remote": "Vzdálený",
             "local": "Místní",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "Importovat {name}",
             "exportAccountUnbound": "Seznam profilů není spojen s účtem; nic nebylo exportováno.",
             "exportAccountChanged": "Aktivní účet se změnil; nic nebylo exportováno.",
-            "exportAccountChangedDuringSave": "Aktivní účet se změnil, zatímco byl dialog pro uložení otevřen; nic nebylo exportováno."
+            "exportAccountChangedDuringSave": "Aktivní účet se změnil, zatímco byl dialog pro uložení otevřen; nic nebylo exportováno.",
+            "autostartStoreDesc": "Ve sestavení z Microsoft Store spouštění při startu spravuje balíček (StartupTask).",
+            "autostartStoreDisabledByUser": "Spuštění při startu je pro AeroFTP ve Windows zakázáno. Povolte ho v Správce úloh > Aplikace při spuštění a pak znovu otevřete Nastavení.",
+            "autostartStoreDisabledByPolicy": "Spuštění při startu je blokováno zásadami zařízení (zásady skupiny). Kontaktujte správce.",
+            "fileAssociationIntegrationStore": "Typy souborů jsou registrovány balíčkem Microsoft Store; výchozí aplikace změníte v Nastavení > Aplikace > Výchozí aplikace."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "Existuje (~/.ssh/known_hosts)",
                 "snapPackage": "Balíček Snap",
                 "tauriRuntime": "Prostředí Tauri",
-                "browser": "Prohlížeč"
+                "browser": "Prohlížeč",
+                "installFormat": "Instalace",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Všechny úrovně",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Připojit k URL...",
             "file": "Soubor",
             "edit": "Upravit",
             "view": "Zobrazit",
