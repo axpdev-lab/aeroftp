@@ -5648,7 +5648,9 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
     let fallback_stage = match crate::delta_sync_rsync::ClassicFallbackStage::open(
         delta_owed_metadata.as_ref(),
         std::path::Path::new(&local_path),
-    ) {
+    )
+    .await
+    {
         Ok(stage) => stage,
         Err(message) => {
             let error = crate::sync::IpcError::of(

@@ -303,8 +303,9 @@ pub struct ClassicFallbackStage {
     owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata>,
     staged: std::path::PathBuf,
     target: std::path::PathBuf,
-    // Dropped last: removes the folder, and with it a file never published.
-    _dir: tempfile::TempDir,
+    // Removes the folder, and with it a file never published, once the part
+    // its download left has been handed back (`Drop`).
+    dir: Option<tempfile::TempDir>,
 }
 
 impl ClassicFallbackStage {
@@ -314,15 +315,18 @@ impl ClassicFallbackStage {
     /// A stage for a classic download into `target` that owes `owed`.
     /// `Ok(None)` when nothing is owed: the classic download writes the
     /// target directly, as before.
-    pub fn open(
+    pub async fn open(
         owed: Option<&Arc<dyn crate::delta_transport::ClassicFallbackMetadata>>,
         target: &Path,
     ) -> Result<Option<Self>, String> {
-        owed.map(|owed| Self::open_owed(owed, target)).transpose()
+        match owed {
+            Some(owed) => Self::open_owed(owed, target).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// [`Self::open`] for a download that owes `owed`.
-    pub fn open_owed(
+    pub async fn open_owed(
         owed: &Arc<dyn crate::delta_transport::ClassicFallbackMetadata>,
         target: &Path,
     ) -> Result<Self, String> {
@@ -367,7 +371,9 @@ impl ClassicFallbackStage {
         // the stage's name is new at every attempt, so it would never be
         // found there otherwise. It goes back when the stage closes
         // unpublished (`Drop`).
-        if let Err(e) = crate::providers::atomic_write::hand_over_resumable_part(target, &staged) {
+        if let Err(e) =
+            crate::providers::atomic_write::hand_over_resumable_part(target, &staged).await
+        {
             tracing::warn!(
                 "the partial download of {} could not be resumed in its stage: {e}",
                 target.display()
@@ -377,7 +383,7 @@ impl ClassicFallbackStage {
             owed: Arc::clone(owed),
             staged,
             target: target.to_path_buf(),
-            _dir: dir,
+            dir: Some(dir),
         })
     }
 
@@ -490,17 +496,16 @@ impl ClassicFallbackStage {
 /// A stage that closes unpublished hands the part its download left back to
 /// the target, where the next attempt's stage takes it again
 /// ([`ClassicFallbackStage::open_owed`]); the folder, with anything else in
-/// it, is removed after this runs.
+/// it, is removed after that. The download that wrote the part may have just
+/// been abandoned and still be settling, so the hand-back waits for it; the
+/// next download of the target waits for the hand-back.
 impl Drop for ClassicFallbackStage {
     fn drop(&mut self) {
-        if let Err(e) =
-            crate::providers::atomic_write::hand_over_resumable_part(&self.staged, &self.target)
-        {
-            tracing::warn!(
-                "the partial download of {} could not be kept for a resume: {e}",
-                self.target.display()
-            );
-        }
+        crate::providers::atomic_write::hand_over_resumable_part_on_close(
+            self.staged.clone(),
+            self.target.clone(),
+            self.dir.take(),
+        );
     }
 }
 
@@ -1436,14 +1441,16 @@ mod tests {
 
     /// An old target, and a stage for it that the classic download filled
     /// with `classic`.
-    fn staged_over_old(
+    async fn staged_over_old(
         owed: &Arc<dyn crate::delta_transport::ClassicFallbackMetadata>,
         classic: &[u8],
     ) -> (tempfile::TempDir, std::path::PathBuf, ClassicFallbackStage) {
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join("file.bin");
         std::fs::write(&target, b"old").expect("old target");
-        let stage = ClassicFallbackStage::open_owed(owed, &target).expect("a stage");
+        let stage = ClassicFallbackStage::open_owed(owed, &target)
+            .await
+            .expect("a stage");
         std::fs::write(stage.path(), classic).expect("classic writes the stage");
         (dir, target, stage)
     }
@@ -1471,7 +1478,9 @@ mod tests {
             String::from_utf8_lossy(&granted.stderr)
         );
         let target = dir.path().join("file.bin");
-        let stage = ClassicFallbackStage::open_owed(&owed, &target).expect("a stage");
+        let stage = ClassicFallbackStage::open_owed(&owed, &target)
+            .await
+            .expect("a stage");
         let folder = stage.path().parent().unwrap().to_path_buf();
         assert!(
             crate::macos_acl::read(&std::fs::File::open(&folder).unwrap())
@@ -1504,8 +1513,8 @@ mod tests {
     /// the part an interrupted classic download left in it was never found
     /// again and a retry started from zero. The part now follows the stage:
     /// taken in when it opens, handed back when it closes unpublished.
-    #[test]
-    fn a_partial_download_survives_an_unpublished_stage() {
+    #[tokio::test]
+    async fn a_partial_download_survives_an_unpublished_stage() {
         let owed = owed(true, false);
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join("file.bin");
@@ -1513,7 +1522,9 @@ mod tests {
         let record = dir.path().join("file.bin.aerosrctmp");
         std::fs::write(&part, b"first half").unwrap();
         std::fs::write(&record, b"record").unwrap();
-        let stage = ClassicFallbackStage::open_owed(&owed, &target).expect("a stage");
+        let stage = ClassicFallbackStage::open_owed(&owed, &target)
+            .await
+            .expect("a stage");
         let staged_part = crate::util::temp_name::sibling(stage.path(), ".aerotmp");
         assert_eq!(std::fs::read(&staged_part).unwrap(), b"first half");
         assert!(!part.exists() && !record.exists());
@@ -1530,8 +1541,8 @@ mod tests {
     /// download owes; a record that can bind rides along, one that cannot
     /// under `fail_on_metadata_loss` refuses the classic download before it
     /// writes.
-    #[test]
-    fn owed_metadata_rides_only_on_a_fallback() {
+    #[tokio::test]
+    async fn owed_metadata_rides_only_on_a_fallback() {
         let carried =
             attach_owed_metadata(DeltaSyncResult::fallback("drop"), Some(owed(true, true)));
         assert!(carried.fallback_metadata.is_some());
@@ -1557,6 +1568,7 @@ mod tests {
 
         let target = Path::new("/nowhere/file.bin");
         assert!(ClassicFallbackStage::open(None, target)
+            .await
             .expect("nothing owed opens nothing")
             .is_none());
     }
@@ -1578,6 +1590,7 @@ mod tests {
         });
         let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = record.clone();
         let stage = ClassicFallbackStage::open(Some(&owed), &target)
+            .await
             .expect("open")
             .expect("owed opens a stage");
         let folder = stage.path().parent().expect("stage folder").to_path_buf();
@@ -1623,7 +1636,7 @@ mod tests {
             refuse: Some(|| RsyncError::ProbeFailed("session dropped".into())),
             ..owed_record(true, true)
         });
-        let (dir, target, stage) = staged_over_old(&owed, b"new");
+        let (dir, target, stage) = staged_over_old(&owed, b"new").await;
         let folder = stage.path().parent().unwrap().to_path_buf();
         let err = stage
             .commit("/remote/file.bin")
@@ -1652,7 +1665,7 @@ mod tests {
             refuse: Some(|| RsyncError::ProbeFailed("session dropped".into())),
             ..owed_record(true, false)
         });
-        let (dir, target, stage) = staged_over_old(&owed, b"new");
+        let (dir, target, stage) = staged_over_old(&owed, b"new").await;
         let warnings = stage
             .commit("/remote/file.bin")
             .await
@@ -1677,7 +1690,7 @@ mod tests {
             }),
             ..owed_record(true, false)
         });
-        let (dir, target, stage) = staged_over_old(&owed, b"new");
+        let (dir, target, stage) = staged_over_old(&owed, b"new").await;
         assert!(stage
             .commit("/remote/file.bin")
             .await
@@ -1696,7 +1709,7 @@ mod tests {
         for strict in [false, true] {
             let record = Arc::new(owed_record(false, strict));
             let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = record.clone();
-            let (_dir, target, stage) = staged_over_old(&owed, b"new");
+            let (_dir, target, stage) = staged_over_old(&owed, b"new").await;
             let committed = stage.commit("/remote/file.bin").await;
             assert!(record.seen.lock().unwrap().is_empty(), "no bind ran");
             if strict {
@@ -1731,9 +1744,11 @@ mod tests {
         let second_owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> =
             second_record.clone();
         let first = ClassicFallbackStage::open(Some(&first_owed), &target)
+            .await
             .unwrap()
             .unwrap();
         let second = ClassicFallbackStage::open(Some(&second_owed), &target)
+            .await
             .unwrap()
             .unwrap();
         assert_ne!(first.path(), second.path());
@@ -1984,7 +1999,7 @@ mod tests {
                     .expect("xattrs asked for"),
             );
             assert!(owed.can_bind());
-            let (dir, target, stage) = staged_over_old(&owed, b"new");
+            let (dir, target, stage) = staged_over_old(&owed, b"new").await;
             let folder = stage.path().parent().unwrap().to_path_buf();
             let committed = stage.commit("/remote/file.bin").await;
             if strict {
@@ -3519,7 +3534,7 @@ mod tests {
             release: release.clone(),
             stop_on_return: None,
         });
-        let (dir, target, stage) = staged_over_old(&owed, b"classic");
+        let (dir, target, stage) = staged_over_old(&owed, b"classic").await;
         let folder = stage.path().parent().expect("stage folder").to_path_buf();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
@@ -3554,7 +3569,7 @@ mod tests {
             release: release.clone(),
             stop_on_return: Some(stop.clone()),
         });
-        let (_dir, target, stage) = staged_over_old(&owed, b"classic");
+        let (_dir, target, stage) = staged_over_old(&owed, b"classic").await;
         let folder = stage.path().parent().expect("stage folder").to_path_buf();
         release.notify_one();
         let flag = stop.clone();
@@ -3585,7 +3600,7 @@ mod tests {
             refuse: Some(leaky),
             ..owed_record(true, false)
         });
-        let (_dir, target, stage) = staged_over_old(&owed, b"classic");
+        let (_dir, target, stage) = staged_over_old(&owed, b"classic").await;
         let warnings = stage
             .commit("/remote/file.bin")
             .await

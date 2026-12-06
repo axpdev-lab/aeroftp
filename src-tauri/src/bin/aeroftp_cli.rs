@@ -11610,6 +11610,7 @@ async fn download_staged_on(
         owed,
         Path::new(&local_path),
     )
+    .await
     .map_err(TransferOnError::about_the_file)?;
     // The stage folder is named from ASCII and sits next to `local_path`.
     let staged = stage.path().to_string_lossy().into_owned();
@@ -37142,7 +37143,9 @@ async fn cmd_get(
     let stage = match ftp_client_gui_lib::delta_sync_rsync::ClassicFallbackStage::open(
         owed_metadata.as_ref(),
         Path::new(local_path),
-    ) {
+    )
+    .await
+    {
         Ok(stage) => stage,
         Err(e) => {
             if let Some(pb) = pb {

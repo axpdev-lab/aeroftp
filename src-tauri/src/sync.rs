@@ -2854,7 +2854,7 @@ pub(crate) async fn perform_download(
                         reason
                     );
                     authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
-                    let stage = match open_sync_stage(owed_metadata.as_ref(), &local_path) {
+                    let stage = match open_sync_stage(owed_metadata.as_ref(), &local_path).await {
                         Ok(stage) => stage,
                         Err(error) => return FileOutcome::Failed { error },
                     };
@@ -2905,7 +2905,7 @@ pub(crate) async fn perform_download(
         }
     }
 
-    let stage = match open_sync_stage(owed_metadata.as_ref(), &local_path) {
+    let stage = match open_sync_stage(owed_metadata.as_ref(), &local_path).await {
         Ok(stage) => stage,
         Err(error) => return FileOutcome::Failed { error },
     };
@@ -2956,11 +2956,12 @@ pub(crate) async fn perform_download(
 /// download owes the file its remote metadata
 /// ([`crate::delta_sync_rsync::ClassicFallbackStage`]); `Ok(None)` when
 /// nothing is owed and the download writes `local_path` directly.
-fn open_sync_stage(
+async fn open_sync_stage(
     owed: Option<&std::sync::Arc<dyn crate::delta_transport::ClassicFallbackMetadata>>,
     local_path: &str,
 ) -> Result<Option<crate::delta_sync_rsync::ClassicFallbackStage>, String> {
     crate::delta_sync_rsync::ClassicFallbackStage::open(owed, Path::new(local_path))
+        .await
         .map_err(|e| operation_failure("download", &e))
 }
 

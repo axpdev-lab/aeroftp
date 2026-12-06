@@ -222,6 +222,40 @@ mod part_settlement {
         })?))
     }
 
+    /// [`key`] for a caller that cannot await (a `Drop`).
+    pub(super) fn key_now(path: &Path) -> io::Result<PathBuf> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent = std::fs::canonicalize(parent)?;
+        Ok(parent.join(path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "download path has no filename")
+        })?))
+    }
+
+    /// Whether an abandoned attempt on `key` has not settled yet.
+    pub(super) fn is_settling(key: &Path) -> bool {
+        pending()
+            .lock()
+            .expect("part settlement mutex poisoned")
+            .get(key)
+            .is_some_and(|work| !work.is_empty())
+    }
+
+    /// Register `operation` as a settlement of `key`: the next measurement,
+    /// open or hand-over of that part waits until it has run.
+    pub(super) fn defer(
+        key: PathBuf,
+        operation: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
+    ) {
+        let completion = operation
+            .map(|result| result.map_err(Arc::new))
+            .boxed()
+            .shared();
+        register_completion(key, completion, None);
+    }
+
     pub(super) async fn wait(key: &Path) -> io::Result<()> {
         loop {
             let work: Vec<_> = pending()
@@ -511,7 +545,61 @@ pub async fn resumable_part_len(final_path: &Path) -> u64 {
 /// `Ok(false)`, with nothing moved, when there is no part with a record, or
 /// when `to` already has a part or a record. A part another writer holds is
 /// refused by its claim.
-pub fn hand_over_resumable_part(from: &Path, to: &Path) -> std::io::Result<bool> {
+pub async fn hand_over_resumable_part(from: &Path, to: &Path) -> std::io::Result<bool> {
+    // The attempt that left the part may have been abandoned a moment ago and
+    // still hold its claim while it flushes (`part_settlement`): the part is
+    // taken once that has settled. A part whose abandoned write failed is
+    // not resumable, and it stays where it is.
+    match part_settlement::key(&AtomicFile::temp_path_for(from)).await {
+        Ok(key) => {
+            if part_settlement::wait(&key).await.is_err() {
+                return Ok(false);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let (from, to) = (from.to_path_buf(), to.to_path_buf());
+    tokio::task::spawn_blocking(move || hand_over_resumable_part_now(&from, &to))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// [`hand_over_resumable_part`] for an owner that closes in a `Drop` and
+/// cannot await; `keep` (the folder `from` lives in) is dropped after it.
+/// It runs here, unless the attempt that left the part was abandoned and has
+/// not settled yet: then it is registered as a settlement of the part of
+/// `to`, so the next measurement, open or hand-over of `to` waits until it
+/// has run, and `keep` lives until then. A failure is logged: the part is
+/// then lost with its folder, as it was before parts followed a stage.
+pub fn hand_over_resumable_part_on_close<K: Send + 'static>(from: PathBuf, to: PathBuf, keep: K) {
+    let warn = |to: &Path, e: &std::io::Error| {
+        tracing::warn!(
+            "the partial download of {} could not be kept for a resume: {e}",
+            to.display()
+        );
+    };
+    let settling = part_settlement::key_now(&AtomicFile::temp_path_for(&from))
+        .is_ok_and(|key| part_settlement::is_settling(&key));
+    let key = part_settlement::key_now(&AtomicFile::temp_path_for(&to));
+    match (settling, tokio::runtime::Handle::try_current(), key) {
+        (true, Ok(_), Ok(key)) => part_settlement::defer(key, async move {
+            if let Err(e) = hand_over_resumable_part(&from, &to).await {
+                warn(&to, &e);
+            }
+            drop(keep);
+            Ok(())
+        }),
+        _ => {
+            if let Err(e) = hand_over_resumable_part_now(&from, &to) {
+                warn(&to, &e);
+            }
+            drop(keep);
+        }
+    }
+}
+
+fn hand_over_resumable_part_now(from: &Path, to: &Path) -> std::io::Result<bool> {
     let is_file = |path: &Path| -> std::io::Result<bool> {
         match std::fs::symlink_metadata(path) {
             Ok(meta) => Ok(meta.is_file()),
@@ -2897,20 +2985,46 @@ mod tests {
         let to = stage.join("f.bin");
         let v1 = version(100, Some("\"v1\""), None);
         leave_part(from.to_str().unwrap(), &v1, &[b'a'; 40]).await;
-        assert!(hand_over_resumable_part(&from, &to).unwrap());
+        assert!(hand_over_resumable_part(&from, &to).await.unwrap());
         assert_eq!(resumable_part_len(&to).await, 40);
         assert_eq!(resumable_part_len(&from).await, 0);
-        assert!(hand_over_resumable_part(&to, &from).unwrap());
+        assert!(hand_over_resumable_part(&to, &from).await.unwrap());
         assert_eq!(resumable_part_len(&from).await, 40);
 
         std::fs::write(stage.join("f.bin.aerotmp"), b"other").unwrap();
-        assert!(!hand_over_resumable_part(&from, &to).unwrap());
+        assert!(!hand_over_resumable_part(&from, &to).await.unwrap());
         assert_eq!(resumable_part_len(&from).await, 40);
 
         let bare = dir.path().join("g.bin");
         std::fs::write(dir.path().join("g.bin.aerotmp"), [b'b'; 8]).unwrap();
-        assert!(!hand_over_resumable_part(&bare, &stage.join("g.bin")).unwrap());
+        assert!(!hand_over_resumable_part(&bare, &stage.join("g.bin"))
+            .await
+            .unwrap());
         assert!(dir.path().join("g.bin.aerotmp").exists());
+    }
+
+    /// CodeRabbit CLI on #1666: a stage that closes right after its download
+    /// was abandoned finds the part still claimed while that attempt
+    /// settles. The part is handed back once it has settled, the next
+    /// measurement of the target waits for it, and the folder goes after.
+    #[tokio::test]
+    async fn a_part_still_settling_is_handed_back_once_it_settles() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let from = stage.join("f.bin");
+        let to = dir.path().join("f.bin");
+        let v1 = version(100, Some("\"v1\""), None);
+        leave_part(from.to_str().unwrap(), &v1, &[b'a'; 40]).await;
+        hand_over_resumable_part_on_close(from, to.clone(), RemoveOnDrop(stage.clone()));
+        assert_eq!(resumable_part_len(&to).await, 40);
+        assert!(!stage.exists());
     }
 
     /// The callers that measure a part before asking a provider to go on
