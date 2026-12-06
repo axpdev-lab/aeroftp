@@ -1396,7 +1396,7 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// Residual post-mux bytes left by `drain_leading_ndx_done_download`
     /// that belong to the following `SummaryFrame`. `receive_summary_phase`
     /// prepends them to its decode buffer.
-    summary_seed: Vec<u8>,
+    pub(super) summary_seed: Vec<u8>,
     /// Remote command family currently being driven. WrapperParity is the
     /// ONLY flavor used in production (`AerorsyncDeltaTransport::upload` /
     /// `::download` pin it via `RemoteCommandSpec::upload` / `download`,
