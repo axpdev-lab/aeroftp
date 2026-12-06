@@ -178,6 +178,7 @@ pub mod peer;
 pub mod peer_commands;
 pub mod peer_identity;
 pub mod portable;
+pub mod store_startup_task;
 pub mod windows_packaging;
 
 /// Every command that saves a remote folder the user wrote refuses a `..`
@@ -1042,6 +1043,7 @@ mod speech {
 }
 #[cfg(windows)]
 mod cloud_filter_badge;
+pub mod cloud_filter_policy;
 mod image_edit;
 pub mod server_health;
 pub mod settings;
@@ -3524,6 +3526,10 @@ struct PortableInfo {
     /// when they belong to the running exe: the About dialog opens them
     /// first. Never those of another exe.
     pending_notices: Option<String>,
+    /// How the app was installed (deb, msi, portable, msix, ...). The Settings
+    /// panel uses `msix` to drive the StartupTask commands instead of the
+    /// autostart plugin; the Debug panel shows it as the install source.
+    install_format: String,
 }
 
 #[tauri::command]
@@ -3557,6 +3563,7 @@ fn portable_info_blocking() -> PortableInfo {
         } else {
             None
         },
+        install_format: detect_install_format(),
     }
 }
 
@@ -7255,6 +7262,9 @@ struct SystemInfo {
     vault_exists: bool,
     known_hosts_exists: bool,
     dep_versions: std::collections::HashMap<String, String>,
+    /// Install source (deb, msi, portable, msix, ...); `msix` shows as
+    /// "Microsoft Store" in the Debug panel.
+    install_format: String,
 }
 
 #[tauri::command]
@@ -7348,6 +7358,7 @@ fn get_system_info_blocking() -> SystemInfo {
         vault_exists,
         known_hosts_exists,
         dep_versions,
+        install_format: detect_install_format(),
     }
 }
 
@@ -17325,7 +17336,21 @@ static SPLASH_CREATED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::O
 /// Detected by the `--autostart` arg passed by tauri-plugin-autostart.
 #[tauri::command]
 fn is_autostart_launch() -> bool {
-    std::env::args().any(|a| a == "--autostart")
+    if std::env::args().any(|a| a == "--autostart") {
+        return true;
+    }
+    // Packaged (MSIX) builds: the manifest StartupTask maps to
+    // ActivationKind::StartupTask, read once via AppInstance::GetActivatedEventArgs
+    // at the top of run() (deterministic on 1809+, NAS 3765/3767; no boot-uptime
+    // heuristic). The classic --autostart arg above covers unpackaged builds.
+    #[cfg(windows)]
+    {
+        store_startup_task::startup_task_activation_cached()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn should_show_splash(autostart_launch: bool) -> bool {
@@ -21985,10 +22010,20 @@ async fn save_cloud_config_cmd(
     config: CloudConfig,
     read_as: CloudConfig,
 ) -> Result<CloudConfig, String> {
+    let old_local_folder = read_as.local_folder.clone();
     let saved =
         tokio::task::spawn_blocking(move || save_cloud_config_cmd_blocking(config, read_as))
             .await
             .unwrap_or_else(|err| Err(format!("save_cloud_config_cmd task failed: {err}")))?;
+    // A root change while enabled moves the Cloud Filter sync root (tracker
+    // #237): the old root is deregistered only if verified as ours; the new
+    // one is registered by the next start_background_sync.
+    if saved.enabled && saved.local_folder != old_local_folder {
+        #[cfg(windows)]
+        let _ = cloud_filter_badge::unregister_if_owned(&old_local_folder);
+        #[cfg(not(windows))]
+        let _ = &old_local_folder;
+    }
     tray_badge::set_tray_cloud_actions_enabled(&app, saved.enabled);
     Ok(saved)
 }
@@ -22894,8 +22929,31 @@ async fn resume_aerocloud(
 /// defaults. Re-enabling requires going through the setup wizard again.
 #[tauri::command]
 async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    let previous = cloud_config::load_cloud_config();
     if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
         let _ = stop_background_sync(app.clone()).await;
+    }
+
+    // Deregister the Cloud Filter roots this install registered (tracker
+    // #237): a root outlives its process, and Disable must not leave an
+    // orphan behind. Only roots verified as ours are removed.
+    #[cfg(windows)]
+    {
+        let _ = sync_badge::stop_badge_server().await;
+        let extra = vec![previous.local_folder.clone()];
+        let heal = cloud_filter_badge::heal_orphan_roots(&extra, &[], &[]);
+        // On heal error the sidecar may not have been written: resetting the
+        // config now could lose the last persisted reference to a root whose
+        // deregistration failed, making a retry impossible. Refuse to disable.
+        if !cloud_filter_policy::disable_may_reset_after_heal(&heal) {
+            let e = heal.unwrap_err();
+            warn!("Cloud Filter heal on Disable failed: {}", e);
+            return Err(format!(
+                "Cloud Filter cleanup failed, AeroCloud not disabled: {}",
+                e
+            ));
+        }
     }
 
     // Explicit reset to defaults: may overwrite even an unreadable file.
@@ -29363,6 +29421,15 @@ fn initial_menu_accelerator(id: &str) -> Option<&'static str> {
 }
 
 pub fn run() {
+    // WinRT activation arguments are returned only on the FIRST call of the
+    // process, so record the StartupTask activation kind before anything else
+    // (single-instance plugin, window builder, any other WinRT activation code).
+    #[cfg(windows)]
+    if crate::windows_packaging::is_packaged() {
+        // is_packaged is a cached GetCurrentPackageFullName size query (no
+        // WinRT): classic MSI/NSIS/portable launches never touch AppInstance.
+        store_startup_task::record_activation_kind_early();
+    }
     // The WKWebView page-load self-test (U11): a build made with this
     // feature (CI, on demand) runs it on the main thread and exits. Never in
     // a release build.
@@ -29548,6 +29615,11 @@ pub fn run() {
                 // INFO (`write_command; command=Auth(...)`, raw Hello bytes),
                 // a dozen lines on every start; its warnings and errors stay.
                 .filter(|metadata| gui_log_admits(metadata.target(), metadata.level()))
+                // The plugin defaults (40 KB, KeepOne) delete the whole file
+                // at every rotation: see GUI_LOG_MAX_FILE_SIZE and
+                // gui_log_rotation (archives are pruned by our own pruner).
+                .max_file_size(GUI_LOG_MAX_FILE_SIZE)
+                .rotation_strategy(gui_log_rotation())
                 // Stdout, the log file and the Webview fan-out (the `log://log`
                 // event consumed by the in-app DebugPanel).
                 .targets(
@@ -29602,6 +29674,10 @@ pub fn run() {
             // silently keep the existing one.
             let _ = tracing::subscriber::set_global_default(TracingToLogBridge);
 
+            // The plugin keeps every rotated GUI log (KeepAll): prune them
+            // ourselves, strictly by name, now and then hourly.
+            spawn_gui_log_pruner(gui_log_dir(app.handle()));
+
             // Replay the compositing decision taken before this logger existed
             // (see `linux_egl::log_decision`): which path WebKit took is the
             // first thing a blank-window report needs to answer.
@@ -29614,6 +29690,12 @@ pub fn run() {
             // (e.g. the MEGAcmd warmup notice in the provider layer) can emit
             // frontend events without threading a handle through every call.
             crate::app_events::register_app_handle(app.handle().clone());
+
+            // Heal Cloud Filter sync roots owned by AeroFTP (tracker #237): in
+            // the Store package no root is registered, but a root left behind by
+            // an unpackaged 4.2.x install must be removed. Foreign roots are
+            // never touched. Off the startup critical path.
+            tauri::async_runtime::spawn(sync_badge::heal_cloud_roots_on_startup());
 
             // Remove staging leftovers of a crash or a killed transfer from
             // the on-disk scratch folder: since #1199 the crypt and compress
@@ -30729,6 +30811,10 @@ pub fn run() {
             parse_launch_url,
             file_associations::file_associations_set_default,
             file_associations::file_associations_open_settings,
+            // Microsoft Store (MSIX) autostart via the manifest StartupTask
+            store_startup_task::store_startup_task_state,
+            store_startup_task::store_startup_task_enable,
+            store_startup_task::store_startup_task_disable,
             ftp_read_file_base64,
             read_local_file,
             read_local_file_base64,
@@ -31593,6 +31679,105 @@ fn gui_log_file_target() -> Option<tauri_plugin_log::TargetKind> {
     }
 }
 
+/// Size at which the GUI log file rotates. The plugin default is 40 KB with
+/// `RotationStrategy::KeepOne`, which deletes the file at every rotation: at
+/// the Trace level our crates log at, one start (heal, register, first sync)
+/// passed 40 KB, so the log restarted mid-session and the diagnostic bundle,
+/// the MCP debug snapshot and bug reports lost the lines that mattered.
+const GUI_LOG_MAX_FILE_SIZE: u128 = 5 * 1024 * 1024;
+
+/// Rotated GUI log archives kept beside the active `AeroFTP.log`.
+const GUI_LOG_ARCHIVES_KEPT: usize = 3;
+
+/// How often the archive pruner runs after its first pass at start: a long
+/// session can rotate more than once.
+const GUI_LOG_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Rotation for the GUI log: the plugin renames a full file to
+/// `AeroFTP_<date>.log` and never deletes anything. Pruning is ours
+/// ([`prune_gui_log_archives`]): the plugin's `KeepSome` deletes every
+/// `AeroFTP_*.log` in the folder without checking that the rest of the name is
+/// a timestamp, and never prunes the `.log.bak` copy it makes when two
+/// rotations land in the same second.
+fn gui_log_rotation() -> tauri_plugin_log::RotationStrategy {
+    tauri_plugin_log::RotationStrategy::KeepAll
+}
+
+/// The folder the GUI log file target writes to, resolved the way the plugin
+/// resolves [`gui_log_file_target`] (`LogDir` is the app log dir).
+fn gui_log_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    match gui_log_file_target()? {
+        tauri_plugin_log::TargetKind::Folder { path, .. } => Some(path),
+        tauri_plugin_log::TargetKind::LogDir { .. } => app.path().app_log_dir().ok(),
+        _ => None,
+    }
+}
+
+/// The timestamp of a GUI log archive the plugin wrote, and whether the name
+/// is its `.bak` copy: exactly `AeroFTP_YYYY-MM-DD_HH-MM-SS.log` or
+/// `AeroFTP_YYYY-MM-DD_HH-MM-SS.log.bak`. Any other name is not an archive.
+fn gui_log_archive_stamp(name: &str) -> Option<(&str, bool)> {
+    let stem = portable::APP_LOG_FILE.strip_suffix(".log")?;
+    let rest = name.strip_prefix(stem)?.strip_prefix('_')?;
+    let (stamp, bak) = match rest.strip_suffix(".log.bak") {
+        Some(stamp) => (stamp, true),
+        None => (rest.strip_suffix(".log")?, false),
+    };
+    let timestamp_shaped = stamp.len() == 19
+        && stamp.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 | 13 | 16 => b == b'-',
+            10 => b == b'_',
+            _ => b.is_ascii_digit(),
+        });
+    timestamp_shaped.then_some((stamp, bak))
+}
+
+/// Delete the GUI log archives beyond the newest `keep`. Only names accepted
+/// by [`gui_log_archive_stamp`] are candidates: the active `AeroFTP.log` and
+/// any other file in the folder are never touched. Returns the number of
+/// files removed.
+fn prune_gui_log_archives(dir: &std::path::Path, keep: usize) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut archives: Vec<(String, bool, std::path::PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (stamp, bak) = gui_log_archive_stamp(&name)?;
+            Some((stamp.to_string(), bak, entry.path()))
+        })
+        .collect();
+    // Newest first; within one second the `.bak` copy is the older file.
+    archives.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    archives
+        .iter()
+        .skip(keep)
+        .filter(|(_, _, path)| std::fs::remove_file(path).is_ok())
+        .count()
+}
+
+/// Prune the GUI log archives now and then every [`GUI_LOG_PRUNE_INTERVAL`],
+/// on a thread of its own (file system calls only).
+fn spawn_gui_log_pruner(dir: Option<std::path::PathBuf>) {
+    let Some(dir) = dir else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("gui-log-pruner".into())
+        .spawn(move || loop {
+            let removed = prune_gui_log_archives(&dir, GUI_LOG_ARCHIVES_KEPT);
+            if removed > 0 {
+                log::debug!("GUI log: {} old archive(s) pruned", removed);
+            }
+            std::thread::sleep(GUI_LOG_PRUNE_INTERVAL);
+        });
+    if let Err(e) = spawned {
+        log::warn!("GUI log pruner not started: {}", e);
+    }
+}
+
 /// Dependency targets the GUI log keeps only from WARN up: what they write at
 /// INFO is protocol chatter. `tracing::span` is where `tracing`'s log support
 /// writes span creation for crates such as zbus.
@@ -31613,10 +31798,100 @@ fn gui_log_admits(target: &str, level: log::Level) -> bool {
 #[cfg(test)]
 mod gui_log_filter_tests {
     use super::{
-        decide_extract_webview_lookup, gui_log_admits, should_exit_on_extract_exhaustion,
-        ExtractWebviewLookup,
+        decide_extract_webview_lookup, gui_log_admits, gui_log_archive_stamp, gui_log_rotation,
+        prune_gui_log_archives, should_exit_on_extract_exhaustion, ExtractWebviewLookup,
+        GUI_LOG_ARCHIVES_KEPT, GUI_LOG_MAX_FILE_SIZE,
     };
     use log::Level;
+
+    /// The GUI log rotates at 5 MiB and the plugin only archives (KeepAll):
+    /// never the plugin defaults (40 KB, KeepOne deletes the file).
+    #[test]
+    fn gui_log_rotates_at_five_mib_by_archiving() {
+        assert_eq!(GUI_LOG_MAX_FILE_SIZE, 5 * 1024 * 1024);
+        assert_eq!(GUI_LOG_ARCHIVES_KEPT, 3);
+        assert!(
+            matches!(
+                gui_log_rotation(),
+                tauri_plugin_log::RotationStrategy::KeepAll
+            ),
+            "{:?}",
+            gui_log_rotation()
+        );
+    }
+
+    /// Only the exact archive names the plugin writes are archives.
+    #[test]
+    fn gui_log_archive_names_are_strict() {
+        assert_eq!(
+            gui_log_archive_stamp("AeroFTP_2026-12-05_10-04-59.log"),
+            Some(("2026-12-05_10-04-59", false))
+        );
+        assert_eq!(
+            gui_log_archive_stamp("AeroFTP_2026-12-05_10-04-59.log.bak"),
+            Some(("2026-12-05_10-04-59", true))
+        );
+        for name in [
+            "AeroFTP.log",
+            "AeroFTP_000notes.log",
+            "AeroFTP_2026-12-05.log",
+            "AeroFTP_2026-12-05_10-04-5x.log",
+            "AeroFTP_2026-12-05 10-04-59.log",
+            "AeroFTP_2026-12-05_10-04-59.txt",
+            "AeroFTP_2026-12-05_10-04-59.log.bak.bak",
+            "aeroftp_2026-12-05_10-04-59.log",
+            "Other_2026-12-05_10-04-59.log",
+        ] {
+            assert_eq!(gui_log_archive_stamp(name), None, "{name}");
+        }
+    }
+
+    /// The pruner keeps the newest archives (a `.bak` copy counts as the older
+    /// of its second) and never touches the active log or a foreign file that
+    /// only looks like `AeroFTP_*.log`.
+    #[test]
+    fn gui_log_pruner_keeps_the_newest_archives_and_foreign_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [
+            "AeroFTP.log",
+            "AeroFTP_2026-12-01_09-00-00.log",
+            "AeroFTP_2026-12-02_09-00-00.log",
+            "AeroFTP_2026-12-03_09-00-00.log",
+            "AeroFTP_2026-12-04_09-00-00.log",
+            "AeroFTP_2026-12-05_09-00-00.log",
+            "AeroFTP_2026-12-05_09-00-00.log.bak",
+            "AeroFTP_000notes.log",
+            "notes.txt",
+        ];
+        for name in names {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        std::fs::create_dir(dir.path().join("AeroFTP_2026-11-30_09-00-00.log")).unwrap();
+
+        assert_eq!(prune_gui_log_archives(dir.path(), 3), 3);
+
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "AeroFTP.log",
+                "AeroFTP_000notes.log",
+                "AeroFTP_2026-11-30_09-00-00.log",
+                "AeroFTP_2026-12-04_09-00-00.log",
+                "AeroFTP_2026-12-05_09-00-00.log",
+                "AeroFTP_2026-12-05_09-00-00.log.bak",
+                "notes.txt",
+            ]
+        );
+        // Nothing beyond `keep`: a second pass removes nothing.
+        assert_eq!(prune_gui_log_archives(dir.path(), 3), 0);
+        // A missing folder is not an error.
+        assert_eq!(prune_gui_log_archives(&dir.path().join("missing"), 3), 0);
+    }
 
     #[test]
     fn extract_window_lookup_retries_while_pending_and_opens_on_recovery() {

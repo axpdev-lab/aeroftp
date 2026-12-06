@@ -1051,6 +1051,33 @@ fn task_name(id: &str) -> String {
     format!("AeroFTP-Mount-{}", safe)
 }
 
+/// The exe path written into the schtasks /TR action. In a packaged (MSIX)
+/// build the install folder under WindowsApps changes at every Store update
+/// and is read-only, so the task must point at the stable execution alias
+/// created by the manifest (%LOCALAPPDATA%\Microsoft\WindowsApps\aeroftp-cli.exe).
+/// Pure for tests; the Windows caller passes the live LOCALAPPDATA value.
+#[cfg(any(windows, test))]
+pub(crate) fn autostart_cli_display(
+    packaged: bool,
+    cli: &std::path::Path,
+    local_app_data: Option<&str>,
+) -> Result<String, String> {
+    if packaged {
+        let base = local_app_data.ok_or_else(|| {
+            "packaged build needs %LOCALAPPDATA% to resolve the aeroftp-cli execution alias"
+                .to_string()
+        })?;
+        // Build the Windows path as a string: Path::join would use the host
+        // separator, which is '/' on the Linux CI that runs these tests.
+        Ok(format!(
+            "{}\\Microsoft\\WindowsApps\\aeroftp-cli.exe",
+            base.trim_end_matches(['\\', '/'])
+        ))
+    } else {
+        Ok(cli.display().to_string())
+    }
+}
+
 #[cfg(windows)]
 fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Result<(), String> {
     // Defense-in-depth: `upsert_config` already rejects shell-metachars in
@@ -1061,13 +1088,14 @@ fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Resul
     let safe_profile = cfg.profile.replace('"', "");
     let safe_mountpoint = cfg.mountpoint.replace('"', "");
     let safe_remote_path = cfg.remote_path.replace('"', "");
+    let cli_display = autostart_cli_display(
+        crate::windows_packaging::is_packaged(),
+        cli,
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
+    )?;
     let mut tr = format!(
         "\"{}\" --profile \"{}\" mount \"{}\" _ \"{}\" --cache-ttl {}",
-        cli.display(),
-        safe_profile,
-        safe_mountpoint,
-        safe_remote_path,
-        cfg.cache_ttl,
+        cli_display, safe_profile, safe_mountpoint, safe_remote_path, cfg.cache_ttl,
     );
     if cfg.read_only {
         tr.push_str(" --read-only");
@@ -1112,6 +1140,25 @@ fn uninstall_autostart_platform(_id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_autostart_uses_the_windowsapps_alias() {
+        let cli = std::path::Path::new(
+            r"C:\Program Files\WindowsApps\AxpdevLab.AeroFTP_4.2.7.0_x64__abc\aeroftp-cli.exe",
+        );
+        // unpackaged: the located cli path is used as-is
+        assert_eq!(
+            autostart_cli_display(false, cli, None).unwrap(),
+            cli.display().to_string()
+        );
+        // packaged: the stable per-user alias, not the versioned WindowsApps path
+        assert_eq!(
+            autostart_cli_display(true, cli, Some(r"C:\Users\u\AppData\Local")).unwrap(),
+            r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\aeroftp-cli.exe"
+        );
+        // packaged without LOCALAPPDATA: explicit error, never a broken /TR
+        assert!(autostart_cli_display(true, cli, None).is_err());
+    }
 
     #[test]
     fn validate_mountpoint_rejects_empty() {

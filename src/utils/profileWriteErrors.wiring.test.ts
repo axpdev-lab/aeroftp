@@ -17,6 +17,7 @@ import { connectionProfileDefaults } from '../providers/connectionManifest';
 import { getProviderById } from '../providers';
 import { storedPresetForSave } from './protocolSwitch';
 import { canonicalOptionsForEdit } from './profileSecurity';
+import { isKnownStartupTaskState, isMsixInstall, startupTaskEnabled, startupTaskHintKey } from './storeAutostart';
 import type { ServerProfile } from '../types';
 
 // Run the production closures, with their captured IPC and React state cells
@@ -94,7 +95,7 @@ function settingsSaveFixture(launchOnStartup: boolean, autostartAtOpen: boolean 
     Object.assign(f.context, {
         saveState: 'idle', settings,
         settingsBase: { current: { ...settings } }, settingsDraft: { current: { ...settings } },
-        autostartAtOpen: { current: autostartAtOpen }, autostartEditRevision: { current: 0 }, autostartTouched: { current: touched }, portableMode,
+        autostartAtOpen: { current: autostartAtOpen }, autostartEditRevision: { current: 0 }, autostartOsWriteCount: { current: 0 }, autostartTouched: { current: touched }, portableMode,
         panelOpen: { current: true }, ConnectScope, bindSettingsScope: async (scope: ConnectScope) => scope,
         mergeAppSettingsDraft, normalizeGuiPresentation, updateAppSettings: vi.fn(async () => ({ ...settings })),
         clampAppFontSize: (v: unknown) => v, normalizeAppFontFamily: (v: unknown) => v, clampIntroHubIconSize: (v: unknown) => v,
@@ -103,6 +104,8 @@ function settingsSaveFixture(launchOnStartup: boolean, autostartAtOpen: boolean 
         oauthSettings: Object.fromEntries(['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'zohoworkdrive', 'yandexdisk'].map(p => [p, {}])),
         localStorage: { removeItem: vi.fn() }, enableAutostart: vi.fn(), disableAutostart: vi.fn(), isAutostartEnabled: vi.fn(),
         setSettings: vi.fn(), setHasChanges: vi.fn(), setSaveState: vi.fn(), onClose: vi.fn(), setTimeout: vi.fn(),
+        installFormat: null, setAutostartHintKey: vi.fn(), isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey,
+        storeStartupTaskState: vi.fn(async () => null), storeStartupTaskSet: vi.fn(async () => 'disabled'),
     });
     return f;
 }
@@ -202,6 +205,9 @@ describe('saved profile write rejection in production handlers', () => {
         Object.assign(f.context, {
             saveState: 'idle', settings: { fontSize: 14, fontFamily: 'system', introHubIconSize: 32 },
             settingsBase: { current: { fontSize: 12, fontFamily: 'system', introHubIconSize: 32 } },
+            settingsDraft: { current: { fontSize: 14, fontFamily: 'system', introHubIconSize: 32 } },
+            autostartAtOpen: { current: null }, autostartEditRevision: { current: 0 }, autostartOsWriteCount: { current: 0 }, autostartTouched: { current: false },
+            portableMode: null,
             panelOpen: { current: true }, ConnectScope, bindSettingsScope: async (scope: ConnectScope) => scope,
             mergeAppSettingsDraft, normalizeGuiPresentation, updateAppSettings: vi.fn(async mutate => mutate({ fontSize: 12 })),
             clampAppFontSize: (v: unknown) => v, normalizeAppFontFamily: (v: unknown) => v, clampIntroHubIconSize: (v: unknown) => v,
@@ -209,6 +215,8 @@ describe('saved profile write rejection in production handlers', () => {
             oauthSettings: Object.fromEntries(['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'zohoworkdrive', 'yandexdisk'].map(p => [p, {}])),
             localStorage: { removeItem: vi.fn() }, enableAutostart: vi.fn(), disableAutostart: vi.fn(),
             setSettings: vi.fn(), setHasChanges: vi.fn(), setSaveState: vi.fn(), onClose: vi.fn(), setTimeout: vi.fn(),
+            installFormat: null, setAutostartHintKey: vi.fn(), isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey,
+            storeStartupTaskState: vi.fn(async () => null), storeStartupTaskSet: vi.fn(async () => 'disabled'),
         });
         const fn = await execute(settingsSource, ['handleSave'], f.context);
         await fn.handleSave();
@@ -262,6 +270,67 @@ describe('saved profile write rejection in production handlers', () => {
         expect(f.context.disableAutostart).not.toHaveBeenCalled();
     });
 
+    it('MSIX Settings save reports a failed StartupTask write as an error and keeps the panel open', async () => {
+        const f = settingsSaveFixture(true, false, false);
+        f.context.installFormat = 'msix';
+        f.context.storeStartupTaskSet = vi.fn(async () => { throw new Error('winrt unavailable'); });
+        f.context.storeStartupTaskState = vi.fn(async () => null);
+        const fn = await execute(settingsSource, ['handleSave'], f.context);
+        await fn.handleSave();
+        expect(f.context.storeStartupTaskSet).toHaveBeenCalledWith(true);
+        // Existing error feedback path, not a "saved" state, no auto-close.
+        expect(f.events.some(e => e.type === 'aeroftp-toast' && e.detail?.type === 'error')).toBe(true);
+        expect(f.context.setSaveState).not.toHaveBeenCalledWith('saved');
+        expect(f.context.setSaveState).toHaveBeenLastCalledWith('idle');
+        expect(f.context.setTimeout).not.toHaveBeenCalled();
+        expect(f.context.onClose).not.toHaveBeenCalled();
+        // The other preferences were still persisted before the toggle.
+        expect(f.context.updateAppSettings).toHaveBeenCalled();
+        // An unreadable re-read must not become a "disabled" default.
+        expect(f.context.autostartAtOpen.current).toBeNull();
+    });
+
+    it('MSIX Settings save treats an OS refusal as a failed choice, not a successful toggle', async () => {
+        const f = settingsSaveFixture(true, false, false);
+        f.context.installFormat = 'msix';
+        f.context.storeStartupTaskSet = vi.fn(async () => 'disabledByUser');
+        const fn = await execute(settingsSource, ['handleSave'], f.context);
+        await fn.handleSave();
+        expect(f.events.some(e => e.type === 'aeroftp-toast' && e.detail?.type === 'error')).toBe(true);
+        expect(f.context.setSaveState).not.toHaveBeenCalledWith('saved');
+        expect(f.context.setTimeout).not.toHaveBeenCalled();
+        expect(f.context.onClose).not.toHaveBeenCalled();
+        // The checkbox shows the real OS state, not the requested one.
+        expect(f.context.setSettings).toHaveBeenCalledWith(expect.any(Function));
+    });
+
+    it('MSIX Settings save uses the generic Store description when a refusal has no specific hint', async () => {
+        // Disabling while a policy keeps the task on: enabledByPolicy, no hint key.
+        const f = settingsSaveFixture(false, true, false);
+        f.context.installFormat = 'msix';
+        f.context.storeStartupTaskSet = vi.fn(async () => 'enabledByPolicy');
+        const fn = await execute(settingsSource, ['handleSave'], f.context);
+        await fn.handleSave();
+        const toast = f.events.find(e => e.type === 'aeroftp-toast' && e.detail?.type === 'error');
+        expect(toast).toBeTruthy();
+        expect(toast!.detail.title).toBe('toast.saveFailed');
+        expect(toast!.detail.message).toBe('settings.autostartStoreDesc');
+        expect(f.context.setSaveState).not.toHaveBeenCalledWith('saved');
+        expect(f.context.setTimeout).not.toHaveBeenCalled();
+    });
+
+    it('MSIX Settings save treats an out-of-range StartupTask state as unavailable, not disabled', async () => {
+        const f = settingsSaveFixture(true, false, false);
+        f.context.installFormat = 'msix';
+        f.context.storeStartupTaskSet = vi.fn(async () => 'unknown');
+        f.context.storeStartupTaskState = vi.fn(async () => null);
+        const fn = await execute(settingsSource, ['handleSave'], f.context);
+        await fn.handleSave();
+        expect(f.events.some(e => e.type === 'aeroftp-toast' && e.detail?.type === 'error')).toBe(true);
+        expect(f.context.setSaveState).not.toHaveBeenCalledWith('saved');
+        expect(f.context.autostartAtOpen.current).toBeNull();
+    });
+
     it('saved-settings load keeps an OS autostart value that resolved first', async () => {
         const marker = settingsSource.indexOf('    // Load settings on open');
         const start = settingsSource.indexOf('    useEffect(() => {', marker);
@@ -294,24 +363,154 @@ describe('saved profile write rejection in production handlers', () => {
         await vi.waitFor(() => expect(setSettings).toHaveBeenCalledWith(expect.objectContaining({ launchOnStartup: false })));
     });
 
-    it('keystore import refresh keeps a checkbox edit made during its autostart read', async () => {
+    it('keystore import refresh keeps the saved baseline when an edit happened during its MSIX autostart read', async () => {
         const marker = settingsSource.indexOf('// The import may have toggled OS-level');
         const start = settingsSource.indexOf('if (portableMode === false) {', marker);
         const end = settingsSource.indexOf('                                                                            } catch (e) {', start);
-        let resolveEnabled!: (enabled: boolean) => void;
-        const isAutostartEnabled = vi.fn(() => new Promise<boolean>(resolve => { resolveEnabled = resolve; }));
+        let resolveState!: (info: { taskId: string; state: string; canEnable: boolean } | null) => void;
+        const storeStartupTaskState = vi.fn(() => new Promise(resolve => { resolveState = resolve; }));
         const autostartEditRevision = { current: 0 };
+        const autostartOsWriteCount = { current: 0 };
         const autostartAtOpen = { current: null };
         const setSettings = vi.fn();
+        const setAutostartHintKey = vi.fn();
         const pending = snippet(settingsSource.slice(start, end), {
-            portableMode: false, autostartEditRevision, autostartAtOpen, isAutostartEnabled, setSettings,
+            portableMode: false, autostartEditRevision, autostartOsWriteCount, autostartAtOpen, isAutostartEnabled: vi.fn(),
+            setSettings, installFormat: 'msix', setAutostartHintKey,
+            isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey, storeStartupTaskState,
         });
-        await vi.waitFor(() => expect(isAutostartEnabled).toHaveBeenCalledOnce());
+        await vi.waitFor(() => expect(storeStartupTaskState).toHaveBeenCalledOnce());
+        // A checkbox edit during the in-flight read: no OS write happened.
         autostartEditRevision.current++;
-        resolveEnabled(false);
+        resolveState({ taskId: 'AeroFTPStartup', state: 'enabled', canEnable: true });
         await pending;
-        expect(autostartAtOpen.current).toBe(false);
+        // Same OS-write count: the baseline tracks the OS even when the edit
+        // revision changed; hint and checkbox are skipped instead.
+        expect(autostartAtOpen.current).toBe(true);
         expect(setSettings).not.toHaveBeenCalled();
+        expect(setAutostartHintKey).not.toHaveBeenCalled();
+    });
+
+    it('keystore import refresh discards the whole MSIX result when an OS write completed during the read', async () => {
+        const marker = settingsSource.indexOf('// The import may have toggled OS-level');
+        const start = settingsSource.indexOf('if (portableMode === false) {', marker);
+        const end = settingsSource.indexOf('                                                                            } catch (e) {', start);
+        let resolveState!: (info: { taskId: string; state: string; canEnable: boolean } | null) => void;
+        const storeStartupTaskState = vi.fn(() => new Promise(resolve => { resolveState = resolve; }));
+        const autostartEditRevision = { current: 0 };
+        const autostartOsWriteCount = { current: 0 };
+        const autostartAtOpen = { current: true };
+        const setSettings = vi.fn();
+        const setAutostartHintKey = vi.fn();
+        const pending = snippet(settingsSource.slice(start, end), {
+            portableMode: false, autostartEditRevision, autostartOsWriteCount, autostartAtOpen, isAutostartEnabled: vi.fn(),
+            setSettings, installFormat: 'msix', setAutostartHintKey,
+            isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey, storeStartupTaskState,
+        });
+        await vi.waitFor(() => expect(storeStartupTaskState).toHaveBeenCalledOnce());
+        // A save completes the OS write while the import read is in flight.
+        autostartOsWriteCount.current++;
+        resolveState({ taskId: 'AeroFTPStartup', state: 'disabled', canEnable: true });
+        await pending;
+        // The whole stale result is discarded: baseline, hint and checkbox stay
+        // at the saved values, so a later Disable save still sends the command.
+        expect(autostartAtOpen.current).toBe(true);
+        expect(setSettings).not.toHaveBeenCalled();
+        expect(setAutostartHintKey).not.toHaveBeenCalled();
+    });
+
+    it('a Settings save after a discarded import read still sends the StartupTask disable command', async () => {
+        // The stale import read above was discarded, so the saved baseline
+        // (enabled) survived: a Disable edit is still a real change against it.
+        const f = settingsSaveFixture(false, true, false);
+        f.context.installFormat = 'msix';
+        f.context.storeStartupTaskSet = vi.fn(async () => 'disabled');
+        const fn = await execute(settingsSource, ['handleSave'], f.context);
+        await fn.handleSave();
+        expect(f.context.storeStartupTaskSet).toHaveBeenCalledWith(false);
+        expect(f.context.autostartOsWriteCount.current).toBe(1);
+    });
+
+    const readEffect = () => {
+        const anchor = settingsSource.indexOf('const read = msix');
+        const start = settingsSource.lastIndexOf('let disposed = false;', anchor);
+        const end = settingsSource.indexOf('return () => { disposed = true; };', start);
+        // Await the full read chain: the .then/.catch handlers are attached to
+        // `read` before this await, so awaiting it runs them before assertions.
+        return settingsSource.slice(start, end) + '\n        await read;';
+    };
+    const importRefreshEffect = () => {
+        const marker = settingsSource.indexOf('// The import may have toggled OS-level');
+        const start = settingsSource.indexOf('if (portableMode === false) {', marker);
+        const end = settingsSource.indexOf('                                                                            } catch (e) {', start);
+        return settingsSource.slice(start, end);
+    };
+    const readFixture = (storeStartupTaskState: ReturnType<typeof vi.fn>) => ({
+        autostartEditRevision: { current: 0 }, autostartAtOpen: { current: null },
+        setAutostartHintKey: vi.fn(), setSettings: vi.fn(), installFormat: 'msix',
+        isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey,
+        storeStartupTaskState, isAutostartEnabled: vi.fn(), logger: { debug: vi.fn() },
+    });
+
+    it('MSIX Settings shows the translated Unknown label when the StartupTask read fails', async () => {
+        const ctx = readFixture(vi.fn(async () => null));
+        await snippet(readEffect(), ctx);
+        // An unreadable state must not look like "disabled": the checkbox keeps
+        // its saved value and the already-translated Unknown label is shown.
+        expect(ctx.setAutostartHintKey).toHaveBeenCalledWith('settings.fileAssociationUnknown');
+        expect(ctx.autostartAtOpen.current).toBeNull();
+        expect(ctx.setSettings).not.toHaveBeenCalled();
+    });
+
+    it('MSIX Settings shows no Unknown label when an edit happened during the failed read', async () => {
+        let resolveState!: (info: null) => void;
+        const ctx = readFixture(vi.fn(() => new Promise<null>(resolve => { resolveState = resolve; })));
+        const pending = snippet(readEffect(), ctx);
+        await vi.waitFor(() => expect(ctx.storeStartupTaskState).toHaveBeenCalledOnce());
+        ctx.autostartEditRevision.current++;
+        resolveState(null);
+        await pending;
+        expect(ctx.setAutostartHintKey).not.toHaveBeenCalled();
+        expect(ctx.autostartAtOpen.current).toBeNull();
+        expect(ctx.setSettings).not.toHaveBeenCalled();
+    });
+
+    it('keystore import refresh sets the baseline to unknown when the MSIX read is unavailable, so a later save still sends the command', async () => {
+        let resolveState!: (info: null) => void;
+        const storeStartupTaskState = vi.fn(() => new Promise<null>(resolve => { resolveState = resolve; }));
+        const autostartEditRevision = { current: 0 };
+        const autostartOsWriteCount = { current: 0 };
+        const autostartAtOpen = { current: false };
+        const setSettings = vi.fn();
+        const setAutostartHintKey = vi.fn();
+        const pending = snippet(importRefreshEffect(), {
+            portableMode: false, autostartEditRevision, autostartOsWriteCount, autostartAtOpen, isAutostartEnabled: vi.fn(),
+            setSettings, installFormat: 'msix', setAutostartHintKey,
+            isMsixInstall, isKnownStartupTaskState, startupTaskEnabled, startupTaskHintKey, storeStartupTaskState,
+        });
+        await vi.waitFor(() => expect(storeStartupTaskState).toHaveBeenCalledOnce());
+        resolveState(null);
+        await pending;
+        // No newer OS write during the read and the read is unavailable: the
+        // baseline becomes unknown, the checkbox keeps its saved value.
+        expect(autostartAtOpen.current).toBeNull();
+        expect(setSettings).not.toHaveBeenCalled();
+        // A check-and-uncheck save (captured false) must still send the disable
+        // command instead of skipping it against the stale saved baseline.
+        const f = settingsSaveFixture(false, null, false);
+        f.context.installFormat = 'msix';
+        f.context.storeStartupTaskSet = vi.fn(async () => 'disabled');
+        const fn = await execute(settingsSource, ['handleSave'], f.context);
+        await fn.handleSave();
+        expect(f.context.storeStartupTaskSet).toHaveBeenCalledWith(false);
+    });
+
+    it('a successful MSIX read publishes the verified value and clears the Unknown label', async () => {
+        const ctx = readFixture(vi.fn(async () => ({ taskId: 'AeroFTPStartup', state: 'enabled', canEnable: true })));
+        await snippet(readEffect(), ctx);
+        expect(ctx.setAutostartHintKey).toHaveBeenCalledWith(null);
+        expect(ctx.autostartAtOpen.current).toBe(true);
+        expect(ctx.setSettings).toHaveBeenCalledWith(expect.any(Function));
     });
 
     it.each(['handleDuplicate', 'handleRenameSubmit', 'confirmDelete', 'handleDrop'] as const)('IntroHub %s never publishes unpersisted state', async name => {

@@ -31,7 +31,7 @@ interface FileAssociationItem {
 interface WindowsIntegration {
   ownedFormats: boolean;
   archiveFormats: boolean;
-  managedBy: 'nsis' | 'msi' | 'portable';
+  managedBy: 'nsis' | 'msi' | 'portable' | 'msix';
   canChange: boolean;
 }
 
@@ -308,7 +308,8 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
             {t('settings.fileAssociationRegisterArchives')}
           </label>
           <p className="text-xs text-gray-500 dark:text-gray-400">{t('settings.fileAssociationIntegrationDesc')}</p>
-          {!status.windowsIntegration.canChange && <p className="text-xs text-gray-500 dark:text-gray-400">{t('settings.fileAssociationIntegrationPortable')}</p>}
+          {!status.windowsIntegration.canChange && status.windowsIntegration.managedBy !== 'msix' && <p className="text-xs text-gray-500 dark:text-gray-400">{t('settings.fileAssociationIntegrationPortable')}</p>}
+          {status.windowsIntegration.managedBy === 'msix' && <p className="text-xs text-gray-500 dark:text-gray-400">{t('settings.fileAssociationIntegrationStore')}</p>}
           {status.windowsIntegration.managedBy === 'msi' && <p className="text-xs text-gray-500 dark:text-gray-400">{t('settings.fileAssociationIntegrationAdmin')}</p>}
         </fieldset>
       )}

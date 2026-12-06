@@ -16,15 +16,42 @@
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2"
-  IgnorableNamespaces="uap uap3 rescap desktop desktop2">
+  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
+  xmlns:virtualization="http://schemas.microsoft.com/appx/manifest/virtualization/windows10"
+  IgnorableNamespaces="uap uap3 rescap desktop desktop2 desktop6 virtualization">
   <Identity Name="AxpdevLab.AeroFTP" Publisher="CN=101E0981-0CA4-49D3-9879-EA38A732E602" Version="{{VERSION}}" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>AeroFTP</DisplayName>
     <PublisherDisplayName>Axpdev Lab</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
+    <!-- User data must outlive the package, as it does for the MSI/EXE
+         install: by default Windows redirects new AppData folders into the
+         package's private LocalCache, which Remove-AppxPackage and Settings >
+         Apps > Reset delete (profiles, vault, settings, AeroCloud config).
+         Windows 11 honors the per-folder exclusion below and ignores the
+         desktop6 switch; Windows 10 1903+ honors only the desktop6 switch,
+         which turns AppData write virtualization off for the whole package.
+         The excluded folders are every persistent root the app writes on an
+         installed Windows build (src-tauri/src/portable.rs): the data root
+         (vault, profiles, settings), the legacy-identifier data and local
+         data folders (speech model, WebView localStorage, logs) and the
+         current-identifier config folder (window state, installed MCP
+         servers). On Windows 11 the cache folder (scratch, update staging)
+         stays virtualized on purpose, as it is transient; on Windows 10 the
+         desktop6 switch unvirtualizes all of AppData, cache included. Both
+         declarations need the restricted capability unvirtualizedResources. -->
+    <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>
+    <virtualization:FileSystemWriteVirtualization>
+      <virtualization:ExcludedDirectories>
+        <virtualization:ExcludedDirectory>$(KnownFolder:RoamingAppData)\aeroftp</virtualization:ExcludedDirectory>
+        <virtualization:ExcludedDirectory>$(KnownFolder:RoamingAppData)\com.aeroftp.AeroFTP</virtualization:ExcludedDirectory>
+        <virtualization:ExcludedDirectory>$(KnownFolder:RoamingAppData)\app.aeroftp.AeroFTP</virtualization:ExcludedDirectory>
+        <virtualization:ExcludedDirectory>$(KnownFolder:LocalAppData)\com.aeroftp.AeroFTP</virtualization:ExcludedDirectory>
+      </virtualization:ExcludedDirectories>
+    </virtualization:FileSystemWriteVirtualization>
   </Properties>
   <Dependencies>
-    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.18362.0" MaxVersionTested="10.0.26100.0" />
   </Dependencies>
   <Resources>
     <Resource Language="en-us" />
@@ -50,7 +77,7 @@
       <Extensions>
 {{ASSOCIATIONS}}
         <!-- Documented desktop form. The schema has no Arguments attribute
-             before uap11 (Windows 11 22H2+); MinVersion is 17763, so the
+             before uap11 (Windows 11 22H2+); MinVersion is 18362, so the
              StartupTask launches AeroFTP.exe with no arguments and lane 1A
              owns the minimized-at-startup detection in Rust. TaskId must match
              the StartupTask::GetAsync("AeroFTPStartup") call in 1A. -->
@@ -94,6 +121,7 @@
   </Applications>
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="unvirtualizedResources" />
     <Capability Name="internetClient" />
     <Capability Name="internetClientServer" />
     <Capability Name="privateNetworkClientServer" />
