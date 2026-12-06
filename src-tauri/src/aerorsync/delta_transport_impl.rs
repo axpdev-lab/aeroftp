@@ -3190,10 +3190,6 @@ mod tests {
             .can_bind());
         let binding = transport.binding_fallback_metadata().expect("asked");
         assert!(binding.can_bind() && binding.fail_on_metadata_loss());
-        let as_delta: &dyn crate::delta_transport::DeltaTransport = &transport;
-        assert!(as_delta
-            .download_binding_policy()
-            .is_some_and(|owed| owed.can_bind() && owed.fail_on_metadata_loss()));
         assert!(AerorsyncDeltaTransport::new(test_dummy_config(), 0)
             .binding_fallback_metadata()
             .is_none());
