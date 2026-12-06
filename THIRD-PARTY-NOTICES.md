@@ -46193,7 +46193,7 @@ Authors for the following components as listed in package manifests or reviewed 
   - Copyright 2016 Pierre-Étienne Meunier (src/auth.rs)
 - `russh-cryptovec@0.66.0` - SPDX: `Apache-2.0` (authors: Pierre-Étienne Meunier <pe@pijul.org>, Eugeny <e@ajenti.org)
   - Copyright 2016 Pierre-Étienne Meunier (src/lib.rs)
-- `russh-util@0.66.0` - SPDX: `Apache-2.0` (authors: Pierre-Étienne Meunier <pe@pijul.org>, Eugeny Pankov <e@ajenti.org>)
+- `russh-util@0.66.0` - SPDX: `Apache-2.0` (authors: Pierre-Étienne Meunier <pe@pijul.org>)
   - No copyright notice is shipped in the package
 - `rustls-platform-verifier-android@0.2.0` - SPDX: `MIT OR Apache-2.0` (authors: The Rustls Project Developers)
   - No copyright notice is shipped in the package

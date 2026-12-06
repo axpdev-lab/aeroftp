@@ -235,16 +235,16 @@ export const PINNED_FALLBACK_ATTRIBUTIONS: Record<string, FallbackAttribution> =
     source: 'https://github.com/r-efi/r-efi/blob/master/AUTHORS (AUTHORS file COPYRIGHT section: Copyright (C) 2017-2023 Red Hat, Inc., 2019-2023 Microsoft Corporation, 2022-2023 David Rheinsberg)',
   },
   'russh-util@0.52.0': {
-    author: 'Pierre-Étienne Meunier <pe@pijul.org>, Eugeny Pankov <e@ajenti.org>',
-    source: 'https://github.com/warp-tech/russh/blob/main/Cargo.toml (Cargo.toml authors in parent russh crate; no copyright notice in repo)',
+    author: 'Pierre-Étienne Meunier <pe@pijul.org>',
+    source: 'https://github.com/warp-tech/russh/blob/v0.52.0/russh/Cargo.toml (russh-util 0.52.0 has no authors field; the russh manifest on tag v0.52.0 lists this one author; no copyright notice in the repo)',
   },
   'ml-dsa@0.1.2': {
     author: 'RustCrypto Developers',
     source: 'https://github.com/RustCrypto/signatures/tree/master/ml-dsa (README titles the crate RustCrypto ML-DSA; the published manifest has no authors field and no copyright notice)',
   },
   'russh-util@0.66.0': {
-    author: 'Pierre-Étienne Meunier <pe@pijul.org>, Eugeny Pankov <e@ajenti.org>',
-    source: 'https://github.com/warp-tech/russh/blob/main/Cargo.toml (Cargo.toml authors in parent russh crate; no copyright notice in repo)',
+    author: 'Pierre-Étienne Meunier <pe@pijul.org>',
+    source: 'https://github.com/warp-tech/russh/blob/v0.66.1/russh/Cargo.toml (russh-util 0.66.0 has no authors field; the russh manifest on tag v0.66.1 lists this one author; no copyright notice in the repo)',
   },
   'rustls-platform-verifier-android@0.1.1': {
     author: 'The Rustls Project Developers',
