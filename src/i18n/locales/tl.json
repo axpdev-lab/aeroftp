@@ -400,6 +400,16 @@
                 "copyKept": "Walang katumbas ang panimulang folder na {path} sa {mode} mode at pinanatili ito nang walang pagbabago."
             }
         },
+        "connectUrl": {
+            "title": "Kumonekta sa URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Binubuksan ng mga sign-in scheme ang tumutugmang na-save na profile",
+            "password": "Password (opsyonal, ise-save sa vault)",
+            "inlinePasswordWarning": "Ang URL na ito ay may password sa payak na teksto. Gamitin ang field na Password o isang naka-save na profile para hindi mapunta ang lihim sa URL.",
+            "saveToServers": "I-save sa Aking mga Server",
+            "profileName": "Pangalan ng profile",
+            "saveSignInHint": "Binubuksan ng mga sign-in scheme ang isang umiiral na na-save na profile"
+        },
         "browser": {
             "remote": "Remote",
             "local": "Lokal",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "I-import ang {name}",
             "exportAccountUnbound": "Ang listahan ng profile ay hindi nakatali sa isang account; walang na-export.",
             "exportAccountChanged": "Nagbago ang aktibong account; walang na-export.",
-            "exportAccountChangedDuringSave": "Nagbago ang aktibong account habang bukas ang dialog ng pag-save; walang na-export."
+            "exportAccountChangedDuringSave": "Nagbago ang aktibong account habang bukas ang dialog ng pag-save; walang na-export.",
+            "autostartStoreDesc": "Sa Microsoft Store build, ang startup ay pinamamahalaan ng package (StartupTask).",
+            "autostartStoreDisabledByUser": "Naka-off ang startup para sa AeroFTP sa Windows. I-on ito sa Tagapamahala ng Gawain > Mga startup app, pagkatapos buksang muli ang Mga Setting.",
+            "autostartStoreDisabledByPolicy": "Naharang ang startup ng patakaran sa device (group policy). Makipag-ugnayan sa iyong administrator.",
+            "fileAssociationIntegrationStore": "Ang mga uri ng file ay nirerehistro ng Microsoft Store package; baguhin ang mga default sa Mga Setting > Mga app > Mga default na app."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "Umiiral (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Package",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Browser"
+                "browser": "Browser",
+                "installFormat": "Pag-install",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Lahat ng Antas",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Kumonekta sa URL...",
             "file": "File",
             "edit": "I-edit",
             "view": "View",

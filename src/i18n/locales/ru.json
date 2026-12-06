@@ -400,6 +400,16 @@
                 "copyKept": "Начальная папка {path} не имеет соответствия в режиме {mode} и сохранена без изменений."
             }
         },
+        "connectUrl": {
+            "title": "Подключение к URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Схемы входа открывают соответствующий сохранённый профиль",
+            "password": "Пароль (необязательно, хранится в хранилище)",
+            "inlinePasswordWarning": "В URL пароль указан открыто. Используйте поле пароля или сохранённый профиль, чтобы секрет не попадал в URL.",
+            "saveToServers": "Сохранить в Мои серверы",
+            "profileName": "Имя профиля",
+            "saveSignInHint": "Схемы входа открывают существующий сохранённый профиль"
+        },
         "browser": {
             "remote": "Удалённый",
             "local": "Локальный",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "Импортировать {name}",
             "exportAccountUnbound": "Список профилей не связан с аккаунтом; ничего не было экспортировано.",
             "exportAccountChanged": "Активный аккаунт изменился; ничего не было экспортировано.",
-            "exportAccountChangedDuringSave": "Активный аккаунт изменился с момента открытия диалога сохранения; ничего не было экспортировано."
+            "exportAccountChangedDuringSave": "Активный аккаунт изменился с момента открытия диалога сохранения; ничего не было экспортировано.",
+            "autostartStoreDesc": "В версии из Microsoft Store автозапуск управляется пакетом (StartupTask).",
+            "autostartStoreDisabledByUser": "Автозапуск AeroFTP в Windows отключён. Включите его в Диспетчер задач > Автозагрузка, затем снова откройте Настройки.",
+            "autostartStoreDisabledByPolicy": "Автозапуск заблокирован политикой устройства (групповой политикой). Обратитесь к администратору.",
+            "fileAssociationIntegrationStore": "Типы файлов регистрируются пакетом Microsoft Store; измените значения по умолчанию в Настройки > Приложения > Приложения по умолчанию."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "Существует (~/.ssh/known_hosts)",
                 "snapPackage": "Пакет Snap",
                 "tauriRuntime": "Среда Tauri",
-                "browser": "Браузер"
+                "browser": "Браузер",
+                "installFormat": "Установка",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Все уровни",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Подключиться к URL...",
             "file": "Файл",
             "edit": "Правка",
             "view": "Вид",

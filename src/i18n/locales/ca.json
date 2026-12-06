@@ -400,6 +400,16 @@
                 "copyKept": "La carpeta inicial {path} no té cap equivalent en el mode {mode} i s'ha mantingut tal com era."
             }
         },
+        "connectUrl": {
+            "title": "Connecta't a una URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Els esquemes d'inici de sessió obren el perfil desat corresponent",
+            "password": "Contrasenya (opcional, es guarda a la caixa)",
+            "inlinePasswordWarning": "Aquesta URL porta una contrasenya en línia. Fes servir el camp Contrasenya o un perfil desat per mantenir el secret fora de l'URL.",
+            "saveToServers": "Desa a Els meus servidors",
+            "profileName": "Nom del perfil",
+            "saveSignInHint": "Els esquemes d'inici de sessió obren un perfil desat existent"
+        },
         "browser": {
             "remote": "Remot",
             "local": "Local",
@@ -1443,7 +1453,11 @@
             "templateSelectProfile": "Importa {name}",
             "exportAccountUnbound": "La llista de perfils no està vinculada a cap compte; no s'ha exportat res.",
             "exportAccountChanged": "El compte actiu ha canviat; no s'ha exportat res.",
-            "exportAccountChangedDuringSave": "El compte actiu ha canviat mentre el diàleg de desament estava obert; no s'ha exportat res."
+            "exportAccountChangedDuringSave": "El compte actiu ha canviat mentre el diàleg de desament estava obert; no s'ha exportat res.",
+            "autostartStoreDesc": "A la versió de Microsoft Store, l'inici automàtic el gestiona el paquet (StartupTask).",
+            "autostartStoreDisabledByUser": "L'inici automàtic està desactivat per a AeroFTP a Windows. Activeu-lo a Gestor de tasques > Aplicacions d'inici i després torneu a obrir Configuració.",
+            "autostartStoreDisabledByPolicy": "L'inici automàtic està bloquejat per una política del dispositiu (política de grup). Contacteu amb l'administrador.",
+            "fileAssociationIntegrationStore": "Els tipus de fitxers estan registrats pel paquet de Microsoft Store; canvieu els predeterminats a Configuració > Aplicacions > Aplicacions predeterminades."
         },
         "devtools": {
             "title": "AeroTools",
@@ -4549,7 +4563,9 @@
                 "knownHostsExists": "Existeix (~/.ssh/known_hosts)",
                 "snapPackage": "Paquet Snap",
                 "tauriRuntime": "Entorn d'execució Tauri",
-                "browser": "Navegador"
+                "browser": "Navegador",
+                "installFormat": "Instal·lació",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Tots els nivells",
@@ -4615,6 +4631,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Connecta't a una URL...",
             "file": "Fitxer",
             "edit": "Editar",
             "view": "Visualització",
