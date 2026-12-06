@@ -2988,6 +2988,7 @@
         "lockScreen": {
             "enterPassword": "Enter your master password",
             "invalidPassword": "Invalid password. Please try again.",
+            "throttled": "Too many wrong passwords. Try again in {seconds}s.",
             "locked": "App Locked",
             "patternBubbles": "Bubbles",
             "patternCircuit": "Circuit",

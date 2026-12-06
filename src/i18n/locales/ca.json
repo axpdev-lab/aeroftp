@@ -4229,7 +4229,8 @@
             "invalid2FACode": "Codi 2FA no vàlid. Torni-ho a provar.",
             "lockFailed": "El bloqueig ha fallat. Pot ser que el compte o la caixa forta ja estiguin bloquejats. Comprovi’n l’estat abans de tornar-ho a provar.",
             "lockNotConfigured": "No hi ha cap compte desbloquejat ni cap caixa forta amb contrasenya mestra disponible per bloquejar.",
-            "lockContextChanged": "El compte o la configuració de bloqueig han canviat durant la sol·licitud. Comprovi l’estat actual abans de tornar-ho a provar."
+            "lockContextChanged": "El compte o la configuració de bloqueig han canviat durant la sol·licitud. Comprovi l’estat actual abans de tornar-ho a provar.",
+            "throttled": "Massa contrasenyes incorrectes. Torni-ho a provar d'aquí a {seconds} s."
         },
         "folderOverwrite": {
             "title": "La carpeta ja existeix",

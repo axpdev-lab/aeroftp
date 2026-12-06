@@ -4229,7 +4229,8 @@
             "invalid2FACode": "Neteisingas 2FA kodas. Bandykite dar kartą.",
             "lockFailed": "Užrakinti nepavyko. Jūsų paskyra arba saugykla jau gali būti užrakinta. Prieš bandydami dar kartą patikrinkite jų būseną.",
             "lockNotConfigured": "Nėra atrakintos paskyros ar saugyklos su pagrindiniu slaptažodžiu, kurią būtų galima užrakinti.",
-            "lockContextChanged": "Užklausos metu pasikeitė paskyra arba užrakinimo nustatymai. Prieš bandydami dar kartą patikrinkite dabartinę būseną."
+            "lockContextChanged": "Užklausos metu pasikeitė paskyra arba užrakinimo nustatymai. Prieš bandydami dar kartą patikrinkite dabartinę būseną.",
+            "throttled": "Per daug neteisingų slaptažodžių. Bandykite dar kartą po {seconds} s."
         },
         "folderOverwrite": {
             "title": "Aplankas jau egzistuoja",

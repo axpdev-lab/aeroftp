@@ -4229,7 +4229,8 @@
             "invalid2FACode": "Nevažeći 2FA kod. Pokušajte ponovo.",
             "lockFailed": "Zaključavanje nije uspjelo. Vaš račun ili trezor možda su već zaključani. Provjerite njihovo stanje prije ponovnog pokušaja.",
             "lockNotConfigured": "Nema otključanog računa ni trezora s glavnom lozinkom koji je moguće zaključati.",
-            "lockContextChanged": "Račun ili postavke zaključavanja promijenili su se tijekom zahtjeva. Provjerite trenutačno stanje prije ponovnog pokušaja."
+            "lockContextChanged": "Račun ili postavke zaključavanja promijenili su se tijekom zahtjeva. Provjerite trenutačno stanje prije ponovnog pokušaja.",
+            "throttled": "Previše pogrešnih lozinki. Pokušajte ponovno za {seconds} s."
         },
         "folderOverwrite": {
             "title": "Mapa već postoji",

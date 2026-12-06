@@ -4229,7 +4229,8 @@
             "invalid2FACode": "Código 2FA inválido. Tente novamente.",
             "lockFailed": "O bloqueio falhou. A sua conta ou cofre podem já estar bloqueados. Verifique o estado antes de tentar novamente.",
             "lockNotConfigured": "Não existe nenhuma conta desbloqueada ou cofre com senha mestra disponível para bloquear.",
-            "lockContextChanged": "A conta ou as configurações de bloqueio mudaram durante o pedido. Verifique o estado atual antes de tentar novamente."
+            "lockContextChanged": "A conta ou as configurações de bloqueio mudaram durante o pedido. Verifique o estado atual antes de tentar novamente.",
+            "throttled": "Muitas senhas incorretas. Tente novamente em {seconds} s."
         },
         "folderOverwrite": {
             "title": "A Pasta Já Existe",

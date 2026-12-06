@@ -4229,7 +4229,8 @@
             "invalid2FACode": "Nederīgs 2FA kods. Lūdzu, mēģiniet vēlreiz.",
             "lockFailed": "Bloķēšana neizdevās. Jūsu konts vai glabātuve, iespējams, jau ir bloķēta. Pirms mēģināt vēlreiz, pārbaudiet to stāvokli.",
             "lockNotConfigured": "Nav pieejams atbloķēts konts vai glabātuve ar galveno paroli, ko bloķēt.",
-            "lockContextChanged": "Pieprasījuma laikā mainījās konts vai bloķēšanas iestatījumi. Pirms mēģināt vēlreiz, pārbaudiet pašreizējo stāvokli."
+            "lockContextChanged": "Pieprasījuma laikā mainījās konts vai bloķēšanas iestatījumi. Pirms mēģināt vēlreiz, pārbaudiet pašreizējo stāvokli.",
+            "throttled": "Pārāk daudz nepareizu paroļu. Mēģiniet vēlreiz pēc {seconds} s."
         },
         "folderOverwrite": {
             "title": "Mape jau pastāv",
