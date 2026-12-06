@@ -5495,8 +5495,34 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
     // and ACL (`fallback_metadata`), applied once the classic file exists.
     let mut delta_fallback_reason: Option<String> = None;
     let mut delta_owed_metadata = None;
+    // The native session runs on its own exec channel, which resolves a
+    // relative name against the login folder, while this SFTP session
+    // resolves it against its working directory: the two could read two
+    // different files, and the fallback bind would publish the wrong one.
+    // Both get the absolute path the SFTP server resolves; when it cannot
+    // be resolved, the download stays classic.
+    let mut delta_allowed = use_delta.unwrap_or(true);
+    let remote_path = if crate::delta_sync_rsync::gui_delta_enabled()
+        && delta_allowed
+        && !remote_path.starts_with('/')
+        && provider.provider_type() == crate::providers::ProviderType::Sftp
     {
-        if crate::delta_sync_rsync::gui_delta_enabled() && use_delta.unwrap_or(true) {
+        match provider.absolute_remote_path(&remote_path).await {
+            Ok(absolute) => absolute,
+            Err(error) => {
+                warn!(
+                    "{}: native delta skipped, the relative remote path could not be resolved: {}",
+                    filename, error
+                );
+                delta_allowed = false;
+                remote_path
+            }
+        }
+    } else {
+        remote_path
+    };
+    {
+        if crate::delta_sync_rsync::gui_delta_enabled() && delta_allowed {
             let local_path_buf = std::path::PathBuf::from(&local_path);
             // FINDING-4 Part B: the delta (native rsync) transport runs on its
             // OWN separate SSH connection and never reached the classic cancel
