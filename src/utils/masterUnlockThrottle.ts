@@ -14,6 +14,14 @@ export const parseMasterThrottle = (err: unknown): number | null => {
     return Number.isFinite(seconds) && seconds > 0 ? seconds : null;
 };
 
+/**
+ * Monotonic milliseconds for the throttle countdown. The backend measures the
+ * wait with a monotonic `Instant`, so the countdown must not follow the wall
+ * clock: a clock set backward during a wait would keep Unlock disabled long
+ * after the backend allows the next check.
+ */
+export const throttleNowMs = (): number => performance.now();
+
 /** Whole seconds left until `untilMs`, never below zero. */
 export const throttleSecondsLeft = (untilMs: number, nowMs: number): number =>
     Math.max(0, Math.ceil((untilMs - nowMs) / 1000));

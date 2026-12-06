@@ -9,7 +9,7 @@ import { Shield, Lock, Eye, EyeOff, ShieldCheck, AlertCircle, KeyRound } from 'l
 import { useTranslation } from '../i18n';
 import { WindowControls } from './WindowControls';
 import { MODAL_Z } from '../utils/modalLayers';
-import { parseMasterThrottle, throttleSecondsLeft } from '../utils/masterUnlockThrottle';
+import { parseMasterThrottle, throttleNowMs, throttleSecondsLeft } from '../utils/masterUnlockThrottle';
 
 // ============ Lock Screen Background Patterns ============
 // Each pattern is a lightweight inline SVG data URI.
@@ -106,9 +106,10 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
     // 2FA state
     const [needs2FA, setNeeds2FA] = useState(totpOnly);
     const [totpCode, setTotpCode] = useState('');
-    // Wrong-password throttle of the vault: when the next check is allowed.
+    // Wrong-password throttle of the vault: when the next check is allowed, on
+    // the monotonic throttle clock (never the wall clock).
     const [throttledUntilMs, setThrottledUntilMs] = useState<number | null>(null);
-    const [nowMs, setNowMs] = useState(() => Date.now());
+    const [nowMs, setNowMs] = useState(() => throttleNowMs());
 
     useEffect(() => { getVersion().then(setAppVersion).catch(() => {}); }, []);
     const stepTimer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -149,7 +150,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
     useEffect(() => {
         if (throttledUntilMs === null) return;
         const interval = setInterval(() => {
-            const now = Date.now();
+            const now = throttleNowMs();
             setNowMs(now);
             if (throttledUntilMs <= now) setThrottledUntilMs(null);
         }, 500);
@@ -191,7 +192,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
             const throttleSecs = parseMasterThrottle(err);
             if (throttleSecs !== null) {
                 // Too many wrong passwords: the password was not checked.
-                const now = Date.now();
+                const now = throttleNowMs();
                 setNowMs(now);
                 setThrottledUntilMs(now + throttleSecs * 1000);
             } else if (errStr.includes('2FA_REQUIRED')) {
