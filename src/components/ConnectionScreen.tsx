@@ -59,6 +59,7 @@ import { IconPickerDialog } from './IconPickerDialog';
 import { optionsAcrossSshSwitch, presetFitsProtocol, storedPresetForSave, SWITCHABLE_PROTOCOLS } from '../utils/protocolSwitch';
 import { getProviderById, resolveS3Endpoint, resolveProfileS3Location, presetDefaultS3Region, parseS3EndpointParams, ProviderConfig } from '../providers';
 import { isBlompAuthUrl, swiftOptionsForAuthUrl } from './swiftAuthUrl';
+import { credentialShapePresetId } from './credentialShapePreset';
 import { getProviderDocsUrl, PROVIDER_DOCS_INDEX } from '../providers/docsLinks';
 import { resolvePresetText } from '../providers/presetText';
 import { fieldPatternIssue } from '../providers/fieldValidation';
@@ -79,17 +80,6 @@ import { isFilenDesktopBridge as isFilenDesktopBridgeProvider } from '../utils/f
 import { isProtonNative, useProtonNativeAvailable } from '../utils/protonNative';
 import { useProtonSignIn } from '../hooks/useProtonSignIn';
 import { protocolDisplayName } from '../utils/protocolDisplayName';
-
-/**
- * Native protocol forms whose account credential is the one a registry preset
- * describes: the preset's username shape pattern applies to the native form
- * too (same account, same email). OpenDrive is absent on purpose: its pattern
- * sits on the WebDAV preset only, with no source for the native login shape.
- */
-const NATIVE_FORM_CREDENTIAL_PRESET: Partial<Record<string, string>> = {
-    mega: 'mega',
-    koofr: 'koofr',
-};
 
 const PROTOCOL_COLORS: Record<string, string> = {
     ftp: 'from-blue-500 to-cyan-400',
@@ -459,12 +449,11 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         || (activeProviderId ? getProviderById(activeProviderId) : null)
         || (protocol === 'swift' ? getProviderById('blomp') : null);
 
-    // A native protocol tile opens its dedicated form without a preset id, yet
-    // it asks for the same account credential as the preset of that service,
-    // so the username shape check reads that preset's fields.
-    const nativeCredentialPreset = protocol ? NATIVE_FORM_CREDENTIAL_PRESET[protocol] : undefined;
-    const credentialProvider = formProvider
-        || (nativeCredentialPreset ? getProviderById(nativeCredentialPreset) : null);
+    // The preset whose credential shape applies: a native tile reads the
+    // preset of the same account, and Swift follows the auth URL (Blomp only
+    // while the URL is Blomp's), see credentialShapePresetId.
+    const credentialPresetId = credentialShapePresetId(protocol, connectionParams.server, formProvider?.id);
+    const credentialProvider = credentialPresetId ? getProviderById(credentialPresetId) : null;
     const usernameField = credentialProvider?.fields?.find(f => f.key === 'username');
     const passwordField = credentialProvider?.fields?.find(f => f.key === 'password');
     const usernamePatternIssue = fieldPatternIssue(usernameField, connectionParams.username);

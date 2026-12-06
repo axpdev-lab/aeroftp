@@ -36,6 +36,7 @@ import { resolvePresetText } from '../providers/presetText';
 import { fieldPatternIssue } from '../providers/fieldValidation';
 import { CopyLinkButton } from './common/CopyLinkButton';
 import { ResetEndpointLink } from './common/ResetEndpointLink';
+import { presetEndpointDefault } from '../providers/presetEndpoint';
 import { Bucket } from './connectionMethodIcons';
 import { DiscoverableTargetField, type ConnectionTarget } from './common/DiscoverableTargetField';
 import { GoogleDriveLogo, GooglePhotosLogo, DropboxLogo, OneDriveLogo, BoxLogo, PCloudLogo, AzureLogo, FilenLogo, FourSharedLogo, ZohoWorkDriveLogo, InternxtLogo, ProtonDriveLogo, KDriveLogo, JottacloudLogo, DrimeCloudLogo, FileLuLogo, KoofrLogo, OpenDriveLogo, YandexDiskLogo, GitHubLogo, GitLabLogo, BlompLogo, FeliCloudLogo, TabDigitalLogo, ImmichLogo, TwakeLogo, ImageKitLogo, UploadcareLogo, CloudinaryLogo } from './ProviderLogos';
@@ -976,6 +977,13 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
         // (`endpointInAdvanced` false) Path-Style URLs stays editable without
         // the unlock.
         const advancedLocked = endpointInAdvanced && endpointDisabled && !s3AdvancedUnlocked;
+        // What a blank Advanced endpoint connects to: the preset's static
+        // endpoint, or the one its template builds for the current region (the
+        // rule the connect path uses). The field shows it while blank, so a
+        // cleared field never reads empty and the reset link has a visible
+        // default to compare against (blankShowsDefault below).
+        const s3EndpointDefault = presetEndpointDefault(providerConfig, { options })?.server
+            || providerConfig?.defaults?.endpoint;
 
         // Path-Style URLs belongs inside the Advanced menu on every preset,
         // not just the fixed-endpoint ones: on presets whose endpoint the user
@@ -1407,7 +1415,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                     </label>
                                     <input
                                         type="text"
-                                        value={options.endpoint || providerConfig?.defaults?.endpoint || ''}
+                                        value={options.endpoint || s3EndpointDefault || ''}
                                         onChange={(e) => onChange({ ...options, endpoint: e.target.value })}
                                         disabled={disabled || advancedLocked}
                                         className={`w-full px-3 py-2 border rounded-lg text-sm ${advancedLocked ? 'bg-gray-100 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-400 dark:text-gray-500 cursor-not-allowed' : 'bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600'}`}
@@ -1420,7 +1428,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                         provider={providerConfig}
                                         params={{ options }}
                                         fallbackPort={443}
-                                        // The input above shows the default while blank.
+                                        // The input above shows s3EndpointDefault while blank.
                                         blankShowsDefault
                                         onReset={(def) => onChange({ ...options, endpoint: def.server })}
                                     />
