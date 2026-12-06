@@ -24,6 +24,7 @@ export const NATIVE_E2E_BY_PROTOCOL: Readonly<Record<string, NativeE2eBits>> = O
     mega: 128,
     filen: 256,
     internxt: 256,
+    proton: 256,
 });
 
 /** The cipher strength a protocol encrypts with client-side, or null.

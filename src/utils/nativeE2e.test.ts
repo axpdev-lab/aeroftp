@@ -10,6 +10,7 @@ describe('getNativeE2eBits', () => {
         expect(getNativeE2eBits('mega')).toBe(128);
         expect(getNativeE2eBits('filen')).toBe(256);
         expect(getNativeE2eBits('internxt')).toBe(256);
+        expect(getNativeE2eBits('proton')).toBe(256);
     });
 
     it('says no for a transport that is merely encrypted in flight', () => {
@@ -123,5 +124,12 @@ describe('the Add Service catalogue agrees with this list', () => {
         );
         expect(Object.fromEntries([...catalogued].sort()))
             .toEqual(Object.fromEntries([...expected].sort()));
+    });
+
+    it('badges Proton Drive E2E 256-bit in the primary list and in the fallback alike', () => {
+        const badges = [...protocolSelectorRaw.matchAll(/type: 'proton',[\s\S]{0,500}?badge: '([^']+)'/g)]
+            .map((m) => m[1]);
+        // getProtocols(t) and PROTOCOLS_FALLBACK both carry the entry.
+        expect(badges).toEqual(['E2E 256-bit', 'E2E 256-bit']);
     });
 });
