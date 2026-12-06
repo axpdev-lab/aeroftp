@@ -149,7 +149,7 @@ impl MountChild {
 #[derive(Debug, Clone)]
 struct PendingUnmap {
     mountpoint: String,
-    mapped_share: String,
+    mapped_share: Option<String>,
 }
 
 struct ActiveMount {
@@ -891,6 +891,9 @@ pub fn pick_free_drive_letter() -> Result<String, String> {
 
 /// Spawn a mount via the bundled `aeroftp-cli mount` subcommand.
 pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
+    if crate::EXITING.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("Application is quitting".to_string());
+    }
     let registry = load_registry();
     let cfg = registry
         .mounts
@@ -1013,12 +1016,25 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
     })
 }
 
-/// Publish a freshly spawned mount under `ACTIVE`, re-checking both `ACTIVE`
-/// and `STOPPING` while holding the lock so overlapping `start_mount` calls
-/// cannot publish a duplicate or displace a pending stop (7AW0GW). Returning
-/// `Err` drops `mount` whose child has `kill_on_drop(true)`.
+/// Publish a freshly spawned mount under `ACTIVE`, re-checking `EXITING`,
+/// `ACTIVE`, `STOPPING`, `DELETING`, and `PENDING_UNMAP` while holding the lock
+/// so overlapping `start_mount` calls cannot publish a duplicate, displace a
+/// pending stop/delete, or survive app quit (7AW0GW, 7AYfRU, Apollo L2 #4).
+/// Returning `Err` drops `mount` whose child has `kill_on_drop(true)`.
 async fn publish_active_mount(id: &str, name: &str, mount: ActiveMount) -> Result<(), String> {
+    publish_active_mount_with_exiting(id, name, mount, &crate::EXITING).await
+}
+
+async fn publish_active_mount_with_exiting(
+    id: &str,
+    name: &str,
+    mount: ActiveMount,
+    exiting: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
     let mut active = ACTIVE.lock().await;
+    if exiting.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("Application is quitting".to_string());
+    }
     if active.contains_key(id) {
         return Err(format!("Mount '{}' is already running", name));
     }
@@ -1156,11 +1172,24 @@ fn parse_mapped_share_from_stderr_line(line: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn contains_with_port_boundary(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let end = start + rel + needle.len();
+        if bytes.get(end).is_none_or(|b| !b.is_ascii_digit()) {
+            return true;
+        }
+        start += rel + 1;
+    }
+    false
+}
+
 /// Confirm that the Windows `net use <drive>` target output still refers to
 /// this mount's exact loopback WebDAV share (either `http://127.0.0.1:<port>`
-/// or Windows WebClient's UNC projection `\\127.0.0.1@<port>\DavWWWRoot`), so
-/// cleanup never disconnects an unrelated share mapped to the same drive letter
-/// (7AYfRX).
+/// or Windows WebClient's UNC projection `\\127.0.0.1@<port>\DavWWWRoot`) with
+/// a non-digit port boundary so port `5100` never matches `51001` (7AYfRX).
 #[cfg(any(windows, test))]
 fn drive_target_matches_mount(query_output: &str, expected_share: &str) -> bool {
     let lower_out = query_output.to_ascii_lowercase();
@@ -1171,7 +1200,7 @@ fn drive_target_matches_mount(query_output: &str, expected_share: &str) -> bool 
     if lower_expected.is_empty() {
         return false;
     }
-    if lower_out.contains(&lower_expected) {
+    if contains_with_port_boundary(&lower_out, &lower_expected) {
         return true;
     }
     // Windows WebClient represents `http://127.0.0.1:<port>` as
@@ -1179,7 +1208,7 @@ fn drive_target_matches_mount(query_output: &str, expected_share: &str) -> bool 
     if let Some(host_port) = lower_expected.strip_prefix("http://") {
         if let Some((host, port)) = host_port.rsplit_once(':') {
             let unc_prefix = format!("\\\\{}@{}", host, port);
-            if lower_out.contains(&unc_prefix) {
+            if contains_with_port_boundary(&lower_out, &unc_prefix) {
                 return true;
             }
         }
@@ -1524,7 +1553,7 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
             return match finish_post_exit_unmap(
                 id,
                 &pending.mountpoint,
-                Some(pending.mapped_share.as_str()),
+                pending.mapped_share.as_deref(),
             )
             .await
             {
@@ -1618,7 +1647,7 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
                 id.to_string(),
                 PendingUnmap {
                     mountpoint: entry.mountpoint,
-                    mapped_share: mapped_share.unwrap_or_default(),
+                    mapped_share,
                 },
             );
         stopping.remove(id);
@@ -1647,6 +1676,10 @@ async fn list_with_status_for(registry: MountRegistry) -> Vec<(MountConfig, Moun
 
     // First pass: reap dead children to refresh state and perform post-exit
     // Windows drive cleanup for late exits (outside-diff mount_manager.rs:1289).
+    // Transfer each reaped id atomically from ACTIVE to STOPPING (under
+    // ACTIVE -> STOPPING lock order) before awaiting `finish_post_exit_unmap`,
+    // so concurrent `stop_all`, `start_mount`, or `stop_and_delete_config`
+    // cannot observe an unguarded gap while drive unmap runs.
     let mut dead_entries: Vec<(String, String, Option<String>)> = Vec::new();
     let mut dead_ids: Vec<String> = Vec::new();
     for (id, mount) in active.iter_mut() {
@@ -1654,30 +1687,36 @@ async fn list_with_status_for(registry: MountRegistry) -> Vec<(MountConfig, Moun
             dead_ids.push(id.clone());
         }
     }
-    for id in dead_ids {
-        if let Some(mount) = active.remove(&id) {
-            let share = mount.mapped_share_snapshot();
-            dead_entries.push((id, mount.mountpoint, share));
+    if !dead_ids.is_empty() {
+        let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+        for id in dead_ids {
+            if let Some(mount) = active.remove(&id) {
+                stopping.insert(id.clone());
+                let share = mount.mapped_share_snapshot();
+                dead_entries.push((id, mount.mountpoint, share));
+            }
         }
     }
     drop(active);
 
     for (id, mountpoint, mapped_share) in dead_entries {
-        if finish_post_exit_unmap(&id, &mountpoint, mapped_share.as_deref())
+        let unmap_err = finish_post_exit_unmap(&id, &mountpoint, mapped_share.as_deref())
             .await
-            .is_err()
-        {
+            .is_err();
+        let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+        if unmap_err {
             PENDING_UNMAP
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(
-                    id,
+                    id.clone(),
                     PendingUnmap {
                         mountpoint,
-                        mapped_share: mapped_share.unwrap_or_default(),
+                        mapped_share,
                     },
                 );
         }
+        stopping.remove(&id);
     }
 
     // Lock order: ACTIVE -> STOPPING -> PENDING_UNMAP.
@@ -3870,6 +3909,38 @@ mod tests {
             "Remote name       \\\\fileserver\\corp-share\r\n",
             "http://127.0.0.1:45123"
         ));
+        assert!(
+            !drive_target_matches_mount(
+                "Remote name       \\\\127.0.0.1@51001\\DavWWWRoot\r\n",
+                "http://127.0.0.1:5100"
+            ),
+            "port prefix 5100 must not match port 51001"
+        );
+        assert!(
+            !drive_target_matches_mount(
+                "Remote name       http://127.0.0.1:51001\r\n",
+                "http://127.0.0.1:5100"
+            ),
+            "HTTP port prefix 5100 must not match port 51001"
+        );
+        // Verify publish_active_mount_with_exiting refuses publication when EXITING is set.
+        let exiting_flag = std::sync::atomic::AtomicBool::new(true);
+        let pub_err = publish_active_mount_with_exiting(
+            "t-exiting-refused",
+            "ExitingRefused",
+            ActiveMount {
+                child: MountChild::ExitsImmediately,
+                pid: 0,
+                started_at: String::new(),
+                mountpoint: String::new(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            },
+            &exiting_flag,
+        )
+        .await
+        .expect_err("publish must be refused once EXITING is raised");
+        assert!(pub_err.contains("quitting"), "{pub_err}");
+        assert!(!ACTIVE.lock().await.contains_key("t-exiting-refused"));
 
         // Case 1: child never mapped Z: while user's own share holds Z: -> 0 delete calls.
         let id1 = "t-win-unmapped-other-share";

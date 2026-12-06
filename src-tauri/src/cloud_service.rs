@@ -1767,15 +1767,18 @@ impl CloudService {
             let kb_exact_keys = Self::dedup_exact_paths(kb_exact_keys);
             // Also retire durable recovery fences for any non-KeepBoth row
             // that completed a verified transfer in this clean cycle (7AW0GU).
+            // Match by exact row-owned keys (never collapsing by NFC) so an
+            // independent Unicode twin cannot retire the other twin's active
+            // recovery fence (7AYfRH).
             let mut recovery_publish_keys: Vec<String> = Vec::new();
             if root_unchanged {
                 if let Some(prior) = plan.index.as_ref() {
                     if !prior.pending_recovery_keys.is_empty() {
-                        let pending_nfc: std::collections::HashSet<String> = prior
+                        let pending_exact: std::collections::HashSet<&str> = prior
                             .pending_recovery_keys
                             .iter()
                             .filter(|k| prior.unverified_keys.contains(*k))
-                            .map(|k| crate::sync::nfc_path(k))
+                            .map(String::as_str)
                             .collect();
                         let landed = self
                             .landed
@@ -1793,11 +1796,14 @@ impl CloudService {
                                 .local_relative_path
                                 .as_deref()
                                 .unwrap_or(&row.relative_path);
-                            if idx.files.contains_key(key)
-                                && (pending_nfc.contains(&crate::sync::nfc_path(key))
-                                    || pending_nfc
-                                        .contains(&crate::sync::nfc_path(&row.relative_path)))
-                            {
+                            let matches_exact = Self::row_owned_keys(row)
+                                .iter()
+                                .any(|k| pending_exact.contains(k.as_str()))
+                                || row
+                                    .remote_relative_path
+                                    .as_deref()
+                                    .is_some_and(|r| pending_exact.contains(r));
+                            if idx.files.contains_key(key) && matches_exact {
                                 recovery_publish_keys.push(key.to_string());
                             }
                         }
@@ -1933,27 +1939,27 @@ impl CloudService {
             .map(|rows| rows.clone())
             .unwrap_or_default();
         let has_landed_recovery = prior_index.is_some_and(|prior| {
-            !prior.pending_recovery_keys.is_empty()
-                && comparisons.iter().any(|row| {
-                    let key = row
-                        .local_relative_path
-                        .as_deref()
-                        .unwrap_or(&row.relative_path);
-                    landed_snapshot
-                        .get(&row.relative_path)
-                        .is_some_and(|done| done.modified != UNSETTLED_BASELINE)
-                        && (prior.pending_recovery_keys.contains(key)
-                            || prior.pending_recovery_keys.contains(&row.relative_path)
-                            || prior
-                                .pending_recovery_keys
-                                .iter()
-                                .filter(|k| prior.unverified_keys.contains(*k))
-                                .any(|k| {
-                                    crate::sync::nfc_path(k) == crate::sync::nfc_path(key)
-                                        || crate::sync::nfc_path(k)
-                                            == crate::sync::nfc_path(&row.relative_path)
-                                }))
-                })
+            if prior.pending_recovery_keys.is_empty() {
+                return false;
+            }
+            let pending_exact: std::collections::HashSet<&str> = prior
+                .pending_recovery_keys
+                .iter()
+                .filter(|k| prior.unverified_keys.contains(*k))
+                .map(String::as_str)
+                .collect();
+            comparisons.iter().any(|row| {
+                landed_snapshot
+                    .get(&row.relative_path)
+                    .is_some_and(|done| done.modified != UNSETTLED_BASELINE)
+                    && (Self::row_owned_keys(row)
+                        .iter()
+                        .any(|k| pending_exact.contains(k.as_str()))
+                        || row
+                            .remote_relative_path
+                            .as_deref()
+                            .is_some_and(|r| pending_exact.contains(r)))
+            })
         });
         if unsettled.is_empty()
             && revoked.is_empty()
@@ -2073,13 +2079,13 @@ impl CloudService {
             let advance_keepboth = !keepboth_landed.is_empty() && root_unchanged;
             let advance_recovery = has_landed_recovery && root_unchanged;
             if advance_all_landed || advance_keepboth || advance_recovery {
-                let pending_recovery_nfc: std::collections::HashSet<String> = prior_index
+                let pending_recovery_exact: std::collections::HashSet<&str> = prior_index
                     .map(|prior| {
                         prior
                             .pending_recovery_keys
                             .iter()
                             .filter(|k| prior.unverified_keys.contains(*k))
-                            .map(|k| crate::sync::nfc_path(k))
+                            .map(String::as_str)
                             .collect()
                     })
                     .unwrap_or_default();
@@ -2094,9 +2100,13 @@ impl CloudService {
                         .as_deref()
                         .unwrap_or(&row.relative_path);
                     let is_recovery = advance_recovery
-                        && (pending_recovery_nfc.contains(&crate::sync::nfc_path(key))
-                            || pending_recovery_nfc
-                                .contains(&crate::sync::nfc_path(&row.relative_path)));
+                        && (Self::row_owned_keys(row)
+                            .iter()
+                            .any(|k| pending_recovery_exact.contains(k.as_str()))
+                            || row
+                                .remote_relative_path
+                                .as_deref()
+                                .is_some_and(|r| pending_recovery_exact.contains(r)));
                     if !advance_all_landed && !is_kb && !is_recovery {
                         continue;
                     }
