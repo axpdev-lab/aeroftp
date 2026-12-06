@@ -11592,7 +11592,9 @@ async fn download_transfer_on(
 /// to that file in a fresh native session, and only then renames it over
 /// `local_path`. A refusal discards the stage and keeps the old local file.
 /// `Ok` carries the published file's sync state and the warnings of a soft
-/// loss.
+/// loss. A Stop raised in `cancelled` (Ctrl-C) while the bind runs abandons
+/// the bind and the stage, keeps the old local file, and ends in the same
+/// `cancelled` error the worker loop reports for a job it never started.
 #[cfg(feature = "aerorsync")]
 #[allow(clippy::too_many_arguments)]
 async fn download_staged_on(
@@ -11605,6 +11607,7 @@ async fn download_staged_on(
     aggregate: Option<Arc<AtomicU64>>,
     overall_pb: Option<ProgressBar>,
     max_transfer_limit: Option<u64>,
+    cancelled: &AtomicBool,
 ) -> Result<(Option<(u64, String)>, Vec<String>), TransferOnError> {
     let stage = ftp_client_gui_lib::delta_sync_rsync::ClassicFallbackStage::open_owed(
         owed,
@@ -11626,7 +11629,7 @@ async fn download_staged_on(
     )
     .await?;
     let warnings = stage
-        .commit(&remote_path)
+        .commit_until(&remote_path, || cancelled.load(Ordering::Relaxed))
         .await
         .map_err(TransferOnError::about_the_file)?;
     Ok((sync_local_state(&local_path), warnings))
@@ -61487,6 +61490,7 @@ async fn cmd_sync(
                         Some(aggregate),
                         overall_pb,
                         resolve_max_transfer(cli),
+                        &cancelled,
                     )
                     .await;
                     let display_path = path.clone();
