@@ -2830,6 +2830,10 @@ mod b3_2_reactive {
         /// One raw out-of-band mux frame (e.g. MSG_NO_SEND), released
         /// eagerly in event order, for hand-built fixtures.
         Oob(Vec<u8>),
+        /// A change to the local tree, run once our outbound carries the
+        /// request for ndx and before the next event: what another local
+        /// process does while the receiver waits for the sender.
+        Act(i32, LocalAct),
     }
 
     /// The client's (generator's) app stream from `capture_in.bin`.
@@ -3377,6 +3381,15 @@ mod b3_2_reactive {
     /// unlocks at our k-th NDX_DONE (never at the capture's offset), and a
     /// segment unlocks when we have sent at least as many NDX_DONE as echoes
     /// precede it in the capture's sender stream (the lookahead model, Q2).
+    /// The change a [`ReplayEvent::Act`] makes.
+    struct LocalAct(Box<dyn FnOnce() + Send>);
+
+    impl std::fmt::Debug for LocalAct {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("LocalAct")
+        }
+    }
+
     async fn run_feeder(
         tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         preamble: Vec<u8>,
@@ -3434,6 +3447,10 @@ mod b3_2_reactive {
                     let need = echo_total + 2;
                     wait_for(&outbound, run, |_, dones| dones >= need as i32).await;
                     let _ = tx.send(mux_frame_pub(&bytes)).await;
+                }
+                ReplayEvent::Act(n, act) => {
+                    wait_for(&outbound, run, |req, _| req.contains(&n)).await;
+                    (act.0)();
                 }
             }
         }
@@ -4023,6 +4040,16 @@ mod b3_2_reactive {
         }
 
         async fn run_session(inc: bool, events: Vec<ReplayEvent>, echo_total: usize) -> Session {
+            run_session_in(inc, events, echo_total, tempfile::tempdir().unwrap()).await
+        }
+
+        /// [`run_session`] into a destination the test prepared.
+        async fn run_session_in(
+            inc: bool,
+            events: Vec<ReplayEvent>,
+            echo_total: usize,
+            dest: tempfile::TempDir,
+        ) -> Session {
             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
             let outbound: SharedOutbound = Arc::new(Mutex::new(Vec::new()));
             let feeder_outbound = outbound.clone();
@@ -4041,7 +4068,6 @@ mod b3_2_reactive {
             d.perform_preamble_exchange(31, "xxh128", "none")
                 .await
                 .unwrap();
-            let dest = tempfile::tempdir().unwrap();
             let dl_opts = TreeDownloadOptions::default();
             let mut sink = CollectingSink::default();
             let res = tokio::time::timeout(
@@ -4059,6 +4085,203 @@ mod b3_2_reactive {
 
         fn ndx_done_bytes(ndx_state: &mut NdxState) -> Vec<u8> {
             encode_ndx(NDX_DONE, ndx_state)
+        }
+
+        /// The closing frames of a noinc session with no directory: the
+        /// three NDX_DONE echoes, the summary for `total_size`, the final
+        /// NDX_DONE. With `coalesce` the last echo and the summary share
+        /// one MSG_DATA frame.
+        fn closing_events(total_size: i64, coalesce: bool, ns: &mut NdxState) -> Vec<ReplayEvent> {
+            let mut events = Vec::new();
+            for i in 0..3 {
+                let mut bytes = ndx_done_bytes(ns);
+                if coalesce && i == 2 {
+                    bytes.extend_from_slice(&summary_bytes(total_size));
+                }
+                events.push(ReplayEvent::Echo(bytes));
+            }
+            if !coalesce {
+                events.push(ReplayEvent::Stats(summary_bytes(total_size)));
+            }
+            events.push(ReplayEvent::FinalDone(ndx_done_bytes(ns)));
+            events
+        }
+
+        fn row(outcome: &TreeDownloadOutcome, ndx: i32) -> EntryResult {
+            outcome
+                .results
+                .iter()
+                .find(|(n, _)| *n == ndx)
+                .unwrap_or_else(|| panic!("row for ndx {ndx}"))
+                .1
+        }
+
+        /// CodeRabbit CLI on #1648: when the last NDX_DONE echo and the
+        /// summary arrive in one MSG_DATA frame, the summary bytes the echo
+        /// loop left unread must reach the summary reader; the session used
+        /// to wait for a frame that never came. Separate frames still work.
+        #[tokio::test]
+        async fn a_summary_sharing_the_last_echo_frame_is_read() {
+            let content = b"one file".to_vec();
+            for coalesce in [true, false] {
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[file_entry(
+                    "a.bin", &content,
+                )]))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    file_answer(0, &content, &mut ns),
+                ));
+                events.extend(closing_events(content.len() as i64, coalesce, &mut ns));
+                let s = run_session(false, events, 3).await;
+                let outcome = s
+                    .outcome
+                    .unwrap_or_else(|e| panic!("coalesce={coalesce}: {e:?}"));
+                assert_eq!(row(&outcome, 0), EntryResult::Committed);
+                assert_eq!(outcome.summary.total_size, content.len() as i64);
+                assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), content);
+            }
+        }
+
+        /// CodeRabbit CLI on #1648: data that rebuilds a file of another
+        /// size than the list announced, with a trailer that matches it,
+        /// was published as Committed. It now fails that entry and the old
+        /// local file stays.
+        #[tokio::test]
+        async fn a_file_rebuilt_at_another_size_is_not_published() {
+            let announced = b"eight by".to_vec();
+            let sent = b"six by".to_vec();
+            let dest = tempfile::tempdir().unwrap();
+            std::fs::write(dest.path().join("a.bin"), b"old").unwrap();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[file_entry(
+                "a.bin", &announced,
+            )]))];
+            events.push(ReplayEvent::ItemAnswer(0, file_answer(0, &sent, &mut ns)));
+            events.extend(closing_events(announced.len() as i64, false, &mut ns));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session goes on past the entry");
+            assert_eq!(
+                row(&outcome, 0),
+                EntryResult::Failed(EntryFailure::SizeMismatch {
+                    announced: 8,
+                    received: 6
+                })
+            );
+            assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), b"old");
+        }
+
+        /// CodeRabbit CLI on #1648: a directory entry over a regular file of
+        /// the same name took AlreadyExists for success, set the
+        /// directory's mode and date on the file and reported Committed.
+        /// The file is now left as it was and the entry fails naming the
+        /// conflict; an existing directory is still this entry.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_directory_entry_over_a_regular_file_leaves_the_file() {
+            use std::os::unix::fs::PermissionsExt;
+            for file_there in [true, false] {
+                let dest = tempfile::tempdir().unwrap();
+                let local = dest.path().join("reports");
+                let old_mtime = std::time::SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(1_600_000_000);
+                if file_there {
+                    std::fs::write(&local, b"keep").unwrap();
+                    std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&local)
+                        .unwrap()
+                        .set_modified(old_mtime)
+                        .unwrap();
+                } else {
+                    std::fs::create_dir(&local).unwrap();
+                }
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[dir_entry("reports")]))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    echo(0, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                events.extend(closing_events(0, false, &mut ns));
+                let s = run_session_in(false, events, 3, dest).await;
+                let outcome = s.outcome.expect("the session goes on past the entry");
+                if file_there {
+                    assert_eq!(
+                        row(&outcome, 0),
+                        EntryResult::Failed(EntryFailure::NotADirectoryLocally)
+                    );
+                    let meta = std::fs::symlink_metadata(&local).unwrap();
+                    assert!(meta.is_file());
+                    assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+                    assert_eq!(meta.modified().unwrap(), old_mtime);
+                    assert_eq!(std::fs::read(&local).unwrap(), b"keep");
+                } else {
+                    assert_eq!(row(&outcome, 0), EntryResult::Committed);
+                    assert!(local.is_dir());
+                }
+            }
+        }
+
+        /// CodeRabbit CLI on #1648: the delta was applied to the local file
+        /// as it was when the sender answered, read again, at a block size
+        /// computed again. A file replaced while the request was out (here
+        /// emptied) made the sender's copy tokens point past it and the
+        /// error closed the whole session after other files were published.
+        /// The delta now applies to the basis the request was signed from,
+        /// and the other file of the session lands as well.
+        #[tokio::test]
+        async fn a_basis_changed_while_the_request_is_out_fails_nothing_else() {
+            let content_a = b"first file of the session".to_vec();
+            let basis = b"BASIS-CONTENT-0123456789".to_vec();
+            let tail = b"+tail".to_vec();
+            let mut content_b = basis.clone();
+            content_b.extend_from_slice(&tail);
+            let dest = tempfile::tempdir().unwrap();
+            let local_b = dest.path().join("b.bin");
+            std::fs::write(&local_b, &basis).unwrap();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                file_entry("a.bin", &content_a),
+                file_entry("b.bin", &content_b),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                file_answer(0, &content_a, &mut ns),
+            ));
+            let emptied = local_b.clone();
+            events.push(ReplayEvent::Act(
+                1,
+                LocalAct(Box::new(move || std::fs::write(&emptied, b"").unwrap())),
+            ));
+            // The answer for b: echo, an empty sum_head, then raw tokens:
+            // a match of block 0 (token -1), the tail as a literal, the end
+            // token, and the whole-file trailer.
+            let mut answer_b = echo(1, TRANSFER_IFLAGS, &mut ns);
+            answer_b.extend_from_slice(&[0u8; 16]);
+            answer_b.extend_from_slice(&(-1i32).to_le_bytes());
+            answer_b.extend_from_slice(&(tail.len() as i32).to_le_bytes());
+            answer_b.extend_from_slice(&tail);
+            answer_b.extend_from_slice(&0i32.to_le_bytes());
+            answer_b.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&content_b)));
+            events.push(ReplayEvent::ItemAnswer(1, answer_b));
+            events.extend(closing_events(
+                (content_a.len() + content_b.len()) as i64,
+                false,
+                &mut ns,
+            ));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s
+                .outcome
+                .expect("one changed basis does not end the session");
+            assert_eq!(row(&outcome, 0), EntryResult::Committed);
+            assert_eq!(row(&outcome, 1), EntryResult::Committed);
+            assert_eq!(
+                std::fs::read(s.dest.path().join("a.bin")).unwrap(),
+                content_a
+            );
+            assert_eq!(std::fs::read(&local_b).unwrap(), content_b);
         }
 
         #[tokio::test]

@@ -228,6 +228,17 @@ pub enum EntryFailure {
     /// (sender.c:366: it could not open the file): nothing is created
     /// locally and the walk continues with the next entry.
     NotSentBySender,
+    /// The sender's data rebuilt a file of another size than the file list
+    /// announced: nothing is published, the old local file stays.
+    SizeMismatch { announced: i64, received: u64 },
+    /// The sender's tokens do not apply to the basis the request was signed
+    /// from: nothing is published, the old local file stays.
+    DeltaNotApplicable,
+    /// The source has a directory where the destination has something else
+    /// (a regular file): the local entry is left as it is. Stock rsync
+    /// deletes it and makes the directory; this download carries no
+    /// permission to delete.
+    NotADirectoryLocally,
 }
 
 /// What a decoded ndx means for the B3.2 event loop. Pure function:
@@ -710,6 +721,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     }
 }
 
+/// The local basis a file request was signed from, and its block size: the
+/// sender's copy tokens refer to these bytes, so the delta is applied to
+/// them and not to whatever the local path holds by then.
+struct SignedBasis {
+    bytes: Vec<u8>,
+    block_size: usize,
+}
+
 /// Options for [`AerorsyncDriver::drive_download_tree`]: the list limits
 /// plus the metadata policies, mirroring the single-file defaults.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1010,7 +1029,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             }
             // Regular file: send ndx + iflags (+ xattr request section) +
             // sum_head, wait for the echo.
-            self.send_tree_file_request(dest_root, &entry, adapter)
+            let basis = self
+                .send_tree_file_request(dest_root, &entry, adapter)
                 .await?;
             let want = entry.ndx;
             state.awaiting_file_echo = Some(want);
@@ -1041,6 +1061,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 .serve_tree_file(
                     dest_root,
                     &entry,
+                    basis,
                     echo_iflags,
                     &options,
                     adapter,
@@ -1080,7 +1101,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             }
         }
         // Stats (mandatory), our ACK, the trailing NDX_DONE: the same close
-        // rule as the single-file path.
+        // rule as the single-file path. The last echo and the summary may
+        // share one MSG_DATA frame: what the echo loop left unread is the
+        // start of the summary.
+        self.summary_seed = std::mem::take(&mut state.buffered);
         self.receive_summary_phase(sink).await?;
         let summary = self.received_summary().cloned().ok_or_else(|| {
             AerorsyncError::invalid_frame("download closed without a SummaryFrame")
@@ -1129,7 +1153,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         dest_root: &Path,
         entry: &TreeEntry,
         adapter: &dyn crate::aerorsync::engine_adapter::DeltaEngineAdapter,
-    ) -> Result<(), AerorsyncError> {
+    ) -> Result<SignedBasis, AerorsyncError> {
         use crate::aerorsync::real_wire::{encode_sum_block, encode_sum_head, SumBlock, SumHead};
         let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
         let baseline: Vec<u8> = match tokio::fs::metadata(&local).await {
@@ -1200,7 +1224,12 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         for b in &sum_blocks {
             payload.extend_from_slice(&encode_sum_block(b));
         }
-        self.write_data_frame(&payload).await
+        self.write_data_frame(&payload).await?;
+        let block_size = adapter.compute_block_size(baseline.len() as u64).max(1);
+        Ok(SignedBasis {
+            bytes: baseline,
+            block_size,
+        })
     }
 
     /// Read until the echo of `want`: consume its ndx AND its 2-byte
@@ -1327,7 +1356,17 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         ensure_no_symlink_components(dest_root, &local).await?;
         match tokio::fs::create_dir(&local).await {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            // Only a directory already there is this entry; anything else
+            // (a regular file) is left untouched, mode and dates included.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                match tokio::fs::symlink_metadata(&local).await {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => {
+                        return Ok(EntryResult::Failed(EntryFailure::NotADirectoryLocally));
+                    }
+                    Err(_) => return Ok(EntryResult::Failed(EntryFailure::LocalIo)),
+                }
+            }
             Err(_) => return Ok(EntryResult::Failed(EntryFailure::LocalIo)),
         }
         // Unix only, masked to the rwx bits: the mode comes from the peer's
@@ -1392,6 +1431,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         &mut self,
         dest_root: &Path,
         entry: &TreeEntry,
+        basis: SignedBasis,
         echo_iflags: u16,
         options: &TreeDownloadOptions,
         adapter: &dyn crate::aerorsync::engine_adapter::DeltaEngineAdapter,
@@ -1519,15 +1559,23 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             let p = self.next_data_frame(sink).await?;
             state.buffered.extend_from_slice(&p);
         };
-        let baseline: Vec<u8> = match tokio::fs::metadata(&local).await {
-            Ok(md) if md.is_file() => tokio::fs::read(&local).await.unwrap_or_default(),
-            _ => Vec::new(),
-        };
+        // The sender's copy tokens name blocks of the basis the request was
+        // signed from, at its block size: the local file is not read again,
+        // so one replaced in between cannot change what they point at. A
+        // token that still does not apply fails this file only.
         let engine_ops = self.delta_wire_to_engine_ops(&ops, &compression, &mut state.zstd_rx)?;
-        let block_size = adapter.compute_block_size(baseline.len() as u64).max(1);
-        let reconstructed = adapter
-            .apply_delta(&baseline, &engine_ops, block_size)
-            .map_err(|e| AerorsyncError::invalid_frame(format!("apply_delta: {e}")))?;
+        let Ok(reconstructed) = adapter.apply_delta(&basis.bytes, &engine_ops, basis.block_size)
+        else {
+            return Ok(EntryResult::Failed(EntryFailure::DeltaNotApplicable));
+        };
+        drop(basis);
+        let received = reconstructed.len() as u64;
+        if i64::try_from(received).ok() != Some(entry.entry.size) {
+            return Ok(EntryResult::Failed(EntryFailure::SizeMismatch {
+                announced: entry.entry.size,
+                received,
+            }));
+        }
         let mut writer =
             match crate::aerorsync::streaming_writer::StreamingAtomicWriter::new(&local).await {
                 Ok(w) => w,
