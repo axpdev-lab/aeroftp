@@ -36,7 +36,7 @@ import { resolvePresetText } from '../providers/presetText';
 import { fieldPatternIssue } from '../providers/fieldValidation';
 import { CopyLinkButton } from './common/CopyLinkButton';
 import { ResetEndpointLink } from './common/ResetEndpointLink';
-import { presetEndpointDefault } from '../providers/presetEndpoint';
+import { s3BlankEndpoint } from '../providers/presetEndpoint';
 import { Bucket } from './connectionMethodIcons';
 import { DiscoverableTargetField, type ConnectionTarget } from './common/DiscoverableTargetField';
 import { GoogleDriveLogo, GooglePhotosLogo, DropboxLogo, OneDriveLogo, BoxLogo, PCloudLogo, AzureLogo, FilenLogo, FourSharedLogo, ZohoWorkDriveLogo, InternxtLogo, ProtonDriveLogo, KDriveLogo, JottacloudLogo, DrimeCloudLogo, FileLuLogo, KoofrLogo, OpenDriveLogo, YandexDiskLogo, GitHubLogo, GitLabLogo, BlompLogo, FeliCloudLogo, TabDigitalLogo, ImmichLogo, TwakeLogo, ImageKitLogo, UploadcareLogo, CloudinaryLogo } from './ProviderLogos';
@@ -743,6 +743,8 @@ interface ProtocolFieldsProps {
     discoverS3Targets?: () => Promise<ConnectionTarget[]>;
     canDiscoverS3Targets?: boolean;
     s3DiscoveryResetKey?: string;
+    /** The connection's server: an imported S3 profile can carry its endpoint there. */
+    server?: string;
 }
 
 export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
@@ -758,6 +760,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
     discoverS3Targets,
     canDiscoverS3Targets = false,
     s3DiscoveryResetKey,
+    server,
 }) => {
     const t = useTranslation();
     const providerConfig = selectedProviderId ? getProviderById(selectedProviderId) : null;
@@ -977,13 +980,13 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
         // (`endpointInAdvanced` false) Path-Style URLs stays editable without
         // the unlock.
         const advancedLocked = endpointInAdvanced && endpointDisabled && !s3AdvancedUnlocked;
-        // What a blank Advanced endpoint connects to: the preset's static
-        // endpoint, or the one its template builds for the current region (the
-        // rule the connect path uses). The field shows it while blank, so a
-        // cleared field never reads empty and the reset link has a visible
-        // default to compare against (blankShowsDefault below).
-        const s3EndpointDefault = presetEndpointDefault(providerConfig, { options })?.server
-            || providerConfig?.defaults?.endpoint;
+        // What a blank Advanced endpoint connects to, by the connect path's
+        // rule with the same server: an imported profile's explicit host, else
+        // the preset's static endpoint or the one its template builds for the
+        // region. The field shows it while blank, so a cleared field never
+        // reads empty or names another destination, and the reset link
+        // compares that same value (blankShowsDefault below).
+        const s3EndpointDefault = s3BlankEndpoint(providerConfig, options, server);
 
         // Path-Style URLs belongs inside the Advanced menu on every preset,
         // not just the fixed-endpoint ones: on presets whose endpoint the user
@@ -1426,7 +1429,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                     )}
                                     <ResetEndpointLink
                                         provider={providerConfig}
-                                        params={{ options }}
+                                        params={{ options: { ...options, endpoint: options.endpoint || s3EndpointDefault } }}
                                         fallbackPort={443}
                                         // The input above shows s3EndpointDefault while blank.
                                         blankShowsDefault

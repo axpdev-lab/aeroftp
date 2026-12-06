@@ -4,7 +4,7 @@
 import type { ProviderConfig } from './types';
 import type { ProviderOptions } from '../types';
 import { expandUsernameInPath } from '../utils/usernameTemplate';
-import { presetDefaultS3Region, resolveS3Endpoint, s3TemplateParams } from './registry';
+import { presetDefaultS3Region, resolveProfileS3Location, resolveS3Endpoint, s3TemplateParams } from './registry';
 
 /** The endpoint a preset connection falls back to when the user resets it. */
 export interface EndpointDefault {
@@ -51,6 +51,24 @@ export function presetEndpointDefault(
     const server = provider.defaults?.server;
     if (!server) return null;
     return { server, port: provider.defaults?.port };
+}
+
+/**
+ * What a blank S3 Advanced endpoint connects to, by the rule the connect path
+ * uses (`resolveProfileS3Location` with the same server): the explicit
+ * endpoint an imported profile carries in its host, else the preset default
+ * (static endpoint, or the template built for the region). The field shows
+ * this while blank, so it never displays a destination other than the one
+ * uploads and deletes reach.
+ */
+export function s3BlankEndpoint(
+    provider: ProviderConfig | null | undefined,
+    options: ProviderOptions | null | undefined,
+    server: string | null | undefined,
+): string {
+    return resolveProfileS3Location(provider?.id, { ...(options ?? {}), endpoint: '' }, server).endpoint
+        || provider?.defaults?.endpoint
+        || '';
 }
 
 /** The endpoint value currently held by the connection params. */

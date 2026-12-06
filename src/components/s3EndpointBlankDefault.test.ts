@@ -3,50 +3,76 @@
 
 import { describe, expect, it } from 'vitest';
 import source from './ProtocolSelector.tsx?raw';
+import screenSource from './ConnectionScreen.tsx?raw';
 import { withoutComments } from '../utils/jsxTag';
 import { getProviderById } from '../providers';
-import { PROVIDERS } from '../providers/registry';
-import { isEndpointCustomized, presetEndpointDefault } from '../providers/presetEndpoint';
+import { PROVIDERS, resolveProfileS3Location } from '../providers/registry';
+import { isEndpointCustomized, s3BlankEndpoint } from '../providers/presetEndpoint';
 
 // The S3 Advanced endpoint passes blankShowsDefault to its reset link, so a
-// blank value must really display a default: a template preset (Wasabi) has
-// no static defaults.endpoint, and the field used to read empty once cleared,
-// with no link to restore it.
+// blank value must display what the connection really reaches: a template
+// preset (Wasabi) has no static defaults.endpoint and used to read empty once
+// cleared, and an imported profile whose endpoint sits in its host (Cyberduck,
+// restic) used to show the preset default while connecting to that host.
 const code = withoutComments(source);
+const screen = withoutComments(screenSource);
 
-/** What the Advanced endpoint input shows for a blank value, mirroring its binding. */
-const shownWhenBlank = (id: string, options: Record<string, string> = {}) => {
+/** What the reset link sees: the field's value, the blank fallback included, as the binding passes it. */
+const resetShown = (id: string, options: Record<string, string>, server?: string) => {
     const provider = getProviderById(id);
-    return presetEndpointDefault(provider, { options })?.server || provider?.defaults?.endpoint || '';
+    const shown = options.endpoint || s3BlankEndpoint(provider, options, server);
+    return isEndpointCustomized(provider, { options: { ...options, endpoint: shown } }, 443, true);
 };
 
-describe('S3 Advanced endpoint shows its default while blank', () => {
-    it('binds the input to the resolved preset default, the same value the reset compares against', () => {
+describe('S3 Advanced endpoint shows the destination it connects to while blank', () => {
+    it('binds the input and the reset link to the connect rule, with the connection server', () => {
+        expect(code).toContain('const s3EndpointDefault = s3BlankEndpoint(providerConfig, options, server);');
         expect(code).toContain('value={options.endpoint || s3EndpointDefault || \'\'}');
-        expect(code).toMatch(/const s3EndpointDefault = presetEndpointDefault\(providerConfig, \{ options \}\)\?\.server/);
+        expect(code).toContain('params={{ options: { ...options, endpoint: options.endpoint || s3EndpointDefault } }}');
+        expect(screen).toMatch(/<ProtocolFields[^>]*server=\{connectionParams\.server\}/);
+    });
+
+    it('an imported endpoint held in the server is what a blank field shows, and the reset is offered', () => {
+        const wasabi = getProviderById('wasabi');
+        const server = 'https://s3.storage.example.net';
+        const options = { region: 'eu-central-1', endpoint: '' };
+        const shown = s3BlankEndpoint(wasabi, options, server);
+        expect(shown).toBe(server);
+        expect(shown).toBe(resolveProfileS3Location('wasabi', options, server).endpoint);
+        expect(resetShown('wasabi', options, server)).toBe(true);
+        // The reset stores the preset endpoint, which then wins over the host.
+        const restored = { ...options, endpoint: 'https://s3.eu-central-1.wasabisys.com' };
+        expect(resolveProfileS3Location('wasabi', restored, server).endpoint).toBe(restored.endpoint);
+        expect(resetShown('wasabi', restored, server)).toBe(false);
+    });
+
+    it('an AWS host in the server is not an explicit endpoint: the preset default shows', () => {
+        const options = { region: 'eu-central-1', endpoint: '' };
+        expect(s3BlankEndpoint(getProviderById('wasabi'), options, 's3.amazonaws.com')).toBe('https://s3.eu-central-1.wasabisys.com');
     });
 
     it('a template preset (Wasabi) shows the region endpoint once cleared, and no reset is needed', () => {
         const wasabi = getProviderById('wasabi');
         expect(wasabi?.defaults?.endpoint).toBeFalsy();
         expect(wasabi?.defaults?.endpointTemplate).toBeTruthy();
-        const shown = shownWhenBlank('wasabi', { region: 'eu-central-1' });
-        expect(shown).toBe('https://s3.eu-central-1.wasabisys.com');
-        expect(isEndpointCustomized(wasabi, { options: { region: 'eu-central-1', endpoint: '' } }, 443, true)).toBe(false);
+        expect(s3BlankEndpoint(wasabi, { region: 'eu-central-1' }, '')).toBe('https://s3.eu-central-1.wasabisys.com');
+        expect(resetShown('wasabi', { region: 'eu-central-1', endpoint: '' })).toBe(false);
     });
 
     it('a static preset shows its fixed endpoint once cleared', () => {
         const staticPreset = PROVIDERS.find((p) => p.protocol === 's3' && !p.isGeneric && p.defaults?.endpoint);
         expect(staticPreset).toBeTruthy();
-        expect(shownWhenBlank(staticPreset!.id)).toBe(staticPreset!.defaults!.endpoint);
+        expect(s3BlankEndpoint(staticPreset, {}, undefined)).toBe(staticPreset!.defaults!.endpoint);
     });
 
-    it('every S3 preset whose template needs only the region shows a non-empty default when blank', () => {
+    it('every S3 preset whose template needs only the region shows, blank, exactly what it connects to', () => {
         for (const p of PROVIDERS) {
             if (p.protocol !== 's3' || p.isGeneric) continue;
             const template = p.defaults?.endpointTemplate;
             if (p.defaults?.endpoint || (template && !template.replace(/\{region\}/g, '').includes('{'))) {
-                expect(shownWhenBlank(p.id), p.id).not.toBe('');
+                const shown = s3BlankEndpoint(p, {}, '');
+                expect(shown, p.id).not.toBe('');
+                expect(shown, p.id).toBe(resolveProfileS3Location(p.id, {}, '').endpoint || p.defaults?.endpoint);
             }
         }
     });
