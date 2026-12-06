@@ -1020,29 +1020,25 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                     )}
                 </div>
 
-                {/* Editor sidebar */}
+                {/* Editor sidebar: direct flex child of the row so its own
+                    `overflow-y-auto` stays height-constrained on short windows (7AYXfD). */}
                 {editMode && editorMetadata && (
-                    <div
-                        data-image-editor-shell
-                        aria-disabled={editingLocked || undefined}
-                        className={editingLocked ? 'pointer-events-none opacity-60' : undefined}
-                    >
-                        <ImageEditor
-                            file={file}
-                            metadata={editorMetadata}
-                            editState={editState}
-                            onEditStateChange={handleEditStateChange}
-                            onCropModeToggle={handleCropModeToggle}
-                            onCropApply={applyCropDraft}
-                            onCropCancel={cancelCrop}
-                            cropAspect={cropAspect}
-                            onCropAspectChange={setCropAspect}
-                            shownSize={shownSize}
-                            cropMode={cropMode}
-                            dirty={dirty}
-                            onSaveRequest={requestSave}
-                        />
-                    </div>
+                    <ImageEditor
+                        file={file}
+                        metadata={editorMetadata}
+                        editState={editState}
+                        onEditStateChange={handleEditStateChange}
+                        onCropModeToggle={handleCropModeToggle}
+                        onCropApply={applyCropDraft}
+                        onCropCancel={cancelCrop}
+                        cropAspect={cropAspect}
+                        onCropAspectChange={setCropAspect}
+                        shownSize={shownSize}
+                        cropMode={cropMode}
+                        dirty={dirty}
+                        onSaveRequest={requestSave}
+                        editingLocked={editingLocked}
+                    />
                 )}
             </div>
 

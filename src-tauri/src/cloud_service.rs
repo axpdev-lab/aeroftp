@@ -445,6 +445,8 @@ pub struct CloudService {
     #[cfg(test)]
     fail_keepboth_intent_begin: bool,
     #[cfg(test)]
+    fail_keepboth_fence_begin: bool,
+    #[cfg(test)]
     fail_keepboth_rename: bool,
     receipt_root_cache:
         std::sync::Mutex<Option<(PathBuf, LocalRootIdentity, Option<serde_json::Value>)>>,
@@ -553,6 +555,8 @@ impl CloudService {
             before_keepboth_rename: None,
             #[cfg(test)]
             fail_keepboth_intent_begin: false,
+            #[cfg(test)]
+            fail_keepboth_fence_begin: false,
             #[cfg(test)]
             fail_keepboth_rename: false,
             receipt_root_cache: std::sync::Mutex::new(None),
@@ -889,23 +893,46 @@ impl CloudService {
         }
     }
 
-    /// Drop the on-disk baseline and Cloud receipts for `row` (only the
-    /// spellings belonging to `row`, never a stale `remote_spellings` target),
-    /// publish the retirement so concurrent stale snapshots cannot overwrite
-    /// the drop, and establish a durable active recovery fence before any
-    /// filesystem rename (7AW0GU). If the rename fails (e.g. read-only dir),
-    /// both copies remain present and the active fence keeps the pair as a
-    /// Conflict on the next cycle instead of letting a newer remote overwrite
-    /// the local edit. If the process exits after rename and before download,
-    /// the missing baseline plus active fence prevents delete propagation so
-    /// the remote copy is downloaded.
-    /// Fail-closed: an index that cannot be read, parsed, or saved stops the
-    /// caller before any filesystem change, so KeepBoth never renames with the
-    /// old baseline still on disk.
+    /// Wrapper around `begin_sync_intents` for establishing the pre-rename
+    /// KeepBoth recovery fence so tests can inject a fence-creation failure
+    /// before any baseline is dropped (7AYfRC).
+    fn begin_keepboth_fence(
+        &self,
+        local: &str,
+        remote: &str,
+        paths: &[String],
+    ) -> Result<Vec<String>, String> {
+        #[cfg(test)]
+        if self.fail_keepboth_fence_begin {
+            return Err("injected KeepBoth recovery fence creation failure".to_string());
+        }
+        crate::sync::begin_sync_intents(local, remote, paths)
+    }
+
+    /// Establish a durable active recovery fence BEFORE dropping the on-disk
+    /// baseline and Cloud receipts for `row` (only the spellings belonging to
+    /// `row`, never a stale `remote_spellings` target), then atomically persist
+    /// the dropped baseline while keeping the recovery fence active (`active=1`,
+    /// 7AW0GU, 7AYfRC).
+    ///
+    /// Ordering guarantee:
+    /// - If fence creation fails, the operation stops before any baseline is
+    ///   dropped or any file is renamed.
+    /// - If the process stops after fence creation and before/during rename,
+    ///   the active fence keeps the pair as `Conflict` on the next cycle instead
+    ///   of letting a newer remote overwrite the local edit.
+    /// - If the process exits after rename and before download, the missing
+    ///   baseline plus active fence prevents delete propagation so the remote
+    ///   copy is downloaded.
     fn drop_baseline_for(&self, config: &CloudConfig, row: &FileComparison) -> Result<(), String> {
         let loaded = self.load_index_checked(config)?;
-        self.revoke_cloud_receipt(row);
         let owned = Self::row_owned_keys(row);
+        let local_str = config.local_folder.to_string_lossy().into_owned();
+        // Establish the active recovery fence FIRST, before any baseline drop
+        // or receipt revocation, so a fence-creation failure leaves the prior
+        // baseline intact (7AYfRC).
+        let fence_tokens = self.begin_keepboth_fence(&local_str, &config.remote_folder, &owned)?;
+        self.revoke_cloud_receipt(row);
         if let Some(mut index) = loaded {
             let mut removed_paths: Vec<String> = Vec::new();
             for key in &owned {
@@ -916,24 +943,12 @@ impl CloudService {
                 }
             }
             if !removed_paths.is_empty() {
-                let tokens = crate::sync::begin_sync_intents(
-                    &index.local_path,
-                    &index.remote_path,
-                    &removed_paths,
-                )?;
-                crate::sync::save_sync_index_with_intents(&index, &tokens)?;
-                // Record the retirement immediately so even if establishing the
-                // active recovery fence below fails, error writeback strips the
-                // already-retired keys instead of failing stale-publication.
+                // Atomically persist the dropped baseline and retirement tick
+                // while keeping `fence_tokens` active (`active = 1`) in SQLite.
+                crate::sync::save_sync_index_keeping_active_fences(&index, &fence_tokens)?;
                 self.record_dropped_baseline(row);
             }
         }
-        // Durable active recovery fence (active=1) that stays in place until
-        // KeepBoth lands, restores, or a later cycle completes a verified
-        // transfer for this path (7AW0GU).
-        let local_str = config.local_folder.to_string_lossy().into_owned();
-        let fence_tokens =
-            crate::sync::begin_sync_intents(&local_str, &config.remote_folder, &owned)?;
         if let Ok(mut fences) = self.keepboth_fence_tokens.lock() {
             fences.insert(row.relative_path.clone(), fence_tokens);
         }
@@ -1729,14 +1744,24 @@ impl CloudService {
                 .map(|rows| rows.clone())
                 .unwrap_or_default();
             let mut kb_exact_keys: Vec<String> = Vec::new();
+            let mut fallback_rows_by_rel: Option<HashMap<&str, Vec<&FileComparison>>> = None;
             for rel in &kb_rels {
                 if let Some(owned) = kb_owned_map.get(rel) {
                     kb_exact_keys.extend(owned.iter().cloned());
                 } else {
                     kb_exact_keys.push(rel.clone());
-                }
-                for row in rows.iter().filter(|r| &r.relative_path == rel) {
-                    kb_exact_keys.extend(Self::row_owned_keys(row));
+                    let by_rel = fallback_rows_by_rel.get_or_insert_with(|| {
+                        let mut map: HashMap<&str, Vec<&FileComparison>> = HashMap::new();
+                        for r in &rows {
+                            map.entry(r.relative_path.as_str()).or_default().push(r);
+                        }
+                        map
+                    });
+                    if let Some(matched) = by_rel.get(rel.as_str()) {
+                        for row in matched {
+                            kb_exact_keys.extend(Self::row_owned_keys(row));
+                        }
+                    }
                 }
             }
             let kb_exact_keys = Self::dedup_exact_paths(kb_exact_keys);
@@ -1830,6 +1855,23 @@ impl CloudService {
             }
         };
         if let Err(e) = crate::sync::save_sync_index_with_intents(&idx, &keepboth_tokens) {
+            // Saving the index failed after `begin_keepboth_intents` minted new
+            // active tokens for already-landed KeepBoth / recovery downloads:
+            // retire ONLY those exact tokens (`WHERE pair=?1 AND token=?2`) so
+            // a failed save does not rearm the fence and trigger a duplicate
+            // KeepBoth rename on the next cycle (7AOzFw, review 6213152952).
+            if !keepboth_tokens.is_empty() {
+                if let Err(retire_err) = crate::sync::retire_sync_intent_tokens(
+                    &idx.local_path,
+                    &idx.remote_path,
+                    &keepboth_tokens,
+                ) {
+                    tracing::warn!(
+                        "Failed to retire KeepBoth tokens after index save error: {}",
+                        retire_err
+                    );
+                }
+            }
             tracing::warn!("Failed to save AeroCloud sync index: {}", e);
             result
                 .errors
@@ -1885,11 +1927,40 @@ impl CloudService {
             .lock()
             .map(|keys| keys.clone())
             .unwrap_or_default();
+        let landed_snapshot = self
+            .landed
+            .lock()
+            .map(|rows| rows.clone())
+            .unwrap_or_default();
+        let has_landed_recovery = prior_index.is_some_and(|prior| {
+            !prior.pending_recovery_keys.is_empty()
+                && comparisons.iter().any(|row| {
+                    let key = row
+                        .local_relative_path
+                        .as_deref()
+                        .unwrap_or(&row.relative_path);
+                    landed_snapshot
+                        .get(&row.relative_path)
+                        .is_some_and(|done| done.modified != UNSETTLED_BASELINE)
+                        && (prior.pending_recovery_keys.contains(key)
+                            || prior.pending_recovery_keys.contains(&row.relative_path)
+                            || prior
+                                .pending_recovery_keys
+                                .iter()
+                                .filter(|k| prior.unverified_keys.contains(*k))
+                                .any(|k| {
+                                    crate::sync::nfc_path(k) == crate::sync::nfc_path(key)
+                                        || crate::sync::nfc_path(k)
+                                            == crate::sync::nfc_path(&row.relative_path)
+                                }))
+                })
+        });
         if unsettled.is_empty()
             && revoked.is_empty()
             && dropped.is_empty()
             && keepboth_landed.is_empty()
             && keepboth_restored.is_empty()
+            && !has_landed_recovery
         {
             return;
         }
@@ -1994,15 +2065,23 @@ impl CloudService {
             }
             Vec::new()
         };
+        let mut landed_publish_keys: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         if let Some((config, captured_root)) = transfer_context {
             let advance_all_landed =
                 config.update_only && config.sync_direction != CompareDirection::Bidirectional;
             let advance_keepboth = !keepboth_landed.is_empty() && root_unchanged;
-            if advance_all_landed || advance_keepboth {
-                let landed = self
-                    .landed
-                    .lock()
-                    .map(|rows| rows.clone())
+            let advance_recovery = has_landed_recovery && root_unchanged;
+            if advance_all_landed || advance_keepboth || advance_recovery {
+                let pending_recovery_nfc: std::collections::HashSet<String> = prior_index
+                    .map(|prior| {
+                        prior
+                            .pending_recovery_keys
+                            .iter()
+                            .filter(|k| prior.unverified_keys.contains(*k))
+                            .map(|k| crate::sync::nfc_path(k))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let mut transferred = Vec::new();
                 for row in comparisons
@@ -2010,10 +2089,18 @@ impl CloudService {
                     .filter(|row| !row.is_dir && !row.name_match_blocked)
                 {
                     let is_kb = advance_keepboth && keepboth_landed.contains(&row.relative_path);
-                    if !advance_all_landed && !is_kb {
+                    let key = row
+                        .local_relative_path
+                        .as_deref()
+                        .unwrap_or(&row.relative_path);
+                    let is_recovery = advance_recovery
+                        && (pending_recovery_nfc.contains(&crate::sync::nfc_path(key))
+                            || pending_recovery_nfc
+                                .contains(&crate::sync::nfc_path(&row.relative_path)));
+                    if !advance_all_landed && !is_kb && !is_recovery {
                         continue;
                     }
-                    let Some(done) = landed
+                    let Some(done) = landed_snapshot
                         .get(&row.relative_path)
                         .filter(|done| done.modified != UNSETTLED_BASELINE)
                     else {
@@ -2022,10 +2109,6 @@ impl CloudService {
                     let Some(size) = done.size else {
                         continue;
                     };
-                    let key = row
-                        .local_relative_path
-                        .as_deref()
-                        .unwrap_or(&row.relative_path);
                     if let Some(old) = row.baseline_key.as_ref().filter(|old| old.as_str() != key) {
                         idx.files.remove(old);
                     }
@@ -2038,10 +2121,12 @@ impl CloudService {
                             uploaded_at: None,
                         },
                     );
-                    if is_kb {
+                    if is_kb || is_recovery {
                         keepboth_publish_paths.push(key.to_string());
+                        landed_publish_keys.insert(key.to_string());
                         if key != row.relative_path {
                             keepboth_publish_paths.push(row.relative_path.clone());
+                            landed_publish_keys.insert(row.relative_path.clone());
                         }
                     }
                     transferred.push(row.clone());
@@ -2091,6 +2176,28 @@ impl CloudService {
             }
         };
         if let Err(e) = crate::sync::save_sync_index_with_intents(&idx, &tokens) {
+            // Retire ONLY tokens we just minted for already-landed KeepBoth /
+            // recovery downloads (never for `keepboth_restored` paths whose
+            // downloads failed) if the index save itself failed so the next
+            // cycle does not re-run KeepBoth (7AOzFw, review 6213152952).
+            let landed_tokens: Vec<String> = deduped_publish
+                .iter()
+                .zip(tokens.iter())
+                .filter(|(p, _)| landed_publish_keys.contains(*p))
+                .map(|(_, tok)| tok.clone())
+                .collect();
+            if !landed_tokens.is_empty() {
+                if let Err(retire_err) = crate::sync::retire_sync_intent_tokens(
+                    &idx.local_path,
+                    &idx.remote_path,
+                    &landed_tokens,
+                ) {
+                    tracing::warn!(
+                        "Failed to retire KeepBoth tokens after partial index save error: {}",
+                        retire_err
+                    );
+                }
+            }
             tracing::warn!("Failed to save AeroCloud sync index: {}", e);
             errors.push(format!("Failed to save AeroCloud sync index: {}", e));
         }
@@ -7120,10 +7227,10 @@ mod baseline_tests {
         });
     }
 
-    /// Greptile #1685 (7AOb2u): NFC and NFD spellings of the same filename must
-    /// deduplicate to a single intent token before `begin_sync_intents`, so
-    /// restoring a KeepBoth file with composed/decomposed spellings saves its
-    /// baseline cleanly without rejecting a superseded duplicate token.
+    /// Greptile #1685 (7AOb2u) & CodeRabbit (7AYfRb): NFC and NFD spellings of
+    /// the same filename passed in one batch share one underlying intent token
+    /// while preserving positional output length (`tokens.len() == paths.len()`)
+    /// so positional bulk IPC callers (`remoteSyncRunner.ts`) never fail.
     #[test]
     fn keepboth_intent_paths_deduplicate_nfc_and_nfd_spellings() {
         with_isolated_index(async {
@@ -7131,26 +7238,39 @@ mod baseline_tests {
             let local_str = root.path().to_string_lossy().into_owned();
             let nfc = "caf\u{00e9}.txt".to_string();
             let nfd = "cafe\u{0301}.txt".to_string();
-            let exact = CloudService::dedup_exact_paths(vec![nfc.clone(), nfd.clone()]);
-            assert_eq!(exact.len(), 2, "exact dedup preserves both spellings");
-            let mut idx = SyncIndex::new(local_str.clone(), "/remote".to_string());
-            idx.files.insert(
-                nfc,
-                SyncIndexEntry {
-                    size: 10,
-                    modified: Some(Utc::now()),
-                    is_dir: false,
-                    uploaded_at: None,
-                },
+            let distinct = "plain.txt".to_string();
+            let exact =
+                CloudService::dedup_exact_paths(vec![nfc.clone(), nfd.clone(), distinct.clone()]);
+            assert_eq!(
+                exact.len(),
+                3,
+                "exact dedup preserves all distinct spellings"
             );
+            let mut idx = SyncIndex::new(local_str.clone(), "/remote".to_string());
+            let entry = SyncIndexEntry {
+                size: 10,
+                modified: Some(Utc::now()),
+                is_dir: false,
+                uploaded_at: None,
+            };
+            idx.files.insert(nfc, entry.clone());
+            idx.files.insert(distinct, entry);
             let tokens = crate::sync::begin_sync_intents(&local_str, "/remote", &exact).unwrap();
             assert_eq!(
                 tokens.len(),
-                1,
-                "NFC and NFD spellings passed in one batch must mint a single intent token"
+                exact.len(),
+                "positional IPC requires one token per input path"
+            );
+            assert_eq!(
+                tokens[0], tokens[1],
+                "NFC and NFD twins in the same batch must share one intent token"
+            );
+            assert_ne!(
+                tokens[0], tokens[2],
+                "distinct filename control must receive its own intent token"
             );
             crate::sync::save_sync_index_with_intents(&idx, &tokens)
-                .expect("deduplicated NFC/NFD intent token must save cleanly");
+                .expect("positional NFC/NFD + distinct intent tokens must save cleanly");
         });
     }
 
@@ -7763,6 +7883,480 @@ mod baseline_tests {
                     }
                 }
             }
+        });
+    }
+
+    /// CodeRabbit review 6213152952 (cloud_service.rs:1807 / 7AOzFw): if
+    /// `save_sync_index_with_intents` fails AFTER `begin_keepboth_intents`
+    /// succeeds for a landed KeepBoth transfer, those newly minted tokens must
+    /// be retired so the next cycle classifies the pair as Identical rather
+    /// than re-running KeepBoth.
+    #[test]
+    fn keepboth_failed_index_save_after_token_begin_does_not_rearm_fence() {
+        with_isolated_index(async {
+            let base = tempfile::tempdir().unwrap();
+            let root = base.path().join("active");
+            std::fs::create_dir(&root).unwrap();
+            let local_str = root.to_string_lossy().into_owned();
+            let _cleanup = IndexCleanupGuard(
+                crate::sync::sync_index_dir()
+                    .ok()
+                    .map(|dir| dir.join(crate::sync::index_filename(&local_str, "/remote"))),
+            );
+            let local = root.join("f.txt");
+            std::fs::write(&local, b"local-v1").unwrap();
+            let mut config = cfg(
+                CompareDirection::Bidirectional,
+                false,
+                ConflictStrategy::KeepBoth,
+            );
+            config.enabled = true;
+            config.local_folder = root.clone();
+            config.remote_folder = "/remote".to_string();
+            let mut provider = MemoryProvider {
+                cwd: "/remote".to_string(),
+                ..Default::default()
+            };
+            provider.put("/remote/f.txt", b"remote-v1");
+            let svc = CloudService::new();
+            svc.init(config.clone()).await;
+            let plan = svc
+                .build_sync_plan_with_provider(&mut provider, &config, false)
+                .await
+                .unwrap();
+            for row in &plan.comparisons {
+                svc.process_comparison_with_provider(
+                    &mut provider,
+                    &config,
+                    row,
+                    plan.update_policy,
+                )
+                .await
+                .unwrap();
+            }
+            let _fail_save = crate::sync::fail_next_sync_index_save_for_test(
+                &local_str,
+                "/remote",
+                "injected atomic_write failure after begin_keepboth_intents",
+            );
+            let mut result = SyncOperationResult {
+                uploaded: 0,
+                downloaded: 1,
+                deleted: 0,
+                skipped: 0,
+                skipped_details: Vec::new(),
+                conflicts: 0,
+                errors: Vec::new(),
+                duration_secs: 0,
+                file_details: Vec::new(),
+            };
+            svc.save_post_sync_index(&plan, &mut result, &config);
+            assert!(
+                result
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("Failed to save AeroCloud sync index")),
+                "index save failure must be reported: {result:?}"
+            );
+
+            // Next cycle must see no pending recovery fence and classify f.txt as Identical.
+            let svc2 = CloudService::new();
+            svc2.init(config.clone()).await;
+            let plan2 = svc2
+                .build_sync_plan_with_provider(&mut provider, &config, false)
+                .await
+                .unwrap();
+            assert!(
+                plan2
+                    .index
+                    .as_ref()
+                    .is_none_or(|idx| idx.pending_recovery_keys.is_empty()),
+                "failed save must not leave KeepBoth fence active: {:?}",
+                plan2.index.as_ref().map(|i| &i.pending_recovery_keys)
+            );
+            assert!(
+                !plan2.comparisons.iter().any(|c| c.relative_path == "f.txt"),
+                "landed KeepBoth file must classify as Identical on next cycle: {:?}",
+                plan2.comparisons
+            );
+        });
+    }
+
+    /// CodeRabbit #1685 (7AYfRC): `drop_baseline_for` must create the recovery
+    /// fence BEFORE dropping the baseline, so a fence-creation failure leaves
+    /// the prior baseline intact and the next scan classifies both edited
+    /// copies as `Conflict` rather than letting a newer remote overwrite local.
+    #[test]
+    fn keepboth_fence_failure_preserves_baseline_and_next_scan_stays_conflict() {
+        with_isolated_index(async {
+            let base = tempfile::tempdir().unwrap();
+            let root = base.path().join("active");
+            std::fs::create_dir(&root).unwrap();
+            let local_str = root.to_string_lossy().into_owned();
+            let _cleanup = IndexCleanupGuard(
+                crate::sync::sync_index_dir()
+                    .ok()
+                    .map(|dir| dir.join(crate::sync::index_filename(&local_str, "/remote"))),
+            );
+            let base_time = Utc::now() - chrono::Duration::seconds(600);
+            let local_edit_time = Utc::now() - chrono::Duration::seconds(120);
+            let remote_newer_time = Utc::now() - chrono::Duration::seconds(10);
+
+            let local = root.join("doc.txt");
+            std::fs::write(&local, b"local-edit-precious").unwrap();
+            crate::preserve_remote_mtime_dt(&local, Some(local_edit_time));
+
+            // Persist a prior baseline predating both edits.
+            let mut prior = SyncIndex::new(local_str.clone(), "/remote".to_string());
+            prior.files.insert(
+                "doc.txt".to_string(),
+                SyncIndexEntry {
+                    size: 4,
+                    modified: Some(base_time),
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+            crate::sync::save_sync_index_with_intents(&prior, &[]).unwrap();
+
+            let mut config = cfg(
+                CompareDirection::Bidirectional,
+                false,
+                ConflictStrategy::KeepBoth,
+            );
+            config.enabled = true;
+            config.local_folder = root.clone();
+            config.remote_folder = "/remote".to_string();
+            let mut provider = MemoryProvider {
+                cwd: "/remote".to_string(),
+                ..Default::default()
+            };
+            provider.put_at("/remote/doc.txt", b"remote-newer-v2", remote_newer_time);
+
+            let mut svc = CloudService::new();
+            svc.fail_keepboth_fence_begin = true;
+            svc.init(config.clone()).await;
+            let plan = svc
+                .build_sync_plan_with_provider(&mut provider, &config, false)
+                .await
+                .unwrap();
+            let row = plan
+                .comparisons
+                .iter()
+                .find(|c| c.relative_path == "doc.txt")
+                .expect("doc.txt is in conflict");
+            assert_eq!(row.status, SyncStatus::Conflict);
+            let err = svc
+                .process_comparison_with_provider(&mut provider, &config, row, plan.update_policy)
+                .await
+                .expect_err("injected fence failure must abort KeepBoth before dropping baseline");
+            assert!(err.contains("fence"), "{err}");
+
+            // Prior baseline must remain intact on disk.
+            let loaded = crate::sync::load_sync_index(&local_str, "/remote")
+                .unwrap()
+                .expect("baseline index intact");
+            assert!(
+                loaded.files.contains_key("doc.txt"),
+                "failed fence creation must not drop the baseline"
+            );
+
+            // Next scan still classifies both edited copies as Conflict (never RemoteNewer/Download).
+            let svc2 = CloudService::new();
+            svc2.init(config.clone()).await;
+            let plan2 = svc2
+                .build_sync_plan_with_provider(&mut provider, &config, false)
+                .await
+                .unwrap();
+            let row2 = plan2
+                .comparisons
+                .iter()
+                .find(|c| c.relative_path == "doc.txt")
+                .expect("doc.txt present on next scan");
+            assert_eq!(
+                row2.status,
+                SyncStatus::Conflict,
+                "local edit must stay Conflict and never be overwritten by newer remote"
+            );
+            assert_ne!(
+                svc2.resolve_action(&config, row2, plan2.update_policy),
+                SyncAction::Download
+            );
+            assert_eq!(std::fs::read(&local).unwrap(), b"local-edit-precious");
+        });
+    }
+
+    /// CodeRabbit #1685 (7AYfRH): a failed KeepBoth rename on NFC `café.txt`
+    /// must fence only that exact pair, NEVER an unchanged independent NFD
+    /// twin `cafe\u{0301}.txt` on disk; meanwhile a genuine alias (NFD local
+    /// paired with NFC remote) must still be fenced as Conflict.
+    #[test]
+    fn keepboth_failed_rename_fence_does_not_fence_independent_unicode_twin_but_fences_genuine_alias(
+    ) {
+        with_isolated_index(async {
+            let nfc = "caf\u{00e9}.txt";
+            let nfd = "cafe\u{0301}.txt";
+
+            // Case 1: independent NFC + NFD twins on both sides.
+            {
+                let base = tempfile::tempdir().unwrap();
+                let root = base.path().join("twins");
+                std::fs::create_dir(&root).unwrap();
+                let local_str = root.to_string_lossy().into_owned();
+                let _cleanup = IndexCleanupGuard(
+                    crate::sync::sync_index_dir()
+                        .ok()
+                        .map(|dir| dir.join(crate::sync::index_filename(&local_str, "/remote"))),
+                );
+                let t_equal = Utc::now() - chrono::Duration::seconds(300);
+                std::fs::write(root.join(nfc), b"nfc-local-edit").unwrap();
+                std::fs::write(root.join(nfd), b"nfd-unchanged").unwrap();
+                crate::preserve_remote_mtime_dt(&root.join(nfd), Some(t_equal));
+
+                // Skip on filesystems that normalize filenames (e.g. APFS/HFS+)
+                // where NFC and NFD cannot coexist as independent files.
+                let entries: Vec<String> = std::fs::read_dir(&root)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                if entries.len() == 2 {
+                    let mut config = cfg(
+                        CompareDirection::Bidirectional,
+                        false,
+                        ConflictStrategy::KeepBoth,
+                    );
+                    config.enabled = true;
+                    config.local_folder = root.clone();
+                    config.remote_folder = "/remote".to_string();
+                    let mut provider = MemoryProvider {
+                        cwd: "/remote".to_string(),
+                        ..Default::default()
+                    };
+                    provider.put(&format!("/remote/{nfc}"), b"nfc-remote-edit");
+                    provider.put_at(&format!("/remote/{nfd}"), b"nfd-unchanged", t_equal);
+
+                    let mut svc = CloudService::new();
+                    svc.fail_keepboth_rename = true;
+                    svc.init(config.clone()).await;
+                    let plan = svc
+                        .build_sync_plan_with_provider(&mut provider, &config, false)
+                        .await
+                        .unwrap();
+                    let nfc_row = plan
+                        .comparisons
+                        .iter()
+                        .find(|c| c.relative_path == nfc)
+                        .expect("NFC row in conflict");
+                    assert!(svc
+                        .process_comparison_with_provider(
+                            &mut provider,
+                            &config,
+                            nfc_row,
+                            plan.update_policy,
+                        )
+                        .await
+                        .is_err());
+
+                    // Next cycle: NFC stays Conflict; independent unchanged NFD stays Identical!
+                    let svc2 = CloudService::new();
+                    svc2.init(config.clone()).await;
+                    let plan2 = svc2
+                        .build_sync_plan_with_provider(&mut provider, &config, false)
+                        .await
+                        .unwrap();
+                    let nfc_row2 = plan2
+                        .comparisons
+                        .iter()
+                        .find(|c| c.relative_path == nfc)
+                        .expect("fenced NFC row must remain Conflict");
+                    assert_eq!(nfc_row2.status, SyncStatus::Conflict);
+                    assert!(
+                        !plan2.comparisons.iter().any(|c| c.relative_path == nfd),
+                        "unchanged independent NFD twin must NOT be fenced as Conflict: {:?}",
+                        plan2.comparisons
+                    );
+                }
+            }
+
+            // Case 2: genuine alias control (local NFD paired with remote NFC).
+            {
+                let base = tempfile::tempdir().unwrap();
+                let root = base.path().join("alias");
+                std::fs::create_dir(&root).unwrap();
+                let local_str = root.to_string_lossy().into_owned();
+                let _cleanup = IndexCleanupGuard(
+                    crate::sync::sync_index_dir()
+                        .ok()
+                        .map(|dir| dir.join(crate::sync::index_filename(&local_str, "/remote"))),
+                );
+                let t_base = Utc::now() - chrono::Duration::seconds(600);
+                let t_edit = Utc::now() - chrono::Duration::seconds(120);
+                std::fs::write(root.join(nfd), b"alias-v1-local").unwrap();
+                crate::preserve_remote_mtime_dt(&root.join(nfd), Some(t_edit));
+
+                let mut prior = SyncIndex::new(local_str.clone(), "/remote".to_string());
+                prior.files.insert(
+                    nfd.to_string(),
+                    SyncIndexEntry {
+                        size: 4,
+                        modified: Some(t_base),
+                        is_dir: false,
+                        uploaded_at: None,
+                    },
+                );
+                prior
+                    .remote_spellings
+                    .insert(nfd.to_string(), nfc.to_string());
+                crate::sync::save_sync_index_with_intents(&prior, &[]).unwrap();
+
+                let mut config = cfg(
+                    CompareDirection::Bidirectional,
+                    false,
+                    ConflictStrategy::KeepBoth,
+                );
+                config.enabled = true;
+                config.local_folder = root.clone();
+                config.remote_folder = "/remote".to_string();
+                let mut provider = MemoryProvider {
+                    cwd: "/remote".to_string(),
+                    ..Default::default()
+                };
+                provider.put_at(&format!("/remote/{nfc}"), b"alias-v2-remote", Utc::now());
+
+                let mut svc = CloudService::new();
+                svc.fail_keepboth_rename = true;
+                svc.init(config.clone()).await;
+                let plan = svc
+                    .build_sync_plan_with_provider(&mut provider, &config, false)
+                    .await
+                    .unwrap();
+                let alias_row = plan
+                    .comparisons
+                    .iter()
+                    .find(|c| c.relative_path == nfd || c.relative_path == nfc)
+                    .expect("alias row present");
+                assert_eq!(alias_row.status, SyncStatus::Conflict);
+                assert!(svc
+                    .process_comparison_with_provider(
+                        &mut provider,
+                        &config,
+                        alias_row,
+                        plan.update_policy,
+                    )
+                    .await
+                    .is_err());
+
+                // Even if metadata converges, the genuine alias MUST remain fenced as Conflict.
+                let svc2 = CloudService::new();
+                svc2.init(config.clone()).await;
+                let plan2 = svc2
+                    .build_sync_plan_with_provider(&mut provider, &config, false)
+                    .await
+                    .unwrap();
+                let alias_row2 = plan2
+                    .comparisons
+                    .iter()
+                    .find(|c| c.relative_path == nfd || c.relative_path == nfc)
+                    .expect("genuine alias must remain fenced as Conflict");
+                assert_eq!(alias_row2.status, SyncStatus::Conflict);
+            }
+        });
+    }
+
+    /// CodeRabbit review 6213152952 (cloud_service.rs:1882): after an
+    /// interrupted KeepBoth rename leaves a recovery fence, if the next cycle's
+    /// ordinary Download lands while a sibling transfer fails, partial
+    /// writeback (`save_unsettled_into`) must still retire the recovery fence so
+    /// the following cycle classifies the pair as Identical.
+    #[test]
+    fn partial_writeback_retires_fence_for_landed_recovery_download_when_sibling_fails() {
+        with_isolated_index(async {
+            let base = tempfile::tempdir().unwrap();
+            let root = base.path().join("recovery-partial");
+            std::fs::create_dir(&root).unwrap();
+            let local_str = root.to_string_lossy().into_owned();
+            let _cleanup = IndexCleanupGuard(
+                crate::sync::sync_index_dir()
+                    .ok()
+                    .map(|dir| dir.join(crate::sync::index_filename(&local_str, "/remote"))),
+            );
+            let t_remote = Utc::now() - chrono::Duration::seconds(60);
+
+            // Simulate state left after an interrupted KeepBoth rename:
+            // active recovery fence for "rec.txt", no local "rec.txt" yet.
+            crate::sync::begin_sync_intents(&local_str, "/remote", &["rec.txt".to_string()])
+                .unwrap();
+
+            let mut config = cfg(
+                CompareDirection::Bidirectional,
+                false,
+                ConflictStrategy::KeepBoth,
+            );
+            config.enabled = true;
+            config.local_folder = root.clone();
+            config.remote_folder = "/remote".to_string();
+            let mut provider = MemoryProvider {
+                cwd: "/remote".to_string(),
+                ..Default::default()
+            };
+            provider.put_at("/remote/rec.txt", b"recovered-data", t_remote);
+
+            let svc = CloudService::new();
+            svc.init(config.clone()).await;
+            let plan = svc
+                .build_sync_plan_with_provider(&mut provider, &config, false)
+                .await
+                .unwrap();
+            let rec_row = plan
+                .comparisons
+                .iter()
+                .find(|c| c.relative_path == "rec.txt")
+                .expect("rec.txt scheduled for download");
+            svc.process_comparison_with_provider(
+                &mut provider,
+                &config,
+                rec_row,
+                plan.update_policy,
+            )
+            .await
+            .unwrap();
+            // Simulate a sibling transfer failing -> triggers `save_unsettled_into`.
+            let mut errors = vec!["sibling failed".to_string()];
+            svc.save_unsettled_into(
+                &plan.local_str,
+                &plan.remote_str,
+                &plan.comparisons,
+                plan.index.as_ref(),
+                None,
+                Some((&config, plan.update_policy.root_identity)),
+                &mut errors,
+            );
+            assert_eq!(errors, vec!["sibling failed".to_string()]);
+
+            // Next cycle: no pending recovery key and rec.txt classifies as Identical.
+            let svc2 = CloudService::new();
+            svc2.init(config.clone()).await;
+            let plan2 = svc2
+                .build_sync_plan_with_provider(&mut provider, &config, false)
+                .await
+                .unwrap();
+            assert!(
+                plan2
+                    .index
+                    .as_ref()
+                    .is_none_or(|idx| idx.pending_recovery_keys.is_empty()),
+                "partial writeback must retire landed recovery download fence: {:?}",
+                plan2.index.as_ref().map(|i| &i.pending_recovery_keys)
+            );
+            assert!(
+                !plan2
+                    .comparisons
+                    .iter()
+                    .any(|c| c.relative_path == "rec.txt"),
+                "recovered file must classify as Identical on next cycle: {:?}",
+                plan2.comparisons
+            );
         });
     }
 
@@ -9399,6 +9993,11 @@ mod baseline_tests {
                 path.to_string(),
                 (content.to_vec(), Utc::now().to_rfc3339()),
             );
+        }
+
+        fn put_at(&mut self, path: &str, content: &[u8], modified: chrono::DateTime<Utc>) {
+            self.stored
+                .insert(path.to_string(), (content.to_vec(), modified.to_rfc3339()));
         }
 
         fn entry(&self, path: &str) -> Option<ProviderRemoteEntry> {

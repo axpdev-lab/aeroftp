@@ -3576,9 +3576,10 @@ fn load_index_with_intents_in(
         Err(_) => quarantine_every_baseline(&tx, &pair, index.files.keys().cloned())?,
     }
     let pending = pending_intents_in(&tx, &pair)?;
+    let exact_pending = pending_intent_exact_paths_in(&tx, &pair)?;
     // Pending new files have no baseline yet, but still need visible recovery.
     let has_pending = !pending.is_empty();
-    fence_index(&mut index, &pending);
+    fence_index_with_exact(&mut index, &pending, &exact_pending);
     // Read in the transaction that read the file: a retirement published
     // after this read has a later tick.
     index.read_seq = Some(current_intent_tick(&tx)?);
@@ -4173,7 +4174,7 @@ fn begin_intents_in(
             group.push(path.clone());
         }
     }
-    let mut tokens = Vec::with_capacity(order.len());
+    let mut token_by_nfc: HashMap<String, String> = HashMap::with_capacity(order.len());
     for norm in order {
         let token = uuid::Uuid::new_v4().to_string();
         tx.execute(
@@ -4196,9 +4197,16 @@ fn begin_intents_in(
                 .map_err(|e| e.to_string())?;
             }
         }
-        tokens.push(token);
+        token_by_nfc.insert(norm, token);
     }
     tx.commit().map_err(|e| e.to_string())?;
+    // Return one token per input position in request order so positional IPC
+    // callers (`remoteSyncRunner.ts` bulk batches) get `tokens.len() == paths.len()`,
+    // while NFC/NFD twins in the same batch share their group's token (7AYfRb).
+    let tokens = paths
+        .iter()
+        .map(|path| token_by_nfc[&nfc_path(path)].clone())
+        .collect();
     Ok(tokens)
 }
 
@@ -4257,6 +4265,34 @@ fn pending_intents_in(
         .map_err(|e| e.to_string())
 }
 
+/// Exact spellings recorded in `intent_exact` for each currently active intent
+/// row (`intents.path` -> exact spellings owned by that active token), so
+/// recovery fencing targets only the exact pair that failed rather than an
+/// independent Unicode twin sharing the same NFC form (7AYfRH).
+fn pending_intent_exact_paths_in(
+    conn: &rusqlite::Connection,
+    pair: &str,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT i.path, e.exact_path FROM intents i
+             JOIN intent_exact e ON e.pair = i.pair AND e.token = i.token
+             WHERE i.pair=?1 AND i.active=1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([pair], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let (norm, exact) = row.map_err(|e| e.to_string())?;
+        out.entry(norm).or_default().push(exact);
+    }
+    Ok(out)
+}
+
 pub fn snapshot_sync_intents(local: &str, remote: &str) -> Result<HashMap<String, String>, String> {
     // Import recovery evidence before the frontend is allowed to replace its
     // journal with a fresh plan. An unreadable index must not become empty.
@@ -4274,18 +4310,41 @@ pub fn snapshot_sync_intents(local: &str, remote: &str) -> Result<HashMap<String
         .map_err(|e| e.to_string())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn fence_index(index: &mut SyncIndex, pending: &HashMap<String, String>) {
-    let fenced: Vec<String> = pending
-        .keys()
-        .cloned()
-        .chain(
-            index
-                .files
-                .keys()
-                .filter(|key| pending.contains_key(&nfc_path(key)))
-                .cloned(),
-        )
-        .collect();
+    fence_index_with_exact(index, pending, &HashMap::new());
+}
+
+fn fence_index_with_exact(
+    index: &mut SyncIndex,
+    pending: &HashMap<String, String>,
+    exact_by_nfc: &HashMap<String, Vec<String>>,
+) {
+    let mut fenced: Vec<String> = Vec::new();
+    let mut fallback_nfc: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut exact_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for norm in pending.keys() {
+        if let Some(exacts) = exact_by_nfc.get(norm).filter(|v| !v.is_empty()) {
+            for exact in exacts {
+                fenced.push(exact.clone());
+                exact_set.insert(exact.as_str());
+            }
+        } else {
+            fenced.push(norm.clone());
+            fallback_nfc.insert(norm.as_str());
+        }
+    }
+    for key in index.files.keys() {
+        let remote = index.remote_spellings.get(key);
+        let matches_exact = exact_set.contains(key.as_str())
+            || remote.is_some_and(|r| exact_set.contains(r.as_str()));
+        let matches_fallback = !fallback_nfc.is_empty()
+            && (fallback_nfc.contains(nfc_path(key).as_str())
+                || remote.is_some_and(|r| fallback_nfc.contains(nfc_path(r).as_str())));
+        if matches_exact || matches_fallback {
+            fenced.push(key.clone());
+        }
+    }
     index.unverified_keys.extend(fenced.iter().cloned());
     index.pending_recovery_keys.extend(fenced);
 }
@@ -4308,6 +4367,20 @@ fn save_index_with_trust_in(
     index: &SyncIndex,
     tokens: &[String],
     page_target: Option<&str>,
+) -> Result<(), String> {
+    save_index_with_trust_and_fence_in(conn, path, index, tokens, page_target, false)
+}
+
+/// Core index save; when `keep_active` is true, records the retirement tick and
+/// writes the index without clearing `intents.active`, keeping the pre-created
+/// recovery fence durable across a KeepBoth baseline drop (7AYfRC).
+fn save_index_with_trust_and_fence_in(
+    conn: &mut rusqlite::Connection,
+    path: &Path,
+    index: &SyncIndex,
+    tokens: &[String],
+    page_target: Option<&str>,
+    keep_active: bool,
 ) -> Result<(), String> {
     let pair = index_filename(&index.local_path, &index.remote_path);
     let tx = conn
@@ -4386,12 +4459,14 @@ fn save_index_with_trust_in(
     } else {
         next_intent_tick(&tx)?
     };
-    for token in tokens {
-        tx.execute(
-            "UPDATE intents SET active=0 WHERE pair=?1 AND token=?2",
-            rusqlite::params![pair, token],
-        )
-        .map_err(|e| e.to_string())?;
+    if !keep_active {
+        for token in tokens {
+            tx.execute(
+                "UPDATE intents SET active=0 WHERE pair=?1 AND token=?2",
+                rusqlite::params![pair, token],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
     // A completed token keeps its begin tick while its intent row still
     // accepts it: a repeated save of the same snapshot is checked as the
@@ -4540,6 +4615,29 @@ pub fn save_sync_index_with_intents(index: &SyncIndex, tokens: &[String]) -> Res
     }
     let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
     save_index_with_intents_in(&mut intent_connection()?, &path, index, tokens)
+}
+
+/// Atomically persist an updated sync index (e.g. dropping a KeepBoth baseline)
+/// while keeping the pre-created recovery fence tokens active (`active = 1`)
+/// and recording the retirement tick so stale writers cannot restore the
+/// dropped baseline (7AYfRC).
+pub fn save_sync_index_keeping_active_fences(
+    index: &SyncIndex,
+    tokens: &[String],
+) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let pair_key = index_filename(&index.local_path, &index.remote_path);
+        if let Some(err) = FAIL_NEXT_INDEX_SAVE
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&pair_key))
+        {
+            return Err(err);
+        }
+    }
+    let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
+    save_index_with_trust_and_fence_in(&mut intent_connection()?, &path, index, tokens, None, true)
 }
 
 /// Bytes at stake for one classified path: the larger side, directories zero.
@@ -5086,20 +5184,30 @@ pub fn classify_with_summary(
     let pairs = crate::sync_names::pair_paths(&local_files, &remote_files);
     let excludes = options.excludes_or_everything();
     let index_by_nfc = index.map(index_keys_by_nfc);
-    let mut recovery_paths = std::collections::HashSet::new();
+    let mut recovery_exact: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut recovery_by_nfc: HashMap<String, Vec<&str>> = HashMap::new();
     if let Some(index) = index {
         // Not every unverified key: one the separator migration rewrote has
         // no interrupted writer behind it, and its equal pair may converge.
         // A key a caller has since taken out of `unverified_keys` is no
-        // longer held either.
+        // longer held either. Retain exact spellings so a fence on one Unicode
+        // spelling never matches an independent twin (7AYfRH).
         for key in index
             .pending_recovery_keys
             .iter()
             .filter(|key| index.unverified_keys.contains(*key))
         {
-            recovery_paths.insert(nfc_path(key));
+            recovery_exact.insert(key.as_str());
+            recovery_by_nfc
+                .entry(nfc_path(key))
+                .or_default()
+                .push(key.as_str());
             if let Some(remote) = index.remote_spellings.get(key) {
-                recovery_paths.insert(nfc_path(remote));
+                recovery_exact.insert(remote.as_str());
+                recovery_by_nfc
+                    .entry(nfc_path(remote))
+                    .or_default()
+                    .push(remote.as_str());
             }
         }
     }
@@ -5253,12 +5361,27 @@ pub fn classify_with_summary(
         // An interrupted writer may still be alive. Equal scan metadata alone
         // cannot retire its generation. Expose a conflict requiring an explicit
         // verified transfer, rather than silently hiding a fence forever.
-        let recovery_required = !is_dir
-            && !pair.blocked
-            && local.is_some()
-            && remote.is_some()
-            && (recovery_paths.contains(&nfc_path(&path))
-                || recovery_paths.contains(&nfc_path(&pair.remote_path)));
+        // Match by exact spelling first, and fall back to NFC only when no
+        // other current file owns the fenced spelling (genuine alias, not an
+        // independent Unicode twin, 7AYfRH).
+        let matches_recovery = recovery_exact.contains(path.as_str())
+            || recovery_exact.contains(pair.remote_path.as_str())
+            || recovery_by_nfc.get(&nfc_path(&path)).is_some_and(|keys| {
+                keys.iter().any(|k| {
+                    !alias_has_other_owner(k, &path, &local_prefixes)
+                        && !alias_has_other_owner(k, &pair.remote_path, &remote_prefixes)
+                })
+            })
+            || recovery_by_nfc
+                .get(&nfc_path(&pair.remote_path))
+                .is_some_and(|keys| {
+                    keys.iter().any(|k| {
+                        !alias_has_other_owner(k, &path, &local_prefixes)
+                            && !alias_has_other_owner(k, &pair.remote_path, &remote_prefixes)
+                    })
+                });
+        let recovery_required =
+            !is_dir && !pair.blocked && local.is_some() && remote.is_some() && matches_recovery;
         let status = if recovery_required {
             SyncStatus::Conflict
         } else {

@@ -2213,6 +2213,15 @@ impl SpeedLimits {
 pub(crate) static EXITING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+type ExitOutcomeRx = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
+/// Tracks the in-flight owning teardown's completion outcome so a concurrent
+/// quit caller that observes `EXITING == true` waits for that teardown's real
+/// result instead of immediately returning `Ok(false)` while leaving a stopped
+/// AeroCloud worker unrecovered on failure (7AYfRJ).
+static EXIT_ACTIVE: std::sync::LazyLock<std::sync::Mutex<Option<ExitOutcomeRx>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
 /// Wait boundedly for any admitted native sync/copy/upload work to finish after
 /// `EXITING` has refused new admissions (7AWzYf, 7AKkGg, 7AOzGJ).
 async fn wait_for_native_work_settled_with(
@@ -2239,15 +2248,19 @@ async fn wait_for_native_work_settled_with(
 /// native uploads/copies/renames to settle (aborting without touching mounts if
 /// work is still active past the timeout, 7AOzGJ), stops GUI mounts and vault
 /// mounts, then rechecks native work before committing exit (7AKkGg).
+/// If another quit already owns `exiting`, waits for that owning teardown's
+/// outcome and returns `Ok(false)` only if it succeeded, or `Err(msg)` if it
+/// failed so the waiting caller can restart any worker it stopped (7AYfRJ).
 /// If native work does not settle or any mount teardown fails, clears `exiting`
 /// and returns `Err` so the app stays open and quit remains retryable without
 /// disturbing mounts that already stopped (outside-diff mount_manager.rs:958,
 /// 7AWzYf).
 ///
 /// Returns `Ok(true)` when this caller completed teardown and should terminate
-/// the process, or `Ok(false)` if another quit is already in progress.
+/// the process, or `Ok(false)` if another quit owned teardown and succeeded.
 async fn run_exit_teardown_on<S, M, MFut, V, VFut>(
     exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
     is_settled: S,
     stop_mounts: M,
     stop_vaults: V,
@@ -2260,15 +2273,48 @@ where
     V: FnOnce() -> VFut,
     VFut: std::future::Future<Output = Result<(), Vec<String>>>,
 {
-    if exiting.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return Ok(false);
+    enum Claim {
+        Owner(tokio::sync::watch::Sender<Option<Result<(), String>>>),
+        Wait(Option<ExitOutcomeRx>),
     }
+    let claim = {
+        let mut slot = active.lock().unwrap_or_else(|p| p.into_inner());
+        if exiting.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            Claim::Wait(slot.clone())
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            *slot = Some(rx);
+            Claim::Owner(tx)
+        }
+    };
+    let outcome_tx = match claim {
+        Claim::Owner(tx) => tx,
+        Claim::Wait(Some(mut rx)) => {
+            return match rx.wait_for(|v| v.is_some()).await {
+                Ok(val) => match val.as_ref() {
+                    Some(Ok(())) => Ok(false),
+                    Some(Err(err)) => Err(err.clone()),
+                    None => Err("Concurrent quit teardown did not report an outcome".to_string()),
+                },
+                Err(_) => Err("Concurrent quit teardown aborted unexpectedly".to_string()),
+            };
+        }
+        Claim::Wait(None) => return Ok(false),
+    };
+
+    let fail = |msg: String| -> Result<bool, String> {
+        let mut slot = active.lock().unwrap_or_else(|p| p.into_inner());
+        exiting.store(false, std::sync::atomic::Ordering::SeqCst);
+        *slot = None;
+        let _ = outcome_tx.send(Some(Err(msg.clone())));
+        Err(msg)
+    };
+
     info!("exit_app: explicit quit requested, shutting down");
     if !wait_for_native_work_settled_with(&is_settled, native_wait).await {
-        exiting.store(false, std::sync::atomic::Ordering::SeqCst);
         let msg = "Active file transfer did not finish in time; wait for it to finish and try quitting again".to_string();
         warn!("exit_app: {msg}");
-        return Err(msg);
+        return fail(msg);
     }
     let mut failures = Vec::new();
     if let Err(mut mount_errs) = stop_mounts().await {
@@ -2278,17 +2324,19 @@ where
         failures.append(&mut vault_errs);
     }
     if !failures.is_empty() {
-        exiting.store(false, std::sync::atomic::Ordering::SeqCst);
         let msg = failures.join("; ");
         warn!("exit_app: mount teardown failed, keeping app open for retry: {msg}");
-        return Err(msg);
+        return fail(msg);
     }
     // Recheck native work after stopping mounts as defense in depth (7AKkGg).
     if !wait_for_native_work_settled_with(&is_settled, native_wait).await {
-        exiting.store(false, std::sync::atomic::Ordering::SeqCst);
         let msg = "Active file transfer did not finish in time; wait for it to finish and try quitting again".to_string();
         warn!("exit_app: {msg}");
-        return Err(msg);
+        return fail(msg);
+    }
+    {
+        let _slot = active.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = outcome_tx.send(Some(Ok(())));
     }
     Ok(true)
 }
@@ -2306,6 +2354,7 @@ where
 {
     run_exit_teardown_on(
         &EXITING,
+        &EXIT_ACTIVE,
         crate::sync_run_lease::native_work_settled,
         stop_mounts,
         stop_vaults,
@@ -17640,7 +17689,9 @@ where
 {
     let prepared = {
         let mut slot = PREPARED_QUIT.lock().await;
-        if slot.as_ref().is_some_and(|s| s.page_gen != current_gen) {
+        // Strictly `<`: an older reload cleanup running late must never cancel
+        // a newer page's prepared quit (CodeRabbit review 6213152952).
+        if slot.as_ref().is_some_and(|s| s.page_gen < current_gen) {
             slot.take()
         } else {
             None
@@ -17715,7 +17766,9 @@ async fn cancel_prepared_quit(app: tauri::AppHandle) -> Result<(), String> {
 /// fails, releases `CloudSyncGuard`, clears `EXITING`, and restores background
 /// sync unless a newer Stop/Pause took precedence (7AWzXu, outside-diff
 /// mount_manager.rs:958).
-async fn commit_prepared_quit<T, TFut, D, R, RFut>(
+async fn commit_prepared_quit_on<T, TFut, D, R, RFut>(
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
     state: PreparedQuitState,
     teardown: T,
     dispatch: D,
@@ -17743,11 +17796,31 @@ where
         }
     }
     if let Err(err) = dispatch(state) {
-        EXITING.store(false, Ordering::SeqCst);
+        {
+            let mut slot = active.lock().unwrap_or_else(|p| p.into_inner());
+            exiting.store(false, Ordering::SeqCst);
+            *slot = None;
+        }
         let _ = restart_if_epoch_unchanged(stopped_worker, stop_epoch, restart).await;
         return Err(err);
     }
     Ok(())
+}
+
+async fn commit_prepared_quit<T, TFut, D, R, RFut>(
+    state: PreparedQuitState,
+    teardown: T,
+    dispatch: D,
+    restart: R,
+) -> Result<(), String>
+where
+    T: FnOnce() -> TFut,
+    TFut: std::future::Future<Output = Result<bool, String>>,
+    D: FnOnce(PreparedQuitState) -> Result<(), String>,
+    R: FnOnce(u64) -> RFut,
+    RFut: std::future::Future<Output = Result<(), String>>,
+{
+    commit_prepared_quit_on(&EXITING, &EXIT_ACTIVE, state, teardown, dispatch, restart).await
 }
 
 #[tauri::command]
@@ -24673,15 +24746,7 @@ async fn background_sync_worker(app: AppHandle) {
     // restarted worker (after Quit cancel or timeout recovery) still dispatches
     // them without needing a second filesystem event (7AWzXr).
     let overflowed = cloud_scan_schedule::preserve_backlog(backlog);
-    if lost_while_waiting || overflowed {
-        let mut ledger = ledger();
-        for cfg in &enabled_cloud_configs() {
-            ledger.request_full_scan(
-                &pair_key(cfg),
-                "background worker stopped with lost or overflowed watcher events",
-            );
-        }
-    }
+    record_watcher_stop_full_scans(lost_while_waiting || overflowed, enabled_cloud_configs);
     info!("Filesystem watcher stopped");
     let _ = app.emit(
         "cloud-watcher-status",
@@ -24691,6 +24756,27 @@ async fn background_sync_worker(app: AppHandle) {
     );
 
     info!("Background sync worker exited");
+}
+
+/// Record pending full-scan requests on watcher stop when events were lost or
+/// overflowed. Resolves enabled configs BEFORE acquiring the scan ledger mutex
+/// because `enabled_cloud_configs()` itself locks `cloud_scan_schedule::ledger()`
+/// when the vault is unlocked (7AYfRO).
+fn record_watcher_stop_full_scans<F>(lost_or_overflowed: bool, load_configs: F)
+where
+    F: FnOnce() -> Vec<cloud_config::CloudConfig>,
+{
+    if !lost_or_overflowed {
+        return;
+    }
+    let configs = load_configs();
+    let mut ledger = cloud_scan_schedule::ledger();
+    for cfg in &configs {
+        ledger.request_full_scan(
+            &cloud_scan_schedule::pair_key(cfg),
+            "background worker stopped with lost or overflowed watcher events",
+        );
+    }
 }
 
 // (dead single-config background wrappers removed; trigger and worker now use
@@ -25900,11 +25986,27 @@ mod background_sync_quit_guard_tests {
             .expect("prepare succeeds");
         assert!(CloudSyncGuard::acquire().is_none(), "guard held");
 
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let exiting_t = Arc::clone(&exiting);
+        let active_t = Arc::clone(&active);
         let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts_c = restarts.clone();
-        let err = commit_prepared_quit(
+        let err = commit_prepared_quit_on(
+            &exiting,
+            &active,
             state,
-            || async { Ok(true) },
+            move || async move {
+                run_exit_teardown_on(
+                    &exiting_t,
+                    &active_t,
+                    || true,
+                    || async { Ok(()) },
+                    || async { Ok(()) },
+                    std::time::Duration::from_millis(50),
+                )
+                .await
+            },
             |_state| Err("main thread event loop closed".to_string()),
             move |epoch| async move {
                 restarts_c.fetch_add(1, Ordering::SeqCst);
@@ -25916,12 +26018,24 @@ mod background_sync_quit_guard_tests {
         .await
         .expect_err("dispatch failure must surface");
         assert!(err.contains("event loop closed"), "{err}");
-        assert!(!EXITING.load(Ordering::SeqCst), "EXITING must be cleared");
+        assert!(!exiting.load(Ordering::SeqCst), "EXITING must be cleared");
         assert!(
             CloudSyncGuard::acquire().is_some(),
             "CloudSyncGuard must be released on dispatch failure"
         );
         assert_eq!(restarts.load(Ordering::SeqCst), 1, "worker must restart");
+        // Verify retry teardown succeeds after dispatch failure cleared EXITING.
+        let retry_ok = run_exit_teardown_on(
+            &exiting,
+            &active,
+            || true,
+            || async { Ok(()) },
+            || async { Ok(()) },
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect("retry after dispatch failure should succeed");
+        assert!(retry_ok);
         let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
     }
 
@@ -26154,10 +26268,12 @@ mod background_sync_quit_guard_tests {
     async fn exit_teardown_failure_keeps_quit_retryable_then_retry_exits() {
         let _serial = TEST_SERIALIZE.lock().await;
         let exiting = AtomicBool::new(false);
+        let active = std::sync::Mutex::new(None);
         let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let err = run_exit_teardown_on(
             &exiting,
+            &active,
             || work.load(Ordering::SeqCst) == 0,
             || async { Err(vec!["Mount 'm1' did not exit in time".to_string()]) },
             || async { Ok(()) },
@@ -26173,6 +26289,7 @@ mod background_sync_quit_guard_tests {
 
         let should_exit = run_exit_teardown_on(
             &exiting,
+            &active,
             || work.load(Ordering::SeqCst) == 0,
             || async { Ok(()) },
             || async { Ok(()) },
@@ -26247,6 +26364,7 @@ mod background_sync_quit_guard_tests {
         use tauri::Manager;
         let _serial = TEST_SERIALIZE.lock().await;
         let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
         let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         // Phase A: upload starts after frontend check, just before EXITING.
@@ -26257,6 +26375,7 @@ mod background_sync_quit_guard_tests {
         let mounts_started = Arc::new(AtomicBool::new(false));
 
         let exiting_t = Arc::clone(&exiting);
+        let active_t = Arc::clone(&active);
         let work_t = Arc::clone(&work);
         let entered_t = Arc::clone(&mounts_entered);
         let release_t = Arc::clone(&mounts_release);
@@ -26264,6 +26383,7 @@ mod background_sync_quit_guard_tests {
         let teardown = tokio::spawn(async move {
             run_exit_teardown_on(
                 &exiting_t,
+                &active_t,
                 || work_t.load(Ordering::SeqCst) == 0,
                 || async move {
                     started_t.store(true, Ordering::SeqCst);
@@ -26340,6 +26460,7 @@ mod background_sync_quit_guard_tests {
         work.fetch_sub(1, Ordering::SeqCst);
         let ok = run_exit_teardown_on(
             &exiting,
+            &active,
             || work.load(Ordering::SeqCst) == 0,
             || async { Ok(()) },
             || async { Ok(()) },
@@ -26359,6 +26480,7 @@ mod background_sync_quit_guard_tests {
     async fn local_copy_started_before_exiting_waits_and_aborts_teardown_on_timeout() {
         let _serial = TEST_SERIALIZE.lock().await;
         let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
         let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         // Case 1: copy still running past the 5s native-work timeout -> abort.
@@ -26368,6 +26490,7 @@ mod background_sync_quit_guard_tests {
         let t0 = tokio::time::Instant::now();
         let err = run_exit_teardown_on(
             &exiting,
+            &active,
             || work.load(Ordering::SeqCst) == 0,
             || async move {
                 mounts_called_c.store(true, Ordering::SeqCst);
@@ -26397,12 +26520,14 @@ mod background_sync_quit_guard_tests {
         // Case 2: copy admitted before EXITING finishes within the 5s window -> exits cleanly.
         let short_copy = crate::sync_run_lease::admit_with_counters(None, &exiting, &work).unwrap();
         let exiting_t = Arc::clone(&exiting);
+        let active_t = Arc::clone(&active);
         let work_t = Arc::clone(&work);
         let mounts_called2 = Arc::new(AtomicBool::new(false));
         let mounts_called2_c = Arc::clone(&mounts_called2);
         let teardown = tokio::spawn(async move {
             run_exit_teardown_on(
                 &exiting_t,
+                &active_t,
                 || work_t.load(Ordering::SeqCst) == 0,
                 || async move {
                     mounts_called2_c.store(true, Ordering::SeqCst);
@@ -26422,6 +26547,307 @@ mod background_sync_quit_guard_tests {
         let exited = teardown.await.unwrap().expect("teardown should succeed");
         assert!(exited);
         assert!(mounts_called2.load(Ordering::SeqCst));
+    }
+
+    /// CodeRabbit #1685 (7AYfRO): watcher stop cleanup must resolve enabled
+    /// configs BEFORE taking the scan ledger mutex, so an unlocked-vault config
+    /// loader that locks `cloud_scan_schedule::ledger()` never deadlocks.
+    #[test]
+    fn watcher_stop_full_scans_does_not_deadlock_when_config_loader_locks_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: dir.path().to_path_buf(),
+            remote_folder: "/remote-7ayfro".to_string(),
+            ..Default::default()
+        };
+        let key = cloud_scan_schedule::pair_key(&cfg);
+        let cfg_clone = cfg.clone();
+        record_watcher_stop_full_scans(true, move || {
+            // Re-acquiring `cloud_scan_schedule::ledger()` here mimics
+            // `enabled_cloud_configs()` with an unlocked vault and enabled pair.
+            // If the caller already held the ledger guard, this would deadlock.
+            let _nested = cloud_scan_schedule::ledger();
+            vec![cfg_clone]
+        });
+        let ledger = cloud_scan_schedule::ledger();
+        let now = std::time::Instant::now();
+        assert!(
+            ledger.pending_full_scan_due(&key, now),
+            "lost/overflowed watcher stop must record pending full scan in ledger"
+        );
+        let job = cloud_scan_schedule::choose_pair_job(
+            &ledger,
+            &key,
+            now,
+            std::time::Duration::from_secs(3600),
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            job,
+            cloud_scan_schedule::PairJob::FullScan,
+            "lost/overflowed watcher stop must enqueue a full scan without deadlocking"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AYfRJ): if a concurrent quit (e.g. File > Quit)
+    /// stopped the AeroCloud worker while another quit (tray/native) already
+    /// owns `EXITING`, it waits for the owning teardown's outcome:
+    /// - if the owning teardown fails, the waiting quit receives `Err` and
+    ///   restarts the stopped worker (and does NOT restart while the owner is
+    ///   still running);
+    /// - if the owning teardown succeeds, exit is dispatched only once and the
+    ///   worker is not restarted.
+    #[tokio::test]
+    async fn concurrent_quit_waits_for_owning_teardown_and_recovers_worker_on_failure() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Part 1: owning teardown FAILS -> waiting quit restarts its stopped worker.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker);
+
+        let prepared = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare stops idle worker");
+
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let owner_entered = Arc::new(tokio::sync::Notify::new());
+        let owner_release = Arc::new(tokio::sync::Notify::new());
+
+        let e1 = Arc::clone(&exiting);
+        let a1 = Arc::clone(&active);
+        let entered1 = Arc::clone(&owner_entered);
+        let release1 = Arc::clone(&owner_release);
+        let owner = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &e1,
+                &a1,
+                || true,
+                || async move {
+                    entered1.notify_one();
+                    release1.notified().await;
+                    Err(vec!["Mount 'm1' failed".to_string()])
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_millis(50),
+            )
+            .await
+        });
+        owner_entered.notified().await;
+
+        let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = Arc::clone(&restarts);
+        let dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatches_c = Arc::clone(&dispatches);
+        let e2 = Arc::clone(&exiting);
+        let a2 = Arc::clone(&active);
+        let waiter = tokio::spawn(async move {
+            commit_prepared_quit_on(
+                &e2,
+                &a2,
+                prepared,
+                || async {
+                    run_exit_teardown_on(
+                        &e2,
+                        &a2,
+                        || true,
+                        || async { Ok(()) },
+                        || async { Ok(()) },
+                        std::time::Duration::from_millis(50),
+                    )
+                    .await
+                },
+                move |_state| {
+                    dispatches_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                move |epoch| async move {
+                    restarts_c.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch(Some(epoch), || {
+                        tokio::spawn(async move {})
+                    })
+                    .await
+                    .map(|_| ())
+                },
+            )
+            .await
+        });
+
+        // While owning teardown is still running, waiter must NOT restart worker yet.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            0,
+            "worker must not restart while owning teardown can still succeed"
+        );
+
+        // Now fail the owning teardown -> waiter wakes with Err and restarts worker.
+        owner_release.notify_one();
+        assert!(owner.await.unwrap().is_err());
+        let waiter_err = waiter
+            .await
+            .unwrap()
+            .expect_err("waiting quit must receive owning teardown error");
+        assert!(waiter_err.contains("m1"), "{waiter_err}");
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            1,
+            "waiting quit must restart the worker it stopped after owner failure"
+        );
+        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+
+        // Part 2: owning teardown SUCCEEDS -> exit dispatched ONCE, no restart.
+        let stop_token2 = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker2 = tokio::spawn(async move {
+            stop_token2.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker2);
+        let prepared2 = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare 2 stops idle worker");
+
+        let exiting2 = Arc::new(AtomicBool::new(false));
+        let active2 = Arc::new(std::sync::Mutex::new(None));
+        let owner2_entered = Arc::new(tokio::sync::Notify::new());
+        let owner2_release = Arc::new(tokio::sync::Notify::new());
+        let dispatches2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let e3 = Arc::clone(&exiting2);
+        let a3 = Arc::clone(&active2);
+        let ent3 = Arc::clone(&owner2_entered);
+        let rel3 = Arc::clone(&owner2_release);
+        let disp3 = Arc::clone(&dispatches2);
+        let owner2 = tokio::spawn(async move {
+            let should_exit = run_exit_teardown_on(
+                &e3,
+                &a3,
+                || true,
+                || async move {
+                    ent3.notify_one();
+                    rel3.notified().await;
+                    Ok(())
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_millis(50),
+            )
+            .await
+            .unwrap();
+            if should_exit {
+                disp3.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        owner2_entered.notified().await;
+
+        let e4 = Arc::clone(&exiting2);
+        let a4 = Arc::clone(&active2);
+        let disp4 = Arc::clone(&dispatches2);
+        let rest4 = Arc::clone(&restarts2);
+        let waiter2 = tokio::spawn(async move {
+            commit_prepared_quit_on(
+                &e4,
+                &a4,
+                prepared2,
+                || async {
+                    run_exit_teardown_on(
+                        &e4,
+                        &a4,
+                        || true,
+                        || async { Ok(()) },
+                        || async { Ok(()) },
+                        std::time::Duration::from_millis(50),
+                    )
+                    .await
+                },
+                move |_state| {
+                    disp4.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                move |_epoch| async move {
+                    rest4.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        owner2_release.notify_one();
+        owner2.await.unwrap();
+        waiter2
+            .await
+            .unwrap()
+            .expect("waiting quit succeeds quietly once owner exits");
+        assert_eq!(
+            dispatches2.load(Ordering::SeqCst),
+            1,
+            "two concurrent successful quits must dispatch exit exactly once"
+        );
+        assert_eq!(
+            restarts2.load(Ordering::SeqCst),
+            0,
+            "successful concurrent quit must not restart worker"
+        );
+    }
+
+    /// CodeRabbit review 6213152952 (lib.rs:17643): an older page-reload
+    /// cleanup running late must never cancel a newer page's prepared quit.
+    #[tokio::test]
+    async fn older_reload_cleanup_does_not_cancel_newer_page_prepared_quit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        let gen1 = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen2 = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(gen2 > gen1);
+
+        // Prepare quit on page generation 2.
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare on gen2 succeeds");
+        assert!(PREPARED_QUIT.lock().await.is_some());
+        assert!(CloudSyncGuard::acquire().is_none(), "guard held by gen2");
+
+        // Late cleanup for gen1 arrives after gen2 prepared quit -> must NOT cancel gen2!
+        let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = Arc::clone(&restarts);
+        let cancelled = cancel_prepared_quit_for_page_loss(gen1, move |_| async move {
+            restarts_c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert!(
+            !cancelled,
+            "older cleanup must not cancel newer prepared quit"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 0);
+        assert!(
+            PREPARED_QUIT.lock().await.is_some(),
+            "gen2 prepared quit must remain intact"
+        );
+        assert!(
+            CloudSyncGuard::acquire().is_none(),
+            "CloudSyncGuard must remain held by gen2"
+        );
+
+        // Cleanup for gen3 (newer than gen2) DOES cancel gen2 cleanly.
+        let gen3 = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = cancel_prepared_quit_for_page_loss(gen3, |_| async { Ok(()) }).await;
+        assert!(PREPARED_QUIT.lock().await.is_none());
+        assert!(CloudSyncGuard::acquire().is_some());
     }
 }
 

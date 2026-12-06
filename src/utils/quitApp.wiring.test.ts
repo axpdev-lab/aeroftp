@@ -1569,6 +1569,30 @@ describe('quit guard behavioral regressions', () => {
       });
       expect(previewDirtyRef.current).toBe(false);
 
+      // Greptile 7AYXfD: ImageEditor root (`data-image-editor-shell`) must stay
+      // a direct flex child of the overflow-hidden preview row with its own
+      // `overflow-y-auto shrink-0` so lower controls remain scrollable on short
+      // windows in both unlocked and locked states.
+      const shell = host!.querySelector('[data-image-editor-shell]') as HTMLElement | null;
+      expect(shell).not.toBeNull();
+      expect(shell!.className).toContain('overflow-y-auto');
+      expect(shell!.className).toContain('shrink-0');
+      expect(shell!.parentElement?.className).toContain('flex');
+      expect(shell!.parentElement?.className).toContain('overflow-hidden');
+
+      const rotateBtn = host!.querySelector('button[title="preview.image.edit.rotateCcw90Short"]') as HTMLButtonElement | null;
+      expect(rotateBtn).not.toBeNull();
+
+      // CodeRabbit review 6213152952 (1598): before the React `editingLocked`
+      // prop even re-renders, raising `quitPendingRef.current = true` must
+      // synchronously reject edits through `isEditingLocked()`.
+      quitPendingRef.current = true;
+      await act(async () => {
+        rotateBtn!.click();
+      });
+      expect(previewDirtyRef.current).toBe(false);
+      quitPendingRef.current = false;
+
       // Prepare succeeds immediately; quitApp() stays pending (simulating slow mount teardown).
       let rejectQuit!: (err: Error) => void;
       const prepareQuitApp = vi.fn(async () => undefined);
@@ -1605,12 +1629,10 @@ describe('quit guard behavioral regressions', () => {
       expect(quitPendingRef.current).toBe(true);
       expect(lockedState).toBe(true);
 
-      // While quitApp() is pending, the editor shell is locked and edit clicks
-      // are refused so no user edit can be accepted and silently discarded.
-      const shell = host!.querySelector('[data-image-editor-shell]') as HTMLElement | null;
+      // While quitApp() is pending, the editor shell is locked, keeps its
+      // scrolling classes directly on the flex child, and refuses edit clicks.
       expect(shell?.getAttribute('aria-disabled')).toBe('true');
-      const rotateBtn = host!.querySelector('button[title="preview.image.edit.rotateCcw90Short"]') as HTMLButtonElement | null;
-      expect(rotateBtn).not.toBeNull();
+      expect(shell?.className).toContain('overflow-y-auto');
       await act(async () => {
         rotateBtn!.click();
       });
@@ -1629,6 +1651,7 @@ describe('quit guard behavioral regressions', () => {
       expect(quitPendingRef.current).toBe(false);
       expect(lockedState).toBe(false);
       expect(shell?.getAttribute('aria-disabled')).toBeNull();
+      expect(shell?.className).toContain('overflow-y-auto');
 
       // Now that quit aborted, editing works again and marks previewDirtyRef=true,
       // which blocks the next File > Quit with the dirty-edits warning.
@@ -1652,6 +1675,148 @@ describe('quit guard behavioral regressions', () => {
     } finally {
       HTMLImageElement.prototype.decode = prevDecode;
       unmountToast();
+    }
+  });
+
+  it('CodeRabbit review 6213152952 (App.tsx:24132): DevTools CodeEditor rejects edits while quitApp() is pending and unlocks on abort', async () => {
+    const devToolsIdx = APP.indexOf('<DevToolsV2');
+    expect(devToolsIdx).toBeGreaterThan(-1);
+    const devToolsBlock = APP.slice(devToolsIdx, devToolsIdx + 1200);
+    expect(devToolsBlock).toContain('editingLocked={quitPending}');
+    expect(devToolsBlock).toContain('isEditingLocked={() => quitPendingRef.current}');
+
+    const prevResizeObserver = (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver;
+    (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+
+    const devToolsDirtyRef = { current: false };
+    const quitPendingRef = { current: false };
+    let lockedState = false;
+    const file = {
+      name: 'notes.ts',
+      path: '/local/notes.ts',
+      content: 'const a = 1;',
+      language: 'typescript',
+      mimeType: 'text/typescript',
+      size: 12,
+      isRemote: false,
+    };
+    const renderEditor = () =>
+      createElement(CodeEditor, {
+        file,
+        onSave: vi.fn(async () => undefined),
+        onClose: vi.fn(),
+        onDirtyChange: (dirty: boolean) => {
+          devToolsDirtyRef.current = dirty;
+        },
+        editingLocked: lockedState,
+        isEditingLocked: () => quitPendingRef.current,
+      });
+
+    const addToast = vi.fn();
+    const unmountToast = await mountToastListener({
+      showToastNotifications: false,
+      addToast,
+      addToastWithAction: vi.fn(),
+    });
+
+    try {
+      await act(async () => {
+        root!.render(renderEditor());
+        await Promise.resolve();
+      });
+
+      const textarea = host!.querySelector('[data-testid="mock-monaco-editor"]') as HTMLTextAreaElement | null;
+      expect(textarea).not.toBeNull();
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+
+      // Start quit with deferred quitApp() simulating mount teardown.
+      let rejectQuit!: (err: Error) => void;
+      const prepareQuitApp = vi.fn(async () => undefined);
+      const cancelPreparedQuit = vi.fn(async () => undefined);
+      const quitApp = vi.fn(
+        () => new Promise<void>((_, reject) => { rejectQuit = reject; }),
+      );
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef: { current: 0 },
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        devToolsDirtyRef,
+        quitPendingRef,
+        setQuitPending: (v: boolean) => {
+          lockedState = v;
+          root!.render(renderEditor());
+        },
+        setShowActivityLog: vi.fn(),
+        prepareQuitApp,
+        cancelPreparedQuit,
+        quitApp,
+      });
+
+      // Synchronous pre-render check: setting quitPendingRef blocks edits immediately.
+      quitPendingRef.current = true;
+      await act(async () => {
+        setter?.call(textarea, 'const a = 999;');
+        textarea!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(devToolsDirtyRef.current).toBe(false);
+      quitPendingRef.current = false;
+
+      let pendingQuit!: Promise<void>;
+      await act(async () => {
+        pendingQuit = handleQuit();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(quitApp).toHaveBeenCalledTimes(1);
+      expect(lockedState).toBe(true);
+
+      // Typing while quitApp() is pending must be rejected (buffer stays clean).
+      await act(async () => {
+        setter?.call(textarea, 'const a = 2; // lost on exit');
+        textarea!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(devToolsDirtyRef.current).toBe(false);
+
+      // Abort quit -> unlocks editor -> typing now marks dirty and blocks next Quit.
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        await act(async () => {
+          rejectQuit(new Error('Mount teardown failed'));
+          await pendingQuit;
+        });
+      } finally {
+        errSpy.mockRestore();
+      }
+      expect(lockedState).toBe(false);
+      expect(quitPendingRef.current).toBe(false);
+
+      await act(async () => {
+        setter?.call(textarea, 'const a = 3; // kept');
+        textarea!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(devToolsDirtyRef.current).toBe(true);
+
+      prepareQuitApp.mockClear();
+      quitApp.mockClear();
+      addToast.mockClear();
+      await handleQuit();
+      expect(prepareQuitApp).not.toHaveBeenCalled();
+      expect(quitApp).not.toHaveBeenCalled();
+      expect(addToast).toHaveBeenCalledWith(
+        'warning',
+        'modalGuard.dirtyTitle',
+        undefined,
+        undefined,
+      );
+    } finally {
+      unmountToast();
+      (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver = prevResizeObserver;
     }
   });
 

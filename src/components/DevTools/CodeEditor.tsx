@@ -249,6 +249,10 @@ interface CodeEditorProps {
     onAskAgent?: (code: string, fileName: string) => void;
     /** Report unsaved buffer state to host (e.g. File > Quit guard, 7AWzYY) */
     onDirtyChange?: (dirty: boolean) => void;
+    /** Lock editor mutations while app quit is committing (review 6213152952). */
+    editingLocked?: boolean;
+    /** Live synchronous lock check paired with `editingLocked`. */
+    isEditingLocked?: () => boolean;
 }
 
 export const CodeEditor: React.FC<CodeEditorProps> = ({
@@ -259,6 +263,8 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     theme: themeProp = 'tokyo-night',
     onAskAgent,
     onDirtyChange,
+    editingLocked = false,
+    isEditingLocked,
 }) => {
     const t = useTranslation();
     const editorRef = useRef<any>(null);
@@ -266,6 +272,9 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     const containerRef = useRef<HTMLDivElement>(null);
     const onAskAgentRef = useRef(onAskAgent);
     const onDirtyChangeRef = useRef(onDirtyChange);
+    const editingLockedRef = useRef(editingLocked);
+    const isEditingLockedRef = useRef(isEditingLocked);
+    const revertingLockedEditRef = useRef(false);
     const fileRef = useRef(file);
     const handleSaveRef = useRef<() => Promise<void>>(async () => { /* set after declaration */ });
     // Monaco IDisposable handles: every `addAction`, `defineTheme`, and
@@ -283,12 +292,17 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         onDirtyChangeRef.current?.(dirty);
     };
 
+    const isLocked = () => Boolean(editingLockedRef.current || isEditingLockedRef.current?.());
+
     // Keep refs in sync so Monaco closure always has latest values
     useEffect(() => {
         onAskAgentRef.current = onAskAgent;
         onDirtyChangeRef.current = onDirtyChange;
+        editingLockedRef.current = editingLocked;
+        isEditingLockedRef.current = isEditingLocked;
         fileRef.current = file;
-    }, [onAskAgent, onDirtyChange, file]);
+        editorRef.current?.updateOptions?.({ readOnly: Boolean(editingLocked) });
+    }, [onAskAgent, onDirtyChange, editingLocked, isEditingLocked, file]);
 
     // Sync dirty state when the open file changes or the editor unmounts.
     useEffect(() => {
@@ -349,7 +363,9 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
             label: t('devtools.editorPanel.save'),
             keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS],
             run: () => {
-                void handleSaveRef.current();
+                if (!isLocked()) {
+                    void handleSaveRef.current();
+                }
             },
         });
         if (saveAction) {
@@ -477,6 +493,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
             !!file && target.isRemote === !!file.isRemote
             && editorPathsMatch(target.path, file.path || file.name, !!file.isRemote);
         const handleApply = (e: Event) => {
+            if (isLocked()) return;
             const detail = (e as CustomEvent<EditorApplyDetail>).detail;
             const editor = editorRef.current;
             const model = editor?.getModel();
@@ -505,6 +522,22 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     }, [file, originalContent]);
 
     const handleChange = (value: string | undefined) => {
+        if (revertingLockedEditRef.current) return;
+        if (isLocked()) {
+            // Reject edits typed while quit is committing so no unsaved edit
+            // can be accepted and silently discarded on exit (review 6213152952).
+            const editor = editorRef.current;
+            if (editor && value !== originalContent) {
+                revertingLockedEditRef.current = true;
+                try {
+                    editor.setValue(originalContent);
+                } finally {
+                    revertingLockedEditRef.current = false;
+                }
+            }
+            updateHasChanges(false);
+            return;
+        }
         if (value !== undefined && value !== originalContent) {
             updateHasChanges(true);
         } else {
@@ -591,7 +624,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
                 <div className="flex items-center gap-2">
                     <button
                         onClick={handleReset}
-                        disabled={!hasChanges}
+                        disabled={editingLocked || !hasChanges}
                         className={`flex items-center gap-1 px-2 py-1 text-xs ${buttonBg} disabled:opacity-50 disabled:cursor-not-allowed rounded transition-colors`}
                         title={t('devtools.editorPanel.resetChanges')}
                     >
@@ -599,8 +632,8 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
                         {t('devtools.editorPanel.reset')}
                     </button>
                     <button
-                        onClick={handleSave}
-                        disabled={!hasChanges || isSaving}
+                        onClick={() => { if (!isLocked()) void handleSave(); }}
+                        disabled={editingLocked || !hasChanges || isSaving}
                         className="flex items-center gap-1 px-3 py-1 text-xs bg-green-600 hover:bg-green-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded transition-colors"
                         title={`${t('devtools.editorPanel.save')} (Ctrl+S)`}
                     >
@@ -633,6 +666,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
                         </div>
                     }
                     options={{
+                        readOnly: Boolean(editingLocked),
                         fontSize: 13,
                         fontFamily: "'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'Consolas', 'Courier New', monospace",
                         minimap: { enabled: true, scale: 0.8 },

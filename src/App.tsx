@@ -24130,6 +24130,8 @@ const App: React.FC = () => {
           onClose={() => setDevToolsOpen(false)}
           onClearFile={() => setDevToolsPreviewFile(null)}
           onDirtyChange={(dirty) => { devToolsDirtyRef.current = dirty; }}
+          editingLocked={quitPending}
+          isEditingLocked={() => quitPendingRef.current}
           editorTheme={getMonacoTheme(theme, isDark)}
           appTheme={getEffectiveTheme(theme, isDark)}
           providerType={liveConnectionParams.protocol}

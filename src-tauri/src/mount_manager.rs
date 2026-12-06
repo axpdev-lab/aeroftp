@@ -100,11 +100,13 @@ pub struct MountStatus {
 }
 
 enum MountChild {
-    Process(tokio::process::Child),
+    Process(Box<tokio::process::Child>),
     #[cfg(test)]
     NeverResolves(std::sync::Arc<std::sync::atomic::AtomicUsize>),
     #[cfg(test)]
     ExitsImmediately,
+    #[cfg(test)]
+    AlreadyExited,
 }
 
 impl MountChild {
@@ -113,6 +115,19 @@ impl MountChild {
             MountChild::Process(c) => c.try_wait(),
             #[cfg(test)]
             MountChild::NeverResolves(_) | MountChild::ExitsImmediately => Ok(None),
+            #[cfg(test)]
+            MountChild::AlreadyExited => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    Ok(Some(std::process::ExitStatus::from_raw(0)))
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::ExitStatusExt;
+                    Ok(Some(std::process::ExitStatus::from_raw(0)))
+                }
+            }
         }
     }
 
@@ -126,9 +141,15 @@ impl MountChild {
                 Ok(())
             }
             #[cfg(test)]
-            MountChild::ExitsImmediately => Ok(()),
+            MountChild::ExitsImmediately | MountChild::AlreadyExited => Ok(()),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct PendingUnmap {
+    mountpoint: String,
+    mapped_share: String,
 }
 
 struct ActiveMount {
@@ -137,6 +158,21 @@ struct ActiveMount {
     started_at: String,
     #[cfg_attr(not(windows), allow(dead_code))]
     mountpoint: String,
+    /// Exact Windows WebDAV share URL (`http://127.0.0.1:<port>`) recorded when
+    /// the child starts mapping the drive letter. `None` while the child has
+    /// never mapped a drive, so cleanup never disconnects an unrelated user
+    /// share (7AYfRX).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    mapped_share: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl ActiveMount {
+    fn mapped_share_snapshot(&self) -> Option<String> {
+        self.mapped_share
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
 }
 
 static ACTIVE: LazyLock<AsyncMutex<HashMap<String, ActiveMount>>> =
@@ -145,21 +181,62 @@ static ACTIVE: LazyLock<AsyncMutex<HashMap<String, ActiveMount>>> =
 /// Ids with a stop in progress. A pending stop keeps ownership of its id:
 /// `start_mount` refuses the id until the stop completes, and the timeout
 /// reinsert must not replace an entry another start created (7AOzGE).
-/// Lock order everywhere: ACTIVE -> STOPPING -> PENDING_UNMAP.
+/// Lock order everywhere: ACTIVE -> STOPPING -> DELETING -> PENDING_UNMAP.
 static STOPPING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-/// Mounts whose child exited during stop, but whose Windows drive unmap
-/// (`net use <drive> /delete /yes`) failed (Greptile 7AXqTx, 7AXqT5).
-/// Tracked only for mounts this manager started and stopped, so deleting an
-/// unrelated stopped mount never disconnects another network share, while a
-/// failed unmap stays retryable through `stop_mount`, `stop_and_delete_config`,
-/// and `stop_all`.
-static PENDING_UNMAP: LazyLock<std::sync::Mutex<HashMap<String, String>>> =
+/// Ids currently undergoing `stop_and_delete_config`. Held from before stop
+/// through config removal so `start_mount` cannot spawn a live orphan child in
+/// the gap between stop completion and config deletion (7AYfRU).
+static DELETING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+struct DeletingGuard(String);
+
+impl DeletingGuard {
+    fn acquire(id: &str) -> Result<Self, String> {
+        let mut deleting = DELETING.lock().unwrap_or_else(|p| p.into_inner());
+        if !deleting.insert(id.to_string()) {
+            return Err(format!("Mount '{}' is already being deleted", id));
+        }
+        Ok(Self(id.to_string()))
+    }
+}
+
+impl Drop for DeletingGuard {
+    fn drop(&mut self) {
+        DELETING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Mounts whose child exited during stop (or refresh reaping), but whose
+/// Windows drive unmap (`net use <drive> /delete /yes`) failed (Greptile
+/// 7AXqTx, 7AXqT5, CodeRabbit 7AYfRX, outside-diff mount_manager.rs:1289).
+/// Retains the exact `mapped_share` owned by this mount so pending retries
+/// verify ownership before disconnecting.
+static PENDING_UNMAP: LazyLock<std::sync::Mutex<HashMap<String, PendingUnmap>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 #[cfg(test)]
+#[derive(Debug, Clone)]
+struct TestUnmapBehavior {
+    /// Current target reported for the drive letter (`None` = unmapped).
+    current_target: Option<String>,
+    /// Whether `net use /delete` fails when invoked.
+    delete_fails: bool,
+    /// Counts how many times `net use /delete` was actually invoked.
+    delete_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
 static TEST_UNMAP_FAIL: LazyLock<std::sync::Mutex<HashMap<String, bool>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+static TEST_UNMAP_BEHAVIOR: LazyLock<std::sync::Mutex<HashMap<String, TestUnmapBehavior>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Test hook: the next `stop_mount_outcome(id)` for a matching mount id returns
@@ -660,6 +737,7 @@ async fn stop_and_delete_config_at(
     sidecar: &Path,
     store: Option<&CredentialStore>,
 ) -> Result<(), String> {
+    let _deleting = DeletingGuard::acquire(id)?;
     match stop_mount_outcome(id).await {
         StopOutcome::Stopped | StopOutcome::NotRunning => {}
         StopOutcome::AlreadyStopping => {
@@ -680,6 +758,7 @@ async fn stop_and_delete_config_with<F>(
 where
     F: FnOnce() -> (Option<CredentialStore>, u64),
 {
+    let _deleting = DeletingGuard::acquire(id)?;
     let outcome = stop_mount_outcome(id).await;
     match outcome {
         StopOutcome::Stopped | StopOutcome::NotRunning => {}
@@ -836,6 +915,13 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
                 cfg.name
             ));
         }
+        if DELETING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(id)
+        {
+            return Err(format!("Mount '{}' is being deleted", cfg.name));
+        }
         if PENDING_UNMAP
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -883,21 +969,37 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
-    let child = cmd
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn aeroftp-cli mount: {}", e))?;
 
     let pid = child.id().unwrap_or(0);
     let started_at = Utc::now().to_rfc3339();
+    let mapped_share = std::sync::Arc::new(std::sync::Mutex::new(None));
+    #[cfg(windows)]
+    if let Some(stderr) = child.stderr.take() {
+        let share_slot = std::sync::Arc::clone(&mapped_share);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(share) = parse_mapped_share_from_stderr_line(&line) {
+                    *share_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(share);
+                }
+            }
+        });
+    }
 
     publish_active_mount(
         id,
         &cfg.name,
         ActiveMount {
-            child: MountChild::Process(child),
+            child: MountChild::Process(Box::new(child)),
             pid,
             started_at: started_at.clone(),
             mountpoint: cfg.mountpoint.clone(),
+            mapped_share,
         },
     )
     .await?;
@@ -930,6 +1032,13 @@ async fn publish_active_mount(id: &str, name: &str, mount: ActiveMount) -> Resul
             name
         ));
     }
+    if DELETING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(id)
+    {
+        return Err(format!("Mount '{}' is being deleted", name));
+    }
     if PENDING_UNMAP
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -961,7 +1070,7 @@ impl StoppableChild for MountChild {
             #[cfg(test)]
             MountChild::NeverResolves(_) => std::future::pending().await,
             #[cfg(test)]
-            MountChild::ExitsImmediately => {
+            MountChild::ExitsImmediately | MountChild::AlreadyExited => {
                 #[cfg(unix)]
                 {
                     use std::os::unix::process::ExitStatusExt;
@@ -985,7 +1094,7 @@ impl StoppableChild for MountChild {
                 kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             #[cfg(test)]
-            MountChild::ExitsImmediately => {}
+            MountChild::ExitsImmediately | MountChild::AlreadyExited => {}
         }
     }
 }
@@ -1029,10 +1138,139 @@ fn windows_drive_letter(mountpoint: &str) -> Option<String> {
     }
 }
 
-/// Unmap a Windows drive letter after a forced child kill so the drive letter
-/// does not stay bound to a dead WebDAV bridge (7AWzYM). Fails closed if the
-/// unmap command fails while the drive letter is still mapped.
 #[cfg(any(windows, test))]
+const DRIVE_UNMAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Parse the loopback WebDAV URL that `aeroftp-cli mount` maps on Windows from
+/// its stderr log (`"Mapping drive: net use Z: http://127.0.0.1:<port>"`).
+#[cfg(any(windows, test))]
+fn parse_mapped_share_from_stderr_line(line: &str) -> Option<String> {
+    let rest = line.split("Mapping drive: net use ").nth(1)?.trim();
+    let mut parts = rest.split_whitespace();
+    let _drive = parts.next()?;
+    let url = parts.next()?;
+    if url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+/// Confirm that the Windows `net use <drive>` target output still refers to
+/// this mount's exact loopback WebDAV share (either `http://127.0.0.1:<port>`
+/// or Windows WebClient's UNC projection `\\127.0.0.1@<port>\DavWWWRoot`), so
+/// cleanup never disconnects an unrelated share mapped to the same drive letter
+/// (7AYfRX).
+#[cfg(any(windows, test))]
+fn drive_target_matches_mount(query_output: &str, expected_share: &str) -> bool {
+    let lower_out = query_output.to_ascii_lowercase();
+    let lower_expected = expected_share
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if lower_expected.is_empty() {
+        return false;
+    }
+    if lower_out.contains(&lower_expected) {
+        return true;
+    }
+    // Windows WebClient represents `http://127.0.0.1:<port>` as
+    // `\\127.0.0.1@<port>\DavWWWRoot` (or `\\127.0.0.1@<port>`).
+    if let Some(host_port) = lower_expected.strip_prefix("http://") {
+        if let Some((host, port)) = host_port.rsplit_once(':') {
+            let unc_prefix = format!("\\\\{}@{}", host, port);
+            if lower_out.contains(&unc_prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Wait boundedly for a short-lived cleanup subprocess (`net use`); on timeout
+/// force-kill it and return an error so mount teardown never stalls Quit
+/// indefinitely (CodeRabbit review 6213152952, mount_manager.rs:1069).
+#[cfg(any(windows, test))]
+async fn wait_drive_command_bounded<C: StoppableChild>(
+    child: &mut C,
+    timeout: std::time::Duration,
+) -> Result<std::process::ExitStatus, String> {
+    match tokio::time::timeout(timeout, child.wait_exit()).await {
+        Ok(Ok(status)) => Ok(status),
+        Ok(Err(e)) => Err(format!("net use wait failed: {}", e)),
+        Err(_) => {
+            child.force_kill();
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), child.wait_exit()).await;
+            Err(format!("net use timed out after {}s", timeout.as_secs()))
+        }
+    }
+}
+
+/// Ownership-checked Windows drive unmap (7AYfRX, 7AWzYM):
+/// 1. If the child never created a mapping (`mapped_share.is_none()`), skip
+///    `/delete` completely so an unrelated share on that drive letter is never
+///    touched.
+/// 2. Query the current mapping for `<drive>`; if the letter is unmapped or
+///    maps to any other share, skip `/delete` and return `Ok(())`.
+/// 3. Only when `<drive>` still maps to this mount's share, invoke `run_unmap`;
+///    if that fails while the mount's share is still mapped, fail closed so
+///    cleanup stays tracked in `PENDING_UNMAP`.
+#[cfg(any(windows, test))]
+async fn unmap_windows_drive_owned_with<Q, QFut, F, FFut, G, GFut>(
+    mountpoint: &str,
+    mapped_share: Option<&str>,
+    query_target: Q,
+    run_unmap: F,
+    still_owned: G,
+) -> Result<(), String>
+where
+    Q: FnOnce(String) -> QFut,
+    QFut: std::future::Future<Output = Result<Option<String>, String>>,
+    F: FnOnce(String) -> FFut,
+    FFut: std::future::Future<Output = Result<(), String>>,
+    G: FnOnce(String) -> GFut,
+    GFut: std::future::Future<Output = bool>,
+{
+    let Some(drive) = windows_drive_letter(mountpoint) else {
+        return Ok(());
+    };
+    let Some(expected) = mapped_share else {
+        // Child never created a mapping: never touch whatever holds `drive`.
+        return Ok(());
+    };
+    match query_target(drive.clone()).await {
+        Ok(Some(current)) if drive_target_matches_mount(&current, expected) => {}
+        Ok(_) => {
+            // Either already unmapped or now mapped to a different share.
+            return Ok(());
+        }
+        Err(err) => {
+            // Could not verify ownership (e.g. `net use <drive>` timed out):
+            // fail closed and keep cleanup retryable without blindly deleting.
+            return Err(format!(
+                "Failed to inspect Windows drive '{}': {}; retry unmount",
+                drive, err
+            ));
+        }
+    }
+    match run_unmap(drive.clone()).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if !still_owned(drive.clone()).await {
+                return Ok(());
+            }
+            Err(format!(
+                "Failed to unmap Windows drive '{}': {}; retry unmount",
+                drive, err
+            ))
+        }
+    }
+}
+
+/// Legacy synchronous helper kept for direct unit coverage of drive-letter
+/// parsing + fail-closed behavior.
+#[cfg(test)]
 fn unmap_windows_drive_with<F, G>(
     mountpoint: &str,
     run_unmap: F,
@@ -1060,32 +1298,134 @@ where
 }
 
 #[cfg(windows)]
-fn unmap_windows_drive(mountpoint: &str) -> Result<(), String> {
-    unmap_windows_drive_with(
+async fn run_net_use_bounded(
+    args: &[&str],
+) -> Result<(std::process::ExitStatus, String, String), String> {
+    use tokio::io::AsyncReadExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = tokio::process::Command::new("net");
+    cmd.args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe.take() {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe.take() {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    });
+    let mut wrapped = MountChild::Process(Box::new(child));
+    let status = wait_drive_command_bounded(&mut wrapped, DRIVE_UNMAP_TIMEOUT).await?;
+    let stdout = out_task.await.unwrap_or_default();
+    let stderr = err_task.await.unwrap_or_default();
+    Ok((status, stdout, stderr))
+}
+
+#[cfg(windows)]
+async fn query_windows_drive_target(drive: &str) -> Result<Option<String>, String> {
+    let (status, stdout, stderr) = run_net_use_bounded(&["use", drive]).await?;
+    if status.success() {
+        Ok(Some(stdout))
+    } else {
+        // `net use <drive>` exits non-zero when the drive is not mapped.
+        let _ = stderr;
+        Ok(None)
+    }
+}
+
+#[cfg(windows)]
+async fn unmap_windows_drive(mountpoint: &str, mapped_share: Option<&str>) -> Result<(), String> {
+    let expected_owned = mapped_share.map(str::to_string);
+    unmap_windows_drive_owned_with(
         mountpoint,
-        |drive| {
-            let output = crate::hidden_command("net")
-                .args(["use", drive, "/delete", "/yes"])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if output.status.success() {
+        mapped_share,
+        |drive| async move { query_windows_drive_target(&drive).await },
+        |drive| async move {
+            let (status, stdout, stderr) =
+                run_net_use_bounded(&["use", &drive, "/delete", "/yes"]).await?;
+            if status.success() {
                 Ok(())
             } else {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 let detail = if !stderr.is_empty() { stderr } else { stdout };
                 Err(if detail.is_empty() {
-                    format!("net use exited with {}", output.status)
+                    format!("net use exited with {}", status)
                 } else {
                     detail
                 })
             }
         },
-        |drive| std::path::Path::new(&format!("{}\\", drive)).exists(),
+        move |drive| {
+            let expected_owned = expected_owned.clone();
+            async move {
+                match (
+                    expected_owned.as_deref(),
+                    query_windows_drive_target(&drive).await,
+                ) {
+                    (Some(expected), Ok(Some(current))) => {
+                        drive_target_matches_mount(&current, expected)
+                    }
+                    // On query failure, fail closed while the drive still exists.
+                    (_, Err(_)) => std::path::Path::new(&format!("{}\\", drive)).exists(),
+                    _ => false,
+                }
+            }
+        },
     )
+    .await
 }
 
-fn finish_post_exit_unmap(id: &str, mountpoint: &str) -> Result<(), String> {
+async fn finish_post_exit_unmap(
+    id: &str,
+    mountpoint: &str,
+    mapped_share: Option<&str>,
+) -> Result<(), String> {
+    #[cfg(test)]
+    let test_behavior = TEST_UNMAP_BEHAVIOR
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id)
+        .cloned();
+    #[cfg(test)]
+    if let Some(behavior) = test_behavior {
+        return unmap_windows_drive_owned_with(
+            mountpoint,
+            mapped_share,
+            |_| {
+                let target = behavior.current_target.clone();
+                async move { Ok(target) }
+            },
+            |_| {
+                let calls = std::sync::Arc::clone(&behavior.delete_calls);
+                let fails = behavior.delete_fails;
+                async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if fails {
+                        Err("injected drive unmap failure".to_string())
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            |_| {
+                let fails = behavior.delete_fails;
+                async move { fails }
+            },
+        )
+        .await;
+    }
     #[cfg(test)]
     if let Some(should_fail) = TEST_UNMAP_FAIL
         .lock()
@@ -1108,11 +1448,11 @@ fn finish_post_exit_unmap(id: &str, mountpoint: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         let _ = id;
-        unmap_windows_drive(mountpoint)
+        unmap_windows_drive(mountpoint, mapped_share).await
     }
     #[cfg(not(windows))]
     {
-        let _ = (id, mountpoint);
+        let _ = (id, mountpoint, mapped_share);
         Ok(())
     }
 }
@@ -1138,54 +1478,74 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
     {
         return forced;
     }
-    let mut entry = {
+    enum StopTarget {
+        Active(ActiveMount),
+        PendingRetry(PendingUnmap),
+        Immediate(StopOutcome),
+    }
+    let target = {
         let mut active = ACTIVE.lock().await;
-        let Some(entry) = active.remove(id) else {
+        if let Some(entry) = active.remove(id) {
+            let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+            if !stopping.insert(id.to_string()) {
+                // Another stop owns the id: put the entry back and bail.
+                active.insert(id.to_string(), entry);
+                StopTarget::Immediate(StopOutcome::AlreadyStopping)
+            } else {
+                StopTarget::Active(entry)
+            }
+        } else {
             // A pending stop owns the id: its entry is out of ACTIVE but the
             // id is in STOPPING, so the mount is stopping, not gone.
             let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
             if stopping.contains(id) {
-                return StopOutcome::AlreadyStopping;
+                StopTarget::Immediate(StopOutcome::AlreadyStopping)
+            } else {
+                // Retry pending Windows drive cleanup for a mount this manager
+                // previously stopped whose `net use /delete` failed (7AXqT5, 7AYfRX).
+                let pending = PENDING_UNMAP
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(id)
+                    .cloned();
+                if let Some(pending) = pending {
+                    stopping.insert(id.to_string());
+                    StopTarget::PendingRetry(pending)
+                } else {
+                    StopTarget::Immediate(StopOutcome::NotRunning)
+                }
             }
-            // Retry pending Windows drive cleanup for a mount this manager
-            // previously stopped whose `net use /delete` failed (7AXqT5).
-            let pending_mp = PENDING_UNMAP
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(id)
-                .cloned();
-            if let Some(mp) = pending_mp {
-                stopping.insert(id.to_string());
-                drop(stopping);
-                drop(active);
-                return match finish_post_exit_unmap(id, &mp) {
-                    Ok(()) => {
-                        let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
-                        PENDING_UNMAP
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .remove(id);
-                        stopping.remove(id);
-                        StopOutcome::Stopped
-                    }
-                    Err(e) => {
-                        STOPPING
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .remove(id);
-                        StopOutcome::Failed(e)
-                    }
-                };
-            }
-            return StopOutcome::NotRunning;
-        };
-        let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
-        if !stopping.insert(id.to_string()) {
-            // Another stop owns the id: put the entry back and bail.
-            active.insert(id.to_string(), entry);
-            return StopOutcome::AlreadyStopping;
         }
-        entry
+    };
+    let mut entry = match target {
+        StopTarget::Active(entry) => entry,
+        StopTarget::Immediate(outcome) => return outcome,
+        StopTarget::PendingRetry(pending) => {
+            return match finish_post_exit_unmap(
+                id,
+                &pending.mountpoint,
+                Some(pending.mapped_share.as_str()),
+            )
+            .await
+            {
+                Ok(()) => {
+                    let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
+                    PENDING_UNMAP
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(id);
+                    stopping.remove(id);
+                    StopOutcome::Stopped
+                }
+                Err(e) => {
+                    STOPPING
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(id);
+                    StopOutcome::Failed(e)
+                }
+            };
+        }
     };
 
     #[cfg(test)]
@@ -1248,12 +1608,19 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
             id
         ));
     }
-    if let Err(e) = finish_post_exit_unmap(id, &entry.mountpoint) {
+    let mapped_share = entry.mapped_share_snapshot();
+    if let Err(e) = finish_post_exit_unmap(id, &entry.mountpoint, mapped_share.as_deref()).await {
         let mut stopping = STOPPING.lock().unwrap_or_else(|p| p.into_inner());
         PENDING_UNMAP
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(id.to_string(), entry.mountpoint);
+            .insert(
+                id.to_string(),
+                PendingUnmap {
+                    mountpoint: entry.mountpoint,
+                    mapped_share: mapped_share.unwrap_or_default(),
+                },
+            );
         stopping.remove(id);
         return StopOutcome::Failed(e);
     }
@@ -1278,17 +1645,40 @@ async fn list_with_status_for(registry: MountRegistry) -> Vec<(MountConfig, Moun
     let mut out = Vec::with_capacity(registry.mounts.len());
     let mut active = ACTIVE.lock().await;
 
-    // First pass: reap dead children to refresh state.
+    // First pass: reap dead children to refresh state and perform post-exit
+    // Windows drive cleanup for late exits (outside-diff mount_manager.rs:1289).
+    let mut dead_entries: Vec<(String, String, Option<String>)> = Vec::new();
     let mut dead_ids: Vec<String> = Vec::new();
     for (id, mount) in active.iter_mut() {
         if let Ok(Some(_status)) = mount.child.try_wait() {
             dead_ids.push(id.clone());
         }
     }
-    for id in &dead_ids {
-        active.remove(id);
+    for id in dead_ids {
+        if let Some(mount) = active.remove(&id) {
+            let share = mount.mapped_share_snapshot();
+            dead_entries.push((id, mount.mountpoint, share));
+        }
     }
     drop(active);
+
+    for (id, mountpoint, mapped_share) in dead_entries {
+        if finish_post_exit_unmap(&id, &mountpoint, mapped_share.as_deref())
+            .await
+            .is_err()
+        {
+            PENDING_UNMAP
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(
+                    id,
+                    PendingUnmap {
+                        mountpoint,
+                        mapped_share: mapped_share.unwrap_or_default(),
+                    },
+                );
+        }
+    }
 
     // Lock order: ACTIVE -> STOPPING -> PENDING_UNMAP.
     let active = ACTIVE.lock().await;
@@ -1311,7 +1701,7 @@ async fn list_with_status_for(registry: MountRegistry) -> Vec<(MountConfig, Moun
                 started_at: None,
                 error: None,
             }
-        } else if let Some(mp) = pending_unmap.get(&cfg.id) {
+        } else if let Some(pending) = pending_unmap.get(&cfg.id) {
             // Expose pending Windows drive cleanup so refreshing Mount Manager
             // keeps the retry-unmount action visible (Greptile 7AX0Qr).
             MountStatus {
@@ -1319,7 +1709,10 @@ async fn list_with_status_for(registry: MountRegistry) -> Vec<(MountConfig, Moun
                 state: MountState::Unmounting,
                 pid: None,
                 started_at: None,
-                error: Some(format!("Drive cleanup pending for '{}'; retry unmount", mp)),
+                error: Some(format!(
+                    "Drive cleanup pending for '{}'; retry unmount",
+                    pending.mountpoint
+                )),
             }
         } else {
             MountStatus {
@@ -1829,10 +2222,11 @@ mod tests {
             active.insert(
                 id.to_string(),
                 ActiveMount {
-                    child: MountChild::Process(child),
+                    child: MountChild::Process(Box::new(child)),
                     pid,
                     started_at: String::new(),
                     mountpoint: String::new(),
+                    mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 },
             );
         }
@@ -1973,10 +2367,11 @@ mod tests {
             active.insert(
                 id.to_string(),
                 ActiveMount {
-                    child: MountChild::Process(child),
+                    child: MountChild::Process(Box::new(child)),
                     pid,
                     started_at: String::new(),
                     mountpoint: String::new(),
+                    mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 },
             );
         }
@@ -2751,10 +3146,11 @@ mod tests {
                 active.insert(
                     id.clone(),
                     ActiveMount {
-                        child: MountChild::Process(child),
+                        child: MountChild::Process(Box::new(child)),
                         pid,
                         started_at: String::new(),
                         mountpoint: String::new(),
+                        mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
                     },
                 );
             }
@@ -2860,10 +3256,11 @@ mod tests {
             let child = cmd.spawn().unwrap();
             let pid = child.id().unwrap_or(0);
             ActiveMount {
-                child: MountChild::Process(child),
+                child: MountChild::Process(Box::new(child)),
                 pid,
                 started_at: String::new(),
                 mountpoint: String::new(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
             }
         };
 
@@ -2941,10 +3338,11 @@ mod tests {
             let child = cmd.spawn().unwrap();
             let pid = child.id().unwrap_or(0);
             ActiveMount {
-                child: MountChild::Process(child),
+                child: MountChild::Process(Box::new(child)),
                 pid,
                 started_at: String::new(),
                 mountpoint: String::new(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
             }
         };
 
@@ -3012,10 +3410,11 @@ mod tests {
             id,
             "InFlightStop",
             ActiveMount {
-                child: MountChild::Process(child),
+                child: MountChild::Process(Box::new(child)),
                 pid,
                 started_at: String::new(),
                 mountpoint: String::new(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
             },
         )
         .await
@@ -3101,10 +3500,11 @@ mod tests {
             id,
             "WinDriveMount",
             ActiveMount {
-                child: MountChild::Process(child),
+                child: MountChild::Process(Box::new(child)),
                 pid,
                 started_at: String::new(),
                 mountpoint: "Z:".to_string(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
             },
         )
         .await
@@ -3193,10 +3593,11 @@ mod tests {
             id,
             "WinDriveList",
             ActiveMount {
-                child: MountChild::Process(child),
+                child: MountChild::Process(Box::new(child)),
                 pid,
                 started_at: String::new(),
                 mountpoint: "Z:".to_string(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
             },
         )
         .await
@@ -3264,6 +3665,7 @@ mod tests {
                 pid: 0,
                 started_at: String::new(),
                 mountpoint: String::new(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
             },
         )
         .await
@@ -3334,6 +3736,413 @@ mod tests {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains(id));
+    }
+
+    /// CodeRabbit #1685 (7AYfRU): `stop_and_delete_config` holds a `DELETING`
+    /// reservation from before stop through config removal so a concurrent
+    /// `start_mount` / `publish_active_mount` cannot spawn a live orphan child
+    /// after stop completes and before config removal finishes; every delete
+    /// failure path (including locked vault) releases the reservation.
+    #[tokio::test]
+    async fn delete_reservation_blocks_concurrent_start_and_clears_on_failure() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        let id = "t-delete-reservation";
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("mounts.json");
+        save_to_sidecar_at(
+            &MountRegistry {
+                storage_mode: StorageMode::Vault,
+                mounts: Vec::new(),
+            },
+            &sidecar,
+        )
+        .unwrap();
+
+        // Publish a mount and pause its stop so we hold the exact delete window.
+        publish_active_mount(
+            id,
+            "DeleteRace",
+            ActiveMount {
+                child: MountChild::ExitsImmediately,
+                pid: 0,
+                started_at: String::new(),
+                mountpoint: String::new(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            },
+        )
+        .await
+        .unwrap();
+
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let resume = std::sync::Arc::new(tokio::sync::Notify::new());
+        TEST_STOP_PAUSE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id.to_string(),
+                TestStopPause {
+                    entered: std::sync::Arc::clone(&entered),
+                    resume: std::sync::Arc::clone(&resume),
+                    force_teardown_failure: false,
+                },
+            );
+
+        let sidecar_c = sidecar.clone();
+        let delete_task = tokio::spawn(async move {
+            stop_and_delete_config_with(id, &sidecar_c, Some(1), || (None, 1), false).await
+        });
+        entered.notified().await;
+
+        // While delete is active, DELETING holds the id and blocks publish_active_mount.
+        assert!(DELETING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(id));
+        let err = publish_active_mount(
+            id,
+            "DeleteRace",
+            ActiveMount {
+                child: MountChild::ExitsImmediately,
+                pid: 0,
+                started_at: String::new(),
+                mountpoint: String::new(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            },
+        )
+        .await
+        .expect_err("concurrent start/publish must be refused while delete holds id");
+        assert!(
+            err.contains("stopping") || err.contains("being deleted"),
+            "{err}"
+        );
+
+        // Release stop: delete proceeds to vault check, fails because vault is locked.
+        resume.notify_one();
+        let delete_err = delete_task
+            .await
+            .unwrap()
+            .expect_err("locked vault must fail delete");
+        assert!(delete_err.contains("locked"), "{delete_err}");
+
+        // Reservation must be cleared on failure so the id is not stuck.
+        assert!(
+            !DELETING
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(id),
+            "DELETING reservation must clear on every failure path"
+        );
+        publish_active_mount(
+            id,
+            "DeleteRace",
+            ActiveMount {
+                child: MountChild::ExitsImmediately,
+                pid: 0,
+                started_at: String::new(),
+                mountpoint: String::new(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            },
+        )
+        .await
+        .expect("mount can start again once failed delete releases reservation");
+        stop_mount(id).await.unwrap();
+    }
+
+    /// CodeRabbit #1685 (7AYfRX): Windows drive cleanup must verify that the
+    /// drive letter still maps to this mount's exact loopback WebDAV share
+    /// before calling `net use /delete`:
+    /// 1) Child never mapped the letter while another share holds it -> skip delete.
+    /// 2) Replacement share appears before pending retry -> skip delete and clear pending.
+    /// 3) Unchanged matching share -> invoke delete and clear cleanly.
+    #[tokio::test]
+    async fn windows_drive_cleanup_checks_share_ownership_for_unmapped_replaced_and_matching() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        assert_eq!(
+            parse_mapped_share_from_stderr_line("Mapping drive: net use Z: http://127.0.0.1:45123")
+                .as_deref(),
+            Some("http://127.0.0.1:45123")
+        );
+        assert!(drive_target_matches_mount(
+            "Remote name       \\\\127.0.0.1@45123\\DavWWWRoot\r\n",
+            "http://127.0.0.1:45123"
+        ));
+        assert!(!drive_target_matches_mount(
+            "Remote name       \\\\fileserver\\corp-share\r\n",
+            "http://127.0.0.1:45123"
+        ));
+
+        // Case 1: child never mapped Z: while user's own share holds Z: -> 0 delete calls.
+        let id1 = "t-win-unmapped-other-share";
+        let calls1 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        TEST_UNMAP_BEHAVIOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id1.to_string(),
+                TestUnmapBehavior {
+                    current_target: Some("\\\\fileserver\\user-share".to_string()),
+                    delete_fails: false,
+                    delete_calls: std::sync::Arc::clone(&calls1),
+                },
+            );
+        publish_active_mount(
+            id1,
+            "UnmappedOther",
+            ActiveMount {
+                child: MountChild::ExitsImmediately,
+                pid: 0,
+                started_at: String::new(),
+                mountpoint: "Z:".to_string(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            },
+        )
+        .await
+        .unwrap();
+        stop_mount(id1)
+            .await
+            .expect("unmapped child stops cleanly without touching unrelated share");
+        assert_eq!(
+            calls1.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "net use /delete must never run when child never mapped the drive"
+        );
+        TEST_UNMAP_BEHAVIOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id1);
+
+        // Case 2: initial delete fails while matching share is mapped -> pending;
+        // user later replaces Z: with another share -> retry skips delete and clears pending.
+        let id2 = "t-win-replaced-before-retry";
+        let calls2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        TEST_UNMAP_BEHAVIOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id2.to_string(),
+                TestUnmapBehavior {
+                    current_target: Some("\\\\127.0.0.1@51111\\DavWWWRoot".to_string()),
+                    delete_fails: true,
+                    delete_calls: std::sync::Arc::clone(&calls2),
+                },
+            );
+        publish_active_mount(
+            id2,
+            "ReplacedBeforeRetry",
+            ActiveMount {
+                child: MountChild::ExitsImmediately,
+                pid: 0,
+                started_at: String::new(),
+                mountpoint: "Z:".to_string(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(Some(
+                    "http://127.0.0.1:51111".to_string(),
+                ))),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(stop_mount(id2).await.is_err());
+        assert_eq!(calls2.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(PENDING_UNMAP
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(id2));
+
+        // Now another share replaces Z: before retry.
+        TEST_UNMAP_BEHAVIOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id2.to_string(),
+                TestUnmapBehavior {
+                    current_target: Some("\\\\nas\\replacement-share".to_string()),
+                    delete_fails: false,
+                    delete_calls: std::sync::Arc::clone(&calls2),
+                },
+            );
+        stop_mount(id2)
+            .await
+            .expect("retry sees replacement share, skips delete, clears pending");
+        assert_eq!(
+            calls2.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "retry must NOT invoke net use /delete when another share holds the letter"
+        );
+        assert!(!PENDING_UNMAP
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(id2));
+        TEST_UNMAP_BEHAVIOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id2);
+
+        // Case 3: unchanged matching share -> delete runs and succeeds.
+        let id3 = "t-win-unchanged-match";
+        let calls3 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        TEST_UNMAP_BEHAVIOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id3.to_string(),
+                TestUnmapBehavior {
+                    current_target: Some("\\\\127.0.0.1@52222\\DavWWWRoot".to_string()),
+                    delete_fails: false,
+                    delete_calls: std::sync::Arc::clone(&calls3),
+                },
+            );
+        publish_active_mount(
+            id3,
+            "UnchangedMatch",
+            ActiveMount {
+                child: MountChild::ExitsImmediately,
+                pid: 0,
+                started_at: String::new(),
+                mountpoint: "Z:".to_string(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(Some(
+                    "http://127.0.0.1:52222".to_string(),
+                ))),
+            },
+        )
+        .await
+        .unwrap();
+        stop_mount(id3)
+            .await
+            .expect("unchanged matching mapping unmaps cleanly");
+        assert_eq!(
+            calls3.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "matching mapping must invoke net use /delete once"
+        );
+        TEST_UNMAP_BEHAVIOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id3);
+    }
+
+    /// CodeRabbit review 6213152952 (mount_manager.rs:1069): a hung `net use`
+    /// subprocess must terminate after `DRIVE_UNMAP_TIMEOUT` and return `Err`
+    /// without stalling Quit indefinitely.
+    #[tokio::test(start_paused = true)]
+    async fn windows_drive_cleanup_subprocess_wait_is_bounded_on_hung_command() {
+        let kills = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut hung = MountChild::NeverResolves(std::sync::Arc::clone(&kills));
+        let t0 = tokio::time::Instant::now();
+        let err = wait_drive_command_bounded(&mut hung, DRIVE_UNMAP_TIMEOUT)
+            .await
+            .expect_err("hung net use must time out");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            t0.elapsed() >= DRIVE_UNMAP_TIMEOUT
+                && t0.elapsed() < DRIVE_UNMAP_TIMEOUT + std::time::Duration::from_secs(3),
+            "drive cleanup subprocess wait must stay bounded, got {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(
+            kills.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "timed-out net use subprocess must be force-killed"
+        );
+    }
+
+    /// CodeRabbit review 6213152952 (outside-diff mount_manager.rs:1289): if a
+    /// stop times out and puts the child back in `ACTIVE`, and the child then
+    /// exits before the next stop, `list_with_status_for` reaping that child
+    /// must still run Windows drive cleanup and record `PENDING_UNMAP` if it
+    /// fails so the row stays `Unmounting` and retryable.
+    #[tokio::test(start_paused = true)]
+    async fn refresh_reaping_late_exiting_child_preserves_pending_windows_drive_cleanup() {
+        let _active_test = TEST_ACTIVE_LOCK.lock().await;
+        let id = "t-late-reap-pending-unmap";
+        let cfg = MountConfig {
+            id: id.to_string(),
+            name: "LateReap".to_string(),
+            profile: "p".to_string(),
+            mountpoint: "Z:".to_string(),
+            remote_path: "/".to_string(),
+            cache_ttl: 60,
+            read_only: false,
+            allow_other: false,
+            auto_start: false,
+            created_at: String::new(),
+        };
+        let registry = MountRegistry {
+            storage_mode: StorageMode::Sidecar,
+            mounts: vec![cfg],
+        };
+        let kills = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        TEST_UNMAP_BEHAVIOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id.to_string(),
+                TestUnmapBehavior {
+                    current_target: Some("\\\\127.0.0.1@53333\\DavWWWRoot".to_string()),
+                    delete_fails: true,
+                    delete_calls: std::sync::Arc::clone(&calls),
+                },
+            );
+        publish_active_mount(
+            id,
+            "LateReap",
+            ActiveMount {
+                child: MountChild::NeverResolves(kills),
+                pid: 0,
+                started_at: String::new(),
+                mountpoint: "Z:".to_string(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(Some(
+                    "http://127.0.0.1:53333".to_string(),
+                ))),
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. Stop times out -> entry restored to ACTIVE.
+        assert!(stop_mount(id).await.is_err());
+        assert!(ACTIVE.lock().await.contains_key(id));
+
+        // 2. Child exits late before next stop; list refresh reaps it.
+        {
+            let mut active = ACTIVE.lock().await;
+            active.get_mut(id).unwrap().child = MountChild::AlreadyExited;
+        }
+        let listed = list_with_status_for(registry.clone()).await;
+        assert_eq!(listed[0].1.state, MountState::Unmounting);
+        assert!(
+            listed[0]
+                .1
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Z:")),
+            "late-reaped mount with failed unmap must report pending cleanup: {:?}",
+            listed[0].1
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 3. Subsequent retry unmaps cleanly and transitions to Stopped.
+        TEST_UNMAP_BEHAVIOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id.to_string(),
+                TestUnmapBehavior {
+                    current_target: Some("\\\\127.0.0.1@53333\\DavWWWRoot".to_string()),
+                    delete_fails: false,
+                    delete_calls: std::sync::Arc::clone(&calls),
+                },
+            );
+        stop_mount(id)
+            .await
+            .expect("retry after late reap completes Windows drive cleanup");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let listed_after = list_with_status_for(registry).await;
+        assert_eq!(listed_after[0].1.state, MountState::Stopped);
+        TEST_UNMAP_BEHAVIOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
     }
 
     #[cfg(windows)]
