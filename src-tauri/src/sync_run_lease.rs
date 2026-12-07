@@ -19,10 +19,18 @@ static NATIVE_WORK: AtomicUsize = AtomicUsize::new(0);
 
 /// Held for the whole body of such a command. Dropping it ends the work.
 #[must_use = "the work counts only while the guard is alive"]
-pub(crate) struct NativeWork;
+pub(crate) struct NativeWork {
+    #[cfg(test)]
+    counter: Option<Arc<AtomicUsize>>,
+}
 
 impl Drop for NativeWork {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(counter) = &self.counter {
+            counter.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
         NATIVE_WORK.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -37,7 +45,21 @@ impl Drop for NativeWork {
 /// command is either counted before its page is orphaned, and the cleanup
 /// waits for it, or refused after. A command called outside a run passes
 /// `None` and is only counted.
+///
+/// Also refuses new admissions once `EXITING` is raised (Dekker SeqCst check
+/// before and after incrementing `NATIVE_WORK`), so uploads and local copies
+/// cannot start during quit teardown (7AKkGg, 7AOzGJ).
 pub(crate) fn admit(token: Option<&str>) -> Result<NativeWork, String> {
+    admit_with_exiting(token, &crate::EXITING)
+}
+
+pub(crate) fn admit_with_exiting(
+    token: Option<&str>,
+    exiting: &std::sync::atomic::AtomicBool,
+) -> Result<NativeWork, String> {
+    if exiting.load(Ordering::SeqCst) {
+        return Err("Application is quitting".into());
+    }
     let registry = REGISTRY
         .lock()
         .map_err(|_| "Sync lease registry unavailable")?;
@@ -49,8 +71,47 @@ pub(crate) fn admit(token: Option<&str>) -> Result<NativeWork, String> {
         }
     }
     NATIVE_WORK.fetch_add(1, Ordering::SeqCst);
+    let guard = NativeWork {
+        #[cfg(test)]
+        counter: None,
+    };
     drop(registry);
-    Ok(NativeWork)
+    if exiting.load(Ordering::SeqCst) {
+        drop(guard);
+        return Err("Application is quitting".into());
+    }
+    Ok(guard)
+}
+
+#[cfg(test)]
+pub(crate) fn admit_with_counters(
+    token: Option<&str>,
+    exiting: &std::sync::atomic::AtomicBool,
+    counter: &Arc<AtomicUsize>,
+) -> Result<NativeWork, String> {
+    if exiting.load(Ordering::SeqCst) {
+        return Err("Application is quitting".into());
+    }
+    let registry = REGISTRY
+        .lock()
+        .map_err(|_| "Sync lease registry unavailable")?;
+    if let Some(token) = token {
+        if !registry.leases.contains_key(token) {
+            return Err(
+                "SYNC_RUN_BUSY: this run no longer owns the folder pair; compare again".into(),
+            );
+        }
+    }
+    counter.fetch_add(1, Ordering::SeqCst);
+    let guard = NativeWork {
+        counter: Some(Arc::clone(counter)),
+    };
+    drop(registry);
+    if exiting.load(Ordering::SeqCst) {
+        drop(guard);
+        return Err("Application is quitting".into());
+    }
+    Ok(guard)
 }
 
 /// No native command of a sync run is in flight.

@@ -574,7 +574,7 @@
     "mcp_tools_aliases": 38,
     "mcp_tools_primary": 40,
     "mcp_tools_total": 78,
-    "tauri_commands": 827
+    "tauri_commands": 831
   },
   "mcp": {
     "count": 78,
@@ -976,6 +976,10 @@
     "name_unmatched": [
       "app_ready",
       "set_close_to_tray",
+      "ack_native_quit_request",
+      "prepare_quit_app",
+      "cancel_prepared_quit",
+      "quit_app",
       "is_autostart_launch",
       "local_panel_watch",
       "local_panel_watch_stop",
@@ -1324,7 +1328,7 @@
       "checkpoint_endpoints",
       "checkpoint_forget_endpoint"
     ],
-    "name_unmatched_count": 349,
+    "name_unmatched_count": 353,
     "note": "Name-based structural diff, not a semantic one. `name_matched` are Tauri commands whose token set matches a CLI/MCP/agent command (a LOWER bound on real coverage, since differently-named equivalents are missed). `name_unmatched` is the remainder: an UPPER bound for manual triage, dominated by GUI, OS-integration and internal commands with no command-line meaning, plus real capabilities named differently. Neither figure is a capability-gap count; curating genuine gaps stays manual (tracker #9)."
   },
   "schema_version": 1,
@@ -1338,6 +1342,10 @@
       "transfer_queue_scan_remote_tree",
       "app_ready",
       "set_close_to_tray",
+      "ack_native_quit_request",
+      "prepare_quit_app",
+      "cancel_prepared_quit",
+      "quit_app",
       "is_autostart_launch",
       "portable_info",
       "copy_to_clipboard",
@@ -2158,6 +2166,6 @@
       "checkpoint_endpoints",
       "checkpoint_forget_endpoint"
     ],
-    "count": 827
+    "count": 831
   }
 }

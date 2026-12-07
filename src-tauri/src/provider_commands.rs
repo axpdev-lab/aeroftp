@@ -6169,6 +6169,7 @@ pub async fn provider_upload_folder(
     expected_profile_id: Option<String>,
     expected_crypt_scope: Option<String>,
 ) -> Result<crate::transfer_domain::FolderTransferOutcome, String> {
+    let _native_work = crate::sync_run_lease::admit(None)?;
     let _transfer_owner = state
         .pin_gui_transfer_owner(
             expected_gui_target,
@@ -6383,6 +6384,7 @@ pub async fn provider_upload_files_batch(
     state: State<'_, ProviderState>,
     params: ProviderFileBatchParams,
 ) -> Result<ProviderFileBatchOutcome, String> {
+    let _native_work = crate::sync_run_lease::admit(None)?;
     let _target = state.pin_gui_target(params.expected_gui_target).await?;
     // Same fail-closed guard as `provider_upload_file`, over every target.
     let targets: Vec<&str> = params
@@ -8133,6 +8135,49 @@ pub async fn provider_upload_file<R: tauri::Runtime>(
     sync_run_lease: Option<String>,
 ) -> Result<String, String> {
     let _native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
+    ipc_result(
+        "provider_upload_file",
+        upload_file_for_ipc(
+            app,
+            state,
+            local_path,
+            remote_path,
+            commit_message,
+            use_delta,
+            resume,
+            no_clobber,
+            expected_gui_target,
+            expected_generation,
+            require_crypt_overlay,
+            expected_profile_id,
+            expected_crypt_scope,
+        )
+        .await,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn provider_upload_file_with_counters<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, ProviderState>,
+    local_path: String,
+    remote_path: String,
+    commit_message: Option<String>,
+    use_delta: Option<bool>,
+    resume: Option<bool>,
+    no_clobber: Option<bool>,
+    expected_gui_target: Option<u64>,
+    expected_generation: Option<u64>,
+    require_crypt_overlay: Option<bool>,
+    expected_profile_id: Option<String>,
+    expected_crypt_scope: Option<String>,
+    sync_run_lease: Option<String>,
+    exiting: &std::sync::atomic::AtomicBool,
+    counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<String, String> {
+    let _native_work =
+        crate::sync_run_lease::admit_with_counters(sync_run_lease.as_deref(), exiting, counter)?;
     ipc_result(
         "provider_upload_file",
         upload_file_for_ipc(
@@ -22825,6 +22870,7 @@ mod tests {
             crate::save_sync_index_cmd(
                 app.state(),
                 index,
+                None,
                 None,
                 gated,
                 Some("test-owner-v1".into()),
