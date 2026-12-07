@@ -95,6 +95,31 @@ it('binds a re-armed overlay in the spelling of the session', async () => {
     expect(await run(async (path) => path)).toEqual([{ savedServerId: 'S' }, 'provider-overlay:rclone-crypt:S', 'rclone-crypt', '/Vault']);
 });
 
+// A lock taken from the lit badge while the folder is being placed must not
+// be undone by the binding: nothing is published before the folder is placed.
+it('publishes a re-armed overlay only once its folder is placed', async () => {
+    const rearmCode = (await transformWithOxc(block('          const rearm = await invoke<', '        } catch {'), 're-arm-order.ts')).code;
+    let answer!: (path: string) => void;
+    const placing = new Promise<string>((resolve) => { answer = resolve; });
+    const invoke = vi.fn(async (cmd: string) => {
+        if (cmd === 'provider_rearm_cached_crypt_overlay') return { scope: '/Vault', kind: 'rclone-crypt' };
+        if (cmd === 'provider_place_path') return placing;
+        throw new Error(`unexpected ${cmd}`);
+    });
+    const published: string[] = [];
+    const note = (name: string) => vi.fn(() => { published.push(name); });
+    const deps = { invoke, savedId: 'S', placeRemotePath, cryptOverlaySentinel: (kind: string, owner: string) => `provider-overlay:${kind}:${owner}`,
+        setAeroCryptVaultId: note('aero'), setRcloneCryptVaultId: note('rclone'), setCryptOverlayOwner: note('owner'), bindSessionCryptOverlay: note('bind'),
+        humanLog: { logRaw: vi.fn() }, loadRemoteFiles: vi.fn(async () => undefined) };
+    const running = new Function(...Object.keys(deps), `${placeRemoteCode}; return (async () => { ${rearmCode} })();`)(...Object.values(deps));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(invoke).toHaveBeenCalledWith('provider_place_path', { path: '/Vault' });
+    expect(published).toEqual([]);
+    answer(`${nextcloudRoot}/Vault`);
+    await running;
+    expect(published).toEqual(['aero', 'rclone', 'owner', 'bind']);
+});
+
 it('answers the folder of an applied overlay in the spelling of the session', async () => {
     const applyCode = (await transformWithOxc(block('  const applyProviderCryptOverlay =', '  const positionWrappedProviderAtScope ='), 'apply.ts')).code;
     const run = async (place: (path: string) => Promise<string>) => {

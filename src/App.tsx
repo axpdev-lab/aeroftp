@@ -4991,6 +4991,10 @@ const App: React.FC = () => {
           const rearm = await invoke<{ scope: string; kind: 'rclone-crypt' | 'aerocrypt' }>(
             'provider_rearm_cached_crypt_overlay',
           );
+          // The folder as the panel lists it: the cache keeps the one applied.
+          // Placed before any state is published, so a lock taken from the lit
+          // badge cannot land between the state and the binding.
+          const placedScope = await placeRemotePath(rearm.scope, placeRemote) ?? undefined;
           const vaultId = cryptOverlaySentinel(rearm.kind, savedId);
           if (rearm.kind === 'rclone-crypt') {
             setAeroCryptVaultId(null);
@@ -5000,8 +5004,7 @@ const App: React.FC = () => {
             setAeroCryptVaultId(vaultId);
           }
           setCryptOverlayOwner({ savedServerId: savedId, sessionId: null });
-          // The folder as the panel lists it: the cache keeps the one applied.
-          bindSessionCryptOverlay({ savedServerId: savedId }, vaultId, rearm.kind, await placeRemotePath(rearm.scope, placeRemote) ?? undefined);
+          bindSessionCryptOverlay({ savedServerId: savedId }, vaultId, rearm.kind, placedScope);
           humanLog.logRaw('activity.overlay_unlocked', 'CONNECT', {}, 'success');
           await loadRemoteFiles(undefined, true);
         } catch {
