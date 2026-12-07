@@ -149,8 +149,8 @@ impl MountChild {
 const SHARE_READER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Per-mount-ID deletion revision bumped whenever `stop_and_delete_config`
-/// removes a saved configuration, while still holding `DELETING`. `start_mount`
-/// snapshots only this mount ID's revision before loading the registry so
+/// removes a saved configuration, before releasing the deletion reservation.
+/// `start_mount` snapshots only this mount ID's revision before loading the registry so
 /// deleting mount A never blocks an overlapping start of mount B (7AaEWg,
 /// Greptile 7AavKH).
 static CONFIG_DELETE_REV_BY_ID: LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
@@ -426,14 +426,15 @@ static ACTIVE: LazyLock<AsyncMutex<HashMap<String, ActiveMount>>> =
 /// Ids with a stop in progress. A pending stop keeps ownership of its id:
 /// `start_mount` refuses the id until the stop completes, and the timeout
 /// reinsert must not replace an entry another start created (7AOzGE).
-/// Lock order everywhere: ACTIVE -> STOPPING -> DELETING -> PENDING_UNMAP.
+/// Runtime lock order: ACTIVE -> STOPPING -> STARTING -> PENDING_UNMAP
+/// when those locks are nested.
 static STOPPING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-/// Ids currently undergoing `stop_and_delete_config`. Held from before stop
-/// through config removal so `start_mount` cannot spawn a live orphan child in
-/// the gap between stop completion and config deletion (7AYfRU).
-/// Lock order everywhere: ACTIVE -> STOPPING -> DELETING -> STARTING -> PENDING_UNMAP.
+/// Ids reserved by `stop_and_delete_config` from before stop through config
+/// removal (7AYfRU). The reservation is a set entry. The mutex only protects
+/// the reservation decision, in order DELETING -> STARTING. Release both
+/// mutexes before acquiring ACTIVE or awaiting teardown.
 static DELETING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
@@ -445,6 +446,7 @@ static DELETING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
 static STARTING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
+/// Owns an id in DELETING. The mutex is released when acquire returns.
 struct DeletingGuard(String);
 
 impl DeletingGuard {
@@ -497,7 +499,6 @@ thread_local! {
 
 struct StartingMountGuard {
     id: String,
-    active: bool,
 }
 
 impl StartingMountGuard {
@@ -507,94 +508,93 @@ impl StartingMountGuard {
         exiting: &std::sync::atomic::AtomicBool,
         expected_config_rev: Option<u64>,
     ) -> Result<Self, String> {
-        let active = ACTIVE.lock().await;
         if exiting.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("Application is quitting".to_string());
         }
-        if active.contains_key(id) {
-            return Err(format!("Mount '{}' is already running", name));
-        }
-        if STOPPING
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(id)
-        {
-            return Err(format!(
-                "Mount '{}' is stopping; retry once it finishes",
-                name
-            ));
-        }
-        // Hold `DELETING` across `STARTING.lock()` and `starting.insert(...)`
-        // (lock order `ACTIVE -> DELETING -> STARTING -> PENDING_UNMAP`) so
-        // `DeletingGuard::acquire` cannot interleave between checking `DELETING`
-        // and reserving `STARTING`.
-        let deleting = DELETING.lock().unwrap_or_else(|p| p.into_inner());
-        if deleting.contains(id) {
-            return Err(format!("Mount '{}' is being deleted", name));
-        }
-        if expected_config_rev.is_some_and(|rev| delete_rev_for(id) != rev) {
-            return Err(format!(
-                "Mount '{}' configuration changed while starting; retry start",
-                name
-            ));
-        }
-        #[cfg(test)]
-        BEFORE_STARTING_INSERT.with(|hook| {
-            if let Some(hook) = hook.take() {
-                hook();
+        let reservation = {
+            // Reserve STARTING under DELETING so a delete cannot claim the id
+            // between the check and the insertion. Keep only the reservation
+            // across the subsequent ACTIVE wait.
+            let deleting = DELETING.lock().unwrap_or_else(|p| p.into_inner());
+            if deleting.contains(id) {
+                return Err(format!("Mount '{}' is being deleted", name));
             }
-        });
-        let mut starting = STARTING.lock().unwrap_or_else(|p| p.into_inner());
-        if starting.contains(id) {
-            return Err(format!("Mount '{}' is already starting", name));
-        }
-        if PENDING_UNMAP
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(id)
-        {
-            return Err(format!(
-                "Mount '{}' still has pending drive cleanup; retry unmount first",
-                name
-            ));
-        }
-        starting.insert(id.to_string());
-        drop(starting);
-        drop(deleting);
-        Ok(Self {
-            id: id.to_string(),
-            active: true,
-        })
-    }
+            if expected_config_rev.is_some_and(|rev| delete_rev_for(id) != rev) {
+                return Err(format!(
+                    "Mount '{}' configuration changed while starting; retry start",
+                    name
+                ));
+            }
+            #[cfg(test)]
+            BEFORE_STARTING_INSERT.with(|hook| {
+                if let Some(hook) = hook.take() {
+                    hook();
+                }
+            });
+            let mut starting = STARTING.lock().unwrap_or_else(|p| p.into_inner());
+            if !starting.insert(id.to_string()) {
+                return Err(format!("Mount '{}' is already starting", name));
+            }
+            Self { id: id.to_string() }
+        };
 
-    fn release_under_active_lock(&mut self) {
-        if self.active {
-            STARTING
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&self.id);
-            self.active = false;
-        }
+        // Recheck EXITING under ACTIVE after making the reservation visible
+        // to stop_all. A failed runtime check drops the reservation before spawn.
+        let active = ACTIVE.lock().await;
+        check_mount_start_runtime(id, name, exiting, &active)?;
+        Ok(reservation)
     }
 }
 
 impl Drop for StartingMountGuard {
     fn drop(&mut self) {
-        if self.active {
-            STARTING
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&self.id);
-            self.active = false;
-        }
+        STARTING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.id);
     }
 }
 
-/// Mounts whose child exited during stop (or refresh reaping), but whose
-/// Windows drive unmap (`net use <drive> /delete /yes`) failed (Greptile
-/// 7AXqTx, 7AXqT5, CodeRabbit 7AYfRX, outside-diff mount_manager.rs:1289).
-/// Retains the exact `mapped_share` owned by this mount so pending retries
-/// verify ownership before disconnecting.
+/// Check the runtime state while holding ACTIVE. STOPPING and PENDING_UNMAP
+/// also guard the handoff from a stopped child to pending drive cleanup.
+fn check_mount_start_runtime(
+    id: &str,
+    name: &str,
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &HashMap<String, ActiveMount>,
+) -> Result<(), String> {
+    if exiting.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("Application is quitting".to_string());
+    }
+    if active.contains_key(id) {
+        return Err(format!("Mount '{}' is already running", name));
+    }
+    if STOPPING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(id)
+    {
+        return Err(format!(
+            "Mount '{}' is stopping; retry once it finishes",
+            name
+        ));
+    }
+    if PENDING_UNMAP
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(id)
+    {
+        return Err(format!(
+            "Mount '{}' still has pending drive cleanup; retry unmount first",
+            name
+        ));
+    }
+    Ok(())
+}
+
+/// Exited mounts whose Windows drive cleanup is still pending. Retain the
+/// reported share so a retry can inspect the mapping. If it still points to
+/// that share, the user must verify and disconnect it manually (7AaEWi).
 static PENDING_UNMAP: LazyLock<std::sync::Mutex<HashMap<String, PendingUnmap>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
@@ -1149,6 +1149,8 @@ where
     F: FnOnce() -> (Option<CredentialStore>, u64),
 {
     let _deleting = DeletingGuard::acquire(id)?;
+    // Keep the reservation through teardown and config removal. The
+    // reservation outlives the mutex guard from DeletingGuard::acquire.
     let outcome = stop_mount_outcome(id).await;
     match outcome {
         StopOutcome::Stopped | StopOutcome::NotRunning => {}
@@ -1209,8 +1211,8 @@ where
         save_registry_at(&registry, sidecar, store.as_ref())
     };
     if save_res.is_ok() {
-        // Invalidate only this mount ID's in-flight starts, while DELETING is
-        // still held (7AaEWg, Greptile 7AavKH).
+        // Invalidate only this mount ID's in-flight starts before releasing
+        // its deletion reservation (7AaEWg, Greptile 7AavKH).
         bump_delete_rev(id);
     }
     save_res.map(|()| autostart_action)
@@ -1326,7 +1328,7 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
     // Reserve startup BEFORE spawning so a stale start (after delete committed)
     // is rejected before the child can map a Windows drive letter, and any
     // concurrent delete waits/refuses until startup settles (7Abf1N).
-    let mut start_guard =
+    let start_guard =
         StartingMountGuard::reserve(id, &cfg.name, &crate::EXITING, Some(config_rev)).await?;
 
     // On Linux, ensure the mountpoint exists and is empty.
@@ -1363,7 +1365,7 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
     let share_reader = None;
 
     publish_active_mount_with_exiting_and_rev(
-        id,
+        start_guard,
         &cfg.name,
         ActiveMount {
             child: MountChild::Process(Box::new(child)),
@@ -1375,7 +1377,6 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
         },
         &crate::EXITING,
         Some(config_rev),
-        Some(&mut start_guard),
     )
     .await?;
 
@@ -1417,78 +1418,33 @@ fn build_mount_command(cli_path: &Path, cfg: &MountConfig) -> tokio::process::Co
     cmd
 }
 
-/// Publish a freshly spawned mount under `ACTIVE`, re-checking `EXITING`,
-/// `ACTIVE`, `STOPPING`, `DELETING`, and `PENDING_UNMAP` while holding the lock
-/// so overlapping `start_mount` calls cannot publish a duplicate, displace a
-/// pending stop/delete, or survive app quit (7AW0GW, 7AYfRU, Apollo L2 #4).
-/// Returning `Err` drops `mount` whose child has `kill_on_drop(true)`.
 #[cfg(test)]
 async fn publish_active_mount(id: &str, name: &str, mount: ActiveMount) -> Result<(), String> {
-    publish_active_mount_with_exiting_and_rev(id, name, mount, &crate::EXITING, None, None).await
+    let reservation = StartingMountGuard::reserve(id, name, &crate::EXITING, None).await?;
+    publish_active_mount_with_exiting_and_rev(reservation, name, mount, &crate::EXITING, None).await
 }
 
-#[cfg(test)]
-async fn publish_active_mount_with_exiting(
-    id: &str,
-    name: &str,
-    mount: ActiveMount,
-    exiting: &std::sync::atomic::AtomicBool,
-) -> Result<(), String> {
-    publish_active_mount_with_exiting_and_rev(id, name, mount, exiting, None, None).await
-}
-
+/// Transfer the start reservation to ACTIVE while holding the runtime lock.
+/// The reservation excludes Delete until publication completes. Recheck
+/// runtime state and revision before publishing. On error, the child is
+/// dropped with kill_on_drop and the reservation is released.
 async fn publish_active_mount_with_exiting_and_rev(
-    id: &str,
+    reservation: StartingMountGuard,
     name: &str,
     mount: ActiveMount,
     exiting: &std::sync::atomic::AtomicBool,
     expected_config_rev: Option<u64>,
-    start_guard: Option<&mut StartingMountGuard>,
 ) -> Result<(), String> {
     let mut active = ACTIVE.lock().await;
-    if exiting.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err("Application is quitting".to_string());
-    }
-    if active.contains_key(id) {
-        return Err(format!("Mount '{}' is already running", name));
-    }
-    if STOPPING
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains(id)
-    {
-        return Err(format!(
-            "Mount '{}' is stopping; retry once it finishes",
-            name
-        ));
-    }
-    if DELETING
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains(id)
-    {
-        return Err(format!("Mount '{}' is being deleted", name));
-    }
-    if expected_config_rev.is_some_and(|rev| delete_rev_for(id) != rev) {
+    check_mount_start_runtime(&reservation.id, name, exiting, &active)?;
+    if expected_config_rev.is_some_and(|rev| delete_rev_for(&reservation.id) != rev) {
         return Err(format!(
             "Mount '{}' configuration changed while starting; retry start",
             name
         ));
     }
-    if PENDING_UNMAP
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains_key(id)
-    {
-        return Err(format!(
-            "Mount '{}' still has pending drive cleanup; retry unmount first",
-            name
-        ));
-    }
-    active.insert(id.to_string(), mount);
-    if let Some(guard) = start_guard {
-        guard.release_under_active_lock();
-    }
+    active.insert(reservation.id.clone(), mount);
+    drop(reservation);
     Ok(())
 }
 
@@ -1918,8 +1874,8 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
             if stopping.contains(id) {
                 StopTarget::Immediate(StopOutcome::AlreadyStopping)
             } else {
-                // Retry pending Windows drive cleanup for a mount this manager
-                // previously stopped whose `net use /delete` failed (7AXqT5, 7AYfRX).
+                // Inspect pending Windows drive cleanup for an exited mount.
+                // A drive still pointing to its share requires manual disconnection.
                 let pending = PENDING_UNMAP
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -1993,10 +1949,9 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
             }
         }
 
-        // On Windows, kill the child; the WebDAV bridge teardown runs in CLI's
-        // shutdown handler which won't fire under TerminateProcess, so we unmap
-        // the drive letter via `net use <drive> /delete /yes` once the child is
-        // reaped below (7AWzYM).
+        // On Windows, terminate the WebDAV bridge, then inspect the drive
+        // after reaping the child. Keep cleanup pending when the user still
+        // needs to verify the target and disconnect it manually.
         #[cfg(windows)]
         {
             let _ = entry.child.start_kill();
@@ -3790,14 +3745,24 @@ mod tests {
             }
         };
 
-        // 1) Refused while STOPPING holds the id.
+        let reserve = || StartingMountGuard::reserve(id, "DupMount", &crate::EXITING, None);
+
+        // A runtime check at publication must catch a stop or an active
+        // entry even if the earlier reservation passed.
+        let reservation = reserve().await.unwrap();
         STOPPING
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id.to_string());
-        let err = publish_active_mount(id, "DupMount", spawn_sleeper())
-            .await
-            .expect_err("must refuse publish while STOPPING owns id");
+        let err = publish_active_mount_with_exiting_and_rev(
+            reservation,
+            "DupMount",
+            spawn_sleeper(),
+            &crate::EXITING,
+            None,
+        )
+        .await
+        .expect_err("must refuse publish while STOPPING owns id");
         assert!(err.contains("is stopping"), "{err}");
         assert!(!ACTIVE.lock().await.contains_key(id));
         STOPPING
@@ -3805,14 +3770,18 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner())
             .remove(id);
 
-        // 2) First publish succeeds; second publish while ACTIVE is refused.
-        publish_active_mount(id, "DupMount", spawn_sleeper())
-            .await
-            .expect("first publish succeeds");
-        let err2 = publish_active_mount(id, "DupMount", spawn_sleeper())
-            .await
-            .expect_err("second publish must be refused while ACTIVE");
-        assert!(err2.contains("already running"), "{err2}");
+        let reservation = reserve().await.unwrap();
+        ACTIVE.lock().await.insert(id.to_string(), spawn_sleeper());
+        let err = publish_active_mount_with_exiting_and_rev(
+            reservation,
+            "DupMount",
+            spawn_sleeper(),
+            &crate::EXITING,
+            None,
+        )
+        .await
+        .expect_err("must refuse duplicate publication while ACTIVE");
+        assert!(err.contains("already running"), "{err}");
 
         // Cleanup the first child cleanly.
         stop_mount(id).await.expect("clean stop");
@@ -4376,8 +4345,16 @@ mod tests {
                 .contains(id),
             "DELETING reservation must clear on every failure path"
         );
-        publish_active_mount_with_exiting_and_rev(
+        let reservation = StartingMountGuard::reserve(
             id,
+            "DeleteRace",
+            &crate::EXITING,
+            Some(rev_before_failed_delete),
+        )
+        .await
+        .expect("failed delete must leave the pre-delete revision usable");
+        publish_active_mount_with_exiting_and_rev(
+            reservation,
             "DeleteRace",
             ActiveMount {
                 child: MountChild::ExitsImmediately,
@@ -4389,7 +4366,6 @@ mod tests {
             },
             &crate::EXITING,
             Some(rev_before_failed_delete),
-            None,
         )
         .await
         .expect("mount can start again with pre-failure revision once failed delete releases reservation");
@@ -4440,8 +4416,16 @@ mod tests {
             pre_spawn_err.contains("configuration changed"),
             "{pre_spawn_err}"
         );
-        let stale_err = publish_active_mount_with_exiting_and_rev(
+        let fresh_reservation = StartingMountGuard::reserve(
             id,
+            "DeleteRace",
+            &crate::EXITING,
+            Some(delete_rev_for(id)),
+        )
+        .await
+        .unwrap();
+        let stale_err = publish_active_mount_with_exiting_and_rev(
+            fresh_reservation,
             "DeleteRace",
             ActiveMount {
                 child: MountChild::ExitsImmediately,
@@ -4453,7 +4437,6 @@ mod tests {
             },
             &crate::EXITING,
             Some(pre_delete_rev_a),
-            None,
         )
         .await
         .expect_err("start admitted before completed deletion must be refused");
@@ -4462,7 +4445,7 @@ mod tests {
 
         // 7AavKH + 7Abf1N: unrelated mount B's unchanged config reserves, blocks
         // concurrent delete while spawning, and publishes cleanly.
-        let mut guard_b = StartingMountGuard::reserve(
+        let guard_b = StartingMountGuard::reserve(
             other_id,
             "OtherMountB",
             &crate::EXITING,
@@ -4479,7 +4462,7 @@ mod tests {
             "{del_while_starting}"
         );
         publish_active_mount_with_exiting_and_rev(
-            other_id,
+            guard_b,
             "OtherMountB",
             ActiveMount {
                 child: MountChild::ExitsImmediately,
@@ -4491,7 +4474,6 @@ mod tests {
             },
             &crate::EXITING,
             Some(pre_delete_rev_b),
-            Some(&mut guard_b),
         )
         .await
         .expect("deleting mount A must not block overlapping start of mount B");
@@ -4626,10 +4608,15 @@ mod tests {
             ),
             "same-port HTTP subfolder must not match AeroFTP root"
         );
-        // Verify publish_active_mount_with_exiting refuses publication when EXITING is set.
-        let exiting_flag = std::sync::atomic::AtomicBool::new(true);
-        let pub_err = publish_active_mount_with_exiting(
-            "t-exiting-refused",
+        // Quit can claim EXITING after reservation and before publication.
+        let exiting_flag = std::sync::atomic::AtomicBool::new(false);
+        let reservation =
+            StartingMountGuard::reserve("t-exiting-refused", "ExitingRefused", &exiting_flag, None)
+                .await
+                .unwrap();
+        exiting_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let pub_err = publish_active_mount_with_exiting_and_rev(
+            reservation,
             "ExitingRefused",
             ActiveMount {
                 child: MountChild::ExitsImmediately,
@@ -4640,6 +4627,7 @@ mod tests {
                 share_reader: None,
             },
             &exiting_flag,
+            None,
         )
         .await
         .expect_err("publish must be refused once EXITING is raised");
@@ -5217,7 +5205,7 @@ mod tests {
             })));
         });
 
-        let mut guard = StartingMountGuard::reserve(id, &cfg.name, &exiting, Some(rev))
+        let guard = StartingMountGuard::reserve(id, &cfg.name, &exiting, Some(rev))
             .await
             .expect("an unchanged config must reach the pre-spawn reservation");
         let delete_err = receive_delete
@@ -5229,7 +5217,7 @@ mod tests {
             .expect("the racing delete must be refused once STARTING is published");
         assert!(delete_err.contains("currently starting"), "{delete_err}");
         publish_active_mount_with_exiting_and_rev(
-            id,
+            guard,
             &cfg.name,
             ActiveMount {
                 child: MountChild::ExitsImmediately,
@@ -5241,7 +5229,6 @@ mod tests {
             },
             &exiting,
             Some(rev),
-            Some(&mut guard),
         )
         .await
         .expect("an unchanged config publishes the mount");
@@ -5256,6 +5243,122 @@ mod tests {
             .expect("the same stale config must be refused before spawn");
         assert!(stale_err.contains("configuration changed"), "{stale_err}");
         assert!(!STARTING.lock().unwrap().contains(id));
+    }
+
+    #[tokio::test]
+    async fn start_refuses_reserved_delete_while_teardown_waits_for_active() {
+        let _serial = TEST_ACTIVE_LOCK.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let dir = tempfile::tempdir().unwrap();
+            let sidecar = dir.path().join("mounts.json");
+            let id = "t-delete-waits-for-active";
+            let unchanged_id = "t-unchanged-during-delete";
+            let config = |id: &str| MountConfig {
+                id: id.to_string(),
+                name: id.to_string(),
+                profile: "test".to_string(),
+                remote_path: format!("/{id}"),
+                mountpoint: dir.path().join(id).to_string_lossy().into_owned(),
+                read_only: false,
+                cache_ttl: 30,
+                allow_other: false,
+                auto_start: false,
+                created_at: String::new(),
+            };
+            let unchanged = config(unchanged_id);
+            save_to_sidecar_at(
+                &MountRegistry {
+                    storage_mode: StorageMode::Sidecar,
+                    mounts: vec![config(id), unchanged.clone()],
+                },
+                &sidecar,
+            )
+            .unwrap();
+            let exiting = std::sync::atomic::AtomicBool::new(false);
+            let stale_rev = delete_rev_for(id);
+            let unchanged_rev = delete_rev_for(unchanged_id);
+
+            // Queue a real Delete at stop_mount_outcome's ACTIVE acquisition.
+            // Polling once installs the deletion reservation before we start.
+            let active = ACTIVE.lock().await;
+            let mut delete = std::pin::pin!(stop_and_delete_config_with(
+                id,
+                &sidecar,
+                None,
+                || (None, 0),
+                false,
+            ));
+            assert!(futures_util::poll!(&mut delete).is_pending());
+            assert!(DELETING
+                .try_lock()
+                .expect("Delete waits with a reservation and a free DELETING mutex")
+                .contains(id));
+
+            let mut start = std::pin::pin!(StartingMountGuard::reserve(
+                id,
+                id,
+                &exiting,
+                Some(stale_rev),
+            ));
+            match futures_util::poll!(&mut start) {
+                std::task::Poll::Ready(Err(err)) => assert!(err.contains("being deleted"), "{err}"),
+                _ => panic!("a start on the deleting id must refuse before waiting for ACTIVE"),
+            }
+            assert!(!active.contains_key(id));
+            assert!(!STARTING.lock().unwrap().contains(id));
+
+            let mut start_unchanged = std::pin::pin!(StartingMountGuard::reserve(
+                unchanged_id,
+                unchanged_id,
+                &exiting,
+                Some(unchanged_rev),
+            ));
+            assert!(futures_util::poll!(&mut start_unchanged).is_pending());
+            assert!(STARTING.lock().unwrap().contains(unchanged_id));
+            drop(active);
+
+            let (deleted, reservation) = tokio::join!(delete, start_unchanged);
+            deleted.expect("Delete must finish once ACTIVE is available");
+            let reservation = reservation.expect("unchanged config must complete its reservation");
+            assert_eq!(
+                load_from_sidecar_strict_at(&sidecar)
+                    .unwrap()
+                    .mounts
+                    .as_slice(),
+                std::slice::from_ref(&unchanged)
+            );
+            assert_eq!(delete_rev_for(unchanged_id), unchanged_rev);
+            assert!(!DELETING.lock().unwrap().contains(id));
+
+            let err = StartingMountGuard::reserve(id, id, &exiting, Some(stale_rev))
+                .await
+                .err()
+                .expect("deleted revision must refuse before spawn");
+            assert!(err.contains("configuration changed"), "{err}");
+            assert!(!ACTIVE.lock().await.contains_key(id));
+            assert!(!STARTING.lock().unwrap().contains(id));
+
+            publish_active_mount_with_exiting_and_rev(
+                reservation,
+                unchanged_id,
+                ActiveMount {
+                    child: MountChild::ExitsImmediately,
+                    pid: 0,
+                    started_at: String::new(),
+                    mountpoint: unchanged.mountpoint,
+                    mapped_share: Default::default(),
+                    share_reader: None,
+                },
+                &exiting,
+                Some(unchanged_rev),
+            )
+            .await
+            .expect("unchanged config must publish");
+            assert!(ACTIVE.lock().await.contains_key(unchanged_id));
+            stop_mount(unchanged_id).await.unwrap();
+        })
+        .await
+        .expect("the real Start/Delete interleaving must complete within five seconds");
     }
 
     /// Apollo BLOCKER 4 + NITPICK 1: `stop_all` waits boundedly for `STARTING`
