@@ -588,8 +588,15 @@ impl CloudService {
     /// baseline records it, and a local edit made later in the cycle stays a
     /// change the next cycle sees.
     fn note_landed(&self, config: &CloudConfig, relative_path: &str) {
+        self.note_landed_at(config, relative_path, relative_path);
+    }
+
+    /// Like [`Self::note_landed`], reading metadata from the exact on-disk
+    /// `local_rel` spelling while indexing the landed record under
+    /// `relative_path` so genuine Unicode NFC/NFD aliases verify cleanly.
+    fn note_landed_at(&self, config: &CloudConfig, relative_path: &str, local_rel: &str) {
         let root_before = LocalRootIdentity::read(&config.local_folder);
-        let on_disk = std::fs::metadata(config.local_folder.join(relative_path))
+        let on_disk = std::fs::metadata(config.local_folder.join(local_rel))
             .ok()
             .and_then(|meta| {
                 meta.modified()
@@ -4442,9 +4449,9 @@ impl CloudService {
                     }
                     // Record landing metadata BEFORE retiring the pre-rename
                     // active recovery fence, and retire the fence ONLY if
-                    // `note_landed` verified the file on the captured root
+                    // `note_landed_at` verified the file on the captured root
                     // (7AOzFw, 7Abf0v, 7Abf1G).
-                    self.note_landed(config, &comparison.relative_path);
+                    self.note_landed_at(config, &comparison.relative_path, local_rel);
                     let verified_on_captured_root = self
                         .landed
                         .lock()
@@ -4619,7 +4626,7 @@ impl CloudService {
             && matches!(action, SyncAction::Upload | SyncAction::Download)
             && !comparison.is_dir
         {
-            self.note_landed(config, &comparison.relative_path);
+            self.note_landed_at(config, &comparison.relative_path, local_rel);
         }
         Ok(action)
     }
@@ -5604,7 +5611,7 @@ impl Default for CloudService {
 }
 
 #[cfg(test)]
-mod baseline_tests {
+pub(crate) mod baseline_tests {
     use super::*;
 
     fn fi(size: u64, mtime_secs: i64) -> FileInfo {
@@ -7277,7 +7284,7 @@ mod baseline_tests {
     /// Run `body` with an isolated AeroFTP data root on every platform (Linux,
     /// macOS, Windows) under `crate::test_env::lock()`, restoring the previous
     /// test data root even on unwind (7AOOuv).
-    fn with_isolated_index(body: impl std::future::Future<Output = ()>) {
+    pub(crate) fn with_isolated_index(body: impl std::future::Future<Output = ()>) {
         struct DataRootGuard(Option<PathBuf>);
         impl Drop for DataRootGuard {
             fn drop(&mut self) {
@@ -10428,6 +10435,204 @@ mod baseline_tests {
         });
     }
 
+    /// Apollo BLOCKER 1: a KeepBoth download on a genuine NFD-local /
+    /// NFC-remote Unicode alias must stat `local_rel` (not `relative_path`) so
+    /// landing verification succeeds, baseline is published, and the recovery
+    /// fence is retired cleanly.
+    #[test]
+    fn keepboth_genuine_nfd_local_nfc_remote_alias_verifies_and_retires_fence() {
+        with_isolated_index(async {
+            let dir = tempfile::tempdir().unwrap();
+            let local_str = dir.path().to_string_lossy().into_owned();
+            let nfd = "cafe\u{301}.txt";
+            let nfc = "caf\u{00e9}.txt";
+            let _cleanup = IndexCleanupGuard(
+                crate::sync::sync_index_dir()
+                    .ok()
+                    .map(|d| d.join(crate::sync::index_filename(&local_str, "/alias-kb"))),
+            );
+            let t_base = 1_700_000_000u64;
+            let dt_base =
+                chrono::DateTime::<chrono::Utc>::from_timestamp(t_base as i64, 0).unwrap();
+            let dt_rem =
+                chrono::DateTime::<chrono::Utc>::from_timestamp((t_base + 120) as i64, 0).unwrap();
+
+            // Write NFD local file (modified after baseline).
+            std::fs::write(dir.path().join(nfd), b"local-nfd-v2").unwrap();
+            stamp(&dir.path().join(nfd), t_base + 60);
+            if cfg!(target_os = "linux") {
+                assert!(
+                    !dir.path().join(nfc).exists(),
+                    "Linux ext4 must keep NFD and NFC distinct to exercise note_landed_at"
+                );
+            }
+
+            // Prior baseline mapped NFD local -> NFC remote.
+            let mut base = SyncIndex::new(local_str.clone(), "/alias-kb".into());
+            base.files.insert(
+                nfd.into(),
+                SyncIndexEntry {
+                    size: 4,
+                    modified: Some(dt_base),
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+            base.remote_spellings.insert(nfd.into(), nfc.into());
+            crate::sync::save_sync_index(&base).unwrap();
+
+            let mut config = cfg(
+                CompareDirection::Bidirectional,
+                false,
+                ConflictStrategy::KeepBoth,
+            );
+            config.enabled = true;
+            config.local_folder = dir.path().to_path_buf();
+            config.remote_folder = "/alias-kb".to_string();
+
+            let mut provider = MemoryProvider {
+                cwd: "/alias-kb".into(),
+                ..Default::default()
+            };
+            provider.put_at(&format!("/alias-kb/{nfc}"), b"remote-nfc-v2-longer", dt_rem);
+
+            let svc = CloudService::new();
+            svc.init(config.clone()).await;
+            let res = svc
+                .perform_full_sync_with_provider(&mut provider)
+                .await
+                .unwrap();
+            assert!(
+                res.errors.is_empty(),
+                "KeepBoth on genuine NFD-local / NFC-remote alias must verify and publish cleanly: {:?}",
+                res.errors
+            );
+            assert_eq!(
+                std::fs::read(dir.path().join(nfd)).unwrap(),
+                b"remote-nfc-v2-longer",
+                "remote NFC copy must land at the existing NFD local path"
+            );
+            let reloaded = crate::sync::load_sync_index(&local_str, "/alias-kb")
+                .unwrap()
+                .expect("index saved");
+            assert!(
+                reloaded.pending_recovery_keys.is_empty(),
+                "verified KeepBoth alias download must retire its recovery fence: {:?}",
+                reloaded.pending_recovery_keys
+            );
+            assert_eq!(
+                reloaded.files.get(nfd).map(|e| e.size),
+                Some(20),
+                "reloaded index must record the new downloaded baseline under local spelling"
+            );
+        });
+    }
+
+    /// Apollo BLOCKER 2: in `perform_incremental_sync_with_provider`, when a
+    /// KeepBoth download fails and restores the original local file
+    /// (`kb_restored`), a subsequent non-root-swap index save failure must NOT
+    /// retire the `kb_restored` recovery fence token.
+    #[test]
+    fn keepboth_incremental_restored_save_failure_retains_recovery_fence() {
+        with_isolated_index(async {
+            for fail_download in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let local_str = dir.path().to_string_lossy().into_owned();
+                let t_base = 1_700_000_000u64;
+                let dt_base =
+                    chrono::DateTime::<chrono::Utc>::from_timestamp(t_base as i64, 0).unwrap();
+                let dt_rem =
+                    chrono::DateTime::<chrono::Utc>::from_timestamp((t_base + 120) as i64, 0)
+                        .unwrap();
+
+                std::fs::write(dir.path().join("f.txt"), b"local-v2-edit").unwrap();
+                stamp(&dir.path().join("f.txt"), t_base + 60);
+
+                let mut base = SyncIndex::new(local_str.clone(), "/inc-restored-fail".into());
+                base.files.insert(
+                    "f.txt".into(),
+                    SyncIndexEntry {
+                        size: 4,
+                        modified: Some(dt_base),
+                        is_dir: false,
+                        uploaded_at: None,
+                    },
+                );
+                crate::sync::save_sync_index(&base).unwrap();
+
+                let mut config = cfg(
+                    CompareDirection::Bidirectional,
+                    false,
+                    ConflictStrategy::KeepBoth,
+                );
+                config.enabled = true;
+                config.local_folder = dir.path().to_path_buf();
+                config.remote_folder = "/inc-restored-fail".to_string();
+
+                let mut provider = MemoryProvider {
+                    cwd: "/inc-restored-fail".into(),
+                    fail_download_path: fail_download.then(|| "/inc-restored-fail/f.txt".into()),
+                    ..Default::default()
+                };
+                provider.put_at("/inc-restored-fail/f.txt", b"remote-v2-longer", dt_rem);
+
+                let changes = LocalChanges {
+                    paths: vec![dir.path().join("f.txt")],
+                    renames: Vec::new(),
+                };
+                let prep = prepare_incremental_with_store(
+                    &config,
+                    None,
+                    &changes,
+                    IncrementalHints { compare_size: true },
+                )
+                .expect("prepare incremental");
+                let IncrementalPrep::Work { plan, .. } = prep else {
+                    panic!("expected incremental Work plan");
+                };
+
+                let mut svc = CloudService::new();
+                // Trigger a non-root-swap index save error (`sync_parent_dir` failure)
+                // after the checked begin mints the new token.
+                svc.before_intent_begin = Some(Arc::new(|| {
+                    crate::sync::fail_next_dir_sync_for_test();
+                }));
+                svc.init(config.clone()).await;
+                let run = svc
+                    .perform_incremental_sync_with_provider(&mut provider, plan, None)
+                    .await
+                    .unwrap();
+                let incremental::IncrementalRun::Done(res, _) = run else {
+                    panic!("expected Done incremental run");
+                };
+                assert!(
+                    res.errors
+                        .iter()
+                        .any(|e| e.contains("Failed to save AeroCloud sync index")),
+                    "expected index save error to be reported: {:?}",
+                    res.errors
+                );
+                let reloaded = crate::sync::load_sync_index(&local_str, "/inc-restored-fail")
+                    .unwrap()
+                    .expect("index exists");
+                assert_eq!(
+                    std::fs::read(dir.path().join("f.txt")).unwrap(),
+                    if fail_download {
+                        &b"local-v2-edit"[..]
+                    } else {
+                        &b"remote-v2-longer"[..]
+                    },
+                    "the case must exercise an actually restored or landed download"
+                );
+                assert_eq!(
+                    reloaded.pending_recovery_keys.contains("f.txt"),
+                    fail_download,
+                    "after the same index save failure, only the restored download keeps its fence"
+                );
+            }
+        });
+    }
+
     /// Major 1 (fourth review of #949), m2 of the fifth and Major 1 of the
     /// sixth: a same-size edit saved while the file uploaded went unseen. The
     /// remote held the copy before the edit, stamped with a time the baseline
@@ -12398,22 +12603,42 @@ mod baseline_tests {
     /// conversation, logs every command line, and serves an empty listing over
     /// a PASV data connection. `login_dir` is what `PWD` reports after login,
     /// which is where the FTP provider anchors its login-relative paths.
-    struct ScriptedFtp {
-        port: u16,
-        log: Arc<std::sync::Mutex<Vec<String>>>,
+    #[derive(Default)]
+    pub(crate) struct ScriptedFtpControl {
+        pub(crate) reject_connections: std::sync::atomic::AtomicBool,
+        pub(crate) refused_connections: std::sync::atomic::AtomicUsize,
+        pub(crate) hold_upload_reply: std::sync::atomic::AtomicBool,
+        pub(crate) uploaded: tokio::sync::Notify,
+        pub(crate) release_upload_reply: tokio::sync::Notify,
+        pub(crate) received: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
     }
 
-    async fn scripted_ftp_server(login_dir: &'static str) -> ScriptedFtp {
+    pub(crate) struct ScriptedFtp {
+        pub(crate) port: u16,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+        pub(crate) control: Arc<ScriptedFtpControl>,
+    }
+
+    pub(crate) async fn scripted_ftp_server(login_dir: &'static str) -> ScriptedFtp {
+        use std::sync::atomic::Ordering;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let task_log = log.clone();
+        let control = Arc::new(ScriptedFtpControl::default());
+        let task_control = Arc::clone(&control);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let task_log = task_log.clone();
+                let control = Arc::clone(&task_control);
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
+                    if control.reject_connections.load(Ordering::SeqCst) {
+                        control.refused_connections.fetch_add(1, Ordering::SeqCst);
+                        let _ = write.write_all(b"421 Service unavailable\r\n").await;
+                        return;
+                    }
                     let _ = write.write_all(b"220 AeroFTP test server\r\n").await;
                     let mut reader = BufReader::new(read);
                     let mut data: Option<tokio::net::TcpListener> = None;
@@ -12445,6 +12670,12 @@ mod baseline_tests {
                                                 &mut conn, &mut sink,
                                             )
                                             .await;
+                                            control
+                                                .received
+                                                .lock()
+                                                .unwrap()
+                                                .push((cmd.clone(), sink));
+                                            control.uploaded.notify_one();
                                         }
                                         "MLSD" | "MLST" => {}
                                         _ => {
@@ -12453,6 +12684,11 @@ mod baseline_tests {
                                     }
                                     let _ = tokio::io::AsyncWriteExt::shutdown(&mut conn).await;
                                 }
+                            }
+                            if matches!(verb.as_str(), "STOR" | "APPE")
+                                && control.hold_upload_reply.swap(false, Ordering::SeqCst)
+                            {
+                                control.release_upload_reply.notified().await;
                             }
                             let _ = write.write_all(b"226 Transfer complete\r\n").await;
                             continue;
@@ -12533,12 +12769,12 @@ mod baseline_tests {
                 });
             }
         });
-        ScriptedFtp { port, log }
+        ScriptedFtp { port, log, control }
     }
 
     /// Clears the process-wide cached vault on drop so a test vault never
     /// leaks into the next test.
-    struct VaultGuard;
+    pub(crate) struct VaultGuard;
     impl Drop for VaultGuard {
         fn drop(&mut self) {
             credential_store::CredentialStore::clear_cache();
@@ -12547,7 +12783,7 @@ mod baseline_tests {
 
     /// An unlocked test vault cached for `create_cloud_connection`, plus the
     /// guard that clears the cache when the test ends.
-    fn open_test_vault() -> (
+    pub(crate) fn open_test_vault() -> (
         tempfile::TempDir,
         credential_store::CredentialStore,
         VaultGuard,
@@ -12563,7 +12799,7 @@ mod baseline_tests {
 
     /// Seed the legacy profiles blob and the `server_<id>` credential the
     /// factory reads, the way a saved FTP profile is stored.
-    fn seed_ftp_profile(
+    pub(crate) fn seed_ftp_profile(
         store: &credential_store::CredentialStore,
         id: &str,
         port: u16,
@@ -12617,7 +12853,7 @@ mod baseline_tests {
             .unwrap();
     }
 
-    fn aerocloud_config(local: &std::path::Path, remote: &str, id: &str) -> CloudConfig {
+    pub(crate) fn aerocloud_config(local: &std::path::Path, remote: &str, id: &str) -> CloudConfig {
         CloudConfig {
             enabled: true,
             server_profile: "nas".to_string(),

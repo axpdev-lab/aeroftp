@@ -64297,20 +64297,19 @@ async fn cmd_mount_windows(
     // Wait for server (blocks until Ctrl+C)
     let _ = server_handle.await;
 
-    // Cleanup: unmap drive
-    if !quiet {
-        eprintln!("\nUnmapping {}...", drive);
-    }
-    let _ = std::process::Command::new("net")
-        .args(["use", &drive, "/delete", "/yes"])
-        .output();
+    // The GUI handles pending cleanup for a managed mount. Standalone mounts
+    // use the same read-only inspection and report any required manual cleanup.
+    let cleanup = if report_share {
+        Ok(())
+    } else {
+        ftp_client_gui_lib::unmap_windows_drive(&drive, Some(&webdav_url)).await
+    };
 
-    // Disconnect provider
-    let mut p = state.provider.lock().await;
-    let _ = p.disconnect().await;
+    let _ = state.provider.lock().await.disconnect().await;
 
-    if !quiet {
-        eprintln!("Unmounted {} successfully", drive);
+    if let Err(message) = cleanup {
+        print_error(format, &message, 99);
+        return 99;
     }
     0
 }

@@ -905,6 +905,8 @@ mod master_password;
 pub mod mc_import;
 pub mod mcp;
 mod mount_manager;
+#[cfg(windows)]
+pub use mount_manager::unmap_windows_drive;
 pub use mount_manager::{
     parse_mapped_share_from_stderr_line, WINDOWS_MAPPED_SHARE_ENV, WINDOWS_MAPPED_SHARE_PREFIX,
 };
@@ -2488,15 +2490,28 @@ fn exit_app(app: &tauri::AppHandle) {
             warn!("exit_app aborted: {msg}");
             // Surface refusal to the user even when native/tray Quit runs while
             // the main window is hidden (review 6213152952, lib.rs:2346).
+            let body = format_native_exit_notification(&msg);
             use tauri_plugin_notification::NotificationExt;
             let _ = app_handle
                 .notification()
                 .builder()
                 .title("AeroFTP")
-                .body(&msg)
+                .body(body)
                 .show();
         }
     });
+}
+
+fn format_native_exit_notification(msg: &str) -> &str {
+    match msg {
+        "cloud_sync_in_progress" => {
+            "AeroCloud sync is in progress. Wait for it to finish and try quitting again."
+        }
+        "quit_page_lost" => {
+            "Quit could not complete while the window was reloading. Please try quitting again."
+        }
+        other => other,
+    }
 }
 
 /// Apply rate limiting by sleeping after transferring a chunk.
@@ -7189,8 +7204,8 @@ where
 }
 
 #[tauri::command]
-async fn upload_folder(
-    app: AppHandle,
+async fn upload_folder<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     provider_state: State<'_, provider_commands::ProviderState>,
     params: UploadFolderParams,
@@ -24371,7 +24386,7 @@ fn mark_scheduled_tick_done() {
 
 /// Report a visible background cycle: log, badges, tray, events.
 async fn finish_background_cycle(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     config: &cloud_config::CloudConfig,
     result: &cloud_service::SyncOperationResult,
 ) {
@@ -24413,23 +24428,25 @@ async fn finish_background_cycle(
         .await;
     }
 
-    tray_badge::update_tray_badge(
-        app,
-        if result.errors.is_empty() {
-            tray_badge::TrayBadgeState::Default
-        } else {
-            tray_badge::TrayBadgeState::Error
-        },
-    );
+    if let Some(app) = app {
+        tray_badge::update_tray_badge(
+            app,
+            if result.errors.is_empty() {
+                tray_badge::TrayBadgeState::Default
+            } else {
+                tray_badge::TrayBadgeState::Error
+            },
+        );
 
-    let _ = app.emit(
-        "cloud-sync-status",
-        serde_json::json!({
-            "status": if result.errors.is_empty() { "active" } else { "error" },
-            "message": format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded)
-        }),
-    );
-    let _ = app.emit("cloud_sync_complete", result);
+        let _ = app.emit(
+            "cloud-sync-status",
+            serde_json::json!({
+                "status": if result.errors.is_empty() { "active" } else { "error" },
+                "message": format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded)
+            }),
+        );
+        let _ = app.emit("cloud_sync_complete", result);
+    }
 }
 
 /// What one pair runs in a cycle of the background worker.
@@ -24467,7 +24484,7 @@ enum PairRun {
 /// while a cycle runs wait in the backlog; none is dropped.
 ///
 /// Creates its own provider connection per cycle to avoid conflicts with main UI.
-async fn background_sync_worker(app: AppHandle) {
+async fn background_sync_worker(app: Option<AppHandle>) {
     use cloud_scan_schedule::{choose_pair_job, ledger, pair_key, PairJob};
     use cloud_service::{IncrementalPrep, REMOTE_WORK_LIMIT};
 
@@ -24491,13 +24508,15 @@ async fn background_sync_worker(app: AppHandle) {
                 match fw.start(&local_path, file_watcher::WatcherMode::Auto) {
                     Ok(()) => {
                         info!("Filesystem watcher active on {}", local_path.display());
-                        let _ = app.emit(
-                            "cloud-watcher-status",
-                            serde_json::json!({
-                                "active": true,
-                                "path": local_path.to_string_lossy(),
-                            }),
-                        );
+                        if let Some(app) = &app {
+                            let _ = app.emit(
+                                "cloud-watcher-status",
+                                serde_json::json!({
+                                    "active": true,
+                                    "path": local_path.to_string_lossy(),
+                                }),
+                            );
+                        }
                         watched_folders.insert(local_path);
                         watchers.push(fw);
                     }
@@ -24550,14 +24569,16 @@ async fn background_sync_worker(app: AppHandle) {
         if !config.enabled && !has_enabled_pair {
             info!("AeroCloud disabled, stopping background sync");
             BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
-            tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
-            let _ = app.emit(
-                "cloud-sync-status",
-                serde_json::json!({
-                    "status": "disabled",
-                    "message": "AeroCloud is disabled"
-                }),
-            );
+            if let Some(app) = &app {
+                tray_badge::update_tray_badge(app, tray_badge::TrayBadgeState::Default);
+                let _ = app.emit(
+                    "cloud-sync-status",
+                    serde_json::json!({
+                        "status": "disabled",
+                        "message": "AeroCloud is disabled"
+                    }),
+                );
+            }
             break;
         }
         let pair_cfgs = enabled_cloud_configs();
@@ -24583,7 +24604,7 @@ async fn background_sync_worker(app: AppHandle) {
         let startup = std::mem::take(&mut is_first_run) && config.sync_on_startup;
         let schedule = sync_scheduler::load_sync_schedule();
         let now = tokio::time::Instant::now();
-        let std_now = std::time::Instant::now();
+        let std_now = now.into_std();
         let scheduled_tick = !startup
             && now >= next_tick_not_before
             && if schedule.enabled {
@@ -24773,15 +24794,17 @@ async fn background_sync_worker(app: AppHandle) {
                         trigger_label
                     );
                     // Update tray badge and emit status
-                    tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Syncing);
-                    let _ = app.emit(
-                        "cloud-sync-status",
-                        serde_json::json!({
-                            "status": "syncing",
-                            "message": "Syncing...",
-                            "trigger": trigger_label,
-                        }),
-                    );
+                    if let Some(app) = &app {
+                        tray_badge::update_tray_badge(app, tray_badge::TrayBadgeState::Syncing);
+                        let _ = app.emit(
+                            "cloud-sync-status",
+                            serde_json::json!({
+                                "status": "syncing",
+                                "message": "Syncing...",
+                                "trigger": trigger_label,
+                            }),
+                        );
+                    }
                     {
                         let local_folder = std::path::Path::new(&config.local_folder);
                         sync_badge::update_directory_state(
@@ -24794,13 +24817,13 @@ async fn background_sync_worker(app: AppHandle) {
 
                 for (cfg, run) in &mut runs {
                     let key = pair_key(cfg);
-                    let started = std::time::Instant::now();
+                    let started = tokio::time::Instant::now().into_std();
                     let outcome = match std::mem::replace(run, PairRun::Settled) {
                         PairRun::Full => {
                             let outcome = cloud_service::run_pair_full_cycle(
                                 cfg.clone(),
                                 store.as_ref(),
-                                Some(app.clone()),
+                                app.clone(),
                             )
                             .await;
                             // A full scan answers the floor whatever its outcome:
@@ -24835,7 +24858,7 @@ async fn background_sync_worker(app: AppHandle) {
                             let outcome = cloud_service::run_pair_incremental_cycle(
                                 cfg.clone(),
                                 store.as_ref(),
-                                Some(app.clone()),
+                                app.clone(),
                                 plan,
                                 full_scan_allowed,
                             )
@@ -24928,10 +24951,10 @@ async fn background_sync_worker(app: AppHandle) {
                     })
                     .collect();
                 backlog.settle(&roots, std_now);
-                backlog.retry(retry_paths, std::time::Instant::now());
+                backlog.retry(retry_paths, tokio::time::Instant::now().into_std());
 
                 if visible {
-                    finish_background_cycle(&app, &config, &agg).await;
+                    finish_background_cycle(app.as_ref(), &config, &agg).await;
                     last_sync_completed = tokio::time::Instant::now();
                 }
             }
@@ -24984,7 +25007,7 @@ async fn background_sync_worker(app: AppHandle) {
             wait = wait.min(Duration::from_secs(30));
         }
         // Emit schedule countdown to frontend
-        if let Some(next_secs) = schedule.next_sync_in() {
+        if let (Some(app), Some(next_secs)) = (&app, schedule.next_sync_in()) {
             let _ = app.emit(
                 "cloud-sync-schedule",
                 serde_json::json!({
@@ -25029,12 +25052,14 @@ async fn background_sync_worker(app: AppHandle) {
         enabled_cloud_configs,
     );
     info!("Filesystem watcher stopped");
-    let _ = app.emit(
-        "cloud-watcher-status",
-        serde_json::json!({
-            "active": false,
-        }),
-    );
+    if let Some(app) = &app {
+        let _ = app.emit(
+            "cloud-watcher-status",
+            serde_json::json!({
+                "active": false,
+            }),
+        );
+    }
 
     info!("Background sync worker exited");
 }
@@ -25212,7 +25237,7 @@ async fn do_start_background_sync_for_epoch_typed(
         expected_epoch,
         move || {
             tokio::spawn(async move {
-                background_sync_worker(app_clone).await;
+                background_sync_worker(Some(app_clone)).await;
             })
         },
     )
@@ -27627,58 +27652,133 @@ mod background_sync_quit_guard_tests {
                 "lost watcher events must still request a full scan for every enabled pair"
             );
         }
+    }
 
-        // Case 4 (7Abf1K): failed first reconciliation attempt (e.g. offline
-        // connect failure) records scan spacing AND retry backoff, keeps the
-        // reconciliation pending, and runs it once connectivity returns without
-        // needing a second watcher event; a successful scan then clears it.
-        {
-            let mut ledger = cloud_scan_schedule::ledger();
-            ledger.record_full_scan_attempt(&watched_key, now, false);
-            assert_ne!(
-                cloud_scan_schedule::choose_pair_job(
-                    &ledger,
-                    &watched_key,
-                    now + std::time::Duration::from_secs(5),
-                    std::time::Duration::from_secs(3600),
-                    false,
-                    false,
-                    true,
-                ),
-                cloud_scan_schedule::PairJob::FullScan,
-                "failed reconciliation attempt must respect retry backoff"
+    /// Drive clean watcher shutdown, a failed FTP connect, and automatic
+    /// reconciliation through the same worker loop used by the desktop.
+    #[test]
+    fn worker_reconciles_watcher_gap_after_a_failed_connection_and_backoff() {
+        use cloud_scan_schedule::{ledger, FAILED_SCAN_RETRY_BACKOFF};
+        use cloud_service::baseline_tests::{
+            aerocloud_config, open_test_vault, scripted_ftp_server, seed_ftp_profile,
+            with_isolated_index,
+        };
+
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            struct ResetWorker(u64);
+            impl Drop for ResetWorker {
+                fn drop(&mut self) {
+                    BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+                    background_sync_cancel_token().cancel();
+                    LAST_SYNC_EPOCH.store(self.0, Ordering::SeqCst);
+                }
+            }
+            let _reset = ResetWorker(LAST_SYNC_EPOCH.load(Ordering::SeqCst));
+            let ftp = scripted_ftp_server("/").await;
+            let (_vault_dir, store, _vault) = open_test_vault();
+            seed_ftp_profile(&store, "srv_watcher_gap", ftp.port, None);
+            let dir = tempfile::tempdir().unwrap();
+            let edited = dir.path().join("gap-edit.txt");
+            std::fs::write(&edited, b"before watcher stopped").unwrap();
+
+            let mut config = aerocloud_config(dir.path(), "/watcher-gap", "srv_watcher_gap");
+            config.sync_on_startup = false;
+            config.sync_on_change = true;
+            config.watcher_cooldown_secs = 0;
+            config.sync_interval_secs = 3600;
+            config.sync_direction = sync::CompareDirection::LocalToRemote;
+            cloud_config::save_cloud_config_unchecked(&config).unwrap();
+            sync_scheduler::save_sync_schedule(&sync_scheduler::SyncSchedule {
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+            let key = cloud_scan_schedule::pair_key(&enabled_cloud_configs().remove(0));
+            let interval = Duration::from_secs(config.sync_interval_secs);
+
+            tokio::time::pause();
+            let initial_stop = reset_background_sync_cancel_token();
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            let mut initial = Box::pin(background_sync_worker(None));
+            assert!(
+                futures_util::poll!(&mut initial).is_pending(),
+                "watcher should be running"
             );
-            let after_backoff = now
-                + cloud_scan_schedule::FAILED_SCAN_RETRY_BACKOFF
-                + std::time::Duration::from_secs(1);
-            assert_eq!(
-                cloud_scan_schedule::choose_pair_job(
-                    &ledger,
-                    &watched_key,
-                    after_backoff,
-                    std::time::Duration::from_secs(3600),
-                    false,
-                    false,
-                    true,
-                ),
-                cloud_scan_schedule::PairJob::FullScan,
-                "pending watcher-gap reconciliation must retry automatically after backoff without a second edit"
+            assert!(ftp.control.received.lock().unwrap().is_empty());
+            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+            initial_stop.cancel();
+            initial.await;
+            let now = tokio::time::Instant::now().into_std();
+            assert!(
+                ledger().pending_full_scan_due(&key, now),
+                "clean worker shutdown must arm reconciliation"
             );
-            ledger.record_full_scan_attempt(&watched_key, after_backoff, true);
-            assert_ne!(
-                cloud_scan_schedule::choose_pair_job(
-                    &ledger,
-                    &watched_key,
-                    after_backoff + std::time::Duration::from_secs(60),
-                    std::time::Duration::from_secs(3600),
-                    false,
-                    false,
-                    true,
+
+            // This edit happens with the watcher stopped. It is the only
+            // write to this path after startup, including across both scans.
+            std::fs::write(&edited, b"written during the watcher gap").unwrap();
+            ftp.control.reject_connections.store(true, Ordering::SeqCst);
+            let retry_stop = reset_background_sync_cancel_token();
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            let attempt_at = tokio::time::Instant::now().into_std();
+            let worker = tokio::spawn(background_sync_worker(None));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while SYNC_IN_PROGRESS.load(Ordering::SeqCst)
+                || ledger().scheduled_full_scan_due(&key, attempt_at, interval)
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "failed worker scan did not record its attempt"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(ftp.control.refused_connections.load(Ordering::SeqCst) > 0);
+            let before_retry = FAILED_SCAN_RETRY_BACKOFF - Duration::from_secs(1);
+            assert!(!ledger().pending_full_scan_due(&key, attempt_at + before_retry));
+            assert!(ledger().pending_full_scan_due(&key, attempt_at + FAILED_SCAN_RETRY_BACKOFF));
+            assert!(!ledger().scheduled_full_scan_due(
+                &key,
+                attempt_at + FAILED_SCAN_RETRY_BACKOFF,
+                interval
+            ));
+
+            ftp.control
+                .reject_connections
+                .store(false, Ordering::SeqCst);
+            tokio::time::advance(before_retry).await;
+            assert!(ftp.control.received.lock().unwrap().is_empty());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while ledger().pending_full_scan_due(&key, tokio::time::Instant::now().into_std()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "automatic worker retry did not settle"
+                );
+                tokio::task::yield_now().await;
+            }
+            {
+                let received = ftp.control.received.lock().unwrap();
+                assert_eq!(received.len(), 1);
+                assert!(received[0].0.ends_with("gap-edit.txt"), "{received:?}");
+                assert_eq!(received[0].1, b"written during the watcher gap");
+            }
+
+            assert!(
+                !ledger().pending_full_scan_due(
+                    &key,
+                    tokio::time::Instant::now().into_std() + FAILED_SCAN_RETRY_BACKOFF,
                 ),
-                cloud_scan_schedule::PairJob::FullScan,
-                "successful reconciliation scan must clear the pending request"
+                "success must clear reconciliation even beyond the next backoff"
             );
-        }
+
+            // Disable the test pair before stopping, so shutdown does not
+            // leave a new reconciliation request for a discarded temp root.
+            config.enabled = false;
+            cloud_config::save_cloud_config_unchecked(&config).unwrap();
+            retry_stop.cancel();
+            worker.await.unwrap();
+        });
     }
 
     /// 7AbgmM: native menu and tray Quit (`run_native_exit_with`, called by
@@ -27748,88 +27848,113 @@ mod background_sync_quit_guard_tests {
         assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
     }
 
-    /// review 6213921265 outside-diff (lib.rs:7072) & 7Aa1Ql: legacy
-    /// `upload_folder` delegates through `run_upload_folder_with_guard`,
-    /// holding native-work admission across the whole async transfer body so a
-    /// new batch is refused while mount teardown holds `EXITING`, and an
-    /// already-admitted batch blocks teardown until its body finishes.
+    /// 7Aa1Ql: hold a real folder upload at the FTP data transfer reply while
+    /// Quit owns EXITING. Teardown must wait, and a second command must refuse.
     #[tokio::test]
     async fn legacy_upload_folder_native_admission_blocks_teardown_and_refuses_during_exit() {
-        let exiting = Arc::new(AtomicBool::new(false));
-        let active = Arc::new(std::sync::Mutex::new(None));
-        let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let body_entered = Arc::new(tokio::sync::Notify::new());
-        let body_release = Arc::new(tokio::sync::Notify::new());
-
-        let admit = crate::sync_run_lease::admit_with_counters(None, &exiting, &work);
-        let be = Arc::clone(&body_entered);
-        let br = Arc::clone(&body_release);
-        let upload_task = tokio::spawn(async move {
-            run_upload_folder_with_guard(admit, move || async move {
-                be.notify_one();
-                br.notified().await;
-                Ok::<&'static str, String>("uploaded")
-            })
-            .await
-        });
-        body_entered.notified().await;
-        assert_eq!(
-            work.load(Ordering::SeqCst),
-            1,
-            "run_upload_folder_with_guard must hold native-work guard while body is in flight"
-        );
-
-        let mounts_started = Arc::new(AtomicBool::new(false));
-        let mounts_entered = Arc::new(tokio::sync::Notify::new());
-        let mounts_release = Arc::new(tokio::sync::Notify::new());
-        let e1 = Arc::clone(&exiting);
-        let a1 = Arc::clone(&active);
-        let w1 = Arc::clone(&work);
-        let ms1 = Arc::clone(&mounts_started);
-        let me1 = Arc::clone(&mounts_entered);
-        let mr1 = Arc::clone(&mounts_release);
-        let teardown = tokio::spawn(async move {
-            run_exit_teardown_on(
-                &e1,
-                &a1,
-                || w1.load(Ordering::SeqCst) == 0,
-                || async move {
-                    ms1.store(true, Ordering::SeqCst);
-                    me1.notify_one();
-                    mr1.notified().await;
-                    Ok(())
-                },
-                || async { Ok(()) },
-                std::time::Duration::from_secs(5),
+        let _serial = TEST_SERIALIZE.lock().await;
+        struct ResetExit;
+        impl Drop for ResetExit {
+            fn drop(&mut self) {
+                EXITING.store(false, Ordering::SeqCst);
+                *EXIT_ACTIVE.lock().unwrap() = None;
+            }
+        }
+        let _reset = ResetExit;
+        let ftp = cloud_service::baseline_tests::scripted_ftp_server("/").await;
+        ftp.control.hold_upload_reply.store(true, Ordering::SeqCst);
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new());
+        app.manage(provider_commands::ProviderState::new());
+        let state = app.state::<AppState>();
+        {
+            let mut manager = state.ftp_manager.lock().await;
+            manager
+                .connect(&format!("127.0.0.1:{}", ftp.port))
+                .await
+                .unwrap();
+            manager.login("u", "pw").await.unwrap();
+        }
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("payload.txt"), b"folder upload payload").unwrap();
+        let params = |local_path| UploadFolderParams {
+            expected_gui_target: None,
+            local_path,
+            remote_path: "/".to_string(),
+            file_exists_action: "overwrite".to_string(),
+            max_concurrent: Some(1),
+            retry_count: Some(0),
+            timeout_seconds: None,
+        };
+        let handle = app.handle().clone();
+        let upload_params = params(source.path().to_string_lossy().into_owned());
+        let mut upload = tokio::spawn(async move {
+            upload_folder(
+                handle.clone(),
+                handle.state(),
+                handle.state(),
+                upload_params,
             )
             .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        tokio::select! {
+            _ = ftp.control.uploaded.notified() => {}
+            outcome = &mut upload => panic!("upload exited before the server held its reply: {outcome:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("FTP upload did not reach the server")
+        }
+
+        let mounts_started = AtomicBool::new(false);
+        let release_mounts = tokio::sync::Notify::new();
+        let (mounts_entered, mounts_waiting) = tokio::sync::oneshot::channel();
+        let mut teardown = Box::pin(run_exit_teardown_with(
+            || async {
+                mounts_started.store(true, Ordering::SeqCst);
+                mounts_entered.send(()).unwrap();
+                release_mounts.notified().await;
+                Ok(())
+            },
+            || async { Ok(()) },
+            Duration::from_secs(5),
+        ));
+        assert!(futures_util::poll!(&mut teardown).is_pending());
+        assert!(EXITING.load(Ordering::SeqCst));
         assert!(
             !mounts_started.load(Ordering::SeqCst),
-            "admitted legacy upload_folder batch must prevent mount teardown until settled"
+            "in-flight upload must delay mount teardown"
         );
-        // Once EXITING is set, a new run_upload_folder_with_guard invocation is
-        // refused before its body runs.
-        let body_ran = Arc::new(AtomicBool::new(false));
-        let br_flag = Arc::clone(&body_ran);
-        let refused = run_upload_folder_with_guard(
-            crate::sync_run_lease::admit_with_counters(None, &exiting, &work),
-            move || async move {
-                br_flag.store(true, Ordering::SeqCst);
-                Ok::<(), String>(())
-            },
-        )
-        .await;
-        assert!(refused.is_err());
-        assert!(!body_ran.load(Ordering::SeqCst));
+        assert!(!upload.is_finished());
 
-        body_release.notify_one();
-        assert_eq!(upload_task.await.unwrap().unwrap(), "uploaded");
-        mounts_entered.notified().await;
-        assert!(crate::sync_run_lease::admit_with_counters(None, &exiting, &work).is_err());
-        mounts_release.notify_one();
-        assert!(teardown.await.unwrap().unwrap());
+        ftp.control.release_upload_reply.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(5), upload)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!((result.completed, result.failed), (1, 0));
+        assert_eq!(
+            ftp.control.received.lock().unwrap()[0].1,
+            b"folder upload payload"
+        );
+
+        tokio::select! {
+            entered = mounts_waiting => entered.unwrap(),
+            outcome = &mut teardown => panic!("teardown exited before reaching mounts: {outcome:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                panic!("mount teardown did not start once the upload settled");
+            }
+        }
+        let refused = upload_folder(
+            app.handle().clone(),
+            app.state(),
+            app.state(),
+            params(source.path().to_string_lossy().into_owned()),
+        )
+        .await
+        .expect_err("the real command must refuse once teardown owns EXITING");
+        assert!(refused.contains("quitting"), "{refused}");
+        assert_eq!(ftp.control.received.lock().unwrap().len(), 1);
+        release_mounts.notify_one();
+        assert!(teardown.await.unwrap());
     }
 
     /// CodeRabbit review 6213152952 (lib.rs:17643): an older page-reload

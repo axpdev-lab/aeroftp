@@ -803,6 +803,8 @@ impl CloudService {
             .map(|rows| rows.clone())
             .unwrap_or_default();
         let mut publish_paths: Vec<String> = Vec::new();
+        let mut landed_publish_keys: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for rel in &kb_rels {
             let owned = kb_owned_map
                 .get(rel)
@@ -818,7 +820,10 @@ impl CloudService {
                     Self::drop_exact_key(&mut index, key);
                 }
             } else {
-                publish_paths.extend(owned.into_iter().filter(|k| index.files.contains_key(k)));
+                for key in owned.into_iter().filter(|k| index.files.contains_key(k)) {
+                    landed_publish_keys.insert(key.clone());
+                    publish_paths.push(key);
+                }
             }
         }
         if root_unchanged {
@@ -898,11 +903,30 @@ impl CloudService {
             let root_changed = e.contains("Local root changed before index commit");
             let superseded = e.contains("Sync intent was superseded");
             if !tokens.is_empty() && !root_changed && !superseded {
-                let _ = crate::sync::retire_sync_intent_tokens(
-                    &index.local_path,
-                    &index.remote_path,
-                    &tokens,
-                );
+                // Only retire newly minted tokens for landed KeepBoth downloads;
+                // never retire fences for `kb_restored` paths whose conflict is
+                // still unresolved (mirroring `cloud_service::save_unsettled_into`).
+                let unsafe_tokens: std::collections::HashSet<&str> = publish_paths
+                    .iter()
+                    .zip(tokens.iter())
+                    .filter(|(path, _)| {
+                        kb_restored.contains(path.as_str())
+                            || !landed_publish_keys.contains(path.as_str())
+                    })
+                    .map(|(_, tok)| tok.as_str())
+                    .collect();
+                let safe_to_retire: Vec<String> = tokens
+                    .iter()
+                    .filter(|tok| !unsafe_tokens.contains(tok.as_str()))
+                    .cloned()
+                    .collect();
+                if !safe_to_retire.is_empty() {
+                    let _ = crate::sync::retire_sync_intent_tokens(
+                        &index.local_path,
+                        &index.remote_path,
+                        &safe_to_retire,
+                    );
+                }
             }
             tracing::warn!("Failed to save AeroCloud sync index: {}", e);
             save_error = Some(format!("Failed to save AeroCloud sync index: {}", e));

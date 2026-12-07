@@ -485,7 +485,11 @@ impl CloudService {
                     if let Some(mtime) = comparison.remote_info.as_ref().and_then(|r| r.modified) {
                         crate::preserve_remote_mtime_dt(Path::new(&entry.local_path), Some(mtime));
                     }
-                    self.note_landed(config, &comparison.relative_path);
+                    let local_rel = comparison
+                        .local_relative_path
+                        .as_deref()
+                        .unwrap_or(&comparison.relative_path);
+                    self.note_landed_at(config, &comparison.relative_path, local_rel);
                     Ok(SyncAction::Download)
                 }
                 Err(message) => Err(format!("Download failed: {message}")),

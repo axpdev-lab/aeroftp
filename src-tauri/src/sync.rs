@@ -3456,6 +3456,11 @@ thread_local! {
     static FAIL_NEXT_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+pub(crate) fn fail_next_dir_sync_for_test() {
+    FAIL_NEXT_DIR_SYNC.with(|fail| fail.set(true));
+}
+
 /// Sync the folder holding `path`, where the platform can (a directory
 /// cannot be opened for syncing on Windows; NTFS journals the rename itself).
 fn sync_parent_dir(path: &std::path::Path) -> Result<(), String> {
@@ -4646,61 +4651,69 @@ fn save_index_with_trust_and_fence_in(
         }
         return Err(write_err.into_string());
     }
-    if let Some(check) = pre_commit_check {
-        if let Err(err) = check() {
-            rollback_index_file(path, previous_bytes.as_deref());
-            return Err(err);
+    let post_write_res: Result<(), String> = (|| {
+        if let Some(check) = pre_commit_check {
+            check()?;
         }
-    }
-    let retired = if tokens.is_empty() {
-        0
-    } else {
-        next_intent_tick(&tx)?
-    };
-    if !keep_active {
-        for token in tokens.iter().chain(conditional_retire_tokens.iter()) {
+        let retired = if tokens.is_empty() {
+            0
+        } else {
+            next_intent_tick(&tx)?
+        };
+        if !keep_active {
+            for token in tokens.iter().chain(conditional_retire_tokens.iter()) {
+                tx.execute(
+                    "UPDATE intents SET active=0 WHERE pair=?1 AND token=?2",
+                    rusqlite::params![pair, token],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        // A completed token keeps its begin tick while its intent row still
+        // accepts it: a repeated save of the same snapshot is checked as the
+        // first was. Ticks of tokens no row holds any more (a newer begin or a
+        // quarantine replaced them) are dropped, so the table stays bounded by
+        // the intent rows.
+        tx.execute(
+            "DELETE FROM intent_begun WHERE pair=?1
+             AND token NOT IN (SELECT token FROM intents WHERE pair=?1)",
+            rusqlite::params![pair],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM intent_exact WHERE pair=?1
+             AND token NOT IN (SELECT token FROM intents WHERE pair=?1)",
+            rusqlite::params![pair],
+        )
+        .map_err(|e| e.to_string())?;
+        for path in &completed {
             tx.execute(
-                "UPDATE intents SET active=0 WHERE pair=?1 AND token=?2",
-                rusqlite::params![pair, token],
+                "INSERT INTO intent_retired(pair,path,seq) VALUES(?1,?2,?3)
+                 ON CONFLICT(pair,path) DO UPDATE SET seq=excluded.seq",
+                rusqlite::params![pair, path, retired],
             )
             .map_err(|e| e.to_string())?;
         }
-    }
-    // A completed token keeps its begin tick while its intent row still
-    // accepts it: a repeated save of the same snapshot is checked as the
-    // first was. Ticks of tokens no row holds any more (a newer begin or a
-    // quarantine replaced them) are dropped, so the table stays bounded by
-    // the intent rows.
-    tx.execute(
-        "DELETE FROM intent_begun WHERE pair=?1
-         AND token NOT IN (SELECT token FROM intents WHERE pair=?1)",
-        rusqlite::params![pair],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.execute(
-        "DELETE FROM intent_exact WHERE pair=?1
-         AND token NOT IN (SELECT token FROM intents WHERE pair=?1)",
-        rusqlite::params![pair],
-    )
-    .map_err(|e| e.to_string())?;
-    for path in &completed {
-        tx.execute(
-            "INSERT INTO intent_retired(pair,path,seq) VALUES(?1,?2,?3)
-             ON CONFLICT(pair,path) DO UPDATE SET seq=excluded.seq",
-            rusqlite::params![pair, path, retired],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    // Re-run `pre_commit_check` right before `tx.commit()` so a root swap
-    // during the SQL updates still rolls back BOTH the index file and the
-    // SQLite fence retirements (7Abf1Z).
-    if let Some(check) = pre_commit_check {
-        if let Err(err) = check() {
-            rollback_index_file(path, previous_bytes.as_deref());
-            return Err(err);
+        // Re-run `pre_commit_check` right before `tx.commit()` so a root swap
+        // during the SQL updates still rolls back BOTH the index file and the
+        // SQLite fence retirements (7Abf1Z).
+        if let Some(check) = pre_commit_check {
+            check()?;
         }
+        Ok(())
+    })();
+    if let Err(err) = post_write_res {
+        // Restore the prior index file while still holding the SQLite IMMEDIATE
+        // writer lock so a failed SQL update or pre-commit check never leaves
+        // the rejected candidate on disk.
+        rollback_index_file(path, previous_bytes.as_deref());
+        return Err(err);
     }
-    tx.commit().map_err(|e| e.to_string())
+    if let Err(e) = tx.commit() {
+        rollback_index_file(path, previous_bytes.as_deref());
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// The index to publish, without the baselines it would only carry over
