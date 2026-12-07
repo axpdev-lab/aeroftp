@@ -27756,7 +27756,11 @@ mod background_sync_quit_guard_tests {
             config.watcher_cooldown_secs = 0;
             config.sync_interval_secs = 3600;
             config.sync_direction = sync::CompareDirection::LocalToRemote;
-            cloud_config::save_cloud_config(&config).unwrap();
+            cloud_config::with_cloud_config_mut(|c| {
+                *c = config.clone();
+                Ok(())
+            })
+            .unwrap();
             sync_scheduler::save_sync_schedule(&sync_scheduler::SyncSchedule {
                 enabled: false,
                 ..Default::default()
@@ -27843,7 +27847,11 @@ mod background_sync_quit_guard_tests {
             // Disable the test pair before stopping, so shutdown does not
             // leave a new reconciliation request for a discarded temp root.
             config.enabled = false;
-            cloud_config::save_cloud_config(&config).unwrap();
+            cloud_config::with_cloud_config_mut(|c| {
+                *c = config.clone();
+                Ok(())
+            })
+            .unwrap();
             retry_stop.cancel();
             worker.await.unwrap();
         });
