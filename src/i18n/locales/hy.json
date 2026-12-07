@@ -398,7 +398,14 @@
                 "refused": "Ռեժիմը չի փոխվել",
                 "copyKeptTitle": "Սկզբնական թղթապանակը պահպանվել է",
                 "copyKept": "Սկզբնական {path} թղթապանակը {mode} ռեժիմում համարժեք չունի և պահպանվել է անփոփոխ։"
-            }
+            },
+            "fieldPatternInvalid": "Այս արժեքը այս դաշտի համար ճիշտ չի թվում",
+            "puterUsernameIsEmail": "Սա էլփոստի հասցե է, իսկ Puter-ին անհրաժեշտ է Ձեր Puter օգտանունը (Settings > Account > Username)",
+            "resetEndpointToDefault": "Վերականգնել լռելյայն արժեքը",
+            "fieldExpectsEmail": "Այս դաշտում պետք է մուտքագրել Ձեր հաշվի էլփոստի հասցեն",
+            "fieldNotEmail": "Այստեղ օգտագործեք Ձեր օգտանունը, ոչ թե էլփոստի հասցեն",
+            "fieldAwsAccessKeyId": "AWS մուտքի բանալու ID-ն սկսվում է AKIA կամ ASIA տառերով և ունի 20 նիշ",
+            "fieldR2AccountId": "Cloudflare հաշվի ID-ն բաղկացած է 32 տասնվեցական նիշից"
         },
         "connectUrl": {
             "title": "Կապվել URL",
@@ -2447,7 +2454,7 @@
             "trustPasvAddressHelp": "Անջատված է. տվյալների կապերը գնում են այն հոսթին, որին միացել եք, ինչպես անում է curl-ը։ Միացրեք միայն այն սերվերի համար, որը տվյալներ է ուղարկում մեկ այլ հասցեից։",
             "discoverFastly": "Fastly Object Storage: S3-ի հետ համատեղելի պահոց 12 տարածաշրջանում (5 GB անվճար, պահանջվում է քարտ)",
             "discoverNeon": "Neon Object Storage: S3-համատեղելի պահոց նախագծի յուրաքանչյուր ճյուղի համար (5 GB անվճար մեկ նախագծի համար)",
-            "discoverPuter": "Puter-ի ամպային պահոցը WebDAV-ով (25 MB անվճար, առանց քարտի)",
+            "discoverPuter": "Puter-ի ամպային պահոցը WebDAV-ով (200 MB անվճար, առանց քարտի)",
             "discoverLifetimeCloud": "LifetimeCloud պահեստ WebDAV-ի միջոցով (1 GB անվճար, առանց քարտի)",
             "discoverCoritan": "Coritan Object Storage: S3-ի հետ համատեղելի պահոց 6 տարածաշրջանում (10 GB անվճար, քարտ չի պահանջվում)"
         },
