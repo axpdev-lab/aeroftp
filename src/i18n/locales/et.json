@@ -4236,7 +4236,8 @@
             "invalid2FACode": "Vigane 2FA kood. Palun proovige uuesti.",
             "lockFailed": "Lukustamine ebaõnnestus. Teie konto või varahoidla võib juba lukustatud olla. Enne uuesti proovimist kontrollige nende olekut.",
             "lockNotConfigured": "Lukustamiseks pole saadaval ühtegi lukustamata kontot ega põhiparooliga varahoidlat.",
-            "lockContextChanged": "Konto või lukustuse seaded muutusid päringu ajal. Enne uuesti proovimist kontrolli praegust olekut."
+            "lockContextChanged": "Konto või lukustuse seaded muutusid päringu ajal. Enne uuesti proovimist kontrolli praegust olekut.",
+            "throttled": "Liiga palju valesid paroole. Proovige uuesti {seconds} s pärast."
         },
         "folderOverwrite": {
             "title": "Kaust on juba olemas",

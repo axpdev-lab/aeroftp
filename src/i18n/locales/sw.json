@@ -4236,7 +4236,8 @@
             "invalid2FACode": "Msimbo wa 2FA si sahihi. Tafadhali jaribu tena.",
             "lockFailed": "Kufunga kumeshindwa. Akaunti au hifadhi yako huenda tayari imefungwa. Angalia hali yake kabla ya kujaribu tena.",
             "lockNotConfigured": "Hakuna akaunti iliyofunguliwa au hifadhi yenye nenosiri kuu inayopatikana kufungwa.",
-            "lockContextChanged": "Akaunti au mipangilio ya kufunga ilibadilika wakati wa ombi. Angalia hali ya sasa kabla ya kujaribu tena."
+            "lockContextChanged": "Akaunti au mipangilio ya kufunga ilibadilika wakati wa ombi. Angalia hali ya sasa kabla ya kujaribu tena.",
+            "throttled": "Manenosiri mengi mno yasiyo sahihi. Jaribu tena baada ya sekunde {seconds}."
         },
         "folderOverwrite": {
             "title": "Folda Tayari Ipo",

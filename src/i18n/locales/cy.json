@@ -4236,7 +4236,8 @@
             "invalid2FACode": "Cod 2FA annilys. Rhowch gynnig arall arni.",
             "lockFailed": "Methodd y cloi. Efallai bod eich cyfrif neu’ch cromgell eisoes wedi’u cloi. Gwiriwch eu statws cyn rhoi cynnig arall arni.",
             "lockNotConfigured": "Nid oes cyfrif wedi’i ddatgloi na chromgell â phrif gyfrinair ar gael i’w chloi.",
-            "lockContextChanged": "Newidiodd y cyfrif neu’r gosodiadau cloi yn ystod y cais. Gwiriwch y cyflwr presennol cyn rhoi cynnig arall arni."
+            "lockContextChanged": "Newidiodd y cyfrif neu’r gosodiadau cloi yn ystod y cais. Gwiriwch y cyflwr presennol cyn rhoi cynnig arall arni.",
+            "throttled": "Gormod o gyfrineiriau anghywir. Rhowch gynnig arni eto ymhen {seconds} eiliad."
         },
         "folderOverwrite": {
             "title": "Mae'r Ffolder Eisoes yn Bodoli",

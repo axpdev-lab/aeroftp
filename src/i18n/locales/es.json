@@ -4236,7 +4236,8 @@
             "invalid2FACode": "Código 2FA no válido. Por favor, inténtalo de nuevo.",
             "lockFailed": "El bloqueo ha fallado. Puede que tu cuenta o bóveda ya estén bloqueadas. Comprueba su estado antes de intentarlo de nuevo.",
             "lockNotConfigured": "No hay ninguna cuenta desbloqueada ni bóveda con contraseña maestra disponible para bloquear.",
-            "lockContextChanged": "La cuenta o los ajustes de bloqueo cambiaron durante la solicitud. Comprueba el estado actual antes de intentarlo de nuevo."
+            "lockContextChanged": "La cuenta o los ajustes de bloqueo cambiaron durante la solicitud. Comprueba el estado actual antes de intentarlo de nuevo.",
+            "throttled": "Demasiadas contraseñas incorrectas. Intenta de nuevo en {seconds} s."
         },
         "folderOverwrite": {
             "title": "La carpeta ya existe",

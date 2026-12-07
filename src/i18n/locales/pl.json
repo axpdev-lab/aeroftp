@@ -4236,7 +4236,8 @@
             "invalid2FACode": "Nieprawidłowy kod 2FA. Spróbuj ponownie.",
             "lockFailed": "Blokowanie nie powiodło się. Twoje konto lub sejf mogą być już zablokowane. Sprawdź ich stan przed ponowną próbą.",
             "lockNotConfigured": "Nie ma odblokowanego konta ani sejfu z hasłem głównym, które można zablokować.",
-            "lockContextChanged": "Konto lub ustawienia blokady zmieniły się podczas żądania. Sprawdź bieżący stan przed ponowną próbą."
+            "lockContextChanged": "Konto lub ustawienia blokady zmieniły się podczas żądania. Sprawdź bieżący stan przed ponowną próbą.",
+            "throttled": "Zbyt wiele błędnych haseł. Spróbuj ponownie za {seconds} s."
         },
         "folderOverwrite": {
             "title": "Folder już istnieje",
