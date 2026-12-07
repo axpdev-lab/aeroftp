@@ -32566,6 +32566,51 @@ fn cli_overlay_binding(
     ftp_client_gui_lib::crypt_overlay_provider::overlay_binding_from_profile(profile)
 }
 
+/// True the first time this run asks for `profile_id`: the note on entries
+/// that do not decrypt is given once per profile per run, never again on the
+/// connections a command opens after its first one.
+fn undecrypted_note_due(profile_id: &str) -> bool {
+    static NOTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    if noted.iter().any(|id| id == profile_id) {
+        return false;
+    }
+    noted.push(profile_id.to_string());
+    true
+}
+
+#[cfg(test)]
+mod undecrypted_note_tests {
+    use super::undecrypted_note_due;
+
+    #[test]
+    fn the_note_is_due_once_per_profile_per_run() {
+        assert!(undecrypted_note_due("note-once-a"));
+        assert!(!undecrypted_note_due("note-once-a"));
+        assert!(!undecrypted_note_due("note-once-a"));
+        assert!(undecrypted_note_due("note-once-b"));
+    }
+
+    /// A transfer worker dials through `create_and_connect`, which applies
+    /// the overlay: the folder is listed for the note only behind the gate.
+    #[test]
+    fn the_overlay_lists_its_folder_for_the_note_only_behind_the_gate() {
+        let source = include_str!("aeroftp_cli.rs");
+        // Built here, so this test is not one of the calls it counts.
+        let call = ["crypt_overlay_provider::", "overlay_undecrypted_note("].concat();
+        let calls: Vec<usize> = source
+            .match_indices(call.as_str())
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(calls.len(), 1);
+        let before = &source[calls[0].saturating_sub(200)..calls[0]];
+        assert!(
+            before.contains("if !cli.quiet && undecrypted_note_due(id) {"),
+            "{before}"
+        );
+    }
+}
+
 async fn cli_apply_crypt_overlay(
     provider: Box<dyn StorageProvider>,
     cli: &Cli,
@@ -32703,7 +32748,11 @@ async fn cli_apply_crypt_overlay(
                     params.kind
                 );
             }
-            if !cli.quiet {
+            // Asked on the command's first connection of the profile only: a
+            // parallel transfer dials a connection per worker, and again every
+            // `WORKER_CONNECTION_MAX_JOBS`, and each would list the folder and
+            // print the same note.
+            if !cli.quiet && undecrypted_note_due(id) {
                 if let Some(note) =
                     ftp_client_gui_lib::crypt_overlay_provider::overlay_undecrypted_note(
                         wrapped.as_mut(),
