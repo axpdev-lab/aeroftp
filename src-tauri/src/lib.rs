@@ -2458,7 +2458,7 @@ static NATIVE_QUIT_ACKS: std::sync::LazyLock<
 /// the guarded two-phase `handleQuit` flow (locking editors and running dirty
 /// checks), so `exit_app` yields cleanly instead of bypassing frontend guards
 /// (Greptile P1 7Aom0X).
-#[tauri::command]
+#[tauri::command(async)]
 fn ack_native_quit_request(request_id: u64) -> bool {
     let tx = NATIVE_QUIT_ACKS
         .lock()
