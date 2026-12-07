@@ -766,15 +766,153 @@ pub(super) enum IncrementalRun {
 
 impl CloudService {
     /// Run `plan` against `provider` and save the baseline it leaves.
+    /// Publishes landed/restored KeepBoth rows through the root-checked
+    /// KeepBoth intent path so dropped baselines can re-establish cleanly and
+    /// surfaces any publication failure in `result.errors` (review 6214652803
+    /// outside-diff, incremental.rs:776).
     pub(super) async fn perform_incremental_sync_with_provider<P: StorageProvider + ?Sized>(
         &self,
         provider: &mut P,
         plan: Box<IncrementalPlan>,
         work_limit: Option<usize>,
     ) -> Result<IncrementalRun, String> {
-        let (run, index) = self.execute_incremental(provider, plan, work_limit).await?;
-        if let Err(e) = save_sync_index(&index) {
+        let config = self.config.read().await.clone();
+        let captured_root = plan.root_identity;
+        let prior_index = plan.index.clone();
+        let (mut run, mut index) = self.execute_incremental(provider, plan, work_limit).await?;
+        let root_unchanged = captured_root.is_some()
+            && super::LocalRootIdentity::read(&config.local_folder) == captured_root;
+        let kb_rels = self
+            .keepboth_landed
+            .lock()
+            .map(|rows| rows.clone())
+            .unwrap_or_default();
+        let kb_owned_map = self
+            .keepboth_landed_owned
+            .lock()
+            .map(|rows| rows.clone())
+            .unwrap_or_default();
+        let kb_restored = self
+            .keepboth_restored
+            .lock()
+            .map(|rows| rows.clone())
+            .unwrap_or_default();
+        let landed = self
+            .landed
+            .lock()
+            .map(|rows| rows.clone())
+            .unwrap_or_default();
+        let mut publish_paths: Vec<String> = Vec::new();
+        for rel in &kb_rels {
+            let owned = kb_owned_map
+                .get(rel)
+                .cloned()
+                .unwrap_or_else(|| vec![rel.clone()]);
+            let landed_on_captured = landed.get(rel).is_some_and(|done| {
+                done.modified != super::UNSETTLED_BASELINE
+                    && captured_root.is_some()
+                    && done.root_identity == captured_root
+            });
+            if !root_unchanged || !landed_on_captured {
+                for key in &owned {
+                    Self::drop_exact_key(&mut index, key);
+                }
+            } else {
+                publish_paths.extend(owned.into_iter().filter(|k| index.files.contains_key(k)));
+            }
+        }
+        if root_unchanged {
+            publish_paths.extend(kb_restored.iter().cloned());
+        } else {
+            for key in &kb_restored {
+                Self::drop_exact_key(&mut index, key);
+            }
+        }
+        let publish_paths = Self::dedup_exact_paths(publish_paths);
+        let published_set: std::collections::HashSet<&str> =
+            publish_paths.iter().map(String::as_str).collect();
+        // Drop any baseline that KeepBoth already retired on disk before a
+        // failed/unrestored download so the incremental index save never
+        // resurrects it.
+        if let Ok(dropped) = self.dropped_baselines.lock() {
+            for key in dropped.iter() {
+                if !published_set.contains(key.as_str()) {
+                    Self::drop_exact_key(&mut index, key);
+                }
+            }
+        }
+        let mut conditional_retire_tokens: Vec<String> = Vec::new();
+        let mut save_error: Option<String> = None;
+        let tokens = if publish_paths.is_empty() {
+            Vec::new()
+        } else {
+            let expected_active = self.expected_active_tokens_for(Some(&prior_index));
+            for key in &publish_paths {
+                if let Some(tok) = expected_active.get(key) {
+                    if !conditional_retire_tokens.contains(tok) {
+                        conditional_retire_tokens.push(tok.clone());
+                    }
+                }
+            }
+            match self.begin_keepboth_intents_checked(
+                &index.local_path,
+                &index.remote_path,
+                &publish_paths,
+                &expected_active,
+            ) {
+                Ok(toks) => toks,
+                Err(e) => {
+                    for key in &publish_paths {
+                        Self::drop_exact_key(&mut index, key);
+                    }
+                    conditional_retire_tokens.clear();
+                    save_error = Some(format!(
+                        "KeepBoth intent creation failed for {} path(s): {}",
+                        publish_paths.len(),
+                        e
+                    ));
+                    Vec::new()
+                }
+            }
+        };
+        let save_res = if !tokens.is_empty() || !conditional_retire_tokens.is_empty() {
+            let commit_root_check = || -> Result<(), String> {
+                if captured_root.is_some()
+                    && super::LocalRootIdentity::read(&config.local_folder) == captured_root
+                {
+                    Ok(())
+                } else {
+                    Err("Local root changed before index commit".to_string())
+                }
+            };
+            crate::sync::save_sync_index_with_intents_checked(
+                &index,
+                &tokens,
+                &conditional_retire_tokens,
+                Some(&commit_root_check),
+            )
+        } else {
+            save_sync_index(&index)
+        };
+        if let Err(e) = save_res {
+            let root_changed = e.contains("Local root changed before index commit");
+            let superseded = e.contains("Sync intent was superseded");
+            if !tokens.is_empty() && !root_changed && !superseded {
+                let _ = crate::sync::retire_sync_intent_tokens(
+                    &index.local_path,
+                    &index.remote_path,
+                    &tokens,
+                );
+            }
             tracing::warn!("Failed to save AeroCloud sync index: {}", e);
+            save_error = Some(format!("Failed to save AeroCloud sync index: {}", e));
+        }
+        if let Some(err) = save_error {
+            match &mut run {
+                IncrementalRun::Done(res, _) | IncrementalRun::TooLarge(res) => {
+                    res.errors.push(err);
+                }
+            }
         }
         Ok(run)
     }

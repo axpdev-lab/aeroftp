@@ -22,7 +22,11 @@ import {
     type RemoteSyncConfig,
     type RemoteSyncDeps,
 } from './remoteSyncRunner';
+import { adaptFileComparisons } from './recursiveCompare';
+import { derivePresetPlan } from './syncPresets';
+import { buildRemoteSyncInput } from './presetToSyncRun';
 import type {
+    FileComparison,
     RetryPolicy,
     SyncErrorInfo,
     SyncJournal,
@@ -3344,9 +3348,9 @@ describe('7AaEWq exact Unicode intent spelling', () => {
         expect(beginPaths[0][0]).not.toBe(nfc);
     });
 
-    it('7Aa1RE: foreground NFC alias recovery carries and retires matched NFD fence token without touching an independent NFD file fence', async () => {
-        const nfd = 'cafe\u0301.txt';
+    it('7Aa1RE/7Abf1j/7Abf1h: adaptFileComparisons -> derivePresetPlan -> buildRemoteSyncInput -> runRemoteSync forwards recoveryFenceTokens on upload, skips independent twin, and never retires on delete', async () => {
         const nfc = 'caf\u00e9.txt';
+        const nfd = 'cafe\u0301.txt';
         const savedCalls: Array<Record<string, unknown> | undefined> = [];
         const { invoke } = makeInvoke({
             save_sync_index_cmd: (args) => {
@@ -3362,32 +3366,142 @@ describe('7AaEWq exact Unicode intent spelling', () => {
             return backend<T>(cmd, args);
         };
 
-        // Case 1: Classifier matched the NFD alias fence to the lone NFC pair
-        // and carried `recoveryFenceTokens: ['tok-nfd-alias']`.
-        const report = await runRemoteSync(
-            [file(nfc, 'upload', { baselineKey: nfc, recoveryFenceTokens: ['tok-nfd-alias'] })],
-            noDirs,
-            baseConfig(),
-            {},
-            deps,
+        const makeComparison = (over: Partial<FileComparison>): FileComparison => ({
+            relative_path: nfc,
+            baseline_key: nfc,
+            local_info: {
+                name: nfc,
+                path: `/home/u/work/${nfc}`,
+                size: 12,
+                modified: '2026-05-22T10:00:00Z',
+                is_dir: false,
+                checksum: null,
+            },
+            remote_info: null,
+            status: 'local_only',
+            is_dir: false,
+            sync_reason: '',
+            ...over,
+        });
+
+        // Case 1: Real handoff for a matched alias upload carries `recoveryFenceTokens`
+        // all the way from FileComparison -> CompareResult -> PresetPlan -> SyncRunFile
+        // -> save_sync_index_cmd.retireFenceTokens.
+        const cmpMatched = adaptFileComparisons(
+            [makeComparison({ recovery_fence_tokens: ['tok-nfd-alias'] })],
+            true,
         );
+        const planMatched = derivePresetPlan(cmpMatched, { preset: 'mirror', direction: 'left-to-right' });
+        const inputMatched = buildRemoteSyncInput(planMatched, true);
+        expect(inputMatched.files).toHaveLength(1);
+        expect(inputMatched.files[0].recoveryFenceTokens).toEqual(['tok-nfd-alias']);
+
+        const report = await runRemoteSync(inputMatched.files, inputMatched.dirs, baseConfig(), {}, deps);
         expect(report.uploaded).toBe(1);
         expect(savedCalls).toHaveLength(1);
         expect(savedCalls[0]?.retireFenceTokens).toEqual(['tok-nfd-alias']);
 
-        // Case 2: Independent NFD file also exists (so classifier did NOT attach
-        // NFD's fence token to the NFC row) -> NFC recovery must NOT pass the
-        // independent NFD token to save_sync_index_cmd.
-        const reportIndependent = await runRemoteSync(
-            [file(nfc, 'upload', { baselineKey: nfc })],
+        // Case 2: Independent NFD file also exists (classifier omitted
+        // recovery_fence_tokens on the NFC row) -> NFC recovery must NOT retire
+        // the independent NFD token.
+        const cmpIndependent = adaptFileComparisons([makeComparison({})], true);
+        const planIndependent = derivePresetPlan(cmpIndependent, { preset: 'mirror', direction: 'left-to-right' });
+        const inputIndependent = buildRemoteSyncInput(planIndependent, true);
+        expect(inputIndependent.files[0].recoveryFenceTokens).toBeUndefined();
+
+        const reportIndependent = await runRemoteSync(inputIndependent.files, inputIndependent.dirs, baseConfig(), {}, deps);
+        expect(reportIndependent.uploaded).toBe(1);
+        expect(savedCalls).toHaveLength(2);
+        expect(savedCalls[1]?.retireFenceTokens).toBeUndefined();
+
+        // Case 3 (7Abf1h): Mirror delete of a remote-only NFC row carrying an
+        // alias recovery token must NOT attach recoveryFenceTokens to the delete
+        // step or pass it in save_sync_index_cmd.retireFenceTokens.
+        const cmpDelete = adaptFileComparisons(
+            [
+                makeComparison({
+                    local_info: null,
+                    remote_info: {
+                        name: nfc,
+                        path: `/srv/data/${nfc}`,
+                        size: 12,
+                        modified: '2026-05-22T10:00:00Z',
+                        is_dir: false,
+                        checksum: null,
+                    },
+                    status: 'remote_only',
+                    recovery_fence_tokens: ['tok-nfd-alias'],
+                }),
+            ],
+            true,
+        );
+        const planDelete = derivePresetPlan(cmpDelete, { preset: 'mirror', direction: 'left-to-right' });
+        const inputDelete = buildRemoteSyncInput(planDelete, true);
+        expect(inputDelete.files).toHaveLength(1);
+        expect(inputDelete.files[0].action).toBe('delete-remote');
+        expect(inputDelete.files[0].recoveryFenceTokens).toBeUndefined();
+
+        // Defense-in-depth in runRemoteSync even if a caller injects recoveryFenceTokens on a delete.
+        const deleteReport = await runRemoteSync(
+            [{ ...inputDelete.files[0], recoveryFenceTokens: ['tok-nfd-alias'] }],
+            inputDelete.dirs,
+            baseConfig(),
+            {},
+            deps,
+        );
+        expect(deleteReport.deleted).toBe(1);
+        expect(savedCalls).toHaveLength(3);
+        expect(savedCalls[2]?.retireFenceTokens).toBeUndefined();
+    });
+
+    it('7Abf1l: Object.prototype filenames (constructor, toString) do not inherit prototype methods as intent tokens', async () => {
+        const beginCalls: Array<Record<string, unknown> | undefined> = [];
+        const savedCalls: Array<Record<string, unknown> | undefined> = [];
+        const { invoke } = makeInvoke({
+            save_sync_index_cmd: (args) => {
+                savedCalls.push(args);
+            },
+        });
+        const deps = noWaitDeps(invoke, { writeIndex: true });
+        const backend = deps.invoke;
+        deps.invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+            if (cmd === 'sync_intent_snapshot_cmd') {
+                return { 'notes.txt': 'tok-notes' } as T;
+            }
+            if (cmd === 'sync_intent_begin_cmd') {
+                beginCalls.push(args);
+            }
+            return backend<T>(cmd, args);
+        };
+
+        const report = await runRemoteSync(
+            [
+                file('constructor', 'upload', { baselineKey: 'constructor' }),
+                file('toString', 'upload', { baselineKey: 'toString' }),
+                file('notes.txt', 'upload', { baselineKey: 'notes.txt' }),
+            ],
             noDirs,
             baseConfig(),
             {},
             deps,
         );
-        expect(reportIndependent.uploaded).toBe(1);
-        expect(savedCalls).toHaveLength(2);
-        expect(savedCalls[1]?.retireFenceTokens).toBeUndefined();
+
+        expect(report.uploaded).toBe(3);
+        expect(beginCalls).toHaveLength(3);
+        expect(beginCalls.flatMap((call) => (call?.paths as string[]) ?? [])).toEqual([
+            'constructor',
+            'toString',
+            'notes.txt',
+        ]);
+
+        expect(savedCalls).toHaveLength(1);
+        const intentTokens = savedCalls[0]?.intentTokens as unknown[] | undefined;
+        expect(intentTokens).toHaveLength(3);
+        expect(intentTokens?.every((token) => typeof token === 'string' && token.length > 0)).toBe(true);
+        // Only notes.txt had a real own-property observed intent token;
+        // constructor and toString must NOT inherit Object.prototype functions.
+        const retireTokens = savedCalls[0]?.retireFenceTokens as unknown[] | undefined;
+        expect(retireTokens).toEqual(['tok-notes']);
     });
 
     it('7Aa1Qx: resumed exact NFD retry carries its matched legacy NFC token into retireFenceTokens without touching an independent NFC intent', async () => {

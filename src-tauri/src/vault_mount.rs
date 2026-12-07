@@ -108,6 +108,7 @@ static VAULT_MOUNTS: LazyLock<AsyncMutex<HashMap<String, Arc<AsyncMutex<ActiveVa
 /// an overlapping start from displacing a working child (7Aa1Q5), and checking
 /// `VAULT_MOUNTS` together with `IN_FLIGHT_STARTS` under `VAULT_MOUNTS` makes
 /// `stop_all` race-free against late startup retention (7AavJ_, 7Aa1Q-).
+#[cfg(any(target_os = "linux", test))]
 static STARTING_KEYS: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 

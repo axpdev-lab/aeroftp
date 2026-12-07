@@ -2385,28 +2385,118 @@ fn finish_exit_on_main_thread(app: &tauri::AppHandle) {
     app.exit(0);
 }
 
-/// Gracefully exit the application, performing cleanup before terminating.
-/// Used by the native app menu Quit and the tray Quit so that an explicit quit
-/// always exits even when AeroCloud's hide-to-tray is active.
-/// Keeps the app open with `EXITING` cleared when mount teardown fails so quit
-/// stays retryable (outside-diff mount_manager.rs:958).
+/// Shared native/tray Quit orchestration: runs the SAME AeroCloud quiesce check
+/// as frontend `quit_app` (refusing if a replacement worker holds
+/// `CloudSyncGuard` or is still draining, while allowing idle-worker Quit),
+/// then runs mount/native-work teardown and dispatches final exit (7AbgmM).
+async fn run_native_exit_with<T, TFut, D, R, RFut, E, S>(
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
+    quiesce_timeout: std::time::Duration,
+    on_draining_recover: S,
+    teardown: T,
+    dispatch: D,
+    restart: R,
+) -> Result<(), String>
+where
+    S: FnOnce(u64),
+    T: FnOnce() -> TFut,
+    TFut: std::future::Future<Output = Result<bool, String>>,
+    D: FnOnce(PreparedQuitState) -> Result<(), String>,
+    R: FnMut(u64) -> RFut,
+    RFut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    let prepared = {
+        let mut slot = PREPARED_QUIT.lock().await;
+        slot.take()
+    };
+    // If another quit attempt already passed quiesce and owns `EXIT_ACTIVE`,
+    // await its real outcome directly without bypassing `prepare_quit_for_cloud_sync`
+    // or spuriously failing `CloudSyncGuard::acquire()`.
+    if prepared.is_none() {
+        let in_flight = active.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(mut rx) = in_flight {
+            return match rx.wait_for(|v| v.is_some()).await {
+                Ok(val) => match val.as_ref() {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(err)) => Err(err.clone()),
+                    None => Err("Concurrent quit teardown did not report an outcome".to_string()),
+                },
+                Err(_) => Err("Concurrent quit teardown aborted unexpectedly".to_string()),
+            };
+        }
+    }
+    let state = match prepared {
+        Some(state) => state,
+        None => match prepare_quit_for_cloud_sync(quiesce_timeout).await {
+            Ok(state) => state,
+            Err(refusal) => {
+                if let QuitRefusal::WorkerDraining {
+                    stop_epoch,
+                    should_recover: true,
+                } = refusal
+                {
+                    on_draining_recover(stop_epoch);
+                }
+                return Err(refusal.message());
+            }
+        },
+    };
+    commit_prepared_quit_on(exiting, active, state, teardown, dispatch, restart).await
+}
+
+/// Gracefully exit the application, performing AeroCloud quiesce and mount
+/// cleanup before terminating. Used by the native app menu Quit and the tray
+/// Quit so that an explicit quit always exits when idle (even when AeroCloud's
+/// hide-to-tray is active) while refusing to cut off an active AeroCloud cycle
+/// or failing mount teardown (outside-diff mount_manager.rs:958, 7AbgmM).
 fn exit_app(app: &tauri::AppHandle) {
-    match tauri::async_runtime::block_on(run_exit_teardown()) {
-        Ok(true) => finish_exit_on_main_thread(app),
-        Ok(false) => {}
-        Err(msg) => {
-            warn!("exit_app aborted due to failed mount teardown: {msg}");
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let app_for_recover = app_handle.clone();
+        let app_for_restart = app_handle.clone();
+        let app_for_finish = app_handle.clone();
+        let result = run_native_exit_with(
+            &EXITING,
+            &EXIT_ACTIVE,
+            std::time::Duration::from_secs(2),
+            move |stop_epoch| {
+                restart_background_sync_after_refused_quit(app_for_recover, stop_epoch);
+            },
+            run_exit_teardown,
+            move |prepared_state| {
+                let handle = app_for_finish.clone();
+                app_for_finish
+                    .run_on_main_thread(move || {
+                        let _prepared_state = prepared_state;
+                        finish_exit_on_main_thread(&handle);
+                    })
+                    .map_err(|e| e.to_string())
+            },
+            move |stop_epoch| {
+                let app_c = app_for_restart.clone();
+                async move {
+                    do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                        .await
+                        .map(|_| ())
+                }
+            },
+        )
+        .await;
+        if let Err(msg) = result {
+            warn!("exit_app aborted: {msg}");
             // Surface refusal to the user even when native/tray Quit runs while
             // the main window is hidden (review 6213152952, lib.rs:2346).
             use tauri_plugin_notification::NotificationExt;
-            let _ = app
+            let _ = app_handle
                 .notification()
                 .builder()
                 .title("AeroFTP")
                 .body(&msg)
                 .show();
         }
-    }
+    });
 }
 
 /// Apply rate limiting by sleeping after transferring a chunk.
@@ -17982,6 +18072,22 @@ async fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
         let mut slot = PREPARED_QUIT.lock().await;
         slot.take()
     };
+    if prepared.is_none() {
+        let in_flight = EXIT_ACTIVE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(mut rx) = in_flight {
+            return match rx.wait_for(|v| v.is_some()).await {
+                Ok(val) => match val.as_ref() {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(err)) => Err(err.clone()),
+                    None => Err("Concurrent quit teardown did not report an outcome".to_string()),
+                },
+                Err(_) => Err("Concurrent quit teardown aborted unexpectedly".to_string()),
+            };
+        }
+    }
     let state = match prepared {
         Some(state) => state,
         None => match prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2)).await {
@@ -23629,7 +23735,6 @@ async fn resume_aerocloud(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<CloudConfig, String> {
-    let app_for_start = app.clone();
     let config = resume_aerocloud_with(
         |paused| {
             cloud_config::with_cloud_config_mut(|config| {
@@ -23644,14 +23749,11 @@ async fn resume_aerocloud(
             // pause_aerocloud put the tray on its Paused badge. With
             // sync_on_startup off the worker waits for a trigger before its
             // first cycle, so nothing else would repaint it.
-            tray_badge::update_tray_badge(&app_for_start, tray_badge::TrayBadgeState::Default);
-            match start_background_sync(app_for_start.clone(), state).await {
+            tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
+            match start_background_sync(app.clone(), state).await {
                 Ok(msg) => Ok(msg),
                 Err(e) => {
-                    tray_badge::update_tray_badge(
-                        &app_for_start,
-                        tray_badge::TrayBadgeState::Paused,
-                    );
+                    tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Paused);
                     Err(e)
                 }
             }
@@ -24703,12 +24805,19 @@ async fn background_sync_worker(app: AppHandle) {
                             .await;
                             // A full scan answers the floor whatever its outcome:
                             // it is the traversal the floor spaces out, recorded
-                            // under the key of the config it opened.
+                            // under the key of the config it opened. Keep any
+                            // pending watcher-gap reconciliation armed with retry
+                            // backoff if the scan failed to connect or reported
+                            // errors so gap edits still sync once connectivity
+                            // returns without a second watcher event (7Abf1K).
                             let scan_key = match &outcome {
                                 Ok(report) => report.placed_key.as_str(),
                                 Err(e) => e.placed_key.as_str(),
                             };
-                            ledger().record_full_scan(scan_key, started);
+                            let scan_succeeded = outcome
+                                .as_ref()
+                                .is_ok_and(|report| report.result.errors.is_empty());
+                            ledger().record_full_scan_attempt(scan_key, started, scan_succeeded);
                             // A scan that failed read nothing: the pair's changes
                             // stay in the backlog, for the next pass to try.
                             *run = if outcome.is_ok() {
@@ -27502,20 +27611,141 @@ mod background_sync_quit_guard_tests {
             &std::collections::HashSet::new(),
             move || vec![lost_c],
         );
-        let ledger = cloud_scan_schedule::ledger();
-        assert_eq!(
-            cloud_scan_schedule::choose_pair_job(
-                &ledger,
-                &unwatched_key,
-                now,
-                std::time::Duration::from_secs(3600),
-                false,
-                false,
-                true,
-            ),
-            cloud_scan_schedule::PairJob::FullScan,
-            "lost watcher events must still request a full scan for every enabled pair"
+        {
+            let ledger = cloud_scan_schedule::ledger();
+            assert_eq!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &unwatched_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "lost watcher events must still request a full scan for every enabled pair"
+            );
+        }
+
+        // Case 4 (7Abf1K): failed first reconciliation attempt (e.g. offline
+        // connect failure) records scan spacing AND retry backoff, keeps the
+        // reconciliation pending, and runs it once connectivity returns without
+        // needing a second watcher event; a successful scan then clears it.
+        {
+            let mut ledger = cloud_scan_schedule::ledger();
+            ledger.record_full_scan_attempt(&watched_key, now, false);
+            assert_ne!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &watched_key,
+                    now + std::time::Duration::from_secs(5),
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "failed reconciliation attempt must respect retry backoff"
+            );
+            let after_backoff = now
+                + cloud_scan_schedule::FAILED_SCAN_RETRY_BACKOFF
+                + std::time::Duration::from_secs(1);
+            assert_eq!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &watched_key,
+                    after_backoff,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "pending watcher-gap reconciliation must retry automatically after backoff without a second edit"
+            );
+            ledger.record_full_scan_attempt(&watched_key, after_backoff, true);
+            assert_ne!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &watched_key,
+                    after_backoff + std::time::Duration::from_secs(60),
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "successful reconciliation scan must clear the pending request"
+            );
+        }
+    }
+
+    /// 7AbgmM: native menu and tray Quit (`run_native_exit_with`, called by
+    /// `exit_app`) must quiesce AeroCloud just like frontend `quit_app`,
+    /// refusing while a replacement cycle holds `CloudSyncGuard` and succeeding
+    /// once the cycle settles and only an idle worker remains.
+    #[tokio::test]
+    async fn native_and_tray_quit_quiesces_aerocloud_and_refuses_active_replacement_cycle() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Replacement worker is running and actively uploading (holds CloudSyncGuard).
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker);
+        let active_cycle_guard = CloudSyncGuard::acquire().expect("replacement holds cloud guard");
+
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let disp_c = Arc::clone(&dispatches);
+        let refused = run_native_exit_with(
+            &exiting,
+            &active,
+            std::time::Duration::from_secs(2),
+            |_ep| {},
+            || async { Ok(true) },
+            move |_state| {
+                disp_c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_ep| async { Ok::<(), String>(()) },
+        )
+        .await
+        .expect_err("native/tray Quit must refuse while replacement cycle holds CloudSyncGuard");
+        assert!(refused.to_lowercase().contains("sync"), "{refused}");
+        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        assert!(
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "refused native Quit must leave active replacement worker running"
         );
+
+        // Once the active cycle settles, native/tray Quit quiesces the idle
+        // worker and exits cleanly.
+        drop(active_cycle_guard);
+        let disp_c2 = Arc::clone(&dispatches);
+        run_native_exit_with(
+            &exiting,
+            &active,
+            std::time::Duration::from_secs(2),
+            |_ep| {},
+            || async { Ok(true) },
+            move |_state| {
+                disp_c2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_ep| async { Ok::<(), String>(()) },
+        )
+        .await
+        .expect("native/tray Quit must succeed once active cycle settles");
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
     }
 
     /// review 6213921265 outside-diff (lib.rs:7072) & 7Aa1Ql: legacy

@@ -122,9 +122,11 @@ export const buildRemoteSyncInput = (
     ): void => {
         if (entry.nameMatchBlocked) return;
         const meta = targetSide === 'left' ? leftMeta(entry) : rightMeta(entry);
+        // Never attach observed alias recoveryFenceTokens to delete operations:
+        // deleting one spelling does not settle an interrupted alias transfer
+        // or retire another spelling's recovery fence (7Abf1h).
         files.push({
             ...(entry.baselineKey != null ? { baselineKey: entry.baselineKey } : {}),
-            ...(entry.recoveryFenceTokens?.length ? { recoveryFenceTokens: [...entry.recoveryFenceTokens] } : {}),
             relativePath: sidePath(entry, targetSide),
             action: targetIsRemote ? 'delete-remote' : 'delete-local',
             size: meta.size,

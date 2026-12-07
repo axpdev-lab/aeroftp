@@ -689,6 +689,13 @@ const runSync = async (
         entry.baseline_key ?? entry.relative_path;
     const intentKey = (entry: { baseline_key?: string | null; relative_path: string }) =>
         intentExactKey(entry).normalize('NFC');
+    // Own-property string lookup so root-level filenames like `constructor` or
+    // `toString` never read inherited `Object.prototype` functions (7Abf1l).
+    const ownIntentToken = (map: Record<string, string>, key: string): string | null => {
+        if (!Object.prototype.hasOwnProperty.call(map, key)) return null;
+        const value = map[key];
+        return typeof value === 'string' && value.length > 0 ? value : null;
+    };
     const observedIntents = await deps.invoke<Record<string,string> | undefined>('sync_intent_snapshot_cmd', {
         localPath: localRoot, remotePath: remoteRoot,
     }) ?? {};
@@ -717,7 +724,7 @@ const runSync = async (
             // vouches for, with or without EC: replaying it could overwrite an
             // edit made since. Only a new compare decides.
             || (entry.status === 'verify_failed' && entry.action === 'download')
-            || (entry.status !== 'completed' && (entry.intent_token ?? null) !== (observedIntents[intentExactKey(entry)] ?? observedIntents[intentKey(entry)] ?? null))
+            || (entry.status !== 'completed' && (entry.intent_token ?? null) !== (ownIntentToken(observedIntents, intentExactKey(entry)) ?? ownIntentToken(observedIntents, intentKey(entry))))
             || (entry.archive_state === 'archived' && (!entry.archive_receipt || !deps.resumeJournal?.backup_stamp))
             || (entry.status !== 'completed' && entry.action !== 'upload' && entry.action !== 'download')
             || (!!deps.resumeJournal?.backup_dir && entry.overwrites_existing == null))
@@ -1111,9 +1118,10 @@ const runSync = async (
         verify_policy: config.verifyPolicy,
         entries: files.map<SyncJournalEntry>((f) => ({
             relative_path: f.relativePath,
-            // Match exact key only on a fresh run so an unrelated NFC twin's
-            // active intent token is never adopted by an NFD entry (7Aa1Qx).
-            intent_token: observedIntents[f.baselineKey ?? f.relativePath] ?? null,
+            // Match exact own-property key only on a fresh run so an unrelated
+            // NFC twin's token or inherited Object.prototype property is never
+            // adopted (7Aa1Qx, 7Abf1l).
+            intent_token: ownIntentToken(observedIntents, f.baselineKey ?? f.relativePath),
             ...(f.recoveryFenceTokens?.length ? { recovery_fence_tokens: [...f.recoveryFenceTokens] } : {}),
             overwrites_existing: f.overwritesExisting ?? false,
             source_size: f.size,
@@ -1178,10 +1186,10 @@ const runSync = async (
                 // Preserve any previously owned legacy/recovery intent token
                 // (e.g. a resumed NFD retry that matched a legacy NFC fence)
                 // so publication conditionally retires that generation too
-                // without touching any independent NFC intent (7Aa1Qx).
+                // without touching any independent NFC intent (7Aa1Qx, 7Abf1l).
                 const priorToken = entry.intent_token;
                 const nextToken = tokens[index];
-                if (priorToken && priorToken !== nextToken) {
+                if (typeof priorToken === 'string' && priorToken.length > 0 && priorToken !== nextToken) {
                     const existing = entry.recovery_fence_tokens ?? [];
                     if (!existing.includes(priorToken)) {
                         entry.recovery_fence_tokens = [...existing, priorToken];
@@ -2181,9 +2189,11 @@ const runSync = async (
                 // another publisher removed after the read.
                 ...(existing?.read_seq != null ? { read_seq: existing.read_seq } : {}),
             };
+            // Forward observed recovery fence tokens ONLY for completed
+            // transfers (never for deletes; 7Abf1h).
             const retireFenceTokens = Array.from(new Set(
                 journal.entries
-                    .filter(entry => entry.status === 'completed')
+                    .filter(entry => entry.status === 'completed' && (entry.action === 'upload' || entry.action === 'download'))
                     .flatMap(entry => entry.recovery_fence_tokens ?? []),
             ));
             await invoke('save_sync_index_cmd', {

@@ -217,6 +217,7 @@ impl CloudService {
             crate::sync::ensure_remote_dir(provider, &parent).await;
         }
         // One bound for the group, as for the sends of one file.
+        let upload_root_before = super::LocalRootIdentity::read(&config.local_folder);
         let quiet_deadline = tokio::time::Instant::now() + self.send_quiet_bound;
         let mut uploads = Vec::with_capacity(members.len());
         for &(index, entry) in members {
@@ -370,6 +371,8 @@ impl CloudService {
             self.settle_upload(
                 &comparison.relative_path,
                 &upload.local_path,
+                &config.local_folder,
+                upload_root_before,
                 sent,
                 if stat_receipt {
                     fresh.as_ref()
