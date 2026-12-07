@@ -236,6 +236,29 @@ fn sftp_ssh_client_config(timeout_secs: u64, preferred: Preferred) -> Config {
     }
 }
 
+/// What russh-sftp 4 answers a request whose reply can no longer come: its
+/// session task ended with the transport and dropped the reply sender. 2.x
+/// left such a request waiting until the transport watch ended it.
+const SFTP_REPLY_SENDER_DROPPED: &str = "sender dropped";
+
+/// The client settings every SFTP session of this provider runs with.
+///
+/// russh-sftp 4 changed the defaults this provider is tuned on: 16 WRITEs in
+/// flight instead of 8, WRITEs cut at 32 KiB, and `File` reading up to 16
+/// READs ahead. Kept as 2.x had them: 8 WRITEs in flight (the bound
+/// [`SFTP_WRITE_ACK_BOUND`] is reasoned on), WRITEs as long as the packet and
+/// the server's stated write length allow, one READ at a time on a `File`.
+fn sftp_client_config() -> russh_sftp::client::Config {
+    let defaults = russh_sftp::client::Config::default();
+    russh_sftp::client::Config {
+        max_concurrent_writes: 8,
+        max_concurrent_reads: 1,
+        max_write_packet_len: defaults.max_packet_len,
+        request_timeout_secs: SFTP_REQUEST_TIMEOUT_SECS,
+        ..defaults
+    }
+}
+
 /// Map a russh / russh-sftp / io error onto a [`ProviderError`].
 ///
 /// The russh family does not type-tag transport-level failures (broken
@@ -251,7 +274,7 @@ fn classify_russh_err(
     fallback: impl FnOnce(String) -> ProviderError,
 ) -> ProviderError {
     let s = e.to_string();
-    if is_session_closed_error_message(&s) {
+    if is_session_closed_error_message(&s) || s.contains(SFTP_REPLY_SENDER_DROPPED) {
         ProviderError::ConnectionLost(s)
     } else if is_request_timeout(&s) {
         ProviderError::Timeout
@@ -312,7 +335,7 @@ impl SftpChannel {
         };
         tokio::select! {
             biased;
-            session = SftpSession::new(stream) => match session {
+            session = SftpSession::new_with_config(stream, sftp_client_config()) => match session {
                 Ok(session) => Ok(Self { session, ended }),
                 // INIT could not be sent or its answer never came because
                 // the channel closed: the same end, seen by the writer or
@@ -641,6 +664,38 @@ impl SftpWriteBuffer {
         }
         self.start += n;
         Ok(n)
+    }
+}
+
+/// russh-sftp's per-request timeout outside an upload's writes: its default.
+const SFTP_REQUEST_TIMEOUT_SECS: u64 = 10;
+
+/// The per-request timeout while an upload sends its WRITEs. russh-sftp 2.x
+/// put no timeout on a WRITE's acknowledgement and left it to
+/// [`SFTP_WRITE_ACK_BOUND`]; 4.x gives every request its session timeout,
+/// counted once the request is on the channel. With 8 WRITEs of about 256 KiB
+/// in flight, 10 s failed every upload over a link slower than about
+/// 200 KB/s. Twice the bound, so the bound is still the one that ends a
+/// stalled upload, as a lost connection.
+const SFTP_WRITE_REQUEST_TIMEOUT: std::time::Duration = SFTP_WRITE_ACK_BOUND.saturating_mul(2);
+
+/// Holds the session's request timeout at [`SFTP_WRITE_REQUEST_TIMEOUT`] while
+/// an upload's WRITEs are sent, and puts it back on drop, on every exit. russh-sftp reads the timeout when it sends a request, and the
+/// provider sends nothing else on this session meanwhile (`&mut self`).
+struct UploadRequestTimeout<'a> {
+    session: &'a SftpSession,
+}
+
+impl<'a> UploadRequestTimeout<'a> {
+    fn raise(session: &'a SftpSession) -> Self {
+        session.set_timeout(SFTP_WRITE_REQUEST_TIMEOUT.as_secs());
+        Self { session }
+    }
+}
+
+impl Drop for UploadRequestTimeout<'_> {
+    fn drop(&mut self) {
+        self.session.set_timeout(SFTP_REQUEST_TIMEOUT_SECS);
     }
 }
 
@@ -1359,10 +1414,13 @@ impl ReadaheadSession {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let ended = CancellationToken::new();
-        let mut raw = RawSftpSession::new(WatchedSftpStream {
-            inner: stream,
-            ended: ended.clone(),
-        });
+        let mut raw = RawSftpSession::new_with_config(
+            WatchedSftpStream {
+                inner: stream,
+                ended: ended.clone(),
+            },
+            sftp_client_config(),
+        );
         let version = raw.init().await?;
         let mut packet_len = russh_sftp::client::Config::default().max_packet_len;
         let mut read_len = None;
@@ -1378,8 +1436,10 @@ impl ReadaheadSession {
                 packet_len = u32::try_from(stated).unwrap_or(u32::MAX).min(packet_len);
             }
         }
-        // `File` leaves 9 bytes of the packet to the READ reply's header.
-        let max_read_len = read_len.unwrap_or(u64::from(packet_len.saturating_sub(9)));
+        // As `File` does: 13 bytes of the packet go to the READ reply's frame
+        // and header, and a stated read length never exceeds what is left.
+        let packet_read_len = u64::from(packet_len.saturating_sub(13));
+        let max_read_len = read_len.unwrap_or(packet_read_len).min(packet_read_len);
         Ok(Self {
             raw,
             max_read_len: usize::try_from(max_read_len).unwrap_or(usize::MAX),
@@ -2278,7 +2338,8 @@ impl SftpProvider {
                     SftpOpenError::NoSftp(no_sftp)
                 )));
             }
-            let session = RawSftpSession::new(channel.into_stream());
+            let session =
+                RawSftpSession::new_with_config(channel.into_stream(), sftp_client_config());
             let version = session.init().await.map_err(|e| {
                 classify_russh_err(e, |s| {
                     ProviderError::ServerError(format!(
@@ -4103,6 +4164,7 @@ impl StorageProvider for SftpProvider {
         let mut remote_file = until_sftp_ends(&sftp.ended, sftp.create(&full_path))
             .await
             .map_err(|e| classify_russh_write_err(e, "Failed to create remote file"))?;
+        let write_timeout = UploadRequestTimeout::raise(&sftp.session);
 
         let buffer_size = self.buffer_size;
         let upload_limit_bps = self.upload_limit_bps;
@@ -4161,6 +4223,9 @@ impl StorageProvider for SftpProvider {
         // shutdown() is the awaited close for a write handle (russh-sftp
         // File::close is equivalent). Run it on every exit, then propagate
         // the copy error if any, then a flush failure on the success path.
+        // The WRITEs still in flight keep the timeout they were sent with;
+        // the CLOSE goes out with the session's own, as in russh-sftp 2.x.
+        drop(write_timeout);
         let shutdown_res = shutdown_sftp_file(&mut remote_file, &ended).await;
         let transferred = streamed?;
         shutdown_res.map_err(|e| classify_russh_write_err(e, "Failed to flush remote file"))?;
@@ -4326,6 +4391,7 @@ impl StorageProvider for SftpProvider {
                 )
                 .await
                 .map_err(|e| classify_russh_write_err(e, "Failed to open remote for resume"))?;
+                let write_timeout = UploadRequestTimeout::raise(&sftp.session);
                 let buffer_size = self.buffer_size;
                 let upload_limit_bps = self.upload_limit_bps;
                 let local_path_owned = local_path.to_string();
@@ -4408,6 +4474,9 @@ impl StorageProvider for SftpProvider {
                     }
                 }
                 .await;
+                // The WRITEs still in flight keep the timeout they were sent with;
+                // the CLOSE goes out with the session's own, as in russh-sftp 2.x.
+                drop(write_timeout);
                 let shutdown_res = shutdown_sftp_file(&mut remote_file, &ended).await;
                 let transferred = streamed?;
                 shutdown_res
@@ -5633,7 +5702,7 @@ async fn shutdown_sftp_file(
 /// a handle left on it would stay open until the connection closes.
 struct RawReadHandle {
     session: Arc<ReadaheadSession>,
-    handle: Option<String>,
+    handle: Option<russh_sftp::protocol::SftpHandle>,
 }
 
 impl RawReadHandle {
@@ -5680,8 +5749,8 @@ impl RawReadHandle {
         })
     }
 
-    fn handle(&self) -> &str {
-        self.handle.as_deref().unwrap_or_default()
+    fn handle(&self) -> &[u8] {
+        self.handle.as_ref().map_or(&[], |handle| handle.as_bytes())
     }
 
     /// One READ of at most `want` bytes at `abs_off`, in the reply's own
@@ -8556,7 +8625,7 @@ mod tests {
         async fn open(
             &mut self,
             id: u32,
-            filename: String,
+            filename: russh_sftp::protocol::SftpString,
             _pflags: russh_sftp::protocol::OpenFlags,
             _attrs: russh_sftp::protocol::FileAttributes,
         ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
@@ -8568,14 +8637,14 @@ mod tests {
             }
             Ok(russh_sftp::protocol::Handle {
                 id,
-                handle: filename,
+                handle: filename.into(),
             })
         }
 
         async fn close(
             &mut self,
             id: u32,
-            _handle: String,
+            _handle: russh_sftp::protocol::SftpHandle,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
             if matches!(self.at, GoAwayAt::CloseUnanswered) {
                 std::future::pending::<()>().await;
@@ -8586,7 +8655,7 @@ mod tests {
         async fn setstat(
             &mut self,
             id: u32,
-            _path: String,
+            _path: russh_sftp::protocol::SftpString,
             _attrs: russh_sftp::protocol::FileAttributes,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
             if matches!(self.at, GoAwayAt::SetStat) {
@@ -8598,7 +8667,7 @@ mod tests {
         async fn realpath(
             &mut self,
             id: u32,
-            path: String,
+            path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Name, Self::Error> {
             if matches!(self.at, GoAwayAt::RealPath) {
                 self.go_away().await;
@@ -8612,7 +8681,7 @@ mod tests {
         async fn write(
             &mut self,
             id: u32,
-            _handle: String,
+            _handle: russh_sftp::protocol::SftpHandle,
             _offset: u64,
             _data: Vec<u8>,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
@@ -8632,7 +8701,7 @@ mod tests {
         async fn read(
             &mut self,
             id: u32,
-            _handle: String,
+            _handle: russh_sftp::protocol::SftpHandle,
             offset: u64,
             len: u32,
         ) -> Result<russh_sftp::protocol::Data, Self::Error> {
@@ -8654,7 +8723,7 @@ mod tests {
         async fn stat(
             &mut self,
             id: u32,
-            _path: String,
+            _path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
             self.stat_reply(id).await
         }
@@ -8662,7 +8731,7 @@ mod tests {
         async fn lstat(
             &mut self,
             id: u32,
-            _path: String,
+            _path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
             self.stat_reply(id).await
         }
@@ -8670,7 +8739,7 @@ mod tests {
         async fn fstat(
             &mut self,
             id: u32,
-            _handle: String,
+            _handle: russh_sftp::protocol::SftpHandle,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
             self.stat_reply(id).await
         }
@@ -8678,7 +8747,7 @@ mod tests {
         async fn opendir(
             &mut self,
             id: u32,
-            path: String,
+            path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
             self.opendirs += 1;
             if matches!(self.at, GoAwayAt::OpenDir)
@@ -8686,15 +8755,21 @@ mod tests {
             {
                 self.go_away().await;
             }
-            Ok(russh_sftp::protocol::Handle { id, handle: path })
+            Ok(russh_sftp::protocol::Handle {
+                id,
+                handle: path.into(),
+            })
         }
 
         async fn readdir(
             &mut self,
             id: u32,
-            handle: String,
+            handle: russh_sftp::protocol::SftpHandle,
         ) -> Result<russh_sftp::protocol::Name, Self::Error> {
-            if !self.listed.insert(handle) {
+            if !self
+                .listed
+                .insert(String::from_utf8_lossy(handle.as_bytes()).into_owned())
+            {
                 return Err(russh_sftp::protocol::StatusCode::Eof);
             }
             let with_mode = |mode: Option<u32>| russh_sftp::protocol::FileAttributes {
@@ -8742,7 +8817,7 @@ mod tests {
         async fn stat(
             &mut self,
             id: u32,
-            _path: String,
+            _path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
             Ok(russh_sftp::protocol::Attrs {
                 id,
@@ -8757,7 +8832,7 @@ mod tests {
         async fn lstat(
             &mut self,
             id: u32,
-            _path: String,
+            _path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
             let permissions = match self.0 {
                 LstatAnswer::Refused => {
@@ -8782,7 +8857,7 @@ mod tests {
         async fn readlink(
             &mut self,
             id: u32,
-            _path: String,
+            _path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Name, Self::Error> {
             Ok(russh_sftp::protocol::Name {
                 id,
@@ -9358,20 +9433,20 @@ mod tests {
         async fn open(
             &mut self,
             id: u32,
-            filename: String,
+            filename: russh_sftp::protocol::SftpString,
             _pflags: russh_sftp::protocol::OpenFlags,
             _attrs: russh_sftp::protocol::FileAttributes,
         ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
             Ok(russh_sftp::protocol::Handle {
                 id,
-                handle: filename,
+                handle: filename.into(),
             })
         }
 
         async fn close(
             &mut self,
             id: u32,
-            _handle: String,
+            _handle: russh_sftp::protocol::SftpHandle,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
             Ok(GoingAwayServer::ok(id))
         }
@@ -9379,7 +9454,7 @@ mod tests {
         async fn write(
             &mut self,
             id: u32,
-            _handle: String,
+            _handle: russh_sftp::protocol::SftpHandle,
             offset: u64,
             data: Vec<u8>,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
@@ -9394,7 +9469,7 @@ mod tests {
         async fn stat(
             &mut self,
             id: u32,
-            _path: String,
+            _path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
             Ok(russh_sftp::protocol::Attrs {
                 id,
@@ -9409,7 +9484,7 @@ mod tests {
         async fn setstat(
             &mut self,
             id: u32,
-            _path: String,
+            _path: russh_sftp::protocol::SftpString,
             _attrs: russh_sftp::protocol::FileAttributes,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
             Ok(GoingAwayServer::ok(id))
@@ -9458,7 +9533,7 @@ mod tests {
         async fn mkdir(
             &mut self,
             _id: u32,
-            _path: String,
+            _path: russh_sftp::protocol::SftpString,
             _attrs: russh_sftp::protocol::FileAttributes,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
             Err(self.mkdir_error)
@@ -9466,7 +9541,7 @@ mod tests {
         async fn stat(
             &mut self,
             id: u32,
-            _path: String,
+            _path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
             self.probes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9565,7 +9640,7 @@ mod tests {
         async fn stat(
             &mut self,
             _id: u32,
-            _path: String,
+            _path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
             Err(russh_sftp::protocol::StatusCode::Failure)
         }
@@ -9573,16 +9648,19 @@ mod tests {
         async fn opendir(
             &mut self,
             id: u32,
-            path: String,
+            path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
             self.listing_sent = false;
-            Ok(russh_sftp::protocol::Handle { id, handle: path })
+            Ok(russh_sftp::protocol::Handle {
+                id,
+                handle: path.into(),
+            })
         }
 
         async fn readdir(
             &mut self,
             id: u32,
-            _handle: String,
+            _handle: russh_sftp::protocol::SftpHandle,
         ) -> Result<russh_sftp::protocol::Name, Self::Error> {
             if std::mem::replace(&mut self.listing_sent, true) {
                 return Err(russh_sftp::protocol::StatusCode::Eof);
@@ -9600,7 +9678,7 @@ mod tests {
         async fn close(
             &mut self,
             id: u32,
-            _handle: String,
+            _handle: russh_sftp::protocol::SftpHandle,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
             Ok(GoingAwayServer::ok(id))
         }
@@ -9649,21 +9727,25 @@ mod tests {
         async fn opendir(
             &mut self,
             id: u32,
-            path: String,
+            path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
             let path = crate::sync_core::walk_path_key(&path);
             if !self.listings.iter().any(|(folder, _)| *folder == path) {
                 return Err(russh_sftp::protocol::StatusCode::NoSuchFile);
             }
             self.sent.remove(&path);
-            Ok(russh_sftp::protocol::Handle { id, handle: path })
+            Ok(russh_sftp::protocol::Handle {
+                id,
+                handle: path.into(),
+            })
         }
 
         async fn readdir(
             &mut self,
             id: u32,
-            handle: String,
+            handle: russh_sftp::protocol::SftpHandle,
         ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            let handle = String::from_utf8_lossy(handle.as_bytes()).into_owned();
             if !self.sent.insert(handle.clone()) {
                 return Err(russh_sftp::protocol::StatusCode::Eof);
             }
@@ -9693,7 +9775,7 @@ mod tests {
         async fn close(
             &mut self,
             id: u32,
-            _handle: String,
+            _handle: russh_sftp::protocol::SftpHandle,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
             Ok(GoingAwayServer::ok(id))
         }
@@ -9701,7 +9783,7 @@ mod tests {
         async fn remove(
             &mut self,
             id: u32,
-            filename: String,
+            filename: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
             let path = crate::sync_core::walk_path_key(&filename);
             self.removed.lock().unwrap().push(format!("rm {path}"));
@@ -9711,7 +9793,7 @@ mod tests {
         async fn rmdir(
             &mut self,
             id: u32,
-            path: String,
+            path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
             let path = crate::sync_core::walk_path_key(&path);
             self.removed.lock().unwrap().push(format!("rmdir {path}"));
@@ -9926,7 +10008,13 @@ mod tests {
         /// Handles open right now, on every channel.
         live: Arc<std::sync::atomic::AtomicUsize>,
         reads: Arc<std::sync::Mutex<Vec<(u64, u32)>>>,
+        /// Handles are bytes that are not UTF-8, and any other handle is
+        /// refused: the server keeps the handle as an opaque token.
+        binary_handles: bool,
     }
+
+    /// The prefix of [`ReadCappingServer::binary_handles`]: not UTF-8.
+    const BINARY_HANDLE_PREFIX: &[u8] = b"\xff\xfe\x00";
 
     impl ReadCappingServer {
         fn new(data: &[u8], cap: usize, announce: bool) -> Self {
@@ -9947,7 +10035,13 @@ mod tests {
                 max_open: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 reads: Arc::new(std::sync::Mutex::new(Vec::new())),
+                binary_handles: false,
             }
+        }
+
+        /// Whether `handle` is one this server could have issued.
+        fn knows(&self, handle: &russh_sftp::protocol::SftpHandle) -> bool {
+            !self.binary_handles || handle.as_bytes().starts_with(BINARY_HANDLE_PREFIX)
         }
 
         /// A provider whose SFTP session runs over this server's transport.
@@ -10033,7 +10127,7 @@ mod tests {
         async fn open(
             &mut self,
             id: u32,
-            filename: String,
+            filename: russh_sftp::protocol::SftpString,
             _pflags: russh_sftp::protocol::OpenFlags,
             _attrs: russh_sftp::protocol::FileAttributes,
         ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
@@ -10044,17 +10138,22 @@ mod tests {
             self.max_open
                 .fetch_max(self.open_now, std::sync::atomic::Ordering::SeqCst);
             self.live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(russh_sftp::protocol::Handle {
-                id,
-                handle: filename,
-            })
+            let handle = if self.binary_handles {
+                [BINARY_HANDLE_PREFIX, filename.as_bytes()].concat().into()
+            } else {
+                filename.into()
+            };
+            Ok(russh_sftp::protocol::Handle { id, handle })
         }
 
         async fn close(
             &mut self,
             id: u32,
-            _handle: String,
+            handle: russh_sftp::protocol::SftpHandle,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            if !self.knows(&handle) {
+                return Err(russh_sftp::protocol::StatusCode::Failure);
+            }
             if let Some(release) = self.release_on_close.take() {
                 let _ = release.send(());
             }
@@ -10070,7 +10169,7 @@ mod tests {
         async fn stat(
             &mut self,
             id: u32,
-            _path: String,
+            _path: russh_sftp::protocol::SftpString,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
             Ok(russh_sftp::protocol::Attrs {
                 id,
@@ -10087,8 +10186,11 @@ mod tests {
         async fn fstat(
             &mut self,
             id: u32,
-            _handle: String,
+            handle: russh_sftp::protocol::SftpHandle,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            if !self.knows(&handle) {
+                return Err(russh_sftp::protocol::StatusCode::Failure);
+            }
             Ok(russh_sftp::protocol::Attrs {
                 id,
                 attrs: russh_sftp::protocol::FileAttributes {
@@ -10104,10 +10206,13 @@ mod tests {
         async fn read(
             &mut self,
             id: u32,
-            _handle: String,
+            handle: russh_sftp::protocol::SftpHandle,
             offset: u64,
             len: u32,
         ) -> Result<russh_sftp::protocol::Data, Self::Error> {
+            if !self.knows(&handle) {
+                return Err(russh_sftp::protocol::StatusCode::Failure);
+            }
             self.reads.lock().expect("read log").push((offset, len));
             if self.read_error_at.is_some_and(|at| offset >= at) {
                 self.read_error_at = None;
@@ -10220,8 +10325,13 @@ mod tests {
     }
 
     /// Every read-ahead chunk is one READ, whatever the server sends back for
-    /// one: no READ but the first and the last of the file asks for anything
-    /// other than a whole reply. The 256 KiB default chunk is 1 KiB over
+    /// one: no READ but the first and the last of the file is sent for the
+    /// rest of a chunk, so the READs inside the file start one chunk apart and
+    /// each asks for at least a chunk. On handles of the main session
+    /// russh-sftp 4 sizes the READ itself (the most a reply can carry) and
+    /// keeps what is past the chunk until the next seek, so the length asked
+    /// can exceed the chunk; the read-ahead's own session asks for the chunk
+    /// exactly. The 256 KiB default chunk is 1 KiB over
     /// OpenSSH's read length, and every chunk took a second READ for its last
     /// KiB, sent once the first reply was in and queued behind every reply
     /// already asked for: the handles went round in step and the server sat
@@ -10267,11 +10377,29 @@ mod tests {
             if got != data {
                 wrong.push(format!("{case}: the downloaded bytes differ"));
             }
-            for &(offset, len) in reads.lock().expect("read log").iter() {
-                let inside = offset > 0 && offset + u64::from(len) < size;
-                if inside && len as usize != chunk {
+            let mut inside: Vec<(u64, u32)> = reads
+                .lock()
+                .expect("read log")
+                .iter()
+                .copied()
+                .filter(|&(offset, _)| offset > 0 && offset + (chunk as u64) < size)
+                .collect();
+            inside.sort_unstable();
+            if inside.is_empty() {
+                wrong.push(format!("{case}: no READ inside the file"));
+            }
+            for &(offset, len) in &inside {
+                if (len as usize) < chunk {
                     wrong.push(format!(
                         "{case}: READ of {len} bytes at {offset}, chunks are {chunk} bytes"
+                    ));
+                }
+            }
+            for pair in inside.windows(2) {
+                let ((before, _), (after, _)) = (pair[0], pair[1]);
+                if after - before != chunk as u64 {
+                    wrong.push(format!(
+                        "{case}: READs at {before} and {after}, chunks are {chunk} bytes"
                     ));
                 }
             }
@@ -10508,6 +10636,32 @@ mod tests {
             assert!(got == data, "download {round}: the bytes differ");
         }
         assert_eq!(opened.load(Ordering::SeqCst), 1);
+    }
+
+    /// A handle is an opaque token: a server may issue bytes that are not
+    /// UTF-8, and only those exact bytes name the open file. russh-sftp 2.x
+    /// decoded handles as lossy UTF-8, so such a server refused every READ and
+    /// CLOSE. Both the main session and the read-ahead's own channel must send
+    /// the handle back byte for byte, and close every one.
+    #[tokio::test]
+    async fn a_binary_handle_is_sent_back_byte_for_byte() {
+        let data = pattern(2 * 1024 * 1024 + 7);
+        let mut server = ReadCappingServer::new(&data, OPENSSH_MAX_WRITE, true);
+        server.binary_handles = true;
+        let live = server.live_handles();
+        let (mut provider, opened) = server.serve_with_readahead_channel().await;
+        let got = download_bytes(&mut provider)
+            .await
+            .unwrap_or_else(|e| panic!("download over binary handles: {e:?}"));
+        assert!(got == data, "the bytes differ");
+        assert_eq!(opened.load(Ordering::SeqCst), 1, "no read-ahead channel");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while live.load(Ordering::SeqCst) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a binary handle was left open");
     }
 
     /// A server may refuse a second channel (sshd's `MaxSessions 1`). The
