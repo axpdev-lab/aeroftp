@@ -408,12 +408,13 @@ describe('App used-storage scan root', () => {
 
   // A hosted Nextcloud WebDAV root saved as the start folder opens the root:
   // the scan starts there too, never at the legacy path, which the provider
-  // would join under the root a second time. A crypt-bound profile keeps its
-  // folder, as its connection does.
+  // would join under the root a second time. A crypt-bound profile opens
+  // where a plain one does, as its connection does.
   it.each([
     ['/remote.php/dav/files/alice/', false, '/'],
     ['/remote.php/dav/files/alice/Docs/', false, '/remote.php/dav/files/alice/Docs/'],
-    ['/remote.php/dav/files/alice/', true, '/remote.php/dav/files/alice/'],
+    ['/remote.php/dav/files/alice/', true, '/'],
+    ['/remote.php/dav/files/alice/Docs/', true, '/remote.php/dav/files/alice/Docs/'],
   ] as const)('a Murena profile saved at %s (crypt %s) scans from %s', async (initialPath, cryptBound, root) => {
     const f = fixture('no quota API', { holdFirstProfileRead: false, initialPath,
       providerId: 'murena', username: 'alice', cryptBound });

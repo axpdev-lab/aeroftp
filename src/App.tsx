@@ -583,7 +583,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { profileScanRoot, stripLegacyStartFolder } from './utils/legacyStartFolder';
+import { profileScanRoot, profileStartAndScope, startAndScope } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 
 // W3.1 (#270.5): marker the backend connect commands return when the user
@@ -4187,7 +4187,7 @@ const App: React.FC = () => {
             // The start folder the connection opens, `/` for a stripped root:
             // falling back to the legacy path scanned the root a second time
             // below itself (`/remote.php/dav/files/<user>/` twice).
-            profileRoot: profileScanRoot(resolved ?? prof.initialPath, prof.providerId, cp.username, !!prof.aeroCryptOverlay?.enabled),
+            profileRoot: profileScanRoot(resolved ?? prof.initialPath, prof.providerId, cp.username),
           });
         }
         const m = prof.options?.manualTotalBytes;
@@ -6890,19 +6890,6 @@ const App: React.FC = () => {
       : null
   );
 
-  /** Whether saved profile `savedServerId` has an enabled crypt overlay: its
-   * start folder is then opened as written (stripLegacyStartFolder). An
-   * unreadable profile list answers yes, the reading that changes nothing. */
-  const savedProfileCryptBound = async (savedServerId?: string): Promise<boolean> => {
-    if (!savedServerId) return false;
-    try {
-      const profiles = await loadSavedServerProfiles();
-      return !!profiles.find((p) => p.id === savedServerId)?.aeroCryptOverlay?.enabled;
-    } catch {
-      return true;
-    }
-  };
-
   const getEnabledProfileOverlay = async (
     savedServerId?: string,
   ): Promise<{ kind: 'rclone-crypt' | 'aerocrypt'; anchor: string | null } | null> => {
@@ -6943,7 +6930,9 @@ const App: React.FC = () => {
       const hasUnlockFactor = profile?.hasStoredAeroCryptPassword
         || (binding?.kind === 'aerocrypt' && profile?.hasStoredAeroCryptKeyfilePath);
       if (!binding?.enabled || !hasUnlockFactor) return null;
-      const profileInitialPath = resolveUsernameTemplate(profile.initialPath, profile.username);
+      // The start folder as the connect opens it, by the rule the scope below
+      // is read with: a hosted Nextcloud root is the root on both sides.
+      const profileInitialPath = profileStartAndScope(profile).start;
       // On SFTP, SCP, FTP and FTPS a relative Remote Path opens under the login folder,
       // as the scope below reads it.
       const configuredLanding = loginRelativeForm(landingPath === undefined
@@ -9272,15 +9261,15 @@ const App: React.FC = () => {
         // Resolve any `{username}` placeholder against the actual username
         // before the path enters the connect flow. See resolveUsernameTemplate
         // doc comment. Then read a hosted Nextcloud WebDAV root saved as the
-        // start folder as the root, unless the profile is crypt-bound
-        // (see stripLegacyStartFolder).
+        // start folder as the root, by the rule the overlay folder is read
+        // with (see startAndScope).
         const qcTemplateResolved = providerStartFolder;
-        const resolvedRemoteDir = stripLegacyStartFolder(
+        const resolvedRemoteDir = startAndScope(
           qcTemplateResolved,
+          null,
           effectiveParams.providerId,
           effectiveParams.username,
-          await savedProfileCryptBound(effectiveParams.savedServerId),
-        );
+        ).start;
         const providerPayload = await buildProviderParams(effectiveParams, resolvedRemoteDir);
         effectiveParams = providerPayload.effectiveParams;
         setConnectionParams(effectiveParams);
@@ -13919,7 +13908,16 @@ const App: React.FC = () => {
           compareExcludes: userExcludes,
           compareBackupDir: backupDir,
           protocol: activeUnifiedRemoteProfile?.protocol,
-          activeProfileInitialPath: activeUnifiedRemoteProfile?.initialPath,
+          // The start folder the CLI opens for this profile (`{username}`
+          // filled, a hosted Nextcloud root read as the root), so the Plan
+          // offers a CLI command only where the CLI reaches the same folder.
+          activeProfileInitialPath: activeUnifiedRemoteProfile
+            ? profileStartAndScope({
+              initialPath: activeUnifiedRemoteProfile.initialPath,
+              username: liveConnectionParams.username || '',
+              providerId: activeUnifiedRemoteProfile.providerId,
+            }).start ?? undefined
+            : undefined,
           activeProfileSaved: activeUnifiedRemoteProfile?.saved,
         },
       });
@@ -22024,15 +22022,15 @@ const App: React.FC = () => {
                     // Resolve {username} placeholder before any path enters
                     // the connect flow. See resolveUsernameTemplate doc.
                     // Then read a hosted Nextcloud WebDAV root saved as the
-                    // start folder as the root, unless the profile is
-                    // crypt-bound (see stripLegacyStartFolder).
+                    // start folder as the root, by the rule the overlay
+                    // folder is read with (see startAndScope).
                     const templateResolved = savedProviderStartFolder;
-                    const resolvedSavedInitialPath = stripLegacyStartFolder(
+                    const resolvedSavedInitialPath = startAndScope(
                         templateResolved,
+                        null,
                         normalizedParams.providerId,
                         normalizedParams.username,
-                        await connectScope.step(() => savedProfileCryptBound(normalizedParams.savedServerId)),
-                    );
+                    ).start;
                     const providerPayload = await connectScope.step(() => buildProviderParams(normalizedParams, resolvedSavedInitialPath, connectScope));
                     const connectedParams = providerPayload.effectiveParams;
                     const providerParams = providerPayload.providerParams;

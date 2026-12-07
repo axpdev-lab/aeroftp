@@ -196,11 +196,12 @@ describe('the start folder of a connect', () => {
 
     it('is resolved by every connect branch before its first state write or request', () => {
         // App.tsx fills `{username}` through resolveUsernameTemplate only where
-        // nothing connects: the storage scan root, the overlay hint, and the
+        // nothing connects: the storage scan root, the overlay hint (the
+        // profile's own start folder comes from profileStartAndScope), and the
         // error text of a missing folder. A connect branch that fills it any
         // other way fails here.
         const readers = [...appSource.matchAll(/resolveUsernameTemplate\(/g)].map(m => appSource.slice(Math.max(0, m.index! - 60), m.index! + 40));
-        const allowed = [/const resolved = resolveUsernameTemplate\(prof\.initialPath/, /const profileInitialPath = resolveUsernameTemplate\(/, /: resolveUsernameTemplate\(landingPath/, /const badPath = resolveUsernameTemplate\(/];
+        const allowed = [/const resolved = resolveUsernameTemplate\(prof\.initialPath/, /: resolveUsernameTemplate\(landingPath/, /const badPath = resolveUsernameTemplate\(/];
         expect(readers).toHaveLength(allowed.length);
         for (const reader of readers) expect(allowed.some(a => a.test(reader)), reader).toBe(true);
 

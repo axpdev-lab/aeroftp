@@ -3074,9 +3074,9 @@ fn derive_aerocrypt_overlay_keys_from_config(
 /// overlay kinds (lib.rs ~15610), plus the OPTIONAL Tier 1 keyfile path
 /// `aerocrypt_overlay_keyfile_path_<id>` resolved fail-closed to its digest at
 /// connect time. Mirrors `mcp::pool::resolve_overlay_secrets`
-/// and the CLI `cli_apply_crypt_overlay`. The whole session is wrapped, so the
-/// binding's own `remoteScope` is the authoritative plaintext anchor
-/// ('' / unset = whole-remote crypt).
+/// and the CLI `cli_apply_crypt_overlay`. The whole session is wrapped; the
+/// plaintext anchor is [`profile_overlay_scope`] (the binding's `remoteScope`,
+/// else the start folder; empty = whole-remote crypt).
 pub async fn wrap_connected_provider_for_profile(
     inner: Box<dyn StorageProvider>,
     profile: &serde_json::Value,
@@ -3248,34 +3248,21 @@ pub(crate) fn aerocloud_overlay_profile(profile: &serde_json::Value) -> serde_js
 
 /// The folder a profile's overlay is bound to: the binding's `remoteScope`,
 /// or the profile's starting folder when it names none, with the `{username}`
-/// template some WebDAV presets keep resolved. The window reads it the same
-/// way (`profileOverlayScope` in `src/utils/cryptScope.ts`); the CLI read a
-/// binding without a folder as the whole remote, which anchored above the
-/// vault the app wrote at the starting folder.
+/// template some WebDAV presets keep resolved and the hosted Nextcloud
+/// WebDAV root read as the root, as the start folder is read
+/// ([`crate::profile_loader::profile_start_and_scope`], one rule for both).
+/// The window reads it the same way (`profileOverlayScope` in
+/// `src/utils/cryptScope.ts`); the CLI read a binding without a folder as the
+/// whole remote, which anchored above the vault the app wrote at the starting
+/// folder.
 pub fn profile_overlay_scope(profile: &serde_json::Value) -> String {
     // The user name as stored, never trimmed, as the window fills it: a
     // trimmed name put the encrypted folder somewhere else than the one the
     // window writes to. A blank or refused name leaves the template as written.
-    let username = profile
-        .get("username")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let field = |value: Option<&str>| {
-        value.filter(|s| !s.is_empty()).map(|s| {
-            crate::connection_manifest::expand_username_in_path(s, username)
-                .unwrap_or_else(|_| s.to_string())
-        })
-    };
     // Both folders are read as written, as the AeroCloud root reads the
     // starting folder (`profile_root`): with no folder of its own the anchor
     // is the root, edge spaces included (#1449).
-    field(
-        profile
-            .pointer("/aeroCryptOverlay/remoteScope")
-            .and_then(|v| v.as_str()),
-    )
-    .or_else(|| field(profile.get("initialPath").and_then(|v| v.as_str())))
-    .unwrap_or_default()
+    crate::profile_loader::profile_start_and_scope(profile).scope
 }
 
 /// AeroCrypt overlay builder for the AeroCloud stack.
@@ -5531,94 +5518,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// A crypt-bound legacy profile (a Jianguoyun `/dav/`, a hosted Nextcloud
-    /// root) opens its saved start folder, so an upload relative to that base
-    /// lands under the overlay scope with an encrypted name. The base that
-    /// read the folder as the root (`/`) put the same upload at `/report.txt`
-    /// in plaintext, outside the scope: the control below.
-    #[tokio::test]
-    async fn a_crypt_bound_legacy_start_folder_keeps_uploads_encrypted_in_scope() {
-        for (provider_id, initial) in [
-            ("jianguoyun", "/dav/"),
-            ("murena", "/remote.php/dav/files/alice/"),
-        ] {
-            let profile = serde_json::json!({
-                "protocol": "webdav",
-                "providerId": provider_id,
-                "username": "alice",
-                "initialPath": initial,
-                "aeroCryptOverlay": { "enabled": true, "kind": "rclone-crypt" },
-            });
-            let base = crate::profile_loader::strip_legacy_start_folder(
-                initial,
-                provider_id,
-                "alice",
-                profile_has_crypt_overlay(&profile),
-            );
-            let scope = profile_overlay_scope(&profile);
-            assert_eq!(base, scope, "{provider_id}: base and scope agree");
-
-            let dir = std::env::temp_dir().join(format!("crypt_legacy_{}", uuid::Uuid::new_v4()));
-            tokio::fs::create_dir_all(&dir).await.unwrap();
-            let local = dir.join("report.txt");
-            tokio::fs::write(&local, b"quarterly figures")
-                .await
-                .unwrap();
-
-            let upload_via = |base: String| {
-                let scope = scope.clone();
-                let local = local.clone();
-                async move {
-                    let mut mem = MemProvider::new();
-                    mem.seed_raw_dir(scope.trim_end_matches('/'));
-                    let mut provider = CryptOverlayProvider::new(
-                        Box::new(mem),
-                        rclone_keys(FilenameEncryption::Standard, true, ""),
-                        &scope,
-                    );
-                    let target = format!("{}/report.txt", base.trim_end_matches('/'));
-                    provider
-                        .upload(local.to_str().unwrap(), &target, None)
-                        .await
-                        .unwrap();
-                    let mem = provider
-                        .inner
-                        .as_any_mut()
-                        .downcast_mut::<MemProvider>()
-                        .unwrap();
-                    let keys: Vec<String> = mem.files.lock().unwrap().keys().cloned().collect();
-                    keys
-                }
-            };
-
-            let stored = upload_via(base.clone()).await;
-            assert_eq!(stored.len(), 1, "{provider_id}: {stored:?}");
-            let under = format!("{}/", scope.trim_end_matches('/'));
-            assert!(
-                stored[0].starts_with(&under),
-                "{provider_id}: {stored:?} outside {under}"
-            );
-            assert!(
-                !stored[0].ends_with("report.txt"),
-                "{provider_id}: plaintext name {stored:?}"
-            );
-
-            // Control: the stripped base sends the upload outside the scope,
-            // where the overlay writes the plaintext name.
-            let stripped = upload_via("/".to_string()).await;
-            assert_eq!(stripped, vec!["/report.txt".to_string()], "{provider_id}");
-
-            let _ = tokio::fs::remove_dir_all(&dir).await;
-        }
-    }
-
     /// The files root a Nextcloud account serves its WebDAV tree under.
     const NC_ROOT: &str = "/remote.php/dav/files/user/";
 
     /// A Nextcloud stand-in: `PROPFIND /` refused, so the provider finds the
     /// files root at connect; folders and files kept by path, so `PUT`,
-    /// `MKCOL` and `PROPFIND` (depth 0 or 1) answer as the server would. Each
-    /// request is logged as `METHOD path`.
+    /// `MKCOL`, `GET` and `PROPFIND` (depth 0 or 1) answer as the server
+    /// would. Each request is logged as `METHOD path`.
     struct NextcloudStandIn {
         origin: String,
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -5635,13 +5541,17 @@ pub(crate) mod tests {
                 tree.insert(format!("{NC_ROOT}{name}"), (*is_dir, 64));
             }
             let tree = std::sync::Arc::new(std::sync::Mutex::new(tree));
+            let bodies = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+                String,
+                Vec<u8>,
+            >::new()));
             let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
             let log = seen.clone();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let app = axum::Router::new().fallback(axum::routing::any(
                 move |req: axum::extract::Request| {
-                    let (log, tree) = (log.clone(), tree.clone());
+                    let (log, tree, bodies) = (log.clone(), tree.clone(), bodies.clone());
                     async move {
                         let method = req.method().as_str().to_string();
                         let path = req.uri().path().to_string();
@@ -5660,12 +5570,12 @@ pub(crate) mod tests {
                         };
                         match method.as_str() {
                             "PROPFIND" if path == "/" => {
-                                (axum::http::StatusCode::METHOD_NOT_ALLOWED, String::new())
+                                (axum::http::StatusCode::METHOD_NOT_ALLOWED, Vec::new())
                             }
                             "PROPFIND" => {
                                 let tree = tree.lock().unwrap();
                                 let Some(own) = tree.get(&key).copied() else {
-                                    return (axum::http::StatusCode::NOT_FOUND, String::new());
+                                    return (axum::http::StatusCode::NOT_FOUND, Vec::new());
                                 };
                                 let mut rows = row(&key, own);
                                 if own.0 && !depth_zero {
@@ -5681,17 +5591,25 @@ pub(crate) mod tests {
                                 }
                                 (
                                     axum::http::StatusCode::MULTI_STATUS,
-                                    format!("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">{rows}</d:multistatus>"),
+                                    format!("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">{rows}</d:multistatus>").into_bytes(),
                                 )
                             }
                             "PUT" | "MKCOL" => {
-                                let size = axum::body::to_bytes(req.into_body(), usize::MAX)
+                                let body = axum::body::to_bytes(req.into_body(), usize::MAX)
                                     .await
-                                    .map_or(0, |body| body.len());
-                                tree.lock().unwrap().insert(key, (method == "MKCOL", size));
-                                (axum::http::StatusCode::CREATED, String::new())
+                                    .map(|body| body.to_vec())
+                                    .unwrap_or_default();
+                                tree.lock()
+                                    .unwrap()
+                                    .insert(key.clone(), (method == "MKCOL", body.len()));
+                                bodies.lock().unwrap().insert(key, body);
+                                (axum::http::StatusCode::CREATED, Vec::new())
                             }
-                            _ => (axum::http::StatusCode::NOT_FOUND, String::new()),
+                            "GET" => match bodies.lock().unwrap().get(&key) {
+                                Some(body) => (axum::http::StatusCode::OK, body.clone()),
+                                None => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                            },
+                            _ => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
                         }
                     }
                 },
@@ -5706,11 +5624,21 @@ pub(crate) mod tests {
 
         /// A connected WebDAV provider for a `nextcloud` profile on `url`.
         async fn provider(&self, url: &str) -> crate::providers::webdav::WebDavProvider {
+            self.provider_at(url, None).await
+        }
+
+        /// A connected WebDAV provider for a `nextcloud` profile on `url`,
+        /// opening `start`.
+        async fn provider_at(
+            &self,
+            url: &str,
+            start: Option<&str>,
+        ) -> crate::providers::webdav::WebDavProvider {
             let config = crate::providers::WebDavConfig {
                 url: url.to_string(),
                 username: "user".to_string(),
                 password: secrecy::SecretString::from("pass".to_string()),
-                initial_path: None,
+                initial_path: start.map(str::to_string),
                 provider_id: Some("nextcloud".to_string()),
                 verify_cert: true,
                 anonymous: false,
@@ -5900,6 +5828,143 @@ pub(crate) mod tests {
             "{:?}",
             server.seen.lock().unwrap()
         );
+    }
+
+    /// The names of a listing, sorted.
+    fn names(entries: Vec<RemoteEntry>) -> Vec<String> {
+        let mut names: Vec<_> = entries.into_iter().map(|entry| entry.name).collect();
+        names.sort();
+        names
+    }
+
+    /// A profile saved with the hosted Nextcloud root both in its URL and as
+    /// its start folder, crypt-bound with no overlay folder of its own, or
+    /// with that root as its overlay folder (the profile form saves the start
+    /// folder there): the start folder and the overlay folder come from one
+    /// rule, so the connect opens the files root, no request carries the root
+    /// twice, an upload lands encoded under the root and lists back decoded,
+    /// and an entry already there that does not decode is noted, never
+    /// refused.
+    #[tokio::test]
+    async fn a_root_in_the_url_and_the_start_folder_opens_one_encrypted_account() {
+        let keys = rclone_keys(FilenameEncryption::Standard, true, "");
+        let encoded = keys.encode_name("report.txt", false).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("report.txt");
+        std::fs::write(&local, b"quarterly figures").unwrap();
+        for binding in [
+            serde_json::json!({ "enabled": true, "kind": "rclone-crypt" }),
+            serde_json::json!({
+                "enabled": true,
+                "kind": "rclone-crypt",
+                "remoteScope": NC_ROOT.trim_end_matches('/'),
+            }),
+        ] {
+            let profile = serde_json::json!({
+                "protocol": "webdav",
+                "providerId": "nextcloud",
+                "username": "user",
+                "initialPath": NC_ROOT,
+                "aeroCryptOverlay": binding,
+            });
+            let folders = crate::profile_loader::profile_start_and_scope(&profile);
+            assert_eq!(folders.start, "/", "{binding}");
+            assert_eq!(profile_overlay_scope(&profile), folders.scope, "{binding}");
+            assert_eq!(folders.scope, "/", "{binding}");
+
+            let server = NextcloudStandIn::start(&[("plain.txt", false)]).await;
+            let url = format!("{}{NC_ROOT}", server.origin);
+            let webdav = server.provider_at(&url, Some(&folders.start)).await;
+            let mut overlay =
+                CryptOverlayProvider::new(Box::new(webdav), keys.clone(), &folders.scope);
+            let note = overlay_undecrypted_note(&mut overlay).await;
+            assert!(
+                note.as_deref()
+                    .is_some_and(|n| n.starts_with("1 of 1 entries")),
+                "{binding}: {note:?}"
+            );
+            server.seen.lock().unwrap().clear();
+            overlay
+                .upload(local.to_str().unwrap(), "/report.txt", None)
+                .await
+                .unwrap();
+            assert_eq!(
+                server.puts(),
+                vec![format!("{NC_ROOT}{encoded}")],
+                "{binding}"
+            );
+            assert_eq!(
+                names(overlay.list("/").await.unwrap()),
+                vec!["report.txt".to_string()],
+                "{binding}"
+            );
+            let doubled = format!("{NC_ROOT}remote.php");
+            assert!(
+                server
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|line| !line.contains(&doubled)),
+                "{binding}: {:?}",
+                server.seen.lock().unwrap()
+            );
+        }
+    }
+
+    /// On a bare origin, the overlay folder of a crypt-bound profile whose
+    /// start folder is the hosted Nextcloud root used to be read in the full
+    /// form; the rule reads it as the root. Both name the files root, so a
+    /// file written under the full form still lists and downloads under the
+    /// root.
+    #[tokio::test]
+    async fn a_file_written_under_the_full_form_root_reads_back_under_the_root() {
+        let keys = rclone_keys(FilenameEncryption::Standard, true, "");
+        let encoded = keys.encode_name("report.txt", false).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("report.txt");
+        std::fs::write(&local, b"quarterly figures").unwrap();
+        let server = NextcloudStandIn::start(&[]).await;
+        {
+            let webdav = server.provider(&server.origin).await;
+            let mut before = CryptOverlayProvider::new(Box::new(webdav), keys.clone(), NC_ROOT);
+            before
+                .upload(
+                    local.to_str().unwrap(),
+                    &format!("{NC_ROOT}report.txt"),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(server.puts(), vec![format!("{NC_ROOT}{encoded}")]);
+
+        let profile = serde_json::json!({
+            "protocol": "webdav",
+            "providerId": "nextcloud",
+            "username": "user",
+            "initialPath": NC_ROOT,
+            "aeroCryptOverlay": { "enabled": true, "kind": "rclone-crypt" },
+        });
+        let folders = crate::profile_loader::profile_start_and_scope(&profile);
+        let webdav = server
+            .provider_at(&server.origin, Some(&folders.start))
+            .await;
+        let mut after = CryptOverlayProvider::new(Box::new(webdav), keys, &folders.scope);
+        assert_eq!(after.bound_scope(), "", "the whole account");
+        for folder in ["/", NC_ROOT] {
+            assert_eq!(
+                names(after.list(folder).await.unwrap()),
+                vec!["report.txt".to_string()],
+                "list {folder}"
+            );
+        }
+        let back = dir.path().join("back.txt");
+        after
+            .download("/report.txt", back.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&back).unwrap(), b"quarterly figures");
     }
 
     /// Entries in an overlay's folder whose names do not decrypt are counted

@@ -12,6 +12,7 @@ import app from '../App.tsx?raw';
 import actions from '../components/AeroSync/useAeroSyncContextActions.ts?raw';
 import { normalizedSyncRoot, runRemoteSync, type RemoteSyncConfig } from './remoteSyncRunner';
 import { wrapIntentInvoke } from './testFixtures/syncIntents';
+import { profileStartAndScope } from './legacyStartFolder';
 
 type Call = [string, Record<string, unknown> | undefined];
 
@@ -67,6 +68,8 @@ function openAeroSync(roots: { local: string; right: string; localLocal: boolean
         // The connection stored with the comparison (P1, E2): not what this
         // test reads, which is the pair the comparison names.
         connectionAtAction: () => null,
+        // The start folder the CLI opens, offered to the Plan's CLI command.
+        profileStartAndScope, liveConnectionParams: { username: 'u' },
     };
     const open = new Function(...Object.keys(context), `${openCode}; return openAeroSync;`)(...Object.values(context));
     open('compare', [], '.versions', true);

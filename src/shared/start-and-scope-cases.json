@@ -1,0 +1,186 @@
+{
+  "_doc": [
+    "One case table for the start folder a saved profile opens and the folder its crypt overlay is bound to, run by the Rust tests (src-tauri/src/profile_loader.rs: start_and_scope, profile_start_and_scope) and the TS tests (src/utils/legacyStartFolder.test.ts: startAndScope, profileStartAndScope), so the two sides cannot drift.",
+    "Both folders come from one rule: the hosted Nextcloud WebDAV root (/remote.php/dav/files/<user>, for the presets in NEXTCLOUD_ROOT_PRESETS) is read as the root, whichever field names it. The scope is remoteScope when the binding names one, else the start folder read the same way, so the start folder and the scope never name one folder in two spellings.",
+    "providerIds: the case runs once for each id. initialPath and remoteScope: absent means not set. user: the user name as stored, never trimmed; blankness is decided on the trimmed value.",
+    "start: the folder the connection opens ('' when unset: each caller keeps its own default, and the TS twin returns an unset start as it came). scope: the overlay folder ('' when the profile names neither). startIsRoot: the start folder is a legacy root read as the root; the TS twin then returns null, so the WebDAV connect finds the files root itself, as for a freshly saved profile.",
+    "template: the case holds the {username} placeholder, so only the profile readers run it (they fill the placeholder first)."
+  ],
+  "cases": [
+    {
+      "case": "hosted Nextcloud root as the start folder, no overlay folder of its own",
+      "providerIds": ["murena", "nextcloud", "felicloud", "felicloud-webdav", "tabdigital", "tabdigital-webdav"],
+      "user": "alice",
+      "initialPath": "/remote.php/dav/files/alice/",
+      "start": "/",
+      "scope": "/",
+      "startIsRoot": true
+    },
+    {
+      "case": "hosted Nextcloud root without the trailing slash",
+      "providerIds": ["murena"],
+      "user": "alice",
+      "initialPath": "/remote.php/dav/files/alice",
+      "start": "/",
+      "scope": "/",
+      "startIsRoot": true
+    },
+    {
+      "case": "hosted Nextcloud root as the start folder, overlay folder of its own",
+      "providerIds": ["murena", "nextcloud"],
+      "user": "alice",
+      "initialPath": "/remote.php/dav/files/alice/",
+      "remoteScope": "/Vault",
+      "start": "/",
+      "scope": "/Vault",
+      "startIsRoot": true
+    },
+    {
+      "case": "overlay folder pinned to the hosted Nextcloud root, as the profile form saves the start folder (#369)",
+      "providerIds": ["murena", "nextcloud"],
+      "user": "alice",
+      "initialPath": "/remote.php/dav/files/alice/",
+      "remoteScope": "/remote.php/dav/files/alice",
+      "start": "/",
+      "scope": "/",
+      "startIsRoot": true
+    },
+    {
+      "case": "overlay folder below the hosted Nextcloud root, in the full form",
+      "providerIds": ["murena"],
+      "user": "alice",
+      "initialPath": "/remote.php/dav/files/alice/",
+      "remoteScope": "/remote.php/dav/files/alice/Vault",
+      "start": "/",
+      "scope": "/remote.php/dav/files/alice/Vault",
+      "startIsRoot": true
+    },
+    {
+      "case": "a folder below the hosted Nextcloud root is kept as written",
+      "providerIds": ["murena", "nextcloud"],
+      "user": "alice",
+      "initialPath": "/remote.php/dav/files/alice/Docs/",
+      "start": "/remote.php/dav/files/alice/Docs/",
+      "scope": "/remote.php/dav/files/alice/Docs/"
+    },
+    {
+      "case": "another user's root is kept as written",
+      "providerIds": ["murena"],
+      "user": "alice",
+      "initialPath": "/remote.php/dav/files/bob/",
+      "start": "/remote.php/dav/files/bob/",
+      "scope": "/remote.php/dav/files/bob/"
+    },
+    {
+      "case": "a provider that is not a hosted Nextcloud preset keeps the root path as written",
+      "providerIds": ["webdav", "custom-webdav", ""],
+      "user": "alice",
+      "initialPath": "/remote.php/dav/files/alice/",
+      "remoteScope": "/remote.php/dav/files/alice",
+      "start": "/remote.php/dav/files/alice/",
+      "scope": "/remote.php/dav/files/alice"
+    },
+    {
+      "case": "a blank user name names no root",
+      "providerIds": ["murena"],
+      "user": "   ",
+      "initialPath": "/remote.php/dav/files/alice",
+      "start": "/remote.php/dav/files/alice",
+      "scope": "/remote.php/dav/files/alice"
+    },
+    {
+      "case": "an empty user name names no root",
+      "providerIds": ["tabdigital"],
+      "user": "",
+      "initialPath": "/remote.php/dav/files/alice",
+      "start": "/remote.php/dav/files/alice",
+      "scope": "/remote.php/dav/files/alice"
+    },
+    {
+      "case": "a padded user name is compared as stored, never trimmed into another account's root",
+      "providerIds": ["murena"],
+      "user": " alice ",
+      "initialPath": "/remote.php/dav/files/alice/",
+      "start": "/remote.php/dav/files/alice/",
+      "scope": "/remote.php/dav/files/alice/"
+    },
+    {
+      "case": "a padded user name names its own root",
+      "providerIds": ["murena"],
+      "user": " alice ",
+      "initialPath": "/remote.php/dav/files/ alice /",
+      "start": "/",
+      "scope": "/",
+      "startIsRoot": true
+    },
+    {
+      "case": "a Jianguoyun /dav folder is a folder of the account",
+      "providerIds": ["jianguoyun"],
+      "user": "a@b.c",
+      "initialPath": "/dav/",
+      "start": "/dav/",
+      "scope": "/dav/"
+    },
+    {
+      "case": "a Jianguoyun /dav folder without the trailing slash",
+      "providerIds": ["jianguoyun"],
+      "user": "a@b.c",
+      "initialPath": "/dav",
+      "remoteScope": "/dav/projects",
+      "start": "/dav",
+      "scope": "/dav/projects"
+    },
+    {
+      "case": "no start folder and no overlay folder: the whole account",
+      "providerIds": ["murena", "webdav"],
+      "user": "alice",
+      "start": "",
+      "scope": ""
+    },
+    {
+      "case": "no start folder, an overlay folder of its own",
+      "providerIds": ["murena"],
+      "user": "alice",
+      "remoteScope": "/Vault",
+      "start": "",
+      "scope": "/Vault"
+    },
+    {
+      "case": "the root as the start folder",
+      "providerIds": ["murena", "webdav"],
+      "user": "alice",
+      "initialPath": "/",
+      "start": "/",
+      "scope": "/"
+    },
+    {
+      "case": "an ordinary start folder is the overlay folder when the binding names none",
+      "providerIds": ["webdav", "murena"],
+      "user": "alice",
+      "initialPath": "/Docs",
+      "start": "/Docs",
+      "scope": "/Docs"
+    },
+    {
+      "case": "the hosted Nextcloud root as a template",
+      "providerIds": ["murena", "nextcloud"],
+      "user": "alice",
+      "initialPath": "/remote.php/dav/files/{username}/",
+      "template": true,
+      "start": "/",
+      "scope": "/",
+      "startIsRoot": true
+    },
+    {
+      "case": "an overlay folder below the templated root",
+      "providerIds": ["nextcloud"],
+      "user": "alice",
+      "initialPath": "/remote.php/dav/files/{username}/",
+      "remoteScope": "/remote.php/dav/files/{username}/Vault",
+      "template": true,
+      "start": "/",
+      "scope": "/remote.php/dav/files/alice/Vault",
+      "startIsRoot": true
+    }
+  ]
+}

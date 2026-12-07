@@ -9001,12 +9001,13 @@ mod tests {
             },
         ));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let start = crate::profile_loader::strip_legacy_start_folder(
+        let start = crate::profile_loader::start_and_scope(
             "/remote.php/dav/files/user/",
+            "",
             "nextcloud",
             "user",
-            false,
-        );
+        )
+        .start;
         assert_eq!(start, "/");
         let mut config = test_config(&base);
         config.initial_path = Some(start);

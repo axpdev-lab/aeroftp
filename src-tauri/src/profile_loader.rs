@@ -234,15 +234,6 @@ pub fn canonicalize_profile_option_key(key: &str) -> String {
     }
 }
 
-/// A start folder that repeats the Nextcloud WebDAV root of a hosted
-/// Nextcloud preset (`/remote.php/dav/files/<user>`) is the root: profiles
-/// saved while the Felicloud, TAB.DIGITAL (and briefly Murena) presets still
-/// carried a `basePath` kept it both in the host URL and in `initialPath`, and
-/// the provider joined them into a doubled URL. The CLI and MCP read a saved
-/// start folder through [`strip_legacy_start_folder`], which applies this
-/// (the GUI through `stripLegacyStartFolder`), so such a profile works
-/// without a re-save. A subfolder below the root, or any other provider, is
-/// kept as written.
 /// Hosted Nextcloud presets whose WebDAV root profiles saved as start folder.
 /// Held equal to `NEXTCLOUD_ROOT_PRESETS` in `src/utils/legacyStartFolder.ts`.
 const NEXTCLOUD_ROOT_PRESETS: &[&str] = &[
@@ -254,43 +245,103 @@ const NEXTCLOUD_ROOT_PRESETS: &[&str] = &[
     "nextcloud",
 ];
 
-pub fn strip_legacy_nextcloud_webdav_root(
-    initial_path: &str,
-    provider_id: &str,
-    username: &str,
-) -> String {
+/// A folder that repeats the Nextcloud WebDAV root of a hosted Nextcloud
+/// preset (`/remote.php/dav/files/<user>`) is the root, `/`: profiles saved
+/// while the Felicloud, TAB.DIGITAL (and briefly Murena) presets still
+/// carried a `basePath` kept it both in the host URL and in `initialPath`,
+/// and the provider joined them into a doubled URL. A subfolder below the
+/// root, or any other provider, is kept as written.
+fn strip_legacy_nextcloud_webdav_root(path: &str, provider_id: &str, username: &str) -> String {
     // Blank is read trimmed; the path is compared with the username as stored.
     if !NEXTCLOUD_ROOT_PRESETS.contains(&provider_id) || username.trim().is_empty() {
-        return initial_path.to_string();
+        return path.to_string();
     }
-    if initial_path.trim_end_matches('/') == format!("/remote.php/dav/files/{username}") {
+    if path.trim_end_matches('/') == format!("/remote.php/dav/files/{username}") {
         return "/".to_string();
     }
-    initial_path.to_string()
+    path.to_string()
 }
 
-/// The start folder a saved profile opens: its `initialPath` (with the
-/// `{username}` template already resolved by the caller), the hosted Nextcloud
-/// WebDAV root read as the root ([`strip_legacy_nextcloud_webdav_root`]).
-/// `crypt_bound` is true for a profile with an enabled crypt overlay
-/// (`crypt_overlay_provider::profile_has_crypt_overlay`): such a profile keeps
-/// its start folder as written, because the overlay's scope is read from the
-/// same `initialPath` unchanged (`profile_overlay_scope`), and a base rewritten
-/// below that scope sends paths outside it, which the overlay writes as
-/// plaintext. The GUI mirror is `stripLegacyStartFolder` in
-/// `src/utils/legacyStartFolder.ts`. Any other start folder is kept as
+/// Where a saved profile opens and where its crypt overlay is bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartAndScope {
+    /// The folder the connection opens: empty when the profile names none,
+    /// where each caller keeps its own default (`/`, the provider's start).
+    pub start: String,
+    /// The folder the crypt overlay is bound to: empty when the profile names
+    /// neither an overlay folder nor a start folder (the whole account).
+    pub scope: String,
+}
+
+/// The start folder of a profile and the folder its crypt overlay is bound
+/// to, from one rule, so the two never name one folder in two spellings.
+/// `initial_path` and `remote_scope` come with `{username}` already filled;
+/// empty means not set. The hosted Nextcloud WebDAV root is read as the root
+/// whichever field names it ([`strip_legacy_nextcloud_webdav_root`]): the
+/// profile form pins the overlay folder to the start folder when it saves
+/// (#369), so the same root also arrives as `remoteScope`. The scope is
+/// `remote_scope` when the binding names one, else the start folder.
+///
+/// Every reader goes through here: the CLI connect, `pwd` and agent connect,
+/// the MCP pool, the AeroCloud root (`profile_root`) and the overlay anchor
+/// (`profile_overlay_scope`). The GUI twin is `startAndScope` in
+/// `src/utils/legacyStartFolder.ts`; both run the case table
+/// `src/shared/start-and-scope-cases.json`. Any other folder is kept as
 /// written: a Jianguoyun `/dav` is a folder of the account, not the server
 /// root, whatever preset saved it.
-pub fn strip_legacy_start_folder(
+pub fn start_and_scope(
     initial_path: &str,
+    remote_scope: &str,
     provider_id: &str,
     username: &str,
-    crypt_bound: bool,
-) -> String {
-    if crypt_bound {
-        return initial_path.to_string();
+) -> StartAndScope {
+    let read = |path: &str| strip_legacy_nextcloud_webdav_root(path, provider_id, username);
+    let start = read(initial_path);
+    let scope = if remote_scope.is_empty() {
+        start.clone()
+    } else {
+        read(remote_scope)
+    };
+    StartAndScope { start, scope }
+}
+
+/// [`start_and_scope`] of a saved profile: its `initialPath` and its
+/// binding's `remoteScope`, each with the `{username}` template filled with
+/// the user name as stored, never trimmed. A user name that cannot fill the
+/// template leaves it as written, so the placeholder still shows where the
+/// folder is used (the connect refuses it, `cli_username_template`).
+pub fn profile_start_and_scope(profile: &serde_json::Value) -> StartAndScope {
+    let text = |pointer: &str| {
+        profile
+            .pointer(pointer)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    };
+    let username = text("/username");
+    let filled = |value: &str| {
+        crate::connection_manifest::expand_username_in_path(value, username)
+            .unwrap_or_else(|_| value.to_string())
+    };
+    start_and_scope(
+        &filled(text("/initialPath")),
+        &filled(text("/aeroCryptOverlay/remoteScope")),
+        text("/providerId"),
+        username,
+    )
+}
+
+/// The start folder a saved profile connects to, from
+/// [`profile_start_and_scope`]: `/` when the profile names none, an empty
+/// one kept as it is. The MCP pool and the CLI agent connect read it here.
+pub fn profile_start_folder(profile: &serde_json::Value) -> String {
+    if profile
+        .get("initialPath")
+        .and_then(|v| v.as_str())
+        .is_none()
+    {
+        return "/".to_string();
     }
-    strip_legacy_nextcloud_webdav_root(initial_path, provider_id, username)
+    profile_start_and_scope(profile).start
 }
 
 /// Insert a single profile option into the `extra` map after normalizing the
@@ -1052,50 +1103,70 @@ mod tests {
         );
     }
 
-    /// A Jianguoyun start folder is a folder of the account: `/dav` under a
-    /// server URL that ends with `/dav` is the account's top-level `dav`
-    /// folder, which the old preset's profiles opened, and which a profile
-    /// saved from the fixed preset can name on purpose.
+    /// The start folder and the overlay folder of every case of the shared
+    /// table, which the GUI twin (`startAndScope`, `profileStartAndScope`)
+    /// runs too: one rule for both folders, on both sides.
     #[test]
-    fn a_jianguoyun_dav_folder_is_kept_as_written() {
-        for initial in ["/dav", "/dav/", "/dav/projects", "/projects/"] {
-            for crypt_bound in [false, true] {
+    fn the_start_and_the_scope_follow_the_shared_table() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../src/shared/start-and-scope-cases.json"))
+                .unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(cases.len() >= 20, "{}", cases.len());
+        let mut runs = 0;
+        for case in cases {
+            let name = case["case"].as_str().unwrap();
+            let user = case["user"].as_str().unwrap();
+            let initial = case.get("initialPath").and_then(|v| v.as_str());
+            let scope = case.get("remoteScope").and_then(|v| v.as_str());
+            let expected = StartAndScope {
+                start: case["start"].as_str().unwrap().to_string(),
+                scope: case["scope"].as_str().unwrap().to_string(),
+            };
+            for id in case["providerIds"].as_array().unwrap() {
+                let id = id.as_str().unwrap();
+                if case.get("template").is_none() {
+                    assert_eq!(
+                        start_and_scope(initial.unwrap_or(""), scope.unwrap_or(""), id, user),
+                        expected,
+                        "{name} ({id})"
+                    );
+                }
+                let mut profile = json!({ "providerId": id, "username": user });
+                if let Some(initial) = initial {
+                    profile["initialPath"] = json!(initial);
+                }
+                if let Some(scope) = scope {
+                    profile["aeroCryptOverlay"] = json!({ "enabled": true, "remoteScope": scope });
+                }
                 assert_eq!(
-                    strip_legacy_start_folder(initial, "jianguoyun", "a@b.c", crypt_bound),
-                    initial,
-                    "{initial} (crypt bound: {crypt_bound})"
+                    profile_start_and_scope(&profile),
+                    expected,
+                    "{name} ({id}, profile)"
                 );
+                runs += 1;
             }
         }
+        assert!(runs >= 30, "{runs}");
     }
 
+    /// A user name that cannot fill the template leaves both folders as
+    /// written: no legacy root is read out of a placeholder.
     #[test]
-    fn the_start_folder_strip_reads_a_nextcloud_root_for_a_plain_profile() {
-        assert_eq!(
-            strip_legacy_start_folder("/remote.php/dav/files/alice/", "murena", "alice", false),
-            "/"
-        );
-        assert_eq!(
-            strip_legacy_start_folder(
-                "/remote.php/dav/files/alice/Docs/",
-                "murena",
-                "alice",
-                false
-            ),
-            "/remote.php/dav/files/alice/Docs/"
-        );
-    }
-
-    /// A crypt-bound profile keeps its start folder: the overlay scope is the
-    /// same `initialPath` unchanged, so a stripped base would put every path
-    /// outside the scope.
-    #[test]
-    fn a_crypt_bound_profile_keeps_its_nextcloud_root() {
-        for id in ["murena", "nextcloud", "felicloud", "tabdigital"] {
+    fn an_unfilled_template_is_no_legacy_root() {
+        for user in ["", "   ", "a/b", ".."] {
+            let profile = json!({
+                "providerId": "murena",
+                "username": user,
+                "initialPath": "/remote.php/dav/files/{username}/",
+            });
             assert_eq!(
-                strip_legacy_start_folder("/remote.php/dav/files/alice/", id, "alice", true),
-                "/remote.php/dav/files/alice/",
-                "{id}"
+                profile_start_and_scope(&profile),
+                StartAndScope {
+                    start: "/remote.php/dav/files/{username}/".to_string(),
+                    scope: "/remote.php/dav/files/{username}/".to_string(),
+                },
+                "{user:?}"
             );
         }
     }

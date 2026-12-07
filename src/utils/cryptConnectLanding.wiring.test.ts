@@ -15,6 +15,7 @@ import { connectLandsOutsideOverlay, isLoginRelativeScope, isWithinCryptScope, p
 import { loginRelativeForm } from './overlayScope';
 import { refusalFor } from './overlayRefusal';
 import { assertOverlayActivationCurrent } from './profileOverlayUnlock';
+import { profileStartAndScope } from './legacyStartFolder';
 
 /** The production takeover helper, run with the same refs and setters as the slice that calls it. */
 const RELEASE = app.slice(app.indexOf('  const releaseRemoteNavigation = useLatestCallback('), app.indexOf('  /** Puts the active session tab aside'));
@@ -267,6 +268,7 @@ describe('crypt overlay deferred connect unlock', () => {
             isLoginRelativeScope,
             placeUnderLoginFolder,
             profileOverlayScope,
+            profileStartAndScope,
             invoke: async (command: string) => {
                 if (command !== 'provider_login_folder') throw new Error(`unexpected ${command}`);
                 if (!loginFolder) throw new Error('not reported');

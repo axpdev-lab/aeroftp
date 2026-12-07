@@ -1,58 +1,117 @@
 import { describe, expect, it } from 'vitest';
-import { profileScanRoot, stripLegacyStartFolder } from './legacyStartFolder';
+import appSource from '../App.tsx?raw';
+import cases from '../shared/start-and-scope-cases.json';
+import type { ServerProfile } from '../types';
+import { profileScanRoot, profileStartAndScope, startAndScope } from './legacyStartFolder';
+import { profileOverlayScope } from './cryptScope';
+import { aeroCloudBase, profileRoot } from '../components/CloudSetupWizard';
 
-describe('stripLegacyStartFolder', () => {
-    it('keeps a Jianguoyun /dav folder as written, under any server URL', () => {
-        // The account's own top-level `dav` folder: the old preset's profiles
-        // opened it, and a profile saved from the fixed preset can name it.
-        for (const initial of ['/dav', '/dav/', '/dav/projects', '/projects/']) {
-            expect(stripLegacyStartFolder(initial, 'jianguoyun', 'a@b.c', false)).toBe(initial);
-            expect(stripLegacyStartFolder(initial, 'jianguoyun', 'a@b.c', true)).toBe(initial);
+type Case = {
+    case: string;
+    providerIds: string[];
+    user: string;
+    initialPath?: string;
+    remoteScope?: string;
+    template?: boolean;
+    start: string;
+    scope: string;
+    startIsRoot?: boolean;
+};
+
+const profileOf = (c: Case, providerId: string): ServerProfile => ({
+    id: 'p', name: 'p', host: 'https://cloud.example.test', port: 443, protocol: 'webdav',
+    providerId, username: c.user,
+    ...(c.initialPath !== undefined ? { initialPath: c.initialPath } : {}),
+    ...(c.remoteScope !== undefined
+        ? { aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: c.remoteScope } }
+        : {}),
+} as ServerProfile);
+
+describe('startAndScope (src/shared/start-and-scope-cases.json, run by the Rust twin too)', () => {
+    const table = cases.cases as Case[];
+
+    it('reads the start folder and the overlay folder of every case by one rule', () => {
+        expect(table.length).toBeGreaterThanOrEqual(20);
+        let runs = 0;
+        for (const c of table) {
+            for (const id of c.providerIds) {
+                const label = `${c.case} (${id})`;
+                const results = [profileStartAndScope(profileOf(c, id))];
+                if (!c.template) results.push(startAndScope(c.initialPath, c.remoteScope, id, c.user));
+                for (const r of results) {
+                    // A legacy root comes back as null so the WebDAV
+                    // auto-detect drives; an unset start as it came.
+                    if (c.startIsRoot) expect(r.start, label).toBeNull();
+                    else expect(r.start ?? '', label).toBe(c.start);
+                    expect(r.scope, label).toBe(c.scope);
+                }
+                runs += 1;
+            }
         }
+        expect(runs).toBeGreaterThanOrEqual(30);
     });
 
-    it('reads a hosted Nextcloud WebDAV root as the root', () => {
-        for (const id of ['tabdigital', 'tabdigital-webdav', 'felicloud', 'felicloud-webdav', 'murena', 'nextcloud']) {
-            expect(stripLegacyStartFolder('/remote.php/dav/files/alice/', id, 'alice', false), id).toBeNull();
+    it('gives the overlay anchor and the AeroCloud folders the same reading', () => {
+        for (const c of cases.cases as Case[]) {
+            for (const id of c.providerIds) {
+                const label = `${c.case} (${id})`;
+                const profile = profileOf(c, id);
+                expect(profileOverlayScope(profile), label).toBe(c.scope);
+                // AeroCloud works under the start folder, '' for the root.
+                expect(profileRoot(profile), label).toBe(c.start.replace(/\/+$/, '').trim() === '' ? '' : c.start.replace(/\/+$/, ''));
+                // With no folder of its own the overlay sits at the start
+                // folder, so the AeroCloud base is that folder.
+                if (c.remoteScope === undefined) expect(aeroCloudBase(profile), label).toBe(profileRoot(profile));
+            }
         }
-        expect(stripLegacyStartFolder('/remote.php/dav/files/alice/Docs/', 'murena', 'alice', false))
-            .toBe('/remote.php/dav/files/alice/Docs/');
-        expect(stripLegacyStartFolder('/remote.php/dav/files/alice', 'webdav', 'alice', false))
-            .toBe('/remote.php/dav/files/alice');
-        expect(stripLegacyStartFolder('/remote.php/dav/files/alice', 'murena', '', false))
-            .toBe('/remote.php/dav/files/alice');
-        expect(stripLegacyStartFolder('/remote.php/dav/files/alice', 'murena', '   ', false))
-            .toBe('/remote.php/dav/files/alice');
-        // A padded username is not trimmed into another account's root.
-        expect(stripLegacyStartFolder('/remote.php/dav/files/alice/', 'murena', ' alice ', false))
-            .toBe('/remote.php/dav/files/alice/');
-        expect(stripLegacyStartFolder('/remote.php/dav/files/ alice /', 'murena', ' alice ', false)).toBeNull();
-    });
-
-    it('keeps the start folder of a crypt-bound profile, the folder its overlay scope is read from', () => {
-        for (const id of ['murena', 'nextcloud', 'felicloud', 'tabdigital']) {
-            expect(stripLegacyStartFolder('/remote.php/dav/files/alice/', id, 'alice', true), id)
-                .toBe('/remote.php/dav/files/alice/');
-        }
-    });
-
-    it('passes an empty start folder through', () => {
-        expect(stripLegacyStartFolder(undefined, 'murena', 'a', false)).toBeNull();
-        expect(stripLegacyStartFolder('', 'murena', 'a', false)).toBe('');
     });
 });
 
 describe('profileScanRoot', () => {
-    it('scans the root when the start folder is a stripped Nextcloud root, not the legacy path again', () => {
-        expect(profileScanRoot('/remote.php/dav/files/alice/', 'murena', 'alice', false)).toBe('/');
+    it('scans the root when the start folder is a legacy Nextcloud root, not the legacy path again', () => {
+        expect(profileScanRoot('/remote.php/dav/files/alice/', 'murena', 'alice')).toBe('/');
     });
 
     it('scans the start folder the connection opens otherwise', () => {
-        expect(profileScanRoot('/remote.php/dav/files/alice/Docs/', 'murena', 'alice', false))
+        expect(profileScanRoot('/remote.php/dav/files/alice/Docs/', 'murena', 'alice'))
             .toBe('/remote.php/dav/files/alice/Docs/');
-        expect(profileScanRoot('/dav/', 'jianguoyun', 'a@b.c', false)).toBe('/dav/');
-        expect(profileScanRoot('/remote.php/dav/files/alice/', 'murena', 'alice', true))
-            .toBe('/remote.php/dav/files/alice/');
-        expect(profileScanRoot('', 'murena', 'alice', false)).toBe('/');
+        expect(profileScanRoot('/dav/', 'jianguoyun', 'a@b.c')).toBe('/dav/');
+        expect(profileScanRoot('', 'murena', 'alice')).toBe('/');
+    });
+});
+
+describe('the GUI connects', () => {
+    // Both connects that open a profile's start folder read it through
+    // startAndScope, the rule the overlay folder is read with
+    // (profileOverlayScope). A connect that passed the start folder as
+    // written put a hosted Nextcloud root in one spelling and the overlay
+    // folder in another.
+    const CONNECTS = [
+        { template: 'qcTemplateResolved', input: 'providerStartFolder', start: 'resolvedRemoteDir', params: 'effectiveParams' },
+        { template: 'templateResolved', input: 'savedProviderStartFolder', start: 'resolvedSavedInitialPath', params: 'normalizedParams' },
+    ];
+
+    it.each(CONNECTS)('reads the start folder through startAndScope ($start)', ({ template, input, start, params }) => {
+        const at = appSource.indexOf(`const ${template} = ${input};`);
+        expect(at, template).toBeGreaterThan(0);
+        const call = appSource.indexOf('buildProviderParams(', at);
+        const block = appSource.slice(at, call + 120);
+        expect(block).toMatch(new RegExp(
+            `const ${start} = startAndScope\\(\\s*${template},\\s*null,\\s*${params}\\.providerId,\\s*${params}\\.username,\\s*\\)\\.start;`,
+        ));
+        expect(block).toContain(`buildProviderParams(${params}, ${start}`);
+    });
+
+    it('opens every other connect on a folder a session already had', () => {
+        // The other callers reconnect to the folder a live or restored tab
+        // stood in, which was opened through startAndScope.
+        const args = [...appSource.matchAll(/buildProviderParams\(\s*(\w+),\s*([^,)]+)/g)].map(m => m[2].trim());
+        expect(args.sort()).toEqual([
+            'currentRemotePath || null',
+            'resolvedRemoteDir',
+            'resolvedSavedInitialPath',
+            'targetSession.remotePath || null',
+        ]);
+        expect([...appSource.matchAll(/(?<!\w)startAndScope\(/g)]).toHaveLength(2);
     });
 });

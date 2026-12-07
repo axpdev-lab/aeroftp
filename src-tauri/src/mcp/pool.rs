@@ -146,13 +146,12 @@ impl ConnectionPool {
         // entire MCP/agent remote backend (upload/download/transfer/transfer_tree/
         // mkdir/rename/touch + read/search/hashsum/dedupe/sync_doctor/reconcile,
         // all routed through `McpRemoteBackend::with_provider` -> this pool)
-        // presents plaintext paths and encrypts content. The whole session is
-        // wrapped, so the binding's own `remoteScope` is the anchor: pass an
-        // empty `remote_dir` ('' = whole-remote). Reuses the same
-        // `OverlayUnlockParams` that MCP Compare builds via
+        // presents plaintext paths and encrypts content. The anchor is the
+        // profile's own (`profile_overlay_scope`), as on every surface.
+        // Reuses the same `OverlayUnlockParams` that MCP Compare builds via
         // `resolve_overlay_secrets`. Fail-closed: a bound profile with no usable
         // secret returns Err and the raw provider is never pooled.
-        let (connected, crypt_notice) = match resolve_overlay_secrets(&profile_id, "") {
+        let (connected, crypt_notice) = match resolve_overlay_secrets(&profile_id) {
             Ok(Some((params, password, salt, keyfile_digest))) => {
                 // Tier 1 keyfile second factor: the digest comes resolved
                 // (fail-closed) from resolve_overlay_secrets, so a keyfile
@@ -482,10 +481,13 @@ pub type OverlaySecrets = (
 /// AeroCrypt vault with a keyfile may legally have an EMPTY password
 /// (keyfile-only vault), so a missing password with a resolved keyfile digest
 /// unlocks with `""` instead of erroring.
-pub fn resolve_overlay_secrets(
-    server_query: &str,
-    remote_dir: &str,
-) -> Result<Option<OverlaySecrets>, String> {
+///
+/// The anchor is the profile's own (`profile_overlay_scope`): its
+/// `remoteScope`, else its start folder, read by the rule the connect reads
+/// the start folder with. The pool's connect and `check_tree` both use it, as
+/// the GUI and the CLI do; a binding without a folder was read as the whole
+/// remote here, which encrypted the start folder's own name.
+pub fn resolve_overlay_secrets(server_query: &str) -> Result<Option<OverlaySecrets>, String> {
     let store = CredentialStore::from_cache()
         .ok_or_else(|| "Vault not open. Cannot resolve crypt overlay.".to_string())?;
     let profiles = crate::user_partitions::mcp_list_active_server_profiles(&store)?;
@@ -506,12 +508,7 @@ pub fn resolve_overlay_secrets(
         .unwrap_or(serde_json::Value::Null);
     let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let kind = crate::crypt_overlay_provider::overlay_kind(&overlay).to_string();
-    let remote_scope = overlay
-        .get("remoteScope")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| remote_dir.to_string());
+    let remote_scope = crate::crypt_overlay_provider::profile_overlay_scope(profile);
     let filename_encryption = overlay
         .get("filenameEncryption")
         .and_then(|v| v.as_str())
@@ -619,17 +616,11 @@ fn resolve_profile_target(server_query: &str) -> Result<(String, Option<String>)
     Ok((id, profile_identity(matched)))
 }
 
-/// The start folder a saved profile opens: its `initialPath`, read as the
-/// GUI and the CLI read it (`strip_legacy_start_folder`), as written for a
-/// crypt-bound profile.
+/// The start folder a saved profile opens, read as the GUI and the CLI read
+/// it, by the rule its overlay anchor is read with
+/// (`profile_loader::profile_start_folder`).
 fn profile_initial_path(profile: &serde_json::Value) -> String {
-    let field = |key: &str| profile.get(key).and_then(|v| v.as_str());
-    crate::profile_loader::strip_legacy_start_folder(
-        field("initialPath").unwrap_or("/"),
-        field("providerId").unwrap_or(""),
-        field("username").unwrap_or(""),
-        crate::crypt_overlay_provider::profile_has_crypt_overlay(profile),
-    )
+    crate::profile_loader::profile_start_folder(profile)
 }
 
 /// Map a saved profile's protocol string to its provider type. Extracted from
@@ -1359,15 +1350,24 @@ mod tests {
             profile_initial_path(&jianguoyun("/dav/projects")),
             "/dav/projects"
         );
-        // A crypt-bound profile keeps its start folder, the folder its
-        // overlay scope is read from.
+        // A crypt-bound profile opens where a plain one does: its overlay
+        // folder is read by the same rule, so both are the root.
         let bound = serde_json::json!({
             "providerId": "murena",
             "username": "alice",
-            "initialPath": "/remote.php/dav/files/alice/",
+            "initialPath": "/remote.php/dav/files/{username}/",
             "aeroCryptOverlay": { "enabled": true, "kind": "rclone-crypt" },
         });
-        assert_eq!(profile_initial_path(&bound), "/remote.php/dav/files/alice/");
+        assert_eq!(profile_initial_path(&bound), "/");
+        assert_eq!(
+            crate::crypt_overlay_provider::profile_overlay_scope(&bound),
+            "/"
+        );
+        // A start folder set but empty stays empty, as the connect reads it.
+        assert_eq!(
+            profile_initial_path(&serde_json::json!({ "initialPath": "" })),
+            ""
+        );
     }
 
     #[test]

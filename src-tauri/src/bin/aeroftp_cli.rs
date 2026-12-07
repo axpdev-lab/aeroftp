@@ -84,9 +84,9 @@ use ftp_client_gui_lib::local_bridge::{
     bridge_kind_for_provider_id, probe_bridge_blocking, BridgeUiState,
 };
 use ftp_client_gui_lib::profile_loader::{
-    apply_profile_options, apply_s3_profile_defaults, strip_legacy_start_folder,
-    S3_ENDPOINT_SOURCE_META_KEY, S3_PATH_STYLE_SOURCE_META_KEY, S3_PROVIDER_ID_META_KEY,
-    S3_REGION_SOURCE_META_KEY,
+    apply_profile_options, apply_s3_profile_defaults, profile_start_and_scope,
+    profile_start_folder, start_and_scope, S3_ENDPOINT_SOURCE_META_KEY,
+    S3_PATH_STYLE_SOURCE_META_KEY, S3_PROVIDER_ID_META_KEY, S3_REGION_SOURCE_META_KEY,
 };
 use ftp_client_gui_lib::providers::{
     FileVersion, ProviderConfig, ProviderError, ProviderFactory, ProviderType, RemoteEntry,
@@ -19215,17 +19215,15 @@ fn compare_profiles(
 /// sections (Requested 79), so a relative path lands in the first and `ls /`
 /// in the second.
 fn pwd_root(profile: &serde_json::Value) -> (String, String, Option<&'static str>) {
-    let field = |key: &str| profile.get(key).and_then(|v| v.as_str()).unwrap_or("");
-    // The start folder the connection opens (`strip_legacy_start_folder`).
-    let base = strip_legacy_start_folder(
-        Some(field("initialPath"))
-            .filter(|s| !s.is_empty())
-            .unwrap_or("/"),
-        field("providerId"),
-        field("username"),
-        ftp_client_gui_lib::crypt_overlay_provider::profile_has_crypt_overlay(profile),
-    );
-    let base = base.as_str();
+    // The start folder the connection opens, `{username}` filled as the
+    // connect fills it, by the rule the overlay anchor is read with
+    // (`profile_start_and_scope`).
+    let start = profile_start_and_scope(profile).start;
+    let base = if start.is_empty() {
+        "/"
+    } else {
+        start.as_str()
+    };
     // The same resolver the transfer commands use, so this cannot drift from
     // what a real path would do: asked for the root, it returns the base.
     //
@@ -19329,46 +19327,95 @@ mod pwd_root_tests {
         }
     }
 
-    /// A crypt-bound profile's base is its overlay scope: the start folder is
-    /// not stripped, so a relative path stays inside the encrypted folder.
-    /// Stripped, the base was `/` while the scope stayed `/dav/` (or the
-    /// Nextcloud root), and an upload went outside the scope as plaintext.
+    /// One profile, one start folder: the connect, `pwd`, the agent connect
+    /// (`profile_start_folder`, which MCP uses too) and the shared rule give
+    /// the same base, crypt-bound or not, and a relative path lands inside the
+    /// folder the overlay is bound to. A crypt binding does not change where
+    /// the profile opens.
     #[test]
-    fn a_crypt_bound_profile_base_is_its_overlay_scope() {
-        for (provider, initial) in [
-            ("jianguoyun", "/dav/"),
-            ("murena", "/remote.php/dav/files/alice/"),
-            ("nextcloud", "/remote.php/dav/files/alice/"),
+    fn every_cli_connect_opens_the_start_folder_of_the_shared_rule() {
+        let overlay = |scope: Option<&str>| match scope {
+            Some(scope) => json!({ "enabled": true, "kind": "rclone-crypt", "remoteScope": scope }),
+            None => json!({ "enabled": true, "kind": "rclone-crypt" }),
+        };
+        for (provider, initial, scope, base, anchor) in [
+            ("murena", "/remote.php/dav/files/alice/", None, "/", "/"),
+            (
+                "nextcloud",
+                "/remote.php/dav/files/{username}/",
+                None,
+                "/",
+                "/",
+            ),
+            (
+                "murena",
+                "/remote.php/dav/files/alice/",
+                Some("/Vault"),
+                "/",
+                "/Vault",
+            ),
+            (
+                "nextcloud",
+                "/remote.php/dav/files/alice/",
+                Some("/remote.php/dav/files/alice"),
+                "/",
+                "/",
+            ),
+            (
+                "murena",
+                "/remote.php/dav/files/alice/Docs",
+                None,
+                "/remote.php/dav/files/alice/Docs",
+                "/remote.php/dav/files/alice/Docs",
+            ),
+            ("jianguoyun", "/dav/", None, "/dav/", "/dav/"),
         ] {
-            let profile = json!({
-                "protocol": "webdav",
-                "providerId": provider,
-                "username": "alice",
-                "host": "https://dav.example.test/dav",
-                "initialPath": initial,
-                "aeroCryptOverlay": { "enabled": true, "kind": "rclone-crypt" },
-            });
-            let base = pwd_root(&profile).0;
-            assert_eq!(base, initial, "{provider}");
-            assert_eq!(
-                base,
-                ftp_client_gui_lib::crypt_overlay_provider::profile_overlay_scope(&profile),
-                "{provider}"
-            );
-            let target = super::resolve_cli_remote_path_in(&base, "report.txt", false, None);
-            assert!(
-                target.starts_with(initial.trim_end_matches('/')),
-                "{provider}: {target} leaves the scope {initial}"
-            );
+            for bound in [true, false] {
+                let mut profile = json!({
+                    "protocol": "webdav",
+                    "providerId": provider,
+                    "username": "alice",
+                    "host": "https://cloud.example.test/remote.php/dav/files/alice/",
+                    "initialPath": initial,
+                });
+                if bound {
+                    profile["aeroCryptOverlay"] = overlay(scope);
+                }
+                let case = format!("{provider} {initial} {scope:?} bound={bound}");
+                let pwd = pwd_root(&profile).0;
+                assert_eq!(pwd, base, "{case}: pwd");
+                assert_eq!(
+                    super::profile_connect_start(&profile).unwrap(),
+                    base,
+                    "{case}: connect"
+                );
+                assert_eq!(super::profile_start_folder(&profile), base, "{case}: agent");
+                if !bound {
+                    continue;
+                }
+                let bound_to =
+                    ftp_client_gui_lib::crypt_overlay_provider::profile_overlay_scope(&profile);
+                assert_eq!(bound_to, anchor, "{case}: anchor");
+                // With no folder of its own the overlay sits at the start
+                // folder, so a relative path lands inside it.
+                if scope.is_none() {
+                    let target = super::resolve_cli_remote_path_in(&pwd, "report.txt", false, None);
+                    let under = bound_to.trim_end_matches('/');
+                    assert!(
+                        under.is_empty() || target.starts_with(&format!("{under}/")),
+                        "{case}: {target} outside {bound_to}"
+                    );
+                }
+            }
         }
-        // The same Nextcloud root without a crypt binding opens the root.
-        let plain = json!({
-            "protocol": "webdav",
+        // A user name that cannot fill the template is refused by the
+        // connect, never read as a legacy root.
+        let unfilled = json!({
             "providerId": "murena",
-            "username": "alice",
-            "initialPath": "/remote.php/dav/files/alice/",
+            "username": "",
+            "initialPath": "/remote.php/dav/files/{username}/",
         });
-        assert_eq!(pwd_root(&plain).0, "/");
+        assert!(super::profile_connect_start(&unfilled).is_err());
     }
 
     /// The root rule belongs to each connection: a Proton Drive base and an
@@ -30842,10 +30889,9 @@ async fn create_and_connect_for_agent(
         .get("username")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let initial_path = matched
-        .get("initialPath")
-        .and_then(|v| v.as_str())
-        .unwrap_or("/");
+    // The start folder the profile connect opens, by the rule its overlay
+    // anchor is read with; `/` when it names none.
+    let initial_path = profile_start_folder(matched);
 
     // Resolve password from the active user's partition (profiles were listed
     // for the active user above), falling back to the legacy vault (MUV-3).
@@ -32183,6 +32229,29 @@ fn cli_username_template(
     filled.map_err(|reason| (5, reason))
 }
 
+/// The start folder the profile connect opens: `initialPath` (`/` when the
+/// profile names none) with `{username}` resolved, so the rest of the CLI
+/// (banner, scratch-dir creation, path resolution) sees a concrete path
+/// rather than the literal placeholder (same semantics as
+/// `WebDavConfig::from_provider_config` for the URL); a user name that cannot
+/// fill it is refused. A hosted Nextcloud WebDAV root saved as the start
+/// folder opens the root, as in the GUI (`startAndScope`), so profiles that
+/// predate the fix work without a re-save; the overlay anchor is read by the
+/// same rule (`profile_overlay_scope`), so the start folder and the anchor
+/// agree.
+fn profile_connect_start(profile: &serde_json::Value) -> Result<String, (i32, String)> {
+    let text = |key: &str| profile.get(key).and_then(|v| v.as_str());
+    let username = text("username").unwrap_or("");
+    let initial_path = cli_username_template(text("initialPath").unwrap_or("/"), username, false)?;
+    Ok(start_and_scope(
+        &initial_path,
+        "",
+        text("providerId").unwrap_or(""),
+        username,
+    )
+    .start)
+}
+
 /// Build a `ProviderConfig` from an ALREADY resolved saved-profile value.
 ///
 /// Split out of `profile_to_provider_config` so callers that do not have a
@@ -32237,36 +32306,13 @@ fn profile_value_to_provider_config(
         .get("protocol")
         .and_then(|v| v.as_str())
         .unwrap_or("ftp");
-    let initial_path = profile
-        .get("initialPath")
-        .and_then(|v| v.as_str())
-        .unwrap_or("/")
-        .to_string();
-    // Resolve {username} template in initial_path so the rest of the CLI
-    // (banner, scratch-dir creation, path resolution) sees a concrete path
-    // rather than the literal placeholder. Same semantics as
-    // `WebDavConfig::from_provider_config` does for the URL.
-    let initial_path = match cli_username_template(&initial_path, &username, false) {
+    let initial_path = match profile_connect_start(profile) {
         Ok(p) => p,
         Err((code, msg)) => {
             print_error(format, &msg, code);
             return Err(code);
         }
     };
-    // A hosted Nextcloud WebDAV root saved as the start folder opens the root,
-    // as in the GUI (`stripLegacyStartFolder`), so profiles that predate the
-    // fix work without a re-save. A crypt-bound profile keeps its start folder:
-    // its overlay scope is the same `initialPath`, and a stripped base would
-    // send every path outside it, as plaintext.
-    let initial_path = strip_legacy_start_folder(
-        &initial_path,
-        profile
-            .get("providerId")
-            .and_then(|v| v.as_str())
-            .unwrap_or(""),
-        &username,
-        ftp_client_gui_lib::crypt_overlay_provider::profile_has_crypt_overlay(profile),
-    );
 
     // Load credentials from the scoped user's partition, falling back to the
     // legacy vault (MUV-3). Password is stored as a raw string (not JSON) in
@@ -73370,7 +73416,6 @@ mod hashsum_digest_tests {
 /// AeroCrypt overlay config; rclone-crypt needs no remote round trip.
 async fn cli_unlock_crypt_compare_keys(
     provider: &mut dyn StorageProvider,
-    remote_path: &str,
     cli: &Cli,
     format: OutputFormat,
 ) -> Result<Option<ftp_client_gui_lib::crypt_compare::CryptCompareKeys>, i32> {
@@ -73399,12 +73444,8 @@ async fn cli_unlock_crypt_compare_keys(
         .unwrap_or(serde_json::Value::Null);
     let kind = ftp_client_gui_lib::crypt_overlay_provider::overlay_kind(&overlay).to_string();
     let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    let remote_scope = overlay
-        .get("remoteScope")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| remote_path.to_string());
+    // The profile's own anchor, as the connect wraps it.
+    let remote_scope = ftp_client_gui_lib::crypt_overlay_provider::profile_overlay_scope(profile);
     let filename_encryption = overlay
         .get("filenameEncryption")
         .and_then(|v| v.as_str())
@@ -73603,7 +73644,7 @@ async fn check_report(
     let crypt_keys = if provider_is_crypt_overlay {
         None
     } else {
-        match cli_unlock_crypt_compare_keys(provider.as_mut(), remote_path, cli, format).await {
+        match cli_unlock_crypt_compare_keys(provider.as_mut(), cli, format).await {
             Ok(keys) => keys,
             Err(code) => {
                 let _ = provider.disconnect().await;
@@ -74319,7 +74360,7 @@ async fn cmd_reconcile(
     let crypt_keys = if provider_is_crypt_overlay {
         None
     } else {
-        match cli_unlock_crypt_compare_keys(provider.as_mut(), remote_path, cli, format).await {
+        match cli_unlock_crypt_compare_keys(provider.as_mut(), cli, format).await {
             Ok(keys) => keys,
             Err(code) => {
                 let _ = provider.disconnect().await;
