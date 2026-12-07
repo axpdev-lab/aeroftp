@@ -664,34 +664,6 @@ fn take_imported_aws_session_token(server: &mut Value) -> Option<zeroize::Zeroiz
     (!token.is_empty()).then_some(token)
 }
 
-/// AWS-11: an imported AWS STS session token lives in the encrypted vault
-/// under `aws_session_token_<id>`, never in `options.sessionToken` which
-/// crosses into the webview and profile metadata. The token is removed from
-/// `options` unconditionally (even when the vault is locked or storage fails)
-/// and `hasStoredSessionToken` is set only after `store_secret` succeeds.
-pub fn move_imported_aws_session_token(
-    server: &mut Value,
-    mut store_secret: impl FnMut(&str, &str) -> Result<(), String>,
-) -> Result<(), String> {
-    let Some(token) = take_imported_aws_session_token(server) else {
-        return Ok(());
-    };
-    let id = server
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if id.is_empty() {
-        return Err("the imported profile has no id to store it under".to_string());
-    }
-    store_secret(
-        &crate::profile_loader::aws_session_token_vault_key(&id),
-        &token,
-    )?;
-    server["hasStoredSessionToken"] = Value::Bool(true);
-    Ok(())
-}
-
 /// Turn the legacy import options into the binding used by Quick Connect and
 /// My Servers. Secrets leave the options before the preview crosses IPC.
 pub fn materialize_imported_crypt_overlay(
@@ -2039,27 +2011,9 @@ pub fn inject_rclone_filen_export_options(
 /// profile's vaulted `aws_session_token_<id>` and inject it into a transient
 /// copy of `options.sessionToken` so the exported credentials file carries
 /// `aws_session_token`. An inline `options.sessionToken` already present wins.
-/// Uses owner-aware lookup for the active user and fails closed if reading the
-/// vault fails or if `requires_stored_token` is `true` and no token is stored.
-pub fn inject_aws_session_token_export_option(
-    options: &mut Option<Value>,
-    store: &CredentialStore,
-    protocol: &str,
-    id: &str,
-    requires_stored_token: bool,
-) -> Result<(), String> {
-    inject_aws_session_token_export_option_for_user(
-        options,
-        store,
-        None,
-        protocol,
-        id,
-        requires_stored_token,
-    )
-}
-
-/// Owner-aware variant of [`inject_aws_session_token_export_option`] scoped to
-/// an explicit `user_id` (e.g. CLI `--user`), or the active user when `None`.
+/// Owner-aware: scoped to an explicit `user_id` (e.g. CLI `--user`), or the
+/// active user when `None`. Fails closed if reading the vault fails or if
+/// `requires_stored_token` is `true` and no token is stored.
 pub fn inject_aws_session_token_export_option_for_user(
     options: &mut Option<Value>,
     store: &CredentialStore,
