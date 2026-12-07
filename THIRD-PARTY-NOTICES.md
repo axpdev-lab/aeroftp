@@ -841,7 +841,7 @@ source version and its SHA-256.
 | serde_core | 1.0.229 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
 | serde_derive_internals | 0.29.1 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/json) |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/json) |
 | serde_json_canonicalizer | 0.4.1 | MIT | [Link](https://github.com/evik42/serde-json-canonicalizer) |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/path-to-error) |
 | serde_plain | 1.0.2 | MIT/Apache-2.0 | [Link](https://github.com/mitsuhiko/serde-plain) |
@@ -3150,7 +3150,7 @@ limitations under the License.
   - No copyright notice is shipped in the package
 - `serde_derive_internals@0.29.1` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
-- `serde_json@1.0.154` (cargo, file: `LICENSE-MIT`)
+- `serde_json@1.0.157` (cargo, file: `LICENSE-MIT`)
   - copyright Alexander Huszagh. (src/lexical/mod.rs)
 - `serde_path_to_error@0.1.20` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
@@ -5345,7 +5345,7 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
   - No copyright notice is shipped in the package
 - `serde_derive_internals@0.29.1` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
-- `serde_json@1.0.154` (cargo, file: `LICENSE-APACHE`)
+- `serde_json@1.0.157` (cargo, file: `LICENSE-APACHE`)
   - copyright Alexander Huszagh. (src/lexical/mod.rs)
 - `serde_path_to_error@0.1.20` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
