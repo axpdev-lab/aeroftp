@@ -333,6 +333,7 @@ impl CloudService {
                             remote_modified: None,
                             size: None,
                             modified: crate::sync::UNSETTLED_BASELINE,
+                            root_identity: None,
                         },
                     );
                     if let Ok(mut unsettled) = self.unsettled.lock() {

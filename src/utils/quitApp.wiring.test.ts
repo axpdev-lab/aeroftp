@@ -30,11 +30,26 @@ vi.mock('@monaco-editor/react', async () => {
       onMount?: (editor: unknown, monaco: unknown) => void;
     }) => {
       const valRef = React.useRef(value ?? defaultValue ?? '');
+      const onChangeRef = React.useRef(onChange);
+      onChangeRef.current = onChange;
+      const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
+      const setVal = React.useCallback((v: string) => {
+        valRef.current = v;
+        if (textareaRef.current) {
+          textareaRef.current.value = v;
+        }
+        onChangeRef.current?.(v);
+      }, []);
+      React.useEffect(() => {
+        if (value !== undefined && value !== valRef.current) {
+          setVal(value);
+        }
+      }, [value, setVal]);
       React.useEffect(() => {
         if (!onMount) return;
         const editor = {
           getValue: () => valRef.current,
-          setValue: (v: string) => { valRef.current = v; },
+          setValue: setVal,
           addAction: () => ({ dispose: () => undefined }),
           layout: () => undefined,
           focus: () => undefined,
@@ -45,6 +60,7 @@ vi.mock('@monaco-editor/react', async () => {
           revealPositionInCenter: () => undefined,
           pushUndoStop: () => undefined,
           executeEdits: () => undefined,
+          updateOptions: () => undefined,
         };
         const monaco = {
           editor: { defineTheme: () => undefined, setTheme: () => undefined },
@@ -55,11 +71,12 @@ vi.mock('@monaco-editor/react', async () => {
         onMount(editor, monaco);
       }, []);
       return React.createElement('textarea', {
+        ref: textareaRef,
         'data-testid': 'mock-monaco-editor',
         defaultValue: value ?? defaultValue ?? '',
         onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => {
           valRef.current = e.target.value;
-          onChange?.(e.target.value);
+          onChangeRef.current?.(e.target.value);
         },
       });
     },
@@ -1240,6 +1257,7 @@ describe('quit guard behavioral regressions', () => {
       addToastWithAction: vi.fn(),
     });
     try {
+      const quitPendingRef = { current: false };
       const prepareQuitApp = vi.fn(async () => undefined);
       const quitApp = vi.fn(async () => undefined);
       const handleQuit = await compileHandleQuit({
@@ -1249,6 +1267,7 @@ describe('quit guard behavioral regressions', () => {
         transferQueue: { hasActiveTransfersNow: () => false },
         cloudSyncing: false,
         devToolsDirtyRef,
+        quitPendingRef,
         setShowActivityLog: vi.fn(),
         prepareQuitApp,
         quitApp,
@@ -1276,11 +1295,14 @@ describe('quit guard behavioral regressions', () => {
         await Promise.resolve();
       });
 
-      // Clean editor allows quit.
+      // Clean editor allows quit (and keeps quitPendingRef locked until exit).
       expect(devToolsDirtyRef.current).toBe(false);
       await handleQuit();
       expect(quitApp).toHaveBeenCalledTimes(1);
+      expect(quitPendingRef.current).toBe(true);
 
+      // Reset simulated process-exit lock for the next scenario in this test.
+      quitPendingRef.current = false;
       // Typing into the editor marks DevTools dirty and refuses File > Quit.
       quitApp.mockClear();
       prepareQuitApp.mockClear();
@@ -1332,6 +1354,7 @@ describe('quit guard behavioral regressions', () => {
     };
     const devToolsDirtyRef = { current: false };
     try {
+      const quitPendingRef = { current: false };
       const prepareQuitApp = vi.fn(async () => undefined);
       const quitApp = vi.fn(async () => undefined);
       const handleQuit = await compileHandleQuit({
@@ -1341,6 +1364,7 @@ describe('quit guard behavioral regressions', () => {
         transferQueue: { hasActiveTransfersNow: () => false },
         cloudSyncing: false,
         devToolsDirtyRef,
+        quitPendingRef,
         setShowActivityLog: vi.fn(),
         prepareQuitApp,
         quitApp,
@@ -1629,10 +1653,19 @@ describe('quit guard behavioral regressions', () => {
       expect(quitPendingRef.current).toBe(true);
       expect(lockedState).toBe(true);
 
-      // While quitApp() is pending, the editor shell is locked, keeps its
-      // scrolling classes directly on the flex child, and refuses edit clicks.
+      // While quitApp() is pending, the editor shell keeps pointer access for
+      // scrolling (no pointer-events-none on shell), disables controls via
+      // fieldset, and refuses edit clicks (review 6213921265, ImageEditor:287).
       expect(shell?.getAttribute('aria-disabled')).toBe('true');
       expect(shell?.className).toContain('overflow-y-auto');
+      expect(shell?.className).not.toContain('pointer-events-none');
+      const controlsFieldset = host!.querySelector('[data-image-editor-controls]') as HTMLFieldSetElement | null;
+      expect(controlsFieldset?.disabled).toBe(true);
+      expect(rotateBtn!.matches(':disabled')).toBe(true);
+      // Verify the locked scroll shell still accepts scroll interaction.
+      shell!.scrollTop = 48;
+      shell!.dispatchEvent(new Event('scroll', { bubbles: false }));
+      expect(shell!.scrollTop).toBe(48);
       await act(async () => {
         rotateBtn!.click();
       });
@@ -1816,6 +1849,148 @@ describe('quit guard behavioral regressions', () => {
       );
     } finally {
       unmountToast();
+      (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver = prevResizeObserver;
+    }
+  });
+
+  it('7AaEWv & 7AaEWx & review 6213921265 (App.tsx:24134): CodeEditor preserves file switches and editor-reload while quit-locked, reverts typed edits, and stays locked after quitApp resolves', async () => {
+    const prevResizeObserver = (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver;
+    (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+
+    const devToolsDirtyRef = { current: false };
+    const quitPendingRef = { current: false };
+    let lockedState = false;
+    let currentFile = {
+      name: 'a.ts',
+      path: '/local/a.ts',
+      content: 'const fileA = 1;',
+      language: 'typescript',
+      mimeType: 'text/typescript',
+      size: 16,
+      isRemote: false,
+    };
+    const onSave = vi.fn(async (_content: string) => undefined);
+    const renderEditor = () =>
+      createElement(CodeEditor, {
+        file: currentFile,
+        onSave,
+        onClose: vi.fn(),
+        onDirtyChange: (dirty: boolean) => {
+          devToolsDirtyRef.current = dirty;
+        },
+        editingLocked: lockedState,
+        isEditingLocked: () => quitPendingRef.current,
+      });
+
+    try {
+      await act(async () => {
+        root!.render(renderEditor());
+        await Promise.resolve();
+      });
+
+      const textarea = host!.querySelector('[data-testid="mock-monaco-editor"]') as HTMLTextAreaElement;
+      expect(textarea).not.toBeNull();
+      expect(textarea.value).toBe('const fileA = 1;');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+
+      // Enter quit lock (simulating pending quit).
+      quitPendingRef.current = true;
+      lockedState = true;
+      await act(async () => {
+        root!.render(renderEditor());
+        await Promise.resolve();
+      });
+
+      // 7AaEWv: switch to file B while quit-locked -> buffer and baseline must
+      // become B (never reverted to A), and dirty remains false.
+      currentFile = {
+        name: 'b.ts',
+        path: '/local/b.ts',
+        content: 'const fileB = 2;',
+        language: 'typescript',
+        mimeType: 'text/typescript',
+        size: 16,
+        isRemote: false,
+      };
+      await act(async () => {
+        root!.render(renderEditor());
+        await Promise.resolve();
+      });
+      expect(textarea.value).toBe('const fileB = 2;');
+      expect(devToolsDirtyRef.current).toBe(false);
+
+      // Typing while still locked must revert to B's baseline (not A).
+      await act(async () => {
+        setter?.call(textarea, 'const typed = 999;');
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(textarea.value).toBe('const fileB = 2;');
+      expect(devToolsDirtyRef.current).toBe(false);
+
+      // 7AaEWx: editor-reload while locked must update BOTH buffer and baseline
+      // cleanly, keep dirty=false, and subsequent typed edits revert to the
+      // reloaded text.
+      await act(async () => {
+        window.dispatchEvent(
+          new CustomEvent('editor-reload', {
+            detail: { path: '/local/b.ts', content: 'const fileBReloaded = 3;' },
+          }),
+        );
+        await Promise.resolve();
+      });
+      expect(textarea.value).toBe('const fileBReloaded = 3;');
+      expect(devToolsDirtyRef.current).toBe(false);
+
+      await act(async () => {
+        setter?.call(textarea, 'const typedAfterReload = 4;');
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(textarea.value).toBe('const fileBReloaded = 3;');
+      expect(devToolsDirtyRef.current).toBe(false);
+
+      // review 6213921265 (App.tsx:24134): after quitApp() resolves cleanly,
+      // handleQuit must keep quitPendingRef and lockedState true until exit so
+      // edits attempted in the pre-exit gap are still rejected.
+      quitPendingRef.current = false;
+      lockedState = false;
+      await act(async () => {
+        root!.render(renderEditor());
+        await Promise.resolve();
+      });
+      const handleQuit = await compileHandleQuit({
+        activeTransferRef: { current: null },
+        batchOperationPendingRef: { current: null },
+        transfersInFlightRef: { current: 0 },
+        transferQueue: { hasActiveTransfersNow: () => false },
+        cloudSyncing: false,
+        devToolsDirtyRef,
+        quitPendingRef,
+        setQuitPending: (v: boolean) => {
+          lockedState = v;
+          root!.render(renderEditor());
+        },
+        setShowActivityLog: vi.fn(),
+        prepareQuitApp: vi.fn(async () => undefined),
+        cancelPreparedQuit: vi.fn(async () => undefined),
+        quitApp: vi.fn(async () => undefined),
+      });
+      await act(async () => {
+        await handleQuit();
+      });
+      expect(quitPendingRef.current).toBe(true);
+      expect(lockedState).toBe(true);
+
+      await act(async () => {
+        setter?.call(textarea, 'const gapEditLost = 5;');
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(textarea.value).toBe('const fileBReloaded = 3;');
+      expect(devToolsDirtyRef.current).toBe(false);
+    } finally {
       (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver = prevResizeObserver;
     }
   });

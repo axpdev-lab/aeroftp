@@ -3307,3 +3307,40 @@ describe('a connect shows what its provider reported', () => {
         expect(s.ctx.notify.warning).not.toHaveBeenCalled();
     });
 });
+
+describe('7AaEWq exact Unicode intent spelling', () => {
+    it('passes the exact NFD baseline_key/relative_path spelling to sync_intent_begin_cmd without NFC collapsing', async () => {
+        const nfd = 'cafe\u0301.txt';
+        const nfc = 'caf\u00e9.txt';
+        expect(nfd).not.toBe(nfc);
+        const beginPaths: string[][] = [];
+        const { invoke } = makeInvoke({
+            upload_file: () => {
+                throw new Error('interrupted upload');
+            },
+            classify_transfer_error: (args) => ({
+                kind: 'unknown',
+                message: String(args?.rawError),
+                retryable: false,
+                file_path: nfd,
+            }),
+        });
+        const deps = noWaitDeps(invoke, { writeIndex: true });
+        const backend = deps.invoke;
+        deps.invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+            if (cmd === 'sync_intent_begin_cmd') {
+                beginPaths.push(args?.paths as string[]);
+            }
+            return backend<T>(cmd, args);
+        };
+        await runRemoteSync(
+            [file(nfd, 'upload', { baselineKey: nfd })],
+            noDirs,
+            baseConfig({ retryPolicy: { ...RETRY, max_retries: 0 } }),
+            {},
+            deps,
+        );
+        expect(beginPaths).toEqual([[nfd]]);
+        expect(beginPaths[0][0]).not.toBe(nfc);
+    });
+});

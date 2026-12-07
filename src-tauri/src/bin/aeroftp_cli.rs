@@ -64123,6 +64123,30 @@ use fuse_mount::cmd_mount;
 #[cfg(target_os = "linux")]
 use fuse_mount::cmd_mount_vault;
 
+/// Emit the machine-readable Windows mapped-share notice over stderr when
+/// `mount_manager` requests it via `WINDOWS_MAPPED_SHARE_ENV=1`. Independent of
+/// `cli.quiet` and `OutputFormat::Json` so user CLI defaults (`defaults.quiet`
+/// or `defaults.json`) can never blind Windows drive teardown (Greptile #1685
+/// 7AZ4uh).
+#[cfg(any(windows, test))]
+fn write_windows_mapped_share_channel<W: std::io::Write>(
+    out: &mut W,
+    drive: &str,
+    addr: &str,
+    report_share: bool,
+) {
+    if report_share {
+        let _ = writeln!(
+            out,
+            "{} {} http://{}",
+            ftp_client_gui_lib::WINDOWS_MAPPED_SHARE_PREFIX,
+            drive,
+            addr
+        );
+        let _ = out.flush();
+    }
+}
+
 /// Windows mount: WebDAV bridge - starts a local WebDAV server and maps it as a drive letter.
 #[cfg(windows)]
 async fn cmd_mount_windows(
@@ -64233,6 +64257,9 @@ async fn cmd_mount_windows(
 
     // Map as network drive using net use
     let webdav_url = format!("http://{}", addr);
+    let report_share =
+        std::env::var_os(ftp_client_gui_lib::WINDOWS_MAPPED_SHARE_ENV).is_some_and(|v| v == "1");
+    write_windows_mapped_share_channel(&mut std::io::stderr(), &drive, &addr, report_share);
     if !quiet {
         eprintln!("Mapping drive: net use {} {}", drive, webdav_url);
     }
@@ -112027,5 +112054,57 @@ mod get_slash_key_tests {
             Some(expected_side.to_string_lossy().as_ref()),
             "CLI export JSON must report the actual credentials.aeroftp side path: {json_out}"
         );
+    }
+
+    #[test]
+    fn windows_mount_share_channel_reports_share_despite_quiet_and_json_defaults() {
+        let mut config = CliConfigFile::default();
+        config.defaults.quiet = Some(true);
+        config.defaults.json = Some(true);
+
+        let args = vec![
+            "aeroftp-cli".to_string(),
+            "--profile".to_string(),
+            "Work".to_string(),
+            "mount".to_string(),
+            "Z:".to_string(),
+            "_".to_string(),
+            "/".to_string(),
+        ];
+        let merged = apply_config_defaults(&args, &config);
+        assert!(merged.iter().any(|a| a == "--quiet"));
+        assert!(merged.iter().any(|a| a == "--json"));
+
+        let (parsed_quiet, parsed_is_json) = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                let parsed_cli = Cli::try_parse_from(&merged).expect("merged CLI args parse");
+                let format = parsed_cli.output_format();
+                (parsed_cli.quiet, matches!(format, OutputFormat::Json))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let quiet = parsed_quiet || parsed_is_json;
+        assert!(
+            quiet,
+            "defaults.quiet/json must activate quiet mode in cmd_mount_windows"
+        );
+
+        // When invoked by mount_manager (WINDOWS_MAPPED_SHARE_ENV=1), the
+        // dedicated channel still emits the share even with quiet=true.
+        let mut channel_buf = Vec::new();
+        write_windows_mapped_share_channel(&mut channel_buf, "Z:", "127.0.0.1:54321", true);
+        let channel_text = String::from_utf8(channel_buf).unwrap();
+        assert_eq!(
+            ftp_client_gui_lib::parse_mapped_share_from_stderr_line(&channel_text).as_deref(),
+            Some("http://127.0.0.1:54321"),
+            "mount_manager must recover the mapped share even under quiet/json CLI defaults"
+        );
+
+        // Without the internal env var, direct user CLI runs with --quiet/--json stay silent.
+        let mut user_buf = Vec::new();
+        write_windows_mapped_share_channel(&mut user_buf, "Z:", "127.0.0.1:54321", false);
+        assert!(user_buf.is_empty());
     }
 }

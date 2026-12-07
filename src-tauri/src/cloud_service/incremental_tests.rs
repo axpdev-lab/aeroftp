@@ -1229,6 +1229,7 @@ fn update_row(
         sync_reason: String::new(),
         previously_synced: synced_before,
         baseline_key: None,
+        recovery_fence_keys: Vec::new(),
         name_match_blocked: false,
     }
 }

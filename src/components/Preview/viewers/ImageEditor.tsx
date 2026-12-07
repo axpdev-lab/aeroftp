@@ -284,8 +284,13 @@ const ImageEditor: React.FC<ImageEditorProps> = ({
         <div
             data-image-editor-shell
             aria-disabled={editingLocked || undefined}
-            className={`w-[280px] bg-[var(--color-bg-secondary)] border-l border-white/10 flex flex-col overflow-y-auto shrink-0 select-none${editingLocked ? ' pointer-events-none opacity-60' : ''}`}
+            className="w-[280px] bg-[var(--color-bg-secondary)] border-l border-white/10 flex flex-col overflow-y-auto shrink-0 select-none"
         >
+            <fieldset
+                data-image-editor-controls
+                disabled={Boolean(editingLocked)}
+                className="flex flex-col flex-1 border-0 p-0 m-0 min-w-0 disabled:opacity-60"
+            >
             {/* Header */}
             <div className="flex items-center justify-between px-3 py-2.5 border-b border-[var(--color-border)]">
                 <span className="text-sm font-semibold text-[var(--color-text-primary)]">AeroImage</span>
@@ -593,6 +598,7 @@ const ImageEditor: React.FC<ImageEditorProps> = ({
                     {dirty ? ' *' : ''}
                 </button>
             </div>
+            </fieldset>
         </div>
     );
 };

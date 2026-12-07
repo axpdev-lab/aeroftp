@@ -679,8 +679,13 @@ const runSync = async (
     const localRoot = normalizedSyncRoot(config.localRoot);
     const remoteRoot = normalizedSyncRoot(config.remoteRoot);
     const resumeEntries = new Map(deps.resumeJournal?.entries.map(entry => [entry.relative_path, entry] as const));
+    // Pass exact spellings to sync_intent_begin_cmd so independent Unicode
+    // twins never collide onto one intent row (7AaEWq), while keeping NFC
+    // fallback for legacy resume journals.
+    const intentExactKey = (entry: { baseline_key?: string | null; relative_path: string }) =>
+        entry.baseline_key ?? entry.relative_path;
     const intentKey = (entry: { baseline_key?: string | null; relative_path: string }) =>
-        (entry.baseline_key ?? entry.relative_path).normalize('NFC');
+        intentExactKey(entry).normalize('NFC');
     const observedIntents = await deps.invoke<Record<string,string> | undefined>('sync_intent_snapshot_cmd', {
         localPath: localRoot, remotePath: remoteRoot,
     }) ?? {};
@@ -709,7 +714,7 @@ const runSync = async (
             // vouches for, with or without EC: replaying it could overwrite an
             // edit made since. Only a new compare decides.
             || (entry.status === 'verify_failed' && entry.action === 'download')
-            || (entry.status !== 'completed' && (entry.intent_token ?? null) !== (observedIntents[intentKey(entry)] ?? null))
+            || (entry.status !== 'completed' && (entry.intent_token ?? null) !== (observedIntents[intentExactKey(entry)] ?? observedIntents[intentKey(entry)] ?? null))
             || (entry.archive_state === 'archived' && (!entry.archive_receipt || !deps.resumeJournal?.backup_stamp))
             || (entry.status !== 'completed' && entry.action !== 'upload' && entry.action !== 'download')
             || (!!deps.resumeJournal?.backup_dir && entry.overwrites_existing == null))
@@ -1158,7 +1163,7 @@ const runSync = async (
     const beginIntents = async (entries: SyncJournalEntry[]): Promise<void> => {
         try {
             const tokens = await invoke<string[]>('sync_intent_begin_cmd', {
-                localPath: localRoot, remotePath: remoteRoot, paths: entries.map(intentKey),
+                localPath: localRoot, remotePath: remoteRoot, paths: entries.map(intentExactKey),
             });
             if (!Array.isArray(tokens) || tokens.length !== entries.length || tokens.some(token => typeof token !== 'string' || !token)) {
                 throw new Error('Invalid durable sync intent response');

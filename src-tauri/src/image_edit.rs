@@ -75,6 +75,10 @@ pub async fn process_image(
     operations: Vec<ImageOperation>,
     jpeg_quality: Option<u8>,
 ) -> Result<ImageResult, String> {
+    // Hold native-work admission through the image write so Quit cannot
+    // terminate mid-encode and new image saves are refused once Quit starts
+    // (review 6213152952, ImageViewer.tsx:633).
+    let _native_work = crate::sync_run_lease::admit(None)?;
     validate_path(&input_path)?;
     validate_path(&output_path)?;
 

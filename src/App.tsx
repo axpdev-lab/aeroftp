@@ -3155,6 +3155,7 @@ const App: React.FC = () => {
     quitPendingRef.current = true;
     setQuitPending(true);
     let prepared = false;
+    let quitCommitted = false;
     try {
       // Phase 1: quiesce any idle AeroCloud worker and hold CloudSyncGuard
       // without exiting yet.
@@ -3178,6 +3179,7 @@ const App: React.FC = () => {
       }
       await quitApp();
       prepared = false;
+      quitCommitted = true;
     } catch (err) {
       if (prepared) {
         prepared = false;
@@ -3200,8 +3202,13 @@ const App: React.FC = () => {
       }
       console.error('quit_app failed', err);
     } finally {
-      quitPendingRef.current = false;
-      setQuitPending(false);
+      // Keep preview and DevTools editors locked after quit_app succeeds until
+      // the main-thread process exit finishes; unlock only on refusal/failure
+      // (review 6213921265, App.tsx:24134).
+      if (!quitCommitted) {
+        quitPendingRef.current = false;
+        setQuitPending(false);
+      }
     }
   });
   useEffect(() => {

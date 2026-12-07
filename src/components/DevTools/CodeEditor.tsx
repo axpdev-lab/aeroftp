@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { editorPathsMatch } from '../../utils/localPath';
-import React, { useRef, useState, useEffect } from 'react';
+import React, { useRef, useState, useEffect, useLayoutEffect } from 'react';
 import { useTranslation } from '../../i18n';
 import Editor, { OnMount } from '@monaco-editor/react';
 import { Save, X, RotateCcw, FileCode } from 'lucide-react';
@@ -284,7 +284,16 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     const disposablesRef = useRef<Array<{ dispose: () => void }>>([]);
     const [isSaving, setIsSaving] = useState(false);
     const [hasChanges, setHasChanges] = useState(false);
-    const [originalContent, setOriginalContent] = useState('');
+    const [originalContent, setOriginalContent] = useState(file?.content ?? '');
+    // Synchronous ref mirror of the accepted baseline so Monaco's synchronous
+    // onChange callback during controlled file switches and editor-reload
+    // never reverts the new content back to a stale baseline while quit-locked
+    // (7AaEWv, 7AaEWx). Updated in useLayoutEffect (before Monaco's useEffect)
+    // with zero ref writes during render.
+    const originalContentRef = useRef(file?.content ?? '');
+    const programmaticUpdateRef = useRef(false);
+    const currentControlledKey = file ? `${file.isRemote ? 'r' : 'l'}:${file.path || file.name}` : null;
+    const currentControlledContent = file?.content ?? '';
     const theme = themeProp; // Use prop directly
 
     const updateHasChanges = (dirty: boolean) => {
@@ -303,6 +312,18 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         fileRef.current = file;
         editorRef.current?.updateOptions?.({ readOnly: Boolean(editingLocked) });
     }, [onAskAgent, onDirtyChange, editingLocked, isEditingLocked, file]);
+
+    // Sync baseline ref before child useEffect (Monaco value sync) and reset
+    // dirty state when the open file changes (7AaEWv).
+    useLayoutEffect(() => {
+        originalContentRef.current = currentControlledContent;
+    }, [currentControlledKey, currentControlledContent]);
+
+    useEffect(() => {
+        setOriginalContent(currentControlledContent);
+        setHasChanges(false);
+        onDirtyChangeRef.current?.(false);
+    }, [currentControlledKey, currentControlledContent]);
 
     // Sync dirty state when the open file changes or the editor unmounts.
     useEffect(() => {
@@ -328,6 +349,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         monaco.editor.setTheme(theme);
 
         if (file) {
+            originalContentRef.current = file.content;
             setOriginalContent(file.content);
         }
 
@@ -417,6 +439,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     // Listen for editor-insert events from AeroAgent code block actions
     useEffect(() => {
         const handleEditorInsert = (e: Event) => {
+            if (isLocked()) return;
             const { code } = (e as CustomEvent).detail;
             const editor = editorRef.current;
             const monaco = monacoRef.current;
@@ -468,8 +491,16 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
                 if (editor) {
                     // Save cursor position
                     const position = editor.getPosition();
-                    // Update content
-                    editor.setValue(content);
+                    // Update baseline before setValue so Monaco's synchronous
+                    // onChange never treats an accepted reload as a locked
+                    // user edit (7AaEWx).
+                    originalContentRef.current = content;
+                    programmaticUpdateRef.current = true;
+                    try {
+                        editor.setValue(content);
+                    } finally {
+                        programmaticUpdateRef.current = false;
+                    }
                     setOriginalContent(content);
                     updateHasChanges(false);
                     // Restore cursor position
@@ -522,15 +553,16 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     }, [file, originalContent]);
 
     const handleChange = (value: string | undefined) => {
-        if (revertingLockedEditRef.current) return;
+        if (revertingLockedEditRef.current || programmaticUpdateRef.current) return;
+        const baseline = originalContentRef.current;
         if (isLocked()) {
             // Reject edits typed while quit is committing so no unsaved edit
             // can be accepted and silently discarded on exit (review 6213152952).
             const editor = editorRef.current;
-            if (editor && value !== originalContent) {
+            if (editor && value !== baseline) {
                 revertingLockedEditRef.current = true;
                 try {
-                    editor.setValue(originalContent);
+                    editor.setValue(baseline);
                 } finally {
                     revertingLockedEditRef.current = false;
                 }
@@ -538,7 +570,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
             updateHasChanges(false);
             return;
         }
-        if (value !== undefined && value !== originalContent) {
+        if (value !== undefined && value !== baseline) {
             updateHasChanges(true);
         } else {
             updateHasChanges(false);
@@ -553,6 +585,9 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
 
         try {
             await onSave(content);
+            if (typeof originalContentRef !== 'undefined') {
+                originalContentRef.current = content;
+            }
             setOriginalContent(content);
             // If the user typed while `onSave` was pending, only `content` was
             // saved: keep the buffer marked modified so File > Quit does not

@@ -443,6 +443,8 @@ pub struct CloudService {
     #[cfg(test)]
     before_keepboth_rename: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
+    before_index_save: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
     fail_keepboth_intent_begin: bool,
     #[cfg(test)]
     fail_keepboth_fence_begin: bool,
@@ -474,6 +476,11 @@ struct Landed {
     remote_size: Option<u64>,
     remote_modified: Option<DateTime<Utc>>,
     destination_side: CompareDirection,
+    /// Local root identity observed when reading `config.local_folder` for
+    /// this landed download, preventing an A -> B -> A root swap from
+    /// publishing root B's metadata under root A (review 6213921265,
+    /// cloud_service.rs:2102).
+    root_identity: Option<LocalRootIdentity>,
 }
 
 /// A local file's state as an upload reads it (see
@@ -554,6 +561,8 @@ impl CloudService {
             #[cfg(test)]
             before_keepboth_rename: None,
             #[cfg(test)]
+            before_index_save: None,
+            #[cfg(test)]
             fail_keepboth_intent_begin: false,
             #[cfg(test)]
             fail_keepboth_fence_begin: false,
@@ -573,6 +582,7 @@ impl CloudService {
     /// baseline records it, and a local edit made later in the cycle stays a
     /// change the next cycle sees.
     fn note_landed(&self, config: &CloudConfig, relative_path: &str) {
+        let root_before = LocalRootIdentity::read(&config.local_folder);
         let on_disk = std::fs::metadata(config.local_folder.join(relative_path))
             .ok()
             .and_then(|meta| {
@@ -580,17 +590,21 @@ impl CloudService {
                     .ok()
                     .map(|time| (meta.len(), DateTime::<Utc>::from(time)))
             });
-        if let Some((size, modified)) = on_disk {
-            self.note_landed_as(
-                relative_path,
-                Landed {
-                    destination_side: CompareDirection::RemoteToLocal,
-                    remote_size: None,
-                    remote_modified: None,
-                    size: Some(size),
-                    modified,
-                },
-            );
+        let root_after = LocalRootIdentity::read(&config.local_folder);
+        if let (Some((size, modified)), Some(root_id)) = (on_disk, root_before) {
+            if root_after == Some(root_id) {
+                self.note_landed_as(
+                    relative_path,
+                    Landed {
+                        destination_side: CompareDirection::RemoteToLocal,
+                        remote_size: None,
+                        remote_modified: None,
+                        size: Some(size),
+                        modified,
+                        root_identity: Some(root_id),
+                    },
+                );
+            }
         }
     }
 
@@ -1414,7 +1428,9 @@ impl CloudService {
                 continue;
             };
             receipts.remove(local);
-            if done.modified == UNSETTLED_BASELINE {
+            if done.modified == UNSETTLED_BASELINE
+                || done.root_identity.is_some_and(|r| Some(r) != captured_root)
+            {
                 continue;
             }
             let (destination_side, destination) = match done.destination_side {
@@ -1789,22 +1805,29 @@ impl CloudService {
                             let Some(done) = landed.get(&row.relative_path) else {
                                 continue;
                             };
-                            if done.modified == UNSETTLED_BASELINE {
+                            if done.modified == UNSETTLED_BASELINE
+                                || done
+                                    .root_identity
+                                    .is_some_and(|r| Some(r) != plan.update_policy.root_identity)
+                            {
                                 continue;
                             }
                             let key = row
                                 .local_relative_path
                                 .as_deref()
                                 .unwrap_or(&row.relative_path);
-                            let matches_exact = Self::row_owned_keys(row)
-                                .iter()
-                                .any(|k| pending_exact.contains(k.as_str()))
+                            let matches_exact = !row.recovery_fence_keys.is_empty()
+                                || Self::row_owned_keys(row)
+                                    .iter()
+                                    .any(|k| pending_exact.contains(k.as_str()))
                                 || row
                                     .remote_relative_path
                                     .as_deref()
                                     .is_some_and(|r| pending_exact.contains(r));
                             if idx.files.contains_key(key) && matches_exact {
                                 recovery_publish_keys.push(key.to_string());
+                                recovery_publish_keys
+                                    .extend(row.recovery_fence_keys.iter().cloned());
                             }
                         }
                     }
@@ -1820,8 +1843,9 @@ impl CloudService {
                 Vec::new()
             } else {
                 // Only publish exact keys that actually exist in `idx.files`
-                // for landed KeepBoth rows (plus verified recovery transfers),
-                // falling back to `kb_exact_keys` if none matched.
+                // for landed KeepBoth rows (plus verified recovery transfers
+                // and their matched original fence keys; 7AaEWr), falling back
+                // to `kb_exact_keys` if none matched.
                 let mut publish_paths: Vec<String> = kb_exact_keys
                     .iter()
                     .filter(|key| idx.files.contains_key(*key))
@@ -1860,13 +1884,41 @@ impl CloudService {
                 }
             }
         };
-        if let Err(e) = crate::sync::save_sync_index_with_intents(&idx, &keepboth_tokens) {
+        #[cfg(test)]
+        if let Some(hook) = &self.before_index_save {
+            hook();
+        }
+        // Re-check LocalRootIdentity right inside the SQLite commit transaction
+        // whenever publishing KeepBoth or recovery baselines so a root swap
+        // between the initial check and the write never commits a baseline or
+        // retires recovery fences against a replacement root (7AaEWT).
+        let commit_root_check = || -> Result<(), String> {
+            if plan.update_policy.root_identity.is_some()
+                && LocalRootIdentity::read(&config.local_folder) == plan.update_policy.root_identity
+            {
+                Ok(())
+            } else {
+                Err("Local root changed before index commit".to_string())
+            }
+        };
+        let save_res = if !keepboth_tokens.is_empty() {
+            crate::sync::save_sync_index_with_intents_checked(
+                &idx,
+                &keepboth_tokens,
+                Some(&commit_root_check),
+            )
+        } else {
+            crate::sync::save_sync_index_with_intents(&idx, &keepboth_tokens)
+        };
+        if let Err(e) = save_res {
+            let root_changed = e.contains("Local root changed before index commit");
             // Saving the index failed after `begin_keepboth_intents` minted new
             // active tokens for already-landed KeepBoth / recovery downloads:
-            // retire ONLY those exact tokens (`WHERE pair=?1 AND token=?2`) so
-            // a failed save does not rearm the fence and trigger a duplicate
-            // KeepBoth rename on the next cycle (7AOzFw, review 6213152952).
-            if !keepboth_tokens.is_empty() {
+            // - if the local root swapped, keep the fences active (and do NOT
+            //   publish the baseline) so the next scan protects the remote file;
+            // - otherwise retire ONLY those exact tokens (`WHERE pair=?1 AND
+            //   token=?2`) so a disk error does not rearm KeepBoth (7AOzFw).
+            if !keepboth_tokens.is_empty() && !root_changed {
                 if let Err(retire_err) = crate::sync::retire_sync_intent_tokens(
                     &idx.local_path,
                     &idx.remote_path,
@@ -1952,9 +2004,10 @@ impl CloudService {
                 landed_snapshot
                     .get(&row.relative_path)
                     .is_some_and(|done| done.modified != UNSETTLED_BASELINE)
-                    && (Self::row_owned_keys(row)
-                        .iter()
-                        .any(|k| pending_exact.contains(k.as_str()))
+                    && (!row.recovery_fence_keys.is_empty()
+                        || Self::row_owned_keys(row)
+                            .iter()
+                            .any(|k| pending_exact.contains(k.as_str()))
                         || row
                             .remote_relative_path
                             .as_deref()
@@ -2100,9 +2153,10 @@ impl CloudService {
                         .as_deref()
                         .unwrap_or(&row.relative_path);
                     let is_recovery = advance_recovery
-                        && (Self::row_owned_keys(row)
-                            .iter()
-                            .any(|k| pending_recovery_exact.contains(k.as_str()))
+                        && (!row.recovery_fence_keys.is_empty()
+                            || Self::row_owned_keys(row)
+                                .iter()
+                                .any(|k| pending_recovery_exact.contains(k.as_str()))
                             || row
                                 .remote_relative_path
                                 .as_deref()
@@ -2110,10 +2164,10 @@ impl CloudService {
                     if !advance_all_landed && !is_kb && !is_recovery {
                         continue;
                     }
-                    let Some(done) = landed_snapshot
-                        .get(&row.relative_path)
-                        .filter(|done| done.modified != UNSETTLED_BASELINE)
-                    else {
+                    let Some(done) = landed_snapshot.get(&row.relative_path).filter(|done| {
+                        done.modified != UNSETTLED_BASELINE
+                            && !done.root_identity.is_some_and(|r| Some(r) != captured_root)
+                    }) else {
                         continue;
                     };
                     let Some(size) = done.size else {
@@ -2137,6 +2191,10 @@ impl CloudService {
                         if key != row.relative_path {
                             keepboth_publish_paths.push(row.relative_path.clone());
                             landed_publish_keys.insert(row.relative_path.clone());
+                        }
+                        for fence_key in &row.recovery_fence_keys {
+                            keepboth_publish_paths.push(fence_key.clone());
+                            landed_publish_keys.insert(fence_key.clone());
                         }
                     }
                     transferred.push(row.clone());
@@ -2185,27 +2243,72 @@ impl CloudService {
                 }
             }
         };
-        if let Err(e) = crate::sync::save_sync_index_with_intents(&idx, &tokens) {
-            // Retire ONLY tokens we just minted for already-landed KeepBoth /
-            // recovery downloads (never for `keepboth_restored` paths whose
-            // downloads failed) if the index save itself failed so the next
-            // cycle does not re-run KeepBoth (7AOzFw, review 6213152952).
-            let landed_tokens: Vec<String> = deduped_publish
-                .iter()
-                .zip(tokens.iter())
-                .filter(|(p, _)| landed_publish_keys.contains(*p))
-                .map(|(_, tok)| tok.clone())
-                .collect();
-            if !landed_tokens.is_empty() {
-                if let Err(retire_err) = crate::sync::retire_sync_intent_tokens(
-                    &idx.local_path,
-                    &idx.remote_path,
-                    &landed_tokens,
-                ) {
-                    tracing::warn!(
-                        "Failed to retire KeepBoth tokens after partial index save error: {}",
-                        retire_err
-                    );
+        #[cfg(test)]
+        if let Some(hook) = &self.before_index_save {
+            hook();
+        }
+        // Revalidate LocalRootIdentity right at the SQLite commit point when
+        // publishing KeepBoth or recovery baselines so a root swap after the
+        // initial writeback check never commits a recovery baseline or retires
+        // its fence (7AaEWY).
+        let save_res = if let Some((config, captured_root)) =
+            transfer_context.filter(|_| !tokens.is_empty())
+        {
+            let commit_root_check = || -> Result<(), String> {
+                if captured_root.is_some()
+                    && LocalRootIdentity::read(&config.local_folder) == captured_root
+                {
+                    Ok(())
+                } else {
+                    Err("Local root changed before index commit".to_string())
+                }
+            };
+            crate::sync::save_sync_index_with_intents_checked(
+                &idx,
+                &tokens,
+                Some(&commit_root_check),
+            )
+        } else {
+            crate::sync::save_sync_index_with_intents(&idx, &tokens)
+        };
+        if let Err(e) = save_res {
+            let root_changed = e.contains("Local root changed before index commit");
+            // Retire ONLY tokens where EVERY path covered by that token is
+            // landed (never a token shared with any `keepboth_restored` path,
+            // and never when a root swap aborted commit; 7AOzFw, 7AaEWZ,
+            // 7AaEWY).
+            if !root_changed {
+                let unsafe_tokens: std::collections::HashSet<&str> = deduped_publish
+                    .iter()
+                    .zip(tokens.iter())
+                    .filter(|(p, _)| {
+                        keepboth_restored.contains(*p) || !landed_publish_keys.contains(*p)
+                    })
+                    .map(|(_, tok)| tok.as_str())
+                    .collect();
+                let mut seen_tokens: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
+                let landed_tokens: Vec<String> = deduped_publish
+                    .iter()
+                    .zip(tokens.iter())
+                    .filter(|(p, tok)| {
+                        landed_publish_keys.contains(*p)
+                            && !unsafe_tokens.contains(tok.as_str())
+                            && seen_tokens.insert(tok.as_str())
+                    })
+                    .map(|(_, tok)| tok.clone())
+                    .collect();
+                if !landed_tokens.is_empty() {
+                    if let Err(retire_err) = crate::sync::retire_sync_intent_tokens(
+                        &idx.local_path,
+                        &idx.remote_path,
+                        &landed_tokens,
+                    ) {
+                        tracing::warn!(
+                            "Failed to retire KeepBoth tokens after partial index save error: {}",
+                            retire_err
+                        );
+                    }
                 }
             }
             tracing::warn!("Failed to save AeroCloud sync index: {}", e);
@@ -3625,6 +3728,7 @@ impl CloudService {
                             remote_modified: None,
                             size: Some(sent.len),
                             modified,
+                            root_identity: None,
                         },
                     );
                 }
@@ -3659,6 +3763,7 @@ impl CloudService {
                         .and_then(crate::parse_remote_datetime),
                     size: Some(sent.len),
                     modified,
+                    root_identity: None,
                 },
             );
         }
@@ -3985,6 +4090,7 @@ impl CloudService {
                                     remote_modified: None,
                                     size: None,
                                     modified: UNSETTLED_BASELINE,
+                                    root_identity: None,
                                 },
                             );
                             if let Ok(mut unsettled) = self.unsettled.lock() {
@@ -5355,6 +5461,7 @@ mod baseline_tests {
             sync_reason: String::new(),
             previously_synced,
             baseline_key: None,
+            recovery_fence_keys: Vec::new(),
         }
     }
 
@@ -7271,9 +7378,9 @@ mod baseline_tests {
                 exact.len(),
                 "positional IPC requires one token per input path"
             );
-            assert_eq!(
+            assert_ne!(
                 tokens[0], tokens[1],
-                "NFC and NFD twins in the same batch must share one intent token"
+                "independent NFC and NFD spellings must receive distinct intent tokens so one twin cannot overwrite or retire the other's fence (7AaEWS, 7AaEWZ)"
             );
             assert_ne!(
                 tokens[0], tokens[2],
@@ -8511,6 +8618,7 @@ mod baseline_tests {
                 sync_reason: String::new(),
                 previously_synced: true,
                 baseline_key: Some(nfc.clone()),
+                recovery_fence_keys: Vec::new(),
             };
             let svc1 = CloudService::new();
             svc1.record_dropped_baseline(&nfc_row);
@@ -8563,6 +8671,7 @@ mod baseline_tests {
                 sync_reason: String::new(),
                 previously_synced: true,
                 baseline_key: Some(nfc.clone()),
+                recovery_fence_keys: Vec::new(),
             };
             let svc2 = CloudService::new();
             svc2.record_dropped_baseline(&alias_row);
@@ -8645,6 +8754,7 @@ mod baseline_tests {
                 sync_reason: String::new(),
                 previously_synced: true,
                 baseline_key: Some("f.txt".to_string()),
+                recovery_fence_keys: Vec::new(),
             };
             let sibling_row = FileComparison {
                 relative_path: "sibling.txt".to_string(),
@@ -8666,6 +8776,7 @@ mod baseline_tests {
                 sync_reason: String::new(),
                 previously_synced: false,
                 baseline_key: None,
+                recovery_fence_keys: Vec::new(),
             };
 
             let svc = CloudService::new();
@@ -8896,6 +9007,7 @@ mod baseline_tests {
                 sync_reason: String::new(),
                 previously_synced: true,
                 baseline_key: Some("f.txt".into()),
+                recovery_fence_keys: Vec::new(),
             };
             svc2.drop_baseline_for(&config2, &row2).unwrap();
             // Simulate rename completed + process crash before download.
@@ -8929,6 +9041,251 @@ mod baseline_tests {
                     .iter()
                     .all(|c| c.relative_path != "f.txt"),
                 "recovery fence must be retired once the download lands cleanly"
+            );
+        });
+    }
+
+    /// 7AaEWT + 7AaEWY + 7AaEWZ + 7AaEWr + Minor (cloud_service.rs:2102):
+    /// 1) Swapping the local root right before index commit (after initial
+    ///    `root_unchanged` passed) rejects committing KeepBoth/recovery
+    ///    baselines and keeps fences active so the next scan retains the remote
+    ///    file instead of deleting it.
+    /// 2) Partial writeback with mixed restored NFD + landed NFC and an
+    ///    injected save failure retires ONLY the landed NFC token while keeping
+    ///    the restored NFD fence active.
+    /// 3) Alias recovery (`NFD` fence, remote/local now `NFC`) carries the
+    ///    matched NFD fence key into writeback and retires it cleanly so the
+    ///    next cycle stops re-downloading.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keepboth_commit_root_recheck_shared_token_safety_and_alias_fence_retirement() {
+        with_isolated_index(async {
+            let prior_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+
+            // --- Part 1 (7AaEWT): Root swaps between initial root_unchanged check
+            // and SQLite index commit in clean KeepBoth writeback ---
+            let base = tempfile::tempdir().unwrap();
+            let root = base.path().join("root");
+            let parked = base.path().join("root-a");
+            let replacement = base.path().join("root-b");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::create_dir(&replacement).unwrap();
+            std::fs::write(root.join("f.txt"), b"local-edit").unwrap();
+            std::fs::write(replacement.join("companion.txt"), b"other-root").unwrap();
+            let local_str = root.to_string_lossy().into_owned();
+            let _cleanup1 = IndexCleanupGuard(
+                crate::sync::sync_index_dir()
+                    .ok()
+                    .map(|dir| dir.join(crate::sync::index_filename(&local_str, "/root-commit"))),
+            );
+            let mut config = cfg(
+                CompareDirection::Bidirectional,
+                false,
+                ConflictStrategy::KeepBoth,
+            );
+            config.enabled = true;
+            config.local_folder = root.clone();
+            config.remote_folder = "/root-commit".to_string();
+            let mut idx0 = SyncIndex::new(local_str.clone(), "/root-commit".into());
+            idx0.files.insert(
+                "f.txt".into(),
+                SyncIndexEntry {
+                    size: 5,
+                    modified: Some(prior_time),
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+            save_sync_index(&idx0).unwrap();
+
+            let mut provider = MemoryProvider {
+                cwd: "/root-commit".into(),
+                ..Default::default()
+            };
+            provider.put("/root-commit/f.txt", b"remote-must-survive");
+
+            let mut svc = CloudService::new();
+            let r_swap = root.clone();
+            let p_swap = parked.clone();
+            let b_swap = replacement.clone();
+            svc.before_index_save = Some(Arc::new(move || {
+                if r_swap.exists() && b_swap.exists() {
+                    std::fs::rename(&r_swap, &p_swap).unwrap();
+                    std::fs::rename(&b_swap, &r_swap).unwrap();
+                }
+            }));
+            svc.init(config.clone()).await;
+            let res = svc
+                .perform_full_sync_with_provider(&mut provider)
+                .await
+                .unwrap();
+            assert!(
+                res.errors.iter().any(|e| e.contains("Local root changed")),
+                "commit-time root swap must reject index save: {:?}",
+                res.errors
+            );
+            let saved = crate::sync::load_sync_index(&local_str, "/root-commit")
+                .unwrap()
+                .unwrap();
+            assert!(
+                !saved.files.contains_key("f.txt"),
+                "landed key must NOT be published against swapped root"
+            );
+
+            // Next scan against replacement root (which lacks f.txt) must NOT
+            // delete remote f.txt!
+            let svc_next = CloudService::new();
+            svc_next.init(config.clone()).await;
+            let res_next = svc_next
+                .perform_full_sync_with_provider(&mut provider)
+                .await
+                .unwrap();
+            assert!(res_next.errors.is_empty(), "{:?}", res_next.errors);
+            assert!(
+                provider.stored.contains_key("/root-commit/f.txt"),
+                "remote file must survive next scan after commit-time root swap"
+            );
+
+            // --- Part 2 (7AaEWZ): Mixed restored NFD + landed NFC with injected
+            // save failure preserves NFD fence while retiring landed NFC ---
+            let nfc = "caf\u{00e9}.txt".to_string();
+            let nfd = "cafe\u{0301}.txt".to_string();
+            let dir2 = tempfile::tempdir().unwrap();
+            let local2 = dir2.path().to_string_lossy().into_owned();
+            std::fs::write(dir2.path().join(&nfc), b"landed-nfc").unwrap();
+            std::fs::write(dir2.path().join(&nfd), b"restored-nfd").unwrap();
+            let _cleanup2 = IndexCleanupGuard(
+                crate::sync::sync_index_dir()
+                    .ok()
+                    .map(|dir| dir.join(crate::sync::index_filename(&local2, "/mixed-fail"))),
+            );
+            let mut config2 = cfg(
+                CompareDirection::Bidirectional,
+                false,
+                ConflictStrategy::KeepBoth,
+            );
+            config2.enabled = true;
+            config2.local_folder = dir2.path().to_path_buf();
+            config2.remote_folder = "/mixed-fail".to_string();
+            let captured2 = LocalRootIdentity::read(dir2.path());
+            let mut prior2 = SyncIndex::new(local2.clone(), "/mixed-fail".into());
+            prior2.files.insert(
+                nfd.clone(),
+                SyncIndexEntry {
+                    size: 12,
+                    modified: Some(prior_time),
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+            save_sync_index(&prior2).unwrap();
+
+            let nfc_row = FileComparison {
+                relative_path: nfc.clone(),
+                local_relative_path: Some(nfc.clone()),
+                remote_relative_path: Some(nfc.clone()),
+                name_match_blocked: false,
+                status: SyncStatus::Conflict,
+                local_info: None,
+                remote_info: None,
+                is_dir: false,
+                sync_reason: String::new(),
+                previously_synced: true,
+                baseline_key: Some(nfc.clone()),
+                recovery_fence_keys: Vec::new(),
+            };
+            let nfd_row = FileComparison {
+                relative_path: nfd.clone(),
+                local_relative_path: Some(nfd.clone()),
+                remote_relative_path: Some(nfd.clone()),
+                name_match_blocked: false,
+                status: SyncStatus::Conflict,
+                local_info: None,
+                remote_info: None,
+                is_dir: false,
+                sync_reason: String::new(),
+                previously_synced: true,
+                baseline_key: Some(nfd.clone()),
+                recovery_fence_keys: Vec::new(),
+            };
+            let svc2 = CloudService::new();
+            svc2.note_landed(&config2, &nfc);
+            svc2.keepboth_landed.lock().unwrap().insert(nfc.clone());
+            svc2.keepboth_restored.lock().unwrap().insert(nfd.clone());
+            let _fail_guard = crate::sync::fail_next_sync_index_save_for_test(
+                &local2,
+                "/mixed-fail",
+                "injected partial save failure",
+            );
+            let mut errs2 = Vec::new();
+            svc2.save_unsettled_into(
+                &local2,
+                "/mixed-fail",
+                &[nfc_row, nfd_row],
+                Some(&prior2),
+                None,
+                Some((&config2, captured2)),
+                &mut errs2,
+            );
+            assert!(errs2
+                .iter()
+                .any(|e| e.contains("injected partial save failure")));
+            let reloaded2 = crate::sync::load_sync_index(&local2, "/mixed-fail")
+                .unwrap()
+                .unwrap();
+            assert!(
+                reloaded2.pending_recovery_keys.contains(&nfd),
+                "restored NFD fence must remain active after save failure: {:?}",
+                reloaded2.pending_recovery_keys
+            );
+            assert!(
+                !reloaded2.pending_recovery_keys.contains(&nfc),
+                "landed NFC token must be retired after save failure: {:?}",
+                reloaded2.pending_recovery_keys
+            );
+
+            // --- Part 3 (7AaEWr + Minor 1799): Alias recovery where active fence
+            // names NFD and both sides now hold NFC -> PreferRemote downloads once,
+            // retires the NFD fence, and the next cycle is completely clean ---
+            let dir3 = tempfile::tempdir().unwrap();
+            let local3 = dir3.path().to_string_lossy().into_owned();
+            std::fs::write(dir3.path().join(&nfc), b"remote-alias").unwrap();
+            let _cleanup3 = IndexCleanupGuard(
+                crate::sync::sync_index_dir()
+                    .ok()
+                    .map(|dir| dir.join(crate::sync::index_filename(&local3, "/alias-rec"))),
+            );
+            let mut config3 = cfg(
+                CompareDirection::Bidirectional,
+                false,
+                ConflictStrategy::PreferRemote,
+            );
+            config3.enabled = true;
+            config3.local_folder = dir3.path().to_path_buf();
+            config3.remote_folder = "/alias-rec".to_string();
+            let mut provider3 = MemoryProvider {
+                cwd: "/alias-rec".into(),
+                ..Default::default()
+            };
+            provider3.put("/alias-rec/caf\u{00e9}.txt", b"remote-alias");
+            // Create active NFD fence in SQLite.
+            crate::sync::begin_sync_intents(&local3, "/alias-rec", std::slice::from_ref(&nfd))
+                .unwrap();
+            let svc3 = CloudService::new();
+            svc3.init(config3.clone()).await;
+            let res3 = svc3
+                .perform_full_sync_with_provider(&mut provider3)
+                .await
+                .unwrap();
+            assert!(res3.errors.is_empty(), "{:?}", res3.errors);
+            let plan3 = svc3
+                .build_sync_plan_with_provider(&mut provider3, &config3, false)
+                .await
+                .unwrap();
+            assert!(
+                plan3.comparisons.iter().all(|c| c.relative_path != nfc),
+                "NFD alias fence must be retired after verified NFC recovery: {:?}",
+                plan3.comparisons
             );
         });
     }

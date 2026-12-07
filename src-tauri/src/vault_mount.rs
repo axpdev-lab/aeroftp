@@ -33,6 +33,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::mount_manager::locate_cli;
 
 enum VaultChild {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Process(Box<tokio::process::Child>),
     #[cfg(test)]
     NeverResolves(Arc<std::sync::atomic::AtomicUsize>),
@@ -101,6 +102,48 @@ struct ActiveVaultMount {
 
 static VAULT_MOUNTS: LazyLock<AsyncMutex<HashMap<String, Arc<AsyncMutex<ActiveVaultMount>>>>> =
     LazyLock::new(|| AsyncMutex::new(HashMap::new()));
+
+/// Count of in-flight `vault_mount::start` calls that have passed initial entry
+/// and may still spawn or publish a child. `stop_all` waits for this count to
+/// drain to zero after `EXITING` is raised so Quit can never exit while an
+/// unpublished `mount-vault` child is still starting (7AaE9B).
+static IN_FLIGHT_STARTS: LazyLock<tokio::sync::watch::Sender<usize>> =
+    LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+#[cfg(any(target_os = "linux", test))]
+struct InFlightStartGuard;
+
+#[cfg(any(target_os = "linux", test))]
+impl InFlightStartGuard {
+    fn acquire() -> Self {
+        IN_FLIGHT_STARTS.send_modify(|n| *n += 1);
+        Self
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for InFlightStartGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_STARTS.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+/// Terminate an unpublished startup child; if termination does not confirm exit
+/// within the bounded deadlines, retain the entry in `VAULT_MOUNTS` with
+/// `teardown_failed = true` so a subsequent Stop, Lock, or Quit can retry
+/// teardown until the child actually exits (7AaEWt).
+#[cfg(any(target_os = "linux", test))]
+async fn terminate_or_retain_failed_startup(key: String, mut entry: ActiveVaultMount) {
+    if terminate(&mut entry).await {
+        let _ = std::fs::remove_dir(&entry.mountpoint);
+    } else {
+        entry.teardown_failed = true;
+        VAULT_MOUNTS
+            .lock()
+            .await
+            .insert(key, Arc::new(AsyncMutex::new(entry)));
+    }
+}
 
 #[cfg(test)]
 static TEST_VAULT_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
@@ -240,6 +283,9 @@ pub async fn start(
     if kind != "cryptomator" && kind != "aerovault" {
         return Err(format!("Unknown vault kind: {kind}"));
     }
+    // Track this in-flight start BEFORE checking EXITING so stop_all on quit
+    // waits for us to either publish or terminate any spawned child (7AaE9B).
+    let _in_flight_start = InFlightStartGuard::acquire();
     if crate::EXITING.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("Application is quitting".to_string());
     }
@@ -328,7 +374,7 @@ pub async fn start(
     let mut mounted = false;
     for _ in 0..80 {
         if crate::EXITING.load(std::sync::atomic::Ordering::SeqCst) {
-            let mut doomed = ActiveVaultMount {
+            let doomed = ActiveVaultMount {
                 child: VaultChild::Process(Box::new(child)),
                 mountpoint: mountpoint.clone(),
                 kind,
@@ -337,8 +383,7 @@ pub async fn start(
                 teardown_failed: false,
                 exited: false,
             };
-            let _ = terminate(&mut doomed).await;
-            let _ = std::fs::remove_dir(&mountpoint);
+            terminate_or_retain_failed_startup(key, doomed).await;
             return Err("Application is quitting".to_string());
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -364,9 +409,16 @@ pub async fn start(
     }
 
     if !mounted {
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
-        let _ = std::fs::remove_dir(&mountpoint);
+        let doomed = ActiveVaultMount {
+            child: VaultChild::Process(Box::new(child)),
+            mountpoint: mountpoint.clone(),
+            kind,
+            display_name,
+            pid,
+            teardown_failed: false,
+            exited: false,
+        };
+        terminate_or_retain_failed_startup(key, doomed).await;
         return Err("Mount did not attach in time".to_string());
     }
 
@@ -386,9 +438,10 @@ pub async fn start(
         teardown_failed: false,
         exited: false,
     };
-    if let Err(mut rejected) = publish_vault_mount_with_exiting(key, entry, &crate::EXITING).await {
-        let _ = terminate(&mut rejected).await;
-        let _ = std::fs::remove_dir(&mountpoint);
+    if let Err(rejected) =
+        publish_vault_mount_with_exiting(key.clone(), entry, &crate::EXITING).await
+    {
+        terminate_or_retain_failed_startup(key, rejected).await;
         return Err("Application is quitting".to_string());
     }
     Ok(info)
@@ -460,13 +513,16 @@ where
 }
 
 /// Stop every active vault mount (app quit). Loops until no unattempted entry
-/// remains in `VAULT_MOUNTS` so an entry published concurrently right before
-/// `EXITING` cannot survive `stop_all` (vault_mount.rs:373). Failed teardowns
-/// stay tracked in `VAULT_MOUNTS` and return `Err(failures)` so quit stays
-/// retryable without disturbing mounts that already stopped.
+/// remains in `VAULT_MOUNTS` AND all in-flight `start` calls have settled, so
+/// an unpublished child starting concurrently with quit can never survive
+/// process exit (vault_mount.rs:373, 7AaE9B). Failed teardowns stay tracked in
+/// `VAULT_MOUNTS` and return `Err(failures)` so quit stays retryable without
+/// disturbing mounts that already stopped.
 pub async fn stop_all() -> Result<(), Vec<String>> {
+    const IN_FLIGHT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
     let mut failures = Vec::new();
     let mut failed_keys = std::collections::HashSet::new();
+    let mut waited_in_flight = false;
     loop {
         let entries: Vec<(String, Arc<AsyncMutex<ActiveVaultMount>>)> = {
             let active = VAULT_MOUNTS.lock().await;
@@ -477,7 +533,26 @@ pub async fn stop_all() -> Result<(), Vec<String>> {
                 .collect()
         };
         if entries.is_empty() {
-            break;
+            let mut rx = IN_FLIGHT_STARTS.subscribe();
+            if *rx.borrow_and_update() == 0 {
+                break;
+            }
+            if waited_in_flight {
+                failures.push(
+                    "Vault mount startup is still in progress; retry quit once it settles"
+                        .to_string(),
+                );
+                break;
+            }
+            waited_in_flight = true;
+            let drained =
+                tokio::time::timeout(IN_FLIGHT_WAIT_TIMEOUT, rx.wait_for(|count| *count == 0))
+                    .await;
+            if drained.is_err() {
+                failures.push("Vault mount startup did not settle in time; retry quit".to_string());
+                break;
+            }
+            continue;
         }
         for (key, entry_arc) in entries {
             let mut entry = entry_arc.lock().await;
@@ -590,7 +665,7 @@ mod tests {
     #[test]
     fn terminate_bounds_every_post_kill_wait() {
         let src = include_str!("vault_mount.rs");
-        let start = src.find("async fn terminate").expect("terminate");
+        let start = src.find("async fn terminate(").expect("terminate");
         let end = src[start..]
             .find("\n}\n")
             .map(|i| start + i)
@@ -851,5 +926,100 @@ mod tests {
             "vault mount publication must be refused once EXITING is set"
         );
         assert!(!VAULT_MOUNTS.lock().await.contains_key(&key));
+    }
+
+    /// 7AaEWt: if terminating an unpublished startup child fails to confirm
+    /// exit within the deadlines, it must remain tracked in `VAULT_MOUNTS`
+    /// with `teardown_failed = true` so Stop/Lock/Quit can retry cleanly once
+    /// the child exits.
+    #[tokio::test(start_paused = true)]
+    async fn startup_failure_retains_unexited_child_for_retry_stop() {
+        let _vault_test = TEST_VAULT_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mp = dir.path().join("vault-startup-stuck-mp");
+        std::fs::create_dir_all(&mp).unwrap();
+        let key = "vault-startup-timeout-stuck".to_string();
+        let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let doomed = ActiveVaultMount {
+            child: VaultChild::NeverResolves(Arc::clone(&kills)),
+            mountpoint: mp.clone(),
+            #[cfg(target_os = "linux")]
+            kind: "aerovault".to_string(),
+            #[cfg(target_os = "linux")]
+            display_name: "Stuck Startup".to_string(),
+            #[cfg(unix)]
+            pid: 0,
+            teardown_failed: false,
+            exited: false,
+        };
+
+        terminate_or_retain_failed_startup(key.clone(), doomed).await;
+        assert!(kills.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        let retained = VAULT_MOUNTS
+            .lock()
+            .await
+            .get(&key)
+            .cloned()
+            .expect("unexited startup child must stay tracked in VAULT_MOUNTS");
+        assert!(retained.lock().await.teardown_failed);
+
+        // Once child exits, retry stop cleans it up and removes the entry.
+        retained.lock().await.child = VaultChild::ExitsImmediately;
+        stop(&key)
+            .await
+            .expect("retry stop cleans up retained startup child");
+        assert!(!VAULT_MOUNTS.lock().await.contains_key(&key));
+        assert!(!mp.exists());
+    }
+
+    /// 7AaE9B: `stop_all` must wait for any in-flight `start` to settle before
+    /// returning so an unpublished child starting concurrently with quit can
+    /// never survive process exit.
+    #[tokio::test]
+    async fn stop_all_waits_for_in_flight_start_before_completing() {
+        let _vault_test = TEST_VAULT_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mp = dir.path().join("vault-inflight-mp");
+        std::fs::create_dir_all(&mp).unwrap();
+        let key = "vault-inflight-start-race".to_string();
+
+        let guard = InFlightStartGuard::acquire();
+        let mut stop_task = tokio::spawn(async move { stop_all().await });
+
+        // While start is still in flight, stop_all must not complete yet.
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(40), &mut stop_task).await;
+        assert!(
+            early.is_err(),
+            "stop_all must wait for in-flight vault start before returning"
+        );
+
+        // In-flight start publishes a mount right before dropping its guard.
+        VAULT_MOUNTS.lock().await.insert(
+            key.clone(),
+            Arc::new(AsyncMutex::new(ActiveVaultMount {
+                child: VaultChild::ExitsImmediately,
+                mountpoint: mp.clone(),
+                #[cfg(target_os = "linux")]
+                kind: "aerovault".to_string(),
+                #[cfg(target_os = "linux")]
+                display_name: "InFlight".to_string(),
+                #[cfg(unix)]
+                pid: 0,
+                teardown_failed: false,
+                exited: false,
+            })),
+        );
+        drop(guard);
+
+        stop_task
+            .await
+            .unwrap()
+            .expect("stop_all drains in-flight start and tears down its child");
+        assert!(
+            !VAULT_MOUNTS.lock().await.contains_key(&key),
+            "no child from an overlapping start may survive stop_all"
+        );
+        assert!(!mp.exists());
     }
 }
