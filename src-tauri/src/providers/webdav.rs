@@ -5489,6 +5489,18 @@ impl NextcloudMultipartHandle {
 
 #[async_trait]
 impl StorageProvider for WebDavProvider {
+    /// An absolute path in the form every request resolves it to: under the
+    /// files root found at connect time (`/docs` and `<root>docs` are one
+    /// folder on Nextcloud). A relative path is left as it is, since
+    /// [`Self::resolve_root`] would read it from the root.
+    fn canonical_path(&self, path: &str) -> String {
+        if path.starts_with('/') {
+            self.resolve_root(path)
+        } else {
+            path.to_string()
+        }
+    }
+
     fn sync_owner_identity(&self) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
         use secrecy::ExposeSecret;
         if upstream_account_unverified(self.config.provider_id.as_deref(), &self.config.url) {

@@ -3268,6 +3268,16 @@ pub trait StorageProvider: Send + Sync {
         Ok(None)
     }
 
+    /// The one spelling of `path` among those this provider reads as the same
+    /// resource. A provider whose files live under a root found at connect
+    /// time (WebDAV on Nextcloud: `/remote.php/dav/files/<user>/`) reads
+    /// `/docs` and `<root>docs` as one folder, so a layer that compares paths
+    /// (the crypt overlay's folder) must compare this form. Relative paths
+    /// and providers with a single spelling are returned unchanged.
+    fn canonical_path(&self, path: &str) -> String {
+        path.to_string()
+    }
+
     /// Downcast to concrete provider type for provider-specific operations
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 

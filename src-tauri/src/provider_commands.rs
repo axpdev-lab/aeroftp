@@ -78,6 +78,11 @@ struct CachedCryptOverlay {
     scope: String,
     /// Wire tag: `"rclone-crypt"` | `"aerocrypt"`.
     kind: String,
+    /// The folder the provider reads `/` as, normalized (`""` = `/` itself):
+    /// on a provider whose files live under a root (Nextcloud) a raw path
+    /// names the same folder with or without it, and the raw-write guard
+    /// reads it both ways.
+    provider_root: String,
     /// Connection generation this cache belongs to.
     generation: u64,
 }
@@ -322,12 +327,14 @@ impl ProviderState {
                     .is_some_and(|tail| tail.starts_with('/'))
         };
         let expected_encrypted = expected_scope.as_deref().is_some_and(within);
-        let live_encrypted = live_overlay.as_ref().is_some_and(|p| within(p.scope()));
+        let live_encrypted = live_overlay
+            .as_ref()
+            .is_some_and(|p| within(p.bound_scope()));
         if expected_encrypted != require_crypt_overlay
             || live_encrypted != expected_encrypted
             || live_overlay
                 .as_ref()
-                .is_some_and(|p| expected_scope.as_deref() != Some(p.scope()))
+                .is_some_and(|p| expected_scope.as_deref() != Some(p.bound_scope()))
         {
             return Err(format!("{CONNECTION_CHANGED_MARKER}: the restored profile crypt scope does not match the active overlay"));
         }
@@ -920,10 +927,10 @@ impl ProviderState {
             return Ok(());
         }
         if !paths.is_empty() {
-            if let Some(scope) = self.cached_overlay_scope() {
+            if let Some((scope, root)) = self.cached_overlay_scope() {
                 if paths
                     .iter()
-                    .all(|p| Self::path_is_outside_crypt_scope(&scope, p))
+                    .all(|p| Self::path_is_outside_crypt_scope_in_every_spelling(&scope, &root, p))
                 {
                     return Ok(());
                 }
@@ -971,6 +978,40 @@ impl ProviderState {
             && !anchor.starts_with(&format!("{}/", target))
     }
 
+    /// [`Self::path_is_outside_crypt_scope`] for every spelling of `path`
+    /// and of `scope` that a provider whose files live under `root` reads as
+    /// the same folder. Outside only when outside in each pairing: a raw
+    /// write that one reading places in the anchor stays refused.
+    fn path_is_outside_crypt_scope_in_every_spelling(scope: &str, root: &str, path: &str) -> bool {
+        let scopes = Self::root_spellings(root, scope);
+        Self::root_spellings(root, path).iter().all(|path| {
+            scopes
+                .iter()
+                .all(|scope| Self::path_is_outside_crypt_scope(scope, path))
+        })
+    }
+
+    /// `path` as written, with `root` before it, and without `root` when it
+    /// starts with it (compared case-folded and with backslashes read as
+    /// separators, as the guard compares). Only `path` itself when there is
+    /// no root or the path is relative.
+    fn root_spellings(root: &str, path: &str) -> Vec<String> {
+        let mut spellings = vec![path.to_string()];
+        if root.is_empty() || !path.starts_with('/') {
+            return spellings;
+        }
+        spellings.push(format!("{root}{path}"));
+        let normalized = crate::crypt_overlay_provider::norm_anchor(&path.replace('\\', "/"));
+        let folded_root = root.to_ascii_lowercase();
+        let folded = normalized.to_ascii_lowercase();
+        if folded == folded_root {
+            spellings.push("/".to_string());
+        } else if folded.starts_with(&format!("{folded_root}/")) {
+            spellings.push(normalized[root.len()..].to_string());
+        }
+        spellings
+    }
+
     pub fn arm_crypt_capability(&self) {
         self.active_crypt_overlay.store(true, Ordering::SeqCst);
         self.overlay_wrapped.store(false, Ordering::SeqCst);
@@ -991,8 +1032,20 @@ impl ProviderState {
                 keys,
                 scope,
                 kind,
+                provider_root: String::new(),
                 generation,
             });
+        }
+    }
+
+    /// Record the provider's root (see [`CachedCryptOverlay::provider_root`])
+    /// on the key cache of the live connection.
+    fn note_overlay_provider_root(&self, root: String) {
+        let live = self.connection_generation.load(Ordering::SeqCst);
+        if let Ok(mut slot) = self.cached_overlay.lock() {
+            if let Some(cached) = slot.as_mut().filter(|c| c.generation == live) {
+                cached.provider_root = root;
+            }
         }
     }
 
@@ -1091,11 +1144,12 @@ impl ProviderState {
     /// cache is still live for the current generation. Survives a scope-out
     /// unwrap (`provider_clear_crypt_overlay { full: false }`), which is exactly
     /// the window the mixed-mode write guard has to reason about.
-    fn cached_overlay_scope(&self) -> Option<String> {
+    /// Returned with the provider's root, `(scope, root)`.
+    fn cached_overlay_scope(&self) -> Option<(String, String)> {
         let live = self.connection_generation.load(Ordering::SeqCst);
         let slot = self.cached_overlay.lock().ok()?;
         match slot.as_ref() {
-            Some(c) if c.generation == live => Some(c.scope.clone()),
+            Some(c) if c.generation == live => Some((c.scope.clone(), c.provider_root.clone())),
             _ => None,
         }
     }
@@ -3617,9 +3671,10 @@ async fn provider_apply_crypt_overlay_inner(
         }) {
             state.store_overlay_key_cache(
                 dec.keys().clone(),
-                dec.scope().to_string(),
+                dec.bound_scope().to_string(),
                 dec.keys().kind_str().to_string(),
             );
+            state.note_overlay_provider_root(dec.provider_root());
         }
     }
     state.set_overlay_activation_id(params.activation_id);
@@ -20525,6 +20580,68 @@ mod tests {
         assert!(!out("/Vault", "file.txt"));
         assert!(!out("/Vault", "sub/dir"));
         assert!(!out("/Vault", " /other/file"));
+    }
+
+    /// While the overlay is set aside on a provider whose files live under a
+    /// root, a raw path names a folder with or without that root: the guard
+    /// reads it both ways, against the folder bound either way.
+    #[test]
+    fn raw_write_guard_reads_a_path_with_and_without_the_provider_root() {
+        let root = "/remote.php/dav/files/user";
+        let out = |scope: &str, path: &str| {
+            ProviderState::path_is_outside_crypt_scope_in_every_spelling(scope, root, path)
+        };
+        for scope in ["/Vault", "/remote.php/dav/files/user/Vault"] {
+            assert!(!out(scope, "/Vault/x.txt"), "{scope}");
+            assert!(
+                !out(scope, "/remote.php/dav/files/user/Vault/x.txt"),
+                "{scope}"
+            );
+            assert!(
+                !out(scope, "/REMOTE.PHP/dav/files/user/vault/x.txt"),
+                "{scope}"
+            );
+            assert!(!out(scope, "/remote.php/dav/files/user"), "{scope}");
+            assert!(!out(scope, "/"), "{scope}");
+            assert!(out(scope, "/Other/x.txt"), "{scope}");
+            assert!(
+                out(scope, "/remote.php/dav/files/user/Other/x.txt"),
+                "{scope}"
+            );
+        }
+        // The whole account, bound either way: nothing is outside.
+        assert!(!out("", "/Other/x.txt"));
+        assert!(!out("/remote.php/dav/files/user", "/Other/x.txt"));
+        // No root: the path alone, as before.
+        let single = |scope: &str, path: &str| {
+            ProviderState::path_is_outside_crypt_scope_in_every_spelling(scope, "", path)
+        };
+        assert!(!single("/Vault", "/Vault/x.txt"));
+        assert!(single("/Vault", "/remote.php/dav/files/user/Vault/x.txt"));
+
+        // Through the guard, with the root noted on the live key cache.
+        let state = ProviderState::new();
+        state.active_crypt_overlay.store(true, Ordering::SeqCst);
+        state.overlay_wrapped.store(false, Ordering::SeqCst);
+        state.store_overlay_key_cache(
+            crate::crypt_overlay_provider::OverlayKeys::Rclone(rclone_compare_keys(true)),
+            "/remote.php/dav/files/user/Vault".to_string(),
+            "rclone-crypt".to_string(),
+        );
+        state.note_overlay_provider_root(root.to_string());
+        assert!(state
+            .guard_no_raw_crypt_write_outside("Upload", &["/Vault/x.txt"])
+            .is_err());
+        assert!(state
+            .guard_no_raw_crypt_write_outside("Rename", &["/Other/a", "/Vault/b"])
+            .is_err());
+        assert!(state
+            .guard_no_raw_crypt_write_outside("Upload", &["/Other/x.txt"])
+            .is_ok());
+        // A root noted for an older connection does not apply.
+        state.invalidate_overlay_key_cache();
+        state.note_overlay_provider_root(root.to_string());
+        assert!(state.cached_overlay_scope().is_none());
     }
 
     #[test]

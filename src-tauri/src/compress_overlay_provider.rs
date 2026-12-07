@@ -316,6 +316,11 @@ impl StorageProvider for CompressOverlayProvider {
         self
     }
 
+    /// Compression keeps every name, so the spelling is the wrapped one's.
+    fn canonical_path(&self, path: &str) -> String {
+        self.inner.canonical_path(path)
+    }
+
     fn provider_type(&self) -> ProviderType {
         self.inner.provider_type()
     }

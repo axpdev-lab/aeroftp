@@ -4475,10 +4475,12 @@ async fn wrap_aerocloud_connection(
 /// and passes everything else through as plaintext, so an out-of-scope target
 /// (a folder persisted under a previous login home, or a hand-set absolute
 /// path) would upload cleartext next to the vault it was meant to protect.
-/// The containment test mirrors [`encode_plain_target`]'s: the anchor itself
-/// and descendants under `"{scope}/"` are in scope, anything else is not. A
-/// provider without a crypt overlay, a whole-remote scope (`""`) and a
-/// relative target (encrypted in full) are all unrestricted.
+/// The containment test is the overlay's own
+/// ([`crypt_overlay_provider::CryptOverlayProvider::covers`]):
+/// the anchor itself and the paths below it, in either spelling the provider
+/// reads as the same folder, are in scope, anything else is not. A provider
+/// without a crypt overlay, a whole-remote scope and a relative target
+/// (encrypted in full) are all unrestricted.
 fn ensure_remote_folder_within_overlay(
     provider: &mut dyn StorageProvider,
     remote_folder: &str,
@@ -4489,12 +4491,7 @@ fn ensure_remote_folder_within_overlay(
     else {
         return Ok(());
     };
-    let scope = overlay.scope();
-    if scope.is_empty() || !remote_folder.starts_with('/') {
-        return Ok(());
-    }
-    let target = crypt_overlay_provider::comparison_path(remote_folder);
-    if target == scope || target.strip_prefix(&format!("{scope}/")).is_some() {
+    if overlay.covers(remote_folder) {
         return Ok(());
     }
     Err(
