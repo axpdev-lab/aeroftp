@@ -506,10 +506,6 @@ export const getDefaultPort = (type: ProviderType): number => {
     return connectionProtocol(type)?.defaultPort ?? 21;
 };
 
-export const isOAuthProtocol = (type: ProviderType): boolean => {
-    return getProtocolInfo(type)?.isOAuth ?? false;
-};
-
 export const ProtocolSelector: React.FC<ProtocolSelectorProps> = ({
     value,
     onChange,
@@ -1715,67 +1711,6 @@ export const ProtocolIcon: React.FC<{ protocol?: ProviderType; size?: number; cl
     return (
         <span className={`inline-flex items-center ${className}`} title={t(`protocol.${info.type}Desc`)}>
             {React.cloneElement(info.icon as React.ReactElement, { size })}
-        </span>
-    );
-};
-
-// Protocol badge with name
-export const ProtocolBadge: React.FC<{ protocol?: ProviderType; className?: string }> = ({
-    protocol = 'ftp',
-    className = '',
-}) => {
-    const info = getProtocolInfo(protocol);
-    if (!info) return null;
-
-    const colorClass: Record<ProviderType, string> = {
-        ftp: 'bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300',
-        ftps: 'bg-green-100 text-green-700 dark:bg-green-900 dark:text-green-300',
-        sftp: 'bg-purple-100 text-purple-700 dark:bg-purple-900 dark:text-purple-300',
-        scp: 'bg-purple-100 text-purple-700 dark:bg-purple-900 dark:text-purple-300',
-        webdav: 'bg-orange-100 text-orange-700 dark:bg-orange-900 dark:text-orange-300',
-        s3: 'bg-amber-100 text-amber-700 dark:bg-amber-900 dark:text-amber-300',
-        aerocloud: 'bg-sky-100 text-sky-700 dark:bg-sky-900 dark:text-sky-300',
-        googledrive: 'bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300',
-        googlephotos: 'bg-amber-100 text-amber-700 dark:bg-amber-900 dark:text-amber-300',
-        dropbox: 'bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300',
-        onedrive: 'bg-sky-100 text-sky-700 dark:bg-sky-900 dark:text-sky-300',
-        mega: 'bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300',
-        proton: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
-        box: 'bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300',
-        pcloud: 'bg-cyan-100 text-cyan-700 dark:bg-cyan-900 dark:text-cyan-300',
-        azure: 'bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300',
-        filen: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-300',
-        internxt: 'bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300',
-        kdrive: 'bg-sky-100 text-sky-700 dark:bg-sky-900 dark:text-sky-300',
-        jottacloud: 'bg-purple-100 text-purple-700 dark:bg-purple-900 dark:text-purple-300',
-        drime: 'bg-green-100 text-green-700 dark:bg-green-900 dark:text-green-300',
-        fourshared: 'bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300',
-        zohoworkdrive: 'bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300',
-        filelu: 'bg-sky-100 text-sky-700 dark:bg-sky-900 dark:text-sky-300',
-        koofr: 'bg-green-100 text-green-700 dark:bg-green-900 dark:text-green-300',
-        opendrive: 'bg-cyan-100 text-cyan-700 dark:bg-cyan-900 dark:text-cyan-300',
-        yandexdisk: 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900 dark:text-yellow-300',
-        github: 'bg-gray-100 text-gray-700 dark:bg-gray-900 dark:text-gray-300',
-        gitlab: 'bg-orange-100 text-orange-700 dark:bg-orange-900 dark:text-orange-300',
-        swift: 'bg-purple-100 text-purple-700 dark:bg-purple-900 dark:text-purple-300',
-        immich: 'bg-pink-100 text-pink-700 dark:bg-pink-900 dark:text-pink-300',
-        twake: 'bg-sky-100 text-sky-700 dark:bg-sky-900 dark:text-sky-300',
-        imagekit: 'bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-300',
-        uploadcare: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-300',
-        cloudinary: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900 dark:text-indigo-300',
-        backblaze: 'bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300',
-        // AeroShare friend (the badge is never reached for "peer": ServerBadges
-        // renders a dedicated violet chip; this entry only satisfies the
-        // exhaustive Record<ProviderType, string>).
-        peer: 'bg-violet-100 text-violet-700 dark:bg-violet-900 dark:text-violet-300',
-        // Portable MTP/WPD session (opened from PLACES, not the connect form).
-        mtp: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
-    };
-
-    return (
-        <span className={`inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded-full font-medium ${colorClass[protocol]} ${className}`}>
-            {info.icon}
-            {info.name}
         </span>
     );
 };

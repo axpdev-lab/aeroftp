@@ -935,4 +935,3 @@ void main() {
 };
 
 export type WebGLShaderName = keyof typeof SHADERS;
-export const SHADER_NAMES = Object.keys(SHADERS) as WebGLShaderName[];
