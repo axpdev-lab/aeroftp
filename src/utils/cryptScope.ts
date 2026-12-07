@@ -60,8 +60,12 @@ export type PlacePath = (path: string) => Promise<string>;
  * the session cannot place come back as given.
  */
 export const placeRemotePath = async (path: string | null | undefined, place: PlacePath): Promise<string | null> => {
-  if (!path || !path.startsWith('/') || !normCryptScope(path)) return path ?? null;
-  return place(path).catch(() => path);
+  if (!path || !path.startsWith('/')) return path ?? null;
+  // Tidied first (`//`, `.`), as the backend reads a path before it places it:
+  // a root spelled with a doubled slash is the root, never a folder below it.
+  const tidy = normCryptScope(path);
+  if (!tidy) return path;
+  return place(tidy).catch(() => path);
 };
 
 /**

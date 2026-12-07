@@ -51,6 +51,22 @@
       "placed": "/remote.php/dav/files/alice/VaultX/x.bin"
     },
     {
+      "path": "/./Vault",
+      "placed": "/remote.php/dav/files/alice/Vault"
+    },
+    {
+      "path": "//Vault//x.bin",
+      "placed": "/remote.php/dav/files/alice/Vault/x.bin"
+    },
+    {
+      "path": "/remote.php//dav/files/alice/./Vault/x.bin",
+      "placed": "/remote.php/dav/files/alice/Vault/x.bin"
+    },
+    {
+      "path": "/./remote.php/dav/files/alice/Vault/",
+      "placed": "/remote.php/dav/files/alice/Vault/"
+    },
+    {
       "path": "/",
       "placed": "/"
     },
@@ -123,6 +139,18 @@
       "inScope": true
     },
     {
+      "case": "dotted folder, doubled-slash path",
+      "scope": "/./Vault",
+      "path": "/remote.php//dav/files/alice/./Vault/x.bin",
+      "inScope": true
+    },
+    {
+      "case": "full folder, dotted path of a sibling",
+      "scope": "/remote.php/dav/files/alice/Vault",
+      "path": "/./VaultX/x.bin",
+      "inScope": false
+    },
+    {
       "case": "the connect opens the folder, both short",
       "scope": "/Vault",
       "start": "/Vault",
@@ -157,6 +185,12 @@
       "scope": "/Vault",
       "start": "/Other",
       "opensOutside": true
+    },
+    {
+      "case": "the connect opens the folder written with a doubled slash",
+      "scope": "/Vault",
+      "start": "/remote.php//dav/files/alice/Vault",
+      "opensOutside": false
     }
   ]
 }

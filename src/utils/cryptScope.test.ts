@@ -332,4 +332,20 @@ describe('one folder in two spellings (src/shared/placed-path-cases.json)', () =
     const gone: PlacePath = async () => { throw new Error('not connected'); };
     expect(await placeRemotePath('/Vault', gone)).toBe('/Vault');
   });
+
+  // A folder an import wrote with a doubled slash or a `.` step is the folder:
+  // it is tidied before the session places it, so a placer that recognizes
+  // only the plain root spelling never prefixes the root a second time.
+  it('tidies a path before the session places it', async () => {
+    const root = placedPathCases.root.replace(/\/$/, '');
+    const plainOnly: PlacePath = async (path) => (path === root || path.startsWith(`${root}/`) ? path : `${root}${path}`);
+    const folder = `${root}/Vault`;
+    for (const written of ['/remote.php//dav/files/alice/Vault', '/./remote.php/dav/files/alice/Vault', `${root}//Vault/`, '//Vault']) {
+      expect(normCryptScope(await placeRemotePath(written, plainOnly)), written).toBe(folder);
+    }
+    // The start folder in one spelling, the folder in the other: one folder.
+    expect(connectLandsOutsideOverlay(await placeRemotePath(folder, plainOnly), await placeRemotePath('/remote.php//dav/files/alice/Vault', plainOnly))).toBe(false);
+    // The root written with a doubled slash is still the whole account.
+    expect(await placeRemotePath('//', plainOnly)).toBe('//');
+  });
 });

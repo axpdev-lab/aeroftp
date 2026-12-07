@@ -780,13 +780,15 @@ impl CryptOverlayProvider {
         self.scope = placed;
     }
 
-    /// An absolute `path` in the inner provider's own spelling; a relative
-    /// one unchanged.
+    /// `path` in the inner provider's own spelling. A relative path stays
+    /// relative unless the provider names the absolute path it requests for
+    /// it (WebDAV under a start folder written relative: `docs/x` is
+    /// `/docs/x`), so the anchor test reads where the request lands.
     fn canonical<'a>(&self, path: &'a str) -> std::borrow::Cow<'a, str> {
-        if !path.starts_with('/') {
+        let canonical = self.inner.canonical_path(path);
+        if !path.starts_with('/') && !canonical.starts_with('/') {
             return std::borrow::Cow::Borrowed(path);
         }
-        let canonical = self.inner.canonical_path(path);
         if canonical == path {
             std::borrow::Cow::Borrowed(path)
         } else {
@@ -5560,10 +5562,22 @@ pub(crate) mod tests {
         /// `seed`: paths below the root (`(name, is_dir)`), the root itself
         /// always present.
         pub(crate) async fn start(seed: &[(&str, bool)]) -> Self {
+            Self::serve(NC_ROOT, seed).await
+        }
+
+        /// A plain WebDAV server: `/` is a collection, so the provider keeps
+        /// the profile's start folder as its root instead of finding one.
+        /// `seed` as for [`Self::start`], below `/`.
+        pub(crate) async fn start_plain(seed: &[(&str, bool)]) -> Self {
+            Self::serve("/", seed).await
+        }
+
+        async fn serve(root: &'static str, seed: &[(&str, bool)]) -> Self {
+            let plain = root == "/";
             let mut tree = std::collections::BTreeMap::<String, (bool, usize)>::new();
-            tree.insert(NC_ROOT.trim_end_matches('/').to_string(), (true, 0));
+            tree.insert(root.trim_end_matches('/').to_string(), (true, 0));
             for (name, is_dir) in seed {
-                tree.insert(format!("{NC_ROOT}{name}"), (*is_dir, 64));
+                tree.insert(format!("{root}{name}"), (*is_dir, 64));
             }
             let tree = std::sync::Arc::new(std::sync::Mutex::new(tree));
             let bodies = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
@@ -5594,7 +5608,7 @@ pub(crate) mod tests {
                             )
                         };
                         match method.as_str() {
-                            "PROPFIND" if path == "/" => {
+                            "PROPFIND" if path == "/" && !plain => {
                                 (axum::http::StatusCode::METHOD_NOT_ALLOWED, Vec::new())
                             }
                             "PROPFIND" => {
@@ -5850,6 +5864,114 @@ pub(crate) mod tests {
             }
             overlay.disconnect().await.unwrap();
             overlay.connect().await.unwrap();
+        }
+    }
+
+    /// A plain WebDAV profile whose start folder is written relative
+    /// (`docs`) keeps it as its root: the overlay folder of that profile is
+    /// the start folder, and every spelling of a path in it (`docs/x` as the
+    /// panel lists it, `/docs/x`, `/x` from the root) is one file, written
+    /// encoded once under `/docs` and read back by name.
+    #[tokio::test]
+    async fn a_relative_start_folder_is_one_overlay_folder_in_every_spelling() {
+        let keys = rclone_keys(FilenameEncryption::Standard, true, "");
+        let encoded = keys.encode_name("report.txt", false).unwrap();
+        let server = NextcloudStandIn::start_plain(&[("docs", true)]).await;
+        let config = crate::providers::WebDavConfig {
+            url: server.origin.clone(),
+            username: "user".to_string(),
+            password: secrecy::SecretString::from("pass".to_string()),
+            initial_path: Some("docs".to_string()),
+            provider_id: None,
+            verify_cert: true,
+            anonymous: false,
+        };
+        let mut webdav = crate::providers::webdav::WebDavProvider::new(config).unwrap();
+        webdav.connect().await.unwrap();
+        // Absolute in, absolute out, never the start folder twice.
+        assert_eq!(webdav.canonical_path("/docs"), "/docs");
+        assert_eq!(webdav.canonical_path("/docs/x"), "/docs/x");
+        assert_eq!(webdav.canonical_path("/x"), "/docs/x");
+        // A relative path is requested under the start folder: same spelling.
+        assert_eq!(webdav.canonical_path("docs/x"), "/docs/x");
+        assert_eq!(webdav.canonical_path("x"), "/docs/x");
+        let mut overlay = CryptOverlayProvider::new(Box::new(webdav), keys, "docs");
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("report.txt");
+        std::fs::write(&local, b"quarterly figures").unwrap();
+        for target in ["docs/report.txt", "/docs/report.txt", "/report.txt"] {
+            server.seen.lock().unwrap().clear();
+            overlay
+                .upload(local.to_str().unwrap(), target, None)
+                .await
+                .unwrap();
+            assert_eq!(server.puts(), vec![format!("/docs/{encoded}")], "{target}");
+        }
+        for folder in ["docs", "/docs"] {
+            let names: Vec<String> = overlay
+                .list(folder)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect();
+            assert_eq!(names, vec!["report.txt".to_string()], "{folder}");
+        }
+        let back = dir.path().join("back.txt");
+        overlay
+            .download("docs/report.txt", back.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&back).unwrap(), b"quarterly figures");
+    }
+
+    /// A full-root path written with a `.` step or a doubled slash names the
+    /// same folder as the plain spelling: the overlay encodes it under the
+    /// folder, never under the root a second time. A path beside the folder
+    /// stays as written.
+    #[tokio::test]
+    async fn a_dotted_or_doubled_full_root_path_is_the_folder() {
+        let keys = rclone_keys(FilenameEncryption::Standard, true, "");
+        let encoded = keys.encode_name("report.txt", false).unwrap();
+        let server = NextcloudStandIn::start(&[("Vault", true), ("Public", true)]).await;
+        let webdav = server.provider(&server.origin).await;
+        let mut overlay =
+            CryptOverlayProvider::new(Box::new(webdav), keys, &format!("{NC_ROOT}Vault"));
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("report.txt");
+        std::fs::write(&local, b"quarterly figures").unwrap();
+        for target in [
+            format!("/.{NC_ROOT}Vault/report.txt"),
+            "/remote.php//dav/files/user/Vault/report.txt".to_string(),
+            format!("{NC_ROOT}./Vault//report.txt"),
+            "/Vault/report.txt".to_string(),
+            format!("{NC_ROOT}Vault/report.txt"),
+        ] {
+            server.seen.lock().unwrap().clear();
+            overlay
+                .upload(local.to_str().unwrap(), &target, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                server.puts(),
+                vec![format!("{NC_ROOT}Vault/{encoded}")],
+                "{target}"
+            );
+        }
+        for target in [
+            format!("/.{NC_ROOT}Public/report.txt"),
+            "/Public/report.txt".to_string(),
+        ] {
+            server.seen.lock().unwrap().clear();
+            overlay
+                .upload(local.to_str().unwrap(), &target, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                server.puts(),
+                vec![format!("{NC_ROOT}Public/report.txt")],
+                "{target}"
+            );
         }
     }
 
