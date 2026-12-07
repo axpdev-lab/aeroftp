@@ -4229,7 +4229,8 @@
             "invalid2FACode": "Ungültiger 2FA-Code. Bitte versuchen Sie es erneut.",
             "lockFailed": "Das Sperren ist fehlgeschlagen. Ihr Konto oder Tresor ist möglicherweise bereits gesperrt. Prüfen Sie den Status, bevor Sie es erneut versuchen.",
             "lockNotConfigured": "Es ist kein entsperrtes Konto oder Tresor mit Master-Passwort zum Sperren verfügbar.",
-            "lockContextChanged": "Das Konto oder die Sperreinstellungen wurden während der Anfrage geändert. Prüfen Sie den aktuellen Zustand, bevor Sie es erneut versuchen."
+            "lockContextChanged": "Das Konto oder die Sperreinstellungen wurden während der Anfrage geändert. Prüfen Sie den aktuellen Zustand, bevor Sie es erneut versuchen.",
+            "throttled": "Zu viele falsche Passwörter. Bitte versuchen Sie es in {seconds} s erneut."
         },
         "folderOverwrite": {
             "title": "Ordner existiert bereits",

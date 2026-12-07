@@ -4229,7 +4229,8 @@
             "invalid2FACode": "Kode 2FA tidak valid. Silakan coba lagi.",
             "lockFailed": "Penguncian gagal. Akun atau brankas Anda mungkin sudah terkunci. Periksa statusnya sebelum mencoba lagi.",
             "lockNotConfigured": "Tidak ada akun yang terbuka atau brankas dengan kata sandi utama yang tersedia untuk dikunci.",
-            "lockContextChanged": "Akun atau pengaturan penguncian berubah selama permintaan. Periksa keadaan saat ini sebelum mencoba lagi."
+            "lockContextChanged": "Akun atau pengaturan penguncian berubah selama permintaan. Periksa keadaan saat ini sebelum mencoba lagi.",
+            "throttled": "Terlalu banyak kata sandi salah. Coba lagi dalam {seconds} dtk."
         },
         "folderOverwrite": {
             "title": "Folder Sudah Ada",

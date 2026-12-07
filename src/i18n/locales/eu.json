@@ -4229,7 +4229,8 @@
             "invalid2FACode": "2FA kode baliogabea. Mesedez, saiatu berriro.",
             "lockFailed": "Blokeoak huts egin du. Baliteke zure kontua edo kutxa gotorra dagoeneko blokeatuta egotea. Egiaztatu haien egoera berriro saiatu aurretik.",
             "lockNotConfigured": "Ez dago blokeatzeko kontu desblokeaturik edo pasahitz nagusidun kutxa gotorrik erabilgarri.",
-            "lockContextChanged": "Kontua edo blokeo-ezarpenak aldatu dira eskaeran zehar. Egiaztatu uneko egoera berriro saiatu aurretik."
+            "lockContextChanged": "Kontua edo blokeo-ezarpenak aldatu dira eskaeran zehar. Egiaztatu uneko egoera berriro saiatu aurretik.",
+            "throttled": "Pasahitz oker gehiegi. Saiatu berriro {seconds} s barru."
         },
         "folderOverwrite": {
             "title": "Karpeta badago lehendik",

@@ -4229,7 +4229,8 @@
             "invalid2FACode": "Código 2FA non válido. Por favor, ténteo de novo.",
             "lockFailed": "Fallou o bloqueo. Pode que a túa conta ou bóveda xa estean bloqueadas. Comproba o seu estado antes de tentalo de novo.",
             "lockNotConfigured": "Non hai ningunha conta desbloqueada nin bóveda con contrasinal mestre dispoñible para bloquear.",
-            "lockContextChanged": "A conta ou a configuración de bloqueo cambiaron durante a solicitude. Comproba o estado actual antes de tentalo de novo."
+            "lockContextChanged": "A conta ou a configuración de bloqueo cambiaron durante a solicitude. Comproba o estado actual antes de tentalo de novo.",
+            "throttled": "Demasiados contrasinais incorrectos. Tenta de novo en {seconds} s."
         },
         "folderOverwrite": {
             "title": "Cartafol xa existe",
