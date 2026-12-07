@@ -7580,26 +7580,6 @@ pub struct MultiPathConfig {
     pub parallel_pairs: bool,
 }
 
-/// Load multi-path config from disk
-pub fn load_multi_path_config() -> MultiPathConfig {
-    load_multi_path_config_unlocked()
-}
-
-fn load_multi_path_config_unlocked() -> MultiPathConfig {
-    let Some(dir) = crate::portable::aeroftp_data_root() else {
-        return MultiPathConfig::default();
-    };
-    let path = dir.join("multi_path.json");
-    if path.exists() {
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    } else {
-        MultiPathConfig::default()
-    }
-}
-
 /// Strict load for the write path at an explicit location: a missing file
 /// is the default, a file that exists but cannot be read or parsed is an
 /// error, so a mutator never treats it as empty and overwrites what it
