@@ -285,9 +285,6 @@ export async function seedActiveSettingFromLegacyGlobal<T>(
 export const setActiveUserSetting = <T = unknown>(scope: string, value: T): Promise<void> =>
     invoke<void>('user_partitions_set_active_setting', { scope, value });
 
-export const deleteActiveUserSetting = (scope: string): Promise<void> =>
-    invoke<void>('user_partitions_delete_active_setting', { scope });
-
 // MU-7: cross-user dedup match metadata. The backend returns only public
 // fields about the OTHER user account that already saved the same profile.
 // The encrypted profile blob never leaves its owner's partition.
