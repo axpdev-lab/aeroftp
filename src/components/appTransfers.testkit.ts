@@ -360,6 +360,7 @@ export function fixture(options: Options = {}) {
     refreshLocalPanelForPath, loadRemoteFiles, loadLocalFiles, crossPanelDropRef, setScanningState: vi.fn(), INITIAL_SCANNING_STATE,
     requestGitHubBatchCommitMessage, setGitHubSyncWarning: vi.fn(),
     fileClipboardRef: { current: null as null | { files: ClipboardFiles; isRemote: boolean; sourceDir: string; operation: 'cut' | 'copy' } },
+    quitPendingRef: { current: false },
     setHasClipboard: vi.fn(),
     parentDir: (path: string) => path.slice(0, path.lastIndexOf('/')) || '/',
   };

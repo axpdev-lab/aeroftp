@@ -80,6 +80,18 @@ pub struct FileComparison {
     /// Exact prior entry that authorized this pair. NFC equality alone is not ownership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_key: Option<String>,
+    /// Exact active recovery fence key(s) from `pending_recovery_keys` matched
+    /// to this specific pair by the classifier (exact or ownership-verified
+    /// alias fallback), carried into writeback so verified recovery retires
+    /// the original fence without touching unrelated Unicode twins (7AaEWr).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_fence_keys: Vec<String>,
+    /// Observed active intent token(s) for `recovery_fence_keys` at compare
+    /// time. Writeback retires these tokens conditionally (`WHERE pair=?1 AND
+    /// token=?2`) so a newer run's replacement fence on the same key is never
+    /// overwritten or cleared (7Aa1QT, 7Aa1RE).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_fence_tokens: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_relative_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3392,6 +3404,12 @@ pub struct SyncIndex {
     /// See [`fence_index`].
     #[serde(skip)]
     pub pending_recovery_keys: std::collections::HashSet<String>,
+    /// Observed active intent token for each path in `pending_recovery_keys`
+    /// (`path -> intents.token`), carried into `FileComparison.recovery_fence_tokens`
+    /// so publication retires only the exact fence generation observed at
+    /// compare time (7Aa1QT, 7Aa1RE). Never persisted.
+    #[serde(skip)]
+    pub pending_recovery_tokens: HashMap<String, String>,
     /// Keys of an index that records no target (written before targets were
     /// recorded, or by AeroCloud): history for change detection, never
     /// authority for a deletion. A key here still feeds the comparison of
@@ -3424,6 +3442,7 @@ impl SyncIndex {
             cloud_remote_metadata: Default::default(),
             unverified_keys: Default::default(),
             pending_recovery_keys: Default::default(),
+            pending_recovery_tokens: Default::default(),
             target_identity: None,
             history_only_keys: Default::default(),
             read_seq: None,
@@ -3435,6 +3454,11 @@ impl SyncIndex {
 thread_local! {
     /// Test seam: makes the next directory sync on this thread fail.
     static FAIL_NEXT_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_dir_sync_for_test() {
+    FAIL_NEXT_DIR_SYNC.with(|fail| fail.set(true));
 }
 
 /// Sync the folder holding `path`, where the platform can (a directory
@@ -3462,15 +3486,32 @@ fn sync_parent_dir(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomic write: write to temp file, then rename to target path.
-/// Prevents corruption from crash/power-loss during write.
-pub(crate) fn atomic_write(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+enum AtomicWriteError {
+    BeforeRename(String),
+    AfterRename(String),
+}
+
+impl AtomicWriteError {
+    fn into_string(self) -> String {
+        match self {
+            Self::BeforeRename(msg) | Self::AfterRename(msg) => msg,
+        }
+    }
+}
+
+fn atomic_write_checked(path: &std::path::Path, data: &[u8]) -> Result<(), AtomicWriteError> {
     let _lock = ATOMIC_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    use std::io::Write;
     let file_name = path
         .file_name()
-        .ok_or_else(|| format!("Atomic-write target has no file name: {}", path.display()))?
+        .ok_or_else(|| {
+            AtomicWriteError::BeforeRename(format!(
+                "Atomic-write target has no file name: {}",
+                path.display()
+            ))
+        })?
         .to_string_lossy();
     // Several commands now run on the blocking pool and can save the same
     // config family concurrently. A fixed `.tmp` sibling lets one writer
@@ -3480,35 +3521,76 @@ pub(crate) fn atomic_write(path: &std::path::Path, data: &[u8]) -> Result<(), St
         ".{file_name}.{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
+    let mut renamed = false;
     let result = (|| {
         let mut tmp = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)
-            .map_err(|e| format!("Failed to create temp file {}: {}", tmp_path.display(), e))?;
-        tmp.write_all(data)
-            .map_err(|e| format!("Failed to write temp file {}: {}", tmp_path.display(), e))?;
-        tmp.sync_all()
-            .map_err(|e| format!("Failed to sync temp file {}: {}", tmp_path.display(), e))?;
+            .map_err(|e| {
+                AtomicWriteError::BeforeRename(format!(
+                    "Failed to create temp file {}: {}",
+                    tmp_path.display(),
+                    e
+                ))
+            })?;
+        tmp.write_all(data).map_err(|e| {
+            AtomicWriteError::BeforeRename(format!(
+                "Failed to write temp file {}: {}",
+                tmp_path.display(),
+                e
+            ))
+        })?;
+        tmp.sync_all().map_err(|e| {
+            AtomicWriteError::BeforeRename(format!(
+                "Failed to sync temp file {}: {}",
+                tmp_path.display(),
+                e
+            ))
+        })?;
         drop(tmp);
         std::fs::rename(&tmp_path, path).map_err(|e| {
-            format!(
+            AtomicWriteError::BeforeRename(format!(
                 "Failed to rename {} to {}: {}",
                 tmp_path.display(),
                 path.display(),
                 e
-            )
+            ))
         })?;
+        renamed = true;
         // The rename is durable only once the folder that names it is synced:
         // a crash before that can bring the old file back after its intent
         // fences were retired. A failure here is the write's failure, so the
-        // caller keeps the fences.
-        sync_parent_dir(path)
+        // caller keeps the fences (and checked callers roll back the renamed
+        // file; 7Abf1Z).
+        sync_parent_dir(path).map_err(AtomicWriteError::AfterRename)
     })();
-    if result.is_err() {
+    if result.is_err() && !renamed {
         let _ = std::fs::remove_file(&tmp_path);
     }
     result
+}
+
+/// Atomic write: write to temp file, then rename to target path.
+/// Prevents corruption from crash/power-loss during write.
+pub(crate) fn atomic_write(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    atomic_write_checked(path, data).map_err(AtomicWriteError::into_string)
+}
+
+fn rollback_index_file(path: &std::path::Path, previous_bytes: Option<&[u8]>) {
+    let restore_res = match previous_bytes {
+        Some(prev) => atomic_write(path, prev),
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        },
+    };
+    if let Err(restore_err) = restore_res {
+        tracing::warn!(
+            "Failed to roll back sync index after commit check/write failure: {restore_err}"
+        );
+    }
 }
 
 /// Get the directory where sync indices are stored
@@ -3576,9 +3658,10 @@ fn load_index_with_intents_in(
         Err(_) => quarantine_every_baseline(&tx, &pair, index.files.keys().cloned())?,
     }
     let pending = pending_intents_in(&tx, &pair)?;
+    let exact_pending = pending_intent_exact_paths_in(&tx, &pair)?;
     // Pending new files have no baseline yet, but still need visible recovery.
     let has_pending = !pending.is_empty();
-    fence_index(&mut index, &pending);
+    fence_index_with_exact(&mut index, &pending, &exact_pending);
     // Read in the transaction that read the file: a retirement published
     // after this read has a later tick.
     index.read_seq = Some(current_intent_tick(&tx)?);
@@ -3871,10 +3954,12 @@ fn recovery_only_view(mut index: SyncIndex) -> Option<SyncIndex> {
         return None;
     }
     let recovery = std::mem::take(&mut index.pending_recovery_keys);
+    let recovery_tokens = std::mem::take(&mut index.pending_recovery_tokens);
     let mut kept = SyncIndex::new(index.local_path.clone(), index.remote_path.clone());
     kept.profile_id = index.profile_id.clone();
     kept.unverified_keys = recovery.clone();
     kept.pending_recovery_keys = recovery;
+    kept.pending_recovery_tokens = recovery_tokens;
     kept.read_seq = index.read_seq;
     Some(kept)
 }
@@ -3963,6 +4048,8 @@ fn intent_connection_in(path: &Path) -> Result<rusqlite::Connection, String> {
         seq INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS intent_begun(token TEXT PRIMARY KEY, pair TEXT NOT NULL,
         seq INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS intent_exact(token TEXT NOT NULL, pair TEXT NOT NULL,
+        exact_path TEXT NOT NULL, PRIMARY KEY(token, exact_path));
         CREATE TABLE IF NOT EXISTS intent_retired(pair TEXT NOT NULL, path TEXT NOT NULL,
         seq INTEGER NOT NULL, PRIMARY KEY(pair,path));",
     )
@@ -3976,22 +4063,41 @@ fn import_archive_intents(
     journal: &SyncJournal,
 ) -> Result<(), String> {
     if !journal.completed {
-        insert_intent_fences(
-            conn,
-            pair,
-            journal
-                .entries
-                .iter()
-                .filter(|e| e.status != JournalEntryStatus::Completed && e.archive_state.is_some())
-                .map(|entry| {
-                    nfc_path(
-                        entry
-                            .baseline_key
-                            .as_deref()
-                            .unwrap_or(&entry.relative_path),
+        use rusqlite::OptionalExtension;
+        let mut legacy_paths = Vec::new();
+        for entry in journal
+            .entries
+            .iter()
+            .filter(|e| e.status != JournalEntryStatus::Completed && e.archive_state.is_some())
+        {
+            // Modern journals record an exact-path `intent_token` before
+            // archiving; when either that token OR a successor intent row at
+            // the entry's exact path already exists in `intents` (e.g. an NFD
+            // retry replaced token A with token B before crashing prior to
+            // saving the journal), do NOT synthesize an extra NFC fence row
+            // that would collide with an independent NFC twin (7Aa1Qx, 7Abf1R).
+            let exact_key = entry
+                .baseline_key
+                .as_deref()
+                .unwrap_or(&entry.relative_path);
+            if let Some(token) = entry.intent_token.as_deref() {
+                let exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM intents WHERE pair=?1 AND (token=?2 OR path=?3)",
+                        rusqlite::params![pair, token, exact_key],
+                        |row| row.get(0),
                     )
-                }),
-        )?;
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                if exists.is_some() {
+                    continue;
+                }
+            }
+            legacy_paths.push(nfc_path(exact_key));
+        }
+        if !legacy_paths.is_empty() {
+            insert_intent_fences(conn, pair, legacy_paths)?;
+        }
     }
     Ok(())
 }
@@ -4119,18 +4225,22 @@ fn refuse_a_stale_publication(
     let Some(earliest) = index.read_seq.or(earliest) else {
         return Ok(());
     };
+    // Both exemptions use EXACT spellings: a surviving NFD twin of a retired
+    // NFC entry must not count as the retired entry (7AOzFo), and a completed
+    // token for the NFD twin must not exempt a stale NFC entry that another
+    // writer retired (7AWzYV). The retirement rows themselves are stored
+    // NFC-normalized, so that query keeps the NFC form of the key.
     let stored_keys: std::collections::HashSet<String> = stored
-        .map(|stored| stored.files.keys().map(|key| nfc_path(key)).collect())
+        .map(|stored| stored.files.keys().cloned().collect())
         .unwrap_or_default();
     for key in index.files.keys() {
-        let key = nfc_path(key);
-        if completed.contains(&key) || stored_keys.contains(&key) {
+        if completed.contains(key) || stored_keys.contains(key) {
             continue;
         }
         let retired: Option<i64> = db
             .query_row(
                 "SELECT seq FROM intent_retired WHERE pair=?1 AND path=?2",
-                rusqlite::params![pair, key],
+                rusqlite::params![pair, nfc_path(key)],
                 |row| row.get(0),
             )
             .optional()
@@ -4142,22 +4252,58 @@ fn refuse_a_stale_publication(
     Ok(())
 }
 
-fn begin_intents_in(
+fn begin_intents_checked_in(
     conn: &mut rusqlite::Connection,
     pair: &str,
     paths: &[String],
+    expected_active: Option<&HashMap<String, String>>,
 ) -> Result<Vec<String>, String> {
+    use rusqlite::OptionalExtension;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let begun = next_intent_tick(&tx)?;
-    let mut tokens = Vec::with_capacity(paths.len());
+    // Key intents by EXACT path (deduplicating only identical exact strings
+    // within one batch) so independent Unicode twins (e.g. NFC vs NFD) never
+    // overwrite or share each other's active recovery fence token (7AaEWS,
+    // 7AaEWZ). `intent_retired` continues to store NFC for stale-publication
+    // checks across legacy normalized rows.
+    let mut order: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for path in paths {
+        if seen.insert(path.clone()) {
+            order.push(path.clone());
+        }
+    }
+    if let Some(expected) = expected_active {
+        // Guard against replacing a newer concurrent run's active fence on the
+        // exact recovery destination key (7Abf08): if an active row exists for
+        // `exact` whose token differs from what this cycle observed, abort
+        // without touching the newer fence.
+        for exact in &order {
+            let current: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT token, active FROM intents WHERE pair=?1 AND path=?2",
+                    rusqlite::params![pair, exact],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some((cur_tok, active)) = current {
+                if active != 0 && expected.get(exact).map(String::as_str) != Some(cur_tok.as_str())
+                {
+                    return Err("Sync intent was superseded; compare again".to_string());
+                }
+            }
+        }
+    }
+    let mut token_by_exact: HashMap<String, String> = HashMap::with_capacity(order.len());
+    for exact in order {
         let token = uuid::Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO intents(pair,path,token,active) VALUES(?1,?2,?3,1)
             ON CONFLICT(pair,path) DO UPDATE SET token=excluded.token,active=1",
-            rusqlite::params![pair, nfc_path(path), token],
+            rusqlite::params![pair, exact, token],
         )
         .map_err(|e| e.to_string())?;
         tx.execute(
@@ -4165,10 +4311,30 @@ fn begin_intents_in(
             rusqlite::params![token, pair, begun],
         )
         .map_err(|e| e.to_string())?;
-        tokens.push(token);
+        tx.execute(
+            "INSERT OR IGNORE INTO intent_exact(token,pair,exact_path) VALUES(?1,?2,?3)",
+            rusqlite::params![token, pair, exact],
+        )
+        .map_err(|e| e.to_string())?;
+        token_by_exact.insert(exact, token);
     }
     tx.commit().map_err(|e| e.to_string())?;
+    // Return one token per input position in request order so positional IPC
+    // callers (`remoteSyncRunner.ts` bulk batches) get `tokens.len() == paths.len()`
+    // (7AYfRb).
+    let tokens = paths
+        .iter()
+        .map(|path| token_by_exact[path].clone())
+        .collect();
     Ok(tokens)
+}
+
+fn begin_intents_in(
+    conn: &mut rusqlite::Connection,
+    pair: &str,
+    paths: &[String],
+) -> Result<Vec<String>, String> {
+    begin_intents_checked_in(conn, pair, paths, None)
 }
 
 pub fn begin_sync_intents(
@@ -4183,6 +4349,53 @@ pub fn begin_sync_intents(
     )
 }
 
+/// Like [`begin_sync_intents`], but refuses without replacing any existing
+/// `active = 1` intent row whose token does not match `expected_active`
+/// (preventing recovery writeback from displacing a newer run's active fence
+/// on the same destination key; 7Abf08).
+pub fn begin_sync_intents_if_observed(
+    local: &str,
+    remote: &str,
+    paths: &[String],
+    expected_active: &HashMap<String, String>,
+) -> Result<Vec<String>, String> {
+    begin_intents_checked_in(
+        &mut intent_connection()?,
+        &index_filename(local, remote),
+        paths,
+        Some(expected_active),
+    )
+}
+
+/// Retire previously-created active sync intent tokens (`active = 1 -> 0`)
+/// without publishing any index baseline. Used once a KeepBoth download has
+/// landed locally (with remote mtime preserved) so that if final baseline
+/// publication subsequently fails, the next sync cycle compares the now-equal
+/// local and remote copies as `Identical` rather than re-running KeepBoth and
+/// creating a duplicate conflict copy (7AOzFw).
+pub fn retire_sync_intent_tokens(
+    local: &str,
+    remote: &str,
+    tokens: &[String],
+) -> Result<(), String> {
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    let mut conn = intent_connection()?;
+    let pair = index_filename(local, remote);
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    for token in tokens {
+        tx.execute(
+            "UPDATE intents SET active=0 WHERE pair=?1 AND token=?2",
+            rusqlite::params![pair, token],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
 fn pending_intents_in(
     conn: &rusqlite::Connection,
     pair: &str,
@@ -4195,6 +4408,34 @@ fn pending_intents_in(
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<HashMap<_, _>, _>>()
         .map_err(|e| e.to_string())
+}
+
+/// Exact spellings recorded in `intent_exact` for each currently active intent
+/// row (`intents.path` -> exact spellings owned by that active token), so
+/// recovery fencing targets only the exact pair that failed rather than an
+/// independent Unicode twin sharing the same NFC form (7AYfRH).
+fn pending_intent_exact_paths_in(
+    conn: &rusqlite::Connection,
+    pair: &str,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT i.path, e.exact_path FROM intents i
+             JOIN intent_exact e ON e.pair = i.pair AND e.token = i.token
+             WHERE i.pair=?1 AND i.active=1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([pair], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let (norm, exact) = row.map_err(|e| e.to_string())?;
+        out.entry(norm).or_default().push(exact);
+    }
+    Ok(out)
 }
 
 pub fn snapshot_sync_intents(local: &str, remote: &str) -> Result<HashMap<String, String>, String> {
@@ -4214,22 +4455,64 @@ pub fn snapshot_sync_intents(local: &str, remote: &str) -> Result<HashMap<String
         .map_err(|e| e.to_string())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn fence_index(index: &mut SyncIndex, pending: &HashMap<String, String>) {
-    let fenced: Vec<String> = pending
-        .keys()
-        .cloned()
-        .chain(
-            index
-                .files
-                .keys()
-                .filter(|key| pending.contains_key(&nfc_path(key)))
-                .cloned(),
-        )
-        .collect();
-    index.unverified_keys.extend(fenced.iter().cloned());
-    index.pending_recovery_keys.extend(fenced);
+    fence_index_with_exact(index, pending, &HashMap::new());
 }
 
+fn fence_index_with_exact(
+    index: &mut SyncIndex,
+    pending: &HashMap<String, String>,
+    exact_by_nfc: &HashMap<String, Vec<String>>,
+) {
+    let mut recovery_keys: Vec<String> = Vec::new();
+    let mut unverified_only: Vec<String> = Vec::new();
+    let mut fallback_nfc: HashMap<&str, &str> = HashMap::new();
+    let mut exact_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (norm, token) in pending {
+        if let Some(exacts) = exact_by_nfc.get(norm).filter(|v| !v.is_empty()) {
+            for exact in exacts {
+                recovery_keys.push(exact.clone());
+                exact_set.insert(exact.as_str());
+                index
+                    .pending_recovery_tokens
+                    .insert(exact.clone(), token.clone());
+            }
+        } else {
+            recovery_keys.push(norm.clone());
+            fallback_nfc.insert(norm.as_str(), token.as_str());
+            index
+                .pending_recovery_tokens
+                .insert(norm.clone(), token.clone());
+        }
+    }
+    for key in index.files.keys() {
+        // Do NOT follow stored `remote_spellings` for exact fences here: an old
+        // alias mapping can become stale once both NFC and NFD exist as
+        // independent pairs, and `compare_files` already validates current pair
+        // ownership before applying any recovery fence (7AaEWq).
+        // For legacy NFC fallback fences, withhold deletion authority on
+        // matching baseline keys (`unverified_keys`), but do NOT copy the NFC
+        // fence token onto another spelling's key (`pending_recovery_tokens` /
+        // `pending_recovery_keys`) so completing an independent NFD twin can
+        // never retire the NFC pair's fence (7Abf1X).
+        let matches_exact = exact_set.contains(key.as_str());
+        let remote = index.remote_spellings.get(key);
+        let matches_fallback = !fallback_nfc.is_empty()
+            && (fallback_nfc.contains_key(nfc_path(key).as_str())
+                || remote.is_some_and(|r| fallback_nfc.contains_key(nfc_path(r).as_str())));
+        if matches_exact {
+            recovery_keys.push(key.clone());
+        } else if matches_fallback {
+            unverified_only.push(key.clone());
+        }
+    }
+    index.unverified_keys.extend(recovery_keys.iter().cloned());
+    index.unverified_keys.extend(unverified_only);
+    index.pending_recovery_keys.extend(recovery_keys);
+}
+
+#[cfg(test)]
 fn save_index_with_intents_in(
     conn: &mut rusqlite::Connection,
     path: &Path,
@@ -4242,6 +4525,7 @@ fn save_index_with_intents_in(
 /// [`save_index_with_intents_in`]; `page_target` for an index a page sent,
 /// which knows nothing of the stored index's untrusted keys: the target
 /// identity of the connection the run used, which the saved index records.
+#[cfg(test)]
 fn save_index_with_trust_in(
     conn: &mut rusqlite::Connection,
     path: &Path,
@@ -4249,14 +4533,43 @@ fn save_index_with_trust_in(
     tokens: &[String],
     page_target: Option<&str>,
 ) -> Result<(), String> {
+    save_index_with_trust_and_fence_in(conn, path, index, tokens, &[], page_target, false, None)
+}
+
+/// Core index save; when `keep_active` is true, records the retirement tick and
+/// writes the index without clearing `intents.active`, keeping the pre-created
+/// recovery fence durable across a KeepBoth baseline drop (7AYfRC).
+/// `conditional_retire_tokens` names previously observed alias/legacy fence
+/// tokens that are retired ONLY if they still match `intents.token` at commit
+/// time (`WHERE pair=?1 AND token=?2`), never disturbing a newer run's
+/// replacement fence (7Aa1QT, 7Aa1Qx, 7Aa1RE). When `pre_commit_check` is
+/// provided, it runs inside the immediate SQLite transaction (which serializes
+/// all index readers and writers across processes) BOTH before writing the
+/// index file AND after `atomic_write` before `tx.commit()`; if the post-write
+/// recheck fails, the prior index file is restored under the same lock and the
+/// transaction rolls back with all fences intact (7AaEWT, 7AaEWY, 7Aa1Qz).
+#[allow(clippy::too_many_arguments)]
+fn save_index_with_trust_and_fence_in(
+    conn: &mut rusqlite::Connection,
+    path: &Path,
+    index: &SyncIndex,
+    tokens: &[String],
+    conditional_retire_tokens: &[String],
+    page_target: Option<&str>,
+    keep_active: bool,
+    pre_commit_check: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<(), String> {
     let pair = index_filename(&index.local_path, &index.remote_path);
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     use rusqlite::OptionalExtension;
-    // The paths whose transfer this save completes: explicit evidence that
-    // the run re-established them, whatever their metadata.
+    // The paths whose transfer this save completes: `completed` keeps NFC
+    // paths for retirement and migration bookkeeping, while `completed_exact`
+    // restricts stale-publication exemption to the exact keys the completed
+    // intent rows actually own (7AWzYV).
     let mut completed = std::collections::HashSet::new();
+    let mut completed_exact = std::collections::HashSet::new();
     for token in tokens {
         let path: Option<String> = tx
             .query_row(
@@ -4268,17 +4581,35 @@ fn save_index_with_trust_in(
             .map_err(|e| e.to_string())?;
         match path {
             Some(path) => {
-                completed.insert(path);
+                let exact_rows: Vec<String> = {
+                    let mut stmt = tx
+                        .prepare("SELECT exact_path FROM intent_exact WHERE pair=?1 AND token=?2")
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map(rusqlite::params![pair, token], |row| row.get(0))
+                        .map_err(|e| e.to_string())?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?
+                };
+                if exact_rows.is_empty() {
+                    completed_exact.insert(path.clone());
+                } else {
+                    completed_exact.extend(exact_rows);
+                }
+                completed.insert(nfc_path(&path));
             }
             None => return Err("Sync intent was superseded; compare again".into()),
         }
+    }
+    if let Some(check) = pre_commit_check {
+        check()?;
     }
     // The stored index as the last load read it: its version-1 keys the
     // migration rewrote are untrusted, and a run that never touched one would
     // otherwise republish it as a version-2 baseline (see
     // `retire_unproven_baselines`).
     let mut stored = read_sync_index_file(path)?;
-    refuse_a_stale_publication(&tx, &pair, index, stored.as_ref(), tokens, &completed)?;
+    refuse_a_stale_publication(&tx, &pair, index, stored.as_ref(), tokens, &completed_exact)?;
     let mut index = index.clone();
     // Only a page save records the target; any other publisher's index says
     // nothing of which server it describes.
@@ -4301,40 +4632,88 @@ fn save_index_with_trust_in(
     let mut index = retire_unproven_baselines(&index, stored.as_ref(), &completed);
     // A read point describes one reader's copy, never the stored file.
     index.read_seq = None;
-    let data = serde_json::to_vec(&index).map_err(|e| e.to_string())?;
-    atomic_write(path, &data)?;
-    let retired = if tokens.is_empty() {
-        0
-    } else {
-        next_intent_tick(&tx)?
+    // Capture the prior on-disk index bytes before overwriting so any
+    // post-rename failure (`sync_parent_dir` or `pre_commit_check`) can
+    // restore the previous file while still holding the SQLite IMMEDIATE
+    // writer lock (7Aa1Qz, 7Abf1Z).
+    let previous_bytes = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("Failed to snapshot prior sync index: {e}")),
     };
-    for token in tokens {
+    let data = serde_json::to_vec(&index).map_err(|e| e.to_string())?;
+    if let Err(write_err) = atomic_write_checked(path, &data) {
+        if matches!(write_err, AtomicWriteError::AfterRename(_)) {
+            // `sync_parent_dir` failed after the rename already replaced `path`:
+            // restore the prior index bytes while holding the SQLite IMMEDIATE
+            // lock so the next load never sees the rejected candidate (7Abf1Z).
+            rollback_index_file(path, previous_bytes.as_deref());
+        }
+        return Err(write_err.into_string());
+    }
+    let post_write_res: Result<(), String> = (|| {
+        if let Some(check) = pre_commit_check {
+            check()?;
+        }
+        let retired = if tokens.is_empty() {
+            0
+        } else {
+            next_intent_tick(&tx)?
+        };
+        if !keep_active {
+            for token in tokens.iter().chain(conditional_retire_tokens.iter()) {
+                tx.execute(
+                    "UPDATE intents SET active=0 WHERE pair=?1 AND token=?2",
+                    rusqlite::params![pair, token],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        // A completed token keeps its begin tick while its intent row still
+        // accepts it: a repeated save of the same snapshot is checked as the
+        // first was. Ticks of tokens no row holds any more (a newer begin or a
+        // quarantine replaced them) are dropped, so the table stays bounded by
+        // the intent rows.
         tx.execute(
-            "UPDATE intents SET active=0 WHERE pair=?1 AND token=?2",
-            rusqlite::params![pair, token],
+            "DELETE FROM intent_begun WHERE pair=?1
+             AND token NOT IN (SELECT token FROM intents WHERE pair=?1)",
+            rusqlite::params![pair],
         )
         .map_err(|e| e.to_string())?;
-    }
-    // A completed token keeps its begin tick while its intent row still
-    // accepts it: a repeated save of the same snapshot is checked as the
-    // first was. Ticks of tokens no row holds any more (a newer begin or a
-    // quarantine replaced them) are dropped, so the table stays bounded by
-    // the intent rows.
-    tx.execute(
-        "DELETE FROM intent_begun WHERE pair=?1
-         AND token NOT IN (SELECT token FROM intents WHERE pair=?1)",
-        rusqlite::params![pair],
-    )
-    .map_err(|e| e.to_string())?;
-    for path in &completed {
         tx.execute(
-            "INSERT INTO intent_retired(pair,path,seq) VALUES(?1,?2,?3)
-             ON CONFLICT(pair,path) DO UPDATE SET seq=excluded.seq",
-            rusqlite::params![pair, path, retired],
+            "DELETE FROM intent_exact WHERE pair=?1
+             AND token NOT IN (SELECT token FROM intents WHERE pair=?1)",
+            rusqlite::params![pair],
         )
         .map_err(|e| e.to_string())?;
+        for path in &completed {
+            tx.execute(
+                "INSERT INTO intent_retired(pair,path,seq) VALUES(?1,?2,?3)
+                 ON CONFLICT(pair,path) DO UPDATE SET seq=excluded.seq",
+                rusqlite::params![pair, path, retired],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        // Re-run `pre_commit_check` right before `tx.commit()` so a root swap
+        // during the SQL updates still rolls back BOTH the index file and the
+        // SQLite fence retirements (7Abf1Z).
+        if let Some(check) = pre_commit_check {
+            check()?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = post_write_res {
+        // Restore the prior index file while still holding the SQLite IMMEDIATE
+        // writer lock so a failed SQL update or pre-commit check never leaves
+        // the rejected candidate on disk.
+        rollback_index_file(path, previous_bytes.as_deref());
+        return Err(err);
     }
-    tx.commit().map_err(|e| e.to_string())
+    if let Err(e) = tx.commit() {
+        rollback_index_file(path, previous_bytes.as_deref());
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// The index to publish, without the baselines it would only carry over
@@ -4390,25 +4769,134 @@ fn retire_unproven_baselines(
 
 /// Save an index a page sent (`save_sync_index_cmd`) for the target
 /// `target`: its untrusted keys are the stored index's, since the page cannot
-/// carry them, and the saved index records `target`.
+/// carry them, and the saved index records `target`. `conditional_retire_tokens`
+/// retires observed alias/legacy recovery fences only if their exact token is
+/// still current (7Aa1Qx, 7Aa1RE).
 pub fn save_sync_index_from_page(
     index: &SyncIndex,
     tokens: &[String],
+    conditional_retire_tokens: &[String],
     target: &str,
 ) -> Result<(), String> {
     let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
-    save_index_with_trust_in(
+    save_index_with_trust_and_fence_in(
         &mut intent_connection()?,
         &path,
         index,
         tokens,
+        conditional_retire_tokens,
         Some(target),
+        false,
+        None,
     )
 }
 
+#[cfg(test)]
+static FAIL_NEXT_INDEX_SAVE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(crate) struct FailNextIndexSaveGuard {
+    pair_key: String,
+}
+
+#[cfg(test)]
+impl Drop for FailNextIndexSaveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = FAIL_NEXT_INDEX_SAVE.lock() {
+            map.remove(&self.pair_key);
+        }
+    }
+}
+
+/// Inject one failure at the `save_sync_index_with_intents` boundary scoped to
+/// `(local_path, remote_path)`, so callers (`drop_baseline_for`) exercise real
+/// error propagation without interfering with unrelated parallel tests
+/// (7AOzFj).
+#[cfg(test)]
+pub(crate) fn fail_next_sync_index_save_for_test(
+    local_path: &str,
+    remote_path: &str,
+    message: &str,
+) -> FailNextIndexSaveGuard {
+    let pair_key = index_filename(local_path, remote_path);
+    if let Ok(mut map) = FAIL_NEXT_INDEX_SAVE.lock() {
+        map.insert(pair_key.clone(), message.to_string());
+    }
+    FailNextIndexSaveGuard { pair_key }
+}
+
 pub fn save_sync_index_with_intents(index: &SyncIndex, tokens: &[String]) -> Result<(), String> {
+    save_sync_index_with_intents_checked(index, tokens, &[], None)
+}
+
+/// Like [`save_sync_index_with_intents`], with optional
+/// `conditional_retire_tokens` (observed alias/legacy fence tokens retired only
+/// if still current; 7Aa1QT) and an optional `pre_commit_check` executed inside
+/// the immediate SQLite transaction before AND after writing the index file
+/// (used to revalidate `LocalRootIdentity` across publication; 7AaEWT, 7AaEWY,
+/// 7Aa1Qz).
+pub fn save_sync_index_with_intents_checked(
+    index: &SyncIndex,
+    tokens: &[String],
+    conditional_retire_tokens: &[String],
+    pre_commit_check: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let pair_key = index_filename(&index.local_path, &index.remote_path);
+        if let Some(err) = FAIL_NEXT_INDEX_SAVE
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&pair_key))
+        {
+            return Err(err);
+        }
+    }
     let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
-    save_index_with_intents_in(&mut intent_connection()?, &path, index, tokens)
+    save_index_with_trust_and_fence_in(
+        &mut intent_connection()?,
+        &path,
+        index,
+        tokens,
+        conditional_retire_tokens,
+        None,
+        false,
+        pre_commit_check,
+    )
+}
+
+/// Atomically persist an updated sync index (e.g. dropping a KeepBoth baseline)
+/// while keeping the pre-created recovery fence tokens active (`active = 1`)
+/// and recording the retirement tick so stale writers cannot restore the
+/// dropped baseline (7AYfRC).
+pub fn save_sync_index_keeping_active_fences(
+    index: &SyncIndex,
+    tokens: &[String],
+) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let pair_key = index_filename(&index.local_path, &index.remote_path);
+        if let Some(err) = FAIL_NEXT_INDEX_SAVE
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&pair_key))
+        {
+            return Err(err);
+        }
+    }
+    let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
+    save_index_with_trust_and_fence_in(
+        &mut intent_connection()?,
+        &path,
+        index,
+        tokens,
+        &[],
+        None,
+        true,
+        None,
+    )
 }
 
 /// Bytes at stake for one classified path: the larger side, directories zero.
@@ -4465,7 +4953,7 @@ fn current_pair_converged(local: &FileInfo, remote: &FileInfo, options: &Compare
             .is_some_and(|(l, r)| l.timestamp() == r.timestamp())
 }
 
-fn nfc_path(path: &str) -> String {
+pub(crate) fn nfc_path(path: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     path.nfc().collect()
 }
@@ -4955,21 +5443,26 @@ pub fn classify_with_summary(
     let pairs = crate::sync_names::pair_paths(&local_files, &remote_files);
     let excludes = options.excludes_or_everything();
     let index_by_nfc = index.map(index_keys_by_nfc);
-    let mut recovery_paths = std::collections::HashSet::new();
+    let mut recovery_exact: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut recovery_by_nfc: HashMap<String, Vec<&str>> = HashMap::new();
     if let Some(index) = index {
         // Not every unverified key: one the separator migration rewrote has
         // no interrupted writer behind it, and its equal pair may converge.
         // A key a caller has since taken out of `unverified_keys` is no
-        // longer held either.
+        // longer held either. Retain exact spellings WITHOUT blindly expanding
+        // through stored `remote_spellings` (which may be stale once both
+        // spellings exist as independent pairs; 7AYfRH, review 6213921265
+        // sync.rs:5206).
         for key in index
             .pending_recovery_keys
             .iter()
             .filter(|key| index.unverified_keys.contains(*key))
         {
-            recovery_paths.insert(nfc_path(key));
-            if let Some(remote) = index.remote_spellings.get(key) {
-                recovery_paths.insert(nfc_path(remote));
-            }
+            recovery_exact.insert(key.as_str());
+            recovery_by_nfc
+                .entry(nfc_path(key))
+                .or_default()
+                .push(key.as_str());
         }
     }
     let local_prefixes = inventory_prefixes(&local_files);
@@ -5122,12 +5615,69 @@ pub fn classify_with_summary(
         // An interrupted writer may still be alive. Equal scan metadata alone
         // cannot retire its generation. Expose a conflict requiring an explicit
         // verified transfer, rather than silently hiding a fence forever.
+        // Match by exact spelling first, and fall back to NFC only when no
+        // other current file owns the fenced spelling (genuine alias, not an
+        // independent Unicode twin, 7AYfRH, 7AaEWr). Collect the exact matched
+        // recovery key(s) onto the row so verified writeback retires only what
+        // this pair actually owned (including one-sided alias recovery downloads).
+        let mut matched_recovery_keys: Vec<String> = Vec::new();
+        let mut push_recovery_key = |k: &str| {
+            if !matched_recovery_keys.iter().any(|existing| existing == k) {
+                matched_recovery_keys.push(k.to_string());
+            }
+        };
+        if !is_dir && !pair.blocked {
+            if recovery_exact.contains(path.as_str()) {
+                push_recovery_key(&path);
+            }
+            if recovery_exact.contains(pair.remote_path.as_str()) {
+                push_recovery_key(&pair.remote_path);
+            }
+            // Genuine-alias mapping: only extend via stored `remote_spellings`
+            // when this pair currently owns BOTH spellings (review 6213921265,
+            // sync.rs:5206).
+            if let Some(idx) = index {
+                if idx.remote_spellings.get(&path).map(String::as_str)
+                    == Some(pair.remote_path.as_str())
+                {
+                    if recovery_exact.contains(path.as_str()) {
+                        push_recovery_key(&path);
+                    }
+                    if recovery_exact.contains(pair.remote_path.as_str()) {
+                        push_recovery_key(&pair.remote_path);
+                    }
+                }
+            }
+            for nfc_key in [nfc_path(&path), nfc_path(&pair.remote_path)] {
+                if let Some(keys) = recovery_by_nfc.get(&nfc_key) {
+                    for k in keys {
+                        if !alias_has_other_owner(k, &path, &local_prefixes)
+                            && !alias_has_other_owner(k, &pair.remote_path, &remote_prefixes)
+                        {
+                            push_recovery_key(k);
+                        }
+                    }
+                }
+            }
+        }
+        let matched_recovery_tokens: Vec<String> = if let Some(idx) = index {
+            let mut toks: Vec<String> = Vec::new();
+            for k in &matched_recovery_keys {
+                if let Some(tok) = idx.pending_recovery_tokens.get(k) {
+                    if !toks.iter().any(|existing| existing == tok) {
+                        toks.push(tok.clone());
+                    }
+                }
+            }
+            toks
+        } else {
+            Vec::new()
+        };
         let recovery_required = !is_dir
             && !pair.blocked
             && local.is_some()
             && remote.is_some()
-            && (recovery_paths.contains(&nfc_path(&path))
-                || recovery_paths.contains(&nfc_path(&pair.remote_path)));
+            && !matched_recovery_keys.is_empty();
         let status = if recovery_required {
             SyncStatus::Conflict
         } else {
@@ -5139,8 +5689,13 @@ pub fn classify_with_summary(
         // means the OTHER side intentionally deleted it.
         // History only (an index with no target, see `history_only_keys`)
         // detects changes but grants no deletion.
-        let previously_synced = baseline_key
-            .is_some_and(|key| index.is_none_or(|index| !index.history_only_keys.contains(key)));
+        // Also withhold deletion authority whenever an active recovery fence
+        // matched this one-sided row so an interrupted alias transfer copies
+        // rather than deleting the surviving side (7Abf1T).
+        let previously_synced = matched_recovery_keys.is_empty()
+            && baseline_key.is_some_and(|key| {
+                index.is_none_or(|index| !index.history_only_keys.contains(key))
+            });
 
         // Read before the push below moves `status` into the row.
         let is_identical = status == SyncStatus::Identical;
@@ -5163,6 +5718,8 @@ pub fn classify_with_summary(
                 sync_reason,
                 previously_synced,
                 baseline_key: baseline_key.map(str::to_string),
+                recovery_fence_keys: matched_recovery_keys,
+                recovery_fence_tokens: matched_recovery_tokens,
             });
         } else if !pair.blocked && pair.local_path != pair.remote_path {
             // Same file, two spellings. Omitting it from the rows is what
@@ -5180,6 +5737,8 @@ pub fn classify_with_summary(
                 sync_reason: String::new(),
                 previously_synced,
                 baseline_key: baseline_key.map(str::to_string),
+                recovery_fence_keys: Vec::new(),
+                recovery_fence_tokens: Vec::new(),
             });
         }
 
@@ -6369,6 +6928,11 @@ pub enum JournalEntryStatus {
 pub struct SyncJournalEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_token: Option<String>,
+    /// Observed recovery/legacy fence tokens owned by this entry that should
+    /// be conditionally retired (`WHERE pair=?1 AND token=?2`) when this
+    /// entry's verified transfer publishes its index baseline (7Aa1Qx, 7Aa1RE).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_fence_tokens: Vec<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_key: Option<String>,
@@ -12550,6 +13114,7 @@ mod tests {
         journal.local_dirs = Some(vec!["local-empty".into()]);
         journal.entries.push(SyncJournalEntry {
             intent_token: None,
+            recovery_fence_tokens: Vec::new(),
             baseline_key: None,
             source_path: None,
             relative_path: "one".into(),
@@ -12605,6 +13170,7 @@ mod tests {
         );
         journal.entries.push(SyncJournalEntry {
             intent_token: None,
+            recovery_fence_tokens: Vec::new(),
             overwrites_existing: None,
             archive_state: None,
             archive_receipt: None,
@@ -12663,6 +13229,7 @@ mod tests {
         );
         journal.entries.push(SyncJournalEntry {
             intent_token: None,
+            recovery_fence_tokens: Vec::new(),
             overwrites_existing: None,
             archive_state: None,
             archive_receipt: None,
@@ -12685,6 +13252,7 @@ mod tests {
         });
         journal.entries.push(SyncJournalEntry {
             intent_token: None,
+            recovery_fence_tokens: Vec::new(),
             overwrites_existing: None,
             archive_state: None,
             archive_receipt: None,
@@ -12776,6 +13344,7 @@ mod tests {
             cloud_remote_metadata: Default::default(),
             unverified_keys: Default::default(),
             pending_recovery_keys: Default::default(),
+            pending_recovery_tokens: Default::default(),
             target_identity: None,
             history_only_keys: Default::default(),
             read_seq: None,
@@ -12819,6 +13388,7 @@ mod tests {
             cloud_remote_metadata: Default::default(),
             unverified_keys: Default::default(),
             pending_recovery_keys: Default::default(),
+            pending_recovery_tokens: Default::default(),
             target_identity: None,
             history_only_keys: Default::default(),
             read_seq: None,
@@ -12936,6 +13506,7 @@ mod tests {
             cloud_remote_metadata: Default::default(),
             unverified_keys: Default::default(),
             pending_recovery_keys: Default::default(),
+            pending_recovery_tokens: Default::default(),
             target_identity: None,
             history_only_keys: Default::default(),
             read_seq: None,
@@ -13019,6 +13590,7 @@ mod tests {
             cloud_remote_metadata: Default::default(),
             unverified_keys: Default::default(),
             pending_recovery_keys: Default::default(),
+            pending_recovery_tokens: Default::default(),
             target_identity: None,
             history_only_keys: Default::default(),
             read_seq: None,
@@ -13065,6 +13637,7 @@ mod tests {
             cloud_remote_metadata: Default::default(),
             unverified_keys: Default::default(),
             pending_recovery_keys: Default::default(),
+            pending_recovery_tokens: Default::default(),
             target_identity: None,
             history_only_keys: Default::default(),
             read_seq: None,
@@ -13199,6 +13772,7 @@ mod tests {
             cloud_remote_metadata: Default::default(),
             unverified_keys: Default::default(),
             pending_recovery_keys: Default::default(),
+            pending_recovery_tokens: Default::default(),
             target_identity: None,
             history_only_keys: Default::default(),
             read_seq: None,
@@ -13236,6 +13810,7 @@ mod tests {
             cloud_remote_metadata: Default::default(),
             unverified_keys: Default::default(),
             pending_recovery_keys: Default::default(),
+            pending_recovery_tokens: Default::default(),
             target_identity: None,
             history_only_keys: Default::default(),
             read_seq: None,
@@ -15877,6 +16452,141 @@ mod sync_intent_tests {
         assert!(!stored.files.contains_key("y"));
     }
 
+    /// CodeRabbit #1685 (7AOzFo): the stored-key exemption in
+    /// `refuse_a_stale_publication` uses exact spellings, so a surviving NFD
+    /// twin does not vouch for a retired NFC entry, while a publication whose
+    /// exact NFC entry is still stored still succeeds.
+    #[test]
+    fn a_retired_nfc_entry_is_refused_by_exact_spelling_but_a_stored_twin_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
+        let mut conn = intent_connection_in(&dir.path().join("intents.db")).unwrap();
+        let entry = SyncIndexEntry {
+            size: 4,
+            modified: None,
+            is_dir: false,
+            uploaded_at: None,
+        };
+        let nfc = "caf\u{00e9}.txt".to_string();
+        let nfd = "cafe\u{0301}.txt".to_string();
+        let pair = index_filename("/local", "/remote");
+
+        // The stored index keeps both spellings as independent exact entries.
+        let mut both = SyncIndex::new("/local".into(), "/remote".into());
+        both.files.insert(nfc.clone(), entry.clone());
+        both.files.insert(nfd.clone(), entry.clone());
+        save_index_with_intents_in(&mut conn, &path, &both, &[]).unwrap();
+
+        // The stale publisher reads its snapshot through the indexed loader
+        // BEFORE the retirement, so `read_seq` is set and the retirement is
+        // later than its read point.
+        let stale = load_index_with_intents_in(&mut conn, &path, "/local", "/remote", || Ok(None))
+            .unwrap()
+            .unwrap();
+        assert!(stale.read_seq.is_some());
+
+        // KeepBoth retires only the NFC baseline: a publisher completes the
+        // NFC path, so `intent_retired` holds exactly the NFC spelling.
+        let kb_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfc)).unwrap();
+        let mut without_nfc = SyncIndex::new("/local".into(), "/remote".into());
+        without_nfc.files.insert(nfd.clone(), entry.clone());
+        save_index_with_intents_in(&mut conn, &path, &without_nfc, &kb_tokens).unwrap();
+
+        // The stale save carries only an UNRELATED path's token, so
+        // `completed` exempts neither spelling and the stored-key exemption
+        // (exact) is the only thing that can vouch for a key: the NFD twin no
+        // longer counts as the retired NFC entry, and the retirement query
+        // (NFC) still finds the retired row.
+        let unrelated = begin_intents_in(&mut conn, &pair, &["z".into()]).unwrap();
+        let refused = save_index_with_intents_in(&mut conn, &path, &stale, &unrelated);
+        assert!(
+            matches!(&refused, Err(message) if message.contains("compare again")),
+            "the retired NFC entry must be refused: {refused:?}"
+        );
+
+        // Positive control (7AOzFo + 7AUFne): capture a snapshot BEFORE the
+        // retirement so `retired > read_seq`, record a retirement for `nfc`
+        // that leaves the exact `nfc` entry stored on disk, and publish with
+        // an unrelated token. Neither `completed` nor `retired <= earliest`
+        // exempts `nfc`; only the exact `stored_keys.contains(key)` check lets
+        // the publication succeed.
+        save_index_with_intents_in(&mut conn, &path, &both, &[]).unwrap();
+        let pre_retire =
+            load_index_with_intents_in(&mut conn, &path, "/local", "/remote", || Ok(None))
+                .unwrap()
+                .unwrap();
+        let pre_seq = pre_retire.read_seq.expect("indexed loader sets read_seq");
+        let kb_keep_tokens =
+            begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfc)).unwrap();
+        save_index_with_intents_in(&mut conn, &path, &both, &kb_keep_tokens).unwrap();
+        let retired_seq: i64 = conn
+            .query_row(
+                "SELECT seq FROM intent_retired WHERE pair=?1 AND path=?2",
+                rusqlite::params![&pair, &nfc],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            retired_seq > pre_seq,
+            "retirement ({retired_seq}) must be newer than the control read point ({pre_seq})"
+        );
+        let unrelated2 = begin_intents_in(&mut conn, &pair, &["z2".into()]).unwrap();
+        save_index_with_intents_in(&mut conn, &path, &pre_retire, &unrelated2).unwrap();
+    }
+
+    /// CodeRabbit #1685 (7AUFnb): isolate an NFD stale key with NO NFC key in
+    /// the stale snapshot and NO matching stored key on disk, proving that the
+    /// `intent_retired` lookup normalizes the candidate key with `nfc_path`.
+    #[test]
+    fn a_stale_nfd_key_with_no_stored_twin_is_refused_by_nfc_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
+        let mut conn = intent_connection_in(&dir.path().join("intents.db")).unwrap();
+        let entry = SyncIndexEntry {
+            size: 4,
+            modified: None,
+            is_dir: false,
+            uploaded_at: None,
+        };
+        let nfc = "caf\u{00e9}.txt".to_string();
+        let nfd = "cafe\u{0301}.txt".to_string();
+        let pair = index_filename("/local", "/remote");
+
+        // Stored index holds ONLY the NFD spelling (no NFC key at all).
+        let mut only_nfd = SyncIndex::new("/local".into(), "/remote".into());
+        only_nfd.files.insert(nfd.clone(), entry.clone());
+        save_index_with_intents_in(&mut conn, &path, &only_nfd, &[]).unwrap();
+
+        // Stale publisher loads BEFORE retirement: snapshot contains ONLY NFD.
+        let stale_nfd =
+            load_index_with_intents_in(&mut conn, &path, "/local", "/remote", || Ok(None))
+                .unwrap()
+                .unwrap();
+        assert_eq!(stale_nfd.files.len(), 1);
+        assert!(stale_nfd.files.contains_key(&nfd));
+        assert!(!stale_nfd.files.contains_key(&nfc));
+
+        // KeepBoth retires the path (`begin_intents_in` stores the NFC form in
+        // `intent_retired`) and removes it from the stored index (no twin left).
+        let kb_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfd)).unwrap();
+        let empty = SyncIndex::new("/local".into(), "/remote".into());
+        save_index_with_intents_in(&mut conn, &path, &empty, &kb_tokens).unwrap();
+
+        // Both tokenless and unrelated-token stale saves of the isolated NFD
+        // key must be refused via NFC-normalized retirement lookup.
+        let tokenless = save_index_with_intents_in(&mut conn, &path, &stale_nfd, &[]);
+        assert!(
+            matches!(&tokenless, Err(message) if message.contains("compare again")),
+            "tokenless stale NFD key must be refused: {tokenless:?}"
+        );
+        let unrelated = begin_intents_in(&mut conn, &pair, &["other.txt".into()]).unwrap();
+        let with_unrelated = save_index_with_intents_in(&mut conn, &path, &stale_nfd, &unrelated);
+        assert!(
+            matches!(&with_unrelated, Err(message) if message.contains("compare again")),
+            "stale NFD key with unrelated token must be refused: {with_unrelated:?}"
+        );
+    }
+
     /// CodeRabbit on #1561: a save already accepted keeps its check. A
     /// publishes `x` from a snapshot that still holds `y`; B then deletes `y`
     /// and publishes; A repeating its accepted save is refused, so `y` is not
@@ -16061,5 +16771,661 @@ mod sync_intent_tests {
             )
             .unwrap();
         assert_eq!(token, b[0]);
+    }
+
+    /// CodeRabbit #1685 (7AWzYV): a valid intent token for an independent NFD
+    /// twin must not exempt a stale NFC entry that another writer retired after
+    /// the publisher read its snapshot. Control: once the stale NFC entry is
+    /// omitted, the same NFD token saves cleanly.
+    #[test]
+    fn nfd_token_does_not_exempt_stale_retired_nfc_twin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
+        let nfc = "caf\u{00e9}.txt".to_string();
+        let nfd = "cafe\u{0301}.txt".to_string();
+        assert_ne!(nfc, nfd);
+
+        let entry = SyncIndexEntry {
+            size: 10,
+            modified: Some(Utc::now()),
+            is_dir: false,
+            uploaded_at: None,
+        };
+        let mut initial = SyncIndex::new("/local".into(), "/remote".into());
+        initial.files.insert(nfc.clone(), entry.clone());
+        initial.files.insert(nfd.clone(), entry.clone());
+        let pair = index_filename(&initial.local_path, &initial.remote_path);
+        let mut conn = intent_connection_in(&dir.path().join("intents.db")).unwrap();
+        save_index_with_intents_in(&mut conn, &path, &initial, &[]).unwrap();
+
+        // Run A reads its planning snapshot (both NFC and NFD present) before
+        // run B retires the NFC entry.
+        let mut run_a_stale =
+            load_index_with_intents_in(&mut conn, &path, "/local", "/remote", || Ok(None))
+                .unwrap()
+                .unwrap();
+
+        // Run B retires NFC and publishes the index with only NFD remaining.
+        let b_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfc)).unwrap();
+        let mut after_b = initial.clone();
+        after_b.files.remove(&nfc);
+        save_index_with_intents_in(&mut conn, &path, &after_b, &b_tokens).unwrap();
+
+        // Run A now completes KeepBoth for the independent NFD twin and tries
+        // to publish its stale snapshot that still carries the retired NFC key.
+        let a_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfd)).unwrap();
+        let mut updated_nfd = entry.clone();
+        updated_nfd.size = 24;
+        run_a_stale.files.insert(nfd.clone(), updated_nfd.clone());
+
+        let err = save_index_with_intents_in(&mut conn, &path, &run_a_stale, &a_tokens)
+            .expect_err("NFD token must not exempt retired NFC twin");
+        assert!(
+            err.contains("compare again"),
+            "expected stale-publication refusal, got: {err}"
+        );
+        let on_disk = read_sync_index_file(&path).unwrap().unwrap();
+        assert!(
+            !on_disk.files.contains_key(&nfc),
+            "refused save must not resurrect retired NFC baseline"
+        );
+
+        // Control: dropping the stale NFC entry lets the NFD token publish.
+        let mut run_a_clean = run_a_stale.clone();
+        run_a_clean.files.remove(&nfc);
+        save_index_with_intents_in(&mut conn, &path, &run_a_clean, &a_tokens)
+            .expect("exact NFD token should publish when stale NFC twin is absent");
+        let committed = read_sync_index_file(&path).unwrap().unwrap();
+        assert!(!committed.files.contains_key(&nfc));
+        assert_eq!(committed.files.get(&nfd).map(|e| e.size), Some(24));
+    }
+
+    /// 7AaEWS: starting an intent for an independent NFC Unicode twin must not
+    /// replace or retire an active recovery fence owned by the NFD twin.
+    #[test]
+    fn independent_unicode_twin_intent_does_not_replace_failed_nfd_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
+        let nfc = "caf\u{00e9}.txt".to_string();
+        let nfd = "cafe\u{0301}.txt".to_string();
+        let pair = index_filename("/local", "/remote");
+        let mut conn = intent_connection_in(&dir.path().join("intents.db")).unwrap();
+
+        let entry = SyncIndexEntry {
+            size: 10,
+            modified: Some(Utc::now()),
+            is_dir: false,
+            uploaded_at: None,
+        };
+        let mut idx = SyncIndex::new("/local".into(), "/remote".into());
+        idx.files.insert(nfc.clone(), entry.clone());
+        save_index_with_intents_in(&mut conn, &path, &idx, &[]).unwrap();
+
+        // NFD KeepBoth fails rename, leaving its active fence in SQLite.
+        let _nfd_fence = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfd)).unwrap();
+
+        // Independent NFC KeepBoth starts and completes cleanly.
+        let nfc_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfc)).unwrap();
+        save_index_with_intents_in(&mut conn, &path, &idx, &nfc_tokens).unwrap();
+
+        // Reloading the index must still fence NFD (and NOT NFC).
+        let reloaded =
+            load_index_with_intents_in(&mut conn, &path, "/local", "/remote", || Ok(None))
+                .unwrap()
+                .unwrap();
+        assert!(
+            reloaded.pending_recovery_keys.contains(&nfd),
+            "NFD active fence must survive independent NFC completion: {:?}",
+            reloaded.pending_recovery_keys
+        );
+        assert!(
+            !reloaded.pending_recovery_keys.contains(&nfc),
+            "completed NFC twin must not be fenced: {:?}",
+            reloaded.pending_recovery_keys
+        );
+    }
+
+    /// 7AaEWq (part 1) + Minor (sync.rs:5206) + 7AaEWr:
+    /// 1) A stale `remote_spellings` entry (`NFD -> NFC`) must not extend an
+    ///    exact NFC recovery fence onto an unchanged independent NFD pair when
+    ///    both spellings exist on both sides.
+    /// 2) Control (genuine alias): when only one pair exists (`local NFD` <->
+    ///    `remote NFC`, or both now NFC while fence is NFD), the classifier
+    ///    marks it `Conflict` AND carries the exact matched recovery fence key
+    ///    into `FileComparison.recovery_fence_keys`.
+    #[test]
+    fn stale_remote_mapping_does_not_fence_independent_twin_while_alias_carries_fence_key() {
+        let nfc = "caf\u{00e9}.txt".to_string();
+        let nfd = "cafe\u{0301}.txt".to_string();
+        let t = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let mk_info = |p: &str| FileInfo {
+            name: p.to_string(),
+            path: p.to_string(),
+            size: 10,
+            modified: Some(t),
+            is_dir: false,
+            checksum: None,
+            checksum_alg: None,
+        };
+        let entry = SyncIndexEntry {
+            size: 10,
+            modified: Some(t),
+            is_dir: false,
+            uploaded_at: None,
+        };
+
+        // Case 1: Both NFC and NFD exist as independent exact pairs, with a
+        // stale `remote_spellings["NFD"] = "NFC"` from earlier history.
+        let mut idx = SyncIndex::new("/local".into(), "/remote".into());
+        idx.files.insert(nfc.clone(), entry.clone());
+        idx.files.insert(nfd.clone(), entry.clone());
+        idx.remote_spellings.insert(nfd.clone(), nfc.clone());
+
+        let pending = HashMap::from([(nfc.clone(), "tok-nfc".to_string())]);
+        let exact = HashMap::from([(nfc.clone(), vec![nfc.clone()])]);
+        fence_index_with_exact(&mut idx, &pending, &exact);
+        assert!(idx.pending_recovery_keys.contains(&nfc));
+        assert!(
+            !idx.pending_recovery_keys.contains(&nfd),
+            "fence_index_with_exact must not follow stale remote_spellings onto NFD"
+        );
+
+        let locals = HashMap::from([(nfc.clone(), mk_info(&nfc)), (nfd.clone(), mk_info(&nfd))]);
+        let remotes = HashMap::from([(nfc.clone(), mk_info(&nfc)), (nfd.clone(), mk_info(&nfd))]);
+        let rows = classify_with_summary(locals, remotes, &CompareOptions::default(), Some(&idx))
+            .differences;
+        assert!(
+            rows.iter()
+                .any(|r| r.relative_path == nfc && r.status == SyncStatus::Conflict),
+            "fenced NFC pair must stay Conflict: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|r| r.relative_path != nfd),
+            "independent unchanged NFD pair must stay Identical (not fenced via stale mapping): {rows:?}"
+        );
+
+        // Case 2 (7AaEWr control): Genuine alias where fence names NFD and both
+        // sides now hold only NFC -> Conflict with `recovery_fence_keys = [NFD]`
+        // and `recovery_fence_tokens = ["tok-nfd"]`.
+        let mut idx_alias = SyncIndex::new("/local".into(), "/remote".into());
+        idx_alias.pending_recovery_keys.insert(nfd.clone());
+        idx_alias
+            .pending_recovery_tokens
+            .insert(nfd.clone(), "tok-nfd".to_string());
+        idx_alias.unverified_keys.insert(nfd.clone());
+        let locals_alias = HashMap::from([(nfc.clone(), mk_info(&nfc))]);
+        let remotes_alias = HashMap::from([(nfc.clone(), mk_info(&nfc))]);
+        let rows_alias = classify_with_summary(
+            locals_alias,
+            remotes_alias,
+            &CompareOptions::default(),
+            Some(&idx_alias),
+        )
+        .differences;
+        let row = rows_alias
+            .iter()
+            .find(|r| r.relative_path == nfc)
+            .expect("genuine alias must surface as Conflict");
+        assert_eq!(row.status, SyncStatus::Conflict);
+        assert_eq!(
+            row.recovery_fence_keys,
+            vec![nfd.clone()],
+            "classifier must carry matched NFD fence key into writeback"
+        );
+        assert_eq!(
+            row.recovery_fence_tokens,
+            vec!["tok-nfd".to_string()],
+            "classifier must carry observed fence token generation into writeback"
+        );
+    }
+
+    /// 7Aa1Qx (Major): an archived NFD upload that already recorded its exact
+    /// `intent_token` must NOT synthesize a second NFC fence on reload, leaving
+    /// an independent NFC twin completely untouched; legacy journals without
+    /// `intent_token` still keep the NFC fallback.
+    #[test]
+    fn archived_nfd_upload_does_not_create_nfc_fence_and_preserves_nfc_twin() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("intents.sqlite3");
+        let idx_path = dir.path().join("pair.json");
+        let mut conn = intent_connection_in(&db).unwrap();
+        let pair = index_filename("/local", "/remote");
+        let nfc = "caf\u{00e9}.txt".to_string();
+        let nfd = "cafe\u{0301}.txt".to_string();
+
+        // Modern journal: begin exact NFD intent, archive destination, then fail.
+        let nfd_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfd)).unwrap();
+        let mut journal = SyncJournal::new(
+            "/local".into(),
+            "/remote".into(),
+            CompareDirection::Bidirectional,
+            RetryPolicy::default(),
+            VerifyPolicy::default(),
+        );
+        journal.entries.push(SyncJournalEntry {
+            intent_token: Some(nfd_tokens[0].clone()),
+            recovery_fence_tokens: Vec::new(),
+            baseline_key: Some(nfd.clone()),
+            source_path: None,
+            relative_path: nfd.clone(),
+            overwrites_existing: Some(true),
+            archive_state: Some("archived".into()),
+            archive_receipt: Some("bak/nfd".into()),
+            source_size: Some(10),
+            source_mtime: None,
+            source_sha256: None,
+            action: "upload".into(),
+            status: JournalEntryStatus::Failed,
+            attempts: 1,
+            last_error: None,
+            verified: None,
+            bytes_transferred: 0,
+            ec_status: None,
+            local_size: None,
+            local_modified: None,
+            uploaded_at: None,
+        });
+
+        let mut base = SyncIndex::new("/local".into(), "/remote".into());
+        let t = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let entry = SyncIndexEntry {
+            size: 10,
+            modified: Some(t),
+            is_dir: false,
+            uploaded_at: None,
+        };
+        base.files.insert(nfc.clone(), entry.clone());
+        base.files.insert(nfd.clone(), entry.clone());
+        atomic_write(&idx_path, &serde_json::to_vec(&base).unwrap()).unwrap();
+
+        let loaded = load_index_with_intents_in(&mut conn, &idx_path, "/local", "/remote", || {
+            Ok(Some(journal.clone()))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(loaded.pending_recovery_keys.contains(&nfd));
+        assert!(
+            !loaded.pending_recovery_keys.contains(&nfc),
+            "importing modern archived NFD journal must not create an NFC fence: {:?}",
+            loaded.pending_recovery_keys
+        );
+
+        // 7Abf1R: If an NFD retry mints successor token B and stops BEFORE
+        // saving its journal (so the stale journal still holds token A),
+        // reloading the stale journal MUST see the successor at exact path NFD
+        // and MUST NOT synthesize an extra NFC fence!
+        let retry_tokens = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfd)).unwrap();
+        let after_retry_crash =
+            load_index_with_intents_in(&mut conn, &idx_path, "/local", "/remote", || {
+                Ok(Some(journal.clone()))
+            })
+            .unwrap()
+            .unwrap();
+        assert!(after_retry_crash.pending_recovery_keys.contains(&nfd));
+        assert!(
+            !after_retry_crash.pending_recovery_keys.contains(&nfc),
+            "stale journal after NFD successor token must NOT synthesize an NFC fence: {:?}",
+            after_retry_crash.pending_recovery_keys
+        );
+
+        // NFD resumes and publishes -> NFD fence clears cleanly, NFC twin unaffected.
+        save_index_with_trust_and_fence_in(
+            &mut conn,
+            &idx_path,
+            &base,
+            &retry_tokens,
+            &[],
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let after =
+            load_index_with_intents_in(&mut conn, &idx_path, "/local", "/remote", || Ok(None))
+                .unwrap()
+                .unwrap();
+        assert!(
+            after.pending_recovery_keys.is_empty(),
+            "resumed NFD publish must leave zero fences behind: {:?}",
+            after.pending_recovery_keys
+        );
+
+        // Control: legacy journal WITHOUT intent_token still imports NFC fallback fence.
+        let mut legacy_journal = journal;
+        legacy_journal.entries[0].intent_token = None;
+        let legacy_loaded =
+            load_index_with_intents_in(&mut conn, &idx_path, "/local", "/remote", || {
+                Ok(Some(legacy_journal))
+            })
+            .unwrap()
+            .unwrap();
+        assert!(
+            legacy_loaded.pending_recovery_keys.contains(&nfc),
+            "legacy journal without intent_token must keep NFC fallback fencing: {:?}",
+            legacy_loaded.pending_recovery_keys
+        );
+    }
+
+    /// 7Aa1Qx (Minor) & 7Aa1QT & 7Aa1RE: conditional_retire_tokens retires a
+    /// matched legacy NFC fence (or alias fence) when its token is still
+    /// current, while NEVER retiring an independent exact NFC intent or a newer
+    /// replacement fence.
+    #[test]
+    fn conditional_retire_tokens_retires_legacy_or_alias_fence_without_touching_independent_or_newer_fence(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("intents.sqlite3");
+        let idx_path = dir.path().join("pair.json");
+        let mut conn = intent_connection_in(&db).unwrap();
+        let pair = index_filename("/local", "/remote");
+        let nfc = "caf\u{00e9}.txt".to_string();
+        let nfd = "cafe\u{0301}.txt".to_string();
+
+        // Control A: legacy NFC row (no intent_exact row) matched by NFD retry.
+        conn.execute(
+            "INSERT INTO intents(pair,path,token,active) VALUES(?1,?2,?3,1)",
+            rusqlite::params![pair, nfc, "legacy-nfc-tok"],
+        )
+        .unwrap();
+        let retry_nfd = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfd)).unwrap();
+        let idx = SyncIndex::new("/local".into(), "/remote".into());
+        save_index_with_trust_and_fence_in(
+            &mut conn,
+            &idx_path,
+            &idx,
+            &retry_nfd,
+            &["legacy-nfc-tok".to_string()],
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let pending = pending_intents_in(&conn, &pair).unwrap();
+        assert!(
+            pending.is_empty(),
+            "exact NFD retry carrying matched legacy NFC token must retire both: {pending:?}"
+        );
+
+        // Control B: independent exact NFC intent (different token) MUST stay active
+        // even if an NFD save passes an older/stale token in conditional_retire_tokens.
+        let independent_nfc =
+            begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfc)).unwrap();
+        let nfd_run = begin_intents_in(&mut conn, &pair, std::slice::from_ref(&nfd)).unwrap();
+        save_index_with_trust_and_fence_in(
+            &mut conn,
+            &idx_path,
+            &idx,
+            &nfd_run,
+            &["legacy-nfc-tok".to_string()],
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let pending_after = pending_intents_in(&conn, &pair).unwrap();
+        assert_eq!(
+            pending_after.get(&nfc),
+            Some(&independent_nfc[0]),
+            "independent exact NFC intent must remain active: {pending_after:?}"
+        );
+        assert!(
+            !pending_after.contains_key(&nfd),
+            "completed NFD intent must retire cleanly"
+        );
+    }
+
+    /// 7Aa1Qz: if `pre_commit_check` passes before `atomic_write` but fails
+    /// right after `atomic_write` (root swapped during the rename), the prior
+    /// index file is restored under the SQLite IMMEDIATE lock and all active
+    /// fences remain intact.
+    #[test]
+    fn post_write_check_failure_restores_prior_index_and_preserves_active_fences() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("intents.sqlite3");
+        let idx_path = dir.path().join("pair.json");
+        let mut conn = intent_connection_in(&db).unwrap();
+        let pair = index_filename("/local", "/remote");
+
+        let mut prior = SyncIndex::new("/local".into(), "/remote".into());
+        prior.files.insert(
+            "existing.txt".into(),
+            SyncIndexEntry {
+                size: 5,
+                modified: Some(DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap()),
+                is_dir: false,
+                uploaded_at: None,
+            },
+        );
+        save_index_with_intents_in(&mut conn, &idx_path, &prior, &[]).unwrap();
+        let prior_bytes = std::fs::read(&idx_path).unwrap();
+
+        let tokens = begin_intents_in(&mut conn, &pair, &["kb.txt".into()]).unwrap();
+        let mut next = prior.clone();
+        next.files.insert(
+            "kb.txt".into(),
+            SyncIndexEntry {
+                size: 99,
+                modified: Some(DateTime::<Utc>::from_timestamp(1_700_000_100, 0).unwrap()),
+                is_dir: false,
+                uploaded_at: None,
+            },
+        );
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let check = || -> Result<(), String> {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Ok(())
+            } else {
+                Err("Local root changed before index commit".to_string())
+            }
+        };
+        let err = save_index_with_trust_and_fence_in(
+            &mut conn,
+            &idx_path,
+            &next,
+            &tokens,
+            &[],
+            None,
+            false,
+            Some(&check),
+        )
+        .expect_err("post-write root change must fail commit");
+        assert!(err.contains("Local root changed"), "{err}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            std::fs::read(&idx_path).unwrap(),
+            prior_bytes,
+            "prior index file must be restored byte-for-byte on post-write failure"
+        );
+        let pending = pending_intents_in(&conn, &pair).unwrap();
+        assert_eq!(
+            pending.get("kb.txt"),
+            Some(&tokens[0]),
+            "active fence must remain intact when post-write check aborts commit"
+        );
+
+        // 7Abf1Z Part 1: Failure AFTER rename (sync_parent_dir failure) on the
+        // checked path must roll back the replaced index file AND keep fences active.
+        FAIL_NEXT_DIR_SYNC.with(|flag| flag.set(true));
+        let always_ok = || Ok::<(), String>(());
+        let dir_err = save_index_with_trust_and_fence_in(
+            &mut conn,
+            &idx_path,
+            &next,
+            &tokens,
+            &[],
+            None,
+            false,
+            Some(&always_ok),
+        )
+        .expect_err("sync_parent_dir failure after rename must fail save");
+        assert!(dir_err.to_lowercase().contains("sync"), "{dir_err}");
+        assert_eq!(
+            std::fs::read(&idx_path).unwrap(),
+            prior_bytes,
+            "checked save must restore prior index when sync_parent_dir fails after rename"
+        );
+        assert_eq!(
+            pending_intents_in(&conn, &pair).unwrap().get("kb.txt"),
+            Some(&tokens[0]),
+            "active fence must remain intact after sync_parent_dir failure"
+        );
+
+        // 7Abf1Z Part 2: Root swap during the final SQL updates (3rd check right
+        // before tx.commit) must ALSO restore prior index and leave fences active.
+        let calls3 = std::sync::atomic::AtomicUsize::new(0);
+        let check3 = || -> Result<(), String> {
+            if calls3.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                Ok(())
+            } else {
+                Err("Local root changed before tx commit".to_string())
+            }
+        };
+        let err3 = save_index_with_trust_and_fence_in(
+            &mut conn,
+            &idx_path,
+            &next,
+            &tokens,
+            &[],
+            None,
+            false,
+            Some(&check3),
+        )
+        .expect_err("pre-tx-commit root change must fail commit");
+        assert!(err3.contains("before tx commit"), "{err3}");
+        assert_eq!(calls3.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(std::fs::read(&idx_path).unwrap(), prior_bytes);
+        assert_eq!(
+            pending_intents_in(&conn, &pair).unwrap().get("kb.txt"),
+            Some(&tokens[0]),
+            "active fence must remain intact when pre-tx-commit check aborts"
+        );
+    }
+
+    /// 7Abf1T & 7Abf1X:
+    /// 1) A matched recovery fence on a one-sided alias row MUST withhold
+    ///    `previously_synced` (preventing delete propagation), while an unfenced
+    ///    verified one-sided row keeps `previously_synced = true`.
+    /// 2) A legacy NFC fence while independent NFC & NFD files both exist MUST
+    ///    NOT authorize the NFD row to retire the NFC fence token.
+    #[test]
+    fn recovery_fence_withholds_one_sided_delete_and_legacy_fallback_cannot_retire_nfc_twin() {
+        let nfc = "caf\u{00e9}.txt".to_string();
+        let nfd = "cafe\u{0301}.txt".to_string();
+        let t = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let mk_info = |p: &str| FileInfo {
+            name: p.to_string(),
+            path: p.to_string(),
+            size: 10,
+            modified: Some(t),
+            is_dir: false,
+            checksum: None,
+            checksum_alg: None,
+        };
+        let entry = SyncIndexEntry {
+            size: 10,
+            modified: Some(t),
+            is_dir: false,
+            uploaded_at: None,
+        };
+
+        // --- 7Abf1T: NFD baseline -> remote NFC spelling + active exact NFC fence
+        // + remote-only NFC file (local vanished/archived) -> previously_synced
+        // MUST be false so bidirectional sync downloads instead of deleting! ---
+        let mut idx1 = SyncIndex::new("/local".into(), "/remote".into());
+        idx1.files.insert(nfd.clone(), entry.clone());
+        idx1.remote_spellings.insert(nfd.clone(), nfc.clone());
+        idx1.files.insert("clean.txt".into(), entry.clone());
+        let pending1 = HashMap::from([(nfc.clone(), "tok-nfc-exact".to_string())]);
+        let exact1 = HashMap::from([(nfc.clone(), vec![nfc.clone()])]);
+        fence_index_with_exact(&mut idx1, &pending1, &exact1);
+
+        let locals1 = HashMap::new();
+        let remotes1 = HashMap::from([
+            (nfc.clone(), mk_info(&nfc)),
+            ("clean.txt".into(), mk_info("clean.txt")),
+        ]);
+        let rows1 =
+            classify_with_summary(locals1, remotes1, &CompareOptions::default(), Some(&idx1))
+                .differences;
+        let fenced_remote = rows1
+            .iter()
+            .find(|r| r.relative_path == nfc)
+            .expect("fenced remote-only row present");
+        assert_eq!(fenced_remote.status, SyncStatus::RemoteOnly);
+        assert!(
+            !fenced_remote.previously_synced,
+            "matched recovery fence on one-sided alias row must withhold delete authority: {fenced_remote:?}"
+        );
+        let clean_remote = rows1
+            .iter()
+            .find(|r| r.relative_path == "clean.txt")
+            .expect("unfenced verified remote-only row present");
+        assert_eq!(clean_remote.status, SyncStatus::RemoteOnly);
+        assert!(
+            clean_remote.previously_synced,
+            "unfenced verified row must keep deletion authority"
+        );
+
+        // --- 7Abf1X: Legacy NFC fence (no intent_exact) + independent NFC & NFD
+        // files -> NFD row MUST NOT receive the NFC token, so completing NFD
+        // leaves the equal NFC pair as Conflict. ---
+        let mut idx2 = SyncIndex::new("/local".into(), "/remote".into());
+        idx2.files.insert(nfc.clone(), entry.clone());
+        idx2.files.insert(nfd.clone(), entry.clone());
+        let pending2 = HashMap::from([(nfc.clone(), "legacy-nfc-tok".to_string())]);
+        fence_index_with_exact(&mut idx2, &pending2, &HashMap::new());
+        let locals2 = HashMap::from([
+            (nfc.clone(), mk_info(&nfc)),
+            (
+                nfd.clone(),
+                FileInfo {
+                    size: 20,
+                    ..mk_info(&nfd)
+                },
+            ),
+        ]);
+        let remotes2 = HashMap::from([(nfc.clone(), mk_info(&nfc)), (nfd.clone(), mk_info(&nfd))]);
+        let rows2 =
+            classify_with_summary(locals2, remotes2, &CompareOptions::default(), Some(&idx2))
+                .differences;
+        let nfd_row = rows2
+            .iter()
+            .find(|r| r.relative_path == nfd)
+            .expect("modified NFD row present");
+        assert!(
+            nfd_row.recovery_fence_tokens.is_empty(),
+            "NFD twin must NOT receive legacy NFC fence token when NFC twin exists: {nfd_row:?}"
+        );
+        let nfc_row = rows2
+            .iter()
+            .find(|r| r.relative_path == nfc)
+            .expect("equal NFC pair must surface as Conflict");
+        assert_eq!(nfc_row.status, SyncStatus::Conflict);
+        assert_eq!(
+            nfc_row.recovery_fence_tokens,
+            vec!["legacy-nfc-tok".to_string()]
+        );
+
+        // Control: unambiguous alias (only NFD exists, no NFC owner) DOES get
+        // the legacy NFC token so recovery can retire it.
+        let locals_alias = HashMap::from([(nfd.clone(), mk_info(&nfd))]);
+        let remotes_alias = HashMap::from([(nfd.clone(), mk_info(&nfd))]);
+        let rows_alias = classify_with_summary(
+            locals_alias,
+            remotes_alias,
+            &CompareOptions::default(),
+            Some(&idx2),
+        )
+        .differences;
+        let alias_row = rows_alias
+            .iter()
+            .find(|r| r.relative_path == nfd)
+            .expect("unambiguous alias row present");
+        assert_eq!(alias_row.status, SyncStatus::Conflict);
+        assert_eq!(
+            alias_row.recovery_fence_tokens,
+            vec!["legacy-nfc-tok".to_string()]
+        );
     }
 }

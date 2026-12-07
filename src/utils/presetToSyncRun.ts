@@ -102,6 +102,7 @@ export const buildRemoteSyncInput = (
         }
         files.push({
             ...(entry.baselineKey != null ? { baselineKey: entry.baselineKey } : {}),
+            ...(entry.recoveryFenceTokens?.length ? { recoveryFenceTokens: [...entry.recoveryFenceTokens] } : {}),
             relativePath: sidePath(entry, sourceSide === 'left' ? 'right' : 'left'),
             ...(sidePath(entry, sourceSide) !== sidePath(entry, sourceSide === 'left' ? 'right' : 'left')
                 ? { sourcePath: sidePath(entry, sourceSide) } : {}),
@@ -121,6 +122,9 @@ export const buildRemoteSyncInput = (
     ): void => {
         if (entry.nameMatchBlocked) return;
         const meta = targetSide === 'left' ? leftMeta(entry) : rightMeta(entry);
+        // Never attach observed alias recoveryFenceTokens to delete operations:
+        // deleting one spelling does not settle an interrupted alias transfer
+        // or retire another spelling's recovery fence (7Abf1h).
         files.push({
             ...(entry.baselineKey != null ? { baselineKey: entry.baselineKey } : {}),
             relativePath: sidePath(entry, targetSide),
@@ -250,6 +254,7 @@ export const buildMirrorSyncInput = (
         files.push({
             relativePath: path,
             ...(entry.baselineKey != null ? { baselineKey: entry.baselineKey } : {}),
+            ...(entry.recoveryFenceTokens?.length ? { recoveryFenceTokens: [...entry.recoveryFenceTokens] } : {}),
             ...(sidePath(entry, sourceSide) !== path ? { sourcePath: sidePath(entry, sourceSide) } : {}),
             action: destIsRemote ? 'upload' : 'download',
             size: meta.size,

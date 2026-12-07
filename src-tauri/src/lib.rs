@@ -905,6 +905,11 @@ mod master_password;
 pub mod mc_import;
 pub mod mcp;
 mod mount_manager;
+#[cfg(windows)]
+pub use mount_manager::unmap_windows_drive;
+pub use mount_manager::{
+    parse_mapped_share_from_stderr_line, WINDOWS_MAPPED_SHARE_ENV, WINDOWS_MAPPED_SHARE_PREFIX,
+};
 mod open_request;
 mod plugin_registry;
 mod plugins;
@@ -2210,34 +2215,371 @@ impl SpeedLimits {
 }
 
 /// Guard to ensure exit cleanup runs at most once.
-static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static EXITING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-/// Gracefully exit the application, performing cleanup before terminating.
-/// Used by both the app menu Quit and the tray Quit so that an explicit quit
-/// always exits even when AeroCloud's hide-to-tray is active.
-/// Safe to call multiple times: cleanup runs only on the first invocation.
-fn exit_app(app: &tauri::AppHandle) {
-    if EXITING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return; // Already exiting
+type ExitOutcomeRx = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
+/// Tracks the in-flight owning teardown's completion outcome so a concurrent
+/// quit caller that observes `EXITING == true` waits for that teardown's real
+/// result instead of immediately returning `Ok(false)` while leaving a stopped
+/// AeroCloud worker unrecovered on failure (7AYfRJ).
+static EXIT_ACTIVE: std::sync::LazyLock<std::sync::Mutex<Option<ExitOutcomeRx>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Wait boundedly for any admitted native sync/copy/upload work to finish after
+/// `EXITING` has refused new admissions (7AWzYf, 7AKkGg, 7AOzGJ).
+async fn wait_for_native_work_settled_with(
+    is_settled: impl Fn() -> bool,
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if is_settled() {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep(
+            std::time::Duration::from_millis(25).min(deadline.saturating_duration_since(now)),
+        )
+        .await;
     }
+}
+
+/// Shared quit teardown core: marks `exiting`, waits boundedly for admitted
+/// native uploads/copies/renames to settle (aborting without touching mounts if
+/// work is still active past the timeout, 7AOzGJ), stops GUI mounts and vault
+/// mounts, then rechecks native work before committing exit (7AKkGg).
+/// If another quit already owns `exiting`, waits for that owning teardown's
+/// outcome and returns `Ok(false)` only if it succeeded, or `Err(msg)` if it
+/// failed so the waiting caller can restart any worker it stopped (7AYfRJ).
+/// If native work does not settle or any mount teardown fails, clears `exiting`
+/// and returns `Err` so the app stays open and quit remains retryable without
+/// disturbing mounts that already stopped (outside-diff mount_manager.rs:958,
+/// 7AWzYf).
+///
+/// Returns `Ok(true)` when this caller completed teardown and should terminate
+/// the process, or `Ok(false)` if another quit owned teardown and succeeded.
+async fn run_exit_teardown_on<S, M, MFut, V, VFut>(
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
+    is_settled: S,
+    stop_mounts: M,
+    stop_vaults: V,
+    native_wait: std::time::Duration,
+) -> Result<bool, String>
+where
+    S: Fn() -> bool,
+    M: FnOnce() -> MFut,
+    MFut: std::future::Future<Output = Result<(), Vec<String>>>,
+    V: FnOnce() -> VFut,
+    VFut: std::future::Future<Output = Result<(), Vec<String>>>,
+{
+    enum Claim {
+        Owner(tokio::sync::watch::Sender<Option<Result<(), String>>>),
+        Wait(Option<ExitOutcomeRx>),
+    }
+    let claim = {
+        let mut slot = active.lock().unwrap_or_else(|p| p.into_inner());
+        if exiting.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            Claim::Wait(slot.clone())
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            *slot = Some(rx);
+            Claim::Owner(tx)
+        }
+    };
+    let outcome_tx = match claim {
+        Claim::Owner(tx) => tx,
+        Claim::Wait(Some(mut rx)) => {
+            return match rx.wait_for(|v| v.is_some()).await {
+                Ok(val) => match val.as_ref() {
+                    Some(Ok(())) => Ok(false),
+                    Some(Err(err)) => Err(err.clone()),
+                    None => Err("Concurrent quit teardown did not report an outcome".to_string()),
+                },
+                Err(_) => Err("Concurrent quit teardown aborted unexpectedly".to_string()),
+            };
+        }
+        Claim::Wait(None) => return Ok(false),
+    };
+
+    let fail = |msg: String| -> Result<bool, String> {
+        let mut slot = active.lock().unwrap_or_else(|p| p.into_inner());
+        exiting.store(false, std::sync::atomic::Ordering::SeqCst);
+        *slot = None;
+        let _ = outcome_tx.send(Some(Err(msg.clone())));
+        Err(msg)
+    };
+
     info!("exit_app: explicit quit requested, shutting down");
+    if !wait_for_native_work_settled_with(&is_settled, native_wait).await {
+        let msg = "Active file transfer did not finish in time; wait for it to finish and try quitting again".to_string();
+        warn!("exit_app: {msg}");
+        return fail(msg);
+    }
+    let mut failures = Vec::new();
+    if let Err(mut mount_errs) = stop_mounts().await {
+        failures.append(&mut mount_errs);
+    }
+    if let Err(mut vault_errs) = stop_vaults().await {
+        failures.append(&mut vault_errs);
+    }
+    if !failures.is_empty() {
+        let msg = failures.join("; ");
+        warn!("exit_app: mount teardown failed, keeping app open for retry: {msg}");
+        return fail(msg);
+    }
+    // Recheck native work after stopping mounts as defense in depth (7AKkGg).
+    if !wait_for_native_work_settled_with(&is_settled, native_wait).await {
+        let msg = "Active file transfer did not finish in time; wait for it to finish and try quitting again".to_string();
+        warn!("exit_app: {msg}");
+        return fail(msg);
+    }
+    {
+        let _slot = active.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = outcome_tx.send(Some(Ok(())));
+    }
+    Ok(true)
+}
+
+async fn run_exit_teardown_with<M, MFut, V, VFut>(
+    stop_mounts: M,
+    stop_vaults: V,
+    native_wait: std::time::Duration,
+) -> Result<bool, String>
+where
+    M: FnOnce() -> MFut,
+    MFut: std::future::Future<Output = Result<(), Vec<String>>>,
+    V: FnOnce() -> VFut,
+    VFut: std::future::Future<Output = Result<(), Vec<String>>>,
+{
+    run_exit_teardown_on(
+        &EXITING,
+        &EXIT_ACTIVE,
+        crate::sync_run_lease::native_work_settled,
+        stop_mounts,
+        stop_vaults,
+        native_wait,
+    )
+    .await
+}
+
+async fn run_exit_teardown() -> Result<bool, String> {
+    run_exit_teardown_with(
+        crate::mount_manager::stop_all,
+        crate::vault_mount::stop_all,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+}
+
+fn finish_exit_on_main_thread(app: &tauri::AppHandle) {
     #[cfg(windows)]
     {
         if let Err(e) = crate::cloud_filter_badge::cleanup_all_roots() {
             warn!("Cloud Filter cleanup on exit: {}", e);
         }
     }
-    // Unmount any GUI-spawned mounts so the kernel does not keep dangling
-    // FUSE handles. Daemon-spawned mounts (Phase B autostart) are independent.
-    let app_clone = app.clone();
-    tauri::async_runtime::block_on(async move {
-        crate::mount_manager::stop_all().await;
-        // Unmount any ephemeral read-only vault mounts (#322 Deliverable B): they
-        // must not outlive the app holding the keys.
-        crate::vault_mount::stop_all().await;
-        let _ = app_clone;
-    });
     app.exit(0);
+}
+
+/// Shared native/tray Quit orchestration: runs the SAME AeroCloud quiesce check
+/// as frontend `quit_app` (refusing if a replacement worker holds
+/// `CloudSyncGuard` or is still draining, while allowing idle-worker Quit),
+/// then runs mount/native-work teardown and dispatches final exit (7AbgmM).
+async fn run_native_exit_with<T, TFut, D, R, RFut, E, S>(
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
+    quiesce_timeout: std::time::Duration,
+    on_draining_recover: S,
+    teardown: T,
+    dispatch: D,
+    restart: R,
+) -> Result<(), String>
+where
+    S: FnOnce(u64),
+    T: FnOnce() -> TFut,
+    TFut: std::future::Future<Output = Result<bool, String>>,
+    D: FnOnce(PreparedQuitState) -> Result<(), String>,
+    R: FnMut(u64) -> RFut,
+    RFut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    let prepared = {
+        let mut slot = PREPARED_QUIT.lock().await;
+        slot.take()
+    };
+    // If another quit attempt already passed quiesce and owns `EXIT_ACTIVE`,
+    // await its real outcome directly without bypassing `prepare_quit_for_cloud_sync`
+    // or spuriously failing `CloudSyncGuard::acquire()`.
+    if prepared.is_none() {
+        let in_flight = active.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(mut rx) = in_flight {
+            return match rx.wait_for(|v| v.is_some()).await {
+                Ok(val) => match val.as_ref() {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(err)) => Err(err.clone()),
+                    None => Err("Concurrent quit teardown did not report an outcome".to_string()),
+                },
+                Err(_) => Err("Concurrent quit teardown aborted unexpectedly".to_string()),
+            };
+        }
+    }
+    let state = match prepared {
+        Some(state) => state,
+        None => match prepare_quit_for_cloud_sync(quiesce_timeout).await {
+            Ok(state) => state,
+            Err(refusal) => {
+                if let QuitRefusal::WorkerDraining {
+                    stop_epoch,
+                    should_recover: true,
+                } = refusal
+                {
+                    on_draining_recover(stop_epoch);
+                }
+                return Err(refusal.message());
+            }
+        },
+    };
+    commit_prepared_quit_on(exiting, active, state, teardown, dispatch, restart).await
+}
+
+static NATIVE_QUIT_ACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+static NATIVE_QUIT_ACKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Called by the frontend `native-quit-request` listener as soon as it starts
+/// the guarded two-phase `handleQuit` flow (locking editors and running dirty
+/// checks), so `exit_app` yields cleanly instead of bypassing frontend guards
+/// (Greptile P1 7Aom0X).
+#[tauri::command(async)]
+fn ack_native_quit_request(request_id: u64) -> bool {
+    let tx = NATIVE_QUIT_ACKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&request_id);
+    tx.is_some_and(|tx| tx.send(()).is_ok())
+}
+
+/// Delegate native menu / tray Quit to the frontend's guarded `handleQuit`
+/// flow (editor lock + pre/post-wait dirty checks + `prepare_quit_app` +
+/// `quit_app`) whenever a main window is alive and acknowledges within
+/// `ack_timeout`; otherwise fall back to `fallback_exit` so tray Quit still
+/// exits if the WebView is absent or unresponsive (Greptile P1 7Aom0X).
+async fn request_native_quit_with<E, F, FFut>(
+    has_window: bool,
+    ack_timeout: std::time::Duration,
+    emit_request: E,
+    fallback_exit: F,
+) where
+    E: FnOnce(u64) -> Result<(), String>,
+    F: FnOnce() -> FFut,
+    FFut: std::future::Future<Output = ()>,
+{
+    if has_window {
+        let request_id = NATIVE_QUIT_ACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        NATIVE_QUIT_ACKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(request_id, tx);
+        if emit_request(request_id).is_ok()
+            && matches!(tokio::time::timeout(ack_timeout, rx).await, Ok(Ok(())))
+        {
+            return;
+        }
+        NATIVE_QUIT_ACKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&request_id);
+    }
+    fallback_exit().await;
+}
+
+/// Gracefully exit the application, delegating to the frontend's guarded
+/// `handleQuit` flow (editor lock + dirty checks) when the main window is
+/// alive, and falling back to AeroCloud quiesce + mount cleanup when the
+/// WebView is absent or unresponsive (outside-diff mount_manager.rs:958,
+/// 7AbgmM, Greptile P1 7Aom0X).
+fn exit_app(app: &tauri::AppHandle) {
+    let app_handle = app.clone();
+    let has_window = app_handle.get_webview_window("main").is_some();
+    tauri::async_runtime::spawn(async move {
+        let app_for_emit = app_handle.clone();
+        request_native_quit_with(
+            has_window,
+            std::time::Duration::from_millis(1500),
+            move |request_id| {
+                app_for_emit
+                    .emit_to("main", "native-quit-request", request_id)
+                    .map_err(|e| e.to_string())
+            },
+            move || async move {
+                let app_for_recover = app_handle.clone();
+                let app_for_restart = app_handle.clone();
+                let app_for_finish = app_handle.clone();
+                let result = run_native_exit_with(
+                    &EXITING,
+                    &EXIT_ACTIVE,
+                    std::time::Duration::from_secs(2),
+                    move |stop_epoch| {
+                        restart_background_sync_after_refused_quit(app_for_recover, stop_epoch);
+                    },
+                    run_exit_teardown,
+                    move |prepared_state| {
+                        let handle = app_for_finish.clone();
+                        app_for_finish
+                            .run_on_main_thread(move || {
+                                let _prepared_state = prepared_state;
+                                finish_exit_on_main_thread(&handle);
+                            })
+                            .map_err(|e| e.to_string())
+                    },
+                    move |stop_epoch| {
+                        let app_c = app_for_restart.clone();
+                        async move {
+                            do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                                .await
+                                .map(|_| ())
+                        }
+                    },
+                )
+                .await;
+                if let Err(msg) = result {
+                    warn!("exit_app aborted: {msg}");
+                    // Surface refusal to the user even when native/tray Quit runs while
+                    // the main window is hidden (review 6213152952, lib.rs:2346).
+                    let body = format_native_exit_notification(&msg);
+                    use tauri_plugin_notification::NotificationExt;
+                    let _ = app_handle
+                        .notification()
+                        .builder()
+                        .title("AeroFTP")
+                        .body(body)
+                        .show();
+                }
+            },
+        )
+        .await;
+    });
+}
+
+fn format_native_exit_notification(msg: &str) -> &str {
+    match msg {
+        "cloud_sync_in_progress" => {
+            "AeroCloud sync is in progress. Wait for it to finish and try quitting again."
+        }
+        "quit_page_lost" => {
+            "Quit could not complete while the window was reloading. Please try quitting again."
+        }
+        other => other,
+    }
 }
 
 /// Apply rate limiting by sleeping after transferring a chunk.
@@ -5246,6 +5588,10 @@ async fn download_files_batch(
     let _target = provider_state
         .pin_gui_target(params.expected_gui_target)
         .await?;
+    // Hold native-work admission through the legacy FTP batch/folder transfer so
+    // Quit waits for an admitted batch to settle and refuses new batches once
+    // EXITING is set (review 6213921265 outside-diff, lib.rs:7072).
+    let _native_work = sync_run_lease::admit(None)?;
     if state.cancel_flag.load(Ordering::Relaxed) {
         return Err("Transfer cancelled by user".to_string());
     }
@@ -5490,6 +5836,10 @@ async fn upload_files_batch(
     let _target = provider_state
         .pin_gui_target(params.expected_gui_target)
         .await?;
+    // Hold native-work admission through the legacy FTP batch/folder transfer so
+    // Quit waits for an admitted batch to settle and refuses new batches once
+    // EXITING is set (review 6213921265 outside-diff, lib.rs:7072).
+    let _native_work = sync_run_lease::admit(None)?;
     if state.cancel_flag.load(Ordering::Relaxed) {
         return Err("Transfer cancelled by user".to_string());
     }
@@ -6359,6 +6709,10 @@ async fn download_folder(
     let _target = provider_state
         .pin_gui_target(params.expected_gui_target)
         .await?;
+    // Hold native-work admission through the legacy FTP batch/folder transfer so
+    // Quit waits for an admitted batch to settle and refuses new batches once
+    // EXITING is set (review 6213921265 outside-diff, lib.rs:7072).
+    let _native_work = sync_run_lease::admit(None)?;
     let runtime_settings = transfer_settings::resolve_ftp_transfer_settings(
         transfer_settings::TransferSettingsInput {
             max_concurrent: params.max_concurrent,
@@ -6905,9 +7259,21 @@ async fn prepare_ftp_upload_entries<R: tauri::Runtime>(
     Ok(result)
 }
 
+async fn run_upload_folder_with_guard<T, F, Fut>(
+    admit: Result<sync_run_lease::NativeWork, String>,
+    body: F,
+) -> Result<T, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let _native_work = admit?;
+    body().await
+}
+
 #[tauri::command]
-async fn upload_folder(
-    app: AppHandle,
+async fn upload_folder<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     provider_state: State<'_, provider_commands::ProviderState>,
     params: UploadFolderParams,
@@ -6915,254 +7281,267 @@ async fn upload_folder(
     let _target = provider_state
         .pin_gui_target(params.expected_gui_target)
         .await?;
-    let runtime_settings = transfer_settings::resolve_ftp_transfer_settings(
-        transfer_settings::TransferSettingsInput {
-            max_concurrent: params.max_concurrent,
-            retry_count: params.retry_count,
-            timeout_seconds: params.timeout_seconds,
-            download_segments: transfer_settings::DownloadSegmentsRequest::Single {
-                reason: "upload path has no download leg".to_string(),
+    // Hold native-work admission through the legacy FTP batch/folder transfer so
+    // Quit waits for an admitted batch to settle and refuses new batches once
+    // EXITING is set (review 6213921265 outside-diff, lib.rs:7072; 7Aa1Ql).
+    run_upload_folder_with_guard(sync_run_lease::admit(None), || async move {
+        let runtime_settings = transfer_settings::resolve_ftp_transfer_settings(
+            transfer_settings::TransferSettingsInput {
+                max_concurrent: params.max_concurrent,
+                retry_count: params.retry_count,
+                timeout_seconds: params.timeout_seconds,
+                download_segments: transfer_settings::DownloadSegmentsRequest::Single {
+                    reason: "upload path has no download leg".to_string(),
+                },
+                sftp_download_preset: None,
             },
-            sftp_download_preset: None,
-        },
-    );
-    info!(
-        "legacy FTP transfer stream policy: {}",
-        runtime_settings.download_segments
-    );
-    info!(
-        "Uploading folder recursively: {} -> {} (concurrency={}, retries={}, timeout={}s)",
-        params.local_path,
-        params.remote_path,
-        runtime_settings.max_concurrent,
-        runtime_settings.retry_count,
-        runtime_settings.timeout_seconds
-    );
+        );
+        info!(
+            "legacy FTP transfer stream policy: {}",
+            runtime_settings.download_segments
+        );
+        info!(
+            "Uploading folder recursively: {} -> {} (concurrency={}, retries={}, timeout={}s)",
+            params.local_path,
+            params.remote_path,
+            runtime_settings.max_concurrent,
+            runtime_settings.retry_count,
+            runtime_settings.timeout_seconds
+        );
 
-    let cancel_token = state.reset_cancel_state().await;
+        let cancel_token = state.reset_cancel_state().await;
 
-    let folder_name = PathBuf::from(&params.local_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "folder".to_string());
+        let folder_name = PathBuf::from(&params.local_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "folder".to_string());
 
-    let transfer_id = format!("ul-folder-{}", chrono::Utc::now().timestamp_millis());
+        let transfer_id = format!("ul-folder-{}", chrono::Utc::now().timestamp_millis());
 
-    crate::transfer_event_sink::emit_gui_transfer_event(
-        &app,
-        TransferEvent {
-            event_type: "start".to_string(),
-            transfer_id: transfer_id.clone(),
-            filename: folder_name.clone(),
-            direction: "upload".to_string(),
-            message: Some(format!("Scanning folder: {}", folder_name)),
-            progress: None,
-            path: Some(params.remote_path.clone()),
-            delta_stats: None,
-            fallback_reason: None,
-        },
-    );
-
-    let local_base_path = PathBuf::from(&params.local_path);
-    if !local_base_path.is_dir() {
         crate::transfer_event_sink::emit_gui_transfer_event(
             &app,
             TransferEvent {
-                event_type: "error".to_string(),
+                event_type: "start".to_string(),
                 transfer_id: transfer_id.clone(),
                 filename: folder_name.clone(),
                 direction: "upload".to_string(),
-                message: Some("Source is not a directory".to_string()),
+                message: Some(format!("Scanning folder: {}", folder_name)),
+                progress: None,
+                path: Some(params.remote_path.clone()),
+                delta_stats: None,
+                fallback_reason: None,
+            },
+        );
+
+        let local_base_path = PathBuf::from(&params.local_path);
+        if !local_base_path.is_dir() {
+            crate::transfer_event_sink::emit_gui_transfer_event(
+                &app,
+                TransferEvent {
+                    event_type: "error".to_string(),
+                    transfer_id: transfer_id.clone(),
+                    filename: folder_name.clone(),
+                    direction: "upload".to_string(),
+                    message: Some("Source is not a directory".to_string()),
+                    progress: None,
+                    path: None,
+                    delta_stats: None,
+                    fallback_reason: None,
+                },
+            );
+            return Err("Source is not a directory".to_string());
+        }
+
+        let (prep_result, remote_base_path, connection_spec) = {
+            let mut ftp_manager = state.ftp_manager.lock().await;
+            ftp_manager.apply_transfer_timeout(runtime_settings.timeout_seconds);
+            let current_remote_path = ftp_manager.current_path();
+            let remote_base_path = if params.remote_path.is_empty() || params.remote_path == "." {
+                if current_remote_path == "/" {
+                    format!("/{}", folder_name)
+                } else {
+                    format!("{}/{}", current_remote_path, folder_name)
+                }
+            } else {
+                params.remote_path.clone()
+            };
+
+            let prep_result = prepare_ftp_upload_entries(
+                &app,
+                &state.cancel_flag,
+                &mut ftp_manager,
+                &local_base_path,
+                &remote_base_path,
+                params.file_exists_action.as_str(),
+                &transfer_id,
+                &folder_name,
+            )
+            .await?;
+
+            let mut connection_spec = ftp_manager
+                .connection_spec()
+                .map_err(|e| format!("Failed to derive FTP pool config: {}", e))?;
+            connection_spec.initial_path = current_remote_path;
+
+            (prep_result, remote_base_path, connection_spec)
+        };
+
+        if prep_result.cancelled {
+            return Ok(transfer_domain::FolderTransferOutcome::cancelled(
+                0,
+                0,
+                0,
+                "Upload cancelled after 0 files".to_string(),
+            ));
+        }
+
+        let batch = transfer_orchestrator::TransferBatch {
+            id: transfer_id.clone(),
+            display_name: folder_name.clone(),
+            direction: transfer_domain::TransferDirection::Upload,
+            config: transfer_domain::TransferBatchConfig {
+                max_concurrent: runtime_settings.max_concurrent,
+                max_retries: runtime_settings.retry_count,
+                timeout_ms: runtime_settings.timeout_seconds * 1000,
+                max_backlog: transfer_domain::default_transfer_max_backlog(),
+                schedule: crate::transfer_dag::AdmissionPolicy::Fifo,
+            },
+            entries: prep_result.entries,
+        };
+
+        let pool = Arc::new(
+            ftp_session_pool::FtpSessionPool::create(
+                ftp_session_pool::FtpPoolConfig::from_connection(
+                    connection_spec,
+                    runtime_settings.max_concurrent.max(1) as usize,
+                    1,
+                    runtime_settings.timeout_seconds * 1000,
+                ),
+            )
+            .await
+            .map_err(|e| format!("Failed to create FTP session pool: {}", e))?,
+        );
+
+        let progress_app = app.clone();
+        let total_files_for_progress = prep_result.total_files_discovered;
+        let initial_skipped = prep_result.files_skipped;
+        let progress_transfer_id = transfer_id.clone();
+        let progress_folder_name = folder_name.clone();
+        let progress_remote_path = remote_base_path.clone();
+        let progress_observer: transfer_orchestrator::ProgressObserver =
+            Arc::new(move |snapshot| {
+                let processed =
+                    initial_skipped + snapshot.completed + snapshot.failed + snapshot.skipped;
+                let percentage = if total_files_for_progress > 0 {
+                    ((processed as f64 / total_files_for_progress as f64) * 100.0) as u8
+                } else {
+                    100
+                };
+
+                crate::transfer_event_sink::emit_gui_transfer_event(
+                    &progress_app,
+                    TransferEvent {
+                        event_type: "progress".to_string(),
+                        transfer_id: progress_transfer_id.clone(),
+                        filename: progress_folder_name.clone(),
+                        direction: "upload".to_string(),
+                        message: Some(format!(
+                            "Uploaded {} / {} files ({} skipped, {} errors)",
+                            snapshot.completed,
+                            total_files_for_progress,
+                            initial_skipped,
+                            snapshot.failed
+                        )),
+                        progress: Some(TransferProgress {
+                            transfer_id: progress_transfer_id.clone(),
+                            filename: progress_folder_name.clone(),
+                            transferred: processed as u64,
+                            total: total_files_for_progress as u64,
+                            percentage,
+                            speed_bps: 0,
+                            eta_seconds: 0,
+                            direction: "upload".to_string(),
+                            total_files: Some(total_files_for_progress as u64),
+                            path: Some(progress_remote_path.clone()),
+                        }),
+                        path: Some(progress_remote_path.clone()),
+                        delta_stats: None,
+                        fallback_reason: None,
+                    },
+                );
+            });
+
+        let executor = Arc::new(ftp_transfer_executor::FtpUploadExecutor::new(
+            app.clone(),
+            pool.clone(),
+            runtime_settings,
+            cancel_token,
+        ));
+
+        // PD-CLI-CONV-B: the orchestrator is now sink-agnostic. The FTP
+        // executors keep their own `AppHandle` for `transfer_event`; only the
+        // three batch-lifecycle events move behind the sink. `AppHandleSink`
+        // is a 1:1 adapter, so the emitted payloads are byte-identical.
+        let batch_sink: std::sync::Arc<dyn crate::transfer_event_sink::TransferEventSink> =
+            std::sync::Arc::new(crate::transfer_event_sink::AppHandleSink::new(app.clone()));
+        let batch_result = transfer_orchestrator::execute_batch(
+            batch_sink,
+            batch,
+            executor,
+            state.cancel_flag.clone(),
+            Some(progress_observer),
+        )
+        .await;
+
+        if let Err(e) = pool.close().await {
+            warn!(
+                "Failed to close FTP session pool cleanly after upload: {}",
+                e
+            );
+        }
+
+        let files_uploaded = batch_result.completed;
+        let files_errored = batch_result.failed + prep_result.scan_errors;
+        let result_message = if batch_result.cancelled {
+            format!(
+                "Upload cancelled after {} files",
+                files_uploaded + prep_result.files_skipped + files_errored
+            )
+        } else {
+            format!(
+                "Uploaded {} files, {} skipped, {} errors",
+                files_uploaded, prep_result.files_skipped, files_errored
+            )
+        };
+
+        crate::transfer_event_sink::emit_gui_transfer_event(
+            &app,
+            TransferEvent {
+                event_type: if batch_result.cancelled {
+                    "cancelled".to_string()
+                } else {
+                    "complete".to_string()
+                },
+                transfer_id: transfer_id.clone(),
+                filename: folder_name.clone(),
+                direction: "upload".to_string(),
+                message: Some(result_message.clone()),
                 progress: None,
                 path: None,
                 delta_stats: None,
                 fallback_reason: None,
             },
         );
-        return Err("Source is not a directory".to_string());
-    }
 
-    let (prep_result, remote_base_path, connection_spec) = {
-        let mut ftp_manager = state.ftp_manager.lock().await;
-        ftp_manager.apply_transfer_timeout(runtime_settings.timeout_seconds);
-        let current_remote_path = ftp_manager.current_path();
-        let remote_base_path = if params.remote_path.is_empty() || params.remote_path == "." {
-            if current_remote_path == "/" {
-                format!("/{}", folder_name)
-            } else {
-                format!("{}/{}", current_remote_path, folder_name)
-            }
-        } else {
-            params.remote_path.clone()
-        };
-
-        let prep_result = prepare_ftp_upload_entries(
-            &app,
-            &state.cancel_flag,
-            &mut ftp_manager,
-            &local_base_path,
-            &remote_base_path,
-            params.file_exists_action.as_str(),
-            &transfer_id,
-            &folder_name,
-        )
-        .await?;
-
-        let mut connection_spec = ftp_manager
-            .connection_spec()
-            .map_err(|e| format!("Failed to derive FTP pool config: {}", e))?;
-        connection_spec.initial_path = current_remote_path;
-
-        (prep_result, remote_base_path, connection_spec)
-    };
-
-    if prep_result.cancelled {
-        return Ok(transfer_domain::FolderTransferOutcome::cancelled(
-            0,
-            0,
-            0,
-            "Upload cancelled after 0 files".to_string(),
-        ));
-    }
-
-    let batch = transfer_orchestrator::TransferBatch {
-        id: transfer_id.clone(),
-        display_name: folder_name.clone(),
-        direction: transfer_domain::TransferDirection::Upload,
-        config: transfer_domain::TransferBatchConfig {
-            max_concurrent: runtime_settings.max_concurrent,
-            max_retries: runtime_settings.retry_count,
-            timeout_ms: runtime_settings.timeout_seconds * 1000,
-            max_backlog: transfer_domain::default_transfer_max_backlog(),
-            schedule: crate::transfer_dag::AdmissionPolicy::Fifo,
-        },
-        entries: prep_result.entries,
-    };
-
-    let pool = Arc::new(
-        ftp_session_pool::FtpSessionPool::create(ftp_session_pool::FtpPoolConfig::from_connection(
-            connection_spec,
-            runtime_settings.max_concurrent.max(1) as usize,
-            1,
-            runtime_settings.timeout_seconds * 1000,
-        ))
-        .await
-        .map_err(|e| format!("Failed to create FTP session pool: {}", e))?,
-    );
-
-    let progress_app = app.clone();
-    let total_files_for_progress = prep_result.total_files_discovered;
-    let initial_skipped = prep_result.files_skipped;
-    let progress_transfer_id = transfer_id.clone();
-    let progress_folder_name = folder_name.clone();
-    let progress_remote_path = remote_base_path.clone();
-    let progress_observer: transfer_orchestrator::ProgressObserver = Arc::new(move |snapshot| {
-        let processed = initial_skipped + snapshot.completed + snapshot.failed + snapshot.skipped;
-        let percentage = if total_files_for_progress > 0 {
-            ((processed as f64 / total_files_for_progress as f64) * 100.0) as u8
-        } else {
-            100
-        };
-
-        crate::transfer_event_sink::emit_gui_transfer_event(
-            &progress_app,
-            TransferEvent {
-                event_type: "progress".to_string(),
-                transfer_id: progress_transfer_id.clone(),
-                filename: progress_folder_name.clone(),
-                direction: "upload".to_string(),
-                message: Some(format!(
-                    "Uploaded {} / {} files ({} skipped, {} errors)",
-                    snapshot.completed, total_files_for_progress, initial_skipped, snapshot.failed
-                )),
-                progress: Some(TransferProgress {
-                    transfer_id: progress_transfer_id.clone(),
-                    filename: progress_folder_name.clone(),
-                    transferred: processed as u64,
-                    total: total_files_for_progress as u64,
-                    percentage,
-                    speed_bps: 0,
-                    eta_seconds: 0,
-                    direction: "upload".to_string(),
-                    total_files: Some(total_files_for_progress as u64),
-                    path: Some(progress_remote_path.clone()),
-                }),
-                path: Some(progress_remote_path.clone()),
-                delta_stats: None,
-                fallback_reason: None,
-            },
-        );
-    });
-
-    let executor = Arc::new(ftp_transfer_executor::FtpUploadExecutor::new(
-        app.clone(),
-        pool.clone(),
-        runtime_settings,
-        cancel_token,
-    ));
-
-    // PD-CLI-CONV-B: the orchestrator is now sink-agnostic. The FTP
-    // executors keep their own `AppHandle` for `transfer_event`; only the
-    // three batch-lifecycle events move behind the sink. `AppHandleSink`
-    // is a 1:1 adapter, so the emitted payloads are byte-identical.
-    let batch_sink: std::sync::Arc<dyn crate::transfer_event_sink::TransferEventSink> =
-        std::sync::Arc::new(crate::transfer_event_sink::AppHandleSink::new(app.clone()));
-    let batch_result = transfer_orchestrator::execute_batch(
-        batch_sink,
-        batch,
-        executor,
-        state.cancel_flag.clone(),
-        Some(progress_observer),
-    )
-    .await;
-
-    if let Err(e) = pool.close().await {
-        warn!(
-            "Failed to close FTP session pool cleanly after upload: {}",
-            e
-        );
-    }
-
-    let files_uploaded = batch_result.completed;
-    let files_errored = batch_result.failed + prep_result.scan_errors;
-    let result_message = if batch_result.cancelled {
-        format!(
-            "Upload cancelled after {} files",
-            files_uploaded + prep_result.files_skipped + files_errored
-        )
-    } else {
-        format!(
-            "Uploaded {} files, {} skipped, {} errors",
-            files_uploaded, prep_result.files_skipped, files_errored
-        )
-    };
-
-    crate::transfer_event_sink::emit_gui_transfer_event(
-        &app,
-        TransferEvent {
-            event_type: if batch_result.cancelled {
-                "cancelled".to_string()
-            } else {
-                "complete".to_string()
-            },
-            transfer_id: transfer_id.clone(),
-            filename: folder_name.clone(),
-            direction: "upload".to_string(),
-            message: Some(result_message.clone()),
-            progress: None,
-            path: None,
-            delta_stats: None,
-            fallback_reason: None,
-        },
-    );
-
-    Ok(transfer_domain::FolderTransferOutcome {
-        completed: files_uploaded,
-        skipped: prep_result.files_skipped,
-        failed: files_errored,
-        cancelled: batch_result.cancelled,
-        message: result_message,
+        Ok(transfer_domain::FolderTransferOutcome {
+            completed: files_uploaded,
+            skipped: prep_result.files_skipped,
+            failed: files_errored,
+            cancelled: batch_result.cancelled,
+            message: result_message,
+        })
     })
+    .await
 }
 
 /// The GUI's setting for comparing finished downloads with the server's hash.
@@ -9545,6 +9924,16 @@ async fn rename_local_file_inner(
     to: &str,
     overwrite: Option<bool>,
 ) -> Result<(), String> {
+    let native_work = crate::sync_run_lease::admit(None)?;
+    rename_local_file_admitted(native_work, from, to, overwrite).await
+}
+
+async fn rename_local_file_admitted(
+    _native_work: crate::sync_run_lease::NativeWork,
+    from: &str,
+    to: &str,
+    overwrite: Option<bool>,
+) -> Result<(), String> {
     let (from, to) = (from.to_string(), to.to_string());
     validate_path(&from)?;
     validate_path(&to)?;
@@ -9613,6 +10002,16 @@ async fn copy_local_file_with(
     sync_run_lease: Option<String>,
 ) -> Result<(), String> {
     let native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
+    copy_local_file_admitted(native_work, cancel, from, to, overwrite).await
+}
+
+async fn copy_local_file_admitted(
+    native_work: crate::sync_run_lease::NativeWork,
+    cancel: Arc<AtomicBool>,
+    from: String,
+    to: String,
+    overwrite: Option<bool>,
+) -> Result<(), String> {
     validate_path(&from)?;
     validate_path(&to)?;
     let from_path = std::path::Path::new(&from);
@@ -17270,6 +17669,553 @@ fn set_close_to_tray(enabled: bool) {
     CLOSE_TO_TRAY.store(enabled, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Quit the whole application from the frontend (custom titlebar File > Quit,
+/// and the Ctrl+Q shortcut on platforms whose menu accelerators are dropped).
+/// Refuses to terminate while an AeroCloud sync (including a background worker
+/// that timed out during stop) is still active so an in-flight upload is never
+/// cut off mid-write.
+/// `exit_app` blocks on the async runtime, so it must not run inside an async
+/// command: dispatch it onto the main thread, like the menu handler does.
+/// After a refused Quit the running flag stays false while the draining
+/// worker exits (7AOzF9); restart background sync through the normal
+/// admission path once the retained worker has finished, so later file
+/// changes keep syncing instead of stopping silently (Greptile 7AOb2t).
+///
+/// The wait has no polling deadline: recovery stays pending until the worker
+/// actually finishes, and is abandoned only when a later stop or pause
+/// (epoch move) or a manual start intervenes (CodeRabbit on #1685).
+/// Wait for the draining worker after a refused quit and run `restart` once it
+/// exits, unless a newer stop/pause (epoch move) or manual start intervened.
+/// Has no polling deadline (7AUFnE).
+const APPLICATION_QUITTING_ERR: &str = "Application is quitting";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyncRestartError {
+    Quitting,
+    Other(String),
+}
+
+impl SyncRestartError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Quitting => APPLICATION_QUITTING_ERR.to_string(),
+            Self::Other(msg) => msg,
+        }
+    }
+}
+
+impl From<String> for SyncRestartError {
+    fn from(msg: String) -> Self {
+        if msg == APPLICATION_QUITTING_ERR {
+            Self::Quitting
+        } else {
+            Self::Other(msg)
+        }
+    }
+}
+
+async fn recover_background_sync_after_refused_quit<F, Fut, E>(
+    stop_epoch: u64,
+    mut restart: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    if !wait_for_draining_worker(stop_epoch).await {
+        return false;
+    }
+    restart_after_refused_exit_on(&EXITING, &EXIT_ACTIVE, true, stop_epoch, move |_ep| {
+        restart()
+    })
+    .await
+}
+
+fn restart_background_sync_after_refused_quit(app: tauri::AppHandle, stop_epoch: u64) {
+    tokio::spawn(async move {
+        let _ = recover_background_sync_after_refused_quit(stop_epoch, move || {
+            let app_c = app.clone();
+            async move {
+                do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await;
+    });
+}
+
+/// Wait until the retained draining worker has finished and reap its handle.
+/// Returns false (leaving the handle tracked) when the stop epoch moved or a
+/// manual start happened, i.e. recovery was cancelled by a later user action.
+async fn wait_for_draining_worker(epoch: u64) -> bool {
+    loop {
+        if BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) != epoch
+            || BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let busy = {
+            let guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.is_busy()
+        };
+        if !busy {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+    if !guard.is_busy() {
+        guard.handle = None;
+        guard.drain_origin = None;
+    }
+    BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) == epoch
+        && !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
+}
+
+/// Why a quit was refused: a cycle holds the guard (the worker was NOT
+/// stopped, so no recovery may be scheduled), the worker outlived the quiesce
+/// timeout (`should_recover` is true only when Quit itself owned the drain,
+/// never when UserStop owned it: 7AWzX9), or the requesting webview page was
+/// replaced while draining (7AWzXp).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitRefusal {
+    CycleInProgress {
+        recover_epoch: Option<u64>,
+    },
+    WorkerDraining {
+        stop_epoch: u64,
+        should_recover: bool,
+    },
+    PageLost {
+        stopped_worker: bool,
+        stop_epoch: u64,
+    },
+}
+
+impl QuitRefusal {
+    fn message(self) -> String {
+        match self {
+            QuitRefusal::CycleInProgress { .. } | QuitRefusal::WorkerDraining { .. } => {
+                "cloud_sync_in_progress".to_string()
+            }
+            QuitRefusal::PageLost { .. } => "quit_page_lost".to_string(),
+        }
+    }
+}
+
+/// Monotonic generation of the `"main"` webview page. Bumped whenever the main
+/// page reloads or is replaced so any `PREPARED_QUIT` bound to the old page is
+/// cancelled and late publications from an in-flight drain are rejected
+/// (7AWzXp).
+static MAIN_PAGE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// State held between `prepare_quit_app` (phase 1: AeroCloud quiesced,
+/// `CloudSyncGuard` held) and either `quit_app` (phase 2: exit) or
+/// `cancel_prepared_quit` (frontend detected a transfer or edit that started
+/// during the backend wait).
+#[derive(Debug)]
+struct PreparedQuitState {
+    _sync_guard: CloudSyncGuard,
+    stopped_worker: bool,
+    stop_epoch: u64,
+    page_gen: u64,
+}
+
+static PREPARED_QUIT: std::sync::LazyLock<tokio::sync::Mutex<Option<PreparedQuitState>>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+async fn prepare_quit_state(timeout: std::time::Duration) -> Result<(), QuitRefusal> {
+    let page_gen = MAIN_PAGE_GENERATION.load(Ordering::SeqCst);
+    prepare_quit_state_for_page(page_gen, timeout).await
+}
+
+async fn prepare_quit_state_for_page(
+    page_gen: u64,
+    timeout: std::time::Duration,
+) -> Result<(), QuitRefusal> {
+    // Revalidate the requesting page generation under the PREPARED_QUIT lock
+    // BEFORE taking any existing entry so a delayed old page can never evict a
+    // newer page's prepared quit (7AaE89). When the current page replaces a
+    // genuinely older preparation, preserve `(stopped_worker, stop_epoch)`
+    // recovery ownership (7AWzXp).
+    let inherited_stop_epoch = {
+        let mut slot = PREPARED_QUIT.lock().await;
+        if MAIN_PAGE_GENERATION.load(Ordering::SeqCst) != page_gen {
+            return Err(QuitRefusal::PageLost {
+                stopped_worker: false,
+                stop_epoch: 0,
+            });
+        }
+        if let Some(existing) = slot.as_ref() {
+            if existing.page_gen == page_gen {
+                return Ok(());
+            }
+            let stale = slot.take().unwrap();
+            stale.stopped_worker.then_some(stale.stop_epoch)
+        } else {
+            None
+        }
+    };
+    let mut state = match prepare_quit_for_cloud_sync(timeout).await {
+        Ok(state) => state,
+        Err(QuitRefusal::CycleInProgress { .. }) => {
+            return Err(QuitRefusal::CycleInProgress {
+                recover_epoch: inherited_stop_epoch,
+            });
+        }
+        Err(other) => return Err(other),
+    };
+    if !state.stopped_worker {
+        if let Some(old_epoch) = inherited_stop_epoch {
+            if BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) == old_epoch
+                && !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
+            {
+                state.stopped_worker = true;
+                state.stop_epoch = old_epoch;
+            }
+        }
+    }
+    state.page_gen = page_gen;
+    let mut slot = PREPARED_QUIT.lock().await;
+    if MAIN_PAGE_GENERATION.load(Ordering::SeqCst) != page_gen {
+        // The requesting page disappeared while we were draining the worker:
+        // reject late publication and release CloudSyncGuard immediately
+        // (7AWzXp).
+        let stopped_worker = state.stopped_worker;
+        let stop_epoch = state.stop_epoch;
+        drop(state);
+        return Err(QuitRefusal::PageLost {
+            stopped_worker,
+            stop_epoch,
+        });
+    }
+    *slot = Some(state);
+    Ok(())
+}
+
+async fn restart_if_epoch_unchanged<F, Fut, E>(
+    stopped_worker: bool,
+    stop_epoch: u64,
+    restart: F,
+) -> bool
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    restart_after_refused_exit_on(&EXITING, &EXIT_ACTIVE, stopped_worker, stop_epoch, restart).await
+}
+
+/// Restart a quit-stopped background sync worker only when no newer Stop/Pause
+/// superseded `stop_epoch` AND no Quit retry currently owns `exiting`. If a
+/// retry claims `exiting` before OR during admission, wait for that retry's
+/// outcome on `active` before deciding whether to restore sync (7AaEWb,
+/// Greptile 7AavKD, CodeRabbit 7Aa1Qb).
+async fn restart_after_refused_exit_on<F, Fut, E>(
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
+    stopped_worker: bool,
+    stop_epoch: u64,
+    mut restart: F,
+) -> bool
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    if !stopped_worker {
+        return false;
+    }
+    loop {
+        if BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) != stop_epoch
+            || BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let pending_retry_rx = {
+            let slot = active.lock().unwrap_or_else(|p| p.into_inner());
+            if exiting.load(Ordering::SeqCst) {
+                Some(slot.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(maybe_rx) = pending_retry_rx {
+            let Some(mut rx) = maybe_rx else {
+                return false;
+            };
+            let outcome = rx
+                .wait_for(|outcome| outcome.is_some())
+                .await
+                .ok()
+                .and_then(|guard| guard.clone());
+            match outcome {
+                Some(Ok(())) => return false,
+                Some(Err(_)) | None => continue,
+            }
+        }
+        match restart(stop_epoch).await.map_err(Into::into) {
+            Ok(()) => return true,
+            Err(SyncRestartError::Quitting) => {
+                // Another Quit retry claimed `exiting` between our check above
+                // and admission: loop back to await that retry's outcome on
+                // `active` instead of dropping recovery (7AavKD / 7Aa1Qb).
+                tokio::task::yield_now().await;
+                continue;
+            }
+            Err(SyncRestartError::Other(e)) => {
+                warn!("failed to restart background sync after quit abort: {e}");
+                return false;
+            }
+        }
+    }
+}
+
+async fn cancel_prepared_quit_state<F, Fut, E>(restart: F) -> bool
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    let prepared = {
+        let mut slot = PREPARED_QUIT.lock().await;
+        slot.take()
+    };
+    let Some(prepared) = prepared else {
+        return false;
+    };
+    let stopped_worker = prepared.stopped_worker;
+    let stop_epoch = prepared.stop_epoch;
+    // Release CloudSyncGuard before restarting background sync.
+    drop(prepared);
+    restart_if_epoch_unchanged(stopped_worker, stop_epoch, restart).await
+}
+
+/// Release any `PREPARED_QUIT` bound to an older page generation after the
+/// `"main"` webview page reloaded or was replaced, and restore background sync
+/// if that preparation stopped it and no Stop/Pause superseded it (7AWzXp).
+async fn cancel_prepared_quit_for_page_loss<F, Fut, E>(current_gen: u64, restart: F) -> bool
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    let prepared = {
+        let mut slot = PREPARED_QUIT.lock().await;
+        // Strictly `<`: an older reload cleanup running late must never cancel
+        // a newer page's prepared quit (CodeRabbit review 6213152952).
+        if slot.as_ref().is_some_and(|s| s.page_gen < current_gen) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    let Some(prepared) = prepared else {
+        return false;
+    };
+    let stopped_worker = prepared.stopped_worker;
+    let stop_epoch = prepared.stop_epoch;
+    drop(prepared);
+    restart_if_epoch_unchanged(stopped_worker, stop_epoch, restart).await
+}
+
+/// Phase 1 of explicit quit: acquire `CloudSyncGuard` and quiesce any idle
+/// AeroCloud background worker WITHOUT exiting yet, so the frontend can
+/// synchronously re-check transfers and unsaved edits before committing
+/// `quit_app` (7AKkGg, 7AOzGJ, 7AOzGS, 7AUFng, 7AU0a2).
+#[tauri::command]
+async fn prepare_quit_app(app: tauri::AppHandle) -> Result<(), String> {
+    match prepare_quit_state(std::time::Duration::from_secs(2)).await {
+        Ok(()) => Ok(()),
+        Err(refusal) => {
+            match refusal {
+                QuitRefusal::WorkerDraining {
+                    stop_epoch,
+                    should_recover: true,
+                } => {
+                    restart_background_sync_after_refused_quit(app, stop_epoch);
+                }
+                QuitRefusal::PageLost {
+                    stopped_worker: true,
+                    stop_epoch,
+                }
+                | QuitRefusal::CycleInProgress {
+                    recover_epoch: Some(stop_epoch),
+                } => {
+                    tokio::spawn(async move {
+                        let _ = restart_if_epoch_unchanged(true, stop_epoch, move |epoch| {
+                            let app_c = app.clone();
+                            async move {
+                                do_start_background_sync_for_epoch_typed(app_c, Some(epoch))
+                                    .await
+                                    .map(|_| ())
+                            }
+                        })
+                        .await;
+                    });
+                }
+                _ => {}
+            }
+            Err(refusal.message())
+        }
+    }
+}
+
+/// Abort a prepared quit when the frontend's post-wait re-check detects work
+/// (a transfer, local copy, drag, sync, or unsaved edit) that started while
+/// `prepare_quit_app` waited on the backend worker. Releases `CloudSyncGuard`
+/// and restarts background sync if phase 1 stopped it and no later stop/pause
+/// intervened.
+#[tauri::command]
+async fn cancel_prepared_quit(app: tauri::AppHandle) -> Result<(), String> {
+    let _ = cancel_prepared_quit_state(move |stop_epoch| {
+        let app_c = app.clone();
+        async move {
+            do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                .await
+                .map(|_| ())
+        }
+    })
+    .await;
+    Ok(())
+}
+
+/// Phase 2 quit commit core: runs mount/native-work teardown, then dispatches
+/// `finish_exit_on_main_thread`. If either teardown or main-thread dispatch
+/// fails, releases `CloudSyncGuard`, clears `EXITING`, and restores background
+/// sync unless a newer Stop/Pause took precedence (7AWzXu, outside-diff
+/// mount_manager.rs:958).
+async fn commit_prepared_quit_on<T, TFut, D, R, RFut, E>(
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
+    state: PreparedQuitState,
+    teardown: T,
+    dispatch: D,
+    restart: R,
+) -> Result<(), String>
+where
+    T: FnOnce() -> TFut,
+    TFut: std::future::Future<Output = Result<bool, String>>,
+    D: FnOnce(PreparedQuitState) -> Result<(), String>,
+    R: FnMut(u64) -> RFut,
+    RFut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    let stopped_worker = state.stopped_worker;
+    let stop_epoch = state.stop_epoch;
+    match teardown().await {
+        Ok(true) => {}
+        Ok(false) => {
+            drop(state);
+            return Ok(());
+        }
+        Err(err) => {
+            drop(state);
+            let _ =
+                restart_after_refused_exit_on(exiting, active, stopped_worker, stop_epoch, restart)
+                    .await;
+            return Err(err);
+        }
+    }
+    if let Err(err) = dispatch(state) {
+        {
+            let mut slot = active.lock().unwrap_or_else(|p| p.into_inner());
+            exiting.store(false, Ordering::SeqCst);
+            *slot = None;
+        }
+        let _ = restart_after_refused_exit_on(exiting, active, stopped_worker, stop_epoch, restart)
+            .await;
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn commit_prepared_quit<T, TFut, D, R, RFut, E>(
+    state: PreparedQuitState,
+    teardown: T,
+    dispatch: D,
+    restart: R,
+) -> Result<(), String>
+where
+    T: FnOnce() -> TFut,
+    TFut: std::future::Future<Output = Result<bool, String>>,
+    D: FnOnce(PreparedQuitState) -> Result<(), String>,
+    R: FnMut(u64) -> RFut,
+    RFut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    commit_prepared_quit_on(&EXITING, &EXIT_ACTIVE, state, teardown, dispatch, restart).await
+}
+
+#[tauri::command]
+async fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
+    let prepared = {
+        let mut slot = PREPARED_QUIT.lock().await;
+        slot.take()
+    };
+    if prepared.is_none() {
+        let in_flight = EXIT_ACTIVE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(mut rx) = in_flight {
+            return match rx.wait_for(|v| v.is_some()).await {
+                Ok(val) => match val.as_ref() {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(err)) => Err(err.clone()),
+                    None => Err("Concurrent quit teardown did not report an outcome".to_string()),
+                },
+                Err(_) => Err("Concurrent quit teardown aborted unexpectedly".to_string()),
+            };
+        }
+    }
+    let state = match prepared {
+        Some(state) => state,
+        None => match prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2)).await {
+            Ok(state) => state,
+            Err(refusal) => {
+                // Schedule recovery only when the quit attempt itself owned
+                // stopping the worker: when the guard refused or UserStop
+                // owned the drain, do not restart (7AOb2t, 7AWzX9).
+                if let QuitRefusal::WorkerDraining {
+                    stop_epoch,
+                    should_recover: true,
+                } = refusal
+                {
+                    restart_background_sync_after_refused_quit(app, stop_epoch);
+                }
+                return Err(refusal.message());
+            }
+        },
+    };
+    let app_for_dispatch = app.clone();
+    let app_for_restart = app.clone();
+    commit_prepared_quit(
+        state,
+        run_exit_teardown,
+        move |prepared_state| {
+            let handle = app_for_dispatch.clone();
+            app_for_dispatch
+                .run_on_main_thread(move || {
+                    let _prepared_state = prepared_state;
+                    finish_exit_on_main_thread(&handle);
+                })
+                .map_err(|e| e.to_string())
+        },
+        move |stop_epoch| {
+            let app_c = app_for_restart.clone();
+            async move {
+                do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                    .await
+                    .map(|_| ())
+            }
+        },
+    )
+    .await
+}
+
 /// Timestamp when splash screen was created: used to enforce minimum display time.
 static SPLASH_CREATED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
@@ -19604,10 +20550,12 @@ fn load_sync_index_cmd_blocking(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn save_sync_index_cmd(
     provider_state: State<'_, provider_commands::ProviderState>,
     index: SyncIndex,
     intent_tokens: Option<Vec<String>>,
+    retire_fence_tokens: Option<Vec<String>>,
     expected_gui_target: Option<u64>,
     owner_binding: Option<String>,
     is_provider: Option<bool>,
@@ -19636,7 +20584,12 @@ async fn save_sync_index_cmd(
         let _native_work = native_work;
         validate_path(&index.local_path)?;
         validate_sync_remote_root(&index.remote_path)?;
-        sync::save_sync_index_from_page(&index, &intent_tokens.unwrap_or_default(), &target)
+        sync::save_sync_index_from_page(
+            &index,
+            &intent_tokens.unwrap_or_default(),
+            &retire_fence_tokens.unwrap_or_default(),
+            &target,
+        )
     })
     .await
     .unwrap_or_else(|err| Err(format!("save_sync_index_cmd task failed: {err}")))
@@ -22807,12 +23760,11 @@ fn get_cloud_status_blocking() -> CloudSyncStatus {
 /// The auto-start effect in the frontend respects this flag on next launch.
 #[tauri::command]
 async fn pause_aerocloud(app: AppHandle) -> Result<CloudConfig, String> {
-    // Stop the worker if running. stop_background_sync emits "idle"; we override
-    // with "paused" below so the frontend can distinguish the two states.
-    // Worker stop is outside the config lock so we never hold it across .await.
-    if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
-        let _ = stop_background_sync(app.clone()).await;
-    }
+    // Always advance the stop epoch and stop any running or still-draining
+    // worker (even when BACKGROUND_SYNC_RUNNING is already false after a
+    // refused quit), so pending refused-quit recovery cannot race with pause
+    // before `paused = true` is saved (7AUFnH).
+    let _ = stop_background_sync(app.clone()).await;
 
     let config = cloud_config::with_cloud_config_mut(|config| {
         if !config.enabled {
@@ -22837,6 +23789,28 @@ async fn pause_aerocloud(app: AppHandle) -> Result<CloudConfig, String> {
     Ok(config)
 }
 
+/// Core logic for `resume_aerocloud`: verify no previous worker is still
+/// draining BEFORE clearing `paused` on disk, and restore `paused = true` if
+/// starting the worker still fails, so the UI and persisted config stay in
+/// sync and Resume remains retryable (7AWzXy).
+async fn resume_aerocloud_with<SetPaused, Start, StartFut>(
+    mut set_paused: SetPaused,
+    start: Start,
+) -> Result<CloudConfig, String>
+where
+    SetPaused: FnMut(bool) -> Result<CloudConfig, String>,
+    Start: FnOnce() -> StartFut,
+    StartFut: std::future::Future<Output = Result<String, String>>,
+{
+    ensure_no_unfinished_background_sync_worker().await?;
+    let config = set_paused(false)?;
+    if let Err(err) = start().await {
+        let _ = set_paused(true);
+        return Err(err);
+    }
+    Ok(config)
+}
+
 /// Resume AeroCloud after a pause. Clears the `paused` flag and starts the
 /// background sync worker if the config is enabled.
 #[tauri::command]
@@ -22844,23 +23818,31 @@ async fn resume_aerocloud(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<CloudConfig, String> {
-    let config = cloud_config::with_cloud_config_mut(|config| {
-        if !config.enabled {
-            return Err("AeroCloud is not configured".to_string());
-        }
-        config.paused = false;
-        Ok(config.clone())
-    })?;
-
-    // pause_aerocloud put the tray on its Paused badge. With sync_on_startup
-    // off the worker waits for a trigger before its first cycle, so nothing
-    // else would repaint it.
-    tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
-
-    // Best-effort start. If a worker is already running start_background_sync
-    // returns Ok early. If the config is invalid we surface the error so the
-    // caller can show it to the user.
-    start_background_sync(app.clone(), state).await?;
+    let config = resume_aerocloud_with(
+        |paused| {
+            cloud_config::with_cloud_config_mut(|config| {
+                if !config.enabled {
+                    return Err("AeroCloud is not configured".to_string());
+                }
+                config.paused = paused;
+                Ok(config.clone())
+            })
+        },
+        || async move {
+            // pause_aerocloud put the tray on its Paused badge. With
+            // sync_on_startup off the worker waits for a trigger before its
+            // first cycle, so nothing else would repaint it.
+            tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
+            match start_background_sync(app.clone(), state).await {
+                Ok(msg) => Ok(msg),
+                Err(e) => {
+                    tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Paused);
+                    Err(e)
+                }
+            }
+        },
+    )
+    .await?;
 
     info!("AeroCloud resumed");
     Ok(config)
@@ -22872,9 +23854,7 @@ async fn resume_aerocloud(
 async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     let previous = cloud_config::load_cloud_config();
-    if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
-        let _ = stop_background_sync(app.clone()).await;
-    }
+    let _ = stop_background_sync(app.clone()).await;
 
     // Deregister the Cloud Filter roots this install registered (tracker
     // #237): a root outlives its process, and Disable must not leave an
@@ -23235,6 +24215,7 @@ static SYNC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 /// RAII guard ensuring SYNC_IN_PROGRESS is always reset to false when the
 /// owning scope ends (success, error return, or panic unwind). Acquire via
 /// `acquire()` which returns None (and does nothing) if already held.
+#[derive(Debug)]
 pub(crate) struct CloudSyncGuard(());
 
 impl CloudSyncGuard {
@@ -23261,13 +24242,48 @@ impl Drop for CloudSyncGuard {
 pub(crate) static BACKGROUND_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
 static BACKGROUND_SYNC_CANCEL: std::sync::LazyLock<std::sync::Mutex<CancellationToken>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(CancellationToken::new()));
-/// JoinHandle of the currently running background sync worker, so
-/// `stop_background_sync` can await a graceful exit rather than fire-and-forget.
-/// Previously the handle was dropped (detached), meaning the UI showed "stopped"
-/// while the worker could still emit `cloud-sync-status` events.
-static BACKGROUND_SYNC_HANDLE: std::sync::LazyLock<
-    tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainOrigin {
+    Quit,
+    UserStop,
+}
+
+#[derive(Default)]
+struct BackgroundSyncSlot {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    /// True while a stop/quit is awaiting this worker's exit outside the mutex
+    /// so no concurrent Stop reports "NotRunning" and no Start admits a
+    /// duplicate worker (7AWzX_).
+    draining: bool,
+    /// Who initiated the current drain: Quit may restart on cancel/timeout
+    /// recovery, whereas UserStop must never be restarted by a later
+    /// Quit -> Cancel sequence (7AWzX9).
+    drain_origin: Option<DrainOrigin>,
+}
+
+impl BackgroundSyncSlot {
+    fn is_busy(&self) -> bool {
+        self.draining || self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    }
+}
+
+/// JoinHandle and drain state of the currently running background sync worker,
+/// so `stop_background_sync` and `prepare_quit_for_cloud_sync` can coordinate
+/// clean shutdown without detaching or overlapping workers (7AWzX_, 7AWzX9).
+static BACKGROUND_SYNC_HANDLE: std::sync::LazyLock<tokio::sync::Mutex<BackgroundSyncSlot>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(BackgroundSyncSlot::default()));
+static BACKGROUND_SYNC_DRAIN_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+/// Incremented every time a quit preparation, stop or pause begins tearing the
+/// worker down. A refused-quit recovery task captures the epoch when it is
+/// scheduled and abandons recovery if the epoch moves, so it can never admit
+/// a replacement worker after a later stop or pause (CodeRabbit on #1685).
+static BACKGROUND_SYNC_STOP_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn note_background_sync_stop() -> u64 {
+    BACKGROUND_SYNC_STOP_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+}
 /// Epoch seconds of last completed sync (shared between manual + background)
 static LAST_SYNC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -23438,7 +24454,7 @@ fn mark_scheduled_tick_done() {
 
 /// Report a visible background cycle: log, badges, tray, events.
 async fn finish_background_cycle(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     config: &cloud_config::CloudConfig,
     result: &cloud_service::SyncOperationResult,
 ) {
@@ -23480,23 +24496,25 @@ async fn finish_background_cycle(
         .await;
     }
 
-    tray_badge::update_tray_badge(
-        app,
-        if result.errors.is_empty() {
-            tray_badge::TrayBadgeState::Default
-        } else {
-            tray_badge::TrayBadgeState::Error
-        },
-    );
+    if let Some(app) = app {
+        tray_badge::update_tray_badge(
+            app,
+            if result.errors.is_empty() {
+                tray_badge::TrayBadgeState::Default
+            } else {
+                tray_badge::TrayBadgeState::Error
+            },
+        );
 
-    let _ = app.emit(
-        "cloud-sync-status",
-        serde_json::json!({
-            "status": if result.errors.is_empty() { "active" } else { "error" },
-            "message": format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded)
-        }),
-    );
-    let _ = app.emit("cloud_sync_complete", result);
+        let _ = app.emit(
+            "cloud-sync-status",
+            serde_json::json!({
+                "status": if result.errors.is_empty() { "active" } else { "error" },
+                "message": format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded)
+            }),
+        );
+        let _ = app.emit("cloud_sync_complete", result);
+    }
 }
 
 /// What one pair runs in a cycle of the background worker.
@@ -23534,7 +24552,7 @@ enum PairRun {
 /// while a cycle runs wait in the backlog; none is dropped.
 ///
 /// Creates its own provider connection per cycle to avoid conflicts with main UI.
-async fn background_sync_worker(app: AppHandle) {
+async fn background_sync_worker(app: Option<AppHandle>) {
     use cloud_scan_schedule::{choose_pair_job, ledger, pair_key, PairJob};
     use cloud_service::{IncrementalPrep, REMOTE_WORK_LIMIT};
 
@@ -23547,6 +24565,8 @@ async fn background_sync_worker(app: AppHandle) {
     let (watcher_tx, mut watcher_rx) =
         tokio::sync::mpsc::channel::<file_watcher::WatcherEvent>(WATCHER_CHANNEL_CAPACITY);
     let mut watchers: Vec<file_watcher::FileWatcher> = Vec::new();
+    let mut watched_folders: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
     {
         let config = cloud_config::load_cloud_config();
         if config.sync_on_change {
@@ -23556,13 +24576,16 @@ async fn background_sync_worker(app: AppHandle) {
                 match fw.start(&local_path, file_watcher::WatcherMode::Auto) {
                     Ok(()) => {
                         info!("Filesystem watcher active on {}", local_path.display());
-                        let _ = app.emit(
-                            "cloud-watcher-status",
-                            serde_json::json!({
-                                "active": true,
-                                "path": local_path.to_string_lossy(),
-                            }),
-                        );
+                        if let Some(app) = &app {
+                            let _ = app.emit(
+                                "cloud-watcher-status",
+                                serde_json::json!({
+                                    "active": true,
+                                    "path": local_path.to_string_lossy(),
+                                }),
+                            );
+                        }
+                        watched_folders.insert(local_path);
                         watchers.push(fw);
                     }
                     Err(e) => {
@@ -23579,7 +24602,9 @@ async fn background_sync_worker(app: AppHandle) {
     let lost_event_flags: Vec<_> = watchers.iter().map(|w| w.lost_events()).collect();
 
     // --- Main event loop ---
-    let mut backlog = cloud_scan_schedule::ChangeBacklog::default();
+    // Restore any watcher changes queued before a Quit-triggered restart so
+    // pending edits sync without needing a second filesystem event (7AWzXr).
+    let mut backlog = cloud_scan_schedule::take_preserved_backlog();
     let mut is_first_run = true;
     // Allow the first sync immediately.
     let mut last_sync_completed = tokio::time::Instant::now() - Duration::from_secs(120);
@@ -23612,14 +24637,16 @@ async fn background_sync_worker(app: AppHandle) {
         if !config.enabled && !has_enabled_pair {
             info!("AeroCloud disabled, stopping background sync");
             BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
-            tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
-            let _ = app.emit(
-                "cloud-sync-status",
-                serde_json::json!({
-                    "status": "disabled",
-                    "message": "AeroCloud is disabled"
-                }),
-            );
+            if let Some(app) = &app {
+                tray_badge::update_tray_badge(app, tray_badge::TrayBadgeState::Default);
+                let _ = app.emit(
+                    "cloud-sync-status",
+                    serde_json::json!({
+                        "status": "disabled",
+                        "message": "AeroCloud is disabled"
+                    }),
+                );
+            }
             break;
         }
         let pair_cfgs = enabled_cloud_configs();
@@ -23645,7 +24672,7 @@ async fn background_sync_worker(app: AppHandle) {
         let startup = std::mem::take(&mut is_first_run) && config.sync_on_startup;
         let schedule = sync_scheduler::load_sync_schedule();
         let now = tokio::time::Instant::now();
-        let std_now = std::time::Instant::now();
+        let std_now = now.into_std();
         let scheduled_tick = !startup
             && now >= next_tick_not_before
             && if schedule.enabled {
@@ -23835,15 +24862,17 @@ async fn background_sync_worker(app: AppHandle) {
                         trigger_label
                     );
                     // Update tray badge and emit status
-                    tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Syncing);
-                    let _ = app.emit(
-                        "cloud-sync-status",
-                        serde_json::json!({
-                            "status": "syncing",
-                            "message": "Syncing...",
-                            "trigger": trigger_label,
-                        }),
-                    );
+                    if let Some(app) = &app {
+                        tray_badge::update_tray_badge(app, tray_badge::TrayBadgeState::Syncing);
+                        let _ = app.emit(
+                            "cloud-sync-status",
+                            serde_json::json!({
+                                "status": "syncing",
+                                "message": "Syncing...",
+                                "trigger": trigger_label,
+                            }),
+                        );
+                    }
                     {
                         let local_folder = std::path::Path::new(&config.local_folder);
                         sync_badge::update_directory_state(
@@ -23856,23 +24885,30 @@ async fn background_sync_worker(app: AppHandle) {
 
                 for (cfg, run) in &mut runs {
                     let key = pair_key(cfg);
-                    let started = std::time::Instant::now();
+                    let started = tokio::time::Instant::now().into_std();
                     let outcome = match std::mem::replace(run, PairRun::Settled) {
                         PairRun::Full => {
                             let outcome = cloud_service::run_pair_full_cycle(
                                 cfg.clone(),
                                 store.as_ref(),
-                                Some(app.clone()),
+                                app.clone(),
                             )
                             .await;
                             // A full scan answers the floor whatever its outcome:
                             // it is the traversal the floor spaces out, recorded
-                            // under the key of the config it opened.
+                            // under the key of the config it opened. Keep any
+                            // pending watcher-gap reconciliation armed with retry
+                            // backoff if the scan failed to connect or reported
+                            // errors so gap edits still sync once connectivity
+                            // returns without a second watcher event (7Abf1K).
                             let scan_key = match &outcome {
                                 Ok(report) => report.placed_key.as_str(),
                                 Err(e) => e.placed_key.as_str(),
                             };
-                            ledger().record_full_scan(scan_key, started);
+                            let scan_succeeded = outcome
+                                .as_ref()
+                                .is_ok_and(|report| report.result.errors.is_empty());
+                            ledger().record_full_scan_attempt(scan_key, started, scan_succeeded);
                             // A scan that failed read nothing: the pair's changes
                             // stay in the backlog, for the next pass to try.
                             *run = if outcome.is_ok() {
@@ -23890,7 +24926,7 @@ async fn background_sync_worker(app: AppHandle) {
                             let outcome = cloud_service::run_pair_incremental_cycle(
                                 cfg.clone(),
                                 store.as_ref(),
-                                Some(app.clone()),
+                                app.clone(),
                                 plan,
                                 full_scan_allowed,
                             )
@@ -23983,10 +25019,10 @@ async fn background_sync_worker(app: AppHandle) {
                     })
                     .collect();
                 backlog.settle(&roots, std_now);
-                backlog.retry(retry_paths, std::time::Instant::now());
+                backlog.retry(retry_paths, tokio::time::Instant::now().into_std());
 
                 if visible {
-                    finish_background_cycle(&app, &config, &agg).await;
+                    finish_background_cycle(app.as_ref(), &config, &agg).await;
                     last_sync_completed = tokio::time::Instant::now();
                 }
             }
@@ -24039,7 +25075,7 @@ async fn background_sync_worker(app: AppHandle) {
             wait = wait.min(Duration::from_secs(30));
         }
         // Emit schedule countdown to frontend
-        if let Some(next_secs) = schedule.next_sync_in() {
+        if let (Some(app), Some(next_secs)) = (&app, schedule.next_sync_in()) {
             let _ = app.emit(
                 "cloud-sync-schedule",
                 serde_json::json!({
@@ -24060,47 +25096,224 @@ async fn background_sync_worker(app: AppHandle) {
     }
 
     // --- Cleanup ---
+    while let Ok(event) = watcher_rx.try_recv() {
+        lost_while_waiting |= backlog.absorb(event);
+    }
     for mut fw in watchers {
         fw.stop();
     }
-    info!("Filesystem watcher stopped");
-    let _ = app.emit(
-        "cloud-watcher-status",
-        serde_json::json!({
-            "active": false,
-        }),
+    while let Ok(event) = watcher_rx.try_recv() {
+        lost_while_waiting |= backlog.absorb(event);
+    }
+    for flag in &lost_event_flags {
+        lost_while_waiting |= flag.swap(false, Ordering::SeqCst);
+    }
+    // Preserve any unsynced watcher changes across a Quit-triggered stop AND
+    // request a reconciliation scan ONLY for pairs covered by a watcher that
+    // actually ran (or all enabled pairs when events were lost/overflowed) so
+    // edits during a watcher-stop gap are reconciled without surprising
+    // unwatched or sync_on_change=false pairs (7AWzXr, 7AaEWc, 7Aa1Qg).
+    finish_watcher_shutdown(
+        backlog,
+        lost_while_waiting,
+        &watched_folders,
+        enabled_cloud_configs,
     );
+    info!("Filesystem watcher stopped");
+    if let Some(app) = &app {
+        let _ = app.emit(
+            "cloud-watcher-status",
+            serde_json::json!({
+                "active": false,
+            }),
+        );
+    }
 
     info!("Background sync worker exited");
+}
+
+/// Preserve pending watcher backlog and schedule post-stop reconciliation full
+/// scans: for every enabled pair when events were lost or overflowed, otherwise
+/// ONLY for enabled pairs covered by a folder in `watched_folders` (7Aa1Qg).
+/// Resolves enabled configs BEFORE acquiring the scan ledger mutex because
+/// `enabled_cloud_configs()` itself locks `cloud_scan_schedule::ledger()` when
+/// the vault is unlocked (7AYfRO).
+fn finish_watcher_shutdown<F>(
+    backlog: cloud_scan_schedule::ChangeBacklog,
+    lost_while_waiting: bool,
+    watched_folders: &std::collections::HashSet<std::path::PathBuf>,
+    load_configs: F,
+) where
+    F: FnOnce() -> Vec<cloud_config::CloudConfig>,
+{
+    let overflowed = cloud_scan_schedule::preserve_backlog(backlog);
+    let lost_or_overflowed = lost_while_waiting || overflowed;
+    if !lost_or_overflowed && watched_folders.is_empty() {
+        return;
+    }
+    let reason = if lost_or_overflowed {
+        "background worker stopped with lost or overflowed watcher events"
+    } else {
+        "background worker stopped watchers; reconcile gap edits on restart"
+    };
+    let configs = load_configs();
+    let mut ledger = cloud_scan_schedule::ledger();
+    for cfg in &configs {
+        let was_watched = watched_folders
+            .iter()
+            .any(|root| cfg.local_folder.starts_with(root));
+        if lost_or_overflowed || was_watched {
+            ledger.request_full_scan(&cloud_scan_schedule::pair_key(cfg), reason);
+        }
+    }
+}
+
+/// Record pending full-scan requests on watcher stop when events were lost or
+/// overflowed.
+#[cfg(test)]
+fn record_watcher_stop_full_scans<F>(should_scan: bool, load_configs: F)
+where
+    F: FnOnce() -> Vec<cloud_config::CloudConfig>,
+{
+    if !should_scan {
+        return;
+    }
+    finish_watcher_shutdown(
+        cloud_scan_schedule::ChangeBacklog::default(),
+        true,
+        &std::collections::HashSet::new(),
+        load_configs,
+    );
 }
 
 // (dead single-config background wrappers removed; trigger and worker now use
 // the unified cloud_service::sync_one_config + pair resolution path directly.
 // See FIX-4.)
 
-#[tauri::command]
-async fn start_background_sync(
+/// Admission decision, optional stop-epoch check, cancel-token reset, and flag
+/// write in one locked section: only the start that publishes the worker resets
+/// the cancel token and sets `BACKGROUND_SYNC_RUNNING`, and a refused
+/// concurrent start or superseded recovery never touches either (7AOzF5,
+/// 7AUFnH, 7AWzX_). Returns the admitted stop epoch so callers can skip stale
+/// `active` status emits if a Pause/Stop superseded this start (7AWzX4).
+async fn admit_background_sync_worker_for_epoch_with_exiting_typed<F>(
+    exiting: &std::sync::atomic::AtomicBool,
+    expected_epoch: Option<u64>,
+    spawn: F,
+) -> Result<u64, SyncRestartError>
+where
+    F: FnOnce() -> tokio::task::JoinHandle<()>,
+{
+    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+    if exiting.load(Ordering::SeqCst) {
+        return Err(SyncRestartError::Quitting);
+    }
+    if let Some(epoch) = expected_epoch {
+        if BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) != epoch
+            || BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
+        {
+            return Err(SyncRestartError::Other(
+                "Background sync recovery cancelled by a newer stop, pause, or start".to_string(),
+            ));
+        }
+    }
+    if guard.is_busy() {
+        return Err(SyncRestartError::Other(
+            "Previous background sync worker is still finishing an active transfer".to_string(),
+        ));
+    }
+    guard.handle = None;
+    guard.drain_origin = None;
+    let admitted_epoch = BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst);
+    reset_background_sync_cancel_token();
+    BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+    guard.handle = Some(spawn());
+    Ok(admitted_epoch)
+}
+
+#[cfg(test)]
+async fn admit_background_sync_worker_for_epoch<F>(
+    expected_epoch: Option<u64>,
+    spawn: F,
+) -> Result<u64, String>
+where
+    F: FnOnce() -> tokio::task::JoinHandle<()>,
+{
+    admit_background_sync_worker_for_epoch_with_exiting_typed(&EXITING, expected_epoch, spawn)
+        .await
+        .map_err(SyncRestartError::into_string)
+}
+
+/// Check that no stop/pause superseded `admitted_epoch` before emitting an
+/// `active` status event to the frontend (7AWzX4).
+fn should_emit_background_sync_active(admitted_epoch: u64) -> bool {
+    BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) == admitted_epoch
+        && BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+async fn admit_background_sync_worker<F>(spawn: F) -> Result<u64, String>
+where
+    F: FnOnce() -> tokio::task::JoinHandle<()>,
+{
+    admit_background_sync_worker_for_epoch(None, spawn).await
+}
+
+async fn do_start_background_sync(app: AppHandle) -> Result<String, String> {
+    do_start_background_sync_for_epoch_typed(app, None)
+        .await
+        .map_err(SyncRestartError::into_string)
+}
+
+async fn do_start_background_sync_for_epoch_typed(
     app: AppHandle,
-    _state: tauri::State<'_, AppState>,
-) -> Result<String, String> {
+    expected_epoch: Option<u64>,
+) -> Result<String, SyncRestartError> {
     if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
         return Ok("Background sync already running".to_string());
     }
+    if let Some(epoch) = expected_epoch {
+        if BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) != epoch {
+            return Ok("Background sync recovery cancelled".to_string());
+        }
+    }
+    // Never abort or replace an unfinished worker retained after a timed-out
+    // stop: aborting it mid-await could cut off an in-flight upload.
+    ensure_no_unfinished_background_sync_worker()
+        .await
+        .map_err(SyncRestartError::Other)?;
 
     let config = cloud_config::load_cloud_config();
     if !config.enabled {
-        return Err("AeroCloud not configured".to_string());
+        return Err(SyncRestartError::Other(
+            "AeroCloud not configured".to_string(),
+        ));
     }
     if config.paused {
         return Ok("Background sync paused".to_string());
     }
 
-    reset_background_sync_cancel_token();
+    // Clone app handle for the spawned task
+    let app_clone = app.clone();
 
-    // Set flag before spawning
-    BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+    // Spawn the background worker and retain the JoinHandle so
+    // stop_background_sync can await a clean exit. The admission decision,
+    // epoch check (for refused-quit recovery), cancel-token reset, and flag
+    // write happen inside the same locked section.
+    let admitted_epoch = admit_background_sync_worker_for_epoch_with_exiting_typed(
+        &EXITING,
+        expected_epoch,
+        move || {
+            tokio::spawn(async move {
+                background_sync_worker(Some(app_clone)).await;
+            })
+        },
+    )
+    .await?;
 
-    // Start badge server for file manager integration (Nautilus/Nemo)
+    // Badge server for file manager integration (Nautilus/Nemo) and the sync
+    // root registration run only for the admitted start, after the worker is
+    // published (7AOzF5).
     if let Err(e) = sync_badge::start_badge_server(app.clone()).await {
         warn!("Badge server failed to start (non-fatal): {}", e);
     }
@@ -24109,31 +25322,17 @@ async fn start_background_sync(
     let local_folder = std::path::PathBuf::from(&config.local_folder);
     sync_badge::register_sync_root(local_folder).await;
 
-    // Clone app handle for the spawned task
-    let app_clone = app.clone();
-
-    // Spawn background worker and retain the JoinHandle so stop_background_sync
-    // can await a clean exit. If a previous handle is still around (e.g. the
-    // worker was mid-shutdown), abort it before overwriting.
-    let handle = tokio::spawn(async move {
-        background_sync_worker(app_clone).await;
-    });
-    {
-        let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
-        if let Some(prev) = guard.take() {
-            prev.abort();
-        }
-        *guard = Some(handle);
+    // Emit status only if no Pause/Stop superseded this start while the badge
+    // server and sync root were starting (7AWzX4).
+    if should_emit_background_sync_active(admitted_epoch) {
+        let _ = app.emit(
+            "cloud-sync-status",
+            serde_json::json!({
+                "status": "active",
+                "message": "Background sync started"
+            }),
+        );
     }
-
-    // Emit status
-    let _ = app.emit(
-        "cloud-sync-status",
-        serde_json::json!({
-            "status": "active",
-            "message": "Background sync started"
-        }),
-    );
 
     info!(
         "Background sync started with interval: {}s",
@@ -24147,38 +25346,222 @@ async fn start_background_sync(
 }
 
 #[tauri::command]
-async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
-    if !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
-        return Ok("Background sync not running".to_string());
+async fn start_background_sync(
+    app: AppHandle,
+    _state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    do_start_background_sync(app).await
+}
+
+/// Refuse starting a new background sync worker while a previous worker
+/// (retained after a timed-out stop or actively draining) has not finished yet
+/// (7AWzX_).
+async fn ensure_no_unfinished_background_sync_worker() -> Result<(), String> {
+    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+    if guard.is_busy() {
+        return Err(
+            "Previous background sync worker is still finishing an active transfer".to_string(),
+        );
     }
+    guard.handle = None;
+    guard.drain_origin = None;
+    Ok(())
+}
 
-    BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
-    cancel_background_sync_waits();
-
-    // Await the worker with a bounded grace window. If it finishes cleanly
-    // no events will fire after the status emit below. If it takes too long
-    // (stuck provider I/O) we abort so the command returns deterministically.
-    let maybe_handle = {
+/// Quiesce an idle AeroCloud background sync worker before quitting, while
+/// refusing to terminate an active transfer or a draining worker that outlived
+/// its stop timeout.
+/// Acquires `CloudSyncGuard` FIRST so a running sync cycle immediately refuses
+/// quit without clearing `BACKGROUND_SYNC_RUNNING`, and no new cycle can start
+/// while an idle worker is being quiesced or while `exit_app` runs.
+/// Tracks drain origin so Quit never claims restart ownership for a worker the
+/// user explicitly stopped/paused (7AWzX9).
+async fn prepare_quit_for_cloud_sync(
+    timeout: std::time::Duration,
+) -> Result<PreparedQuitState, QuitRefusal> {
+    let sync_guard = CloudSyncGuard::acquire().ok_or(QuitRefusal::CycleInProgress {
+        recover_epoch: None,
+    })?;
+    let (need_wait, stopped_worker, stop_epoch) = {
         let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
-        guard.take()
+        let has_worker = guard.is_busy();
+        let was_running = BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst);
+        if was_running {
+            let epoch = note_background_sync_stop();
+            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+            guard.drain_origin = Some(DrainOrigin::Quit);
+            cancel_background_sync_waits();
+            (true, true, epoch)
+        } else if has_worker {
+            if guard.drain_origin == Some(DrainOrigin::UserStop) {
+                // User already stopped/paused this worker: wait for its drain
+                // to finish without claiming restart ownership (7AWzX9).
+                (
+                    true,
+                    false,
+                    BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+                )
+            } else {
+                // Quit itself initiated this drain (including repeated Quit
+                // attempts): preserve recovery ownership.
+                let epoch = note_background_sync_stop();
+                guard.drain_origin = Some(DrainOrigin::Quit);
+                cancel_background_sync_waits();
+                (true, true, epoch)
+            }
+        } else {
+            (
+                false,
+                false,
+                BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+            )
+        }
     };
-    if let Some(handle) = maybe_handle {
-        match tokio::time::timeout(std::time::Duration::from_secs(5), handle).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) if e.is_cancelled() => {}
-            Ok(Err(e)) => warn!("background sync worker join error: {}", e),
-            Err(_) => {
-                warn!("background sync worker did not exit within 5s, aborting");
-                // Re-fetch via a short-lived guard to abort if still present;
-                // the worker may race us by completing naturally.
-                // (handle was already taken above; nothing to abort here.)
+    if need_wait && !await_background_sync_stop(timeout).await {
+        return Err(QuitRefusal::WorkerDraining {
+            stop_epoch,
+            should_recover: stopped_worker,
+        });
+    }
+    Ok(PreparedQuitState {
+        _sync_guard: sync_guard,
+        stopped_worker,
+        stop_epoch,
+        page_gen: MAIN_PAGE_GENERATION.load(Ordering::SeqCst),
+    })
+}
+
+/// Wait up to `timeout` for the background sync worker handle to finish while
+/// keeping `draining = true` visible to admission and concurrent Stop/Quit
+/// callers throughout the entire wait (7AWzX_).
+async fn await_background_sync_stop(timeout: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (maybe_handle, wait_notified) = {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            if let Some(handle) = guard.handle.take() {
+                guard.draining = true;
+                (Some(handle), None)
+            } else if guard.draining {
+                // Another Stop/Quit currently awaits the handle: wait for its
+                // completion or timeout notification instead of returning true.
+                let notified = BACKGROUND_SYNC_DRAIN_NOTIFY.notified();
+                (None, Some(notified))
+            } else {
+                guard.drain_origin = None;
+                return true;
+            }
+        };
+
+        if let Some(mut handle) = maybe_handle {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, &mut handle).await {
+                Ok(Ok(())) => {
+                    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+                    guard.draining = false;
+                    guard.drain_origin = None;
+                    drop(guard);
+                    BACKGROUND_SYNC_DRAIN_NOTIFY.notify_waiters();
+                    return true;
+                }
+                Ok(Err(e)) if e.is_cancelled() => {
+                    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+                    guard.draining = false;
+                    guard.drain_origin = None;
+                    drop(guard);
+                    BACKGROUND_SYNC_DRAIN_NOTIFY.notify_waiters();
+                    return true;
+                }
+                Ok(Err(e)) => {
+                    warn!("background sync worker join error: {}", e);
+                    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+                    guard.draining = false;
+                    guard.drain_origin = None;
+                    drop(guard);
+                    BACKGROUND_SYNC_DRAIN_NOTIFY.notify_waiters();
+                    return true;
+                }
+                Err(_) => {
+                    warn!(
+                        "background sync worker did not exit within {}s; keeping handle tracked and skipping idle status",
+                        timeout.as_secs()
+                    );
+                    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+                    guard.draining = false;
+                    if guard.handle.is_none() {
+                        guard.handle = Some(handle);
+                    }
+                    drop(guard);
+                    BACKGROUND_SYNC_DRAIN_NOTIFY.notify_waiters();
+                    return false;
+                }
             }
         }
+
+        if let Some(notified) = wait_notified {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return false;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopWorkerState {
+    NotRunning,
+    Stopped,
+    StillDraining,
+}
+
+/// Core stop transition shared by `stop_background_sync`, `pause_aerocloud`,
+/// and `disable_aerocloud`. Marks `drain_origin = UserStop` so a later Quit
+/// cannot claim restart ownership (7AWzX9), and waits for any active drain
+/// instead of returning `NotRunning` (7AWzX_).
+async fn stop_background_sync_worker_state(timeout: std::time::Duration) -> StopWorkerState {
+    let should_wait = {
+        let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+        note_background_sync_stop();
+        let was_running = BACKGROUND_SYNC_RUNNING.swap(false, Ordering::SeqCst);
+        let has_worker = guard.is_busy();
+        if !was_running && !has_worker {
+            false
+        } else {
+            guard.drain_origin = Some(DrainOrigin::UserStop);
+            cancel_background_sync_waits();
+            true
+        }
+    };
+    if !should_wait {
+        return StopWorkerState::NotRunning;
+    }
+    if await_background_sync_stop(timeout).await {
+        StopWorkerState::Stopped
+    } else {
+        StopWorkerState::StillDraining
+    }
+}
+
+#[tauri::command]
+async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
+    // Await the worker with a bounded grace window. Only emit `idle` when the
+    // worker actually exited; if it is still running past the timeout, keep
+    // the handle tracked so the quit guard still refuses exit until it drains.
+    let worker_state = stop_background_sync_worker_state(std::time::Duration::from_secs(5)).await;
+    if worker_state == StopWorkerState::NotRunning {
+        return Ok("Background sync not running".to_string());
     }
 
     // Stop badge server and clear sync roots
     sync_badge::stop_badge_server().await;
     sync_badge::clear_all_states().await;
+
+    if worker_state == StopWorkerState::StillDraining {
+        return Err("Background sync worker is still finishing an active transfer".to_string());
+    }
 
     // Reset tray badge to default (no badge)
     tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
@@ -24195,6 +25578,2575 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
     info!("Background sync stopped");
 
     Ok("Background sync stopped".to_string())
+}
+
+#[cfg(test)]
+mod background_sync_quit_guard_tests {
+    use super::*;
+
+    static TEST_SERIALIZE: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    /// CodeRabbit #1685 (7AOJg1 + 7AOOu1): an idle background sync worker
+    /// parked on its cancellation token must be quiesced cleanly by Quit so
+    /// File > Quit succeeds when AeroCloud is enabled and idle.
+    #[tokio::test]
+    async fn idle_background_sync_worker_is_quiesced_and_allows_quit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        let res = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2)).await;
+        assert!(
+            res.is_ok(),
+            "idle AeroCloud worker must be quiesced so Quit proceeds: {res:?}"
+        );
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        assert!(!BACKGROUND_SYNC_HANDLE.lock().await.is_busy());
+    }
+
+    /// CodeRabbit #1685 (7AKkGg + 7ALiVQ): when a background sync worker runs
+    /// past the stop timeout, `await_background_sync_stop` must not detach the
+    /// handle or permit an `idle` emit, and `prepare_quit_for_cloud_sync` must
+    /// keep refusing quit until the worker actually finishes.
+    #[tokio::test]
+    async fn timed_out_background_sync_worker_keeps_quit_blocked_until_exit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        let entered_worker = entered.clone();
+
+        let worker = tokio::spawn(async move {
+            let _guard = CloudSyncGuard::acquire();
+            entered_worker.notify_one();
+            release_worker.notified().await;
+        });
+        entered.notified().await;
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        let exited = await_background_sync_stop(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !exited,
+            "worker still running past timeout must not be reported as exited/idle"
+        );
+        assert!(
+            prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30))
+                .await
+                .is_err(),
+            "quit must remain blocked while timed-out background sync worker is still running"
+        );
+
+        release.notify_one();
+        let exited_after = await_background_sync_stop(std::time::Duration::from_secs(2)).await;
+        assert!(exited_after, "worker should exit once released");
+        assert!(
+            prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30))
+                .await
+                .is_ok(),
+            "quit must be allowed once the background sync worker has exited"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AOOu4): pin the handle-only quit guard with a worker
+    /// that does NOT hold `CloudSyncGuard`, proving the retained unfinished
+    /// handle itself blocks Quit until completion and allows Quit afterwards.
+    #[tokio::test]
+    async fn handle_only_unfinished_worker_blocks_quit_until_exit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        let worker = tokio::spawn(async move {
+            release_worker.notified().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        assert!(
+            !SYNC_IN_PROGRESS.load(Ordering::SeqCst),
+            "precondition: no CloudSyncGuard held"
+        );
+        assert!(
+            prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30))
+                .await
+                .is_err(),
+            "retained unfinished worker handle must block quit even without CloudSyncGuard"
+        );
+
+        release.notify_one();
+        assert!(
+            prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+                .await
+                .is_ok(),
+            "quit must succeed once the handle-only worker finishes"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AOJgm + 7AOOu3): after a timed-out stop retains the
+    /// unfinished worker, restarting background sync must refuse instead of
+    /// aborting the still-running worker mid-transfer.
+    #[tokio::test]
+    async fn restart_refuses_while_timed_out_worker_is_still_running() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        let completed = std::sync::Arc::new(AtomicBool::new(false));
+        let completed_worker = completed.clone();
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            release_worker.notified().await;
+            completed_worker.store(true, Ordering::SeqCst);
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        assert!(!await_background_sync_stop(std::time::Duration::from_millis(30)).await);
+        assert!(
+            ensure_no_unfinished_background_sync_worker().await.is_err(),
+            "restart must refuse while timed-out worker is still running"
+        );
+
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        assert!(
+            completed.load(Ordering::SeqCst),
+            "worker must finish cleanly without being aborted"
+        );
+        assert!(ensure_no_unfinished_background_sync_worker().await.is_ok());
+    }
+
+    /// Greptile #1685 (7AOb2t): a Quit refused during an active sync cycle
+    /// must NOT clear `BACKGROUND_SYNC_RUNNING` or cancel the background
+    /// worker's token, so syncing continues normally after the cycle ends.
+    #[tokio::test]
+    async fn refused_quit_during_active_sync_keeps_background_sync_running() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let active_guard = CloudSyncGuard::acquire().expect("acquire active sync guard");
+
+        let res = prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30)).await;
+        assert!(res.is_err(), "active sync must refuse quit");
+        assert!(
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "refused quit must leave BACKGROUND_SYNC_RUNNING true"
+        );
+        assert!(
+            !stop_token.is_cancelled(),
+            "refused quit must not cancel the background sync worker token"
+        );
+
+        drop(active_guard);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// CodeRabbit #1685 (7AOzF9): when the quit wait times out, the refused
+    /// quit must leave `BACKGROUND_SYNC_RUNNING` false (no flag/token restore),
+    /// and a later admission must succeed once the retained worker has exited.
+    #[tokio::test]
+    async fn timed_out_refused_quit_leaves_flag_false_and_restart_succeeds() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            release_worker.notified().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        let res = prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30)).await;
+        assert!(res.is_err(), "timed-out worker must refuse quit");
+        assert!(
+            !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "refused quit must leave the running flag false"
+        );
+
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        admit_background_sync_worker(|| tokio::spawn(async move {}))
+            .await
+            .expect("admission must succeed once the retained worker exited");
+        assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        // cleanup
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// CodeRabbit #1685 (7AOzF5): a refused concurrent start must not clear
+    /// the flag of the admitted worker; admission and flag write are in the
+    /// same locked section.
+    #[tokio::test]
+    async fn refused_concurrent_start_does_not_clear_admitted_flag() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .expect("first start must be admitted");
+        assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        let res = admit_background_sync_worker(|| tokio::spawn(async move {})).await;
+        assert!(res.is_err(), "concurrent start must be refused");
+        assert!(
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "refused start must not clear the admitted worker's flag"
+        );
+
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// CodeRabbit #1685 (7AUFnE): refused-quit recovery has no polling
+    /// deadline. It stays pending well past the old 5 s polling budget (6.5 s
+    /// with paused Tokio time) while the draining worker is unfinished, then
+    /// AUTOMATICALLY restarts and admits a replacement worker once it exits.
+    #[tokio::test(start_paused = true)]
+    async fn recovery_waits_past_any_deadline_until_worker_finishes() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        let replacement_release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let replacement_release_worker = replacement_release.clone();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            release_worker.notified().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        let refusal = prepare_quit_for_cloud_sync(std::time::Duration::from_millis(50))
+            .await
+            .expect_err("draining worker must refuse quit");
+        let QuitRefusal::WorkerDraining {
+            stop_epoch,
+            should_recover,
+        } = refusal
+        else {
+            panic!("expected WorkerDraining refusal, got {refusal:?}");
+        };
+        assert!(should_recover);
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_clone = restarts.clone();
+        let recovery = tokio::spawn(recover_background_sync_after_refused_quit(
+            stop_epoch,
+            move || {
+                let r = restarts_clone.clone();
+                let rel = replacement_release_worker.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch(Some(stop_epoch), move || {
+                        tokio::spawn(async move {
+                            rel.notified().await;
+                        })
+                    })
+                    .await
+                    .map(|_| ())
+                }
+            },
+        ));
+
+        // Advance past the old 5 s polling budget (65 x 100 ms = 6.5 s) while
+        // the worker is still draining.
+        for _ in 0..65 {
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !recovery.is_finished(),
+            "recovery must stay pending past the old 5 s budget while worker drains"
+        );
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            0,
+            "no restart may run before the draining worker exits"
+        );
+
+        // Release the draining worker: recovery must automatically restart it.
+        release.notify_one();
+        for _ in 0..5 {
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        let restarted = recovery.await.expect("recovery task must not panic");
+        assert!(
+            restarted,
+            "recovery must automatically restart once worker finishes"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 1);
+        assert!(
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "replacement worker must be admitted and running automatically"
+        );
+        assert!(
+            BACKGROUND_SYNC_HANDLE.lock().await.handle.is_some(),
+            "replacement worker handle must be tracked"
+        );
+
+        // cleanup
+        replacement_release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// CodeRabbit #1685 (7AUFnH): when a refused quit left
+    /// `BACKGROUND_SYNC_RUNNING == false` with a draining worker and pending
+    /// recovery, calling the real stop/pause transition
+    /// (`stop_background_sync_worker_state`, used by `stop_background_sync`,
+    /// `pause_aerocloud`, and `disable_aerocloud`) must advance the stop epoch
+    /// BEFORE any config save and abandon recovery so no replacement worker is
+    /// ever admitted.
+    #[tokio::test]
+    async fn recovery_abandoned_when_user_stops_after_refused_quit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            release_worker.notified().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        // Refused quit starts stopping the worker, leaving RUNNING == false
+        // while the handle still drains.
+        let refusal = prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30))
+            .await
+            .expect_err("draining worker must refuse quit");
+        let QuitRefusal::WorkerDraining { stop_epoch, .. } = refusal else {
+            panic!("expected WorkerDraining refusal, got {refusal:?}");
+        };
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_clone = restarts.clone();
+        let mut recovery = tokio::spawn(recover_background_sync_after_refused_quit(
+            stop_epoch,
+            move || {
+                let r = restarts_clone.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch(Some(stop_epoch), || {
+                        tokio::spawn(async move {})
+                    })
+                    .await
+                    .map(|_| ())
+                }
+            },
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut recovery)
+                .await
+                .is_err(),
+            "recovery must still be waiting while worker drains"
+        );
+
+        // User clicks Pause / Stop while BACKGROUND_SYNC_RUNNING is already
+        // false (and BEFORE `paused = true` is saved). Exercises the real stop
+        // transition used by stop_background_sync and pause_aerocloud.
+        let stop_state =
+            stop_background_sync_worker_state(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            stop_state,
+            StopWorkerState::StillDraining,
+            "stop/pause must still track the draining worker even when RUNNING was false"
+        );
+
+        // Now let the old worker drain (still before any paused=true save!).
+        release.notify_one();
+        let restarted = tokio::time::timeout(std::time::Duration::from_secs(2), &mut recovery)
+            .await
+            .expect("recovery must settle after stop/pause")
+            .expect("recovery task must not panic");
+        assert!(
+            !restarted,
+            "recovery must be abandoned after stop/pause even when RUNNING was false"
+        );
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            0,
+            "no replacement worker may be admitted after stop/pause"
+        );
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        // cleanup
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// Two-phase quit (`prepare_quit_state` / `cancel_prepared_quit_state`):
+    /// preparing quit holds `CloudSyncGuard` and quiesces an idle worker;
+    /// cancelling releases `CloudSyncGuard` and restarts sync unless a newer
+    /// stop/pause intervened (7AKkGg, 7AOzGJ, 7AOzGS, 7AUFng, 7AU0a2).
+    #[tokio::test]
+    async fn prepared_quit_holds_guard_and_cancel_restarts_unless_stopped() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        *PREPARED_QUIT.lock().await = None;
+
+        // Case 1: idle worker quiesced by prepare_quit_state, then cancelled
+        // by frontend -> guard released and sync restarts.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("idle worker must prepare cleanly");
+        assert!(
+            CloudSyncGuard::acquire().is_none(),
+            "CloudSyncGuard must remain held while quit is prepared"
+        );
+
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_clone = restarts.clone();
+        let did_restart = cancel_prepared_quit_state(move |epoch| {
+            let r = restarts_clone.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                admit_background_sync_worker_for_epoch(Some(epoch), || tokio::spawn(async move {}))
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await;
+        assert!(
+            did_restart,
+            "cancelling prepared quit must restart stopped worker"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 1);
+        assert!(
+            CloudSyncGuard::acquire().is_some(),
+            "CloudSyncGuard must be released after cancel"
+        );
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+
+        // Case 2: user pauses/stops while quit is prepared -> cancel must NOT
+        // restart background sync.
+        let stop_token2 = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker2 = tokio::spawn(async move {
+            stop_token2.cancelled().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker2);
+        }
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("second prepare must succeed");
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_millis(30)).await;
+        let restarts2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts2_clone = restarts2.clone();
+        let did_restart2 = cancel_prepared_quit_state(move |_epoch| {
+            let r = restarts2_clone.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
+        })
+        .await;
+        assert!(
+            !did_restart2 && restarts2.load(Ordering::SeqCst) == 0,
+            "cancel after stop/pause must not restart sync"
+        );
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// Regression for concurrent stop vs admit (Apollo L2 R1): stop acquires
+    /// `BACKGROUND_SYNC_HANDLE` before bumping the epoch and clearing
+    /// `BACKGROUND_SYNC_RUNNING`, so a concurrent admit can never leave
+    /// `BACKGROUND_SYNC_RUNNING == true` with `BACKGROUND_SYNC_HANDLE == None`,
+    /// and a refused admit never overwrites the live worker's cancel token.
+    #[tokio::test]
+    async fn stop_and_admit_race_never_strands_running_flag_or_clobbers_cancel_token() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+
+        // Part 1: refused admit must not clobber the active worker's cancel token.
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        admit_background_sync_worker_for_epoch(None, move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .expect("initial admit must succeed");
+        let live_token = background_sync_cancel_token();
+        let refused =
+            admit_background_sync_worker_for_epoch(None, || tokio::spawn(async move {})).await;
+        assert!(refused.is_err(), "concurrent admit must be refused");
+        cancel_background_sync_waits();
+        assert!(
+            live_token.is_cancelled(),
+            "refused admit must not have replaced the live worker's cancel token"
+        );
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+
+        // Part 2: concurrent admit + stop loop must never end with
+        // BACKGROUND_SYNC_RUNNING == true and BACKGROUND_SYNC_HANDLE == None.
+        for _ in 0..32 {
+            let epoch = BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst);
+            let admit_fut = admit_background_sync_worker_for_epoch(Some(epoch), || {
+                let tok = background_sync_cancel_token();
+                tokio::spawn(async move {
+                    tok.cancelled().await;
+                })
+            });
+            let stop_fut = stop_background_sync_worker_state(std::time::Duration::from_secs(2));
+            let (_admit_res, _stop_res) = tokio::join!(admit_fut, stop_fut);
+            let running = BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst);
+            let has_handle = BACKGROUND_SYNC_HANDLE.lock().await.is_busy();
+            assert!(
+                !(running && !has_handle),
+                "stop/admit race must never strand BACKGROUND_SYNC_RUNNING=true with no handle"
+            );
+            // Clean up any worker admitted after stop completed.
+            if running || has_handle {
+                let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    }
+
+    /// CodeRabbit #1685 (7AWzX_): while `await_background_sync_stop` is
+    /// waiting on a draining worker, `draining = true` must stay visible so
+    /// normal admission is refused and a second Stop waits (returning
+    /// `StillDraining` on timeout or `Stopped` on exit), never `NotRunning`;
+    /// once the worker exits, admission succeeds cleanly.
+    #[tokio::test]
+    async fn draining_worker_blocks_admission_and_second_stop_during_wait() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .expect("initial admit");
+
+        // Start a long first stop so it holds the JoinHandle outside the mutex.
+        let first_stop = tokio::spawn(stop_background_sync_worker_state(
+            std::time::Duration::from_secs(2),
+        ));
+        // Wait until first_stop has entered the drain wait.
+        for _ in 0..50 {
+            if BACKGROUND_SYNC_HANDLE.lock().await.draining {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            BACKGROUND_SYNC_HANDLE.lock().await.draining,
+            "draining flag must be true during the stop wait"
+        );
+
+        // Normal admission DURING the stop wait must be refused.
+        let admit_during = admit_background_sync_worker(|| tokio::spawn(async move {})).await;
+        assert!(
+            admit_during.is_err(),
+            "normal admission must be refused while a previous worker is draining"
+        );
+
+        // Second Stop DURING the stop wait must report StillDraining, never NotRunning.
+        let second_stop =
+            stop_background_sync_worker_state(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            second_stop,
+            StopWorkerState::StillDraining,
+            "second Stop during an active drain wait must not answer NotRunning"
+        );
+
+        // Release worker: first Stop finishes, and subsequent admission succeeds.
+        release.notify_one();
+        assert_eq!(first_stop.await.unwrap(), StopWorkerState::Stopped);
+        admit_background_sync_worker(|| tokio::spawn(async move {}))
+            .await
+            .expect("admission must succeed once the draining worker exits");
+        assert_eq!(
+            stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await,
+            StopWorkerState::Stopped
+        );
+    }
+
+    /// CodeRabbit #1685 (7AWzX9): Stop -> Quit -> Cancel must NOT restart a
+    /// worker that the user explicitly stopped, while Quit -> Cancel and
+    /// Quit -> Quit -> Cancel preserve restart ownership.
+    #[tokio::test]
+    async fn stop_then_quit_cancel_does_not_restart_while_quit_cancel_restarts() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Case 1: User Stop times out (UserStop drain) -> Quit waits for drain
+        // to finish -> Cancel must NOT restart sync!
+        let release1 = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release1_w = release1.clone();
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release1_w.notified().await;
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            stop_background_sync_worker_state(std::time::Duration::from_millis(20)).await,
+            StopWorkerState::StillDraining
+        );
+        // Release worker right as Quit prepares so Quit finishes waiting on
+        // UserStop's drain.
+        let r1 = release1.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            r1.notify_one();
+        });
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("Quit should finish waiting on UserStop drain");
+        let restarts1 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts1_c = restarts1.clone();
+        let did_restart1 = cancel_prepared_quit_state(move |_epoch| {
+            let r = restarts1_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
+        })
+        .await;
+        assert!(
+            !did_restart1 && restarts1.load(Ordering::SeqCst) == 0,
+            "Stop -> Quit -> Cancel must NOT restart user-stopped worker"
+        );
+
+        // Case 2: Repeated Quit (first Quit times out, second Quit finishes
+        // waiting) -> Cancel MUST still restart sync.
+        let release2 = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release2_w = release2.clone();
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release2_w.notified().await;
+            })
+        })
+        .await
+        .unwrap();
+        let first_quit = prepare_quit_state(std::time::Duration::from_millis(20))
+            .await
+            .expect_err("first Quit should time out while worker drains");
+        assert!(matches!(
+            first_quit,
+            QuitRefusal::WorkerDraining {
+                should_recover: true,
+                ..
+            }
+        ));
+        let r2 = release2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            r2.notify_one();
+        });
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("second Quit finishes waiting on Quit drain");
+        let restarts2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts2_c = restarts2.clone();
+        let did_restart2 = cancel_prepared_quit_state(move |_epoch| {
+            let r = restarts2_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
+        })
+        .await;
+        assert!(
+            did_restart2 && restarts2.load(Ordering::SeqCst) == 1,
+            "Quit -> Quit -> Cancel must preserve restart ownership"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AWzX4): if Pause/Stop supersedes a Start after
+    /// admission and before the `active` status emit, `should_emit_background_sync_active`
+    /// returns false so the UI is never told AeroCloud resumed.
+    #[tokio::test]
+    async fn start_racing_with_pause_skips_stale_active_emit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+
+        let admitted_epoch = admit_background_sync_worker(|| {
+            let tok = background_sync_cancel_token();
+            tokio::spawn(async move {
+                tok.cancelled().await;
+            })
+        })
+        .await
+        .expect("start must admit");
+        assert!(
+            should_emit_background_sync_active(admitted_epoch),
+            "unsuperseded start should emit active"
+        );
+
+        // Concurrent Pause/Stop drains the worker before the start emits status.
+        assert_eq!(
+            stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await,
+            StopWorkerState::Stopped
+        );
+        assert!(
+            !should_emit_background_sync_active(admitted_epoch),
+            "superseded start must skip active status emit"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AWzXy): Resume during a previous worker's drain must
+    /// keep persisted `paused = true` and remain retryable; once the worker
+    /// finishes, retrying Resume clears `paused` and admits the worker.
+    #[tokio::test]
+    async fn resume_during_drain_keeps_paused_and_succeeds_after_exit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            stop_background_sync_worker_state(std::time::Duration::from_millis(20)).await,
+            StopWorkerState::StillDraining
+        );
+
+        let persisted_paused = std::sync::Arc::new(AtomicBool::new(true));
+        let p_ref = persisted_paused.clone();
+        let err = resume_aerocloud_with(
+            |paused| {
+                p_ref.store(paused, Ordering::SeqCst);
+                Ok(cloud_config::CloudConfig {
+                    enabled: true,
+                    paused,
+                    ..Default::default()
+                })
+            },
+            || async { Ok("started".to_string()) },
+        )
+        .await
+        .expect_err("Resume during drain must fail");
+        assert!(err.contains("still finishing"), "{err}");
+        assert!(
+            persisted_paused.load(Ordering::SeqCst),
+            "persisted paused flag must stay true when Resume is rejected during drain"
+        );
+
+        // Release draining worker and retry Resume.
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        let p_ref2 = persisted_paused.clone();
+        let cfg = resume_aerocloud_with(
+            |paused| {
+                p_ref2.store(paused, Ordering::SeqCst);
+                Ok(cloud_config::CloudConfig {
+                    enabled: true,
+                    paused,
+                    ..Default::default()
+                })
+            },
+            || async {
+                admit_background_sync_worker(|| tokio::spawn(async move {}))
+                    .await
+                    .map(|_| "started".to_string())
+            },
+        )
+        .await
+        .expect("retry after drain must succeed");
+        assert!(!cfg.paused);
+        assert!(!persisted_paused.load(Ordering::SeqCst));
+        assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        // cleanup
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+    }
+
+    /// CodeRabbit #1685 (7AWzXu): if dispatching Quit onto the main thread
+    /// fails after preparation stopped an idle worker, CloudSyncGuard must be
+    /// released, EXITING cleared, and background sync restored unless a newer
+    /// Stop/Pause intervened.
+    #[tokio::test]
+    async fn quit_dispatch_failure_releases_guard_and_restores_sync() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+        EXITING.store(false, Ordering::SeqCst);
+
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker);
+
+        let state = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare succeeds");
+        assert!(CloudSyncGuard::acquire().is_none(), "guard held");
+
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let exiting_t = Arc::clone(&exiting);
+        let active_t = Arc::clone(&active);
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = restarts.clone();
+        let err = commit_prepared_quit_on(
+            &exiting,
+            &active,
+            state,
+            move || async move {
+                run_exit_teardown_on(
+                    &exiting_t,
+                    &active_t,
+                    || true,
+                    || async { Ok(()) },
+                    || async { Ok(()) },
+                    std::time::Duration::from_millis(50),
+                )
+                .await
+            },
+            |_state| Err("main thread event loop closed".to_string()),
+            move |epoch| {
+                let r = restarts_c.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch(Some(epoch), || {
+                        tokio::spawn(async move {})
+                    })
+                    .await
+                    .map(|_| ())
+                }
+            },
+        )
+        .await
+        .expect_err("dispatch failure must surface");
+        assert!(err.contains("event loop closed"), "{err}");
+        assert!(!exiting.load(Ordering::SeqCst), "EXITING must be cleared");
+        assert!(
+            CloudSyncGuard::acquire().is_some(),
+            "CloudSyncGuard must be released on dispatch failure"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 1, "worker must restart");
+        // Verify retry teardown succeeds after dispatch failure cleared EXITING.
+        let retry_ok = run_exit_teardown_on(
+            &exiting,
+            &active,
+            || true,
+            || async { Ok(()) },
+            || async { Ok(()) },
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect("retry after dispatch failure should succeed");
+        assert!(retry_ok);
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+    }
+
+    /// CodeRabbit #1685 (7AWzXp): losing the requesting main page after
+    /// preparation releases PREPARED_QUIT + CloudSyncGuard and restores the
+    /// worker; losing the page DURING drain rejects late publication too.
+    #[tokio::test]
+    async fn prepared_quit_released_on_page_loss_after_and_during_drain() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Part 1: page lost AFTER prepare succeeds.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker);
+
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare succeeds");
+        assert!(CloudSyncGuard::acquire().is_none(), "guard held");
+
+        let new_gen = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = restarts.clone();
+        let recovered = cancel_prepared_quit_for_page_loss(new_gen, move |_epoch| {
+            let r = restarts_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
+        })
+        .await;
+        assert!(
+            recovered,
+            "page loss must release prepared quit and restore sync"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 1);
+        assert!(PREPARED_QUIT.lock().await.is_none());
+        assert!(
+            CloudSyncGuard::acquire().is_some(),
+            "CloudSyncGuard must be free for the replacement page"
+        );
+
+        // Part 2: page lost DURING drain -> late publication rejected.
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .unwrap();
+
+        let prep_task = tokio::spawn(prepare_quit_state(std::time::Duration::from_secs(2)));
+        for _ in 0..50 {
+            if BACKGROUND_SYNC_HANDLE.lock().await.draining {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Main page reloads while prepare is still awaiting drain.
+        MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst);
+        release.notify_one();
+
+        let refusal = prep_task
+            .await
+            .unwrap()
+            .expect_err("late publication after page loss must be rejected");
+        assert!(
+            matches!(
+                refusal,
+                QuitRefusal::PageLost {
+                    stopped_worker: true,
+                    ..
+                }
+            ),
+            "expected PageLost refusal, got {refusal:?}"
+        );
+        assert!(PREPARED_QUIT.lock().await.is_none());
+        assert!(
+            CloudSyncGuard::acquire().is_some(),
+            "CloudSyncGuard must NOT stay leaked after rejected late publication"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AWzXp, reload -> immediate re-prepare -> cancel):
+    /// if the new page generation calls `prepare_quit_state` before the old
+    /// page's async cleanup runs, replacing the stale `PREPARED_QUIT` must
+    /// inherit its `(stopped_worker, stop_epoch)` recovery tuple so a
+    /// subsequent cancel still restarts AeroCloud instead of leaving it stopped.
+    #[tokio::test]
+    async fn reload_then_immediate_reprepare_and_cancel_still_restarts_sync() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Page generation G prepares quit and stops the idle worker.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker);
+
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("page G prepares quit");
+
+        // Page reloads to G+1 and immediately calls prepare_quit_state BEFORE
+        // cancel_prepared_quit_for_page_loss runs.
+        MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst);
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("page G+1 re-prepares quit cleanly");
+
+        // Page G+1 cancels quit (e.g. unsaved edit or active transfer): must
+        // inherit page G's stop ownership and restart AeroCloud.
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = restarts.clone();
+        let did_restart = cancel_prepared_quit_state(move |epoch| {
+            let r = restarts_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                admit_background_sync_worker_for_epoch(Some(epoch), || tokio::spawn(async move {}))
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await;
+        assert!(
+            did_restart && restarts.load(Ordering::SeqCst) == 1,
+            "cancel after reload + immediate re-prepare must still restart AeroCloud"
+        );
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+    }
+
+    /// CodeRabbit #1685 (7AWzXr): watcher edits queued in `ChangeBacklog`
+    /// before Quit stops the worker must survive Quit cancel (and timeout
+    /// recovery) so the restarted worker dispatches them without a second
+    /// filesystem event even when `sync_on_startup == false` and schedule is paused.
+    #[tokio::test]
+    async fn queued_watcher_backlog_survives_quit_cancel_without_second_event() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+        let _ = cloud_scan_schedule::take_preserved_backlog();
+
+        let root = tempfile::tempdir().unwrap();
+        let edited_file = root.path().join("notes.txt");
+        std::fs::write(&edited_file, b"pending edit").unwrap();
+
+        // Worker 1 absorbs a filesystem edit during cooldown, then Quit stops it.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let edited_for_w1 = edited_file.clone();
+        let worker1 = tokio::spawn(async move {
+            let mut backlog = cloud_scan_schedule::take_preserved_backlog();
+            backlog.absorb(file_watcher::WatcherEvent {
+                paths: vec![edited_for_w1],
+                renames: Vec::new(),
+                overflow: false,
+                kind: file_watcher::WatcherEventKind::Modified,
+            });
+            stop_token.cancelled().await;
+            // Same cleanup step `background_sync_worker` runs on exit.
+            let _ = cloud_scan_schedule::preserve_backlog(backlog);
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker1);
+        tokio::task::yield_now().await;
+
+        // Quit prepares (stops worker 1), then Quit is cancelled (restarts worker 2).
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare stops idle worker cleanly");
+
+        let synced_paths =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
+        let synced_for_w2 = synced_paths.clone();
+        let root_path = root.path().to_path_buf();
+        let did_restart = cancel_prepared_quit_state(move |epoch| {
+            let rp = root_path.clone();
+            let sw = synced_for_w2.clone();
+            async move {
+                admit_background_sync_worker_for_epoch(Some(epoch), move || {
+                    tokio::spawn(async move {
+                        // Restarted worker takes preserved backlog with sync_on_startup=false
+                        // and no second filesystem event.
+                        let backlog = cloud_scan_schedule::take_preserved_backlog();
+                        let cfg = cloud_config::CloudConfig {
+                            enabled: true,
+                            local_folder: rp.clone(),
+                            remote_folder: "/remote".to_string(),
+                            sync_on_startup: false,
+                            ..Default::default()
+                        };
+                        let key = cloud_scan_schedule::pair_key(&cfg);
+                        let now = std::time::Instant::now();
+                        let job = cloud_scan_schedule::choose_pair_job(
+                            &cloud_scan_schedule::ScanLedger::default(),
+                            &key,
+                            now,
+                            std::time::Duration::from_secs(3600),
+                            false, // sync_on_startup == false
+                            false, // schedule paused / not due
+                            true,  // cooldown elapsed
+                        );
+                        assert_eq!(job, cloud_scan_schedule::PairJob::Changes);
+                        let changes = backlog.changes_for(&key, &rp, now);
+                        sw.lock().unwrap().extend(changes.paths);
+                    })
+                })
+                .await
+                .map(|_| ())
+            }
+        })
+        .await;
+        assert!(did_restart);
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+
+        assert_eq!(
+            *synced_paths.lock().unwrap(),
+            vec![edited_file],
+            "restarted worker must pick up the queued edit without a second filesystem event"
+        );
+    }
+
+    /// CodeRabbit #1685 (outside-diff mount_manager.rs:958): failed mount
+    /// teardown during exit keeps EXITING cleared so quit stays retryable, and
+    /// a subsequent retry completes cleanly.
+    #[tokio::test]
+    async fn exit_teardown_failure_keeps_quit_retryable_then_retry_exits() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let exiting = AtomicBool::new(false);
+        let active = std::sync::Mutex::new(None);
+        let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let err = run_exit_teardown_on(
+            &exiting,
+            &active,
+            || work.load(Ordering::SeqCst) == 0,
+            || async { Err(vec!["Mount 'm1' did not exit in time".to_string()]) },
+            || async { Ok(()) },
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect_err("teardown failure must abort exit");
+        assert!(err.contains("m1"), "{err}");
+        assert!(
+            !exiting.load(Ordering::SeqCst),
+            "EXITING guard must be cleared after failed teardown so user can retry"
+        );
+
+        let should_exit = run_exit_teardown_on(
+            &exiting,
+            &active,
+            || work.load(Ordering::SeqCst) == 0,
+            || async { Ok(()) },
+            || async { Ok(()) },
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect("retry teardown should succeed");
+        assert!(should_exit, "successful retry must proceed to exit");
+    }
+
+    /// CodeRabbit #1685 (7AWzYf): once EXITING is set, new native local copy
+    /// and rename admissions are refused so a drop or paste during shutdown
+    /// cannot start a partial write.
+    #[tokio::test]
+    async fn exiting_flag_refuses_new_local_copy_and_rename_admissions() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.txt");
+        let dst = dir.path().join("dst.txt");
+        std::fs::write(&src, b"hello").unwrap();
+
+        let exiting = AtomicBool::new(true);
+        let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let copy_res = match crate::sync_run_lease::admit_with_counters(None, &exiting, &work) {
+            Ok(guard) => {
+                copy_local_file_admitted(
+                    guard,
+                    Arc::new(AtomicBool::new(false)),
+                    src.to_string_lossy().into_owned(),
+                    dst.to_string_lossy().into_owned(),
+                    Some(false),
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        let rename_res = match crate::sync_run_lease::admit_with_counters(None, &exiting, &work) {
+            Ok(guard) => {
+                rename_local_file_admitted(
+                    guard,
+                    &src.to_string_lossy(),
+                    &dst.to_string_lossy(),
+                    Some(false),
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+
+        assert!(
+            copy_res.is_err() && copy_res.unwrap_err().contains("quitting"),
+            "copy_local_file must be refused while EXITING"
+        );
+        assert!(
+            rename_res.is_err() && rename_res.unwrap_err().contains("quitting"),
+            "rename_local_file must be refused while EXITING"
+        );
+        assert!(
+            !dst.exists(),
+            "refused operations must not create destination"
+        );
+        assert_eq!(work.load(Ordering::SeqCst), 0);
+    }
+
+    /// CodeRabbit #1685 (7AKkGg): an upload attempted via `provider_upload_file`
+    /// while mount teardown is waiting is refused because `sync_run_lease::admit`
+    /// checks `EXITING`; an upload admitted right before `EXITING` holds back
+    /// mount teardown until it settles; and the post-mount native-work recheck
+    /// refuses to exit if work is still unsettled after mounts stop.
+    #[tokio::test(start_paused = true)]
+    async fn provider_upload_refused_during_mount_teardown_and_post_mount_rechecked() {
+        use tauri::Manager;
+        let _serial = TEST_SERIALIZE.lock().await;
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Phase A: upload starts after frontend check, just before EXITING.
+        let pre_exit_upload =
+            crate::sync_run_lease::admit_with_counters(None, &exiting, &work).unwrap();
+        let mounts_entered = Arc::new(tokio::sync::Notify::new());
+        let mounts_release = Arc::new(tokio::sync::Notify::new());
+        let mounts_started = Arc::new(AtomicBool::new(false));
+
+        let exiting_t = Arc::clone(&exiting);
+        let active_t = Arc::clone(&active);
+        let work_t = Arc::clone(&work);
+        let entered_t = Arc::clone(&mounts_entered);
+        let release_t = Arc::clone(&mounts_release);
+        let started_t = Arc::clone(&mounts_started);
+        let teardown = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &exiting_t,
+                &active_t,
+                || work_t.load(Ordering::SeqCst) == 0,
+                || async move {
+                    started_t.store(true, Ordering::SeqCst);
+                    entered_t.notify_one();
+                    release_t.notified().await;
+                    Ok(())
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        });
+
+        // Give teardown a few ticks: pre-exit upload keeps stop_mounts waiting.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(exiting.load(Ordering::SeqCst), "EXITING must be set");
+        assert!(
+            !mounts_started.load(Ordering::SeqCst),
+            "stop_mounts must wait for already-admitted upload"
+        );
+
+        // Release pre-exit upload; teardown now enters mount stop and pauses there.
+        drop(pre_exit_upload);
+        mounts_entered.notified().await;
+        assert!(mounts_started.load(Ordering::SeqCst));
+
+        // While mount teardown is waiting, `provider_upload_file` must refuse admission.
+        let app = tauri::test::mock_app();
+        app.manage(crate::provider_commands::ProviderState::new());
+        let upload_err = crate::provider_commands::provider_upload_file_with_counters(
+            app.handle().clone(),
+            app.state::<crate::provider_commands::ProviderState>(),
+            "/tmp/local.bin".to_string(),
+            "/remote/local.bin".to_string(),
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &exiting,
+            &work,
+        )
+        .await
+        .expect_err("provider_upload_file must refuse upload during mount teardown");
+        assert!(
+            upload_err.contains("quitting"),
+            "unexpected error: {upload_err}"
+        );
+        assert_eq!(
+            work.load(Ordering::SeqCst),
+            0,
+            "refused upload must not leave NATIVE_WORK incremented"
+        );
+
+        // Phase B: simulate unsettled native work detected on post-mount recheck.
+        work.fetch_add(1, Ordering::SeqCst);
+        mounts_release.notify_one();
+        let err = teardown
+            .await
+            .unwrap()
+            .expect_err("post-mount unsettled native work must abort exit");
+        assert!(err.contains("Active file transfer"), "{err}");
+        assert!(
+            !exiting.load(Ordering::SeqCst),
+            "EXITING must clear when post-mount recheck aborts exit"
+        );
+
+        // Once work settles, retry succeeds cleanly.
+        work.fetch_sub(1, Ordering::SeqCst);
+        let ok = run_exit_teardown_on(
+            &exiting,
+            &active,
+            || work.load(Ordering::SeqCst) == 0,
+            || async { Ok(()) },
+            || async { Ok(()) },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("retry after work settles must succeed");
+        assert!(ok);
+    }
+
+    /// CodeRabbit #1685 (7AOzGJ): a local copy admitted after the final
+    /// frontend check and before `EXITING` is set blocks teardown. If it ends
+    /// within the 5s wait, teardown proceeds; if it is still running after the
+    /// 5s timeout, teardown aborts without stopping mounts or exiting and clears
+    /// `EXITING` so the copy finishes unharmed and quit stays retryable.
+    #[tokio::test(start_paused = true)]
+    async fn local_copy_started_before_exiting_waits_and_aborts_teardown_on_timeout() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Case 1: copy still running past the 5s native-work timeout -> abort.
+        let long_copy = crate::sync_run_lease::admit_with_counters(None, &exiting, &work).unwrap();
+        let mounts_called = Arc::new(AtomicBool::new(false));
+        let mounts_called_c = Arc::clone(&mounts_called);
+        let t0 = tokio::time::Instant::now();
+        let err = run_exit_teardown_on(
+            &exiting,
+            &active,
+            || work.load(Ordering::SeqCst) == 0,
+            || async move {
+                mounts_called_c.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || async { Ok(()) },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect_err("still-running local copy past timeout must abort quit");
+        assert!(
+            t0.elapsed() >= std::time::Duration::from_secs(5),
+            "must wait the full 5s native-work window before aborting"
+        );
+        assert!(err.contains("Active file transfer"), "{err}");
+        assert!(
+            !mounts_called.load(Ordering::SeqCst),
+            "mounts must not be torn down when native work timed out"
+        );
+        assert!(
+            !exiting.load(Ordering::SeqCst),
+            "EXITING must be cleared so copy finishes and quit stays retryable"
+        );
+        // Copy finishes cleanly.
+        drop(long_copy);
+
+        // Case 2: copy admitted before EXITING finishes within the 5s window -> exits cleanly.
+        let short_copy = crate::sync_run_lease::admit_with_counters(None, &exiting, &work).unwrap();
+        let exiting_t = Arc::clone(&exiting);
+        let active_t = Arc::clone(&active);
+        let work_t = Arc::clone(&work);
+        let mounts_called2 = Arc::new(AtomicBool::new(false));
+        let mounts_called2_c = Arc::clone(&mounts_called2);
+        let teardown = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &exiting_t,
+                &active_t,
+                || work_t.load(Ordering::SeqCst) == 0,
+                || async move {
+                    mounts_called2_c.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !mounts_called2.load(Ordering::SeqCst),
+            "teardown must wait while short local copy is still active"
+        );
+        drop(short_copy);
+        let exited = teardown.await.unwrap().expect("teardown should succeed");
+        assert!(exited);
+        assert!(mounts_called2.load(Ordering::SeqCst));
+    }
+
+    /// CodeRabbit #1685 (7AYfRO): watcher stop cleanup must resolve enabled
+    /// configs BEFORE taking the scan ledger mutex, so an unlocked-vault config
+    /// loader that locks `cloud_scan_schedule::ledger()` never deadlocks.
+    #[test]
+    fn watcher_stop_full_scans_does_not_deadlock_when_config_loader_locks_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: dir.path().to_path_buf(),
+            remote_folder: "/remote-7ayfro".to_string(),
+            ..Default::default()
+        };
+        let key = cloud_scan_schedule::pair_key(&cfg);
+        let cfg_clone = cfg.clone();
+        record_watcher_stop_full_scans(true, move || {
+            // Re-acquiring `cloud_scan_schedule::ledger()` here mimics
+            // `enabled_cloud_configs()` with an unlocked vault and enabled pair.
+            // If the caller already held the ledger guard, this would deadlock.
+            let _nested = cloud_scan_schedule::ledger();
+            vec![cfg_clone]
+        });
+        let ledger = cloud_scan_schedule::ledger();
+        let now = std::time::Instant::now();
+        assert!(
+            ledger.pending_full_scan_due(&key, now),
+            "lost/overflowed watcher stop must record pending full scan in ledger"
+        );
+        let job = cloud_scan_schedule::choose_pair_job(
+            &ledger,
+            &key,
+            now,
+            std::time::Duration::from_secs(3600),
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            job,
+            cloud_scan_schedule::PairJob::FullScan,
+            "lost/overflowed watcher stop must enqueue a full scan without deadlocking"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AYfRJ): if a concurrent quit (e.g. File > Quit)
+    /// stopped the AeroCloud worker while another quit (tray/native) already
+    /// owns `EXITING`, it waits for the owning teardown's outcome:
+    /// - if the owning teardown fails, the waiting quit receives `Err` and
+    ///   restarts the stopped worker (and does NOT restart while the owner is
+    ///   still running);
+    /// - if the owning teardown succeeds, exit is dispatched only once and the
+    ///   worker is not restarted.
+    #[tokio::test]
+    async fn concurrent_quit_waits_for_owning_teardown_and_recovers_worker_on_failure() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Part 1: owning teardown FAILS -> waiting quit restarts its stopped worker.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker);
+
+        let prepared = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare stops idle worker");
+
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let owner_entered = Arc::new(tokio::sync::Notify::new());
+        let owner_release = Arc::new(tokio::sync::Notify::new());
+
+        let e1 = Arc::clone(&exiting);
+        let a1 = Arc::clone(&active);
+        let entered1 = Arc::clone(&owner_entered);
+        let release1 = Arc::clone(&owner_release);
+        let owner = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &e1,
+                &a1,
+                || true,
+                || async move {
+                    entered1.notify_one();
+                    release1.notified().await;
+                    Err(vec!["Mount 'm1' failed".to_string()])
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_millis(50),
+            )
+            .await
+        });
+        owner_entered.notified().await;
+
+        let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = Arc::clone(&restarts);
+        let dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatches_c = Arc::clone(&dispatches);
+        let e2 = Arc::clone(&exiting);
+        let a2 = Arc::clone(&active);
+        let waiter = tokio::spawn(async move {
+            commit_prepared_quit_on(
+                &e2,
+                &a2,
+                prepared,
+                || async {
+                    run_exit_teardown_on(
+                        &e2,
+                        &a2,
+                        || true,
+                        || async { Ok(()) },
+                        || async { Ok(()) },
+                        std::time::Duration::from_millis(50),
+                    )
+                    .await
+                },
+                move |_state| {
+                    dispatches_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                move |epoch| {
+                    let r = restarts_c.clone();
+                    async move {
+                        r.fetch_add(1, Ordering::SeqCst);
+                        admit_background_sync_worker_for_epoch(Some(epoch), || {
+                            tokio::spawn(async move {})
+                        })
+                        .await
+                        .map(|_| ())
+                    }
+                },
+            )
+            .await
+        });
+
+        // While owning teardown is still running, waiter must NOT restart worker yet.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            0,
+            "worker must not restart while owning teardown can still succeed"
+        );
+
+        // Now fail the owning teardown -> waiter wakes with Err and restarts worker.
+        owner_release.notify_one();
+        assert!(owner.await.unwrap().is_err());
+        let waiter_err = waiter
+            .await
+            .unwrap()
+            .expect_err("waiting quit must receive owning teardown error");
+        assert!(waiter_err.contains("m1"), "{waiter_err}");
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            1,
+            "waiting quit must restart the worker it stopped after owner failure"
+        );
+        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+
+        // Part 2: owning teardown SUCCEEDS -> exit dispatched ONCE, no restart.
+        let stop_token2 = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker2 = tokio::spawn(async move {
+            stop_token2.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker2);
+        let prepared2 = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare 2 stops idle worker");
+
+        let exiting2 = Arc::new(AtomicBool::new(false));
+        let active2 = Arc::new(std::sync::Mutex::new(None));
+        let owner2_entered = Arc::new(tokio::sync::Notify::new());
+        let owner2_release = Arc::new(tokio::sync::Notify::new());
+        let dispatches2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let e3 = Arc::clone(&exiting2);
+        let a3 = Arc::clone(&active2);
+        let ent3 = Arc::clone(&owner2_entered);
+        let rel3 = Arc::clone(&owner2_release);
+        let disp3 = Arc::clone(&dispatches2);
+        let owner2 = tokio::spawn(async move {
+            let should_exit = run_exit_teardown_on(
+                &e3,
+                &a3,
+                || true,
+                || async move {
+                    ent3.notify_one();
+                    rel3.notified().await;
+                    Ok(())
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_millis(50),
+            )
+            .await
+            .unwrap();
+            if should_exit {
+                disp3.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        owner2_entered.notified().await;
+
+        let e4 = Arc::clone(&exiting2);
+        let a4 = Arc::clone(&active2);
+        let disp4 = Arc::clone(&dispatches2);
+        let rest4 = Arc::clone(&restarts2);
+        let waiter2 = tokio::spawn(async move {
+            commit_prepared_quit_on(
+                &e4,
+                &a4,
+                prepared2,
+                || async {
+                    run_exit_teardown_on(
+                        &e4,
+                        &a4,
+                        || true,
+                        || async { Ok(()) },
+                        || async { Ok(()) },
+                        std::time::Duration::from_millis(50),
+                    )
+                    .await
+                },
+                move |_state| {
+                    disp4.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                move |_epoch| {
+                    let r = rest4.clone();
+                    async move {
+                        r.fetch_add(1, Ordering::SeqCst);
+                        Ok::<(), String>(())
+                    }
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        owner2_release.notify_one();
+        owner2.await.unwrap();
+        waiter2
+            .await
+            .unwrap()
+            .expect("waiting quit succeeds quietly once owner exits");
+        assert_eq!(
+            dispatches2.load(Ordering::SeqCst),
+            1,
+            "two concurrent successful quits must dispatch exit exactly once"
+        );
+        assert_eq!(
+            restarts2.load(Ordering::SeqCst),
+            0,
+            "successful concurrent quit must not restart worker"
+        );
+    }
+
+    /// 7AaEWb: if a second Quit retry claims `EXITING` after the first Quit
+    /// fails and before refused-quit recovery restarts sync, recovery must
+    /// defer until the retry finishes: if the retry succeeds, sync never
+    /// restarts; if the retry also fails, sync restores once no retry is active.
+    #[tokio::test]
+    async fn refused_quit_recovery_defers_while_quit_retry_owns_exiting() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Case 1: Retry #2 succeeds -> recovery must never restart sync.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let w1 = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(w1);
+        let prepared = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare stops idle worker");
+        let stop_epoch = prepared.stop_epoch;
+
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let retry_entered = Arc::new(tokio::sync::Notify::new());
+        let retry_release = Arc::new(tokio::sync::Notify::new());
+        let e_r = Arc::clone(&exiting);
+        let a_r = Arc::clone(&active);
+        let ent_r = Arc::clone(&retry_entered);
+        let rel_r = Arc::clone(&retry_release);
+        let retry_task = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &e_r,
+                &a_r,
+                || true,
+                || async move {
+                    ent_r.notify_one();
+                    rel_r.notified().await;
+                    Ok(())
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_millis(50),
+            )
+            .await
+        });
+        retry_entered.notified().await;
+
+        let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = Arc::clone(&restarts);
+        let e_rec = Arc::clone(&exiting);
+        let e_adm = Arc::clone(&exiting);
+        let a_rec = Arc::clone(&active);
+        let rec_task = tokio::spawn(async move {
+            drop(prepared);
+            restart_after_refused_exit_on(&e_rec, &a_rec, true, stop_epoch, move |ep| {
+                let r = Arc::clone(&restarts_c);
+                let e_adm_c = Arc::clone(&e_adm);
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch_with_exiting_typed(
+                        &e_adm_c,
+                        Some(ep),
+                        || tokio::spawn(async move {}),
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            })
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            0,
+            "recovery must not start sync while Quit retry owns EXITING"
+        );
+        retry_release.notify_one();
+        assert!(retry_task.await.unwrap().unwrap());
+        assert!(
+            !rec_task.await.unwrap(),
+            "when Quit retry succeeds, deferred recovery must not restart sync"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 0);
+
+        // Case 2: Retry #2 also fails -> deferred recovery restores sync once retry clears.
+        let exiting2 = Arc::new(AtomicBool::new(false));
+        let active2 = Arc::new(std::sync::Mutex::new(None));
+        let retry2_entered = Arc::new(tokio::sync::Notify::new());
+        let retry2_release = Arc::new(tokio::sync::Notify::new());
+        let e2 = Arc::clone(&exiting2);
+        let a2 = Arc::clone(&active2);
+        let ent2 = Arc::clone(&retry2_entered);
+        let rel2 = Arc::clone(&retry2_release);
+        let retry2 = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &e2,
+                &a2,
+                || true,
+                || async move {
+                    ent2.notify_one();
+                    rel2.notified().await;
+                    Err(vec!["retry mount failed".to_string()])
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_millis(50),
+            )
+            .await
+        });
+        retry2_entered.notified().await;
+
+        let restarts2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts2_c = Arc::clone(&restarts2);
+        let e_rec2 = Arc::clone(&exiting2);
+        let e_adm2 = Arc::clone(&exiting2);
+        let a_rec2 = Arc::clone(&active2);
+        let rec2 = tokio::spawn(async move {
+            restart_after_refused_exit_on(&e_rec2, &a_rec2, true, stop_epoch, move |ep| {
+                let r = Arc::clone(&restarts2_c);
+                let e_adm2_c = Arc::clone(&e_adm2);
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch_with_exiting_typed(
+                        &e_adm2_c,
+                        Some(ep),
+                        || tokio::spawn(async move {}),
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            })
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(restarts2.load(Ordering::SeqCst), 0);
+        retry2_release.notify_one();
+        assert!(retry2.await.unwrap().is_err());
+        assert!(
+            rec2.await.unwrap(),
+            "once Quit retry fails, deferred recovery must restore sync"
+        );
+        assert_eq!(restarts2.load(Ordering::SeqCst), 1);
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+
+        // Case 3 (Greptile 7AavKD / CodeRabbit 7Aa1Qb): Quit retry #3 claims
+        // EXITING AFTER recovery passed its pre-check and right BEFORE
+        // admission runs -> first admission returns SyncRestartError::Quitting,
+        // recovery MUST stay alive, await retry #3's failure, and retry
+        // admission once EXITING clears.
+        let stop_token3 = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker3 = tokio::spawn(async move {
+            stop_token3.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker3);
+        let prepared3 = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare 3 stops idle worker");
+        let stop_epoch3 = prepared3.stop_epoch;
+        drop(prepared3);
+
+        let exiting3 = Arc::new(AtomicBool::new(false));
+        let active3 = Arc::new(std::sync::Mutex::new(None));
+        let retry3_entered = Arc::new(tokio::sync::Notify::new());
+        let retry3_release = Arc::new(tokio::sync::Notify::new());
+        let first_attempt_entered = Arc::new(tokio::sync::Notify::new());
+        let first_attempt_proceed = Arc::new(tokio::sync::Notify::new());
+        let attempts3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let e_rec3 = Arc::clone(&exiting3);
+        let e_adm3 = Arc::clone(&exiting3);
+        let a_rec3 = Arc::clone(&active3);
+        let fa_ent = Arc::clone(&first_attempt_entered);
+        let fa_go = Arc::clone(&first_attempt_proceed);
+        let att3 = Arc::clone(&attempts3);
+        let rec3 = tokio::spawn(async move {
+            restart_after_refused_exit_on(&e_rec3, &a_rec3, true, stop_epoch3, move |ep| {
+                let att = Arc::clone(&att3);
+                let e_adm_c = Arc::clone(&e_adm3);
+                let ent = Arc::clone(&fa_ent);
+                let go = Arc::clone(&fa_go);
+                async move {
+                    let n = att.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Pause after pre-check so Quit #3 claims EXITING
+                        // before admission runs.
+                        ent.notify_one();
+                        go.notified().await;
+                    }
+                    admit_background_sync_worker_for_epoch_with_exiting_typed(
+                        &e_adm_c,
+                        Some(ep),
+                        || tokio::spawn(async move {}),
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            })
+            .await
+        });
+
+        first_attempt_entered.notified().await;
+        let e3 = Arc::clone(&exiting3);
+        let a3 = Arc::clone(&active3);
+        let r3_ent = Arc::clone(&retry3_entered);
+        let r3_rel = Arc::clone(&retry3_release);
+        let retry3 = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &e3,
+                &a3,
+                || true,
+                || async move {
+                    r3_ent.notify_one();
+                    r3_rel.notified().await;
+                    Err(vec!["retry3 mount failed".to_string()])
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_millis(50),
+            )
+            .await
+        });
+        retry3_entered.notified().await;
+        // Now let the first admission attempt run while EXITING is true.
+        first_attempt_proceed.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(attempts3.load(Ordering::SeqCst), 1);
+        assert!(
+            !rec3.is_finished(),
+            "recovery must loop and wait on active when admission loses to a racing Quit"
+        );
+        // Fail Quit #3 -> recovery must retry and restore background sync.
+        retry3_release.notify_one();
+        assert!(retry3.await.unwrap().is_err());
+        assert!(
+            rec3.await.unwrap(),
+            "recovery must restore background sync after racing Quit #3 fails"
+        );
+        assert_eq!(attempts3.load(Ordering::SeqCst), 2);
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+    }
+
+    /// 7AaE89: a delayed prepare from an older page generation must revalidate
+    /// `MAIN_PAGE_GENERATION` under `PREPARED_QUIT` before touching the slot so
+    /// it cannot evict a newer page's already-prepared quit state.
+    #[tokio::test]
+    async fn delayed_old_page_prepare_cannot_evict_newer_page_prepared_quit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        let old_gen = MAIN_PAGE_GENERATION.load(Ordering::SeqCst);
+        let new_gen = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+
+        prepare_quit_state_for_page(new_gen, std::time::Duration::from_secs(2))
+            .await
+            .expect("new page prepares quit");
+        assert_eq!(
+            PREPARED_QUIT.lock().await.as_ref().map(|s| s.page_gen),
+            Some(new_gen)
+        );
+
+        let err = prepare_quit_state_for_page(old_gen, std::time::Duration::from_secs(2))
+            .await
+            .expect_err("delayed old page prepare must be rejected");
+        assert!(matches!(
+            err,
+            QuitRefusal::PageLost {
+                stopped_worker: false,
+                ..
+            }
+        ));
+
+        // New page's prepared state must still be intact and committable.
+        let taken = PREPARED_QUIT.lock().await.take();
+        assert_eq!(
+            taken.as_ref().map(|s| s.page_gen),
+            Some(new_gen),
+            "delayed old prepare must not evict new page's prepared state"
+        );
+    }
+
+    /// 7AaEWc, 7Aa1Qg, 7Aa1Qi: an edit made on disk while watchers were stopped
+    /// during a failed Quit must be reconciled on worker restart ONLY for pairs
+    /// covered by a running watcher (including nested subfolders under a
+    /// watched root), without scheduling unsolicited full scans for unwatched
+    /// pairs or when sync_on_change is disabled (unless events were lost or
+    /// overflowed).
+    #[test]
+    fn watcher_stop_requests_reconciliation_scan_for_edits_during_shutdown_gap() {
+        let watched_dir = tempfile::tempdir().unwrap();
+        let nested_dir = watched_dir.path().join("nested-pair");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let unwatched_dir = tempfile::tempdir().unwrap();
+        let edited = watched_dir.path().join("gap-edit.txt");
+        std::fs::write(&edited, b"v1").unwrap();
+
+        let watched_cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: watched_dir.path().to_path_buf(),
+            remote_folder: "/remote-gap-watched".to_string(),
+            sync_on_startup: false,
+            ..Default::default()
+        };
+        let nested_cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: nested_dir.clone(),
+            remote_folder: "/remote-gap-nested".to_string(),
+            sync_on_startup: false,
+            ..Default::default()
+        };
+        let unwatched_cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: unwatched_dir.path().to_path_buf(),
+            remote_folder: "/remote-gap-unwatched".to_string(),
+            sync_on_startup: false,
+            ..Default::default()
+        };
+        let watched_key = cloud_scan_schedule::pair_key(&watched_cfg);
+        let nested_key = cloud_scan_schedule::pair_key(&nested_cfg);
+        let unwatched_key = cloud_scan_schedule::pair_key(&unwatched_cfg);
+
+        // Case 1: Clean stop with active watcher on watched_dir (covers nested_dir)
+        // and NO active watcher on unwatched_dir.
+        let mut watched_folders = std::collections::HashSet::new();
+        watched_folders.insert(watched_dir.path().to_path_buf());
+        let cfgs = vec![
+            watched_cfg.clone(),
+            nested_cfg.clone(),
+            unwatched_cfg.clone(),
+        ];
+        finish_watcher_shutdown(
+            cloud_scan_schedule::ChangeBacklog::default(),
+            false,
+            &watched_folders,
+            move || cfgs,
+        );
+
+        // Another app edits the file while watchers are stopped (no watcher event).
+        std::fs::write(&edited, b"v2-during-gap").unwrap();
+
+        let now = std::time::Instant::now();
+        {
+            let ledger = cloud_scan_schedule::ledger();
+            assert_eq!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &watched_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "watched pair must run a reconciliation scan after watcher stop"
+            );
+            assert_eq!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &nested_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "nested pair under a watched root must also reconcile gap edits"
+            );
+            assert_ne!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &unwatched_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "unwatched pair must NOT receive an unsolicited full scan on clean stop"
+            );
+        }
+
+        // Case 2: sync_on_change=false (empty watched_folders) with no lost/overflowed
+        // events schedules nothing at all.
+        let sync_off_dir = tempfile::tempdir().unwrap();
+        let sync_off_cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: sync_off_dir.path().to_path_buf(),
+            remote_folder: "/remote-gap-sync-off".to_string(),
+            sync_on_startup: false,
+            ..Default::default()
+        };
+        let sync_off_key = cloud_scan_schedule::pair_key(&sync_off_cfg);
+        let sync_off_c = sync_off_cfg.clone();
+        finish_watcher_shutdown(
+            cloud_scan_schedule::ChangeBacklog::default(),
+            false,
+            &std::collections::HashSet::new(),
+            move || vec![sync_off_c],
+        );
+        {
+            let ledger = cloud_scan_schedule::ledger();
+            assert_ne!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &sync_off_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "sync_on_change=false must not request a full scan when no watcher ran"
+            );
+        }
+
+        // Case 3: lost_while_waiting=true still schedules all enabled configs.
+        let lost_c = unwatched_cfg.clone();
+        finish_watcher_shutdown(
+            cloud_scan_schedule::ChangeBacklog::default(),
+            true,
+            &std::collections::HashSet::new(),
+            move || vec![lost_c],
+        );
+        {
+            let ledger = cloud_scan_schedule::ledger();
+            assert_eq!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &unwatched_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "lost watcher events must still request a full scan for every enabled pair"
+            );
+        }
+    }
+
+    /// Drive clean watcher shutdown, a failed FTP connect, and automatic
+    /// reconciliation through the same worker loop used by the desktop.
+    #[test]
+    fn worker_reconciles_watcher_gap_after_a_failed_connection_and_backoff() {
+        use cloud_scan_schedule::{ledger, FAILED_SCAN_RETRY_BACKOFF};
+        use cloud_service::baseline_tests::{
+            aerocloud_config, open_test_vault, scripted_ftp_server, seed_ftp_profile,
+            with_isolated_index,
+        };
+
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            struct ResetWorker(u64);
+            impl Drop for ResetWorker {
+                fn drop(&mut self) {
+                    BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+                    background_sync_cancel_token().cancel();
+                    LAST_SYNC_EPOCH.store(self.0, Ordering::SeqCst);
+                }
+            }
+            let _reset = ResetWorker(LAST_SYNC_EPOCH.load(Ordering::SeqCst));
+            let ftp = scripted_ftp_server("/").await;
+            let (_vault_dir, store, _vault) = open_test_vault();
+            seed_ftp_profile(&store, "srv_watcher_gap", ftp.port, None);
+            let dir = tempfile::tempdir().unwrap();
+            let edited = dir.path().join("gap-edit.txt");
+            std::fs::write(&edited, b"before watcher stopped").unwrap();
+
+            let mut config = aerocloud_config(dir.path(), "/watcher-gap", "srv_watcher_gap");
+            config.sync_on_startup = false;
+            config.sync_on_change = true;
+            config.watcher_cooldown_secs = 0;
+            config.sync_interval_secs = 3600;
+            config.sync_direction = sync::CompareDirection::LocalToRemote;
+            cloud_config::with_cloud_config_mut(|c| {
+                *c = config.clone();
+                Ok(())
+            })
+            .unwrap();
+            sync_scheduler::save_sync_schedule(&sync_scheduler::SyncSchedule {
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+            let key = cloud_scan_schedule::pair_key(&enabled_cloud_configs().remove(0));
+            let interval = Duration::from_secs(config.sync_interval_secs);
+
+            tokio::time::pause();
+            let initial_stop = reset_background_sync_cancel_token();
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            let mut initial = Box::pin(background_sync_worker(None));
+            assert!(
+                futures_util::poll!(&mut initial).is_pending(),
+                "watcher should be running"
+            );
+            assert!(ftp.control.received.lock().unwrap().is_empty());
+            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+            initial_stop.cancel();
+            initial.await;
+            let now = tokio::time::Instant::now().into_std();
+            assert!(
+                ledger().pending_full_scan_due(&key, now),
+                "clean worker shutdown must arm reconciliation"
+            );
+
+            // This edit happens with the watcher stopped. It is the only
+            // write to this path after startup, including across both scans.
+            std::fs::write(&edited, b"written during the watcher gap").unwrap();
+            ftp.control.reject_connections.store(true, Ordering::SeqCst);
+            let retry_stop = reset_background_sync_cancel_token();
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            let attempt_at = tokio::time::Instant::now().into_std();
+            let worker = tokio::spawn(background_sync_worker(None));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while SYNC_IN_PROGRESS.load(Ordering::SeqCst)
+                || ledger().scheduled_full_scan_due(&key, attempt_at, interval)
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "failed worker scan did not record its attempt"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(ftp.control.refused_connections.load(Ordering::SeqCst) > 0);
+            let before_retry = FAILED_SCAN_RETRY_BACKOFF - Duration::from_secs(1);
+            assert!(!ledger().pending_full_scan_due(&key, attempt_at + before_retry));
+            assert!(ledger().pending_full_scan_due(&key, attempt_at + FAILED_SCAN_RETRY_BACKOFF));
+            assert!(!ledger().scheduled_full_scan_due(
+                &key,
+                attempt_at + FAILED_SCAN_RETRY_BACKOFF,
+                interval
+            ));
+
+            ftp.control
+                .reject_connections
+                .store(false, Ordering::SeqCst);
+            tokio::time::advance(before_retry).await;
+            assert!(ftp.control.received.lock().unwrap().is_empty());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while ledger().pending_full_scan_due(&key, tokio::time::Instant::now().into_std()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "automatic worker retry did not settle"
+                );
+                tokio::task::yield_now().await;
+            }
+            {
+                let received = ftp.control.received.lock().unwrap();
+                assert_eq!(received.len(), 1);
+                assert!(received[0].0.ends_with("gap-edit.txt"), "{received:?}");
+                assert_eq!(received[0].1, b"written during the watcher gap");
+            }
+
+            assert!(
+                !ledger().pending_full_scan_due(
+                    &key,
+                    tokio::time::Instant::now().into_std() + FAILED_SCAN_RETRY_BACKOFF,
+                ),
+                "success must clear reconciliation even beyond the next backoff"
+            );
+
+            // Disable the test pair before stopping, so shutdown does not
+            // leave a new reconciliation request for a discarded temp root.
+            config.enabled = false;
+            cloud_config::with_cloud_config_mut(|c| {
+                *c = config.clone();
+                Ok(())
+            })
+            .unwrap();
+            retry_stop.cancel();
+            worker.await.unwrap();
+        });
+    }
+
+    /// Greptile P1 7Aom0X: native/tray Quit delegates to the frontend's
+    /// guarded `handleQuit` flow (editor lock + dirty check) when acknowledged,
+    /// and falls back to backend teardown when no window exists or the WebView
+    /// does not acknowledge in time.
+    #[tokio::test]
+    async fn native_quit_delegates_to_frontend_when_acked_and_falls_back_when_unresponsive() {
+        let fallbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Case 1: main window is alive and frontend ACKs -> ack returns true and fallback MUST NOT run.
+        let fb1 = Arc::clone(&fallbacks);
+        request_native_quit_with(
+            true,
+            std::time::Duration::from_millis(200),
+            |request_id| {
+                assert!(
+                    ack_native_quit_request(request_id),
+                    "timely frontend ACK must be accepted"
+                );
+                Ok(())
+            },
+            move || async move {
+                fb1.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 0);
+
+        // Case 2: main window is unresponsive (no ACK before timeout) -> fallback runs
+        // AND a late ACK after timeout returns false so frontend does not race fallback.
+        let fb2 = Arc::clone(&fallbacks);
+        let timed_out_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let timed_out_id_c = Arc::clone(&timed_out_id);
+        request_native_quit_with(
+            true,
+            std::time::Duration::from_millis(30),
+            move |request_id| {
+                timed_out_id_c.store(request_id, Ordering::SeqCst);
+                Ok(())
+            },
+            move || async move {
+                fb2.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 1);
+        assert!(
+            !ack_native_quit_request(timed_out_id.load(Ordering::SeqCst)),
+            "late ACK after timeout must return false to prevent dual execution"
+        );
+
+        // Case 3: no main window exists -> fallback runs immediately.
+        let fb3 = Arc::clone(&fallbacks);
+        request_native_quit_with(
+            false,
+            std::time::Duration::from_millis(200),
+            |_request_id| panic!("must not emit when no window exists"),
+            move || async move {
+                fb3.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 2);
+    }
+
+    /// 7AbgmM: native menu and tray Quit (`run_native_exit_with`, called by
+    /// `exit_app`) must quiesce AeroCloud just like frontend `quit_app`,
+    /// refusing while a replacement cycle holds `CloudSyncGuard` and succeeding
+    /// once the cycle settles and only an idle worker remains.
+    #[tokio::test]
+    async fn native_and_tray_quit_quiesces_aerocloud_and_refuses_active_replacement_cycle() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Replacement worker is running and actively uploading (holds CloudSyncGuard).
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker);
+        let active_cycle_guard = CloudSyncGuard::acquire().expect("replacement holds cloud guard");
+
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let disp_c = Arc::clone(&dispatches);
+        let refused = run_native_exit_with(
+            &exiting,
+            &active,
+            std::time::Duration::from_secs(2),
+            |_ep| {},
+            || async { Ok(true) },
+            move |_state| {
+                disp_c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_ep| async { Ok::<(), String>(()) },
+        )
+        .await
+        .expect_err("native/tray Quit must refuse while replacement cycle holds CloudSyncGuard");
+        assert!(refused.to_lowercase().contains("sync"), "{refused}");
+        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        assert!(
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "refused native Quit must leave active replacement worker running"
+        );
+
+        // Once the active cycle settles, native/tray Quit quiesces the idle
+        // worker and exits cleanly.
+        drop(active_cycle_guard);
+        let disp_c2 = Arc::clone(&dispatches);
+        run_native_exit_with(
+            &exiting,
+            &active,
+            std::time::Duration::from_secs(2),
+            |_ep| {},
+            || async { Ok(true) },
+            move |_state| {
+                disp_c2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_ep| async { Ok::<(), String>(()) },
+        )
+        .await
+        .expect("native/tray Quit must succeed once active cycle settles");
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+    }
+
+    /// 7Aa1Ql: hold a real folder upload at the FTP data transfer reply while
+    /// Quit owns EXITING. Teardown must wait, and a second command must refuse.
+    #[tokio::test]
+    async fn legacy_upload_folder_native_admission_blocks_teardown_and_refuses_during_exit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        struct ResetExit;
+        impl Drop for ResetExit {
+            fn drop(&mut self) {
+                EXITING.store(false, Ordering::SeqCst);
+                *EXIT_ACTIVE.lock().unwrap() = None;
+            }
+        }
+        let _reset = ResetExit;
+        let ftp = cloud_service::baseline_tests::scripted_ftp_server("/").await;
+        ftp.control.hold_upload_reply.store(true, Ordering::SeqCst);
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new());
+        app.manage(provider_commands::ProviderState::new());
+        let state = app.state::<AppState>();
+        {
+            let mut manager = state.ftp_manager.lock().await;
+            manager
+                .connect(&format!("127.0.0.1:{}", ftp.port))
+                .await
+                .unwrap();
+            manager.login("u", "pw").await.unwrap();
+        }
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("payload.txt"), b"folder upload payload").unwrap();
+        let params = |local_path| UploadFolderParams {
+            expected_gui_target: None,
+            local_path,
+            remote_path: "/".to_string(),
+            file_exists_action: "overwrite".to_string(),
+            max_concurrent: Some(1),
+            retry_count: Some(0),
+            timeout_seconds: None,
+        };
+        let handle = app.handle().clone();
+        let upload_params = params(source.path().to_string_lossy().into_owned());
+        let mut upload = tokio::spawn(async move {
+            upload_folder(
+                handle.clone(),
+                handle.state(),
+                handle.state(),
+                upload_params,
+            )
+            .await
+        });
+        tokio::select! {
+            _ = ftp.control.uploaded.notified() => {}
+            outcome = &mut upload => panic!("upload exited before the server held its reply: {outcome:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("FTP upload did not reach the server")
+        }
+
+        let mounts_started = AtomicBool::new(false);
+        let release_mounts = tokio::sync::Notify::new();
+        let (mounts_entered, mounts_waiting) = tokio::sync::oneshot::channel();
+        let mut teardown = Box::pin(run_exit_teardown_with(
+            || async {
+                mounts_started.store(true, Ordering::SeqCst);
+                mounts_entered.send(()).unwrap();
+                release_mounts.notified().await;
+                Ok(())
+            },
+            || async { Ok(()) },
+            Duration::from_secs(5),
+        ));
+        assert!(futures_util::poll!(&mut teardown).is_pending());
+        assert!(EXITING.load(Ordering::SeqCst));
+        assert!(
+            !mounts_started.load(Ordering::SeqCst),
+            "in-flight upload must delay mount teardown"
+        );
+        assert!(!upload.is_finished());
+
+        ftp.control.release_upload_reply.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(5), upload)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!((result.completed, result.failed), (1, 0));
+        assert_eq!(
+            ftp.control.received.lock().unwrap()[0].1,
+            b"folder upload payload"
+        );
+
+        tokio::select! {
+            entered = mounts_waiting => entered.unwrap(),
+            outcome = &mut teardown => panic!("teardown exited before reaching mounts: {outcome:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                panic!("mount teardown did not start once the upload settled");
+            }
+        }
+        let refused = upload_folder(
+            app.handle().clone(),
+            app.state(),
+            app.state(),
+            params(source.path().to_string_lossy().into_owned()),
+        )
+        .await
+        .expect_err("the real command must refuse once teardown owns EXITING");
+        assert!(refused.contains("quitting"), "{refused}");
+        assert_eq!(ftp.control.received.lock().unwrap().len(), 1);
+        release_mounts.notify_one();
+        assert!(teardown.await.unwrap());
+    }
+
+    /// CodeRabbit review 6213152952 (lib.rs:17643): an older page-reload
+    /// cleanup running late must never cancel a newer page's prepared quit.
+    #[tokio::test]
+    async fn older_reload_cleanup_does_not_cancel_newer_page_prepared_quit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        let gen1 = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen2 = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(gen2 > gen1);
+
+        // Prepare quit on page generation 2.
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare on gen2 succeeds");
+        assert!(PREPARED_QUIT.lock().await.is_some());
+        assert!(CloudSyncGuard::acquire().is_none(), "guard held by gen2");
+
+        // Late cleanup for gen1 arrives after gen2 prepared quit -> must NOT cancel gen2!
+        let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = Arc::clone(&restarts);
+        let cancelled = cancel_prepared_quit_for_page_loss(gen1, move |_| {
+            let r = restarts_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
+        })
+        .await;
+        assert!(
+            !cancelled,
+            "older cleanup must not cancel newer prepared quit"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 0);
+        assert!(
+            PREPARED_QUIT.lock().await.is_some(),
+            "gen2 prepared quit must remain intact"
+        );
+        assert!(
+            CloudSyncGuard::acquire().is_none(),
+            "CloudSyncGuard must remain held by gen2"
+        );
+
+        // Cleanup for gen3 (newer than gen2) DOES cancel gen2 cleanly.
+        let gen3 = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = cancel_prepared_quit_for_page_loss(gen3, |_| async { Ok::<(), String>(()) }).await;
+        assert!(PREPARED_QUIT.lock().await.is_none());
+        assert!(CloudSyncGuard::acquire().is_some());
+    }
 }
 
 #[tauri::command]
@@ -27933,8 +31885,8 @@ async fn mount_save_config(
 
 #[tauri::command]
 async fn mount_delete_config(id: String) -> Result<(), String> {
-    let _ = mount_manager::stop_mount(&id).await;
-    mount_manager::delete_config(&id)
+    // Keeps the saved configuration when the mount is still running (7AOzGG).
+    mount_manager::stop_and_delete_config(&id).await
 }
 
 #[tauri::command]
@@ -30251,7 +34203,26 @@ pub fn run() {
             // One handler for both events, the one the page-load self-test
             // replays the engine's real events through (U11).
             let finished = payload.event() == tauri::webview::PageLoadEvent::Finished;
-            let orphans = sync_run_lease::page_load_event(webview.window().label(), finished);
+            let label = webview.window().label().to_string();
+            let orphans = sync_run_lease::page_load_event(&label, finished);
+            if label == "main" && (!finished || !orphans.is_empty()) {
+                // Main page reloaded or was replaced: invalidate any
+                // PREPARED_QUIT bound to the old page and restore background
+                // sync unless a Stop/Pause superseded it (7AWzXp).
+                let new_gen = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+                let app_for_quit = webview.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = cancel_prepared_quit_for_page_loss(new_gen, move |stop_epoch| {
+                        let app_c = app_for_quit.clone();
+                        async move {
+                            do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                                .await
+                                .map(|_| ())
+                        }
+                    })
+                    .await;
+                });
+            }
             if orphans.is_empty() {
                 return;
             }
@@ -30344,6 +34315,10 @@ pub fn run() {
             transfer_queue_scan::transfer_queue_scan_remote_tree,
             app_ready,
             set_close_to_tray,
+            ack_native_quit_request,
+            prepare_quit_app,
+            cancel_prepared_quit,
+            quit_app,
             is_autostart_launch,
             portable_info,
             copy_to_clipboard,
