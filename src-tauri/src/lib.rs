@@ -7086,6 +7086,18 @@ async fn prepare_ftp_upload_entries<R: tauri::Runtime>(
     Ok(result)
 }
 
+async fn run_upload_folder_with_guard<T, F, Fut>(
+    admit: Result<sync_run_lease::NativeWork, String>,
+    body: F,
+) -> Result<T, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let _native_work = admit?;
+    body().await
+}
+
 #[tauri::command]
 async fn upload_folder(
     app: AppHandle,
@@ -7098,256 +7110,265 @@ async fn upload_folder(
         .await?;
     // Hold native-work admission through the legacy FTP batch/folder transfer so
     // Quit waits for an admitted batch to settle and refuses new batches once
-    // EXITING is set (review 6213921265 outside-diff, lib.rs:7072).
-    let _native_work = sync_run_lease::admit(None)?;
-    let runtime_settings = transfer_settings::resolve_ftp_transfer_settings(
-        transfer_settings::TransferSettingsInput {
-            max_concurrent: params.max_concurrent,
-            retry_count: params.retry_count,
-            timeout_seconds: params.timeout_seconds,
-            download_segments: transfer_settings::DownloadSegmentsRequest::Single {
-                reason: "upload path has no download leg".to_string(),
+    // EXITING is set (review 6213921265 outside-diff, lib.rs:7072; 7Aa1Ql).
+    run_upload_folder_with_guard(sync_run_lease::admit(None), || async move {
+        let runtime_settings = transfer_settings::resolve_ftp_transfer_settings(
+            transfer_settings::TransferSettingsInput {
+                max_concurrent: params.max_concurrent,
+                retry_count: params.retry_count,
+                timeout_seconds: params.timeout_seconds,
+                download_segments: transfer_settings::DownloadSegmentsRequest::Single {
+                    reason: "upload path has no download leg".to_string(),
+                },
+                sftp_download_preset: None,
             },
-            sftp_download_preset: None,
-        },
-    );
-    info!(
-        "legacy FTP transfer stream policy: {}",
-        runtime_settings.download_segments
-    );
-    info!(
-        "Uploading folder recursively: {} -> {} (concurrency={}, retries={}, timeout={}s)",
-        params.local_path,
-        params.remote_path,
-        runtime_settings.max_concurrent,
-        runtime_settings.retry_count,
-        runtime_settings.timeout_seconds
-    );
+        );
+        info!(
+            "legacy FTP transfer stream policy: {}",
+            runtime_settings.download_segments
+        );
+        info!(
+            "Uploading folder recursively: {} -> {} (concurrency={}, retries={}, timeout={}s)",
+            params.local_path,
+            params.remote_path,
+            runtime_settings.max_concurrent,
+            runtime_settings.retry_count,
+            runtime_settings.timeout_seconds
+        );
 
-    let cancel_token = state.reset_cancel_state().await;
+        let cancel_token = state.reset_cancel_state().await;
 
-    let folder_name = PathBuf::from(&params.local_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "folder".to_string());
+        let folder_name = PathBuf::from(&params.local_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "folder".to_string());
 
-    let transfer_id = format!("ul-folder-{}", chrono::Utc::now().timestamp_millis());
+        let transfer_id = format!("ul-folder-{}", chrono::Utc::now().timestamp_millis());
 
-    crate::transfer_event_sink::emit_gui_transfer_event(
-        &app,
-        TransferEvent {
-            event_type: "start".to_string(),
-            transfer_id: transfer_id.clone(),
-            filename: folder_name.clone(),
-            direction: "upload".to_string(),
-            message: Some(format!("Scanning folder: {}", folder_name)),
-            progress: None,
-            path: Some(params.remote_path.clone()),
-            delta_stats: None,
-            fallback_reason: None,
-        },
-    );
-
-    let local_base_path = PathBuf::from(&params.local_path);
-    if !local_base_path.is_dir() {
         crate::transfer_event_sink::emit_gui_transfer_event(
             &app,
             TransferEvent {
-                event_type: "error".to_string(),
+                event_type: "start".to_string(),
                 transfer_id: transfer_id.clone(),
                 filename: folder_name.clone(),
                 direction: "upload".to_string(),
-                message: Some("Source is not a directory".to_string()),
+                message: Some(format!("Scanning folder: {}", folder_name)),
+                progress: None,
+                path: Some(params.remote_path.clone()),
+                delta_stats: None,
+                fallback_reason: None,
+            },
+        );
+
+        let local_base_path = PathBuf::from(&params.local_path);
+        if !local_base_path.is_dir() {
+            crate::transfer_event_sink::emit_gui_transfer_event(
+                &app,
+                TransferEvent {
+                    event_type: "error".to_string(),
+                    transfer_id: transfer_id.clone(),
+                    filename: folder_name.clone(),
+                    direction: "upload".to_string(),
+                    message: Some("Source is not a directory".to_string()),
+                    progress: None,
+                    path: None,
+                    delta_stats: None,
+                    fallback_reason: None,
+                },
+            );
+            return Err("Source is not a directory".to_string());
+        }
+
+        let (prep_result, remote_base_path, connection_spec) = {
+            let mut ftp_manager = state.ftp_manager.lock().await;
+            ftp_manager.apply_transfer_timeout(runtime_settings.timeout_seconds);
+            let current_remote_path = ftp_manager.current_path();
+            let remote_base_path = if params.remote_path.is_empty() || params.remote_path == "." {
+                if current_remote_path == "/" {
+                    format!("/{}", folder_name)
+                } else {
+                    format!("{}/{}", current_remote_path, folder_name)
+                }
+            } else {
+                params.remote_path.clone()
+            };
+
+            let prep_result = prepare_ftp_upload_entries(
+                &app,
+                &state.cancel_flag,
+                &mut ftp_manager,
+                &local_base_path,
+                &remote_base_path,
+                params.file_exists_action.as_str(),
+                &transfer_id,
+                &folder_name,
+            )
+            .await?;
+
+            let mut connection_spec = ftp_manager
+                .connection_spec()
+                .map_err(|e| format!("Failed to derive FTP pool config: {}", e))?;
+            connection_spec.initial_path = current_remote_path;
+
+            (prep_result, remote_base_path, connection_spec)
+        };
+
+        if prep_result.cancelled {
+            return Ok(transfer_domain::FolderTransferOutcome::cancelled(
+                0,
+                0,
+                0,
+                "Upload cancelled after 0 files".to_string(),
+            ));
+        }
+
+        let batch = transfer_orchestrator::TransferBatch {
+            id: transfer_id.clone(),
+            display_name: folder_name.clone(),
+            direction: transfer_domain::TransferDirection::Upload,
+            config: transfer_domain::TransferBatchConfig {
+                max_concurrent: runtime_settings.max_concurrent,
+                max_retries: runtime_settings.retry_count,
+                timeout_ms: runtime_settings.timeout_seconds * 1000,
+                max_backlog: transfer_domain::default_transfer_max_backlog(),
+                schedule: crate::transfer_dag::AdmissionPolicy::Fifo,
+            },
+            entries: prep_result.entries,
+        };
+
+        let pool = Arc::new(
+            ftp_session_pool::FtpSessionPool::create(
+                ftp_session_pool::FtpPoolConfig::from_connection(
+                    connection_spec,
+                    runtime_settings.max_concurrent.max(1) as usize,
+                    1,
+                    runtime_settings.timeout_seconds * 1000,
+                ),
+            )
+            .await
+            .map_err(|e| format!("Failed to create FTP session pool: {}", e))?,
+        );
+
+        let progress_app = app.clone();
+        let total_files_for_progress = prep_result.total_files_discovered;
+        let initial_skipped = prep_result.files_skipped;
+        let progress_transfer_id = transfer_id.clone();
+        let progress_folder_name = folder_name.clone();
+        let progress_remote_path = remote_base_path.clone();
+        let progress_observer: transfer_orchestrator::ProgressObserver =
+            Arc::new(move |snapshot| {
+                let processed =
+                    initial_skipped + snapshot.completed + snapshot.failed + snapshot.skipped;
+                let percentage = if total_files_for_progress > 0 {
+                    ((processed as f64 / total_files_for_progress as f64) * 100.0) as u8
+                } else {
+                    100
+                };
+
+                crate::transfer_event_sink::emit_gui_transfer_event(
+                    &progress_app,
+                    TransferEvent {
+                        event_type: "progress".to_string(),
+                        transfer_id: progress_transfer_id.clone(),
+                        filename: progress_folder_name.clone(),
+                        direction: "upload".to_string(),
+                        message: Some(format!(
+                            "Uploaded {} / {} files ({} skipped, {} errors)",
+                            snapshot.completed,
+                            total_files_for_progress,
+                            initial_skipped,
+                            snapshot.failed
+                        )),
+                        progress: Some(TransferProgress {
+                            transfer_id: progress_transfer_id.clone(),
+                            filename: progress_folder_name.clone(),
+                            transferred: processed as u64,
+                            total: total_files_for_progress as u64,
+                            percentage,
+                            speed_bps: 0,
+                            eta_seconds: 0,
+                            direction: "upload".to_string(),
+                            total_files: Some(total_files_for_progress as u64),
+                            path: Some(progress_remote_path.clone()),
+                        }),
+                        path: Some(progress_remote_path.clone()),
+                        delta_stats: None,
+                        fallback_reason: None,
+                    },
+                );
+            });
+
+        let executor = Arc::new(ftp_transfer_executor::FtpUploadExecutor::new(
+            app.clone(),
+            pool.clone(),
+            runtime_settings,
+            cancel_token,
+        ));
+
+        // PD-CLI-CONV-B: the orchestrator is now sink-agnostic. The FTP
+        // executors keep their own `AppHandle` for `transfer_event`; only the
+        // three batch-lifecycle events move behind the sink. `AppHandleSink`
+        // is a 1:1 adapter, so the emitted payloads are byte-identical.
+        let batch_sink: std::sync::Arc<dyn crate::transfer_event_sink::TransferEventSink> =
+            std::sync::Arc::new(crate::transfer_event_sink::AppHandleSink::new(app.clone()));
+        let batch_result = transfer_orchestrator::execute_batch(
+            batch_sink,
+            batch,
+            executor,
+            state.cancel_flag.clone(),
+            Some(progress_observer),
+        )
+        .await;
+
+        if let Err(e) = pool.close().await {
+            warn!(
+                "Failed to close FTP session pool cleanly after upload: {}",
+                e
+            );
+        }
+
+        let files_uploaded = batch_result.completed;
+        let files_errored = batch_result.failed + prep_result.scan_errors;
+        let result_message = if batch_result.cancelled {
+            format!(
+                "Upload cancelled after {} files",
+                files_uploaded + prep_result.files_skipped + files_errored
+            )
+        } else {
+            format!(
+                "Uploaded {} files, {} skipped, {} errors",
+                files_uploaded, prep_result.files_skipped, files_errored
+            )
+        };
+
+        crate::transfer_event_sink::emit_gui_transfer_event(
+            &app,
+            TransferEvent {
+                event_type: if batch_result.cancelled {
+                    "cancelled".to_string()
+                } else {
+                    "complete".to_string()
+                },
+                transfer_id: transfer_id.clone(),
+                filename: folder_name.clone(),
+                direction: "upload".to_string(),
+                message: Some(result_message.clone()),
                 progress: None,
                 path: None,
                 delta_stats: None,
                 fallback_reason: None,
             },
         );
-        return Err("Source is not a directory".to_string());
-    }
 
-    let (prep_result, remote_base_path, connection_spec) = {
-        let mut ftp_manager = state.ftp_manager.lock().await;
-        ftp_manager.apply_transfer_timeout(runtime_settings.timeout_seconds);
-        let current_remote_path = ftp_manager.current_path();
-        let remote_base_path = if params.remote_path.is_empty() || params.remote_path == "." {
-            if current_remote_path == "/" {
-                format!("/{}", folder_name)
-            } else {
-                format!("{}/{}", current_remote_path, folder_name)
-            }
-        } else {
-            params.remote_path.clone()
-        };
-
-        let prep_result = prepare_ftp_upload_entries(
-            &app,
-            &state.cancel_flag,
-            &mut ftp_manager,
-            &local_base_path,
-            &remote_base_path,
-            params.file_exists_action.as_str(),
-            &transfer_id,
-            &folder_name,
-        )
-        .await?;
-
-        let mut connection_spec = ftp_manager
-            .connection_spec()
-            .map_err(|e| format!("Failed to derive FTP pool config: {}", e))?;
-        connection_spec.initial_path = current_remote_path;
-
-        (prep_result, remote_base_path, connection_spec)
-    };
-
-    if prep_result.cancelled {
-        return Ok(transfer_domain::FolderTransferOutcome::cancelled(
-            0,
-            0,
-            0,
-            "Upload cancelled after 0 files".to_string(),
-        ));
-    }
-
-    let batch = transfer_orchestrator::TransferBatch {
-        id: transfer_id.clone(),
-        display_name: folder_name.clone(),
-        direction: transfer_domain::TransferDirection::Upload,
-        config: transfer_domain::TransferBatchConfig {
-            max_concurrent: runtime_settings.max_concurrent,
-            max_retries: runtime_settings.retry_count,
-            timeout_ms: runtime_settings.timeout_seconds * 1000,
-            max_backlog: transfer_domain::default_transfer_max_backlog(),
-            schedule: crate::transfer_dag::AdmissionPolicy::Fifo,
-        },
-        entries: prep_result.entries,
-    };
-
-    let pool = Arc::new(
-        ftp_session_pool::FtpSessionPool::create(ftp_session_pool::FtpPoolConfig::from_connection(
-            connection_spec,
-            runtime_settings.max_concurrent.max(1) as usize,
-            1,
-            runtime_settings.timeout_seconds * 1000,
-        ))
-        .await
-        .map_err(|e| format!("Failed to create FTP session pool: {}", e))?,
-    );
-
-    let progress_app = app.clone();
-    let total_files_for_progress = prep_result.total_files_discovered;
-    let initial_skipped = prep_result.files_skipped;
-    let progress_transfer_id = transfer_id.clone();
-    let progress_folder_name = folder_name.clone();
-    let progress_remote_path = remote_base_path.clone();
-    let progress_observer: transfer_orchestrator::ProgressObserver = Arc::new(move |snapshot| {
-        let processed = initial_skipped + snapshot.completed + snapshot.failed + snapshot.skipped;
-        let percentage = if total_files_for_progress > 0 {
-            ((processed as f64 / total_files_for_progress as f64) * 100.0) as u8
-        } else {
-            100
-        };
-
-        crate::transfer_event_sink::emit_gui_transfer_event(
-            &progress_app,
-            TransferEvent {
-                event_type: "progress".to_string(),
-                transfer_id: progress_transfer_id.clone(),
-                filename: progress_folder_name.clone(),
-                direction: "upload".to_string(),
-                message: Some(format!(
-                    "Uploaded {} / {} files ({} skipped, {} errors)",
-                    snapshot.completed, total_files_for_progress, initial_skipped, snapshot.failed
-                )),
-                progress: Some(TransferProgress {
-                    transfer_id: progress_transfer_id.clone(),
-                    filename: progress_folder_name.clone(),
-                    transferred: processed as u64,
-                    total: total_files_for_progress as u64,
-                    percentage,
-                    speed_bps: 0,
-                    eta_seconds: 0,
-                    direction: "upload".to_string(),
-                    total_files: Some(total_files_for_progress as u64),
-                    path: Some(progress_remote_path.clone()),
-                }),
-                path: Some(progress_remote_path.clone()),
-                delta_stats: None,
-                fallback_reason: None,
-            },
-        );
-    });
-
-    let executor = Arc::new(ftp_transfer_executor::FtpUploadExecutor::new(
-        app.clone(),
-        pool.clone(),
-        runtime_settings,
-        cancel_token,
-    ));
-
-    // PD-CLI-CONV-B: the orchestrator is now sink-agnostic. The FTP
-    // executors keep their own `AppHandle` for `transfer_event`; only the
-    // three batch-lifecycle events move behind the sink. `AppHandleSink`
-    // is a 1:1 adapter, so the emitted payloads are byte-identical.
-    let batch_sink: std::sync::Arc<dyn crate::transfer_event_sink::TransferEventSink> =
-        std::sync::Arc::new(crate::transfer_event_sink::AppHandleSink::new(app.clone()));
-    let batch_result = transfer_orchestrator::execute_batch(
-        batch_sink,
-        batch,
-        executor,
-        state.cancel_flag.clone(),
-        Some(progress_observer),
-    )
-    .await;
-
-    if let Err(e) = pool.close().await {
-        warn!(
-            "Failed to close FTP session pool cleanly after upload: {}",
-            e
-        );
-    }
-
-    let files_uploaded = batch_result.completed;
-    let files_errored = batch_result.failed + prep_result.scan_errors;
-    let result_message = if batch_result.cancelled {
-        format!(
-            "Upload cancelled after {} files",
-            files_uploaded + prep_result.files_skipped + files_errored
-        )
-    } else {
-        format!(
-            "Uploaded {} files, {} skipped, {} errors",
-            files_uploaded, prep_result.files_skipped, files_errored
-        )
-    };
-
-    crate::transfer_event_sink::emit_gui_transfer_event(
-        &app,
-        TransferEvent {
-            event_type: if batch_result.cancelled {
-                "cancelled".to_string()
-            } else {
-                "complete".to_string()
-            },
-            transfer_id: transfer_id.clone(),
-            filename: folder_name.clone(),
-            direction: "upload".to_string(),
-            message: Some(result_message.clone()),
-            progress: None,
-            path: None,
-            delta_stats: None,
-            fallback_reason: None,
-        },
-    );
-
-    Ok(transfer_domain::FolderTransferOutcome {
-        completed: files_uploaded,
-        skipped: prep_result.files_skipped,
-        failed: files_errored,
-        cancelled: batch_result.cancelled,
-        message: result_message,
+        Ok(transfer_domain::FolderTransferOutcome {
+            completed: files_uploaded,
+            skipped: prep_result.files_skipped,
+            failed: files_errored,
+            cancelled: batch_result.cancelled,
+            message: result_message,
+        })
     })
+    .await
 }
 
 /// The GUI's setting for comparing finished downloads with the server's hash.
@@ -17493,34 +17514,60 @@ fn set_close_to_tray(enabled: bool) {
 /// Wait for the draining worker after a refused quit and run `restart` once it
 /// exits, unless a newer stop/pause (epoch move) or manual start intervened.
 /// Has no polling deadline (7AUFnE).
-async fn recover_background_sync_after_refused_quit<F, Fut>(stop_epoch: u64, restart: F) -> bool
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
-{
-    if !wait_for_draining_worker(stop_epoch).await {
-        return false;
-    }
-    if BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) != stop_epoch
-        || BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
-    {
-        return false;
-    }
-    match restart().await {
-        Ok(()) => true,
-        Err(e) => {
-            warn!("failed to restart background sync after refused quit: {e}");
-            false
+const APPLICATION_QUITTING_ERR: &str = "Application is quitting";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyncRestartError {
+    Quitting,
+    Other(String),
+}
+
+impl SyncRestartError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Quitting => APPLICATION_QUITTING_ERR.to_string(),
+            Self::Other(msg) => msg,
         }
     }
 }
 
+impl From<String> for SyncRestartError {
+    fn from(msg: String) -> Self {
+        if msg == APPLICATION_QUITTING_ERR {
+            Self::Quitting
+        } else {
+            Self::Other(msg)
+        }
+    }
+}
+
+async fn recover_background_sync_after_refused_quit<F, Fut, E>(
+    stop_epoch: u64,
+    mut restart: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    if !wait_for_draining_worker(stop_epoch).await {
+        return false;
+    }
+    restart_after_refused_exit_on(&EXITING, &EXIT_ACTIVE, true, stop_epoch, move |_ep| {
+        restart()
+    })
+    .await
+}
+
 fn restart_background_sync_after_refused_quit(app: tauri::AppHandle, stop_epoch: u64) {
     tokio::spawn(async move {
-        let _ = recover_background_sync_after_refused_quit(stop_epoch, || async move {
-            do_start_background_sync_for_epoch(app, Some(stop_epoch))
-                .await
-                .map(|_| ())
+        let _ = recover_background_sync_after_refused_quit(stop_epoch, move || {
+            let app_c = app.clone();
+            async move {
+                do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                    .await
+                    .map(|_| ())
+            }
         })
         .await;
     });
@@ -17675,32 +17722,35 @@ async fn prepare_quit_state_for_page(
     Ok(())
 }
 
-async fn restart_if_epoch_unchanged<F, Fut>(
+async fn restart_if_epoch_unchanged<F, Fut, E>(
     stopped_worker: bool,
     stop_epoch: u64,
     restart: F,
 ) -> bool
 where
-    F: FnOnce(u64) -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
 {
     restart_after_refused_exit_on(&EXITING, &EXIT_ACTIVE, stopped_worker, stop_epoch, restart).await
 }
 
 /// Restart a quit-stopped background sync worker only when no newer Stop/Pause
 /// superseded `stop_epoch` AND no Quit retry currently owns `exiting`. If a
-/// retry claims `exiting` before recovery starts, wait for that retry's
-/// outcome on `active` before deciding whether to restore sync (7AaEWb).
-async fn restart_after_refused_exit_on<F, Fut>(
+/// retry claims `exiting` before OR during admission, wait for that retry's
+/// outcome on `active` before deciding whether to restore sync (7AaEWb,
+/// Greptile 7AavKD, CodeRabbit 7Aa1Qb).
+async fn restart_after_refused_exit_on<F, Fut, E>(
     exiting: &std::sync::atomic::AtomicBool,
     active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
     stopped_worker: bool,
     stop_epoch: u64,
-    restart: F,
+    mut restart: F,
 ) -> bool
 where
-    F: FnOnce(u64) -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
 {
     if !stopped_worker {
         return false;
@@ -17733,9 +17783,16 @@ where
                 Some(Err(_)) | None => continue,
             }
         }
-        match restart(stop_epoch).await {
+        match restart(stop_epoch).await.map_err(Into::into) {
             Ok(()) => return true,
-            Err(e) => {
+            Err(SyncRestartError::Quitting) => {
+                // Another Quit retry claimed `exiting` between our check above
+                // and admission: loop back to await that retry's outcome on
+                // `active` instead of dropping recovery (7AavKD / 7Aa1Qb).
+                tokio::task::yield_now().await;
+                continue;
+            }
+            Err(SyncRestartError::Other(e)) => {
                 warn!("failed to restart background sync after quit abort: {e}");
                 return false;
             }
@@ -17743,10 +17800,11 @@ where
     }
 }
 
-async fn cancel_prepared_quit_state<F, Fut>(restart: F) -> bool
+async fn cancel_prepared_quit_state<F, Fut, E>(restart: F) -> bool
 where
-    F: FnOnce(u64) -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
 {
     let prepared = {
         let mut slot = PREPARED_QUIT.lock().await;
@@ -17765,10 +17823,11 @@ where
 /// Release any `PREPARED_QUIT` bound to an older page generation after the
 /// `"main"` webview page reloaded or was replaced, and restore background sync
 /// if that preparation stopped it and no Stop/Pause superseded it (7AWzXp).
-async fn cancel_prepared_quit_for_page_loss<F, Fut>(current_gen: u64, restart: F) -> bool
+async fn cancel_prepared_quit_for_page_loss<F, Fut, E>(current_gen: u64, restart: F) -> bool
 where
-    F: FnOnce(u64) -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
 {
     let prepared = {
         let mut slot = PREPARED_QUIT.lock().await;
@@ -17816,7 +17875,7 @@ async fn prepare_quit_app(app: tauri::AppHandle) -> Result<(), String> {
                         let _ = restart_if_epoch_unchanged(true, stop_epoch, move |epoch| {
                             let app_c = app.clone();
                             async move {
-                                do_start_background_sync_for_epoch(app_c, Some(epoch))
+                                do_start_background_sync_for_epoch_typed(app_c, Some(epoch))
                                     .await
                                     .map(|_| ())
                             }
@@ -17841,7 +17900,7 @@ async fn cancel_prepared_quit(app: tauri::AppHandle) -> Result<(), String> {
     let _ = cancel_prepared_quit_state(move |stop_epoch| {
         let app_c = app.clone();
         async move {
-            do_start_background_sync_for_epoch(app_c, Some(stop_epoch))
+            do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
                 .await
                 .map(|_| ())
         }
@@ -17855,7 +17914,7 @@ async fn cancel_prepared_quit(app: tauri::AppHandle) -> Result<(), String> {
 /// fails, releases `CloudSyncGuard`, clears `EXITING`, and restores background
 /// sync unless a newer Stop/Pause took precedence (7AWzXu, outside-diff
 /// mount_manager.rs:958).
-async fn commit_prepared_quit_on<T, TFut, D, R, RFut>(
+async fn commit_prepared_quit_on<T, TFut, D, R, RFut, E>(
     exiting: &std::sync::atomic::AtomicBool,
     active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
     state: PreparedQuitState,
@@ -17867,8 +17926,9 @@ where
     T: FnOnce() -> TFut,
     TFut: std::future::Future<Output = Result<bool, String>>,
     D: FnOnce(PreparedQuitState) -> Result<(), String>,
-    R: FnOnce(u64) -> RFut,
-    RFut: std::future::Future<Output = Result<(), String>>,
+    R: FnMut(u64) -> RFut,
+    RFut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
 {
     let stopped_worker = state.stopped_worker;
     let stop_epoch = state.stop_epoch;
@@ -17899,7 +17959,7 @@ where
     Ok(())
 }
 
-async fn commit_prepared_quit<T, TFut, D, R, RFut>(
+async fn commit_prepared_quit<T, TFut, D, R, RFut, E>(
     state: PreparedQuitState,
     teardown: T,
     dispatch: D,
@@ -17909,8 +17969,9 @@ where
     T: FnOnce() -> TFut,
     TFut: std::future::Future<Output = Result<bool, String>>,
     D: FnOnce(PreparedQuitState) -> Result<(), String>,
-    R: FnOnce(u64) -> RFut,
-    RFut: std::future::Future<Output = Result<(), String>>,
+    R: FnMut(u64) -> RFut,
+    RFut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
 {
     commit_prepared_quit_on(&EXITING, &EXIT_ACTIVE, state, teardown, dispatch, restart).await
 }
@@ -17957,7 +18018,7 @@ async fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
         move |stop_epoch| {
             let app_c = app_for_restart.clone();
             async move {
-                do_start_background_sync_for_epoch(app_c, Some(stop_epoch))
+                do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
                     .await
                     .map(|_| ())
             }
@@ -20300,10 +20361,12 @@ fn load_sync_index_cmd_blocking(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn save_sync_index_cmd(
     provider_state: State<'_, provider_commands::ProviderState>,
     index: SyncIndex,
     intent_tokens: Option<Vec<String>>,
+    retire_fence_tokens: Option<Vec<String>>,
     expected_gui_target: Option<u64>,
     owner_binding: Option<String>,
     is_provider: Option<bool>,
@@ -20332,7 +20395,12 @@ async fn save_sync_index_cmd(
         let _native_work = native_work;
         validate_path(&index.local_path)?;
         validate_sync_remote_root(&index.remote_path)?;
-        sync::save_sync_index_from_page(&index, &intent_tokens.unwrap_or_default(), &target)
+        sync::save_sync_index_from_page(
+            &index,
+            &intent_tokens.unwrap_or_default(),
+            &retire_fence_tokens.unwrap_or_default(),
+            &target,
+        )
     })
     .await
     .unwrap_or_else(|err| Err(format!("save_sync_index_cmd task failed: {err}")))
@@ -24310,6 +24378,8 @@ async fn background_sync_worker(app: AppHandle) {
     let (watcher_tx, mut watcher_rx) =
         tokio::sync::mpsc::channel::<file_watcher::WatcherEvent>(WATCHER_CHANNEL_CAPACITY);
     let mut watchers: Vec<file_watcher::FileWatcher> = Vec::new();
+    let mut watched_folders: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
     {
         let config = cloud_config::load_cloud_config();
         if config.sync_on_change {
@@ -24326,6 +24396,7 @@ async fn background_sync_worker(app: AppHandle) {
                                 "path": local_path.to_string_lossy(),
                             }),
                         );
+                        watched_folders.insert(local_path);
                         watchers.push(fw);
                     }
                     Err(e) => {
@@ -24838,17 +24909,14 @@ async fn background_sync_worker(app: AppHandle) {
         lost_while_waiting |= flag.swap(false, Ordering::SeqCst);
     }
     // Preserve any unsynced watcher changes across a Quit-triggered stop AND
-    // always request a reconciliation scan for enabled pairs so edits made
-    // while watchers were stopped (even with 0 lost/overflowed events and
-    // sync_on_startup off) are reconciled on restart (7AWzXr, 7AaEWc).
-    let overflowed = cloud_scan_schedule::preserve_backlog(backlog);
-    record_watcher_stop_full_scans_with_reason(
-        true,
-        if lost_while_waiting || overflowed {
-            "background worker stopped with lost or overflowed watcher events"
-        } else {
-            "background worker stopped watchers; reconcile gap edits on restart"
-        },
+    // request a reconciliation scan ONLY for pairs covered by a watcher that
+    // actually ran (or all enabled pairs when events were lost/overflowed) so
+    // edits during a watcher-stop gap are reconciled without surprising
+    // unwatched or sync_on_change=false pairs (7AWzXr, 7AaEWc, 7Aa1Qg).
+    finish_watcher_shutdown(
+        backlog,
+        lost_while_waiting,
+        &watched_folders,
         enabled_cloud_configs,
     );
     info!("Filesystem watcher stopped");
@@ -24862,34 +24930,58 @@ async fn background_sync_worker(app: AppHandle) {
     info!("Background sync worker exited");
 }
 
-/// Record pending full-scan requests on watcher stop when events were lost or
-/// overflowed. Resolves enabled configs BEFORE acquiring the scan ledger mutex
-/// because `enabled_cloud_configs()` itself locks `cloud_scan_schedule::ledger()`
-/// when the vault is unlocked (7AYfRO).
-#[cfg(test)]
-fn record_watcher_stop_full_scans<F>(should_scan: bool, load_configs: F)
-where
+/// Preserve pending watcher backlog and schedule post-stop reconciliation full
+/// scans: for every enabled pair when events were lost or overflowed, otherwise
+/// ONLY for enabled pairs covered by a folder in `watched_folders` (7Aa1Qg).
+/// Resolves enabled configs BEFORE acquiring the scan ledger mutex because
+/// `enabled_cloud_configs()` itself locks `cloud_scan_schedule::ledger()` when
+/// the vault is unlocked (7AYfRO).
+fn finish_watcher_shutdown<F>(
+    backlog: cloud_scan_schedule::ChangeBacklog,
+    lost_while_waiting: bool,
+    watched_folders: &std::collections::HashSet<std::path::PathBuf>,
+    load_configs: F,
+) where
     F: FnOnce() -> Vec<cloud_config::CloudConfig>,
 {
-    record_watcher_stop_full_scans_with_reason(
-        should_scan,
-        "background worker stopped with lost or overflowed watcher events",
-        load_configs,
-    );
+    let overflowed = cloud_scan_schedule::preserve_backlog(backlog);
+    let lost_or_overflowed = lost_while_waiting || overflowed;
+    if !lost_or_overflowed && watched_folders.is_empty() {
+        return;
+    }
+    let reason = if lost_or_overflowed {
+        "background worker stopped with lost or overflowed watcher events"
+    } else {
+        "background worker stopped watchers; reconcile gap edits on restart"
+    };
+    let configs = load_configs();
+    let mut ledger = cloud_scan_schedule::ledger();
+    for cfg in &configs {
+        let was_watched = watched_folders
+            .iter()
+            .any(|root| cfg.local_folder.starts_with(root));
+        if lost_or_overflowed || was_watched {
+            ledger.request_full_scan(&cloud_scan_schedule::pair_key(cfg), reason);
+        }
+    }
 }
 
-fn record_watcher_stop_full_scans_with_reason<F>(should_scan: bool, reason: &str, load_configs: F)
+/// Record pending full-scan requests on watcher stop when events were lost or
+/// overflowed.
+#[cfg(test)]
+fn record_watcher_stop_full_scans<F>(should_scan: bool, load_configs: F)
 where
     F: FnOnce() -> Vec<cloud_config::CloudConfig>,
 {
     if !should_scan {
         return;
     }
-    let configs = load_configs();
-    let mut ledger = cloud_scan_schedule::ledger();
-    for cfg in &configs {
-        ledger.request_full_scan(&cloud_scan_schedule::pair_key(cfg), reason);
-    }
+    finish_watcher_shutdown(
+        cloud_scan_schedule::ChangeBacklog::default(),
+        true,
+        &std::collections::HashSet::new(),
+        load_configs,
+    );
 }
 
 // (dead single-config background wrappers removed; trigger and worker now use
@@ -24902,41 +24994,31 @@ where
 /// concurrent start or superseded recovery never touches either (7AOzF5,
 /// 7AUFnH, 7AWzX_). Returns the admitted stop epoch so callers can skip stale
 /// `active` status emits if a Pause/Stop superseded this start (7AWzX4).
-async fn admit_background_sync_worker_for_epoch<F>(
-    expected_epoch: Option<u64>,
-    spawn: F,
-) -> Result<u64, String>
-where
-    F: FnOnce() -> tokio::task::JoinHandle<()>,
-{
-    admit_background_sync_worker_for_epoch_with_exiting(&EXITING, expected_epoch, spawn).await
-}
-
-async fn admit_background_sync_worker_for_epoch_with_exiting<F>(
+async fn admit_background_sync_worker_for_epoch_with_exiting_typed<F>(
     exiting: &std::sync::atomic::AtomicBool,
     expected_epoch: Option<u64>,
     spawn: F,
-) -> Result<u64, String>
+) -> Result<u64, SyncRestartError>
 where
     F: FnOnce() -> tokio::task::JoinHandle<()>,
 {
     let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
     if exiting.load(Ordering::SeqCst) {
-        return Err("Application is quitting".to_string());
+        return Err(SyncRestartError::Quitting);
     }
     if let Some(epoch) = expected_epoch {
         if BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) != epoch
             || BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
         {
-            return Err(
+            return Err(SyncRestartError::Other(
                 "Background sync recovery cancelled by a newer stop, pause, or start".to_string(),
-            );
+            ));
         }
     }
     if guard.is_busy() {
-        return Err(
+        return Err(SyncRestartError::Other(
             "Previous background sync worker is still finishing an active transfer".to_string(),
-        );
+        ));
     }
     guard.handle = None;
     guard.drain_origin = None;
@@ -24945,6 +25027,19 @@ where
     BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
     guard.handle = Some(spawn());
     Ok(admitted_epoch)
+}
+
+#[cfg(test)]
+async fn admit_background_sync_worker_for_epoch<F>(
+    expected_epoch: Option<u64>,
+    spawn: F,
+) -> Result<u64, String>
+where
+    F: FnOnce() -> tokio::task::JoinHandle<()>,
+{
+    admit_background_sync_worker_for_epoch_with_exiting_typed(&EXITING, expected_epoch, spawn)
+        .await
+        .map_err(SyncRestartError::into_string)
 }
 
 /// Check that no stop/pause superseded `admitted_epoch` before emitting an
@@ -24963,13 +25058,15 @@ where
 }
 
 async fn do_start_background_sync(app: AppHandle) -> Result<String, String> {
-    do_start_background_sync_for_epoch(app, None).await
+    do_start_background_sync_for_epoch_typed(app, None)
+        .await
+        .map_err(SyncRestartError::into_string)
 }
 
-async fn do_start_background_sync_for_epoch(
+async fn do_start_background_sync_for_epoch_typed(
     app: AppHandle,
     expected_epoch: Option<u64>,
-) -> Result<String, String> {
+) -> Result<String, SyncRestartError> {
     if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
         return Ok("Background sync already running".to_string());
     }
@@ -24980,11 +25077,15 @@ async fn do_start_background_sync_for_epoch(
     }
     // Never abort or replace an unfinished worker retained after a timed-out
     // stop: aborting it mid-await could cut off an in-flight upload.
-    ensure_no_unfinished_background_sync_worker().await?;
+    ensure_no_unfinished_background_sync_worker()
+        .await
+        .map_err(SyncRestartError::Other)?;
 
     let config = cloud_config::load_cloud_config();
     if !config.enabled {
-        return Err("AeroCloud not configured".to_string());
+        return Err(SyncRestartError::Other(
+            "AeroCloud not configured".to_string(),
+        ));
     }
     if config.paused {
         return Ok("Background sync paused".to_string());
@@ -24997,11 +25098,15 @@ async fn do_start_background_sync_for_epoch(
     // stop_background_sync can await a clean exit. The admission decision,
     // epoch check (for refused-quit recovery), cancel-token reset, and flag
     // write happen inside the same locked section.
-    let admitted_epoch = admit_background_sync_worker_for_epoch(expected_epoch, move || {
-        tokio::spawn(async move {
-            background_sync_worker(app_clone).await;
-        })
-    })
+    let admitted_epoch = admit_background_sync_worker_for_epoch_with_exiting_typed(
+        &EXITING,
+        expected_epoch,
+        move || {
+            tokio::spawn(async move {
+                background_sync_worker(app_clone).await;
+            })
+        },
+    )
     .await?;
 
     // Badge server for file manager integration (Nautilus/Nemo) and the sync
@@ -25551,15 +25656,19 @@ mod background_sync_quit_guard_tests {
         let restarts_clone = restarts.clone();
         let recovery = tokio::spawn(recover_background_sync_after_refused_quit(
             stop_epoch,
-            move || async move {
-                restarts_clone.fetch_add(1, Ordering::SeqCst);
-                admit_background_sync_worker_for_epoch(Some(stop_epoch), move || {
-                    tokio::spawn(async move {
-                        replacement_release_worker.notified().await;
+            move || {
+                let r = restarts_clone.clone();
+                let rel = replacement_release_worker.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch(Some(stop_epoch), move || {
+                        tokio::spawn(async move {
+                            rel.notified().await;
+                        })
                     })
-                })
-                .await
-                .map(|_| ())
+                    .await
+                    .map(|_| ())
+                }
             },
         ));
 
@@ -25641,13 +25750,16 @@ mod background_sync_quit_guard_tests {
         let restarts_clone = restarts.clone();
         let mut recovery = tokio::spawn(recover_background_sync_after_refused_quit(
             stop_epoch,
-            move || async move {
-                restarts_clone.fetch_add(1, Ordering::SeqCst);
-                admit_background_sync_worker_for_epoch(Some(stop_epoch), || {
-                    tokio::spawn(async move {})
-                })
-                .await
-                .map(|_| ())
+            move || {
+                let r = restarts_clone.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch(Some(stop_epoch), || {
+                        tokio::spawn(async move {})
+                    })
+                    .await
+                    .map(|_| ())
+                }
             },
         ));
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
@@ -25722,11 +25834,14 @@ mod background_sync_quit_guard_tests {
 
         let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts_clone = restarts.clone();
-        let did_restart = cancel_prepared_quit_state(move |epoch| async move {
-            restarts_clone.fetch_add(1, Ordering::SeqCst);
-            admit_background_sync_worker_for_epoch(Some(epoch), || tokio::spawn(async move {}))
-                .await
-                .map(|_| ())
+        let did_restart = cancel_prepared_quit_state(move |epoch| {
+            let r = restarts_clone.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                admit_background_sync_worker_for_epoch(Some(epoch), || tokio::spawn(async move {}))
+                    .await
+                    .map(|_| ())
+            }
         })
         .await;
         assert!(
@@ -25758,9 +25873,12 @@ mod background_sync_quit_guard_tests {
         let _ = stop_background_sync_worker_state(std::time::Duration::from_millis(30)).await;
         let restarts2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts2_clone = restarts2.clone();
-        let did_restart2 = cancel_prepared_quit_state(move |_epoch| async move {
-            restarts2_clone.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+        let did_restart2 = cancel_prepared_quit_state(move |_epoch| {
+            let r = restarts2_clone.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
         })
         .await;
         assert!(
@@ -25931,9 +26049,12 @@ mod background_sync_quit_guard_tests {
             .expect("Quit should finish waiting on UserStop drain");
         let restarts1 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts1_c = restarts1.clone();
-        let did_restart1 = cancel_prepared_quit_state(move |_epoch| async move {
-            restarts1_c.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+        let did_restart1 = cancel_prepared_quit_state(move |_epoch| {
+            let r = restarts1_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
         })
         .await;
         assert!(
@@ -25972,9 +26093,12 @@ mod background_sync_quit_guard_tests {
             .expect("second Quit finishes waiting on Quit drain");
         let restarts2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts2_c = restarts2.clone();
-        let did_restart2 = cancel_prepared_quit_state(move |_epoch| async move {
-            restarts2_c.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+        let did_restart2 = cancel_prepared_quit_state(move |_epoch| {
+            let r = restarts2_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
         })
         .await;
         assert!(
@@ -26135,11 +26259,16 @@ mod background_sync_quit_guard_tests {
                 .await
             },
             |_state| Err("main thread event loop closed".to_string()),
-            move |epoch| async move {
-                restarts_c.fetch_add(1, Ordering::SeqCst);
-                admit_background_sync_worker_for_epoch(Some(epoch), || tokio::spawn(async move {}))
+            move |epoch| {
+                let r = restarts_c.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch(Some(epoch), || {
+                        tokio::spawn(async move {})
+                    })
                     .await
                     .map(|_| ())
+                }
             },
         )
         .await
@@ -26192,9 +26321,12 @@ mod background_sync_quit_guard_tests {
         let new_gen = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts_c = restarts.clone();
-        let recovered = cancel_prepared_quit_for_page_loss(new_gen, move |_epoch| async move {
-            restarts_c.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+        let recovered = cancel_prepared_quit_for_page_loss(new_gen, move |_epoch| {
+            let r = restarts_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
         })
         .await;
         assert!(
@@ -26286,11 +26418,14 @@ mod background_sync_quit_guard_tests {
         // inherit page G's stop ownership and restart AeroCloud.
         let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts_c = restarts.clone();
-        let did_restart = cancel_prepared_quit_state(move |epoch| async move {
-            restarts_c.fetch_add(1, Ordering::SeqCst);
-            admit_background_sync_worker_for_epoch(Some(epoch), || tokio::spawn(async move {}))
-                .await
-                .map(|_| ())
+        let did_restart = cancel_prepared_quit_state(move |epoch| {
+            let r = restarts_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                admit_background_sync_worker_for_epoch(Some(epoch), || tokio::spawn(async move {}))
+                    .await
+                    .map(|_| ())
+            }
         })
         .await;
         assert!(
@@ -26344,37 +26479,41 @@ mod background_sync_quit_guard_tests {
             std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
         let synced_for_w2 = synced_paths.clone();
         let root_path = root.path().to_path_buf();
-        let did_restart = cancel_prepared_quit_state(move |epoch| async move {
-            admit_background_sync_worker_for_epoch(Some(epoch), move || {
-                tokio::spawn(async move {
-                    // Restarted worker takes preserved backlog with sync_on_startup=false
-                    // and no second filesystem event.
-                    let backlog = cloud_scan_schedule::take_preserved_backlog();
-                    let cfg = cloud_config::CloudConfig {
-                        enabled: true,
-                        local_folder: root_path.clone(),
-                        remote_folder: "/remote".to_string(),
-                        sync_on_startup: false,
-                        ..Default::default()
-                    };
-                    let key = cloud_scan_schedule::pair_key(&cfg);
-                    let now = std::time::Instant::now();
-                    let job = cloud_scan_schedule::choose_pair_job(
-                        &cloud_scan_schedule::ScanLedger::default(),
-                        &key,
-                        now,
-                        std::time::Duration::from_secs(3600),
-                        false, // sync_on_startup == false
-                        false, // schedule paused / not due
-                        true,  // cooldown elapsed
-                    );
-                    assert_eq!(job, cloud_scan_schedule::PairJob::Changes);
-                    let changes = backlog.changes_for(&key, &root_path, now);
-                    synced_for_w2.lock().unwrap().extend(changes.paths);
+        let did_restart = cancel_prepared_quit_state(move |epoch| {
+            let rp = root_path.clone();
+            let sw = synced_for_w2.clone();
+            async move {
+                admit_background_sync_worker_for_epoch(Some(epoch), move || {
+                    tokio::spawn(async move {
+                        // Restarted worker takes preserved backlog with sync_on_startup=false
+                        // and no second filesystem event.
+                        let backlog = cloud_scan_schedule::take_preserved_backlog();
+                        let cfg = cloud_config::CloudConfig {
+                            enabled: true,
+                            local_folder: rp.clone(),
+                            remote_folder: "/remote".to_string(),
+                            sync_on_startup: false,
+                            ..Default::default()
+                        };
+                        let key = cloud_scan_schedule::pair_key(&cfg);
+                        let now = std::time::Instant::now();
+                        let job = cloud_scan_schedule::choose_pair_job(
+                            &cloud_scan_schedule::ScanLedger::default(),
+                            &key,
+                            now,
+                            std::time::Duration::from_secs(3600),
+                            false, // sync_on_startup == false
+                            false, // schedule paused / not due
+                            true,  // cooldown elapsed
+                        );
+                        assert_eq!(job, cloud_scan_schedule::PairJob::Changes);
+                        let changes = backlog.changes_for(&key, &rp, now);
+                        sw.lock().unwrap().extend(changes.paths);
+                    })
                 })
-            })
-            .await
-            .map(|_| ())
+                .await
+                .map(|_| ())
+            }
         })
         .await;
         assert!(did_restart);
@@ -26798,13 +26937,16 @@ mod background_sync_quit_guard_tests {
                     dispatches_c.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 },
-                move |epoch| async move {
-                    restarts_c.fetch_add(1, Ordering::SeqCst);
-                    admit_background_sync_worker_for_epoch(Some(epoch), || {
-                        tokio::spawn(async move {})
-                    })
-                    .await
-                    .map(|_| ())
+                move |epoch| {
+                    let r = restarts_c.clone();
+                    async move {
+                        r.fetch_add(1, Ordering::SeqCst);
+                        admit_background_sync_worker_for_epoch(Some(epoch), || {
+                            tokio::spawn(async move {})
+                        })
+                        .await
+                        .map(|_| ())
+                    }
                 },
             )
             .await
@@ -26902,9 +27044,12 @@ mod background_sync_quit_guard_tests {
                     disp4.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 },
-                move |_epoch| async move {
-                    rest4.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
+                move |_epoch| {
+                    let r = rest4.clone();
+                    async move {
+                        r.fetch_add(1, Ordering::SeqCst);
+                        Ok::<(), String>(())
+                    }
                 },
             )
             .await
@@ -26985,11 +27130,14 @@ mod background_sync_quit_guard_tests {
             drop(prepared);
             restart_after_refused_exit_on(&e_rec, &a_rec, true, stop_epoch, move |ep| {
                 let r = Arc::clone(&restarts_c);
+                let e_adm_c = Arc::clone(&e_adm);
                 async move {
                     r.fetch_add(1, Ordering::SeqCst);
-                    admit_background_sync_worker_for_epoch_with_exiting(&e_adm, Some(ep), || {
-                        tokio::spawn(async move {})
-                    })
+                    admit_background_sync_worker_for_epoch_with_exiting_typed(
+                        &e_adm_c,
+                        Some(ep),
+                        || tokio::spawn(async move {}),
+                    )
                     .await
                     .map(|_| ())
                 }
@@ -27045,11 +27193,14 @@ mod background_sync_quit_guard_tests {
         let rec2 = tokio::spawn(async move {
             restart_after_refused_exit_on(&e_rec2, &a_rec2, true, stop_epoch, move |ep| {
                 let r = Arc::clone(&restarts2_c);
+                let e_adm2_c = Arc::clone(&e_adm2);
                 async move {
                     r.fetch_add(1, Ordering::SeqCst);
-                    admit_background_sync_worker_for_epoch_with_exiting(&e_adm2, Some(ep), || {
-                        tokio::spawn(async move {})
-                    })
+                    admit_background_sync_worker_for_epoch_with_exiting_typed(
+                        &e_adm2_c,
+                        Some(ep),
+                        || tokio::spawn(async move {}),
+                    )
                     .await
                     .map(|_| ())
                 }
@@ -27065,6 +27216,102 @@ mod background_sync_quit_guard_tests {
             "once Quit retry fails, deferred recovery must restore sync"
         );
         assert_eq!(restarts2.load(Ordering::SeqCst), 1);
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+
+        // Case 3 (Greptile 7AavKD / CodeRabbit 7Aa1Qb): Quit retry #3 claims
+        // EXITING AFTER recovery passed its pre-check and right BEFORE
+        // admission runs -> first admission returns SyncRestartError::Quitting,
+        // recovery MUST stay alive, await retry #3's failure, and retry
+        // admission once EXITING clears.
+        let stop_token3 = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker3 = tokio::spawn(async move {
+            stop_token3.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker3);
+        let prepared3 = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare 3 stops idle worker");
+        let stop_epoch3 = prepared3.stop_epoch;
+        drop(prepared3);
+
+        let exiting3 = Arc::new(AtomicBool::new(false));
+        let active3 = Arc::new(std::sync::Mutex::new(None));
+        let retry3_entered = Arc::new(tokio::sync::Notify::new());
+        let retry3_release = Arc::new(tokio::sync::Notify::new());
+        let first_attempt_entered = Arc::new(tokio::sync::Notify::new());
+        let first_attempt_proceed = Arc::new(tokio::sync::Notify::new());
+        let attempts3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let e_rec3 = Arc::clone(&exiting3);
+        let e_adm3 = Arc::clone(&exiting3);
+        let a_rec3 = Arc::clone(&active3);
+        let fa_ent = Arc::clone(&first_attempt_entered);
+        let fa_go = Arc::clone(&first_attempt_proceed);
+        let att3 = Arc::clone(&attempts3);
+        let rec3 = tokio::spawn(async move {
+            restart_after_refused_exit_on(&e_rec3, &a_rec3, true, stop_epoch3, move |ep| {
+                let att = Arc::clone(&att3);
+                let e_adm_c = Arc::clone(&e_adm3);
+                let ent = Arc::clone(&fa_ent);
+                let go = Arc::clone(&fa_go);
+                async move {
+                    let n = att.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Pause after pre-check so Quit #3 claims EXITING
+                        // before admission runs.
+                        ent.notify_one();
+                        go.notified().await;
+                    }
+                    admit_background_sync_worker_for_epoch_with_exiting_typed(
+                        &e_adm_c,
+                        Some(ep),
+                        || tokio::spawn(async move {}),
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            })
+            .await
+        });
+
+        first_attempt_entered.notified().await;
+        let e3 = Arc::clone(&exiting3);
+        let a3 = Arc::clone(&active3);
+        let r3_ent = Arc::clone(&retry3_entered);
+        let r3_rel = Arc::clone(&retry3_release);
+        let retry3 = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &e3,
+                &a3,
+                || true,
+                || async move {
+                    r3_ent.notify_one();
+                    r3_rel.notified().await;
+                    Err(vec!["retry3 mount failed".to_string()])
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_millis(50),
+            )
+            .await
+        });
+        retry3_entered.notified().await;
+        // Now let the first admission attempt run while EXITING is true.
+        first_attempt_proceed.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(attempts3.load(Ordering::SeqCst), 1);
+        assert!(
+            !rec3.is_finished(),
+            "recovery must loop and wait on active when admission loses to a racing Quit"
+        );
+        // Fail Quit #3 -> recovery must retry and restore background sync.
+        retry3_release.notify_one();
+        assert!(retry3.await.unwrap().is_err());
+        assert!(
+            rec3.await.unwrap(),
+            "recovery must restore background sync after racing Quit #3 fails"
+        );
+        assert_eq!(attempts3.load(Ordering::SeqCst), 2);
         let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
     }
 
@@ -27109,39 +27356,157 @@ mod background_sync_quit_guard_tests {
         );
     }
 
-    /// 7AaEWc: an edit made on disk while watchers were stopped during a failed
-    /// Quit must be reconciled on worker restart even without a second edit,
-    /// without lost/overflowed watcher events, and with sync_on_startup=false.
+    /// 7AaEWc, 7Aa1Qg, 7Aa1Qi: an edit made on disk while watchers were stopped
+    /// during a failed Quit must be reconciled on worker restart ONLY for pairs
+    /// covered by a running watcher (including nested subfolders under a
+    /// watched root), without scheduling unsolicited full scans for unwatched
+    /// pairs or when sync_on_change is disabled (unless events were lost or
+    /// overflowed).
     #[test]
     fn watcher_stop_requests_reconciliation_scan_for_edits_during_shutdown_gap() {
-        let dir = tempfile::tempdir().unwrap();
-        let edited = dir.path().join("gap-edit.txt");
+        let watched_dir = tempfile::tempdir().unwrap();
+        let nested_dir = watched_dir.path().join("nested-pair");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let unwatched_dir = tempfile::tempdir().unwrap();
+        let edited = watched_dir.path().join("gap-edit.txt");
         std::fs::write(&edited, b"v1").unwrap();
 
-        let cfg = cloud_config::CloudConfig {
+        let watched_cfg = cloud_config::CloudConfig {
             enabled: true,
-            local_folder: dir.path().to_path_buf(),
-            remote_folder: "/remote-gap".to_string(),
+            local_folder: watched_dir.path().to_path_buf(),
+            remote_folder: "/remote-gap-watched".to_string(),
             sync_on_startup: false,
             ..Default::default()
         };
-        let key = cloud_scan_schedule::pair_key(&cfg);
-        let cfg_c = cfg.clone();
+        let nested_cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: nested_dir.clone(),
+            remote_folder: "/remote-gap-nested".to_string(),
+            sync_on_startup: false,
+            ..Default::default()
+        };
+        let unwatched_cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: unwatched_dir.path().to_path_buf(),
+            remote_folder: "/remote-gap-unwatched".to_string(),
+            sync_on_startup: false,
+            ..Default::default()
+        };
+        let watched_key = cloud_scan_schedule::pair_key(&watched_cfg);
+        let nested_key = cloud_scan_schedule::pair_key(&nested_cfg);
+        let unwatched_key = cloud_scan_schedule::pair_key(&unwatched_cfg);
 
-        // Worker stops watchers cleanly (0 lost/overflowed events) as Quit prepares.
-        record_watcher_stop_full_scans(true, move || vec![cfg_c]);
+        // Case 1: Clean stop with active watcher on watched_dir (covers nested_dir)
+        // and NO active watcher on unwatched_dir.
+        let mut watched_folders = std::collections::HashSet::new();
+        watched_folders.insert(watched_dir.path().to_path_buf());
+        let cfgs = vec![
+            watched_cfg.clone(),
+            nested_cfg.clone(),
+            unwatched_cfg.clone(),
+        ];
+        finish_watcher_shutdown(
+            cloud_scan_schedule::ChangeBacklog::default(),
+            false,
+            &watched_folders,
+            move || cfgs,
+        );
 
         // Another app edits the file while watchers are stopped (no watcher event).
         std::fs::write(&edited, b"v2-during-gap").unwrap();
 
-        // Restarted worker checks schedule with sync_on_startup=false and empty backlog:
-        // pending full scan reconciles the gap edit while respecting scan interval.
-        let ledger = cloud_scan_schedule::ledger();
         let now = std::time::Instant::now();
+        {
+            let ledger = cloud_scan_schedule::ledger();
+            assert_eq!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &watched_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "watched pair must run a reconciliation scan after watcher stop"
+            );
+            assert_eq!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &nested_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "nested pair under a watched root must also reconcile gap edits"
+            );
+            assert_ne!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &unwatched_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "unwatched pair must NOT receive an unsolicited full scan on clean stop"
+            );
+        }
+
+        // Case 2: sync_on_change=false (empty watched_folders) with no lost/overflowed
+        // events schedules nothing at all.
+        let sync_off_dir = tempfile::tempdir().unwrap();
+        let sync_off_cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: sync_off_dir.path().to_path_buf(),
+            remote_folder: "/remote-gap-sync-off".to_string(),
+            sync_on_startup: false,
+            ..Default::default()
+        };
+        let sync_off_key = cloud_scan_schedule::pair_key(&sync_off_cfg);
+        let sync_off_c = sync_off_cfg.clone();
+        finish_watcher_shutdown(
+            cloud_scan_schedule::ChangeBacklog::default(),
+            false,
+            &std::collections::HashSet::new(),
+            move || vec![sync_off_c],
+        );
+        {
+            let ledger = cloud_scan_schedule::ledger();
+            assert_ne!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &sync_off_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "sync_on_change=false must not request a full scan when no watcher ran"
+            );
+        }
+
+        // Case 3: lost_while_waiting=true still schedules all enabled configs.
+        let lost_c = unwatched_cfg.clone();
+        finish_watcher_shutdown(
+            cloud_scan_schedule::ChangeBacklog::default(),
+            true,
+            &std::collections::HashSet::new(),
+            move || vec![lost_c],
+        );
+        let ledger = cloud_scan_schedule::ledger();
         assert_eq!(
             cloud_scan_schedule::choose_pair_job(
                 &ledger,
-                &key,
+                &unwatched_key,
                 now,
                 std::time::Duration::from_secs(3600),
                 false,
@@ -27149,31 +27514,41 @@ mod background_sync_quit_guard_tests {
                 true,
             ),
             cloud_scan_schedule::PairJob::FullScan,
-            "restarted worker must run a reconciliation scan for edits made while watcher was stopped"
+            "lost watcher events must still request a full scan for every enabled pair"
         );
     }
 
-    /// review 6213921265 outside-diff (lib.rs:7072): legacy `upload_folder`
-    /// acquires native-work admission via `sync_run_lease::admit(None)` so a
+    /// review 6213921265 outside-diff (lib.rs:7072) & 7Aa1Ql: legacy
+    /// `upload_folder` delegates through `run_upload_folder_with_guard`,
+    /// holding native-work admission across the whole async transfer body so a
     /// new batch is refused while mount teardown holds `EXITING`, and an
-    /// already-admitted batch blocks teardown until it settles.
+    /// already-admitted batch blocks teardown until its body finishes.
     #[tokio::test]
     async fn legacy_upload_folder_native_admission_blocks_teardown_and_refuses_during_exit() {
-        let src = include_str!("lib.rs");
-        let start = src
-            .find("async fn upload_folder(")
-            .expect("upload_folder exists");
-        let snippet = &src[start..start + 900];
-        assert!(
-            snippet.contains("sync_run_lease::admit(None)"),
-            "upload_folder must acquire native-work admission before starting the batch"
-        );
-
         let exiting = Arc::new(AtomicBool::new(false));
         let active = Arc::new(std::sync::Mutex::new(None));
         let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let admitted_batch =
-            crate::sync_run_lease::admit_with_counters(None, &exiting, &work).unwrap();
+        let body_entered = Arc::new(tokio::sync::Notify::new());
+        let body_release = Arc::new(tokio::sync::Notify::new());
+
+        let admit = crate::sync_run_lease::admit_with_counters(None, &exiting, &work);
+        let be = Arc::clone(&body_entered);
+        let br = Arc::clone(&body_release);
+        let upload_task = tokio::spawn(async move {
+            run_upload_folder_with_guard(admit, move || async move {
+                be.notify_one();
+                br.notified().await;
+                Ok::<&'static str, String>("uploaded")
+            })
+            .await
+        });
+        body_entered.notified().await;
+        assert_eq!(
+            work.load(Ordering::SeqCst),
+            1,
+            "run_upload_folder_with_guard must hold native-work guard while body is in flight"
+        );
+
         let mounts_started = Arc::new(AtomicBool::new(false));
         let mounts_entered = Arc::new(tokio::sync::Notify::new());
         let mounts_release = Arc::new(tokio::sync::Notify::new());
@@ -27204,9 +27579,23 @@ mod background_sync_quit_guard_tests {
             !mounts_started.load(Ordering::SeqCst),
             "admitted legacy upload_folder batch must prevent mount teardown until settled"
         );
-        // Once EXITING is set, a new legacy upload_folder admission is refused.
-        assert!(crate::sync_run_lease::admit_with_counters(None, &exiting, &work).is_err());
-        drop(admitted_batch);
+        // Once EXITING is set, a new run_upload_folder_with_guard invocation is
+        // refused before its body runs.
+        let body_ran = Arc::new(AtomicBool::new(false));
+        let br_flag = Arc::clone(&body_ran);
+        let refused = run_upload_folder_with_guard(
+            crate::sync_run_lease::admit_with_counters(None, &exiting, &work),
+            move || async move {
+                br_flag.store(true, Ordering::SeqCst);
+                Ok::<(), String>(())
+            },
+        )
+        .await;
+        assert!(refused.is_err());
+        assert!(!body_ran.load(Ordering::SeqCst));
+
+        body_release.notify_one();
+        assert_eq!(upload_task.await.unwrap().unwrap(), "uploaded");
         mounts_entered.notified().await;
         assert!(crate::sync_run_lease::admit_with_counters(None, &exiting, &work).is_err());
         mounts_release.notify_one();
@@ -27236,9 +27625,12 @@ mod background_sync_quit_guard_tests {
         // Late cleanup for gen1 arrives after gen2 prepared quit -> must NOT cancel gen2!
         let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts_c = Arc::clone(&restarts);
-        let cancelled = cancel_prepared_quit_for_page_loss(gen1, move |_| async move {
-            restarts_c.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+        let cancelled = cancel_prepared_quit_for_page_loss(gen1, move |_| {
+            let r = restarts_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
         })
         .await;
         assert!(
@@ -27257,7 +27649,7 @@ mod background_sync_quit_guard_tests {
 
         // Cleanup for gen3 (newer than gen2) DOES cancel gen2 cleanly.
         let gen3 = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = cancel_prepared_quit_for_page_loss(gen3, |_| async { Ok(()) }).await;
+        let _ = cancel_prepared_quit_for_page_loss(gen3, |_| async { Ok::<(), String>(()) }).await;
         assert!(PREPARED_QUIT.lock().await.is_none());
         assert!(CloudSyncGuard::acquire().is_some());
     }
@@ -33332,10 +33724,13 @@ pub fn run() {
                 let new_gen = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
                 let app_for_quit = webview.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = cancel_prepared_quit_for_page_loss(new_gen, |stop_epoch| async move {
-                        do_start_background_sync_for_epoch(app_for_quit, Some(stop_epoch))
-                            .await
-                            .map(|_| ())
+                    let _ = cancel_prepared_quit_for_page_loss(new_gen, move |stop_epoch| {
+                        let app_c = app_for_quit.clone();
+                        async move {
+                            do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                                .await
+                                .map(|_| ())
+                        }
                     })
                     .await;
                 });

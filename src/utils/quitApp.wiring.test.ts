@@ -1952,15 +1952,51 @@ describe('quit guard behavioral regressions', () => {
       expect(textarea.value).toBe('const fileBReloaded = 3;');
       expect(devToolsDirtyRef.current).toBe(false);
 
-      // review 6213921265 (App.tsx:24134): after quitApp() resolves cleanly,
-      // handleQuit must keep quitPendingRef and lockedState true until exit so
-      // edits attempted in the pre-exit gap are still rejected.
+      // 7Aa1RB: switching from a dirty file A to another file B whose initial
+      // content matches A's initial content must reset Monaco's buffer to B's
+      // content (not leave A's unsaved edits visible while marking clean).
       quitPendingRef.current = false;
       lockedState = false;
+      currentFile = {
+        name: 'same-a.ts',
+        path: '/local/same-a.ts',
+        content: 'const shared = 1;',
+        language: 'typescript',
+        mimeType: 'text/typescript',
+        size: 17,
+        isRemote: false,
+      };
       await act(async () => {
         root!.render(renderEditor());
         await Promise.resolve();
       });
+      expect(textarea.value).toBe('const shared = 1;');
+      await act(async () => {
+        setter?.call(textarea, 'const unsavedFromA = 99;');
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(textarea.value).toBe('const unsavedFromA = 99;');
+      expect(devToolsDirtyRef.current).toBe(true);
+
+      currentFile = {
+        name: 'same-b.ts',
+        path: '/local/same-b.ts',
+        content: 'const shared = 1;',
+        language: 'typescript',
+        mimeType: 'text/typescript',
+        size: 17,
+        isRemote: false,
+      };
+      await act(async () => {
+        root!.render(renderEditor());
+        await Promise.resolve();
+      });
+      expect(textarea.value).toBe('const shared = 1;');
+      expect(devToolsDirtyRef.current).toBe(false);
+
+      // review 6213921265 (App.tsx:24134): after quitApp() resolves cleanly,
+      // handleQuit must keep quitPendingRef and lockedState true until exit so
+      // edits attempted in the pre-exit gap are still rejected.
       const handleQuit = await compileHandleQuit({
         activeTransferRef: { current: null },
         batchOperationPendingRef: { current: null },
@@ -1988,7 +2024,7 @@ describe('quit guard behavioral regressions', () => {
         setter?.call(textarea, 'const gapEditLost = 5;');
         textarea.dispatchEvent(new Event('input', { bubbles: true }));
       });
-      expect(textarea.value).toBe('const fileBReloaded = 3;');
+      expect(textarea.value).toBe('const shared = 1;');
       expect(devToolsDirtyRef.current).toBe(false);
     } finally {
       (globalThis as unknown as { ResizeObserver?: unknown }).ResizeObserver = prevResizeObserver;

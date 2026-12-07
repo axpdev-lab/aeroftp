@@ -103,45 +103,94 @@ struct ActiveVaultMount {
 static VAULT_MOUNTS: LazyLock<AsyncMutex<HashMap<String, Arc<AsyncMutex<ActiveVaultMount>>>>> =
     LazyLock::new(|| AsyncMutex::new(HashMap::new()));
 
-/// Count of in-flight `vault_mount::start` calls that have passed initial entry
-/// and may still spawn or publish a child. `stop_all` waits for this count to
-/// drain to zero after `EXITING` is raised so Quit can never exit while an
-/// unpublished `mount-vault` child is still starting (7AaE9B).
+/// Keys currently inside `vault_mount::start`. Lock order everywhere:
+/// `VAULT_MOUNTS -> STARTING_KEYS`. Reserving a key before spawning prevents
+/// an overlapping start from displacing a working child (7Aa1Q5), and checking
+/// `VAULT_MOUNTS` together with `IN_FLIGHT_STARTS` under `VAULT_MOUNTS` makes
+/// `stop_all` race-free against late startup retention (7AavJ_, 7Aa1Q-).
+static STARTING_KEYS: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Count of in-flight `vault_mount::start` calls that have reserved a key and
+/// may still spawn or publish a child. Updated under `VAULT_MOUNTS` on reserve
+/// and drop so `stop_all` observes map state and count atomically (7AaE9B,
+/// 7AavJ_, 7Aa1Q-).
 static IN_FLIGHT_STARTS: LazyLock<tokio::sync::watch::Sender<usize>> =
     LazyLock::new(|| tokio::sync::watch::channel(0).0);
 
 #[cfg(any(target_os = "linux", test))]
-struct InFlightStartGuard;
+struct InFlightStartGuard {
+    key: String,
+    released: bool,
+}
 
 #[cfg(any(target_os = "linux", test))]
 impl InFlightStartGuard {
-    fn acquire() -> Self {
+    /// Reserve `key` under `VAULT_MOUNTS -> STARTING_KEYS` before spawning so
+    /// an overlapping start for the same vault key cannot race or displace a
+    /// working mount (7Aa1Q5).
+    async fn reserve(key: String) -> Result<Self, String> {
+        let _active = VAULT_MOUNTS.lock().await;
+        let mut starting = STARTING_KEYS.lock().unwrap_or_else(|p| p.into_inner());
+        if !starting.insert(key.clone()) {
+            return Err("Vault mount startup is already in progress".to_string());
+        }
         IN_FLIGHT_STARTS.send_modify(|n| *n += 1);
-        Self
+        Ok(Self {
+            key,
+            released: false,
+        })
+    }
+
+    /// Release reservation while the caller ALREADY holds `VAULT_MOUNTS`.
+    fn release_under_vault_lock(&mut self) {
+        if !self.released {
+            self.released = true;
+            STARTING_KEYS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.key);
+            IN_FLIGHT_STARTS.send_modify(|n| *n = n.saturating_sub(1));
+        }
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl Drop for InFlightStartGuard {
     fn drop(&mut self) {
-        IN_FLIGHT_STARTS.send_modify(|n| *n = n.saturating_sub(1));
+        if !self.released {
+            self.released = true;
+            STARTING_KEYS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.key);
+            IN_FLIGHT_STARTS.send_modify(|n| *n = n.saturating_sub(1));
+        }
     }
 }
 
 /// Terminate an unpublished startup child; if termination does not confirm exit
 /// within the bounded deadlines, retain the entry in `VAULT_MOUNTS` with
-/// `teardown_failed = true` so a subsequent Stop, Lock, or Quit can retry
-/// teardown until the child actually exits (7AaEWt).
+/// `teardown_failed = true` (without replacing any existing mount) and release
+/// `start_guard` under the SAME `VAULT_MOUNTS` lock so `stop_all` can never
+/// miss the retained child (7AaEWt, 7Aa1Q5, 7AavJ_, 7Aa1Q-).
 #[cfg(any(target_os = "linux", test))]
-async fn terminate_or_retain_failed_startup(key: String, mut entry: ActiveVaultMount) {
+async fn terminate_or_retain_failed_startup(
+    key: String,
+    mut entry: ActiveVaultMount,
+    start_guard: &mut InFlightStartGuard,
+) {
     if terminate(&mut entry).await {
         let _ = std::fs::remove_dir(&entry.mountpoint);
+        let _active = VAULT_MOUNTS.lock().await;
+        start_guard.release_under_vault_lock();
     } else {
         entry.teardown_failed = true;
-        VAULT_MOUNTS
-            .lock()
-            .await
-            .insert(key, Arc::new(AsyncMutex::new(entry)));
+        let mut active = VAULT_MOUNTS.lock().await;
+        active
+            .entry(key)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(entry)));
+        start_guard.release_under_vault_lock();
     }
 }
 
@@ -283,9 +332,10 @@ pub async fn start(
     if kind != "cryptomator" && kind != "aerovault" {
         return Err(format!("Unknown vault kind: {kind}"));
     }
-    // Track this in-flight start BEFORE checking EXITING so stop_all on quit
-    // waits for us to either publish or terminate any spawned child (7AaE9B).
-    let _in_flight_start = InFlightStartGuard::acquire();
+    // Track and reserve this key BEFORE checking EXITING and BEFORE spawning so
+    // an overlapping start for the same key cannot displace a working mount and
+    // stop_all waits for us to publish or terminate any child (7AaE9B, 7Aa1Q5).
+    let mut in_flight_start = InFlightStartGuard::reserve(key.clone()).await?;
     if crate::EXITING.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("Application is quitting".to_string());
     }
@@ -383,7 +433,7 @@ pub async fn start(
                 teardown_failed: false,
                 exited: false,
             };
-            terminate_or_retain_failed_startup(key, doomed).await;
+            terminate_or_retain_failed_startup(key, doomed, &mut in_flight_start).await;
             return Err("Application is quitting".to_string());
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -418,7 +468,7 @@ pub async fn start(
             teardown_failed: false,
             exited: false,
         };
-        terminate_or_retain_failed_startup(key, doomed).await;
+        terminate_or_retain_failed_startup(key, doomed, &mut in_flight_start).await;
         return Err("Mount did not attach in time".to_string());
     }
 
@@ -441,8 +491,12 @@ pub async fn start(
     if let Err(rejected) =
         publish_vault_mount_with_exiting(key.clone(), entry, &crate::EXITING).await
     {
-        terminate_or_retain_failed_startup(key, rejected).await;
+        terminate_or_retain_failed_startup(key, rejected, &mut in_flight_start).await;
         return Err("Application is quitting".to_string());
+    }
+    {
+        let _active = VAULT_MOUNTS.lock().await;
+        in_flight_start.release_under_vault_lock();
     }
     Ok(info)
 }
@@ -524,19 +578,31 @@ pub async fn stop_all() -> Result<(), Vec<String>> {
     let mut failed_keys = std::collections::HashSet::new();
     let mut waited_in_flight = false;
     loop {
-        let entries: Vec<(String, Arc<AsyncMutex<ActiveVaultMount>>)> = {
+        // Snapshot unattempted entries AND inspect `IN_FLIGHT_STARTS` under the
+        // SAME `VAULT_MOUNTS` lock so an insertion + guard release between the
+        // map snapshot and count read can never be missed (7AavJ_, 7Aa1Q-).
+        let (entries, wait_rx) = {
             let active = VAULT_MOUNTS.lock().await;
-            active
+            let entries: Vec<(String, Arc<AsyncMutex<ActiveVaultMount>>)> = active
                 .iter()
                 .filter(|(k, _)| !failed_keys.contains(*k))
                 .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect()
+                .collect();
+            if entries.is_empty() {
+                let rx = IN_FLIGHT_STARTS.subscribe();
+                if *rx.borrow() == 0 {
+                    (entries, None)
+                } else {
+                    (entries, Some(rx))
+                }
+            } else {
+                (entries, None)
+            }
         };
         if entries.is_empty() {
-            let mut rx = IN_FLIGHT_STARTS.subscribe();
-            if *rx.borrow_and_update() == 0 {
+            let Some(mut rx) = wait_rx else {
                 break;
-            }
+            };
             if waited_in_flight {
                 failures.push(
                     "Vault mount startup is still in progress; retry quit once it settles"
@@ -552,6 +618,8 @@ pub async fn stop_all() -> Result<(), Vec<String>> {
                 failures.push("Vault mount startup did not settle in time; retry quit".to_string());
                 break;
             }
+            // Always loop back to take a fresh VAULT_MOUNTS snapshot after
+            // observing zero in-flight starts (7AavJ_, 7Aa1Q-).
             continue;
         }
         for (key, entry_arc) in entries {
@@ -953,7 +1021,15 @@ mod tests {
             exited: false,
         };
 
-        terminate_or_retain_failed_startup(key.clone(), doomed).await;
+        let mut guard = InFlightStartGuard::reserve(key.clone()).await.unwrap();
+        // 7Aa1Q5: an overlapping start for the same key is refused while the
+        // first start holds the reservation, so it cannot displace the working
+        // mount.
+        assert!(
+            InFlightStartGuard::reserve(key.clone()).await.is_err(),
+            "overlapping vault start for the same key must be rejected"
+        );
+        terminate_or_retain_failed_startup(key.clone(), doomed, &mut guard).await;
         assert!(kills.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         let retained = VAULT_MOUNTS
             .lock()
@@ -983,7 +1059,7 @@ mod tests {
         std::fs::create_dir_all(&mp).unwrap();
         let key = "vault-inflight-start-race".to_string();
 
-        let guard = InFlightStartGuard::acquire();
+        let mut guard = InFlightStartGuard::reserve(key.clone()).await.unwrap();
         let mut stop_task = tokio::spawn(async move { stop_all().await });
 
         // While start is still in flight, stop_all must not complete yet.
@@ -994,22 +1070,27 @@ mod tests {
             "stop_all must wait for in-flight vault start before returning"
         );
 
-        // In-flight start publishes a mount right before dropping its guard.
-        VAULT_MOUNTS.lock().await.insert(
-            key.clone(),
-            Arc::new(AsyncMutex::new(ActiveVaultMount {
-                child: VaultChild::ExitsImmediately,
-                mountpoint: mp.clone(),
-                #[cfg(target_os = "linux")]
-                kind: "aerovault".to_string(),
-                #[cfg(target_os = "linux")]
-                display_name: "InFlight".to_string(),
-                #[cfg(unix)]
-                pid: 0,
-                teardown_failed: false,
-                exited: false,
-            })),
-        );
+        // 7AavJ_ / 7Aa1Q-: insert the live child and release the in-flight guard
+        // atomically under VAULT_MOUNTS; stop_all must rescan and tear it down.
+        {
+            let mut active = VAULT_MOUNTS.lock().await;
+            active.insert(
+                key.clone(),
+                Arc::new(AsyncMutex::new(ActiveVaultMount {
+                    child: VaultChild::ExitsImmediately,
+                    mountpoint: mp.clone(),
+                    #[cfg(target_os = "linux")]
+                    kind: "aerovault".to_string(),
+                    #[cfg(target_os = "linux")]
+                    display_name: "InFlight".to_string(),
+                    #[cfg(unix)]
+                    pid: 0,
+                    teardown_failed: false,
+                    exited: false,
+                })),
+            );
+            guard.release_under_vault_lock();
+        }
         drop(guard);
 
         stop_task

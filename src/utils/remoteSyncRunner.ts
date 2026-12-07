@@ -189,6 +189,8 @@ export function readEmptyDirAnswer(answer: unknown): { outcome: 'removed' } | { 
 export interface SyncRunFile {
     /** Exact index entry this operation supersedes; retained across resume. */
     baselineKey?: string;
+    /** Observed active recovery fence token(s) matched by Compare (7Aa1RE). */
+    recoveryFenceTokens?: string[];
     relativePath: string;
     action: SyncRunAction;
     /** Source-side size in bytes (best-effort; 0 when unknown). */
@@ -430,6 +432,7 @@ export const filesFromJournal = (journal: SyncJournal): SyncRunFile[] =>
             relativePath: e.relative_path,
             ...(e.source_path ? { sourcePath: e.source_path } : {}),
             ...(e.baseline_key ? { baselineKey: e.baseline_key } : {}),
+            ...(e.recovery_fence_tokens?.length ? { recoveryFenceTokens: [...e.recovery_fence_tokens] } : {}),
             action: (e.action === 'upload' ? 'upload' : 'download') as SyncRunAction,
             size: e.action === 'upload' && (e.status === 'completed' || e.status === 'transferred')
                 ? (e.local_size ?? e.source_size ?? e.bytes_transferred ?? 0)
@@ -1108,7 +1111,10 @@ const runSync = async (
         verify_policy: config.verifyPolicy,
         entries: files.map<SyncJournalEntry>((f) => ({
             relative_path: f.relativePath,
-            intent_token: observedIntents[(f.baselineKey ?? f.relativePath).normalize('NFC')] ?? null,
+            // Match exact key only on a fresh run so an unrelated NFC twin's
+            // active intent token is never adopted by an NFD entry (7Aa1Qx).
+            intent_token: observedIntents[f.baselineKey ?? f.relativePath] ?? null,
+            ...(f.recoveryFenceTokens?.length ? { recovery_fence_tokens: [...f.recoveryFenceTokens] } : {}),
             overwrites_existing: f.overwritesExisting ?? false,
             source_size: f.size,
             source_mtime: f.mtime,
@@ -1168,7 +1174,21 @@ const runSync = async (
             if (!Array.isArray(tokens) || tokens.length !== entries.length || tokens.some(token => typeof token !== 'string' || !token)) {
                 throw new Error('Invalid durable sync intent response');
             }
-            entries.forEach((entry,index) => { entry.intent_token=tokens[index]; });
+            entries.forEach((entry, index) => {
+                // Preserve any previously owned legacy/recovery intent token
+                // (e.g. a resumed NFD retry that matched a legacy NFC fence)
+                // so publication conditionally retires that generation too
+                // without touching any independent NFC intent (7Aa1Qx).
+                const priorToken = entry.intent_token;
+                const nextToken = tokens[index];
+                if (priorToken && priorToken !== nextToken) {
+                    const existing = entry.recovery_fence_tokens ?? [];
+                    if (!existing.includes(priorToken)) {
+                        entry.recovery_fence_tokens = [...existing, priorToken];
+                    }
+                }
+                entry.intent_token = nextToken;
+            });
         } catch (error) {
             checkpointError = new Error(`SYNC_RESUME_NEEDS_COMPARE: intent failed: ${errorText(error)}`);
             journal.resume_safe = false;
@@ -2161,7 +2181,16 @@ const runSync = async (
                 // another publisher removed after the read.
                 ...(existing?.read_seq != null ? { read_seq: existing.read_seq } : {}),
             };
-            await invoke('save_sync_index_cmd', { index, intentTokens: journal.entries.filter(entry => entry.status === 'completed' && entry.intent_token).map(entry => entry.intent_token!) });
+            const retireFenceTokens = Array.from(new Set(
+                journal.entries
+                    .filter(entry => entry.status === 'completed')
+                    .flatMap(entry => entry.recovery_fence_tokens ?? []),
+            ));
+            await invoke('save_sync_index_cmd', {
+                index,
+                intentTokens: journal.entries.filter(entry => entry.status === 'completed' && entry.intent_token).map(entry => entry.intent_token!),
+                ...(retireFenceTokens.length > 0 ? { retireFenceTokens } : {}),
+            });
         } catch {
             // Index is an optimisation; never let it break the run. A target
             // change here left the baseline unpublished, so the report says so.

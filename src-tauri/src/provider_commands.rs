@@ -22712,6 +22712,7 @@ mod tests {
                 app.state(),
                 index,
                 None,
+                None,
                 gated,
                 Some("test-owner-v1".into()),
                 Some(true),

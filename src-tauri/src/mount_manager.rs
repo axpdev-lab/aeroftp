@@ -148,12 +148,45 @@ impl MountChild {
 
 const SHARE_READER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Monotonic counter bumped whenever `stop_and_delete_config` removes a saved
-/// configuration, while still holding `DELETING`. `start_mount` snapshots this
-/// revision before loading the registry so a start that paused across a
-/// completed deletion cannot publish an orphan child for a gone config
-/// (7AaEWg).
-static CONFIG_DELETE_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Per-mount-ID deletion revision bumped whenever `stop_and_delete_config`
+/// removes a saved configuration, while still holding `DELETING`. `start_mount`
+/// snapshots only this mount ID's revision before loading the registry so
+/// deleting mount A never blocks an overlapping start of mount B (7AaEWg,
+/// Greptile 7AavKH).
+static CONFIG_DELETE_REV_BY_ID: LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn delete_rev_for(id: &str) -> u64 {
+    CONFIG_DELETE_REV_BY_ID
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bump_delete_rev(id: &str) {
+    let mut map = CONFIG_DELETE_REV_BY_ID
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let entry = map.entry(id.to_string()).or_insert(0);
+    *entry = entry.saturating_add(1);
+}
+
+/// Canonical OS autostart slot key for a mount ID (Linux systemd unit names
+/// sanitize non-alphanumeric chars to `_`, so `backup.one` and `backup_one`
+/// collide onto the same unit name; 7Aa1Qo).
+fn autostart_slot_key(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
 
 #[derive(Clone)]
 struct PendingUnmap {
@@ -782,7 +815,7 @@ enum StopOutcome {
 /// instead of writing with a stale cached key (7AWzYH).
 pub async fn stop_and_delete_config(id: &str) -> Result<(), String> {
     let initial_gen = CredentialStore::cache_generation();
-    stop_and_delete_config_with(
+    let should_uninstall_autostart = stop_and_delete_config_with(
         id,
         &sidecar_path(),
         Some(initial_gen),
@@ -795,10 +828,12 @@ pub async fn stop_and_delete_config(id: &str) -> Result<(), String> {
         true,
     )
     .await?;
-    // Best-effort OS autostart cleanup after registry deletion succeeds so
-    // callers (even if the UI dialog unmounts) never leave login autostart
-    // behind (review 6213152952, MountManagerDialog.tsx:345).
-    let _ = uninstall_autostart(id);
+    // Best-effort OS autostart cleanup ONLY when the deleted config actually
+    // owned the autostart entry and no surviving config collides onto the same
+    // OS autostart slot (7Aa1Qo, review 6213152952 MountManagerDialog:345).
+    if should_uninstall_autostart {
+        let _ = uninstall_autostart(id);
+    }
     Ok(())
 }
 
@@ -825,7 +860,7 @@ async fn stop_and_delete_config_with<F>(
     expected_gen: Option<u64>,
     resolve_store: F,
     use_cached_generation_write: bool,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     F: FnOnce() -> (Option<CredentialStore>, u64),
 {
@@ -870,11 +905,21 @@ where
         }
         StorageMode::Sidecar => sidecar_registry,
     };
-    let before = registry.mounts.len();
-    registry.mounts.retain(|m| m.id != id);
-    if registry.mounts.len() == before {
+    let deleted_auto_start = registry
+        .mounts
+        .iter()
+        .find(|m| m.id == id)
+        .map(|m| m.auto_start);
+    let Some(deleted_had_autostart) = deleted_auto_start else {
         return Err(format!("Mount config '{}' not found", id));
-    }
+    };
+    registry.mounts.retain(|m| m.id != id);
+    let slot = autostart_slot_key(id);
+    let other_owns_autostart_slot = registry
+        .mounts
+        .iter()
+        .any(|m| m.auto_start && autostart_slot_key(&m.id) == slot);
+    let should_uninstall_autostart = deleted_had_autostart && !other_owns_autostart_slot;
     let save_res = if registry.storage_mode == StorageMode::Vault && use_cached_generation_write {
         let gen = expected_gen.unwrap_or(current_gen);
         save_to_vault_for_generation(gen, &registry, sidecar, !sidecar_already_vault_stub)
@@ -882,11 +927,11 @@ where
         save_registry_at(&registry, sidecar, store.as_ref())
     };
     if save_res.is_ok() {
-        // Invalidate any start_mount that loaded the registry before this
-        // deletion completed, while DELETING is still held (7AaEWg).
-        CONFIG_DELETE_REV.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Invalidate only this mount ID's in-flight starts, while DELETING is
+        // still held (7AaEWg, Greptile 7AavKH).
+        bump_delete_rev(id);
     }
-    save_res
+    save_res.map(|()| should_uninstall_autostart)
 }
 
 fn save_to_vault_for_generation(
@@ -987,7 +1032,7 @@ pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
     if crate::EXITING.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("Application is quitting".to_string());
     }
-    let config_rev = CONFIG_DELETE_REV.load(std::sync::atomic::Ordering::SeqCst);
+    let config_rev = delete_rev_for(id);
     let registry = load_registry();
     let cfg = registry
         .mounts
@@ -1175,9 +1220,7 @@ async fn publish_active_mount_with_exiting_and_rev(
     {
         return Err(format!("Mount '{}' is being deleted", name));
     }
-    if expected_config_rev
-        .is_some_and(|rev| CONFIG_DELETE_REV.load(std::sync::atomic::Ordering::SeqCst) != rev)
-    {
+    if expected_config_rev.is_some_and(|rev| delete_rev_for(id) != rev) {
         return Err(format!(
             "Mount '{}' configuration changed while starting; retry start",
             name
@@ -1318,45 +1361,31 @@ pub fn parse_mapped_share_from_stderr_line(line: &str) -> Option<String> {
     }
 }
 
-#[cfg(any(windows, test))]
-fn contains_with_port_boundary(haystack: &str, needle: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut start = 0;
-    while let Some(rel) = haystack[start..].find(needle) {
-        let end = start + rel + needle.len();
-        if bytes.get(end).is_none_or(|b| !b.is_ascii_digit()) {
-            return true;
-        }
-        start += rel + 1;
-    }
-    false
-}
-
-/// Confirm that the Windows `net use <drive>` target output still refers to
-/// this mount's exact loopback WebDAV share (either `http://127.0.0.1:<port>`
-/// or Windows WebClient's UNC projection `\\127.0.0.1@<port>\DavWWWRoot`) with
-/// a non-digit port boundary so port `5100` never matches `51001` (7AYfRX).
+/// Confirm that the Windows `net use <drive>` target output refers to this
+/// mount's exact loopback WebDAV root (`http://127.0.0.1:<port>`,
+/// `\\127.0.0.1@<port>\DavWWWRoot`, or `\\127.0.0.1@<port>`), rejecting both
+/// port-prefix collisions (`5100` vs `51001`) AND same-port subfolder mappings
+/// (`\\127.0.0.1@45123\DavWWWRoot\other`; 7AYfRX, 7Aa1Qp).
 #[cfg(any(windows, test))]
 fn drive_target_matches_mount(query_output: &str, expected_share: &str) -> bool {
-    let lower_out = query_output.to_ascii_lowercase();
     let lower_expected = expected_share
         .trim()
-        .trim_end_matches('/')
+        .trim_end_matches(['/', '\\'])
         .to_ascii_lowercase();
     if lower_expected.is_empty() {
         return false;
     }
-    if contains_with_port_boundary(&lower_out, &lower_expected) {
-        return true;
-    }
-    // Windows WebClient represents `http://127.0.0.1:<port>` as
-    // `\\127.0.0.1@<port>\DavWWWRoot` (or `\\127.0.0.1@<port>`).
+    let mut allowed: Vec<String> = vec![lower_expected.clone()];
     if let Some(host_port) = lower_expected.strip_prefix("http://") {
         if let Some((host, port)) = host_port.rsplit_once(':') {
-            let unc_prefix = format!("\\\\{}@{}", host, port);
-            if contains_with_port_boundary(&lower_out, &unc_prefix) {
-                return true;
-            }
+            allowed.push(format!("\\\\{}@{}\\davwwwroot", host, port));
+            allowed.push(format!("\\\\{}@{}", host, port));
+        }
+    }
+    for token in query_output.split_whitespace() {
+        let candidate = token.trim_end_matches(['/', '\\']).to_ascii_lowercase();
+        if allowed.iter().any(|exact| exact == &candidate) {
+            return true;
         }
     }
     false
@@ -1588,8 +1617,10 @@ async fn unmap_windows_drive(mountpoint: &str, mapped_share: Option<&str>) -> Re
                     (Some(expected), Ok(Some(current))) => {
                         drive_target_matches_mount(&current, expected)
                     }
-                    // On query failure, fail closed while the drive still exists.
-                    (_, Err(_)) => std::path::Path::new(&format!("{}\\", drive)).exists(),
+                    // On inconclusive query failure, fail closed (never infer
+                    // absence from Path::exists() on a dead WebDAV bridge;
+                    // 7Aa1Qs).
+                    (_, Err(_)) => true,
                     _ => false,
                 }
             }
@@ -2037,8 +2068,19 @@ pub fn install_autostart(id: &str) -> Result<(), String> {
     install_autostart_platform(&cli, &cfg)
 }
 
-/// Remove the OS-level autostart entry for this mount, if present.
+/// Remove the OS-level autostart entry for this mount, if present and not owned
+/// by another surviving mount config that collides onto the same OS unit/task
+/// name (7Aa1Qo).
 pub fn uninstall_autostart(id: &str) -> Result<(), String> {
+    let slot = autostart_slot_key(id);
+    let registry = load_registry();
+    let other_owns_slot = registry
+        .mounts
+        .iter()
+        .any(|m| m.id != id && m.auto_start && autostart_slot_key(&m.id) == slot);
+    if other_owns_slot {
+        return Ok(());
+    }
     uninstall_autostart_platform(id)
 }
 
@@ -4017,6 +4059,9 @@ mod tests {
                 },
             );
 
+        // Capture startup revision BEFORE starting the locked-vault delete so
+        // this test detects any unintended revision advance on failure (7Aa1Qu).
+        let rev_before_failed_delete = delete_rev_for(id);
         let sidecar_c = sidecar.clone();
         let delete_task = tokio::spawn(async move {
             stop_and_delete_config_with(id, &sidecar_c, Some(1), || (None, 1), false).await
@@ -4072,7 +4117,6 @@ mod tests {
                 .contains(id),
             "DELETING reservation must clear on every failure path"
         );
-        let unchanged_rev = CONFIG_DELETE_REV.load(std::sync::atomic::Ordering::SeqCst);
         publish_active_mount_with_exiting_and_rev(
             id,
             "DeleteRace",
@@ -4085,39 +4129,52 @@ mod tests {
                 share_reader: None,
             },
             &crate::EXITING,
-            Some(unchanged_rev),
+            Some(rev_before_failed_delete),
         )
         .await
-        .expect("mount can start again once failed delete releases reservation");
+        .expect("mount can start again with pre-failure revision once failed delete releases reservation");
         stop_mount(id).await.unwrap();
 
-        // 7AaEWg: an admitted start that read config before a COMPLETED
-        // sidecar deletion must be rejected when it reaches publication.
+        // 7AaEWg + Greptile 7AavKH + 7Aa1Qo:
+        // - Deleting mount A invalidates A's pre-delete start revision,
+        // - Deleting mount A does NOT block an overlapping start of mount B,
+        // - Deleting `backup.one` (auto_start=false) does NOT uninstall the
+        //   colliding autostart unit owned by `backup_one` (auto_start=true),
+        //   while deleting `backup_one` DOES authorize uninstall.
         let sidecar_del = dir.path().join("mounts-sidecar.json");
-        let cfg = MountConfig {
-            id: id.to_string(),
-            name: "DeleteRace".to_string(),
+        let other_id = "t-delete-other-mount-b";
+        let mk_cfg = |cid: &str, auto_start: bool| MountConfig {
+            id: cid.to_string(),
+            name: cid.to_string(),
             profile: "p".to_string(),
             mountpoint: "/mnt/del".to_string(),
             remote_path: "/".to_string(),
             cache_ttl: 60,
             read_only: false,
             allow_other: false,
-            auto_start: false,
+            auto_start,
             created_at: String::new(),
         };
         save_to_sidecar_at(
             &MountRegistry {
                 storage_mode: StorageMode::Sidecar,
-                mounts: vec![cfg],
+                mounts: vec![
+                    mk_cfg(id, false),
+                    mk_cfg(other_id, false),
+                    mk_cfg("backup.one", false),
+                    mk_cfg("backup_one", true),
+                ],
             },
             &sidecar_del,
         )
         .unwrap();
-        let pre_delete_rev = CONFIG_DELETE_REV.load(std::sync::atomic::Ordering::SeqCst);
-        stop_and_delete_config_with(id, &sidecar_del, None, || (None, 0), false)
-            .await
-            .expect("sidecar delete succeeds");
+        let pre_delete_rev_a = delete_rev_for(id);
+        let pre_delete_rev_b = delete_rev_for(other_id);
+        let should_uninstall_a =
+            stop_and_delete_config_with(id, &sidecar_del, None, || (None, 0), false)
+                .await
+                .expect("sidecar delete succeeds");
+        assert!(!should_uninstall_a);
         let stale_err = publish_active_mount_with_exiting_and_rev(
             id,
             "DeleteRace",
@@ -4130,12 +4187,50 @@ mod tests {
                 share_reader: None,
             },
             &crate::EXITING,
-            Some(pre_delete_rev),
+            Some(pre_delete_rev_a),
         )
         .await
         .expect_err("start admitted before completed deletion must be refused");
         assert!(stale_err.contains("configuration changed"), "{stale_err}");
         assert!(!ACTIVE.lock().await.contains_key(id));
+
+        // 7AavKH: unrelated mount B's overlapping start MUST still succeed.
+        publish_active_mount_with_exiting_and_rev(
+            other_id,
+            "OtherMountB",
+            ActiveMount {
+                child: MountChild::ExitsImmediately,
+                pid: 0,
+                started_at: String::new(),
+                mountpoint: String::new(),
+                mapped_share: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                share_reader: None,
+            },
+            &crate::EXITING,
+            Some(pre_delete_rev_b),
+        )
+        .await
+        .expect("deleting mount A must not block overlapping start of mount B");
+        stop_mount(other_id).await.unwrap();
+
+        // 7Aa1Qo: non-owner `backup.one` does not uninstall `backup_one`'s unit;
+        // owner `backup_one` does.
+        let uninstall_non_owner =
+            stop_and_delete_config_with("backup.one", &sidecar_del, None, || (None, 0), false)
+                .await
+                .unwrap();
+        assert!(
+            !uninstall_non_owner,
+            "deleting colliding non-owner mount must not uninstall another mount's autostart"
+        );
+        let uninstall_owner =
+            stop_and_delete_config_with("backup_one", &sidecar_del, None, || (None, 0), false)
+                .await
+                .unwrap();
+        assert!(
+            uninstall_owner,
+            "deleting the actual autostart owner must authorize autostart uninstall"
+        );
     }
 
     /// CodeRabbit #1685 (7AYfRX): Windows drive cleanup must verify that the
@@ -4173,6 +4268,21 @@ mod tests {
                 "http://127.0.0.1:5100"
             ),
             "HTTP port prefix 5100 must not match port 51001"
+        );
+        // 7Aa1Qp: same-port subfolder mappings must NOT match the AeroFTP root.
+        assert!(
+            !drive_target_matches_mount(
+                "Remote name       \\\\127.0.0.1@45123\\DavWWWRoot\\other\r\n",
+                "http://127.0.0.1:45123"
+            ),
+            "same-port WebDAV subfolder must not match AeroFTP root"
+        );
+        assert!(
+            !drive_target_matches_mount(
+                "Remote name       http://127.0.0.1:45123/other\r\n",
+                "http://127.0.0.1:45123"
+            ),
+            "same-port HTTP subfolder must not match AeroFTP root"
         );
         // Verify publish_active_mount_with_exiting refuses publication when EXITING is set.
         let exiting_flag = std::sync::atomic::AtomicBool::new(true);
@@ -4633,6 +4743,31 @@ mod tests {
             unchanged_deletes.load(std::sync::atomic::Ordering::SeqCst),
             1
         );
+
+        // 7Aa1Qs: matched first query followed by failed re-inspection stays
+        // fail-closed (`Err`), while a later query confirming absence (`Ok(None)`)
+        // returns `Ok(())`.
+        let failed_insp = unmap_windows_drive_owned_with(
+            "Z:",
+            Some("http://127.0.0.1:55111"),
+            |_drive| async { Ok(Some("\\\\127.0.0.1@55111\\DavWWWRoot".to_string())) },
+            |_drive, _expected| async { Err("second inspection timed out".to_string()) },
+            |_drive| async { true }, // inconclusive follow-up fails closed
+        )
+        .await;
+        assert!(
+            failed_insp.is_err(),
+            "inconclusive follow-up inspection must keep cleanup pending"
+        );
+        unmap_windows_drive_owned_with(
+            "Z:",
+            Some("http://127.0.0.1:55111"),
+            |_drive| async { Ok(None) }, // later query confirms 2250 absence
+            |_drive, _expected| async { panic!("delete must not run once absence confirmed") },
+            |_drive| async { false },
+        )
+        .await
+        .expect("confirmed absence clears pending cleanup");
 
         let id = "t-win-stalled-reader-retry";
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

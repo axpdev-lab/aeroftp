@@ -75,10 +75,32 @@ pub async fn process_image(
     operations: Vec<ImageOperation>,
     jpeg_quality: Option<u8>,
 ) -> Result<ImageResult, String> {
+    process_image_with_guard_and_hook(
+        crate::sync_run_lease::admit(None),
+        input_path,
+        output_path,
+        operations,
+        jpeg_quality,
+        || {},
+    )
+    .await
+}
+
+async fn process_image_with_guard_and_hook<H>(
+    admit: Result<crate::sync_run_lease::NativeWork, String>,
+    input_path: String,
+    output_path: String,
+    operations: Vec<ImageOperation>,
+    jpeg_quality: Option<u8>,
+    on_before_persist: H,
+) -> Result<ImageResult, String>
+where
+    H: FnOnce() + Send + 'static,
+{
     // Hold native-work admission through the image write so Quit cannot
     // terminate mid-encode and new image saves are refused once Quit starts
     // (review 6213152952, ImageViewer.tsx:633).
-    let _native_work = crate::sync_run_lease::admit(None)?;
+    let _native_work = admit?;
     validate_path(&input_path)?;
     validate_path(&output_path)?;
 
@@ -133,6 +155,7 @@ pub async fn process_image(
         // Each save owns an exclusive staging file in the destination directory.
         // Persist only after encoding and flushing; failure drops just this file.
         let staged = stage_image(&img, Path::new(&output), output_format, quality)?;
+        on_before_persist();
         staged
             .persist(&output)
             .map_err(|e| format!("Failed to finalize output file: {e}"))?;
@@ -562,5 +585,100 @@ mod tests {
         assert!(decode(6, 40).is_err(), "quarter turn over the allowance");
         assert!(decode(6, 48).is_ok(), "quarter turn within it");
         assert!(decode(3, 40).is_ok(), "half turn needs one buffer");
+    }
+
+    fn write_tiny_png(path: &Path) {
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(&[12u8; 4 * 2 * 3], 4, 2, image::ExtendedColorType::Rgb8)
+            .expect("encode png");
+        std::fs::write(path, bytes).expect("write png");
+    }
+
+    /// 7Aa1QZ: process_image refuses saves while EXITING is set without writing
+    /// the output file.
+    #[tokio::test]
+    async fn process_image_refuses_during_exit_without_writing_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.png");
+        let output = dir.path().join("out.png");
+        write_tiny_png(&input);
+
+        let exiting = std::sync::atomic::AtomicBool::new(true);
+        let work = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let admit = crate::sync_run_lease::admit_with_counters(None, &exiting, &work);
+        let err = process_image_with_guard_and_hook(
+            admit,
+            input.to_string_lossy().to_string(),
+            output.to_string_lossy().to_string(),
+            Vec::new(),
+            None,
+            || panic!("must not encode when admission fails"),
+        )
+        .await
+        .expect_err("exiting must refuse process_image");
+        assert!(err.to_lowercase().contains("quitting"));
+        assert_eq!(work.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            !output.exists(),
+            "refused process_image must not write output_path"
+        );
+    }
+
+    /// 7Aa1QZ: an in-flight process_image holds NativeWorkGuard across the
+    /// blocking encode/persist work and releases it on completion.
+    #[tokio::test]
+    async fn process_image_holds_native_work_guard_across_encode_and_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.png");
+        let output = dir.path().join("out.png");
+        write_tiny_png(&input);
+
+        let exiting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let work = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+        let admit = crate::sync_run_lease::admit_with_counters(None, &exiting, &work);
+        let entered_c = std::sync::Arc::clone(&entered);
+        let release_c = std::sync::Arc::clone(&release);
+        let in_str = input.to_string_lossy().to_string();
+        let out_str = output.to_string_lossy().to_string();
+        let handle = tokio::spawn(async move {
+            process_image_with_guard_and_hook(admit, in_str, out_str, Vec::new(), None, move || {
+                entered_c.wait();
+                release_c.wait();
+            })
+            .await
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .unwrap();
+        assert_eq!(
+            work.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "in-flight process_image must keep native-work counter non-zero until persist finishes"
+        );
+        // Concurrent Quit sets EXITING: a second image save must be refused
+        // while the first save is still encoding.
+        exiting.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(crate::sync_run_lease::admit_with_counters(None, &exiting, &work).is_err());
+
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .unwrap();
+        let res = handle
+            .await
+            .unwrap()
+            .expect("in-flight save finishes cleanly");
+        assert_eq!(res.width, 4);
+        assert_eq!(res.height, 2);
+        assert!(output.exists());
+        assert_eq!(
+            work.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "native-work guard must be released once process_image returns"
+        );
     }
 }

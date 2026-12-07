@@ -1230,6 +1230,7 @@ fn update_row(
         previously_synced: synced_before,
         baseline_key: None,
         recovery_fence_keys: Vec::new(),
+        recovery_fence_tokens: Vec::new(),
         name_match_blocked: false,
     }
 }

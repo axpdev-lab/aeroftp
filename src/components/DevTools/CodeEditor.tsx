@@ -320,6 +320,20 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     }, [currentControlledKey, currentControlledContent]);
 
     useEffect(() => {
+        const editor = editorRef.current;
+        // When switching from a dirty buffer to another file whose initial
+        // content happens to equal the previous file's initial `value` prop,
+        // `@monaco-editor/react` sees an unchanged `value` prop and skips
+        // updating Monaco. Sync the model explicitly before clearing dirty
+        // state so stale unsaved edits never leak into the new file (7Aa1RB).
+        if (editor && editor.getValue() !== currentControlledContent) {
+            programmaticUpdateRef.current = true;
+            try {
+                editor.setValue(currentControlledContent);
+            } finally {
+                programmaticUpdateRef.current = false;
+            }
+        }
         setOriginalContent(currentControlledContent);
         setHasChanges(false);
         onDirtyChangeRef.current?.(false);

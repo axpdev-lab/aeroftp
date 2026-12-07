@@ -1139,6 +1139,7 @@ impl CloudService {
                 .retain_remote_observations(index.cloud_remote_metadata.clone(), &comparisons),
             unverified_keys: Default::default(),
             pending_recovery_keys: Default::default(),
+            pending_recovery_tokens: Default::default(),
             target_identity: None,
             history_only_keys: Default::default(),
             read_seq: index.read_seq,

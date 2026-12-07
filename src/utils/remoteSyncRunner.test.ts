@@ -3343,4 +3343,137 @@ describe('7AaEWq exact Unicode intent spelling', () => {
         expect(beginPaths).toEqual([[nfd]]);
         expect(beginPaths[0][0]).not.toBe(nfc);
     });
+
+    it('7Aa1RE: foreground NFC alias recovery carries and retires matched NFD fence token without touching an independent NFD file fence', async () => {
+        const nfd = 'cafe\u0301.txt';
+        const nfc = 'caf\u00e9.txt';
+        const savedCalls: Array<Record<string, unknown> | undefined> = [];
+        const { invoke } = makeInvoke({
+            save_sync_index_cmd: (args) => {
+                savedCalls.push(args);
+            },
+        });
+        const deps = noWaitDeps(invoke, { writeIndex: true });
+        const backend = deps.invoke;
+        deps.invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+            if (cmd === 'sync_intent_snapshot_cmd') {
+                return { [nfd]: 'tok-nfd-alias' } as T;
+            }
+            return backend<T>(cmd, args);
+        };
+
+        // Case 1: Classifier matched the NFD alias fence to the lone NFC pair
+        // and carried `recoveryFenceTokens: ['tok-nfd-alias']`.
+        const report = await runRemoteSync(
+            [file(nfc, 'upload', { baselineKey: nfc, recoveryFenceTokens: ['tok-nfd-alias'] })],
+            noDirs,
+            baseConfig(),
+            {},
+            deps,
+        );
+        expect(report.uploaded).toBe(1);
+        expect(savedCalls).toHaveLength(1);
+        expect(savedCalls[0]?.retireFenceTokens).toEqual(['tok-nfd-alias']);
+
+        // Case 2: Independent NFD file also exists (so classifier did NOT attach
+        // NFD's fence token to the NFC row) -> NFC recovery must NOT pass the
+        // independent NFD token to save_sync_index_cmd.
+        const reportIndependent = await runRemoteSync(
+            [file(nfc, 'upload', { baselineKey: nfc })],
+            noDirs,
+            baseConfig(),
+            {},
+            deps,
+        );
+        expect(reportIndependent.uploaded).toBe(1);
+        expect(savedCalls).toHaveLength(2);
+        expect(savedCalls[1]?.retireFenceTokens).toBeUndefined();
+    });
+
+    it('7Aa1Qx: resumed exact NFD retry carries its matched legacy NFC token into retireFenceTokens without touching an independent NFC intent', async () => {
+        const nfd = 'cafe\u0301.txt';
+        const nfc = 'caf\u00e9.txt';
+        const savedCalls: Array<Record<string, unknown> | undefined> = [];
+        const { invoke } = makeInvoke({
+            save_sync_index_cmd: (args) => {
+                savedCalls.push(args);
+            },
+        });
+        const deps = noWaitDeps(invoke, { writeIndex: true });
+        const backend = deps.invoke;
+        const observed: Record<string, string> = { [nfc]: 'legacy-nfc-tok' };
+        deps.invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+            if (cmd === 'sync_intent_snapshot_cmd') {
+                return { ...observed } as T;
+            }
+            return backend<T>(cmd, args);
+        };
+
+        const legacyJournal: SyncJournal = {
+            id: 'j-legacy-nfd',
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+            local_path: '/home/u/work',
+            remote_path: '/srv/data',
+            profile_id: 'A',
+            resume_safe: true,
+            intent_protocol: 1,
+            owner_binding: deps.remoteTarget!.ownerBinding,
+            backup_dir: null,
+            backup_stamp: null,
+            ec_enabled: false,
+            ec_pct: null,
+            ec_max_file_size: null,
+            remote_dirs: [],
+            local_dirs: [],
+            direction: 'local_to_remote',
+            retry_policy: RETRY,
+            verify_policy: 'none',
+            entries: [
+                {
+                    relative_path: nfd,
+                    baseline_key: nfd,
+                    intent_token: 'legacy-nfc-tok',
+                    overwrites_existing: true,
+                    source_size: 4,
+                    source_mtime: null,
+                    source_sha256: null,
+                    source_path: null,
+                    action: 'upload',
+                    status: 'pending',
+                    attempts: 0,
+                    last_error: null,
+                    verified: null,
+                    bytes_transferred: 0,
+                    ec_status: null,
+                },
+            ],
+            completed: false,
+        };
+
+        const report = await runRemoteSync(
+            [file(nfd, 'upload', { baselineKey: nfd })],
+            noDirs,
+            baseConfig(),
+            {},
+            { ...deps, resumeJournal: legacyJournal },
+        );
+        expect(report.uploaded).toBe(1);
+        expect(savedCalls).toHaveLength(1);
+        expect(savedCalls[0]?.retireFenceTokens).toEqual(['legacy-nfc-tok']);
+
+        // Control: fresh NFD upload when an independent exact NFC intent exists
+        // must NOT adopt or retire the independent NFC intent token.
+        observed[nfc] = 'independent-exact-nfc-tok';
+        const freshReport = await runRemoteSync(
+            [file(nfd, 'upload', { baselineKey: nfd })],
+            noDirs,
+            baseConfig(),
+            {},
+            deps,
+        );
+        expect(freshReport.uploaded).toBe(1);
+        expect(savedCalls).toHaveLength(2);
+        expect(savedCalls[1]?.retireFenceTokens).toBeUndefined();
+    });
 });
