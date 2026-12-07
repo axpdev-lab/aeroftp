@@ -269,55 +269,26 @@ pub fn strip_legacy_nextcloud_webdav_root(
     initial_path.to_string()
 }
 
-/// Presets whose old `basePath` was the last path of their own server URL:
-/// Jianguoyun carried `/dav/` over `https://dav.jianguoyun.com/dav` until
-/// 2026-11-22. Held equal to `REPEATED_BASE_PATHS` in
-/// `src/utils/legacyStartFolder.ts`.
-const REPEATED_BASE_PATHS: &[(&str, &str)] = &[("jianguoyun", "/dav")];
-
-/// The path of a server URL, with or without a scheme, without trailing
-/// slashes, query or fragment.
-fn server_url_path(server: &str) -> &str {
-    let server = server.trim();
-    let without_scheme = server
-        .find("://")
-        .filter(|at| {
-            server[..*at]
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-        })
-        .map_or(server, |at| &server[at + 3..]);
-    // A slash inside the query or fragment is not the start of the path.
-    let before_query = &without_scheme[..without_scheme
-        .find(['?', '#'])
-        .unwrap_or(without_scheme.len())];
-    before_query
-        .find('/')
-        .map_or("", |slash| before_query[slash..].trim_end_matches('/'))
-}
-
-/// The start folder a saved profile really opens, for profiles saved while
-/// their preset still repeated part of the server URL as a `basePath`: the
-/// provider joins the start folder onto the URL path, so such a profile
-/// opened one level too deep. Covers the old Jianguoyun `basePath` (only when
-/// the server URL already ends with it) and the hosted Nextcloud WebDAV root
-/// ([`strip_legacy_nextcloud_webdav_root`]). The GUI mirror is
-/// `stripLegacyStartFolder` in `src/utils/legacyStartFolder.ts`. Any other
-/// start folder is kept as written.
+/// The start folder a saved profile opens: its `initialPath` (with the
+/// `{username}` template already resolved by the caller), the hosted Nextcloud
+/// WebDAV root read as the root ([`strip_legacy_nextcloud_webdav_root`]).
+/// `crypt_bound` is true for a profile with an enabled crypt overlay
+/// (`crypt_overlay_provider::profile_has_crypt_overlay`): such a profile keeps
+/// its start folder as written, because the overlay's scope is read from the
+/// same `initialPath` unchanged (`profile_overlay_scope`), and a base rewritten
+/// below that scope sends paths outside it, which the overlay writes as
+/// plaintext. The GUI mirror is `stripLegacyStartFolder` in
+/// `src/utils/legacyStartFolder.ts`. Any other start folder is kept as
+/// written: a Jianguoyun `/dav` is a folder of the account, not the server
+/// root, whatever preset saved it.
 pub fn strip_legacy_start_folder(
     initial_path: &str,
     provider_id: &str,
     username: &str,
-    server: &str,
+    crypt_bound: bool,
 ) -> String {
-    let repeated = REPEATED_BASE_PATHS
-        .iter()
-        .find(|(id, _)| *id == provider_id)
-        .map(|(_, base)| *base);
-    if let Some(base) = repeated {
-        if initial_path.trim_end_matches('/') == base && server_url_path(server).ends_with(base) {
-            return "/".to_string();
-        }
+    if crypt_bound {
+        return initial_path.to_string();
     }
     strip_legacy_nextcloud_webdav_root(initial_path, provider_id, username)
 }
@@ -1081,99 +1052,52 @@ mod tests {
         );
     }
 
+    /// A Jianguoyun start folder is a folder of the account: `/dav` under a
+    /// server URL that ends with `/dav` is the account's top-level `dav`
+    /// folder, which the old preset's profiles opened, and which a profile
+    /// saved from the fixed preset can name on purpose.
     #[test]
-    fn the_old_jianguoyun_base_path_opens_the_root() {
-        let server = "https://dav.jianguoyun.com/dav";
-        for (initial, server) in [
-            ("/dav/", server),
-            ("/dav", "https://dav.jianguoyun.com/dav/"),
-            ("/dav/", "dav.jianguoyun.com/dav"),
-            ("/dav/", "HTTPS://dav.jianguoyun.com/dav?x=1"),
-        ] {
-            assert_eq!(
-                strip_legacy_start_folder(initial, "jianguoyun", "a@b.c", server),
-                "/",
-                "{initial} on {server}"
-            );
+    fn a_jianguoyun_dav_folder_is_kept_as_written() {
+        for initial in ["/dav", "/dav/", "/dav/projects", "/projects/"] {
+            for crypt_bound in [false, true] {
+                assert_eq!(
+                    strip_legacy_start_folder(initial, "jianguoyun", "a@b.c", crypt_bound),
+                    initial,
+                    "{initial} (crypt bound: {crypt_bound})"
+                );
+            }
         }
     }
 
     #[test]
-    fn a_jianguoyun_folder_the_user_chose_is_kept() {
-        let server = "https://dav.jianguoyun.com/dav";
-        for (initial, provider, server) in [
-            ("/dav/projects", "jianguoyun", server),
-            ("/projects/", "jianguoyun", server),
-            // Without /dav in the server URL, /dav is a real folder below it.
-            ("/dav/", "jianguoyun", "https://dav.jianguoyun.com"),
-            ("/dav/", "jianguoyun", "https://dav.jianguoyun.com/webdav"),
-            // A /dav in the query or fragment is not the server path.
-            (
-                "/dav/",
-                "jianguoyun",
-                "https://dav.jianguoyun.com?next=/dav",
-            ),
-            ("/dav/", "jianguoyun", "https://dav.jianguoyun.com#/dav"),
-            // The old basePath belongs to its own preset only.
-            ("/dav/", "webdav", "https://dav.example.com/dav"),
-            ("/dav/", "infinicloud", "https://x.teracloud.jp/dav"),
-        ] {
-            assert_eq!(
-                strip_legacy_start_folder(initial, provider, "a@b.c", server),
-                initial,
-                "{provider} {initial} on {server}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_start_folder_strip_still_reads_a_nextcloud_root() {
+    fn the_start_folder_strip_reads_a_nextcloud_root_for_a_plain_profile() {
         assert_eq!(
-            strip_legacy_start_folder("/remote.php/dav/files/alice/", "murena", "alice", ""),
+            strip_legacy_start_folder("/remote.php/dav/files/alice/", "murena", "alice", false),
             "/"
         );
-        assert_eq!(
-            strip_legacy_start_folder("/remote.php/dav/files/alice/Docs/", "murena", "alice", ""),
-            "/remote.php/dav/files/alice/Docs/"
-        );
-        // An origin-only host (no path in the server URL) reads the same:
-        // the root strip does not depend on the server carrying a path.
         assert_eq!(
             strip_legacy_start_folder(
-                "/remote.php/dav/files/alice/",
-                "nextcloud",
+                "/remote.php/dav/files/alice/Docs/",
+                "murena",
                 "alice",
-                "https://cloud.example.test"
+                false
             ),
-            "/"
+            "/remote.php/dav/files/alice/Docs/"
         );
     }
 
-    /// The GUI keeps the same table, so a profile opens the same folder in
-    /// the GUI, the CLI and MCP.
+    /// A crypt-bound profile keeps its start folder: the overlay scope is the
+    /// same `initialPath` unchanged, so a stripped base would put every path
+    /// outside the scope.
     #[test]
-    fn the_repeated_base_paths_match_the_gui() {
-        let ts = include_str!("../../src/utils/legacyStartFolder.ts");
-        let start = ts
-            .find("REPEATED_BASE_PATHS: Readonly<Record<string, string>> = {")
-            .expect("table in legacyStartFolder.ts");
-        let body = &ts[start..start + ts[start..].find("};").unwrap()];
-        let gui: Vec<(String, String)> = body
-            .lines()
-            .skip(1)
-            .filter_map(|line| {
-                let (id, base) = line.trim().trim_end_matches(',').split_once(':')?;
-                Some((
-                    id.trim().to_string(),
-                    base.trim().trim_matches('\'').to_string(),
-                ))
-            })
-            .collect();
-        let rust: Vec<(String, String)> = REPEATED_BASE_PATHS
-            .iter()
-            .map(|(id, base)| (id.to_string(), base.to_string()))
-            .collect();
-        assert_eq!(gui, rust);
+    fn a_crypt_bound_profile_keeps_its_nextcloud_root() {
+        for id in ["murena", "nextcloud", "felicloud", "tabdigital"] {
+            assert_eq!(
+                strip_legacy_start_folder("/remote.php/dav/files/alice/", id, "alice", true),
+                "/remote.php/dav/files/alice/",
+                "{id}"
+            );
+        }
     }
 
     /// The hosted-Nextcloud preset list the root strip applies to is the

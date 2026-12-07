@@ -582,7 +582,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { stripLegacyStartFolder } from './utils/legacyStartFolder';
+import { profileScanRoot, stripLegacyStartFolder } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 
 // W3.1 (#270.5): marker the backend connect commands return when the user
@@ -4183,7 +4183,10 @@ const App: React.FC = () => {
           const resolved = resolveUsernameTemplate(prof.initialPath, cp.username);
           scanRoot = usedScanRoot({
             ...scanRootArgs,
-            profileRoot: stripLegacyStartFolder(resolved, prof.providerId, cp.username, prof.host) || resolved || prof.initialPath,
+            // The start folder the connection opens, `/` for a stripped root:
+            // falling back to the legacy path scanned the root a second time
+            // below itself (`/remote.php/dav/files/<user>/` twice).
+            profileRoot: profileScanRoot(resolved ?? prof.initialPath, prof.providerId, cp.username, !!prof.aeroCryptOverlay?.enabled),
           });
         }
         const m = prof.options?.manualTotalBytes;
@@ -6879,6 +6882,19 @@ const App: React.FC = () => {
       : null
   );
 
+  /** Whether saved profile `savedServerId` has an enabled crypt overlay: its
+   * start folder is then opened as written (stripLegacyStartFolder). An
+   * unreadable profile list answers yes, the reading that changes nothing. */
+  const savedProfileCryptBound = async (savedServerId?: string): Promise<boolean> => {
+    if (!savedServerId) return false;
+    try {
+      const profiles = await loadSavedServerProfiles();
+      return !!profiles.find((p) => p.id === savedServerId)?.aeroCryptOverlay?.enabled;
+    } catch {
+      return true;
+    }
+  };
+
   const getEnabledProfileOverlay = async (
     savedServerId?: string,
   ): Promise<{ kind: 'rclone-crypt' | 'aerocrypt'; anchor: string | null } | null> => {
@@ -9247,15 +9263,15 @@ const App: React.FC = () => {
 
         // Resolve any `{username}` placeholder against the actual username
         // before the path enters the connect flow. See resolveUsernameTemplate
-        // doc comment. Then read a start folder saved while its preset
-        // still repeated part of the server URL as basePath as the root
+        // doc comment. Then read a hosted Nextcloud WebDAV root saved as the
+        // start folder as the root, unless the profile is crypt-bound
         // (see stripLegacyStartFolder).
         const qcTemplateResolved = providerStartFolder;
         const resolvedRemoteDir = stripLegacyStartFolder(
           qcTemplateResolved,
           effectiveParams.providerId,
           effectiveParams.username,
-          effectiveParams.server,
+          await savedProfileCryptBound(effectiveParams.savedServerId),
         );
         const providerPayload = await buildProviderParams(effectiveParams, resolvedRemoteDir);
         effectiveParams = providerPayload.effectiveParams;
@@ -21999,15 +22015,15 @@ const App: React.FC = () => {
 
                     // Resolve {username} placeholder before any path enters
                     // the connect flow. See resolveUsernameTemplate doc.
-                    // Then read a start folder saved while its preset still
-                    // repeated part of the server URL as basePath as the root
-                    // (see stripLegacyStartFolder).
+                    // Then read a hosted Nextcloud WebDAV root saved as the
+                    // start folder as the root, unless the profile is
+                    // crypt-bound (see stripLegacyStartFolder).
                     const templateResolved = savedProviderStartFolder;
                     const resolvedSavedInitialPath = stripLegacyStartFolder(
                         templateResolved,
                         normalizedParams.providerId,
                         normalizedParams.username,
-                        normalizedParams.server,
+                        await connectScope.step(() => savedProfileCryptBound(normalizedParams.savedServerId)),
                     );
                     const providerPayload = await connectScope.step(() => buildProviderParams(normalizedParams, resolvedSavedInitialPath, connectScope));
                     const connectedParams = providerPayload.effectiveParams;

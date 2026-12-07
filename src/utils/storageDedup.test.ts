@@ -7,11 +7,13 @@
 // non-crypto hash, Rust uses SHA-256/12): only the aggregation result must
 // agree on the same input data.
 
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { ServerProfile } from '../types';
 import {
     aggregateByDedupKey,
     getStorageDedupKey,
+    hostedNextcloudPresetForHost,
     normalizeHost,
     normalizeUser,
 } from './storageDedup';
@@ -745,5 +747,50 @@ describe('storageDedup', () => {
         expect(getStorageDedupKey(opaqueA)).toBe('webdav:lifetimecloud:id:lc-tok-a');
         expect(getStorageDedupKey(opaqueB)).toBe('webdav:lifetimecloud:id:lc-tok-b');
         expect(aggregateByDedupKey([aliceTemplate, aliceExpanded, bobTemplate]).uniqueCount).toBe(2);
+    });
+});
+
+describe('a generic Nextcloud profile on a hosted preset domain', () => {
+    it.each([
+        ['murena', 'https://murena.io', 'https://murena.io/remote.php/dav/files/alice/'],
+        ['felicloud', 'https://cloud.felicloud.com', 'https://cloud.felicloud.com/remote.php/dav/files/alice/'],
+        ['tabdigital', 'https://fie.nl.tab.digital/remote.php/dav/files/alice/', 'https://fie.nl.tab.digital/remote.php/dav/files/alice/'],
+    ])('keys like the %s preset and counts one quota', (preset, genericHost, presetHost) => {
+        const legacy = make({ id: 'legacy', protocol: 'webdav', providerId: 'nextcloud', host: genericHost,
+            port: 443, username: 'alice', used: 400, total: 1000 });
+        const imported = make({ id: 'imported', protocol: 'webdav', providerId: preset, host: presetHost,
+            port: 443, username: 'alice', used: 400, total: 1000 });
+        expect(getStorageDedupKey(legacy)).toBe(getStorageDedupKey(imported));
+        const summary = aggregateByDedupKey([legacy, imported]);
+        expect(summary.uniqueCount).toBe(1);
+        expect(summary.totalUsed).toBe(400);
+        expect(summary.totalTotal).toBe(1000);
+    });
+
+    it('leaves a lookalike domain a Nextcloud host', () => {
+        expect(hostedNextcloudPresetForHost('https://murena.io.evil.example')).toBeUndefined();
+        expect(hostedNextcloudPresetForHost('https://notmurena.io')).toBeUndefined();
+        expect(getStorageDedupKey(make({ id: 'x', protocol: 'webdav', providerId: 'nextcloud',
+            host: 'https://murena.io.evil.example', port: 443, username: 'alice' })))
+            .toMatch(/^webdav:nextcloud:/);
+    });
+
+    // The rclone import names a remote after its host with this table; the
+    // dedup must read the same one, or a re-import counts as a second drive.
+    it('uses the domain table of nextcloud_preset_for_host', () => {
+        const rust = readFileSync(new URL('../../src-tauri/src/bridge_shared.rs', import.meta.url), 'utf8');
+        const start = rust.indexOf('pub(crate) fn nextcloud_preset_for_host');
+        const body = rust.slice(start, rust.indexOf('\n}\n', start));
+        const rustTable = [...body.matchAll(/\("([^"]+)", "([^"]+)"\)/g)].map(m => [m[1], m[2]]);
+        expect(rustTable.length).toBeGreaterThan(0);
+        for (const [domain, preset] of rustTable) {
+            expect(hostedNextcloudPresetForHost(`https://${domain}`), domain).toBe(preset);
+            expect(hostedNextcloudPresetForHost(`https://sub.${domain}:443/x`), domain).toBe(preset);
+        }
+        const ts = readFileSync(new URL('./storageDedup.ts', import.meta.url), 'utf8');
+        const tsStart = ts.indexOf('const HOSTED_NEXTCLOUD_PRESET_DOMAINS');
+        const tsBody = ts.slice(tsStart, ts.indexOf('];', tsStart));
+        const tsTable = [...tsBody.matchAll(/\['([^']+)', '([^']+)'\]/g)].map(m => [m[1], m[2]]);
+        expect(tsTable).toEqual(rustTable);
     });
 });

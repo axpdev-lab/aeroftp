@@ -3113,11 +3113,14 @@ impl WebDavProvider {
         Ok(payload)
     }
 
+    /// The URL the assembled file is moved to: the one an ordinary upload of
+    /// `final_path` writes, so a profile whose URL already carries the files
+    /// root (`https://host/remote.php/dav/files/<user>/`, every hosted
+    /// Nextcloud preset) keeps it. Composing the path onto the bare origin
+    /// dropped that root and moved the file to `https://host/<path>`.
     fn nextcloud_chunked_destination_url(&self, final_path: &str) -> Option<String> {
-        let base = self.nextcloud_chunked_base_url()?;
-        let rooted = self.resolve_root(final_path);
-        let path = rooted.trim_start_matches('/');
-        Some(format!("{}/{}", base, Self::encode_path(path)))
+        self.nextcloud_chunked_base_url()?;
+        Some(self.build_url(final_path))
     }
 
     /// Make an authenticated request to an arbitrary URL (for OCS / trashbin endpoints
@@ -8990,7 +8993,7 @@ mod tests {
             "/remote.php/dav/files/user/",
             "nextcloud",
             "user",
-            &base,
+            false,
         );
         assert_eq!(start, "/");
         let mut config = test_config(&base);
@@ -13967,6 +13970,50 @@ exit 1
         assert_eq!(
             dest,
             "https://cloud.example.com/remote.php/dav/files/alice/aeroftp-utest/big.bin"
+        );
+    }
+
+    /// The assembly MOVE writes where an ordinary upload of the same path
+    /// writes, for a URL that carries the files root (a hosted Nextcloud
+    /// preset, at the root and at a start folder) and for a root the connect
+    /// discovered under a bare origin.
+    #[test]
+    fn nextcloud_chunked_destination_is_the_ordinary_upload_url() {
+        let full_root = |root: &str| {
+            let mut cfg = test_config("https://murena.io/remote.php/dav/files/alice/");
+            cfg.provider_id = Some("murena".to_string());
+            let mut p = WebDavProvider::new(cfg).unwrap();
+            p.server_root = Some(root.to_string());
+            p
+        };
+        let p = full_root("/");
+        assert_eq!(
+            p.nextcloud_chunked_destination_url("/big.bin").as_deref(),
+            Some("https://murena.io/remote.php/dav/files/alice/big.bin")
+        );
+        assert_eq!(
+            p.nextcloud_chunked_destination_url("/big.bin"),
+            Some(p.build_url("/big.bin"))
+        );
+        let p = full_root("/Docs");
+        assert_eq!(
+            p.nextcloud_chunked_destination_url("/Docs/big.bin")
+                .as_deref(),
+            Some("https://murena.io/remote.php/dav/files/alice/Docs/big.bin")
+        );
+
+        let mut discovered = WebDavProvider::new(test_config("https://cloud.example.com")).unwrap();
+        discovered.config.provider_id = Some("nextcloud".to_string());
+        discovered.server_root = Some("/remote.php/dav/files/alice/".to_string());
+        assert_eq!(
+            discovered
+                .nextcloud_chunked_destination_url("/big.bin")
+                .as_deref(),
+            Some("https://cloud.example.com/remote.php/dav/files/alice/big.bin")
+        );
+        assert_eq!(
+            discovered.nextcloud_chunked_destination_url("/big.bin"),
+            Some(discovered.build_url("/big.bin"))
         );
     }
 

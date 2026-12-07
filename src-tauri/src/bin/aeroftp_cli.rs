@@ -19216,15 +19216,14 @@ fn compare_profiles(
 /// in the second.
 fn pwd_root(profile: &serde_json::Value) -> (String, String, Option<&'static str>) {
     let field = |key: &str| profile.get(key).and_then(|v| v.as_str()).unwrap_or("");
-    // A start folder saved while its preset still repeated part of the host
-    // URL as basePath starts at the root, as the connection does.
+    // The start folder the connection opens (`strip_legacy_start_folder`).
     let base = strip_legacy_start_folder(
         Some(field("initialPath"))
             .filter(|s| !s.is_empty())
             .unwrap_or("/"),
         field("providerId"),
         field("username"),
-        field("host"),
+        ftp_client_gui_lib::crypt_overlay_provider::profile_has_crypt_overlay(profile),
     );
     let base = base.as_str();
     // The same resolver the transfer commands use, so this cannot drift from
@@ -19303,10 +19302,10 @@ mod pwd_root_tests {
         }
     }
 
-    /// A Jianguoyun profile saved with the old `/dav/` basePath starts at the
-    /// root; a folder below it the user chose is kept.
+    /// A Jianguoyun `/dav` start folder is the account's own `dav` folder,
+    /// under any server URL: `pwd` reports it as saved.
     #[test]
-    fn a_legacy_jianguoyun_start_folder_is_the_root() {
+    fn a_jianguoyun_dav_start_folder_is_kept() {
         let profile = |initial: &str, host: &str| {
             json!({
                 "protocol": "webdav",
@@ -19316,15 +19315,60 @@ mod pwd_root_tests {
                 "initialPath": initial,
             })
         };
-        let rooted = "https://dav.jianguoyun.com/dav";
-        assert_eq!(pwd_root(&profile("/dav/", rooted)).0, "/");
-        assert_eq!(
-            pwd_root(&profile("/dav/projects", rooted)).0,
-            "/dav/projects"
-        );
-        // On an origin-only host /dav is a real folder below it, so it is kept.
-        let origin = "https://dav.jianguoyun.com";
-        assert_eq!(pwd_root(&profile("/dav/", origin)).0, "/dav/");
+        for host in [
+            "https://dav.jianguoyun.com/dav",
+            "https://dav.jianguoyun.com",
+        ] {
+            for initial in ["/dav", "/dav/", "/dav/projects"] {
+                assert_eq!(
+                    pwd_root(&profile(initial, host)).0,
+                    initial,
+                    "{initial} on {host}"
+                );
+            }
+        }
+    }
+
+    /// A crypt-bound profile's base is its overlay scope: the start folder is
+    /// not stripped, so a relative path stays inside the encrypted folder.
+    /// Stripped, the base was `/` while the scope stayed `/dav/` (or the
+    /// Nextcloud root), and an upload went outside the scope as plaintext.
+    #[test]
+    fn a_crypt_bound_profile_base_is_its_overlay_scope() {
+        for (provider, initial) in [
+            ("jianguoyun", "/dav/"),
+            ("murena", "/remote.php/dav/files/alice/"),
+            ("nextcloud", "/remote.php/dav/files/alice/"),
+        ] {
+            let profile = json!({
+                "protocol": "webdav",
+                "providerId": provider,
+                "username": "alice",
+                "host": "https://dav.example.test/dav",
+                "initialPath": initial,
+                "aeroCryptOverlay": { "enabled": true, "kind": "rclone-crypt" },
+            });
+            let base = pwd_root(&profile).0;
+            assert_eq!(base, initial, "{provider}");
+            assert_eq!(
+                base,
+                ftp_client_gui_lib::crypt_overlay_provider::profile_overlay_scope(&profile),
+                "{provider}"
+            );
+            let target = super::resolve_cli_remote_path_in(&base, "report.txt", false, None);
+            assert!(
+                target.starts_with(initial.trim_end_matches('/')),
+                "{provider}: {target} leaves the scope {initial}"
+            );
+        }
+        // The same Nextcloud root without a crypt binding opens the root.
+        let plain = json!({
+            "protocol": "webdav",
+            "providerId": "murena",
+            "username": "alice",
+            "initialPath": "/remote.php/dav/files/alice/",
+        });
+        assert_eq!(pwd_root(&plain).0, "/");
     }
 
     /// The root rule belongs to each connection: a Proton Drive base and an
@@ -32209,9 +32253,11 @@ fn profile_value_to_provider_config(
             return Err(code);
         }
     };
-    // A start folder saved while its preset still repeated part of the host
-    // URL as basePath opens the root, as in the GUI (`stripLegacyStartFolder`),
-    // so profiles that predate the fix work without a re-save.
+    // A hosted Nextcloud WebDAV root saved as the start folder opens the root,
+    // as in the GUI (`stripLegacyStartFolder`), so profiles that predate the
+    // fix work without a re-save. A crypt-bound profile keeps its start folder:
+    // its overlay scope is the same `initialPath`, and a stripped base would
+    // send every path outside it, as plaintext.
     let initial_path = strip_legacy_start_folder(
         &initial_path,
         profile
@@ -32219,7 +32265,7 @@ fn profile_value_to_provider_config(
             .and_then(|v| v.as_str())
             .unwrap_or(""),
         &username,
-        &host,
+        ftp_client_gui_lib::crypt_overlay_provider::profile_has_crypt_overlay(profile),
     );
 
     // Load credentials from the scoped user's partition, falling back to the

@@ -603,16 +603,16 @@ fn resolve_profile_target(server_query: &str) -> Result<(String, Option<String>)
     Ok((id, profile_identity(matched)))
 }
 
-/// The start folder a saved profile opens: its `initialPath`, with a start
-/// folder saved while its preset still repeated part of the host URL as
-/// basePath read as the root, as the GUI and the CLI read it.
+/// The start folder a saved profile opens: its `initialPath`, read as the
+/// GUI and the CLI read it (`strip_legacy_start_folder`), as written for a
+/// crypt-bound profile.
 fn profile_initial_path(profile: &serde_json::Value) -> String {
     let field = |key: &str| profile.get(key).and_then(|v| v.as_str());
     crate::profile_loader::strip_legacy_start_folder(
         field("initialPath").unwrap_or("/"),
         field("providerId").unwrap_or(""),
         field("username").unwrap_or(""),
-        field("host").unwrap_or(""),
+        crate::crypt_overlay_provider::profile_has_crypt_overlay(profile),
     )
 }
 
@@ -1335,11 +1335,21 @@ mod tests {
                 "initialPath": initial,
             })
         };
-        assert_eq!(profile_initial_path(&jianguoyun("/dav/")), "/");
+        // A Jianguoyun `/dav` is the account's own `dav` folder.
+        assert_eq!(profile_initial_path(&jianguoyun("/dav/")), "/dav/");
         assert_eq!(
             profile_initial_path(&jianguoyun("/dav/projects")),
             "/dav/projects"
         );
+        // A crypt-bound profile keeps its start folder, the folder its
+        // overlay scope is read from.
+        let bound = serde_json::json!({
+            "providerId": "murena",
+            "username": "alice",
+            "initialPath": "/remote.php/dav/files/alice/",
+            "aeroCryptOverlay": { "enabled": true, "kind": "rclone-crypt" },
+        });
+        assert_eq!(profile_initial_path(&bound), "/remote.php/dav/files/alice/");
     }
 
     #[test]

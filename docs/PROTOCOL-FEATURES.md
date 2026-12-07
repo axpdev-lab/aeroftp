@@ -540,9 +540,9 @@ Nextcloud-compatible WebDAV stacks share a single backend (WebDAV + OCS) and shi
 | Preset | Status | Notes |
 |--------|--------|-------|
 | **Nextcloud** | Stable | Self-hosted WebDAV + OCS, auto-discovery of `/remote.php/dav/files/{username}/` (v3.5.0) |
-| **Felicloud** | Stable | EU-based Nextcloud SaaS (v3.1.6), share links + trash via OCS API (versions app off) |
+| **Felicloud** | Stable | EU-based Nextcloud SaaS (v3.1.6), share links via OCS API, trash via WebDAV (`/remote.php/dav/trashbin/`), versions app off |
 | **TAB.DIGITAL** | Stable | EU / GDPR Nextcloud SaaS (v3.7.4), 8 GB free, OCS badge, Felicloud-parity Edit form, healthCheckUrl preset |
-| **Murena Workspace** | Stable | EU-based Nextcloud SaaS (murena.io), 1 GB free, OCS badge, share links + trash via OCS API (versions app off) |
+| **Murena Workspace** | Stable | EU-based Nextcloud SaaS (murena.io), 1 GB free, OCS badge, share links via OCS API, trash via WebDAV (`/remote.php/dav/trashbin/`), versions app off |
 | **Jianguoyun** | Stable | China-based WebDAV |
 | **InfiniCLOUD** | Stable | Japan-based Nextcloud-derivative, 25 GB free, REST v2 (Muramasa) auto-discovery + real-time quota (v3.7.0) |
 | **Seafile** | Stable | Self-hosted or cloud, WebDAV via `seafdav` endpoint |

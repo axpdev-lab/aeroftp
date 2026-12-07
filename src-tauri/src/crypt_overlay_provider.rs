@@ -5374,6 +5374,87 @@ pub(crate) mod tests {
         }
     }
 
+    /// A crypt-bound legacy profile (a Jianguoyun `/dav/`, a hosted Nextcloud
+    /// root) opens its saved start folder, so an upload relative to that base
+    /// lands under the overlay scope with an encrypted name. The base that
+    /// read the folder as the root (`/`) put the same upload at `/report.txt`
+    /// in plaintext, outside the scope: the control below.
+    #[tokio::test]
+    async fn a_crypt_bound_legacy_start_folder_keeps_uploads_encrypted_in_scope() {
+        for (provider_id, initial) in [
+            ("jianguoyun", "/dav/"),
+            ("murena", "/remote.php/dav/files/alice/"),
+        ] {
+            let profile = serde_json::json!({
+                "protocol": "webdav",
+                "providerId": provider_id,
+                "username": "alice",
+                "initialPath": initial,
+                "aeroCryptOverlay": { "enabled": true, "kind": "rclone-crypt" },
+            });
+            let base = crate::profile_loader::strip_legacy_start_folder(
+                initial,
+                provider_id,
+                "alice",
+                profile_has_crypt_overlay(&profile),
+            );
+            let scope = profile_overlay_scope(&profile);
+            assert_eq!(base, scope, "{provider_id}: base and scope agree");
+
+            let dir = std::env::temp_dir().join(format!("crypt_legacy_{}", uuid::Uuid::new_v4()));
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let local = dir.join("report.txt");
+            tokio::fs::write(&local, b"quarterly figures")
+                .await
+                .unwrap();
+
+            let upload_via = |base: String| {
+                let scope = scope.clone();
+                let local = local.clone();
+                async move {
+                    let mut mem = MemProvider::new();
+                    mem.seed_raw_dir(scope.trim_end_matches('/'));
+                    let mut provider = CryptOverlayProvider::new(
+                        Box::new(mem),
+                        rclone_keys(FilenameEncryption::Standard, true, ""),
+                        &scope,
+                    );
+                    let target = format!("{}/report.txt", base.trim_end_matches('/'));
+                    provider
+                        .upload(local.to_str().unwrap(), &target, None)
+                        .await
+                        .unwrap();
+                    let mem = provider
+                        .inner
+                        .as_any_mut()
+                        .downcast_mut::<MemProvider>()
+                        .unwrap();
+                    let keys: Vec<String> = mem.files.lock().unwrap().keys().cloned().collect();
+                    keys
+                }
+            };
+
+            let stored = upload_via(base.clone()).await;
+            assert_eq!(stored.len(), 1, "{provider_id}: {stored:?}");
+            let under = format!("{}/", scope.trim_end_matches('/'));
+            assert!(
+                stored[0].starts_with(&under),
+                "{provider_id}: {stored:?} outside {under}"
+            );
+            assert!(
+                !stored[0].ends_with("report.txt"),
+                "{provider_id}: plaintext name {stored:?}"
+            );
+
+            // Control: the stripped base sends the upload outside the scope,
+            // where the overlay writes the plaintext name.
+            let stripped = upload_via("/".to_string()).await;
+            assert_eq!(stripped, vec!["/report.txt".to_string()], "{provider_id}");
+
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
     /// rclone `off`+suffix, both forms of one name on the wire: `x.bin` in the
     /// trash and a live folder `x`. The purge asked for `x` takes the trashed
     /// file and never the live folder.

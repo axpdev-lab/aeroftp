@@ -287,6 +287,25 @@ const defaultPort = (proto: ProviderType): number => {
 };
 
 /**
+ * Hosted Nextcloud presets by the domain they live on. Held equal to the table
+ * in `nextcloud_preset_for_host` (src-tauri/src/bridge_shared.rs), which names
+ * an imported rclone remote after its host.
+ */
+const HOSTED_NEXTCLOUD_PRESET_DOMAINS: ReadonlyArray<readonly [string, string]> = [
+    ['murena.io', 'murena'],
+    ['felicloud.com', 'felicloud'],
+    ['tab.digital', 'tabdigital'],
+];
+
+/** The hosted Nextcloud preset whose domain `host` is on, the domain itself or a subdomain. */
+export const hostedNextcloudPresetForHost = (host: string | undefined): string | undefined => {
+    const authority = normalizeHost(host);
+    const bare = authority.split(':')[0].replace(/\.+$/, '');
+    return HOSTED_NEXTCLOUD_PRESET_DOMAINS
+        .find(([domain]) => bare === domain || bare.endsWith(`.${domain}`))?.[1];
+};
+
+/**
  * Compute the canonical dedup key for `server`. See the Phase 4 handoff for
  * the per-category formula. The fallback is `id:<profileId>` so distinct
  * profiles never collapse by mistake.
@@ -295,7 +314,15 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
     const proto = (server.protocol || 'ftp') as ProviderType;
     // A stored alias (`fastly-object-storage`) keys like its preset, or one
     // account counts twice, once per spelling. Mirrors the Rust `dedup_key`.
-    const providerId = canonicalPresetId(server.providerId) ?? undefined;
+    const canonical = canonicalPresetId(server.providerId) ?? undefined;
+    // A generic Nextcloud profile on a hosted preset's domain is that preset's
+    // drive: it keys like the preset, as in the Rust `dedup_key`, or the profile
+    // saved before the preset existed and the one an rclone import names after
+    // the host count one account twice.
+    const hostedPreset = canonical === 'nextcloud' && proto === 'webdav'
+        ? hostedNextcloudPresetForHost(server.host)
+        : undefined;
+    const providerId = hostedPreset ? (canonicalPresetId(hostedPreset) ?? hostedPreset) : canonical;
     const userNorm = normalizeUser(server.username);
     const userOrId = userNorm || `id:${server.id}`;
 

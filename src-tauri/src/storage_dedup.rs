@@ -363,6 +363,22 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
             .map(crate::connection_manifest::canonical_preset_id),
         ..profile.clone()
     };
+    // A generic Nextcloud profile on a hosted preset's domain (murena.io,
+    // felicloud.com, tab.digital) is that preset's drive: it keys like the
+    // preset, or the profile saved before the preset existed and the one an
+    // rclone import names after the host (`nextcloud_preset_for_host`) count
+    // one account twice.
+    let profile = &ProfileView {
+        provider_id: match profile.provider_id {
+            Some("nextcloud") if profile.protocol == "webdav" => {
+                crate::bridge_shared::nextcloud_preset_for_host(profile.host)
+                    .map(crate::connection_manifest::canonical_preset_id)
+                    .or(profile.provider_id)
+            }
+            other => other,
+        },
+        ..profile.clone()
+    };
     let proto = profile.protocol;
     let user_norm = normalize_user(profile.username);
     let user_or_id = || -> String {
@@ -1322,6 +1338,55 @@ mod tests {
             None,
         );
         assert_eq!(dedup_key(&embedded443), dedup_key(&a));
+    }
+
+    /// A generic Nextcloud profile saved on a hosted preset's domain and the
+    /// preset profile an rclone import names after that host are one drive:
+    /// one key, one quota in the summary. A lookalike domain keeps its own.
+    #[test]
+    fn a_generic_nextcloud_profile_on_a_preset_domain_keys_like_the_preset() {
+        let view = |id: &'static str, provider: &'static str, host: &'static str| ProfileView {
+            id,
+            protocol: "webdav",
+            provider_id: Some(provider),
+            host,
+            port: 443,
+            username: "alice",
+            used: Some(400),
+            total: Some(1_000),
+        };
+        for (preset, generic_host, preset_host) in [
+            (
+                "murena",
+                "https://murena.io",
+                "https://murena.io/remote.php/dav/files/alice/",
+            ),
+            (
+                "felicloud",
+                "https://cloud.felicloud.com",
+                "https://cloud.felicloud.com/remote.php/dav/files/alice/",
+            ),
+            (
+                "tabdigital",
+                "https://fie.nl.tab.digital/remote.php/dav/files/alice/",
+                "https://fie.nl.tab.digital/remote.php/dav/files/alice/",
+            ),
+        ] {
+            let legacy = view("legacy", "nextcloud", generic_host);
+            let imported = view("imported", preset, preset_host);
+            assert_eq!(dedup_key(&legacy), dedup_key(&imported), "{preset}");
+            let summary = aggregate(&[legacy, imported]);
+            assert_eq!(summary.unique_count, 1, "{preset}");
+            assert_eq!(summary.total_used, 400, "{preset}");
+            assert_eq!(summary.total_total, 1_000, "{preset}");
+        }
+        // Only the preset's own domain: a lookalike stays a Nextcloud host.
+        let lookalike = view("x", "nextcloud", "https://murena.io.evil.example");
+        assert_ne!(
+            dedup_key(&lookalike),
+            dedup_key(&view("m", "murena", "https://murena.io"))
+        );
+        assert!(dedup_key(&lookalike).starts_with("webdav:nextcloud:"));
     }
 
     #[test]
