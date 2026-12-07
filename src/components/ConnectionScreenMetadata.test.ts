@@ -571,32 +571,9 @@ describe('Puter WebDAV credential guidance and Advanced Server override', () => 
     it('renders username and password helpText for puter-webdav', async () => {
         await renderPuterNewConnection();
         const text = container.textContent || '';
-        expect(text).toContain('Token auth: use -token as the username (literal)');
-        expect(text).toMatch(/appended verification codes expire and may stop authenticating/i);
-        expect(text).toContain('-token');
-    });
-
-    it('allows unlocking and overriding Server under Advanced Options for token auth', async () => {
-        await renderPuterNewConnection();
-        const toggle = button('protocol.advanced');
-        await act(async () => toggle.click());
-
-        const serverInput = container.querySelector<HTMLInputElement>('input[placeholder="https://dav.puter.com/{username}"]')!;
-        expect(serverInput).toBeDefined();
-        expect(serverInput.disabled).toBe(true);
-
-        const editBtn = button('common.edit');
-        await act(async () => editBtn.click());
-
-        const unlockBtn = button('protocol.advancedUnlock');
-        await act(async () => unlockBtn.click());
-
-        expect(serverInput.disabled).toBe(false);
-        await act(async () => {
-            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(serverInput, 'https://dav.puter.com/myuser');
-            serverInput.dispatchEvent(new Event('input', { bubbles: true }));
-        });
-        expect(serverInput.value).toBe('https://dav.puter.com/myuser');
+        expect(text).toContain('API token');
+        expect(text).toContain('not your email');
+        expect(text).not.toContain('-token');
     });
 });
 
@@ -763,17 +740,6 @@ describe('a preset text names the controls its form renders', () => {
         expect(placeholders).toContain(`Press ${label('connection.discovery.fetch')} to list your folders`);
         expect([...container.querySelectorAll('button')].some(b => b.textContent?.includes(label('connection.discovery.fetch')))).toBe(true);
     });
-
-    it('sends Puter token auth to the field the WebDAV form labels Endpoint URL, behind Advanced', async () => {
-        const puter = PROVIDERS.find(provider => provider.id === 'puter-webdav')!;
-        await renderPreset(puter);
-        const help = resolvePresetText(puter.fields!.find(field => field.key === 'password')!.helpText!, puter, label);
-        expect(container.textContent).toContain(help);
-        expect(help).toContain('set [connection.endpointUrl] to https://dav.puter.com/<username> under [protocol.advanced] ([common.edit], then [protocol.advancedUnlock])');
-        await act(async () => button(label('protocol.advanced')).click());
-        const server = container.querySelector<HTMLInputElement>('input[placeholder="https://dav.puter.com/{username}"]')!;
-        expect(server.closest('div')!.querySelector('label')!.textContent).toBe(label('connection.endpointUrl'));
-    });
 });
 
 describe('an S3 endpoint the user must type is in the main form, not under Advanced', () => {
@@ -803,6 +769,87 @@ describe('an S3 endpoint the user must type is in the main form, not under Advan
         const label = provider.fields?.find(field => field.key === 'endpoint')?.label || 'protocol.s3Endpoint';
         const shown = [...container.querySelectorAll('label')].some(element => element.textContent?.trim() === label);
         expect(shown, `${provider.id}: ${label} before Advanced`).toBe(!!provider.isGeneric || presetNeedsUserEndpoint(provider));
+    });
+});
+
+describe('the S3 Advanced menu holds Path-Style URLs on every preset that shows an endpoint row', () => {
+    async function renderS3(provider: ProviderConfig) {
+        function Harness() {
+            const [params, setParams] = useState<ConnectionParams>({
+                protocol: 's3', providerId: provider.id, server: '', username: '', password: '',
+            });
+            const [dirs, setDirs] = useState({ remoteDir: '', localDir: '' });
+            return React.createElement(ConnectionScreen, {
+                connectionParams: params,
+                quickConnectDirs: dirs,
+                loading: false,
+                onConnectionParamsChange: setParams,
+                onQuickConnectDirsChange: setDirs,
+                onConnect: vi.fn(),
+            });
+        }
+        await act(async () => root.render(React.createElement(Harness)));
+    }
+
+    const labels = () => [...container.querySelectorAll('label')].map(element => element.textContent?.trim() || '');
+    const countLabel = (text: string) => labels().filter(label => label === text).length;
+    const endpointLabel = (provider: ProviderConfig) =>
+        provider.fields?.find(field => field.key === 'endpoint')?.label || 'protocol.s3Endpoint';
+
+    // Presets whose endpoint the user must type per account/branch: the
+    // endpoint stays in the main form, Path-Style moves under Advanced.
+    const userEndpointPresets = ['neon-s3', 'backblaze', 'oracle-cloud', 'storj']
+        .map(id => PROVIDERS.find(provider => provider.id === id)!);
+
+    it.each(userEndpointPresets.map(provider => [provider.id, provider] as const))(
+        '%s keeps its endpoint in the main form and moves Path-Style under Advanced', async (_id, provider) => {
+            await renderS3(provider);
+            const label = endpointLabel(provider);
+            expect(countLabel(label), `${provider.id}: endpoint in main form`).toBe(1);
+            expect(countLabel('protocol.pathStyle'), `${provider.id}: Path-Style hidden before Advanced`).toBe(0);
+            await act(async () => button('protocol.advanced').click());
+            expect(countLabel('protocol.pathStyle'), `${provider.id}: Path-Style inside Advanced`).toBe(1);
+            // No unlock-gated endpoint override inside Advanced: the endpoint is
+            // already editable in the main form, so exactly one endpoint label.
+            expect(countLabel(label), `${provider.id}: no endpoint copy inside Advanced`).toBe(1);
+            // And Path-Style URLs is not locked behind Edit + Unlock here:
+            // the gate only guards an endpoint managed under Advanced.
+            const pathStyleBox = [...container.querySelectorAll('label')]
+                .find(element => element.textContent?.trim() === 'protocol.pathStyle')
+                ?.querySelector('[role="checkbox"]');
+            expect(pathStyleBox?.getAttribute('aria-disabled'), `${provider.id}: Path-Style enabled without Edit`).toBe('false');
+            const editButtons = [...container.querySelectorAll('button')]
+                .filter(element => element.textContent?.trim() === 'common.edit');
+            expect(editButtons, `${provider.id}: no Edit gate on a main-form endpoint`).toHaveLength(0);
+        },
+    );
+
+    it('filebase keeps Advanced with the locked endpoint and Path-Style inside', async () => {
+        const filebase = PROVIDERS.find(provider => provider.id === 'filebase')!;
+        await renderS3(filebase);
+        const label = endpointLabel(filebase);
+        expect(countLabel(label), 'filebase: endpoint hidden before Advanced').toBe(0);
+        expect(countLabel('protocol.pathStyle'), 'filebase: Path-Style hidden before Advanced').toBe(0);
+        await act(async () => button('protocol.advanced').click());
+        expect(countLabel(label), 'filebase: endpoint inside Advanced').toBe(1);
+        expect(countLabel('protocol.pathStyle'), 'filebase: Path-Style inside Advanced').toBe(1);
+        const endpoint = [...container.querySelectorAll('label')]
+            .find(element => element.textContent?.trim() === label)!
+            .closest('div')!.parentElement!.querySelector<HTMLInputElement>('input')!;
+        expect(endpoint.disabled, 'filebase: preset endpoint locked until Edit + Unlock').toBe(true);
+    });
+
+    it('neon-s3 stacks Region and S3 Endpoint full width instead of a half-width row', async () => {
+        const neon = PROVIDERS.find(provider => provider.id === 'neon-s3')!;
+        await renderS3(neon);
+        const regionLabel = [...container.querySelectorAll('label')]
+            .find(element => element.textContent?.trim() === (neon.fields!.find(field => field.key === 'region')!.label || 'protocol.region'))!;
+        const row = regionLabel.parentElement!.parentElement!;
+        expect(row.className).not.toContain('grid-cols-2');
+        expect(row.className).toContain('space-y-3');
+        // Both fields are main-form controls in that row: region select plus endpoint input.
+        expect(row.querySelectorAll('select').length).toBe(1);
+        expect(row.querySelectorAll('input').length).toBe(1);
     });
 });
 

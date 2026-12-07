@@ -398,7 +398,24 @@
                 "refused": "모드가 전환되지 않았습니다",
                 "copyKeptTitle": "시작 폴더 유지됨",
                 "copyKept": "시작 폴더 {path}에 해당하는 항목이 {mode} 모드에 없어 그대로 유지되었습니다."
-            }
+            },
+            "fieldPatternInvalid": "이 값은 이 필드에 올바르지 않은 것 같습니다",
+            "puterUsernameIsEmail": "이것은 이메일 주소입니다: Puter에는 Puter 사용자 이름이 필요합니다 (Settings > Account > Username)",
+            "resetEndpointToDefault": "기본값으로 재설정",
+            "fieldExpectsEmail": "이 필드에는 계정의 이메일 주소를 입력하세요",
+            "fieldNotEmail": "여기에 이메일이 아닌 사용자 이름을 입력하세요",
+            "fieldAwsAccessKeyId": "AWS access key ID는 AKIA 또는 ASIA로 시작하며 20자입니다",
+            "fieldR2AccountId": "Cloudflare 계정 ID는 32자리 16진수입니다"
+        },
+        "connectUrl": {
+            "title": "URL에 연결",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "로그인 스킴이 일치하는 저장된 프로필을 엽니다",
+            "password": "비밀번호(선택 사항, 금고에 저장됨)",
+            "inlinePasswordWarning": "이 URL에는 평문 비밀번호가 포함되어 있습니다. 비밀번호 필드 또는 저장된 프로필을 사용하여 비밀번호가 URL에 노출되지 않게 하세요.",
+            "saveToServers": "내 서버에 저장",
+            "profileName": "프로필 이름",
+            "saveSignInHint": "로그인 스킴은 기존 저장된 프로필을 엽니다"
         },
         "browser": {
             "remote": "원격",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "{count}개의 전송이 복원되었습니다. 재개하면 필요 시 저장된 서버에 연결한 뒤 다시 실행합니다. 버리면 제거됩니다.",
             "resumeRestoredAll": "모두 재개",
             "discardRestored": "삭제",
-            "resumeConnectConfirm": "\"{name}\"에 연결하고 {count}개의 전송을 재개할까요?",
             "connectAndResume": "연결 및 재개",
             "resumeNeedsConnection": "먼저 서버에 연결한 다음 이 전송을 재개하세요.",
             "resumeNoProfile": "이 전송에는 저장된 서버 프로필이 없습니다. 수동으로 연결한 다음 재개하세요.",
@@ -771,7 +787,9 @@
             "failedCount": "{count}개 실패",
             "queuedForAnotherServer": "시작되지 않음: 이 전송은 다른 서버 또는 계정용으로 대기열에 있었습니다. 해당 탭으로 돌아간 다음 다시 시도하세요.",
             "queuedOverlayChanged": "시작되지 않음: 이 전송이 대기열에 추가될 때 사용된 암호화 오버레이가 잠겨 있거나 더 이상 이 폴더를 포함하지 않습니다. 해당 서버에서 잠금을 해제한 후 다시 시도하세요.",
-            "pasteFromAnotherServer": "붙여넣지 않음: 이 파일들은 현재 활성 상태가 아닌 서버, 계정 또는 암호화 오버레이에서 잘라내거나 복사되었습니다. 해당 탭으로 돌아간 다음 다시 붙여넣으세요."
+            "pasteFromAnotherServer": "붙여넣지 않음: 이 파일들은 현재 활성 상태가 아닌 서버, 계정 또는 암호화 오버레이에서 잘라내거나 복사되었습니다. 해당 탭으로 돌아간 다음 다시 붙여넣으세요.",
+            "resumeConnectConfirm_one": "\"{name}\"에 연결하고 {count}개 전송을 다시 시작하시겠습니까?",
+            "resumeConnectConfirm_many": "\"{name}\"에 연결하고 {count}개 전송을 다시 시작하시겠습니까?"
         },
         "settings": {
             "title": "설정",
@@ -1442,7 +1460,11 @@
             "templateSelectProfile": "{name} 가져오기",
             "exportAccountUnbound": "프로필 목록이 계정에 연결되어 있지 않아 아무것도 내보내지 않았습니다.",
             "exportAccountChanged": "활성 계정이 변경되어 아무것도 내보내지 않았습니다.",
-            "exportAccountChangedDuringSave": "저장 대화 상자가 열려 있는 동안 활성 계정이 변경되어 아무것도 내보내지 않았습니다."
+            "exportAccountChangedDuringSave": "저장 대화 상자가 열려 있는 동안 활성 계정이 변경되어 아무것도 내보내지 않았습니다.",
+            "autostartStoreDesc": "Microsoft Store 버전에서는 시작을 패키지(StartupTask)가 관리합니다.",
+            "autostartStoreDisabledByUser": "Windows에서 AeroFTP 시작이 꺼져 있습니다. 작업 관리자 > 시작 앱에서 켠 후 설정을 다시 여세요.",
+            "autostartStoreDisabledByPolicy": "장치 정책(그룹 정책)으로 인해 시작이 차단되었습니다. 관리자에게 문의하세요.",
+            "fileAssociationIntegrationStore": "파일 형식은 Microsoft Store 패키지에 의해 등록됩니다. 설정 > 앱 > 기본 앱에서 기본값을 변경하세요."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2140,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} ({percent}% 증가)",
             "extract_details": "{input} → {output} (압축 해제됨)",
             "download_details": "({size}, {seconds}초)",
-            "transfer_details": "({time} 동안 {size})"
+            "transfer_details": "({time} 동안 {size})",
+            "download_error_reason": "{filename} 다운로드 실패: {reason}",
+            "upload_error_reason": "{filename} 업로드 실패: {reason}"
         },
         "protocol": {
             "selectProtocol": "프로토콜 선택...",
@@ -2437,7 +2461,7 @@
             "trustPasvAddressHelp": "끔: 데이터 연결은 curl처럼 연결한 호스트로 향합니다. 다른 주소에서 데이터를 보내는 서버에만 켜세요.",
             "discoverFastly": "Fastly Object Storage: 12개 리전의 S3 호환 스토리지 (5 GB 무료, 카드 필요)",
             "discoverNeon": "Neon Object Storage: 프로젝트 브랜치별 S3 호환 스토리지 (프로젝트당 5 GB 무료)",
-            "discoverPuter": "WebDAV를 통한 Puter 클라우드 스토리지 (25 MB 무료, 카드 불필요)",
+            "discoverPuter": "WebDAV를 통한 Puter 클라우드 스토리지 (200 MB 무료, 카드 불필요)",
             "discoverLifetimeCloud": "WebDAV를 통한 LifetimeCloud 스토리지 (1 GB 무료, 카드 불필요)",
             "discoverCoritan": "Coritan Object Storage: 6개 리전의 S3 호환 스토리지 (10 GB 무료, 카드 불필요)"
         },
@@ -4212,7 +4236,8 @@
             "invalid2FACode": "잘못된 2FA 코드입니다. 다시 시도해 주세요.",
             "lockFailed": "잠금에 실패했습니다. 계정 또는 보관함이 이미 잠겨 있을 수 있습니다. 다시 시도하기 전에 상태를 확인하세요.",
             "lockNotConfigured": "잠글 수 있는 잠금 해제된 계정이나 마스터 비밀번호가 설정된 보관함이 없습니다.",
-            "lockContextChanged": "요청 중에 계정 또는 잠금 설정이 변경되었습니다. 다시 시도하기 전에 현재 상태를 확인하세요."
+            "lockContextChanged": "요청 중에 계정 또는 잠금 설정이 변경되었습니다. 다시 시도하기 전에 현재 상태를 확인하세요.",
+            "throttled": "잘못된 비밀번호를 너무 많이 입력했습니다. {seconds}초 후에 다시 시도하세요."
         },
         "folderOverwrite": {
             "title": "폴더가 이미 존재합니다",
@@ -4546,7 +4571,9 @@
                 "knownHostsExists": "존재함 (~/.ssh/known_hosts)",
                 "snapPackage": "Snap 패키지",
                 "tauriRuntime": "Tauri 런타임",
-                "browser": "브라우저"
+                "browser": "브라우저",
+                "installFormat": "설치",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "모든 수준",
@@ -4612,6 +4639,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "URL에 연결...",
             "file": "파일",
             "edit": "편집",
             "view": "보기",

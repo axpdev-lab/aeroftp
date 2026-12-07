@@ -398,7 +398,24 @@
                 "refused": "Način ni bil preklopljen",
                 "copyKeptTitle": "Začetna mapa ohranjena",
                 "copyKept": "Začetna mapa {path} nima ustreznice v načinu {mode} in je bila ohranjena nespremenjena."
-            }
+            },
+            "fieldPatternInvalid": "Ta vrednost ne izgleda pravilno za to polje",
+            "puterUsernameIsEmail": "To je e-poštni naslov: Puter potrebuje vaše uporabniško ime za Puter (Settings > Account > Username)",
+            "resetEndpointToDefault": "Ponastavi na privzeto",
+            "fieldExpectsEmail": "To polje pričakuje e-poštni naslov vašega računa",
+            "fieldNotEmail": "Tukaj uporabite svoje uporabniško ime, ne e-poštnega naslova",
+            "fieldAwsAccessKeyId": "AWS access key ID se začne z AKIA ali ASIA in ima 20 znakov",
+            "fieldR2AccountId": "ID računa Cloudflare ima 32 heksadecimalnih znakov"
+        },
+        "connectUrl": {
+            "title": "Poveži z URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Sheme prijave odprejo ustrezen shranjen profil",
+            "password": "Geslo (izbirno, shranjeno v trezorju)",
+            "inlinePasswordWarning": "Ta URL vsebuje geslo v čistem besedilu. Uporabi polje Geslo ali shranjen profil, da geslo ne konča v URL-ju.",
+            "saveToServers": "Shrani v Moje strežnike",
+            "profileName": "Ime profila",
+            "saveSignInHint": "Sheme prijave odprejo obstoječi shranjen profil"
         },
         "browser": {
             "remote": "Oddaljeno",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "Obnovljeni prenosi: {count}. Nadaljevanje se po potrebi poveže s shranjenim strežnikom in jih nato znova zažene. Zavrži jih odstrani.",
             "resumeRestoredAll": "Nadaljuj vse",
             "discardRestored": "Zavrzi",
-            "resumeConnectConfirm": "Povezati se s »{name}« in nadaljevati prenose ({count})?",
             "connectAndResume": "Poveži in nadaljuj",
             "resumeNeedsConnection": "Najprej se povežite s strežnikom, nato nadaljujte ta prenos.",
             "resumeNoProfile": "Ta prenos nima shranjenega profila strežnika. Povežite se ročno, nato nadaljujte.",
@@ -771,7 +787,9 @@
             "failedCount": "Neuspešno: {count}",
             "queuedForAnotherServer": "Ni zagnano: ta prenos je bil v čakalni vrsti za drug strežnik ali račun. Vrnite se na njegov zavihek in poskusite znova.",
             "queuedOverlayChanged": "Ni zagnano: šifrirani overlay, pod katerim je bil ta prenos postavljen v čakalno vrsto, je zaklenjen ali te mape ne pokriva več. Odklenite ga na tem strežniku in poskusite znova.",
-            "pasteFromAnotherServer": "Ni prilepljeno: te datoteke so bile izrezane ali kopirane na strežniku, računu ali šifriranem sloju, ki trenutno ni aktiven. Vrnite se na njegov zavihek in prilepite znova."
+            "pasteFromAnotherServer": "Ni prilepljeno: te datoteke so bile izrezane ali kopirane na strežniku, računu ali šifriranem sloju, ki trenutno ni aktiven. Vrnite se na njegov zavihek in prilepite znova.",
+            "resumeConnectConfirm_one": "Poveži se z \"{name}\" in nadaljuj {count} prenos?",
+            "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?"
         },
         "settings": {
             "title": "Nastavitve",
@@ -1442,7 +1460,11 @@
             "templateSelectProfile": "Uvozi {name}",
             "exportAccountUnbound": "Seznam profilov ni povezan z računom; nič ni bilo izvoženo.",
             "exportAccountChanged": "Aktivni račun se je spremenil; nič ni bilo izvoženo.",
-            "exportAccountChangedDuringSave": "Aktivni račun se je spremenil, medtem ko je bilo pogovorno okno za shranjevanje odprto; nič ni bilo izvoženo."
+            "exportAccountChangedDuringSave": "Aktivni račun se je spremenil, medtem ko je bilo pogovorno okno za shranjevanje odprto; nič ni bilo izvoženo.",
+            "autostartStoreDesc": "V različici Microsoft Store zagon upravlja paket (StartupTask).",
+            "autostartStoreDisabledByUser": "Zagon je onemogočen za AeroFTP v sistemu Windows. Omogočite ga v Upravitelj opravil > Zagonske aplikacije, nato znova odprite Nastavitve.",
+            "autostartStoreDisabledByPolicy": "Zagon je blokiran s pravilnikom naprave (pravilnik skupine). Obrnite se na skrbnika.",
+            "fileAssociationIntegrationStore": "Vrste datotek registrira paket Microsoft Store; spremenite privzete nastavitve v Nastavitve > Aplikacije > Privzete aplikacije."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2140,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (povečano za {percent}%)",
             "extract_details": "{input} → {output} (razširjeno)",
             "download_details": "({size} v {seconds} s)",
-            "transfer_details": "({size} v {time})"
+            "transfer_details": "({size} v {time})",
+            "download_error_reason": "Prenos {filename} ni uspel: {reason}",
+            "upload_error_reason": "Nalaganje {filename} ni uspelo: {reason}"
         },
         "protocol": {
             "selectProtocol": "Izberi protokol...",
@@ -2437,7 +2461,7 @@
             "trustPasvAddressHelp": "Izklopljeno: podatkovne povezave gredo na gostitelja, s katerim ste se povezali, kot počne curl. Vklopite le za strežnik, ki pošilja podatke z drugega naslova.",
             "discoverFastly": "Fastly Object Storage: shramba, združljiva z S3, v 12 regijah (5 GB brezplačno, potrebna kartica)",
             "discoverNeon": "Neon Object Storage: shrambe, združljive s S3, za vsako vejo projekta (5 GB brezplačno na projekt)",
-            "discoverPuter": "Puter oblaka shranjevanje prek WebDAV-a (25 MB brezplačno, brez kartice)",
+            "discoverPuter": "Shranjevanje v oblaku Puter prek WebDAV-a (200 MB brezplačno, brez kartice)",
             "discoverLifetimeCloud": "Shramba LifetimeCloud prek WebDAV (1 GB brezplačno, brez kartice)",
             "discoverCoritan": "Coritan Object Storage: shramba, združljiva z S3, v 6 regijah (10 GB brezplačno, brez kartice)"
         },
@@ -4212,7 +4236,8 @@
             "invalid2FACode": "Neveljavna koda 2FA. Poskusite znova.",
             "lockFailed": "Zaklepanje ni uspelo. Vaš račun ali trezor sta morda že zaklenjena. Pred ponovnim poskusom preverite njuno stanje.",
             "lockNotConfigured": "Za zaklepanje ni na voljo noben odklenjen račun ali trezor z glavnim geslom.",
-            "lockContextChanged": "Račun ali nastavitve zaklepanja so se med zahtevo spremenile. Pred ponovnim poskusom preverite trenutno stanje."
+            "lockContextChanged": "Račun ali nastavitve zaklepanja so se med zahtevo spremenile. Pred ponovnim poskusom preverite trenutno stanje.",
+            "throttled": "Preveč napačnih gesel. Poskusite znova čez {seconds} s."
         },
         "folderOverwrite": {
             "title": "Mapa že obstaja",
@@ -4546,7 +4571,9 @@
                 "knownHostsExists": "Obstaja (~/.ssh/known_hosts)",
                 "snapPackage": "Paket Snap",
                 "tauriRuntime": "Izvajalno okolje Tauri",
-                "browser": "Brskalnik"
+                "browser": "Brskalnik",
+                "installFormat": "Namestitev",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Vse ravni",
@@ -4612,6 +4639,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Poveži z URL...",
             "file": "Datoteka",
             "edit": "Uredi",
             "view": "Pogled",

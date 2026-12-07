@@ -195,7 +195,7 @@ fn frontend_options(
 /// of the connection a launch request describes, built through the same
 /// `to_provider_config` the connect runs, from the fields the webview passes
 /// back unchanged (the port the way it fills an absent one: the protocol's).
-fn launch_destination(
+pub(crate) fn launch_destination(
     protocol: &str,
     server: &str,
     port: u16,
@@ -216,6 +216,17 @@ fn launch_destination(
             "region": text("region"),
             "endpoint": text("endpoint"),
             "path_style": options.get("pathStyle").and_then(serde_json::Value::as_bool),
+            // The transport and the TLS checks travel with the destination:
+            // a webdavs handle must not bind to a cleartext http connect, and
+            // a connection that turns certificate checks off is refused.
+            "tls_mode": text("webdavScheme"),
+            "verify_cert": options.get("verifyCert").and_then(serde_json::Value::as_bool),
+            "allow_cleartext_endpoint": options
+                .get("allowCleartextEndpoint")
+                .and_then(serde_json::Value::as_bool),
+            "allow_cleartext_storage": options
+                .get("allowCleartextStorage")
+                .and_then(serde_json::Value::as_bool),
         }))
         .map_err(|err| err.to_string())?;
     crate::launch_url::launch_secret::secret_destination(&params.to_provider_config()?)
@@ -273,6 +284,12 @@ pub fn parse_remote_url(raw: &str) -> Option<OpenRequest> {
     };
     let mut options = frontend_options(&target);
     let mut pending_secret = None;
+    // A password spelled in the URL itself never enters the request the
+    // webview reads either: like an environment or AWS-chain secret it gets
+    // a handle bound to this connection, held in Rust
+    // (`launch_url::launch_secret`), and provider_connect reads it again
+    // there.
+    let mut pending_inline: Option<String> = None;
     let (username, password, provider_id) = if protocol == "s3" {
         let credentials = target.s3_credentials();
         if let Some(region) = credentials.region {
@@ -281,8 +298,8 @@ pub fn parse_remote_url(raw: &str) -> Option<OpenRequest> {
         // A secret from the AWS tools' chain (`AWS_*`, `~/.aws`) or from
         // AEROFTP_PASSWORD never enters the request the webview reads: it
         // carries a handle bound to this connection, and provider_connect
-        // reads the secret again in Rust (`launch_url::launch_secret`). A
-        // URL password travels in the request, as the URL itself does.
+        // reads the secret again in Rust (`launch_url::launch_secret`). The
+        // URL's own secret access key gets the same treatment.
         use crate::launch_url::aws::CredentialSource;
         use crate::launch_url::launch_secret::Provenance;
         let provenance = match credentials.secret_source {
@@ -298,32 +315,34 @@ pub fn parse_remote_url(raw: &str) -> Option<OpenRequest> {
                 pending_secret = Some(provenance);
                 None
             }
-            None => credentials.secret_access_key,
+            None => {
+                let from_url = credentials.secret_access_key;
+                if from_url.is_some() {
+                    pending_inline = from_url;
+                }
+                None
+            }
         };
         (
             credentials.access_key_id,
             password,
             Some(target.s3_provider_id().to_string()),
         )
-    } else if let Some(var) = target
-        .env_secret_var()
-        .filter(|_| !crate::launch_url::env_secret_in_request(protocol))
-    {
-        // The environment first, as the CLI reads it; its secret stays in
-        // Rust behind a handle bound to this connection.
-        pending_secret = Some(crate::launch_url::launch_secret::Provenance::Env(var));
-        (username, None, None)
     } else {
         // The environment first, then the URL, as the CLI reads them
-        // (docs/CLI-GUIDE.md ranks the URL password last). FTP, SFTP and
-        // WebDAV keep an environment secret in the request (Requested 224).
-        let password = target.env_secret().or_else(|| {
-            target
-                .url_secret
-                .clone()
-                .filter(|secret| !secret.is_empty())
-        });
-        (username, password, None)
+        // (docs/CLI-GUIDE.md ranks the URL password last). Neither travels
+        // in the request the webview reads: an environment secret gets an
+        // Env handle like the AWS chain, a URL password an Inline one.
+        if let Some(var) = target.env_secret_var() {
+            pending_secret = Some(crate::launch_url::launch_secret::Provenance::Env(var));
+        } else if let Some(url) = target
+            .url_secret
+            .clone()
+            .filter(|secret| !secret.is_empty())
+        {
+            pending_inline = Some(url);
+        }
+        (username, None, None)
     };
     if let Some(branch) = branch {
         options.insert(
@@ -361,6 +380,31 @@ pub fn parse_remote_url(raw: &str) -> Option<OpenRequest> {
                 );
             }
             Err(err) => tracing::debug!("launch secret not bound: {err}"),
+        }
+    }
+    if let Some(secret) = pending_inline {
+        // The URL's own password is bound the same way: the request carries
+        // only the handle, and the cleartext stays in this process.
+        match launch_destination(
+            protocol,
+            &server,
+            port.unwrap_or_else(|| default_port(&target)),
+            &username,
+            provider_id.as_deref(),
+            &options,
+        ) {
+            Ok(destination) => {
+                options
+                    .entry("launchSecret".to_string())
+                    .or_insert_with(|| {
+                        serde_json::Value::String(crate::launch_url::launch_secret::register(
+                            protocol,
+                            &destination,
+                            crate::launch_url::launch_secret::Provenance::Inline(secret),
+                        ))
+                    });
+            }
+            Err(err) => tracing::debug!("inline launch secret not bound: {err}"),
         }
     }
     // A repository URL names no folder: its path is the repository.
@@ -438,6 +482,74 @@ fn local_path(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
         Some(cwd) if path.is_relative() => cwd.join(path),
         _ => path,
     })
+}
+
+/// Validate `raw` as a launch URL and read it into the OpenRequest a
+/// second-instance launch carries, so the GUI's Connect to URL... dialog and
+/// `aeroftp <url>` share one parser and one tab-reuse dispatch. The parse
+/// error is returned unchanged: it names the problem without repeating any
+/// secret the URL holds, and the raw URL itself is never logged here.
+///
+/// `password` is the dialog's masked Password field. Like a URL's own
+/// password it never travels in the returned request: it is bound to an
+/// opaque handle in `options.launchSecret` (`launch_url::launch_secret`),
+/// which the connect resolves in this process. Both an inline URL password
+/// and a masked one together are refused, with an error that repeats neither
+/// secret.
+pub fn launch_url_request(raw: &str, password: Option<&str>) -> Result<OpenRequest, String> {
+    let target = crate::launch_url::parse(raw)?;
+    let mut request = parse_remote_url(raw)
+        .ok_or_else(|| "The URL cannot be opened as a connection".to_string())?;
+    let inline = target.url_secret.as_deref().filter(|s| !s.is_empty());
+    // A sign-in (OAuth/account) URL opens through a saved, authorized profile
+    // and never takes a password: the dialog's masked field is dropped here,
+    // so no secret travels with such a link.
+    let masked = password
+        .filter(|p| !p.is_empty())
+        .filter(|_| !request.sign_in);
+    match (inline, masked) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "The URL already carries a password: use either the URL or the Password field, not both"
+                    .to_string(),
+            )
+        }
+        (_, Some(p)) => {
+            // Bind the masked field to a handle like a URL password: the
+            // response of `parse_launch_url` and the queued request carry
+            // no cleartext secret over IPC.
+            let protocol = request.protocol.clone().unwrap_or_default();
+            let server = request.server.clone().unwrap_or_default();
+            let username = request.username.clone().unwrap_or_default();
+            let port = request
+                .port
+                .unwrap_or_else(|| default_port(&target));
+            let token = crate::launch_url::launch_scheme(&protocol)
+                .map(|scheme| scheme.token)
+                .ok_or_else(|| format!("Unsupported URL scheme {protocol:?}"))?;
+            let options = request.options.get_or_insert_with(BTreeMap::new);
+            let destination = launch_destination(
+                &protocol,
+                &server,
+                port,
+                &username,
+                request.provider_id.as_deref(),
+                options,
+            )
+            .map_err(|err| format!("The URL's connection cannot be bound for a secret: {err}"))?;
+            options.insert(
+                "launchSecret".to_string(),
+                serde_json::Value::String(crate::launch_url::launch_secret::register(
+                    token,
+                    &destination,
+                    crate::launch_url::launch_secret::Provenance::Inline(p.to_string()),
+                )),
+            );
+            request.password = None;
+        }
+        _ => {}
+    }
+    Ok(request)
 }
 
 /// Classify one argument, a relative path read against `cwd` (the current
@@ -843,7 +955,13 @@ mod tests {
         assert_eq!(req.server.as_deref(), Some("example.com"));
         assert_eq!(req.port, Some(2222));
         assert_eq!(req.username.as_deref(), Some("bob"));
-        assert_eq!(req.password.as_deref(), Some("secret"));
+        // The URL's password never travels in the request the webview reads:
+        // it is bound to an opaque handle in options.launchSecret, held in
+        // this process, and provider_connect resolves it there.
+        assert_eq!(req.password, None);
+        let options = req.options.clone().unwrap();
+        assert!(is_handle(&options["launchSecret"]), "{options:?}");
+        assert_never_serialized(&req, &["secret"]);
         assert_eq!(req.initial_path.as_deref(), Some("/var/www"));
         assert_eq!(req.folder, "/var/www");
         assert_eq!(req.name, "file.txt");
@@ -911,7 +1029,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(req.username.as_deref(), Some("user@work.com"));
-        assert_eq!(req.password.as_deref(), Some("p@ss#123"));
+        assert_eq!(req.password, None);
+        assert_never_serialized(&req, &["p@ss#123"]);
+        assert!(is_handle(&req.options.clone().unwrap()["launchSecret"]));
         assert_eq!(req.folder, "/my folder");
         assert_eq!(req.name, "file 1.txt");
         assert_eq!(req.initial_path.as_deref(), Some("/my folder"));
@@ -923,28 +1043,79 @@ mod tests {
     #[test]
     fn remote_url_env_var_password_fallback() {
         let _guard = crate::test_env::lock();
-        let password = |env: &[(&str, &str)], raw: &str| {
-            with_env(SFTP_SECRET_VARS, env, || {
-                parse_remote_url(raw).unwrap().password
-            })
+        let request = |env: &[(&str, &str)], raw: &str| {
+            with_env(SFTP_SECRET_VARS, env, || parse_remote_url(raw).unwrap())
         };
+        // An environment secret never travels in the request: it is bound
+        // to a handle, and the connect resolves it in Rust.
+        for (var, value) in [
+            ("SFTP_PASSWORD", "env_sftp_secret"),
+            ("AEROFTP_PASSWORD", "env_generic_secret"),
+        ] {
+            let req = request(&[(var, value)], "sftp://alice@host/");
+            assert_eq!(req.password, None, "{var}");
+            assert_never_serialized(&req, &[value]);
+            assert!(
+                is_handle(&req.options.clone().unwrap()["launchSecret"]),
+                "{var}"
+            );
+            // The handle resolves in Rust while the variable still holds the
+            // secret: the connect reads it again at connect time.
+            let connected = with_env(SFTP_SECRET_VARS, &[(var, value)], || {
+                webview_params(&req)
+                    .to_provider_config()
+                    .map(|config| config.password.unwrap_or_default())
+            });
+            assert_eq!(connected.as_deref(), Ok(value), "{var}");
+        }
+        let req = request(&[], "sftp://alice@host/");
+        assert_eq!(req.password, None);
+        assert!(req.options.is_none() || !req.options.unwrap().contains_key("launchSecret"));
+    }
+
+    #[test]
+    fn launch_destination_refuses_a_connection_with_certificate_checks_off() {
+        let options: BTreeMap<String, serde_json::Value> =
+            [("verifyCert".to_string(), serde_json::json!(false))]
+                .into_iter()
+                .collect();
+        let err = launch_destination("webdav", "dav.example.com", 443, "bob", None, &options)
+            .unwrap_err();
+        assert!(err.contains("verified TLS"), "{err}");
+        // The same link with checks on binds normally, transport included.
+        let options: BTreeMap<String, serde_json::Value> = [
+            ("verifyCert".to_string(), serde_json::json!(true)),
+            ("webdavScheme".to_string(), serde_json::json!("https")),
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(
-            password(
-                &[("SFTP_PASSWORD", "env_sftp_secret")],
-                "sftp://alice@host/"
-            )
-            .as_deref(),
-            Some("env_sftp_secret")
+            launch_destination("webdav", "dav.example.com", 443, "bob", None, &options).unwrap(),
+            "WebDav https://dav.example.com:443"
         );
+    }
+
+    #[test]
+    fn launch_destination_resolves_a_preset_port_through_the_full_conversion() {
+        // port 0 is "unset" through ProviderConnectionParams::to_provider_config,
+        // so the provider preset's port wins: hetzner-storage-box dials 23.
+        let preset_port = crate::connection_manifest::preset("hetzner-storage-box")
+            .and_then(|preset| preset.defaults.get("port"))
+            .and_then(|port| port.as_u64())
+            .and_then(|port| u16::try_from(port).ok())
+            .expect("hetzner-storage-box preset port");
         assert_eq!(
-            password(
-                &[("AEROFTP_PASSWORD", "env_generic_secret")],
-                "sftp://alice@host/"
+            launch_destination(
+                "sftp",
+                "example.com",
+                0,
+                "bob",
+                Some("hetzner-storage-box"),
+                &BTreeMap::new(),
             )
-            .as_deref(),
-            Some("env_generic_secret")
+            .unwrap(),
+            format!("Sftp example.com:{preset_port}")
         );
-        assert_eq!(password(&[], "sftp://alice@host/"), None);
     }
 
     #[test]
@@ -1209,6 +1380,7 @@ mod tests {
             "region": text("region").unwrap_or_else(|| "us-east-1".to_string()),
             "endpoint": endpoint,
             "path_style": options.get("pathStyle").and_then(serde_json::Value::as_bool),
+            "tls_mode": text("webdavScheme"),
             "verify_cert": true,
             "allow_cleartext_endpoint": false,
             "allow_cleartext_storage": false,
@@ -1377,13 +1549,16 @@ mod tests {
     }
 
     #[test]
-    fn an_s3_url_password_travels_as_written_and_aeroftp_password_stays_in_rust() {
+    fn an_s3_url_password_stays_in_rust_and_aeroftp_password_stays_in_rust() {
         let _guard = crate::test_env::lock();
         let request = with_aws_files("", "", &[], || {
             parse_remote_url("s3://KEY:urlsecret@minio.lan:9000/?bucket=b1").unwrap()
         });
-        assert_eq!(request.password.as_deref(), Some("urlsecret"));
-        assert!(!request.options.unwrap().contains_key("launchSecret"));
+        // The URL's own secret access key is bound to a handle like any
+        // launch secret: no cleartext reaches the webview.
+        assert_eq!(request.password, None);
+        assert_never_serialized(&request, &["urlsecret"]);
+        assert!(is_handle(&request.options.unwrap()["launchSecret"]));
         let request = with_aws_files("", "", &[("AEROFTP_PASSWORD", "aeroftpsecret")], || {
             parse_remote_url("s3://KEY@minio.lan:9000/?bucket=b1").unwrap()
         });
@@ -1423,11 +1598,10 @@ mod tests {
                 let Some((request, connected)) = outcome else {
                     continue;
                 };
-                if crate::launch_url::env_secret_in_request(scheme.token) {
-                    // FTP, SFTP and WebDAV, as before (Requested 224).
-                    continue;
-                }
+                // Every scheme's environment secret is bound to a handle:
+                // none reaches the webview in the request.
                 assert_never_serialized(&request, &[sentinel]);
+                assert_eq!(request.password, None);
                 let options = request.options.clone().unwrap_or_default();
                 assert!(
                     options.get("launchSecret").is_some_and(is_handle),
@@ -1541,11 +1715,17 @@ mod tests {
     #[test]
     fn the_environment_secret_wins_over_the_url_password_as_in_the_cli() {
         let _guard = crate::test_env::lock();
+        // The handle resolves in Rust while the variable still holds the
+        // secret: the connect reads it again at connect time.
         let password = |env: &[(&str, &str)]| {
             with_env(SFTP_SECRET_VARS, env, || {
-                parse_remote_url("sftp://alice:url_secret@host/")
-                    .unwrap()
-                    .password
+                let req = parse_remote_url("sftp://alice:url_secret@host/").unwrap();
+                assert_eq!(req.password, None);
+                assert!(is_handle(&req.options.clone().unwrap()["launchSecret"]));
+                webview_params(&req)
+                    .to_provider_config()
+                    .map(|config| config.password)
+                    .unwrap_or(None)
             })
         };
         assert_eq!(
@@ -1557,8 +1737,18 @@ mod tests {
             Some("env_generic_secret")
         );
         // With neither variable set, whatever the developer's shell holds,
-        // the URL's own password is the one read.
-        assert_eq!(password(&[]).as_deref(), Some("url_secret"));
+        // the URL's own password is the one read: bound to a handle, so the
+        // request carries no cleartext either way.
+        with_env(SFTP_SECRET_VARS, &[], || {
+            let req = parse_remote_url("sftp://alice:url_secret@host/").unwrap();
+            assert_eq!(req.password, None);
+            assert!(is_handle(&req.options.clone().unwrap()["launchSecret"]));
+            assert_never_serialized(&req, &["url_secret"]);
+            let resolved = webview_params(&req)
+                .to_provider_config()
+                .map(|config| config.password.unwrap_or_default());
+            assert_eq!(resolved.as_deref(), Ok("url_secret"));
+        });
     }
 
     #[test]
@@ -1594,5 +1784,100 @@ mod tests {
         assert_eq!(parse_remote_url("sftp:///path"), None);
         assert_eq!(parse_remote_url("gopher://host/path"), None);
         assert_eq!(classify("gopher://host/path", None), None);
+    }
+
+    #[test]
+    fn launch_url_request_delegates_to_the_launch_url_parser() {
+        // Isolate the environment: an inherited SFTP_PASSWORD/AEROFTP_PASSWORD
+        // must not decide which secret the inline URL password competes with.
+        let _guard = crate::test_env::lock();
+        with_env(SFTP_SECRET_VARS, &[], || {
+            // A valid URL parses into the same RemoteUrl request a second
+            // instance would carry.
+            let req =
+                launch_url_request("sftp://bob:secret@example.com:2222/var/www", None).unwrap();
+            assert_eq!(req.kind, OpenKind::RemoteUrl);
+            assert_eq!(req.server.as_deref(), Some("example.com"));
+            assert_eq!(req.port, Some(2222));
+            assert_eq!(req.username.as_deref(), Some("bob"));
+            // The request's path is the redacted URL: the password never travels
+            // in it, and the error below never repeats it either. The inline
+            // password itself travels only as an opaque handle.
+            assert!(!req.path.contains("secret"));
+            assert_eq!(req.password, None);
+            assert!(is_handle(&req.options.clone().unwrap()["launchSecret"]));
+            assert_never_serialized(&req, &["secret"]);
+
+            // An unknown scheme returns the parser's error, which lists the
+            // supported schemes.
+            let err = launch_url_request("gopher://host/path", None).unwrap_err();
+            assert!(err.contains("Unsupported URL scheme"), "{err}");
+            assert!(err.contains("sftp"), "{err}");
+
+            // A secret-looking query option is refused without echoing its value.
+            let err = launch_url_request("s3://bucket?token=abcdef123456", None).unwrap_err();
+            assert!(err.contains("never carries a secret"), "{err}");
+            assert!(!err.contains("abcdef123456"), "{err}");
+
+            // A raw '/' in the password is rejected without echoing it: the URL
+            // parser reads the rest of the password as a port and refuses it.
+            let err = launch_url_request("ftp://user:pa/ss@host/", None).unwrap_err();
+            assert!(err.contains("Invalid URL"), "{err}");
+            assert!(!err.contains("pa/ss"), "{err}");
+        });
+    }
+
+    #[test]
+    fn launch_url_request_masked_password_fills_and_never_leaks() {
+        // The environment wins over the URL password, so pin the inline case
+        // with the secret variables cleared under the env lock.
+        let _guard = crate::test_env::lock();
+        with_env(SFTP_SECRET_VARS, &[], || {
+            // The masked Password field binds to a handle when the URL carries
+            // no inline password: the request the webview reads holds no
+            // cleartext secret.
+            let req =
+                launch_url_request("sftp://bob@example.com/reports", Some("hunter2")).unwrap();
+            assert_eq!(req.password, None);
+            assert!(is_handle(&req.options.clone().unwrap()["launchSecret"]));
+            assert!(!req.path.contains("hunter2"));
+            assert_never_serialized(&req, &["hunter2"]);
+
+            // Both an inline URL password and the masked field are refused, and
+            // the error repeats neither secret.
+            let err = launch_url_request("sftp://bob:inlinepw@example.com/", Some("maskedpw"))
+                .unwrap_err();
+            assert!(err.contains("not both"), "{err}");
+            assert!(!err.contains("inlinepw"), "{err}");
+            assert!(!err.contains("maskedpw"), "{err}");
+
+            // An empty masked password changes nothing: the inline URL
+            // password still travels only as a handle.
+            let req = launch_url_request("sftp://bob:inlinepw@example.com/", Some("")).unwrap();
+            assert_eq!(req.password, None);
+            assert!(is_handle(&req.options.clone().unwrap()["launchSecret"]));
+            assert_never_serialized(&req, &["inlinepw"]);
+        });
+    }
+
+    #[test]
+    fn launch_url_request_drops_the_masked_password_on_a_sign_in_url() {
+        // A sign-in (OAuth/account) link never carries the dialog's masked
+        // password: it opens through a saved, authorized profile.
+        let req = launch_url_request("googledrive://work", Some("hunter2")).unwrap();
+        assert!(req.sign_in);
+        assert_eq!(req.password, None);
+        assert!(!req.path.contains("hunter2"));
+
+        let req = launch_url_request("drive://work/Photos", Some("hunter2")).unwrap();
+        assert!(req.sign_in);
+        assert_eq!(req.password, None);
+
+        // A direct scheme still takes the masked password, as a handle.
+        let req = launch_url_request("sftp://bob@example.com/", Some("hunter2")).unwrap();
+        assert!(!req.sign_in);
+        assert_eq!(req.password, None);
+        assert!(is_handle(&req.options.clone().unwrap()["launchSecret"]));
+        assert_never_serialized(&req, &["hunter2"]);
     }
 }

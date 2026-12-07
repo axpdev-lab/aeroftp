@@ -398,7 +398,24 @@
                 "refused": "Non se cambiou o modo",
                 "copyKeptTitle": "Cartafol inicial conservado",
                 "copyKept": "O cartafol inicial {path} non ten equivalente no modo {mode} e conservouse tal como estaba."
-            }
+            },
+            "fieldPatternInvalid": "Este valor non parece correcto para este campo",
+            "puterUsernameIsEmail": "Isto é un enderezo de correo electrónico: Puter necesita o teu nome de usuario de Puter (Settings > Account > Username)",
+            "resetEndpointToDefault": "Restablecer o valor predeterminado",
+            "fieldExpectsEmail": "Este campo espera o correo electrónico da túa conta",
+            "fieldNotEmail": "Usa aquí o teu nome de usuario, non o correo",
+            "fieldAwsAccessKeyId": "Un access key ID de AWS empeza por AKIA ou ASIA e ten 20 caracteres",
+            "fieldR2AccountId": "O ID de conta de Cloudflare ten 32 caracteres hexadecimais"
+        },
+        "connectUrl": {
+            "title": "Conectar a URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Os esquemas de inicio de sesión abren o perfil gardado correspondente",
+            "password": "Contrasinal (opcional, gárdase na caixa)",
+            "inlinePasswordWarning": "Este URL leva un contrasinal en liña. Usa o campo Contrasinal ou un perfil gardado para manter o secreto fóra do URL.",
+            "saveToServers": "Gardar en Os meus servidores",
+            "profileName": "Nome do perfil",
+            "saveSignInHint": "Os esquemas de inicio de sesión abren un perfil gardado existente"
         },
         "browser": {
             "remote": "Remoto",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "Restauráronse {count} transferencia(s). Retomar conéctase ao servidor gardado se é necesario e logo volve executalas. Descartar elimínaas.",
             "resumeRestoredAll": "Retomar todo",
             "discardRestored": "Descartar",
-            "resumeConnectConfirm": "Conectar a «{name}» e retomar {count} transferencia(s)?",
             "connectAndResume": "Conectar e retomar",
             "resumeNeedsConnection": "Conéctese primeiro a un servidor e despois retome esta transferencia.",
             "resumeNoProfile": "Esta transferencia non ten un perfil de servidor gardado. Conéctese manualmente e despois retome.",
@@ -771,7 +787,9 @@
             "failedCount": "Fallidos: {count}",
             "queuedForAnotherServer": "Non iniciado: esta transferencia estaba na cola para outro servidor ou conta. Volve á súa lapela e téntao de novo.",
             "queuedOverlayChanged": "Non iniciada: o overlay cifrado baixo o que se puxo en cola esta transferencia está bloqueado ou xa non cobre este cartafol. Desbloquéao nese servidor e téntao de novo.",
-            "pasteFromAnotherServer": "Non pegado: estes ficheiros cortáronse ou copiáronse nun servidor, conta ou superposición cifrada que agora non está activa. Volve á súa lapela e pega de novo."
+            "pasteFromAnotherServer": "Non pegado: estes ficheiros cortáronse ou copiáronse nun servidor, conta ou superposición cifrada que agora non está activa. Volve á súa lapela e pega de novo.",
+            "resumeConnectConfirm_one": "Conectar a \"{name}\" e retomar {count} transferencia?",
+            "resumeConnectConfirm_many": "Conectar a \"{name}\" e retomar {count} transferencias?"
         },
         "settings": {
             "title": "Axustes",
@@ -1442,7 +1460,11 @@
             "templateSelectProfile": "Importar {name}",
             "exportAccountUnbound": "A lista de perfís non está vinculada a ningunha conta; non se exportou nada.",
             "exportAccountChanged": "A conta activa cambiou; non se exportou nada.",
-            "exportAccountChangedDuringSave": "A conta activa cambiou mentres a caixa de diálogo de gardado estaba aberta; non se exportou nada."
+            "exportAccountChangedDuringSave": "A conta activa cambiou mentres a caixa de diálogo de gardado estaba aberta; non se exportou nada.",
+            "autostartStoreDesc": "Na versión de Microsoft Store, o inicio está xestionado polo paquete (StartupTask).",
+            "autostartStoreDisabledByUser": "O inicio está desactivado para AeroFTP en Windows. Actíveo en Xestor de tarefas > Aplicacións de inicio e logo volva abrir Configuración.",
+            "autostartStoreDisabledByPolicy": "O inicio está bloqueado por unha política do dispositivo (política de grupo). Contacte co administrador.",
+            "fileAssociationIntegrationStore": "Os tipos de ficheiro rexístranse co paquete de Microsoft Store; cambie os predeterminados en Configuración > Aplicacións > Aplicacións predeterminadas."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2140,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (medrou un {percent}%)",
             "extract_details": "{input} → {output} (expandido)",
             "download_details": "({size} en {seconds} s)",
-            "transfer_details": "({size} en {time})"
+            "transfer_details": "({size} en {time})",
+            "download_error_reason": "Erro ao descargar {filename}: {reason}",
+            "upload_error_reason": "Erro ao subir {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Seleccionar protocolo...",
@@ -2437,7 +2461,7 @@
             "trustPasvAddressHelp": "Desactivado: as conexións de datos van ao host ao que te conectaches, como fai curl. Actívao só para un servidor que envía os datos desde outro enderezo.",
             "discoverFastly": "Fastly Object Storage: almacenamento compatible con S3 en 12 rexións (5 GB gratis, require tarxeta)",
             "discoverNeon": "Neon Object Storage: almacenamento compatible con S3 por rama de proxecto (5 GB gratuítos por proxecto)",
-            "discoverPuter": "Almacenamento na nube Puter a través de WebDAV (25 MB gratuítos, sen tarxeta)",
+            "discoverPuter": "Almacenamento na nube Puter a través de WebDAV (200 MB gratuítos, sen tarxeta)",
             "discoverLifetimeCloud": "Almacenamento LifetimeCloud mediante WebDAV (1 GB gratuíto, sen tarxeta)",
             "discoverCoritan": "Coritan Object Storage: almacenamento compatible con S3 en 6 rexións (10 GB gratis, sen tarxeta)"
         },
@@ -4212,7 +4236,8 @@
             "invalid2FACode": "Código 2FA non válido. Por favor, ténteo de novo.",
             "lockFailed": "Fallou o bloqueo. Pode que a túa conta ou bóveda xa estean bloqueadas. Comproba o seu estado antes de tentalo de novo.",
             "lockNotConfigured": "Non hai ningunha conta desbloqueada nin bóveda con contrasinal mestre dispoñible para bloquear.",
-            "lockContextChanged": "A conta ou a configuración de bloqueo cambiaron durante a solicitude. Comproba o estado actual antes de tentalo de novo."
+            "lockContextChanged": "A conta ou a configuración de bloqueo cambiaron durante a solicitude. Comproba o estado actual antes de tentalo de novo.",
+            "throttled": "Demasiados contrasinais incorrectos. Tenta de novo en {seconds} s."
         },
         "folderOverwrite": {
             "title": "Cartafol xa existe",
@@ -4546,7 +4571,9 @@
                 "knownHostsExists": "Existe (~/.ssh/known_hosts)",
                 "snapPackage": "Paquete Snap",
                 "tauriRuntime": "Entorno de Execución Tauri",
-                "browser": "Navegador"
+                "browser": "Navegador",
+                "installFormat": "Instalación",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Todos os Niveis",
@@ -4612,6 +4639,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Conectar a URL...",
             "file": "Ficheiro",
             "edit": "Editar",
             "view": "Ver",

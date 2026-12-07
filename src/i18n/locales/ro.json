@@ -398,7 +398,24 @@
                 "refused": "Modul nu a fost comutat",
                 "copyKeptTitle": "Folderul inițial a fost păstrat",
                 "copyKept": "Folderul inițial {path} nu are echivalent în modul {mode} și a fost păstrat ca atare."
-            }
+            },
+            "fieldPatternInvalid": "Această valoare nu pare corectă pentru acest câmp",
+            "puterUsernameIsEmail": "Aceasta este o adresă de e-mail: Puter are nevoie de numele dumneavoastră de utilizator Puter (Settings > Account > Username)",
+            "resetEndpointToDefault": "Resetează la valorile implicite",
+            "fieldExpectsEmail": "Acest câmp necesită adresa de e-mail a contului dumneavoastră",
+            "fieldNotEmail": "Folosiți aici numele de utilizator, nu adresa de e-mail",
+            "fieldAwsAccessKeyId": "Un access key ID AWS începe cu AKIA sau ASIA și are 20 de caractere",
+            "fieldR2AccountId": "ID-ul contului Cloudflare are 32 de caractere hexazecimale"
+        },
+        "connectUrl": {
+            "title": "Conectare la URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Schemele de autentificare deschid profilul salvat corespunzător",
+            "password": "Parolă (opțională, salvată în seif)",
+            "inlinePasswordWarning": "Această URL conține parola în text clar. Folosește câmpul Parolă sau un profil salvat, ca parola să nu ajungă în URL.",
+            "saveToServers": "Salvează în Serverele mele",
+            "profileName": "Nume profil",
+            "saveSignInHint": "Schemele de autentificare deschid un profil salvat existent"
         },
         "browser": {
             "remote": "La distanță",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "Transferuri restaurate: {count}. Reluarea se conectează la serverul salvat dacă e necesar, apoi le reexecută. Renunțarea le elimină.",
             "resumeRestoredAll": "Reluați tot",
             "discardRestored": "Renunțați",
-            "resumeConnectConfirm": "Conectați-vă la „{name}” și reluați transferurile ({count})?",
             "connectAndResume": "Conectare și reluare",
             "resumeNeedsConnection": "Conectați-vă mai întâi la un server, apoi reluați acest transfer.",
             "resumeNoProfile": "Acest transfer nu are un profil de server salvat. Conectați-vă manual, apoi reluați.",
@@ -771,7 +787,9 @@
             "failedCount": "Eșuate: {count}",
             "queuedForAnotherServer": "Nu a început: acest transfer era în coadă pentru alt server sau cont. Reveniți la fila lui, apoi încercați din nou.",
             "queuedOverlayChanged": "Nepornit: overlay-ul criptat sub care a fost pus în coadă acest transfer este blocat sau nu mai acoperă acest folder. Deblochează-l pe acel server, apoi încearcă din nou.",
-            "pasteFromAnotherServer": "Nu a fost lipit: aceste fișiere au fost decupate sau copiate pe un server, cont sau strat criptat care nu este activ acum. Reveniți la fila lui, apoi lipiți din nou."
+            "pasteFromAnotherServer": "Nu a fost lipit: aceste fișiere au fost decupate sau copiate pe un server, cont sau strat criptat care nu este activ acum. Reveniți la fila lui, apoi lipiți din nou.",
+            "resumeConnectConfirm_one": "Conectează-te la \"{name}\" și reia {count} transfer?",
+            "resumeConnectConfirm_many": "Conectează-te la \"{name}\" și reia transferurile ({count})?"
         },
         "settings": {
             "title": "Setări",
@@ -1442,7 +1460,11 @@
             "templateSelectProfile": "Importă {name}",
             "exportAccountUnbound": "Lista de profiluri nu este asociată cu un cont; nimic nu a fost exportat.",
             "exportAccountChanged": "Contul activ s-a schimbat; nimic nu a fost exportat.",
-            "exportAccountChangedDuringSave": "Contul activ s-a schimbat în timp ce dialogul de salvare era deschis; nimic nu a fost exportat."
+            "exportAccountChangedDuringSave": "Contul activ s-a schimbat în timp ce dialogul de salvare era deschis; nimic nu a fost exportat.",
+            "autostartStoreDesc": "În versiunea Microsoft Store, pornirea este gestionată de pachet (StartupTask).",
+            "autostartStoreDisabledByUser": "Pornirea este dezactivată pentru AeroFTP în Windows. Activați-o în Manager de activități > Aplicații de pornire, apoi redeschideți Setări.",
+            "autostartStoreDisabledByPolicy": "Pornirea este blocată de o politică a dispozitivului (politică de grup). Contactați administratorul.",
+            "fileAssociationIntegrationStore": "Tipurile de fișiere sunt înregistrate de pachetul Microsoft Store; modificați valorile implicite în Setări > Aplicații > Aplicații implicite."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2140,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (crescut cu {percent}%)",
             "extract_details": "{input} → {output} (extins)",
             "download_details": "({size} în {seconds} s)",
-            "transfer_details": "({size} în {time})"
+            "transfer_details": "({size} în {time})",
+            "download_error_reason": "Descărcarea {filename} a eșuat: {reason}",
+            "upload_error_reason": "Încărcarea {filename} a eșuat: {reason}"
         },
         "protocol": {
             "selectProtocol": "Selectare protocol...",
@@ -2437,7 +2461,7 @@
             "trustPasvAddressHelp": "Dezactivat: conexiunile de date merg la gazda la care te-ai conectat, ca la curl. Activează doar pentru un server care trimite datele de la altă adresă.",
             "discoverFastly": "Fastly Object Storage: stocare compatibilă S3 în 12 regiuni (5 GB gratuit, card necesar)",
             "discoverNeon": "Neon Object Storage: stocare compatibilă cu S3 pentru fiecare ramură de proiect (5 GB gratuite pe proiect)",
-            "discoverPuter": "Stocare cloud Puter prin WebDAV (25 MB gratuit, fără card)",
+            "discoverPuter": "Stocare cloud Puter prin WebDAV (200 MB gratuit, fără card)",
             "discoverLifetimeCloud": "Stocare LifetimeCloud prin WebDAV (1 GB gratuit, fără card)",
             "discoverCoritan": "Coritan Object Storage: stocare compatibilă S3 în 6 regiuni (10 GB gratuit, fără card)"
         },
@@ -4212,7 +4236,8 @@
             "invalid2FACode": "Cod 2FA invalid. Vă rugăm să încercați din nou.",
             "lockFailed": "Blocarea a eșuat. Contul sau seiful dumneavoastră ar putea fi deja blocate. Verificați starea lor înainte de a încerca din nou.",
             "lockNotConfigured": "Nu există niciun cont deblocat sau seif cu parolă principală disponibil pentru blocare.",
-            "lockContextChanged": "Contul sau setările de blocare s-au schimbat în timpul solicitării. Verificați starea actuală înainte de a încerca din nou."
+            "lockContextChanged": "Contul sau setările de blocare s-au schimbat în timpul solicitării. Verificați starea actuală înainte de a încerca din nou.",
+            "throttled": "Prea multe parole greșite. Încercați din nou în {seconds} s."
         },
         "folderOverwrite": {
             "title": "Dosarul există deja",
@@ -4546,7 +4571,9 @@
                 "knownHostsExists": "Există (~/.ssh/known_hosts)",
                 "snapPackage": "Pachet Snap",
                 "tauriRuntime": "Runtime Tauri",
-                "browser": "Browser"
+                "browser": "Browser",
+                "installFormat": "Instalare",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Toate nivelurile",
@@ -4612,6 +4639,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Conectare la URL...",
             "file": "Fișier",
             "edit": "Editare",
             "view": "Vizualizare",
