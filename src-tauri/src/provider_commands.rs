@@ -308,33 +308,56 @@ impl ProviderState {
         }
         // Verify the actual decorator, not the sticky capability flag. Arming a
         // different scope on the same connection does not change generation.
-        let live_overlay = provider.as_mut().and_then(|p| {
+        // What it encrypts is its own answer (`covers`), in either spelling.
+        let live = provider.as_mut().and_then(|p| {
             p.as_any_mut()
                 .downcast_mut::<crate::crypt_overlay_provider::CryptOverlayProvider>()
+                .map(|overlay| {
+                    (
+                        overlay.bound_scope().to_string(),
+                        overlay.covers(remote_path),
+                    )
+                })
         });
-        let expected_scope = expected_crypt_scope.map(crate::crypt_overlay_provider::norm_anchor);
+        // The target and both folders are read as the connection spells them
+        // (`/Vault` and `<root>Vault` are one folder on WebDAV with a files
+        // root), so a restore recorded in either spelling is judged by the
+        // folder it names. Without a connection the paths stay as given.
+        let place = |path: &str| {
+            provider.as_deref().map_or_else(
+                || path.to_string(),
+                |p| crate::crypt_overlay_provider::place_remote_path(p, path),
+            )
+        };
+        let anchor = |scope: &str| {
+            provider.as_deref().map_or_else(
+                || crate::crypt_overlay_provider::norm_anchor(scope),
+                |p| crate::crypt_overlay_provider::placed_anchor(p, scope),
+            )
+        };
+        let target = place(remote_path);
+        let expected_scope = expected_crypt_scope.map(&anchor);
+        let live_scope = live.map(|(bound, covers)| (anchor(&bound), covers));
         let ambiguous = !remote_path.starts_with('/')
             || remote_path.split('/').any(|p| p == "..")
             || remote_path.contains('\0');
-        if (expected_scope.is_some() || live_overlay.is_some()) && ambiguous {
+        if (expected_scope.is_some() || live_scope.is_some()) && ambiguous {
             return Err(format!("{CONNECTION_CHANGED_MARKER}: restored crypt target is not absolute and unambiguous"));
         }
         let within = |scope: &str| {
             scope.is_empty()
-                || remote_path == scope
-                || remote_path
+                || target == scope
+                || target
                     .strip_prefix(scope)
                     .is_some_and(|tail| tail.starts_with('/'))
         };
         let expected_encrypted = expected_scope.as_deref().is_some_and(within);
-        let live_encrypted = live_overlay
-            .as_ref()
-            .is_some_and(|p| within(p.bound_scope()));
+        let live_encrypted = live_scope.as_ref().is_some_and(|(_, covers)| *covers);
         if expected_encrypted != require_crypt_overlay
             || live_encrypted != expected_encrypted
-            || live_overlay
+            || live_scope
                 .as_ref()
-                .is_some_and(|p| expected_scope.as_deref() != Some(p.bound_scope()))
+                .is_some_and(|(scope, _)| expected_scope.as_deref() != Some(scope.as_str()))
         {
             return Err(format!("{CONNECTION_CHANGED_MARKER}: the restored profile crypt scope does not match the active overlay"));
         }
@@ -4000,6 +4023,25 @@ pub async fn provider_start_folder(
         .as_mut()
         .ok_or_else(|| "Not connected to any provider".to_string())?;
     crate::crypt_overlay_provider::place_start_folder(&mut **provider, &path).await
+}
+
+/// An absolute path (an Overlays Path, a start folder, a restored target) as
+/// the live connection spells it, for the window to compare it with the paths
+/// the panel lists: on WebDAV with a files root found at connect the panel
+/// lists `<root>Vault` for a `/Vault` the profile names. See
+/// [`crate::crypt_overlay_provider::place_remote_path`].
+#[tauri::command]
+pub async fn provider_place_path(
+    state: State<'_, ProviderState>,
+    path: String,
+) -> Result<String, String> {
+    let guard = state.provider.lock().await;
+    let provider = guard
+        .as_deref()
+        .ok_or_else(|| "Not connected to any provider".to_string())?;
+    Ok(crate::crypt_overlay_provider::place_remote_path(
+        provider, &path,
+    ))
 }
 
 /// How long the liveness probe may take, its listing included. A server that
@@ -27704,6 +27746,38 @@ mod overlay_activation_generation_tests {
         .unwrap()
     }
 
+    /// Applying an overlay on a provider whose files live under a root found
+    /// at connect records that root on the key cache, so the raw-write guard
+    /// reads a path in both spellings once the overlay is set aside.
+    #[tokio::test]
+    async fn an_applied_overlay_records_the_root_of_its_provider() {
+        use crate::crypt_overlay_provider::tests::NextcloudStandIn;
+        let server = NextcloudStandIn::start(&[("Vault", true)]).await;
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(server.provider(&server.origin).await));
+        let params: ApplyCryptOverlayParams = serde_json::from_value(serde_json::json!({
+            "kind": "rclone-crypt", "password": "synthetic-test-only",
+            "remoteScope": "/Vault", "expectedGeneration": 0
+        }))
+        .unwrap();
+        provider_apply_crypt_overlay_inner(&state, params)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.cached_overlay_scope(),
+            Some((
+                "/Vault".to_string(),
+                "/remote.php/dav/files/user".to_string()
+            ))
+        );
+        // Set aside, the overlay's folder is refused to a raw write in the
+        // spelling the panel lists.
+        state.overlay_wrapped.store(false, Ordering::SeqCst);
+        assert!(state
+            .guard_no_raw_crypt_write_outside("Upload", &["/remote.php/dav/files/user/Vault/x.txt"])
+            .is_err());
+    }
+
     #[tokio::test]
     async fn stale_overlay_apply_refuses_before_dispatching_to_the_provider() {
         let state = ProviderState::new();
@@ -28783,6 +28857,62 @@ mod restored_transfer_owner_tests {
             state.transfer_owner_gate.try_write().is_ok(),
             "refusal/success leaked a pin"
         );
+    }
+
+    /// On WebDAV with a files root found at connect, `/Vault` and
+    /// `<root>Vault` are one folder: a restored transfer is judged by the
+    /// folder its path names, whichever spelling the window recorded for the
+    /// path and for the folder, with or without the overlay in the slot.
+    #[tokio::test]
+    async fn a_restore_is_judged_in_the_spelling_of_the_connection() {
+        use crate::crypt_overlay_provider::tests::{NextcloudStandIn, NC_ROOT};
+        use crate::crypt_overlay_provider::{CryptOverlayProvider, OverlayKeys};
+        let server = NextcloudStandIn::start(&[("Vault", true), ("Other", true)]).await;
+        let full = |path: &str| format!("{NC_ROOT}{path}");
+        let full_vault = full("Vault");
+        let full_vault = full_vault.as_str();
+        let in_full = full("Vault/x.bin");
+        let in_full = in_full.as_str();
+        let in_short = "/Vault/x.bin";
+        let out_full = full("Other/x.bin");
+        let out_full = out_full.as_str();
+        // (overlay bound to, require, expected folder, path, allowed)
+        type Row<'a> = (Option<&'a str>, bool, Option<&'a str>, &'a str, bool);
+        let rows: Vec<Row> = vec![
+            (None, false, Some("/Vault"), in_full, false),
+            (None, false, Some(full_vault), in_short, false),
+            (None, true, Some("/Vault"), in_full, false),
+            (None, false, Some("/Vault"), out_full, true),
+            (Some("/Vault"), true, Some("/Vault"), in_full, true),
+            (Some("/Vault"), true, Some(full_vault), in_full, true),
+            (Some("/Vault"), true, Some("/Vault"), in_short, true),
+            (Some("/Vault"), false, Some("/Vault"), in_full, false),
+            (Some("/Vault"), false, Some("/Vault"), out_full, true),
+            (Some("/Vault"), true, Some("/Other"), in_full, false),
+            (Some(full_vault), true, Some("/Vault"), in_short, true),
+            (Some(full_vault), true, Some(full_vault), in_full, true),
+            (Some(full_vault), false, Some("/Vault"), in_short, false),
+        ];
+        for (bound, require, expected, path, allowed) in rows {
+            let label =
+                format!("overlay {bound:?}, require {require}, folder {expected:?}, {path}");
+            let state = state_with_profile();
+            let webdav = server.provider(&server.origin).await;
+            *state.provider.lock().await = Some(match bound {
+                Some(scope) => {
+                    let keys = OverlayKeys::AeroCrypt {
+                        master_key: [7; 32],
+                        config: crate::aerocrypt::overlay::OverlayConfig::v3_bootstrap([9; 32]),
+                    };
+                    Box::new(CryptOverlayProvider::new(Box::new(webdav), keys, scope))
+                }
+                None => Box::new(webdav),
+            });
+            let r = state
+                .pin_transfer_owner(Some(0), Some("A"), require, expected, path)
+                .await;
+            assert_eq!(r.is_ok(), allowed, "{label}: {:?}", r.err());
+        }
     }
 
     fn mtp_config() -> ProviderConfig {

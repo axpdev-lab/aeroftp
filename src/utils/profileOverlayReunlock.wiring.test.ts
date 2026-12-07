@@ -9,7 +9,7 @@
 import { expect, it, vi } from 'vitest';
 import { transformWithOxc } from 'vite';
 import app from '../App.tsx?raw';
-import { isLoginRelativeScope, normCryptScope, placeUnderLoginFolder, profileOverlayScope } from './cryptScope';
+import { isLoginRelativeScope, normCryptScope, placeRemotePath, placeUnderLoginFolder, profileOverlayScope } from './cryptScope';
 import { overlayAnchor } from './cryptUnlockTarget';
 import { normalizeOverlayAnchor } from './overlayScope';
 
@@ -21,7 +21,7 @@ function block(start: string, end: string): string {
 }
 
 const helpers = (await transformWithOxc([
-    block('  const placeLoginRelativeScope =', '  // The login folder of the live session'),
+    block('  const placeRemote =', '  // The login folder of the live session'),
     block('  const getEnabledProfileOverlay =', '  // Cheap, side-effect-free probe'),
 ].join('\n'), 'profile-overlay.ts')).code;
 const prompt = (await transformWithOxc(block('  const openLockedOverlayUnlockPrompt =', '  // Where an ad-hoc unlock dialog opens'), 'locked-prompt.ts')).code;
@@ -29,13 +29,14 @@ const reunlock = (await transformWithOxc(block('    if (sess?.savedServerId) {',
 
 const sftp = { id: 'S', username: 'u', protocol: 'sftp', initialPath: 'docs', aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: '' } };
 
-function overlayOf(loginFolder: string | Error) {
-    const invoke = vi.fn(async (cmd: string) => {
+function overlayOf(loginFolder: string | Error, profile: object = sftp, place = async (path: string) => path) {
+    const invoke = vi.fn(async (cmd: string, args?: { path: string }) => {
+        if (cmd === 'provider_place_path') return place(args!.path);
         if (cmd !== 'provider_login_folder') throw new Error('cache miss');
         if (loginFolder instanceof Error) throw loginFolder;
         return loginFolder;
     });
-    const deps = { invoke, loadSavedServerProfiles: async () => [sftp], isLoginRelativeScope, placeUnderLoginFolder, profileOverlayScope, normalizeOverlayAnchor };
+    const deps = { invoke, loadSavedServerProfiles: async () => [profile], isLoginRelativeScope, placeUnderLoginFolder, placeRemotePath, profileOverlayScope, normalizeOverlayAnchor };
     const getEnabledProfileOverlay = new Function(...Object.keys(deps), `${helpers}; return getEnabledProfileOverlay;`)(...Object.values(deps));
     return { invoke, getEnabledProfileOverlay };
 }
@@ -53,6 +54,18 @@ it('places the binding of a scope under the login folder through the live sessio
     expect(await overlayOf('/home/u').getEnabledProfileOverlay('S')).toEqual({ kind: 'rclone-crypt', anchor: '/home/u/docs' });
     // Unplaced, it keeps the form SFTP and SCP resolve, never the root.
     expect(await overlayOf(new Error('no session')).getEnabledProfileOverlay('S')).toEqual({ kind: 'rclone-crypt', anchor: '~/docs' });
+});
+
+// WebDAV with a files root found at connect: the binding names `/Vault`, the
+// panel and the session scope `<root>Vault`, so the re-unlock compares one folder.
+it('spells the binding folder as the session spells it', async () => {
+    const root = '/remote.php/dav/files/alice';
+    const nextcloud = async (path: string) => (path === root || path.startsWith(`${root}/`) ? path : `${root}${path}`);
+    const murena = { id: 'S', username: 'alice', protocol: 'webdav', providerId: 'murena', initialPath: `${root}/`, aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: '/Vault' } };
+    expect(await overlayOf(new Error('unused'), murena, nextcloud).getEnabledProfileOverlay('S')).toEqual({ kind: 'rclone-crypt', anchor: `${root}/Vault` });
+    // The whole account stays the whole account.
+    const whole = { ...murena, aeroCryptOverlay: { ...murena.aeroCryptOverlay, remoteScope: '' } };
+    expect(await overlayOf(new Error('unused'), whole, nextcloud).getEnabledProfileOverlay('S')).toEqual({ kind: 'rclone-crypt', anchor: null });
 });
 
 it('opens the locked prompt at the binding folder under the login folder', async () => {

@@ -11,7 +11,7 @@
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
-import { connectLandsOutsideOverlay, isLoginRelativeScope, isWithinCryptScope, placeUnderLoginFolder, profileOverlayScope, normCryptScope, normLandingPath, resolveUsernameTemplate } from './cryptScope';
+import { connectLandsOutsideOverlay, isLoginRelativeScope, isWithinCryptScope, placeRemotePath, placeUnderLoginFolder, profileOverlayScope, normCryptScope, normLandingPath, resolveUsernameTemplate } from './cryptScope';
 import { loginRelativeForm } from './overlayScope';
 import { refusalFor } from './overlayRefusal';
 import { assertOverlayActivationCurrent } from './profileOverlayUnlock';
@@ -252,11 +252,13 @@ describe('crypt overlay deferred connect unlock', () => {
         const start = app.indexOf('const getProfileOverlayHint = async (');
         const end = app.indexOf('// Open and Create from', start);
         if (start < 0 || end < 0) throw new Error('profile overlay hint block not found in App.tsx');
-        const hintFor = (landingPath?: string, profilePath = '/', overlayScope: string | null = '/Crypt', loginFolder: string | null = '/home/alice', protocol = 'ftp') => execute(app.slice(start, end), {
+        const asGiven = async (path: string) => path;
+        const hintFor = (landingPath?: string, profilePath = '/', overlayScope: string | null = '/Crypt', loginFolder: string | null = '/home/alice', protocol = 'ftp', place = asGiven, providerId?: string) => execute(app.slice(start, end), {
             landingPath,
             loadSavedServerProfiles: async () => [{
                 id: 'srv_1',
                 protocol,
+                providerId,
                 initialPath: profilePath,
                 username: 'alice',
                 hasStoredAeroCryptPassword: true,
@@ -267,6 +269,8 @@ describe('crypt overlay deferred connect unlock', () => {
             connectLandsOutsideOverlay,
             isLoginRelativeScope,
             placeUnderLoginFolder,
+            placeRemotePath,
+            placeRemote: place,
             profileOverlayScope,
             profileStartAndScope,
             invoke: async (command: string) => {
@@ -299,6 +303,17 @@ describe('crypt overlay deferred connect unlock', () => {
         }
         // Elsewhere a relative folder keeps its meaning, and no login folder is asked.
         await expect(hintFor('/docs', 'docs', '', null, 'webdav')).resolves.toMatchObject({ anchor: 'docs', opensOutside: false, loginFolder: null });
+        // WebDAV with a files root found at connect: the panel lists
+        // `<root>Vault`, so the anchor and the landing are spelled that way,
+        // whichever spelling the profile wrote.
+        const root = '/remote.php/dav/files/alice';
+        const nextcloud = async (path: string) => (path === root || path.startsWith(`${root}/`) ? path : `${root}${path}`);
+        const legacyRoot = `${root}/`;
+        await expect(hintFor(undefined, legacyRoot, '/Vault', null, 'webdav', nextcloud, 'murena')).resolves.toMatchObject({ anchor: `${root}/Vault`, opensOutside: true });
+        await expect(hintFor('/Vault', legacyRoot, '/Vault', null, 'webdav', nextcloud, 'murena')).resolves.toMatchObject({ anchor: `${root}/Vault`, opensOutside: false });
+        await expect(hintFor(`${root}/Vault/sub`, legacyRoot, '/Vault', null, 'webdav', nextcloud, 'murena')).resolves.toMatchObject({ anchor: `${root}/Vault`, opensOutside: false });
+        await expect(hintFor('/Vault', legacyRoot, `${root}/Vault`, null, 'webdav', nextcloud, 'murena')).resolves.toMatchObject({ anchor: `${root}/Vault`, opensOutside: false });
+        await expect(hintFor('/Other', legacyRoot, '/Vault', null, 'webdav', nextcloud, 'murena')).resolves.toMatchObject({ anchor: `${root}/Vault`, opensOutside: true });
         expect(app).toContain('getProfileOverlayHint(overlaySavedId, oauthInitialPath)');
         expect(app).toContain('getProfileOverlayHint(overlaySavedId, startFolder)');
         expect(app).toContain('serverInitialPath: initialPathOverride ?? cachedInitialPath');
@@ -432,7 +447,7 @@ describe('a relative start folder is listed once', () => {
     }
     it('places only a folder that is not absolute, and keeps it when the session cannot', async () => {
         const start = app.indexOf('const placeStartFolder = async (');
-        const end = app.indexOf('const placeLoginRelativeScope', start);
+        const end = app.indexOf('const placeRemote =', start);
         const calls: string[] = [];
         const place = (path: string | null, answer: () => Promise<string>) => execute<string | null>(app.slice(start, end), {
             isLoginRelativeScope,

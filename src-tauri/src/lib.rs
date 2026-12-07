@@ -30851,6 +30851,7 @@ pub fn run() {
             provider_commands::provider_crypt_cwd_in_view,
             provider_commands::provider_login_folder,
             provider_commands::provider_start_folder,
+            provider_commands::provider_place_path,
             provider_commands::provider_probe_alive,
             provider_commands::provider_list_files,
             provider_commands::provider_change_dir,

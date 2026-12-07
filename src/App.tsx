@@ -302,7 +302,7 @@ import { UpdateVerificationPanel } from './components/UpdateVerificationPanel';
 import { safePickerStartDir } from './utils/safePickerDir';
 import { loginRelativeForm, normalizeOverlayAnchor } from './utils/overlayScope';
 import { connectStartFolder } from './utils/usernameTemplate';
-import { isLoginRelativeScope, knownCryptScope, placeUnderLoginFolder, profileOverlayScope, normCryptScope, normLandingPath, restoredTransferCryptScope, restoredTransferRequiresOverlay, connectLandsOutsideOverlay, isWithinCryptScope, resolveBoundCryptScope, resolveUsernameTemplate, shouldAutoUnlockOverlayOnConnect } from './utils/cryptScope';
+import { isLoginRelativeScope, knownCryptScope, placeRemotePath, placeUnderLoginFolder, profileOverlayScope, normCryptScope, normLandingPath, restoredTransferCryptScope, restoredTransferRequiresOverlay, connectLandsOutsideOverlay, isWithinCryptScope, resolveBoundCryptScope, resolveUsernameTemplate, shouldAutoUnlockOverlayOnConnect } from './utils/cryptScope';
 import { migrateFilenApiKeysToVault } from './utils/filenApiKeyMigration';
 import { CustomTitlebar } from './components/CustomTitlebar';
 import { ExportImportDialog } from './components/ExportImportDialog';
@@ -4823,7 +4823,8 @@ const App: React.FC = () => {
             setAeroCryptVaultId(vaultId);
           }
           setCryptOverlayOwner({ savedServerId: savedId, sessionId: null });
-          bindSessionCryptOverlay({ savedServerId: savedId }, vaultId, rearm.kind, rearm.scope);
+          // The folder as the panel lists it: the cache keeps the one applied.
+          bindSessionCryptOverlay({ savedServerId: savedId }, vaultId, rearm.kind, await placeRemotePath(rearm.scope, placeRemote) ?? undefined);
           humanLog.logRaw('activity.overlay_unlocked', 'CONNECT', {}, 'success');
           await loadRemoteFiles(undefined, true);
         } catch {
@@ -6757,7 +6758,8 @@ const App: React.FC = () => {
       if (notice.hintKey) sentences.push(t(notice.hintKey));
       notify.warning(t(notice.titleKey), sentences.join(' '));
     }
-    return normCryptScope(appliedScope);
+    // The folder as the panel lists it: the backend answers the one it was given.
+    return normCryptScope(await placeRemotePath(appliedScope, placeRemote));
   };
 
   const positionWrappedProviderAtScope = async (scope: string | null | undefined, ownership?: OverlayActivationOwnership): Promise<void> => {
@@ -6873,12 +6875,18 @@ const App: React.FC = () => {
       : path ?? null
   );
 
-  // A binding scope under the login folder, placed where the live session
-  // reports it; '' from knownCryptScope (every path inside) when it cannot.
-  const placeLoginRelativeScope = async (scope: string | null | undefined): Promise<string | null> => (
+  // A path as the live session spells it: on WebDAV with a files root found
+  // at connect the panel lists `<root>Vault` for a `/Vault` the profile names.
+  const placeRemote = (path: string) => invoke<string>('provider_place_path', { path });
+
+  // A binding scope as the panel lists it: under the login folder where the
+  // live session reports it ('' from knownCryptScope, every path inside, when
+  // it cannot), then spelled as the session spells it.
+  const placeOverlayScope = async (scope: string | null | undefined): Promise<string | null> => placeRemotePath(
     isLoginRelativeScope(scope)
       ? placeUnderLoginFolder(scope, await invoke<string>('provider_login_folder').catch(() => ''))
-      : scope ?? null
+      : scope ?? null,
+    placeRemote,
   );
 
   // The login folder of the live session, asked only for a profile whose
@@ -6902,7 +6910,7 @@ const App: React.FC = () => {
       // A scope under the login folder is placed through the live session, as
       // on activation. Unplaced it stays `~/...`, which only SFTP and SCP
       // write and resolve themselves; dropped, the prompt opened at the root.
-      const scope = await placeLoginRelativeScope(profileOverlayScope(profile));
+      const scope = await placeOverlayScope(profileOverlayScope(profile));
       if (!scope || scope === '/') return { kind: binding.kind, anchor: null };
       return { kind: binding.kind, anchor: isLoginRelativeScope(scope) ? normalizeOverlayAnchor(scope) : scope };
     } catch {
@@ -6945,8 +6953,9 @@ const App: React.FC = () => {
       const loginFolder = isLoginRelativeScope(configuredScope) || isLoginRelativeScope(configuredLanding)
         ? await invoke<string>('provider_login_folder').catch(() => '') || null
         : null;
-      const scope = placeUnderLoginFolder(configuredScope, loginFolder) || '';
-      const initialPath = placeUnderLoginFolder(configuredLanding, loginFolder);
+      // Both spelled as the session spells them, as the panel lists its paths.
+      const scope = await placeRemotePath(placeUnderLoginFolder(configuredScope, loginFolder), placeRemote) || '';
+      const initialPath = await placeRemotePath(placeUnderLoginFolder(configuredLanding, loginFolder), placeRemote);
       return {
         kind: binding.kind,
         // A scope still under the login folder (the session did not report
@@ -7085,7 +7094,7 @@ const App: React.FC = () => {
       // connect flash the scramble/reveal on a plain server's real filenames,
       // because pendingOverlayUnlock fires for every saved profile, not just
       // overlay ones.
-      const badgeScope = knownCryptScope(await placeLoginRelativeScope(profileOverlayScope(profile)));
+      const badgeScope = knownCryptScope(await placeOverlayScope(profileOverlayScope(profile)));
       assertOverlayActivationCurrent(ownership);
       setCryptOverlayOwner({ savedServerId, sessionId: null });
       // Show the path-bar badge immediately (grey) for the whole decrypt window.
@@ -7213,7 +7222,7 @@ const App: React.FC = () => {
               kind: binding.kind,
               reason: refusalFor(overlayRefusalRef.current, savedId),
             };
-            markSessionOverlayKind({ savedServerId: savedId }, binding.kind, knownCryptScope(await placeLoginRelativeScope(profileOverlayScope(profile))));
+            markSessionOverlayKind({ savedServerId: savedId }, binding.kind, knownCryptScope(await placeOverlayScope(profileOverlayScope(profile))));
           }
         } catch {
           // best-effort: fall through as plain if the profile re-read fails
@@ -12347,9 +12356,11 @@ const App: React.FC = () => {
           throw new Error('CONNECTION_CHANGED: the restored transfer profile is not ready');
         }
         // The backend compares the active overlay's absolute anchor, so a
-        // scope under the login folder is placed through the live session.
+        // scope under the login folder is placed through the live session, and
+        // the scope and the path are spelled as the session spells them.
         const loginFolder = await restoredTransferLoginFolder(profile);
-        const requireOverlay = restoredTransferRequiresOverlay(profile, entry.remote_path, loginFolder);
+        const cryptScope = await restoredTransferCryptScope(profile, loginFolder, placeRemote);
+        const requireOverlay = await restoredTransferRequiresOverlay(profile, entry.remote_path, cryptScope, placeRemote);
         if (!isLiveOnProfile(entry.profile_id, requireOverlay)) {
           throw new Error('CONNECTION_CHANGED: the restored transfer profile is not ready');
         }
@@ -12357,7 +12368,7 @@ const App: React.FC = () => {
         if (!isLiveOnProfile(entry.profile_id, requireOverlay)) {
           throw new Error('CONNECTION_CHANGED: the restored transfer profile changed');
         }
-        ownership = { profileId: entry.profile_id, generation, requireOverlay, cryptScope: restoredTransferCryptScope(profile, loginFolder) };
+        ownership = { profileId: entry.profile_id, generation, requireOverlay, cryptScope };
       }
       if (direction === 'download') {
         enteredTransfer = true;
@@ -12972,10 +12983,11 @@ const App: React.FC = () => {
       // folder is placed through it, as on a retry (`retryRestoredEntry`).
       const resumeOwnedEntries = async () => {
         const loginFolder = await restoredTransferLoginFolder(profile);
+        const cryptScope = await restoredTransferCryptScope(profile, loginFolder, placeRemote);
         await Promise.all(groupIds.map(async id => {
           const entry = journalDescriptorsRef.current.get(id);
           if (!entry) return;
-          const requireOverlay = restoredTransferRequiresOverlay(profile, entry.remote_path, loginFolder);
+          const requireOverlay = await restoredTransferRequiresOverlay(profile, entry.remote_path, cryptScope, placeRemote);
           if (!await waitForLiveProfile(profileId, requireOverlay)) return;
           transferQueue.clearRestoredFlags([id]);
           logResume(1, profile.name);

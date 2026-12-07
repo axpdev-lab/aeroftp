@@ -896,7 +896,7 @@ impl CryptOverlayProvider {
             return true;
         };
         let wire = comparison_path(wire);
-        let reported = comparison_path(&self.canonical(reported));
+        let reported = comparison_path(reported);
         if reported == wire {
             self.scope_alias = None;
             return true;
@@ -4329,6 +4329,31 @@ pub(crate) async fn login_folder(provider: &mut dyn StorageProvider) -> Result<S
     Ok(resolve_home_scope(provider, "~").await?.unwrap_or_default())
 }
 
+/// An absolute path as the connected provider spells it, for whatever
+/// compares an overlay folder or a target with the paths the provider lists
+/// (the window, a restored transfer): on WebDAV with a files root found at
+/// connect, `/Vault` and `<root>Vault` are one folder and the listing names
+/// the second. The whole account (`""`, `/`) and a relative or `~` path come
+/// back as given. An overlay in the slot spells a path as the provider it
+/// wraps.
+pub(crate) fn place_remote_path(provider: &dyn StorageProvider, path: &str) -> String {
+    if !path.starts_with('/') || norm_anchor(path).is_empty() {
+        return path.to_string();
+    }
+    provider.canonical_path(path)
+}
+
+/// An overlay anchor as [`norm_anchor`] reads it, spelled as the connected
+/// provider spells it ([`place_remote_path`]); `""` (the whole account)
+/// stays `""`.
+pub(crate) fn placed_anchor(provider: &dyn StorageProvider, scope: &str) -> String {
+    let anchor = norm_anchor(scope);
+    if anchor.is_empty() {
+        return anchor;
+    }
+    norm_anchor(&place_remote_path(provider, &anchor))
+}
+
 /// A connect's start folder as one absolute folder, asked right after the
 /// connect, before anything moves the session. A relative one (`docs`) is
 /// where the connect opened it on a provider that honours `initial_path`
@@ -5519,14 +5544,14 @@ pub(crate) mod tests {
     }
 
     /// The files root a Nextcloud account serves its WebDAV tree under.
-    const NC_ROOT: &str = "/remote.php/dav/files/user/";
+    pub(crate) const NC_ROOT: &str = "/remote.php/dav/files/user/";
 
     /// A Nextcloud stand-in: `PROPFIND /` refused, so the provider finds the
     /// files root at connect; folders and files kept by path, so `PUT`,
     /// `MKCOL`, `GET` and `PROPFIND` (depth 0 or 1) answer as the server
     /// would. Each request is logged as `METHOD path`.
-    struct NextcloudStandIn {
-        origin: String,
+    pub(crate) struct NextcloudStandIn {
+        pub(crate) origin: String,
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         server: tokio::task::JoinHandle<()>,
     }
@@ -5534,7 +5559,7 @@ pub(crate) mod tests {
     impl NextcloudStandIn {
         /// `seed`: paths below the root (`(name, is_dir)`), the root itself
         /// always present.
-        async fn start(seed: &[(&str, bool)]) -> Self {
+        pub(crate) async fn start(seed: &[(&str, bool)]) -> Self {
             let mut tree = std::collections::BTreeMap::<String, (bool, usize)>::new();
             tree.insert(NC_ROOT.trim_end_matches('/').to_string(), (true, 0));
             for (name, is_dir) in seed {
@@ -5623,7 +5648,7 @@ pub(crate) mod tests {
         }
 
         /// A connected WebDAV provider for a `nextcloud` profile on `url`.
-        async fn provider(&self, url: &str) -> crate::providers::webdav::WebDavProvider {
+        pub(crate) async fn provider(&self, url: &str) -> crate::providers::webdav::WebDavProvider {
             self.provider_at(url, None).await
         }
 
@@ -5781,6 +5806,51 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(server.puts(), vec![full(&format!("Vault/{encoded}"))]);
+    }
+
+    /// An overlay wrapped around a provider that connects afterwards (the
+    /// CLI and MCP construction) learns the files root at each connect: an
+    /// upload in either spelling lands encoded under the root, before and
+    /// after a reconnect.
+    #[tokio::test]
+    async fn an_overlay_wrapped_before_connect_spells_its_folder_after_every_connect() {
+        let keys = rclone_keys(FilenameEncryption::Standard, true, "");
+        let encoded = keys.encode_name("report.txt", false).unwrap();
+        let server = NextcloudStandIn::start(&[("Vault", true)]).await;
+        let config = crate::providers::WebDavConfig {
+            url: server.origin.clone(),
+            username: "user".to_string(),
+            password: secrecy::SecretString::from("pass".to_string()),
+            initial_path: None,
+            provider_id: Some("nextcloud".to_string()),
+            verify_cert: true,
+            anonymous: false,
+        };
+        let webdav = crate::providers::webdav::WebDavProvider::new(config).unwrap();
+        let mut overlay = CryptOverlayProvider::new(Box::new(webdav), keys, "/Vault");
+        overlay.connect().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("report.txt");
+        std::fs::write(&local, b"quarterly figures").unwrap();
+        for round in 0..2 {
+            for target in [
+                "/Vault/report.txt".to_string(),
+                format!("{NC_ROOT}Vault/report.txt"),
+            ] {
+                server.seen.lock().unwrap().clear();
+                overlay
+                    .upload(local.to_str().unwrap(), &target, None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    server.puts(),
+                    vec![format!("{NC_ROOT}Vault/{encoded}")],
+                    "round {round} {target}"
+                );
+            }
+            overlay.disconnect().await.unwrap();
+            overlay.connect().await.unwrap();
+        }
     }
 
     /// A whole-account overlay on a root found at connect anchors at that

@@ -2955,14 +2955,16 @@ impl WebDavProvider {
     //   PUT    https://host/remote.php/dav/uploads/<userid>/<transferId>/<NNNNNNNNNNNNNNNNNNNN>
     //          OC-Total-Length: <total_size>
     //   MOVE   https://host/remote.php/dav/uploads/<userid>/<transferId>/.file
-    //          Destination: https://host/remote.php/dav/files/<userid>/<final_path>
+    //          Destination: <the URL a plain PUT of final_path is sent to>
     //          OC-Total-Length: <total_size>
     //   DELETE https://host/remote.php/dav/uploads/<userid>/<transferId>/   (abort)
     //
     // The chunked endpoint lives OUTSIDE the per-user `/files/` root,
-    // under `/uploads/<userid>/`, so we build absolute URLs against
+    // under `/uploads/<userid>/`, so the upload URLs are built against
     // `nextcloud_chunked_base_url()` directly instead of going through
-    // `build_url()` (which would prefix `server_root`).
+    // `build_url()` (which would prefix `server_root`). The Destination is
+    // the file's own URL, `build_url(final_path)`, so a profile URL that
+    // carries the files root keeps it.
 
     /// Detect a Nextcloud-class WebDAV server for DAG chunked upload purposes.
     ///
@@ -3083,11 +3085,6 @@ impl WebDavProvider {
         Some(format!("{}.file", folder))
     }
 
-    /// Build the destination URL the MOVE finalization sends in the
-    /// `Destination:` header. This is the final user-visible path under
-    /// `/remote.php/dav/files/<userid>/`. `final_path` must be `resolve_root`
-    /// applied already (i.e. start with `/remote.php/dav/files/<userid>/`
-    /// when the server uses the well-known root).
     /// The handle of an upload this connection began for this destination:
     /// one of another user, or one whose destination URL is not the one this
     /// connection would assemble it at (the profile's root changed since the
@@ -12940,6 +12937,43 @@ exit 1
             .filter(|p| !p.is_empty())
             .unwrap_or("/");
         assert_eq!(chosen, "/remote.php/dav/files/testuser/");
+    }
+
+    /// The spellings the window's folder comparisons rely on
+    /// (`src/shared/placed-path-cases.json`, run by
+    /// `src/utils/cryptScope.test.ts` too): the session answers a path with
+    /// the one every request resolves it to, and the whole account and a
+    /// relative or `~` path as given, with or without the crypt overlay.
+    #[test]
+    fn the_session_spells_a_path_as_the_shared_table_says() {
+        use crate::crypt_overlay_provider::{place_remote_path, CryptOverlayProvider, OverlayKeys};
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../../src/shared/placed-path-cases.json"))
+                .unwrap();
+        let mut provider = WebDavProvider::new(test_config("https://cloud.example.com")).unwrap();
+        provider.server_root = Some(table["root"].as_str().unwrap().to_string());
+        let spellings = table["spellings"].as_array().unwrap();
+        assert!(spellings.len() >= 10);
+        let check = |provider: &dyn StorageProvider| {
+            for row in spellings {
+                let path = row["path"].as_str().unwrap();
+                assert_eq!(
+                    place_remote_path(provider, path),
+                    row["placed"].as_str().unwrap(),
+                    "{path}"
+                );
+            }
+        };
+        check(&provider);
+        let keys = OverlayKeys::AeroCrypt {
+            master_key: [7; 32],
+            config: crate::aerocrypt::overlay::OverlayConfig::v3_bootstrap([9; 32]),
+        };
+        check(&CryptOverlayProvider::new(
+            Box::new(provider),
+            keys,
+            "/Vault",
+        ));
     }
 
     #[test]

@@ -1,7 +1,9 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { describe, it, expect } from 'vitest';
-import { isLoginRelativeScope, knownCryptScope, placeUnderLoginFolder, profileOverlayScope, normCryptScope, normLandingPath, restoredTransferCryptScope, restoredTransferRequiresOverlay, connectLandsOutsideOverlay, isWithinCryptScope, resolveBoundCryptScope, resolveUsernameTemplate, shouldAutoUnlockOverlayOnConnect } from './cryptScope';
+import { isLoginRelativeScope, knownCryptScope, placeRemotePath, placeUnderLoginFolder, profileOverlayScope, normCryptScope, normLandingPath, restoredTransferCryptScope, restoredTransferRequiresOverlay, connectLandsOutsideOverlay, isWithinCryptScope, resolveBoundCryptScope, resolveUsernameTemplate, shouldAutoUnlockOverlayOnConnect } from './cryptScope';
+import type { PlacePath } from './cryptScope';
+import placedPathCases from '../shared/placed-path-cases.json';
 
 describe('normCryptScope', () => {
   it('collapses the empty scope and the root onto "whole remote"', () => {
@@ -152,27 +154,37 @@ it.each(['/vault//sub', '/vault/./sub', '/vault/else/../sub'])('recognizes an eq
   expect(isWithinCryptScope('/vault/sub', path + '/child')).toBe(true);
 });
 
+// A session with one spelling per path (every protocol but WebDAV with a
+// files root found at connect).
+const asGiven: PlacePath = async (path) => path;
+const requires = async (
+  profile: Parameters<typeof restoredTransferCryptScope>[0],
+  path: string | null | undefined,
+  loginFolder: string | null = null,
+  place: PlacePath = asGiven,
+) => restoredTransferRequiresOverlay(profile, path, await restoredTransferCryptScope(profile, loginFolder, place), place);
+
 describe('restored entry overlay requirement', () => {
   const profile = { username: 'alice', initialPath: '/public', aeroCryptOverlay: { enabled: true, kind: 'aerocrypt' as const, remoteScope: '/vault' } };
-  it('requires the actual vault only for its own paths, retaining boundary and space semantics', () => {
-    for (const path of ['/vault', '/vault/file', '/vault/encrypted-tail']) expect(restoredTransferRequiresOverlay(profile, path)).toBe(true);
-    for (const path of ['/public/file', '/vaultish/file', '/vault /file']) expect(restoredTransferRequiresOverlay(profile, path)).toBe(false);
-    for (const path of [undefined, '', 'relative']) expect(restoredTransferRequiresOverlay(profile, path)).toBe(true);
-    expect(restoredTransferRequiresOverlay({ ...profile, aeroCryptOverlay: { ...profile.aeroCryptOverlay, enabled: false } }, '/vault/file')).toBe(false);
+  it('requires the actual vault only for its own paths, retaining boundary and space semantics', async () => {
+    for (const path of ['/vault', '/vault/file', '/vault/encrypted-tail']) expect(await requires(profile, path)).toBe(true);
+    for (const path of ['/public/file', '/vaultish/file', '/vault /file']) expect(await requires(profile, path)).toBe(false);
+    for (const path of [undefined, '', 'relative']) expect(await requires(profile, path)).toBe(true);
+    expect(await requires({ ...profile, aeroCryptOverlay: { ...profile.aeroCryptOverlay, enabled: false } }, '/vault/file')).toBe(false);
   });
-  it('matches the connect fallback anchor, literal whitespace and username template', () => {
-    expect(restoredTransferRequiresOverlay({ ...profile, initialPath: '/vault', aeroCryptOverlay: { ...profile.aeroCryptOverlay, remoteScope: '' } }, '/public/file')).toBe(false);
-    expect(restoredTransferRequiresOverlay({ ...profile, initialPath: '/', aeroCryptOverlay: { ...profile.aeroCryptOverlay, remoteScope: '' } }, '/any/file')).toBe(true);
-    expect(restoredTransferRequiresOverlay({ ...profile, aeroCryptOverlay: { ...profile.aeroCryptOverlay, remoteScope: '/{username}/vault ' } }, '/alice/vault /f')).toBe(true);
-    expect(restoredTransferRequiresOverlay({ ...profile, aeroCryptOverlay: { ...profile.aeroCryptOverlay, remoteScope: '/{username}/vault ' } }, '/alice/vault/f')).toBe(false);
+  it('matches the connect fallback anchor, literal whitespace and username template', async () => {
+    expect(await requires({ ...profile, initialPath: '/vault', aeroCryptOverlay: { ...profile.aeroCryptOverlay, remoteScope: '' } }, '/public/file')).toBe(false);
+    expect(await requires({ ...profile, initialPath: '/', aeroCryptOverlay: { ...profile.aeroCryptOverlay, remoteScope: '' } }, '/any/file')).toBe(true);
+    expect(await requires({ ...profile, aeroCryptOverlay: { ...profile.aeroCryptOverlay, remoteScope: '/{username}/vault ' } }, '/alice/vault /f')).toBe(true);
+    expect(await requires({ ...profile, aeroCryptOverlay: { ...profile.aeroCryptOverlay, remoteScope: '/{username}/vault ' } }, '/alice/vault/f')).toBe(false);
   });
 });
 
-it('serializes the expected binding without collapsing absent, root or literal whitespace scopes', () => {
-  expect(restoredTransferCryptScope({ username: '' })).toBeUndefined();
-  expect(restoredTransferCryptScope({ username: '', initialPath: '/', aeroCryptOverlay: { enabled: true, kind: 'aerocrypt' } })).toBe('');
-  expect(restoredTransferCryptScope({ username: '', initialPath: '/ fallback ', aeroCryptOverlay: { enabled: true, kind: 'aerocrypt', remoteScope: '' } })).toBe('/ fallback ');
-  expect(restoredTransferCryptScope({ username: 'alice', aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: '/{username}/vault ' } })).toBe('/alice/vault ');
+it('serializes the expected binding without collapsing absent, root or literal whitespace scopes', async () => {
+  expect(await restoredTransferCryptScope({ username: '' }, null, asGiven)).toBeUndefined();
+  expect(await restoredTransferCryptScope({ username: '', initialPath: '/', aeroCryptOverlay: { enabled: true, kind: 'aerocrypt' } }, null, asGiven)).toBe('');
+  expect(await restoredTransferCryptScope({ username: '', initialPath: '/ fallback ', aeroCryptOverlay: { enabled: true, kind: 'aerocrypt', remoteScope: '' } }, null, asGiven)).toBe('/ fallback ');
+  expect(await restoredTransferCryptScope({ username: 'alice', aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: '/{username}/vault ' } }, null, asGiven)).toBe('/alice/vault ');
 });
 
 // The rclone import binds `nas:docs` at `~/docs`. Only the connected session
@@ -203,10 +215,10 @@ describe('a scope under the login folder', () => {
     expect(knownCryptScope('/docs/')).toBe('/docs');
     expect(isWithinCryptScope(knownCryptScope('~/docs'), '/home/u/elsewhere')).toBe(true);
   });
-  it('keeps a restored transfer behind the overlay wherever it lands', () => {
+  it('keeps a restored transfer behind the overlay wherever it lands', async () => {
     const profile = { username: 'u', initialPath: '~/docs', aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt' as const, remoteScope: '~/docs' } };
-    for (const path of ['/home/u/docs/f', '/home/u/other/f', '/~/docs/f']) expect(restoredTransferRequiresOverlay(profile, path)).toBe(true);
-    expect(restoredTransferRequiresOverlay({ ...profile, aeroCryptOverlay: { ...profile.aeroCryptOverlay, remoteScope: '' } }, '/srv/f')).toBe(true);
+    for (const path of ['/home/u/docs/f', '/home/u/other/f', '/~/docs/f']) expect(await requires(profile, path)).toBe(true);
+    expect(await requires({ ...profile, aeroCryptOverlay: { ...profile.aeroCryptOverlay, remoteScope: '' } }, '/srv/f')).toBe(true);
   });
   it('unlocks on connect unless the landing is a login folder outside it', () => {
     expect(connectLandsOutsideOverlay('/home/u', '~/docs')).toBe(false);
@@ -250,14 +262,14 @@ describe('profileOverlayScope', () => {
 
   // #1523 Greptile: pin_transfer_owner compares the live overlay's absolute
   // anchor, so a restored retry under `~/docs` needs the placed folder.
-  it('places a restored transfer scope under the login folder the session reports', () => {
+  it('places a restored transfer scope under the login folder the session reports', async () => {
     const sftp = { protocol: 'sftp' as const, username: 'u', initialPath: 'docs', aeroCryptOverlay: { ...overlay, remoteScope: '' } };
-    expect(restoredTransferCryptScope(sftp, '/home/u')).toBe('/home/u/docs');
-    expect(restoredTransferCryptScope(sftp)).toBe('');
-    expect(restoredTransferRequiresOverlay(sftp, '/home/u/docs/opaque', '/home/u')).toBe(true);
-    expect(restoredTransferRequiresOverlay(sftp, '/home/u/public/f', '/home/u')).toBe(false);
+    expect(await restoredTransferCryptScope(sftp, '/home/u', asGiven)).toBe('/home/u/docs');
+    expect(await restoredTransferCryptScope(sftp, null, asGiven)).toBe('');
+    expect(await requires(sftp, '/home/u/docs/opaque', '/home/u')).toBe(true);
+    expect(await requires(sftp, '/home/u/public/f', '/home/u')).toBe(false);
     // Unplaced, every path counts as inside (fail closed).
-    expect(restoredTransferRequiresOverlay(sftp, '/home/u/public/f')).toBe(true);
+    expect(await requires(sftp, '/home/u/public/f')).toBe(true);
   });
 });
 
@@ -265,7 +277,59 @@ import app from '../App.tsx?raw';
 
 describe('overlay badge scope', () => {
   it('is the effective scope, placed under the login folder, on both badge sites', () => {
-    expect(app.match(/knownCryptScope\(await placeLoginRelativeScope\(profileOverlayScope\(profile\)\)\)/g)).toHaveLength(2);
+    expect(app.match(/knownCryptScope\(await placeOverlayScope\(profileOverlayScope\(profile\)\)\)/g)).toHaveLength(2);
     expect(app).not.toMatch(/binding\.remoteScope \|\| (profile\.)?initialPath/);
+  });
+});
+
+// WebDAV with a files root found at connect: `/Vault` and `<root>Vault` are
+// one folder, and the panel lists the second. The window spells every path
+// as the session does (`provider_place_path`) before it compares, so an
+// encrypted folder named in either spelling is read as itself. The spellings
+// are checked against the real provider by the Rust twin of this table.
+describe('one folder in two spellings (src/shared/placed-path-cases.json)', () => {
+  type Case = { case: string; scope: string; path?: string; inScope?: boolean; start?: string | null; opensOutside?: boolean };
+  const placed = new Map(placedPathCases.spellings.map((row) => [row.path, row.placed]));
+  const session: PlacePath = async (path) => {
+    const answer = placed.get(path);
+    if (answer === undefined) throw new Error(`no spelling for ${path} in the table`);
+    return answer;
+  };
+  const cases = placedPathCases.cases as Case[];
+
+  it('reads a path inside the folder whichever spelling either names', async () => {
+    let runs = 0;
+    for (const c of cases.filter((row) => row.path !== undefined)) {
+      const scope = knownCryptScope(await placeRemotePath(c.scope, session));
+      expect(isWithinCryptScope(scope, await placeRemotePath(c.path, session)), c.case).toBe(c.inScope);
+      runs += 1;
+    }
+    expect(runs).toBeGreaterThanOrEqual(8);
+  });
+
+  it('requires the overlay for a restored transfer into the folder in either spelling', async () => {
+    for (const c of cases.filter((row) => row.path !== undefined)) {
+      const profile = { protocol: 'webdav' as const, providerId: 'murena', username: 'alice', initialPath: placedPathCases.root,
+        aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt' as const, remoteScope: c.scope } };
+      // An empty Overlays Path is the start folder, here the files root.
+      expect(await requires(profile, c.path, null, session), c.case).toBe(c.inScope);
+    }
+  });
+
+  it('opens a connect inside the folder whichever spelling the start folder and the folder use', async () => {
+    let runs = 0;
+    for (const c of cases.filter((row) => row.opensOutside !== undefined)) {
+      const start = await placeRemotePath(c.start, session);
+      expect(connectLandsOutsideOverlay(start, await placeRemotePath(c.scope, session)), c.case).toBe(c.opensOutside);
+      runs += 1;
+    }
+    expect(runs).toBeGreaterThanOrEqual(6);
+  });
+
+  it('leaves the whole account, a relative and a `~` path as given, and keeps a path the session cannot place', async () => {
+    for (const path of ['', '/', 'docs', '~/docs']) expect(await placeRemotePath(path, session)).toBe(path);
+    expect(await placeRemotePath(null, session)).toBeNull();
+    const gone: PlacePath = async () => { throw new Error('not connected'); };
+    expect(await placeRemotePath('/Vault', gone)).toBe('/Vault');
   });
 });
