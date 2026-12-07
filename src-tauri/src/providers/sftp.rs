@@ -5700,8 +5700,9 @@ impl SftpFileReadSize {
 /// and the transfer's own `download_limit_bps`. Returns the offset reached.
 ///
 /// The cap is paid before a READ goes out, for all the READ can bring back
-/// ([`SftpFileReadSize`]), at most what is left of the file: the unused tail
-/// of the last READ is paid too.
+/// ([`SftpFileReadSize`]), the last one included: the file can be larger than
+/// `total_size` (it grew after STAT, or the server reports less), and the
+/// server then sends a whole reply. At most one READ is paid past the end.
 #[allow(clippy::too_many_arguments)]
 async fn sftp_serial_read<R>(
     remote: &mut R,
@@ -5729,17 +5730,10 @@ where
         if total_size > 0 && transferred >= total_size {
             break;
         }
-        let request = read_size.next_request();
-        let remaining = total_size.saturating_sub(transferred);
-        let allowance = if remaining == 0 {
-            request
-        } else {
-            remaining.min(request)
-        };
         governor
             .charge(
                 crate::transfer_dag::governor::TransferDirection::Download,
-                allowance,
+                read_size.next_request(),
             )
             .await;
         let bytes_read = until_sftp_ends(ended, remote.read(&mut buffer))
@@ -10566,74 +10560,82 @@ mod tests {
         (0..len).map(|i| (i % 251) as u8).collect()
     }
 
-    /// Downloads `/down.bin` through `provider` and returns its bytes.
     /// A capped serial download pays for every byte before it can reach the
-    /// wire, whatever buffer it reads into. russh-sftp 4 sizes a `File`'s
-    /// READ itself (the most a reply can carry, about 256 KiB) and keeps what
-    /// the caller's buffer did not take: with `--buffer-size 32K` the loop
-    /// paid 32 KiB and the server sent 255 KiB, so the cap let through eight
-    /// times what it admitted. 2.4 asked for the buffer exactly.
+    /// wire, whatever buffer it reads into and whatever size STAT gave.
+    /// russh-sftp 4 sizes a `File`'s READ itself (the most a reply can carry,
+    /// about 256 KiB) and keeps what the caller's buffer did not take: with
+    /// `--buffer-size 32K` the loop paid 32 KiB and the server sent 255 KiB,
+    /// so the cap let through eight times what it admitted. 2.4 asked for the
+    /// buffer exactly. And a file larger than its STAT said (it grew, or the
+    /// server reports less) gets a whole reply for the READ that was paid
+    /// only up to the size STAT gave.
     #[tokio::test(start_paused = true)]
     async fn a_capped_serial_download_pays_for_each_read_before_it_is_on_the_wire() {
         use crate::transfer_dag::governor::{GlobalTransferGovernor, GovernorConfig};
         let data = pattern(1024 * 1024 + 7);
-        let governor = GlobalTransferGovernor::new(GovernorConfig {
-            buffer_bytes: 0,
-            bandwidth_bps: 0,
-            endpoint_slots: 4,
-            disk_device_slots: 4,
-        });
-        governor.set_transfer_limits(0, 512 * 1024);
-        let mut server = ReadCappingServer::new(&data, OPENSSH_MAX_WRITE, true);
-        server.paid = Some(Arc::clone(&governor));
-        let paid_reads = Arc::clone(&server.paid_reads);
-        let provider = server.serve().await;
-        let sftp = provider.sftp.as_ref().expect("session");
-        let mut remote = sftp.open("/down.bin").await.expect("open");
-        let dir = tempfile::tempdir().expect("tempdir");
-        let local_path = dir.path().join("down.bin");
-        let mut local =
-            super::super::atomic_write::ResumableFile::open_fresh(&local_path.to_string_lossy())
-                .await
-                .expect("local part");
-        let reached = sftp_serial_read(
-            &mut remote,
-            &mut local,
-            &sftp.ended,
-            &governor,
-            32 * 1024,
-            data.len() as u64,
-            0,
-            0,
-            &mut None,
-        )
-        .await
-        .expect("capped download");
-        assert_eq!(reached, data.len() as u64);
-        local.commit().await.expect("commit");
-        assert!(
-            std::fs::read(&local_path).expect("downloaded") == data,
-            "the bytes differ"
-        );
-
-        let paid_reads = paid_reads.lock().expect("paid read log").clone();
-        assert!(!paid_reads.is_empty(), "no READ reached the server");
-        let mut sent = 0u64;
-        for (reply, granted) in &paid_reads {
-            sent += reply;
+        for (buffer_size, stat_size) in [(32 * 1024, data.len() as u64), (32 * 1024, 300_000u64)] {
+            let governor = GlobalTransferGovernor::new(GovernorConfig {
+                buffer_bytes: 0,
+                bandwidth_bps: 0,
+                endpoint_slots: 4,
+                disk_device_slots: 4,
+            });
+            governor.set_transfer_limits(0, 512 * 1024);
+            let mut server = ReadCappingServer::new(&data, OPENSSH_MAX_WRITE, true);
+            server.paid = Some(Arc::clone(&governor));
+            let paid_reads = Arc::clone(&server.paid_reads);
+            let provider = server.serve().await;
+            let sftp = provider.sftp.as_ref().expect("session");
+            let mut remote = sftp.open("/down.bin").await.expect("open");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let local_path = dir.path().join("down.bin");
+            let mut local = super::super::atomic_write::ResumableFile::open_fresh(
+                &local_path.to_string_lossy(),
+            )
+            .await
+            .expect("local part");
+            let reached = sftp_serial_read(
+                &mut remote,
+                &mut local,
+                &sftp.ended,
+                &governor,
+                buffer_size,
+                stat_size,
+                0,
+                0,
+                &mut None,
+            )
+            .await
+            .expect("capped download");
             assert!(
-                sent <= *granted,
-                "{sent} bytes on the wire with {granted} paid for: a READ ran ahead of the cap"
+                reached >= stat_size,
+                "STAT size {stat_size}: stopped at {reached}"
+            );
+            local.commit().await.expect("commit");
+            assert!(
+                std::fs::read(&local_path).expect("downloaded") == data[..reached as usize],
+                "STAT size {stat_size}: the bytes differ"
+            );
+
+            let paid_reads = paid_reads.lock().expect("paid read log").clone();
+            assert!(!paid_reads.is_empty(), "no READ reached the server");
+            let mut sent = 0u64;
+            for (reply, granted) in &paid_reads {
+                sent += reply;
+                assert!(
+                    sent <= *granted,
+                    "buffer {buffer_size}, STAT size {stat_size}: {sent} bytes on the wire \
+                     with {granted} paid for: a READ ran ahead of the cap"
+                );
+            }
+            let paid = governor
+                .directional_bandwidth(crate::transfer_dag::governor::TransferDirection::Download)
+                .granted_bytes();
+            assert!(
+                paid <= sent + sftp_file_max_read_len() as u64,
+                "STAT size {stat_size}: {paid} bytes paid for {sent} sent: more than one READ over"
             );
         }
-        let paid = governor
-            .directional_bandwidth(crate::transfer_dag::governor::TransferDirection::Download)
-            .granted_bytes();
-        assert!(
-            paid < data.len() as u64 + 256 * 1024,
-            "{paid} bytes paid for {} downloaded: more than one READ over",
-            data.len()
-        );
     }
 
     /// A range of a segmented download under a bandwidth cap pays for each
@@ -10727,6 +10729,7 @@ mod tests {
         }
     }
 
+    /// Downloads `/down.bin` through `provider` and returns its bytes.
     async fn download_bytes(provider: &mut SftpProvider) -> Result<Vec<u8>, ProviderError> {
         let dir = tempfile::tempdir().expect("tempdir");
         let local = dir.path().join("down.bin");
