@@ -5976,7 +5976,7 @@
             "noReleases": "Nie znaleziono wydań",
             "tagName": "Nazwa tagu",
             "releaseName": "Nazwa wydania",
-            "releaseNamePlaceholder": "Tytul wydania",
+            "releaseNamePlaceholder": "Tytuł wydania",
             "releaseDescription": "Opis",
             "releaseDescriptionPlaceholder": "Opisz to wydanie...",
             "importChangelog": "Importuj z CHANGELOG",
