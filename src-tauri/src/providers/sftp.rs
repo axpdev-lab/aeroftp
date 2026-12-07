@@ -244,9 +244,11 @@ const SFTP_REPLY_SENDER_DROPPED: &str = "sender dropped";
 /// Whether an SFTP error is russh-sftp's own [`SFTP_REPLY_SENDER_DROPPED`]:
 /// exactly that text, or that text inside russh-sftp's `I/O: ` wrapper, which
 /// it adds when the error passed through a `File` (a whole-file read). A
-/// server status displays as its status code first (`Failure: ...`), so one
-/// that only contains the phrase (a path such as `/x/sender dropped`) is the
-/// server's answer.
+/// server status that only contains the phrase (a path such as
+/// `/x/sender dropped`) is the server's answer. Declared limit: a `File`'s
+/// READ, WRITE and CLOSE pass a server status on as its message alone, with no
+/// status code in front, so a server whose whole status text is exactly the
+/// phrase would read as a lost connection.
 fn is_reply_sender_dropped(message: &str) -> bool {
     let mut message = message.trim();
     while let Some(inner) = message.strip_prefix("I/O: ") {
@@ -5652,18 +5654,54 @@ fn sftp_file_max_read_len() -> usize {
 /// request id and data length.
 const SFTP_READ_REPLY_OVERHEAD: u32 = 13;
 
+/// What the next READ of a russh-sftp 4 `File` asks the server for, so a
+/// bandwidth cap can pay for it before it goes out. russh-sftp sizes a
+/// `File`'s READ itself (`ReadState::request`): the first after an open or a
+/// seek asks for [`sftp_file_max_read_len`], the next ones for what the first
+/// reply carried, one READ in flight ([`sftp_client_config`]). What the
+/// caller's buffer does not take waits for its next read, so a buffer of
+/// [`Self::buffer_len`] takes each reply whole and every read sends exactly
+/// one READ.
+struct SftpFileReadSize {
+    max_read: u64,
+    read_len: Option<u64>,
+}
+
+impl SftpFileReadSize {
+    /// For a handle just opened, or just seeked.
+    fn after_seek() -> Self {
+        Self {
+            max_read: sftp_file_max_read_len() as u64,
+            read_len: None,
+        }
+    }
+
+    /// A read buffer that holds a whole reply: `buffer_size`
+    /// (`--buffer-size`) can make it larger, never a READ smaller.
+    fn buffer_len(&self, buffer_size: usize) -> usize {
+        buffer_size.max(self.max_read as usize)
+    }
+
+    /// What the next READ asks for.
+    fn next_request(&self) -> u64 {
+        self.read_len.unwrap_or(self.max_read)
+    }
+
+    /// A read returned `bytes`: the first reply sizes the READs after it.
+    fn replied(&mut self, bytes: usize) {
+        if bytes > 0 {
+            self.read_len.get_or_insert(bytes as u64);
+        }
+    }
+}
+
 /// The serial download's copy from `remote` (an open handle, already at
 /// `resume_offset`) into `local`, under the shared bandwidth cap `governor`
 /// and the transfer's own `download_limit_bps`. Returns the offset reached.
 ///
-/// The cap is paid before a READ goes out, for all the READ can bring back.
-/// russh-sftp 4 sizes a `File`'s READ itself: the first after an open or a
-/// seek asks for [`sftp_file_max_read_len`], the next ones for what the
-/// first reply carried, and what the caller's buffer does not take waits for
-/// the next read. So the buffer holds at least one whole reply, every read
-/// takes exactly one reply and sends exactly one READ, and each READ is paid
-/// for in full, the unused tail of the last one included. `buffer_size`
-/// (`--buffer-size`) can make the buffer larger, never a READ smaller.
+/// The cap is paid before a READ goes out, for all the READ can bring back
+/// ([`SftpFileReadSize`]), at most what is left of the file: the unused tail
+/// of the last READ is paid too.
 #[allow(clippy::too_many_arguments)]
 async fn sftp_serial_read<R>(
     remote: &mut R,
@@ -5680,10 +5718,8 @@ where
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncReadExt;
-    let max_read = sftp_file_max_read_len();
-    let mut buffer = vec![0u8; buffer_size.max(max_read)];
-    // What the session's READs ask for once the first reply has sized them.
-    let mut read_len: Option<u64> = None;
+    let mut read_size = SftpFileReadSize::after_seek();
+    let mut buffer = vec![0u8; read_size.buffer_len(buffer_size)];
     let mut transferred: u64 = resume_offset;
     if let Some(progress) = on_progress.as_ref() {
         progress(transferred, total_size);
@@ -5693,7 +5729,7 @@ where
         if total_size > 0 && transferred >= total_size {
             break;
         }
-        let request = read_len.unwrap_or(max_read as u64);
+        let request = read_size.next_request();
         let remaining = total_size.saturating_sub(transferred);
         let allowance = if remaining == 0 {
             request
@@ -5716,7 +5752,7 @@ where
         if bytes_read == 0 {
             break;
         }
-        read_len.get_or_insert(bytes_read as u64);
+        read_size.replied(bytes_read);
         local
             .write_all(&buffer[..bytes_read])
             .await
@@ -7064,58 +7100,20 @@ async fn sftp_read_one_range(
             .await
             .map_err(ProviderError::IoError)?;
 
-        let mut buf = vec![0u8; buffer_size];
-        let mut written: u64 = 0;
-        let started = std::time::Instant::now();
-        while written < expected {
-            let allowance = (expected - written).min(buf.len() as u64);
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    return Err(ProviderError::TransferFailed(
-                        SFTP_TRANSFER_CANCELLED.to_string(),
-                    ));
-                }
-                _ = global_bw.charge(crate::transfer_dag::governor::TransferDirection::Download, allowance) => {}
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    return Err(ProviderError::TransferFailed(
-                        SFTP_TRANSFER_CANCELLED.to_string(),
-                    ));
-                }
-                read = until_sftp_ends(&sftp.ended, remote_file.read(&mut buf)) => {
-                    let n = read.map_err(|e| {
-                        classify_russh_err(e, |s| {
-                            ProviderError::TransferFailed(format!("Range read error: {}", s))
-                        })
-                    })?;
-                    if n == 0 {
-                        return Err(ProviderError::TransferFailed(format!(
-                            "SFTP range short read: expected {} bytes at offset {}, got {}",
-                            expected, start, written
-                        )));
-                    }
-                    let take = std::cmp::min(n as u64, expected - written) as usize;
-                    out.write_all(&buf[..take])
-                        .await
-                        .map_err(ProviderError::IoError)?;
-                    aggregate.fetch_add(take as u64, Ordering::Relaxed);
-                    written += take as u64;
-                    mark.advance(start + written);
-
-                    if limit_bps > 0 {
-                        let expected_elapsed = std::time::Duration::from_secs_f64(
-                            written as f64 / limit_bps as f64,
-                        );
-                        let elapsed = started.elapsed();
-                        if expected_elapsed > elapsed {
-                            tokio::time::sleep(expected_elapsed - elapsed).await;
-                        }
-                    }
-                }
-            }
-        }
-
+        sftp_serial_range_read(
+            &mut remote_file,
+            out,
+            &sftp.ended,
+            &global_bw,
+            buffer_size,
+            limit_bps,
+            start,
+            expected,
+            aggregate,
+            cancel,
+            mark,
+        )
+        .await?;
         out.flush().await.map_err(ProviderError::IoError)?;
         out.sync_all().await.map_err(ProviderError::IoError)?;
         Ok(())
@@ -7126,6 +7124,90 @@ async fn sftp_read_one_range(
         Some(out) => settle_range_attempt(out, streamed).await,
         None => streamed,
     }
+}
+
+/// The serial copy of one range of [`sftp_read_one_range`]: `expected` bytes
+/// from `remote` (already at `start`) into `out` (also at `start`), under the
+/// shared bandwidth cap `governor` and the transfer's own `limit_bps`,
+/// advancing `mark` as they land.
+///
+/// Each READ is paid in full before it goes out ([`SftpFileReadSize`]), the
+/// last one of the range included: the file goes on past the range, so the
+/// server sends the whole reply and only the part inside the range is kept.
+/// A range that ends at the end of the file pays for one READ more than the
+/// server sends at most.
+#[allow(clippy::too_many_arguments)]
+async fn sftp_serial_range_read<R>(
+    remote: &mut R,
+    out: &mut tokio::fs::File,
+    ended: &CancellationToken,
+    governor: &crate::transfer_dag::governor::GlobalTransferGovernor,
+    buffer_size: usize,
+    limit_bps: u64,
+    start: u64,
+    expected: u64,
+    aggregate: &AtomicU64,
+    cancel: &CancellationToken,
+    mark: &RangeMark,
+) -> Result<(), ProviderError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let mut read_size = SftpFileReadSize::after_seek();
+    let mut buf = vec![0u8; read_size.buffer_len(buffer_size)];
+    let mut written: u64 = 0;
+    let started = std::time::Instant::now();
+    while written < expected {
+        let allowance = read_size.next_request();
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(ProviderError::TransferFailed(
+                    SFTP_TRANSFER_CANCELLED.to_string(),
+                ));
+            }
+            _ = governor.charge(crate::transfer_dag::governor::TransferDirection::Download, allowance) => {}
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(ProviderError::TransferFailed(
+                    SFTP_TRANSFER_CANCELLED.to_string(),
+                ));
+            }
+            read = until_sftp_ends(ended, remote.read(&mut buf)) => {
+                let n = read.map_err(|e| {
+                    classify_russh_err(e, |s| {
+                        ProviderError::TransferFailed(format!("Range read error: {}", s))
+                    })
+                })?;
+                if n == 0 {
+                    return Err(ProviderError::TransferFailed(format!(
+                        "SFTP range short read: expected {} bytes at offset {}, got {}",
+                        expected, start, written
+                    )));
+                }
+                read_size.replied(n);
+                let take = std::cmp::min(n as u64, expected - written) as usize;
+                out.write_all(&buf[..take])
+                    .await
+                    .map_err(ProviderError::IoError)?;
+                aggregate.fetch_add(take as u64, Ordering::Relaxed);
+                written += take as u64;
+                mark.advance(start + written);
+
+                if limit_bps > 0 {
+                    let expected_elapsed = std::time::Duration::from_secs_f64(
+                        written as f64 / limit_bps as f64,
+                    );
+                    let elapsed = started.elapsed();
+                    if expected_elapsed > elapsed {
+                        tokio::time::sleep(expected_elapsed - elapsed).await;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What this session learned about asking the host for a hash. `checksum` shows
@@ -10552,6 +10634,97 @@ mod tests {
             "{paid} bytes paid for {} downloaded: more than one READ over",
             data.len()
         );
+    }
+
+    /// A range of a segmented download under a bandwidth cap pays for each
+    /// READ before it goes out, the last one of the range included: the file
+    /// goes on past the range, so the server sends the whole reply. With a
+    /// 32 KiB buffer the copy paid 32 KiB per READ while the server sent
+    /// 255 KiB; with the default buffer the last READ of a range sent 255 KiB
+    /// past a payment cut at the range end. Both a range at the start and one
+    /// after a seek.
+    #[tokio::test(start_paused = true)]
+    async fn a_capped_range_download_pays_for_each_read_before_it_is_on_the_wire() {
+        use crate::transfer_dag::governor::{GlobalTransferGovernor, GovernorConfig};
+        use tokio::io::AsyncSeekExt;
+        let data = pattern(1024 * 1024 + 7);
+        for (buffer_size, start, expected) in [
+            (32 * 1024, 0u64, 600_000u64),
+            (256 * 1024, 300_000, 600_000),
+        ] {
+            let governor = GlobalTransferGovernor::new(GovernorConfig {
+                buffer_bytes: 0,
+                bandwidth_bps: 0,
+                endpoint_slots: 4,
+                disk_device_slots: 4,
+            });
+            governor.set_transfer_limits(0, 512 * 1024);
+            let mut server = ReadCappingServer::new(&data, OPENSSH_MAX_WRITE, true);
+            server.paid = Some(Arc::clone(&governor));
+            let paid_reads = Arc::clone(&server.paid_reads);
+            let provider = server.serve().await;
+            let sftp = provider.sftp.as_ref().expect("session");
+            let mut remote = sftp.open("/down.bin").await.expect("open");
+            remote
+                .seek(std::io::SeekFrom::Start(start))
+                .await
+                .expect("seek");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let temp = dir.path().join("range.part");
+            std::fs::write(&temp, vec![0u8; (start + expected) as usize]).expect("temp");
+            let mut out = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&temp)
+                .await
+                .expect("open temp");
+            out.seek(std::io::SeekFrom::Start(start))
+                .await
+                .expect("seek temp");
+            let aggregate = AtomicU64::new(0);
+            let mark = RangeMark::new(start);
+            sftp_serial_range_read(
+                &mut remote,
+                &mut out,
+                &sftp.ended,
+                &governor,
+                buffer_size,
+                0,
+                start,
+                expected,
+                &aggregate,
+                &CancellationToken::new(),
+                &mark,
+            )
+            .await
+            .expect("capped range");
+            drop(out);
+            let written = std::fs::read(&temp).expect("range written");
+            let range = start as usize..(start + expected) as usize;
+            assert!(
+                written[range.clone()] == data[range],
+                "buffer {buffer_size}: the range bytes differ"
+            );
+            assert_eq!(aggregate.load(Ordering::Relaxed), expected);
+
+            let paid_reads = paid_reads.lock().expect("paid read log").clone();
+            assert!(!paid_reads.is_empty(), "no READ reached the server");
+            let mut sent = 0u64;
+            for (reply, granted) in &paid_reads {
+                sent += reply;
+                assert!(
+                    sent <= *granted,
+                    "buffer {buffer_size}, range {start}+{expected}: {sent} bytes on the wire \
+                     with {granted} paid for: a READ ran ahead of the cap"
+                );
+            }
+            let paid = governor
+                .directional_bandwidth(crate::transfer_dag::governor::TransferDirection::Download)
+                .granted_bytes();
+            assert!(
+                paid <= sent + sftp_file_max_read_len() as u64,
+                "buffer {buffer_size}: {paid} bytes paid for {sent} sent: more than one READ over"
+            );
+        }
     }
 
     async fn download_bytes(provider: &mut SftpProvider) -> Result<Vec<u8>, ProviderError> {
