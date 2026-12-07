@@ -8,7 +8,6 @@
 import { describe, expect, it } from 'vitest';
 import { compareEntries } from './compareEndpoints';
 import {
-    CONFLICT_POLICIES,
     derivePresetPlan,
     describePreset,
 } from './syncPresets';
