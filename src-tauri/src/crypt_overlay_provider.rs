@@ -5455,6 +5455,80 @@ pub(crate) mod tests {
         }
     }
 
+    /// T0 PROBE (diagnostic, Giove 4545): a generic Nextcloud profile on a bare
+    /// origin whose root is discovered at connect, overlay scope written in the
+    /// full form. An upload addressed with the short form must not reach the
+    /// wire with its plaintext name.
+    #[tokio::test]
+    async fn t0_probe_short_form_upload_into_full_form_scope() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let root = "/remote.php/dav/files/user/";
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |req: axum::extract::Request| {
+                let log = log.clone();
+                async move {
+                    let method = req.method().as_str().to_string();
+                    let path = req.uri().path().to_string();
+                    log.lock().unwrap().push(format!("{method} {path}"));
+                    match method.as_str() {
+                        "PROPFIND" if path == root || path == "/remote.php/dav/files/user" => {
+                            let body = format!(
+                                "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>{root}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+                            );
+                            (axum::http::StatusCode::MULTI_STATUS, body)
+                        }
+                        "PROPFIND" if path == "/" => {
+                            (axum::http::StatusCode::METHOD_NOT_ALLOWED, String::new())
+                        }
+                        "PUT" | "MKCOL" | "MOVE" => (axum::http::StatusCode::CREATED, String::new()),
+                        _ => (axum::http::StatusCode::NOT_FOUND, String::new()),
+                    }
+                }
+            },
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let config = crate::providers::WebDavConfig {
+            url: origin.clone(),
+            username: "user".to_string(),
+            password: secrecy::SecretString::from("pass".to_string()),
+            initial_path: None,
+            provider_id: Some("nextcloud".to_string()),
+            verify_cert: true,
+            anonymous: false,
+        };
+        let mut webdav = crate::providers::webdav::WebDavProvider::new(config).unwrap();
+        let connect = webdav.connect().await.map_err(|e| e.to_string());
+        eprintln!("T0 connect={connect:?} discovery wire={:?}", seen.lock().unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("report.txt");
+        std::fs::write(&local, b"quarterly figures").unwrap();
+        let scope = "/remote.php/dav/files/user/Vault";
+        let mut overlay = CryptOverlayProvider::new(
+            Box::new(webdav),
+            rclone_keys(FilenameEncryption::Standard, true, ""),
+            scope,
+        );
+        for target in ["/Vault/report.txt", "/remote.php/dav/files/user/Vault/report.txt"] {
+            seen.lock().unwrap().clear();
+            let outcome = overlay
+                .upload(local.to_str().unwrap(), target, None)
+                .await
+                .map_err(|e| e.to_string());
+            let wire = seen.lock().unwrap().clone();
+            eprintln!("T0 target={target} outcome={outcome:?} wire={wire:?}");
+            let plaintext_put = wire
+                .iter()
+                .any(|line| line.starts_with("PUT ") && line.ends_with("/report.txt"));
+            assert!(!plaintext_put, "T0 target={target}: plaintext name on the wire {wire:?}");
+        }
+        server.abort();
+    }
+
     /// rclone `off`+suffix, both forms of one name on the wire: `x.bin` in the
     /// trash and a live folder `x`. The purge asked for `x` takes the trashed
     /// file and never the live folder.
