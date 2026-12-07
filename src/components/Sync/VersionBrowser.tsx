@@ -35,7 +35,6 @@ function formatSize(bytes: number): string {
 }
 
 export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, onClose }) => {
-    const t = useTranslation();
     const [versions, setVersions] = useState<VersionEntry[]>([]);
     const [loading, setLoading] = useState(false);
     const [diskUsage, setDiskUsage] = useState<number>(0);

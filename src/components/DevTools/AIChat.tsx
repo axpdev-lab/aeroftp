@@ -60,7 +60,7 @@ import { AIChatHeader } from './AIChatHeader';
 import { DEFAULT_TEMPLATES, loadCustomTemplates, resolveTemplate } from './aiChatPromptTemplates';
 import type { PromptTemplate } from './aiChatPromptTemplates';
 import PromptTemplateSelector from './PromptTemplateSelector';
-import { ChatSearchOverlay, type SearchMatch } from './ChatSearchOverlay';
+import { ChatSearchOverlay } from './ChatSearchOverlay';
 import { ChatMessageRow } from './ChatMessageRow';
 import { ChatHistoryManager } from './ChatHistoryManager';
 import { useKeyboardShortcuts, getDefaultShortcuts } from './useKeyboardShortcuts';
@@ -566,7 +566,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         messages, setMessages, conversations, activeConversationId,
         showHistory, setShowHistory, showExportMenu, setShowExportMenu,
         expandedMessages, setExpandedMessages,
-        messagesRef, conversationsRef,
+        messagesRef,
         persistConversation, startNewChat: startNewChatBase, switchConversation: switchConversationBase,
         handleDeleteConversation, loadChatHistory, exportConversation, conversationUsageKey,
         activeBranchId, forkConversation, switchBranch, deleteBranch,
@@ -574,8 +574,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
 
     // Image/vision handling (hook)
     const { attachedImages, handleImagePick, handlePaste, removeImage, clearImages } = useAIChatImages();
-
-    const isLightTheme = appTheme === 'light';
 
     // Theme-aware classes (light/dark/tokyo/cyber)
     const ct = useMemo(() => {
@@ -763,8 +761,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
     const [showTemplates, setShowTemplates] = useState(false);
     const [allTemplates, setAllTemplates] = useState<PromptTemplate[]>(DEFAULT_TEMPLATES);
     const [conversationTokens, setConversationTokens] = useState<number | null>(null);
-    const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
-    const [activeSearchIndex, setActiveSearchIndex] = useState(0);
     const messageListRef = useRef<HTMLDivElement>(null);
     // PERF-07: only materialize the search-projection array while the Ctrl+F
     // overlay is open. Otherwise every streamed token would rebuild an O(N)
@@ -1072,11 +1068,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
     const handleSearchHighlightMessage = useCallback((messageId: string) => {
         const msgEl = messageListRef.current?.querySelector(`[data-message-id="${messageId}"]`);
         if (msgEl) msgEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, []);
-
-    const handleSearchResults = useCallback((matches: SearchMatch[], activeIndex: number) => {
-        setSearchMatches(matches);
-        setActiveSearchIndex(activeIndex);
     }, []);
 
     // Phase 4: Template selection handler (#75)
@@ -2339,8 +2330,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             if (activeDelegationIdRef.current !== requestId) return;
             const provider = settings.providers.find(item => item.id === activeModel.providerId);
             if (!provider) throw new Error(t('ai.noModelsConfigured'));
-            const configuredModel = settings.models.find(item => item.id === activeModel.modelId);
-            const modelDef = configuredModel ? resolveProviderModel(configuredModel, provider) : undefined;
             const result = await invoke<DelegationResult>('ai_delegate_local', {
                 requestId,
                 providerId: activeModel.providerId,
@@ -3082,7 +3071,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 setIsDragOver(false);
                 const filePath = e.dataTransfer.getData('text/plain');
                 if (filePath && filePath.startsWith('/')) {
-                    const fileName = filePath.split('/').pop() || filePath;
                     setInput(`Analyze file: \`${filePath}\`\n\n`);
                     setTimeout(() => inputRef.current?.focus(), 100);
                 }
@@ -3180,7 +3168,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 visible={showSearch}
                 onClose={() => setShowSearch(false)}
                 onHighlightMessage={handleSearchHighlightMessage}
-                onSearchResults={handleSearchResults}
             />
 
             {/* Chat History Manager: full-text search + bulk management */}

@@ -18,7 +18,6 @@ import {
     ShieldAlert,
     HardDrive,
     ChevronDown,
-    ExternalLink,
     Pencil,
     Info,
     Settings,

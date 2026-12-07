@@ -176,10 +176,6 @@ export const KeystoreMigrationWizard: React.FC<KeystoreMigrationWizardProps> = (
 
     if (!isOpen) return null;
 
-    const totalItems = detected
-        ? detected.serverProfiles.count + (detected.aiSettings.found ? 1 : 0) + detected.oauthCredentials.count
-        : 0;
-
     const bgOverlay = isLightTheme ? 'bg-black/40' : 'bg-black/60';
     const bgPanel = isLightTheme ? 'bg-white' : 'bg-gray-800';
     const textPrimary = isLightTheme ? 'text-gray-900' : 'text-gray-100';
