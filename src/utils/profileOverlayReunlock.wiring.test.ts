@@ -68,6 +68,50 @@ it('spells the binding folder as the session spells it', async () => {
     expect(await overlayOf(new Error('unused'), whole, nextcloud).getEnabledProfileOverlay('S')).toEqual({ kind: 'rclone-crypt', anchor: null });
 });
 
+// The folder an overlay reports back is placed too: a re-arm from the key
+// cache and an apply both answer the folder they were given (`/Vault`), and the
+// panel, the badge and the crossing check compare it with full panel paths.
+const nextcloudRoot = '/remote.php/dav/files/alice';
+const nextcloudPlace = async (path: string) => (path === nextcloudRoot || path.startsWith(`${nextcloudRoot}/`) ? path : `${nextcloudRoot}${path}`);
+const placeRemoteCode = (await transformWithOxc(block('  const placeRemote =', '  // A binding scope as the panel lists it'), 'place-remote.ts')).code;
+
+it('binds a re-armed overlay in the spelling of the session', async () => {
+    const rearmCode = (await transformWithOxc(block('          const rearm = await invoke<', '        } catch {'), 're-arm.ts')).code;
+    const run = async (place: (path: string) => Promise<string>) => {
+        const invoke = vi.fn(async (cmd: string, args?: { path: string }) => {
+            if (cmd === 'provider_rearm_cached_crypt_overlay') return { scope: '/Vault', kind: 'rclone-crypt' };
+            if (cmd === 'provider_place_path') return place(args!.path);
+            throw new Error(`unexpected ${cmd}`);
+        });
+        const bindSessionCryptOverlay = vi.fn();
+        const deps = { invoke, savedId: 'S', placeRemotePath, cryptOverlaySentinel: (kind: string, owner: string) => `provider-overlay:${kind}:${owner}`,
+            setAeroCryptVaultId: vi.fn(), setRcloneCryptVaultId: vi.fn(), setCryptOverlayOwner: vi.fn(), bindSessionCryptOverlay,
+            humanLog: { logRaw: vi.fn() }, loadRemoteFiles: vi.fn(async () => undefined) };
+        await new Function(...Object.keys(deps), `${placeRemoteCode}; return (async () => { ${rearmCode} })();`)(...Object.values(deps));
+        return bindSessionCryptOverlay.mock.calls[0];
+    };
+    expect(await run(nextcloudPlace)).toEqual([{ savedServerId: 'S' }, 'provider-overlay:rclone-crypt:S', 'rclone-crypt', `${nextcloudRoot}/Vault`]);
+    // A provider with one spelling keeps the folder as it is.
+    expect(await run(async (path) => path)).toEqual([{ savedServerId: 'S' }, 'provider-overlay:rclone-crypt:S', 'rclone-crypt', '/Vault']);
+});
+
+it('answers the folder of an applied overlay in the spelling of the session', async () => {
+    const applyCode = (await transformWithOxc(block('  const applyProviderCryptOverlay =', '  const positionWrappedProviderAtScope ='), 'apply.ts')).code;
+    const run = async (place: (path: string) => Promise<string>) => {
+        const invoke = vi.fn(async (cmd: string, args?: { path: string }) => {
+            if (cmd === 'provider_apply_crypt_overlay') return { scope: '/Vault' };
+            if (cmd === 'provider_place_path') return place(args!.path);
+            throw new Error(`unexpected ${cmd}`);
+        });
+        const deps = { invoke, placeRemotePath, normCryptScope, assertOverlayActivationCurrent: () => undefined,
+            notify: { warning: vi.fn() }, t: (s: string) => s, overlayWarningTitleKey: () => 'title', undecryptedEntriesNotice: vi.fn() };
+        const apply = new Function(...Object.keys(deps), `${placeRemoteCode}; ${applyCode}; return applyProviderCryptOverlay;`)(...Object.values(deps));
+        return apply({ kind: 'rclone-crypt', remoteScope: '/Vault', password: 'fixture' });
+    };
+    expect(await run(nextcloudPlace)).toBe(`${nextcloudRoot}/Vault`);
+    expect(await run(async (path) => path)).toBe('/Vault');
+});
+
 it('opens the locked prompt at the binding folder under the login folder', async () => {
     expect(await promptScope('/home/u')).toEqual({ scope: '/home/u/docs', savedServerId: 'S' });
     expect(await promptScope(new Error('no session'))).toEqual({ scope: '~/docs', savedServerId: 'S' });

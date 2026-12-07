@@ -295,3 +295,47 @@ it('takes the overlay requirement of a resume connect from its caller', () => {
     expect(block('  const connectSavedProfileForResume =', '): Promise<boolean>')).toContain('requireOverlay: boolean');
     expect(app).toContain('await connectSavedProfileForResume(profile, false);');
 });
+
+// WebDAV with a files root found at connect: the binding names `/Vault`, a
+// journal entry may hold either spelling of a path in it, and both are the one
+// folder the backend owns. Unplaced, the window asked for no overlay and the
+// backend refused every restored transfer into the folder.
+const davRoot = '/remote.php/dav/files/alice';
+const davPlace = async (path: string) => (path === davRoot || path.startsWith(`${davRoot}/`) ? path : `${davRoot}${path}`);
+const murena = { id: 'M', name: 'M', username: 'alice', protocol: 'webdav', providerId: 'murena', initialPath: `${davRoot}/`, aeroCryptOverlay: { enabled: true, remoteScope: '/Vault' } };
+
+it('retries a restored entry into the folder in either spelling with the overlay required', async () => {
+    const code = (await transformWithOxc(block('  const retryRestoredEntry =', '  // Queues the restorable entries'), 'retry-spelling.ts')).code;
+    const run = async (remotePath: string) => {
+        const downloadFile = vi.fn(async (..._args: unknown[]) => true);
+        const ctx = { useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, transferQueue: { getItemNow: () => ({ status: 'pending' }), startTransfer: vi.fn(), failTransfer: vi.fn(), completeTransfer: vi.fn() },
+            loadSavedServerProfiles: async () => [murena],
+            restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: davPlace, restoredTransferLoginFolder: async () => null, isLiveOnProfile: () => true,
+            invoke: vi.fn(async () => 31), downloadFile, uploadFile: vi.fn(), parentDir: () => '/local',
+            batchCancelledRef: { current: false }, notify: { error: vi.fn(), errorToastOnly: vi.fn() }, toastError: vi.fn(), showToastNotifications: true, withoutErrorTag: (s: string) => s, t: (s: string) => s, humanLog: { logRaw: vi.fn() }, displayPathForRestore, formatTransferErrorReason, isCancelledTransferError: () => false };
+        const retry = new Function(...Object.keys(ctx), `${code}; return retryRestoredEntry;`)(...Object.values(ctx));
+        await retry('entry', { direction: 'download', profile_id: 'M', filename: 'x.bin', remote_path: remotePath, local_path: '/local/x.bin' });
+        expect(ctx.transferQueue.failTransfer).not.toHaveBeenCalled();
+        return downloadFile.mock.calls[0]?.[7];
+    };
+    const inside = { profileId: 'M', generation: 31, requireOverlay: true, cryptScope: `${davRoot}/Vault` };
+    expect(await run('/Vault/x.bin')).toEqual(inside);
+    expect(await run(`${davRoot}/Vault/x.bin`)).toEqual(inside);
+    // Beside the folder, in either spelling, the entry needs no overlay.
+    expect(await run('/Public/x.bin')).toEqual({ ...inside, requireOverlay: false });
+    expect(await run(`${davRoot}/Public/x.bin`)).toEqual({ ...inside, requireOverlay: false });
+});
+
+it('resumes restored entries into the folder in either spelling behind the overlay', async () => {
+    const code = (await transformWithOxc(block('      const resumeOwnedEntries =', '      if (isLiveOnProfile(profileId))'), 'resume-spelling.ts')).code;
+    const fireRetryCallbacks = vi.fn();
+    const waitForLiveProfile = vi.fn(async () => true);
+    const ctx = { groupIds: ['short', 'full', 'plain'], profileId: 'M', profile: murena,
+        journalDescriptorsRef: { current: new Map([['short', { remote_path: '/Vault/a.bin' }], ['full', { remote_path: `${davRoot}/Vault/b.bin` }], ['plain', { remote_path: `${davRoot}/Public/c.txt` }]]) },
+        restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: davPlace, restoredTransferLoginFolder: async () => null, waitForLiveProfile,
+        transferQueue: { clearRestoredFlags: vi.fn() }, logResume: vi.fn(), fireRetryCallbacks };
+    await new Function(...Object.keys(ctx), `${code}; return resumeOwnedEntries;`)(...Object.values(ctx))();
+    // One callback per entry: both spellings wait for the overlay, the sibling does not.
+    expect(fireRetryCallbacks.mock.calls).toEqual(expect.arrayContaining([[['short'], 'M', true], [['full'], 'M', true], [['plain'], 'M', false]]));
+    expect(fireRetryCallbacks).toHaveBeenCalledTimes(3);
+});
