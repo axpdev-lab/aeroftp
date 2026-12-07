@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "ea7ee88c35667753e9f5a6a149f8e771788a508235d9d965e8ba4baf53b172f0",
+    "enHash": "01461e3781f61394beafa679a4e7abfeee339e35b1f5d3f29978096779df7f66",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -567,6 +567,7 @@
             "S3-compatible, Pro plan required, 4 regions (EU/CA)"
         ],
         "protocol.discoverPuter": [
+            "Puter cloud storage via WebDAV (25 MB free, no card)",
             "Puter cloud storage via WebDAV (25 MB trial, no card)"
         ],
         "protocol.discoverTabDigital": [
@@ -742,6 +743,9 @@
         ],
         "settings.duplicatesSkippedCount": [
             "{count} duplicate(s) skipped"
+        ],
+        "settings.fileAssociationIntegrationStore": [
+            "File types are registered by the Microsoft Store package; change defaults in Windows Settings > Default apps."
         ],
         "settings.fontSizeDesc": [
             "Adjust the interface text size"

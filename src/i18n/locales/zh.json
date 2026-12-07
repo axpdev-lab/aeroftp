@@ -398,7 +398,24 @@
                 "refused": "未切换模式",
                 "copyKeptTitle": "已保留初始文件夹",
                 "copyKept": "初始文件夹 {path} 在 {mode} 模式下没有对应项，已保持原样。"
-            }
+            },
+            "fieldPatternInvalid": "此值对于此字段看起来不正确",
+            "puterUsernameIsEmail": "这是一个电子邮件地址：Puter 需要您的 Puter 用户名 (Settings > Account > Username)",
+            "resetEndpointToDefault": "重置为默认",
+            "fieldExpectsEmail": "此字段需要您账户的电子邮件地址",
+            "fieldNotEmail": "请在此输入用户名，而不是电子邮件地址",
+            "fieldAwsAccessKeyId": "AWS access key ID 以 AKIA 或 ASIA 开头，共 20 个字符",
+            "fieldR2AccountId": "Cloudflare 账户 ID 为 32 个十六进制字符"
+        },
+        "connectUrl": {
+            "title": "连接到 URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "登录方案将打开匹配的已保存配置文件",
+            "password": "密码（可选，将保存到保险库）",
+            "inlinePasswordWarning": "此 URL 内嵌了明文密码。请使用密码框或已保存的配置文件，避免密码出现在 URL 中。",
+            "saveToServers": "保存到我的服务器",
+            "profileName": "配置文件名称",
+            "saveSignInHint": "登录方案将打开现有的已保存配置文件"
         },
         "browser": {
             "remote": "远程",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "已恢复 {count} 项传输。恢复会在需要时连接已保存的服务器，然后重新执行。丢弃会移除它们。",
             "resumeRestoredAll": "全部继续",
             "discardRestored": "丢弃",
-            "resumeConnectConfirm": "连接到“{name}”并恢复 {count} 项传输？",
             "connectAndResume": "连接并恢复",
             "resumeNeedsConnection": "请先连接到服务器，再恢复此传输。",
             "resumeNoProfile": "此传输没有已保存的服务器配置。请手动连接后再恢复。",
@@ -771,7 +787,9 @@
             "failedCount": "{count} 个失败",
             "queuedForAnotherServer": "未开始：此传输是为另一个服务器或账户排队的。请切回其标签页，然后重试。",
             "queuedOverlayChanged": "未开始：此传输排队时所用的加密覆盖层已锁定，或不再覆盖此文件夹。请在该服务器上解锁，然后重试。",
-            "pasteFromAnotherServer": "未粘贴：这些文件是在当前未激活的服务器、账户或加密叠加层上剪切或复制的。请切回其标签页，然后再次粘贴。"
+            "pasteFromAnotherServer": "未粘贴：这些文件是在当前未激活的服务器、账户或加密叠加层上剪切或复制的。请切回其标签页，然后再次粘贴。",
+            "resumeConnectConfirm_one": "连接到“{name}”并恢复 {count} 个传输？",
+            "resumeConnectConfirm_many": "连接到“{name}”并恢复 {count} 个传输？"
         },
         "settings": {
             "title": "设置",
@@ -1442,7 +1460,11 @@
             "templateSelectProfile": "导入 {name}",
             "exportAccountUnbound": "配置文件列表未绑定到账户；未导出任何内容。",
             "exportAccountChanged": "活动账户已更改；未导出任何内容。",
-            "exportAccountChangedDuringSave": "自打开保存对话框以来，活动账户已更改；未导出任何内容。"
+            "exportAccountChangedDuringSave": "自打开保存对话框以来，活动账户已更改；未导出任何内容。",
+            "autostartStoreDesc": "在 Microsoft Store 版本中，启动由包 (StartupTask) 管理。",
+            "autostartStoreDisabledByUser": "Windows 中已关闭 AeroFTP 的启动。请在 任务管理器 > 启动应用 中启用，然后重新打开设置。",
+            "autostartStoreDisabledByPolicy": "启动已被设备策略（组策略）阻止。请联系您的管理员。",
+            "fileAssociationIntegrationStore": "文件类型由 Microsoft Store 包注册；请在 设置 > 应用 > 默认应用 中更改默认设置。"
         },
         "devtools": {
             "title": "AeroTools",
@@ -2140,7 +2162,9 @@
             "compress_details_grew": "{input} → {output}（增大 {percent}%）",
             "extract_details": "{input} → {output}（已解压）",
             "download_details": "（{size}，用时 {seconds} 秒）",
-            "transfer_details": "({size}，用时 {time})"
+            "transfer_details": "({size}，用时 {time})",
+            "download_error_reason": "下载 {filename} 失败：{reason}",
+            "upload_error_reason": "上传 {filename} 失败：{reason}"
         },
         "protocol": {
             "selectProtocol": "选择协议...",
@@ -2437,7 +2461,7 @@
             "trustPasvAddressHelp": "关闭：数据连接会发往你所连接的主机，与 curl 一致。仅对从其他地址发送数据的服务器开启。",
             "discoverFastly": "Fastly Object Storage：覆盖 12 个区域的 S3 兼容存储（免费 5 GB，需要银行卡）",
             "discoverNeon": "Neon Object Storage：按项目分支提供的 S3 兼容存储（每个项目免费 5 GB）",
-            "discoverPuter": "通过WebDAV使用Puter云存储（25 MB免费，无需银行卡）",
+            "discoverPuter": "通过WebDAV使用Puter云存储（200 MB免费，无需银行卡）",
             "discoverLifetimeCloud": "通过 WebDAV 的 LifetimeCloud 存储 (1 GB 免费，无需银行卡)",
             "discoverCoritan": "Coritan Object Storage：覆盖 6 个区域的 S3 兼容存储（免费 10 GB，无需银行卡）"
         },
@@ -4212,7 +4236,8 @@
             "invalid2FACode": "2FA 代码无效，请重试。",
             "lockFailed": "锁定失败。您的账户或保险库可能已锁定。请检查其状态后再重试。",
             "lockNotConfigured": "没有可供锁定的已解锁账户或设有主密码的保险库。",
-            "lockContextChanged": "请求期间账户或锁定设置发生了变化。请检查当前状态后再重试。"
+            "lockContextChanged": "请求期间账户或锁定设置发生了变化。请检查当前状态后再重试。",
+            "throttled": "密码错误次数过多。请在 {seconds} 秒后重试。"
         },
         "folderOverwrite": {
             "title": "文件夹已存在",
@@ -4546,7 +4571,9 @@
                 "knownHostsExists": "存在 (~/.ssh/known_hosts)",
                 "snapPackage": "Snap 包",
                 "tauriRuntime": "Tauri 运行时",
-                "browser": "浏览器"
+                "browser": "浏览器",
+                "installFormat": "安装",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "所有级别",
@@ -4612,6 +4639,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "连接到 URL...",
             "file": "文件",
             "edit": "编辑",
             "view": "视图",

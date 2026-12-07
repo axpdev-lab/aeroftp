@@ -22,6 +22,7 @@ export const NATIVE_MENU_KEYS = [
     'support',
     'file',
     'newFolder',
+    'connectToUrl',
     'debugMode',
     'dependencies',
     'edit',

@@ -6092,6 +6092,21 @@ pub fn export_rclone(
             }
             "webdav" => {
                 body.push_str("type = webdav\n");
+                // The connect guard refuses a Puter profile holding an email
+                // in the username field; the export must skip it with the
+                // same reason (one guard in providers::types), never write a
+                // `url = https://dav.puter.com/<email>` rclone cannot dial.
+                if let Err(reason) = crate::providers::types::puter_export_username_guard(
+                    server.provider_id.as_deref(),
+                    &server.username,
+                ) {
+                    output.push_str(&format!(
+                        "# skipped profile '{}': {}\n\n",
+                        sanitized, reason
+                    ));
+                    outcome.skip(&server.name, &reason);
+                    continue;
+                }
                 // Nextcloud-derived presets (TAB.DIGITAL, FeliCloud, generic
                 // Nextcloud) speak the same WebDAV dialect as upstream
                 // Nextcloud. Mapping them to vendor=nextcloud lets rclone
@@ -6194,7 +6209,14 @@ pub fn export_rclone(
                 };
                 body.push_str(&format!("url = {}\n", url));
                 body.push_str(&format!("vendor = {}\n", vendor));
-                body.push_str(&format!("user = {}\n", server.username));
+                // Puter signs in with an API token only: the account is in
+                // the URL above, and the wire user is the literal `-token`.
+                // Writing the account here made rclone answer 401.
+                let wire_user = crate::providers::types::puter_export_wire_user(
+                    server.provider_id.as_deref(),
+                    &server.username,
+                );
+                body.push_str(&format!("user = {}\n", wire_user));
                 if let Some(pw) = password {
                     body.push_str(&format!(
                         "pass = {}\n",
@@ -13775,6 +13797,52 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
         }
     }
 
+    /// rclone's `Minio` provider defaults to path-style, as `Other` does: a
+    /// MinIO profile stored as virtual-host keeps that choice through export
+    /// and import (Requested 176), and one stored as path-style needs no line.
+    #[test]
+    fn a_minio_profile_keeps_its_addressing_through_export_and_import() {
+        for (stored, line) in [
+            (serde_json::json!(false), Some("force_path_style = false\n")),
+            (
+                serde_json::json!("False"),
+                Some("force_path_style = false\n"),
+            ),
+            (serde_json::json!(true), None),
+        ] {
+            let servers = vec![RcloneExportServer {
+                id: "minio".into(),
+                name: "minio".into(),
+                host: "minio.example.test".into(),
+                port: 9000,
+                username: "AK".into(),
+                protocol: Some("s3".into()),
+                options: Some(serde_json::json!({
+                    "endpoint": "https://minio.example.test:9000",
+                    "pathStyle": stored,
+                })),
+                provider_id: Some("minio".into()),
+            }];
+            let (_, conf) = export_to_string(&servers, "minio-addressing");
+            let section = section_of(&conf, "minio");
+            assert!(section.contains("provider = Minio\n"), "{conf}");
+            match line {
+                Some(line) => assert!(section.contains(line), "{stored}: {conf}"),
+                None => assert!(!section.contains("force_path_style"), "{stored}: {conf}"),
+            }
+            let back = import_section(&conf, "minio");
+            let want = stored.as_bool().unwrap_or(false);
+            assert_eq!(
+                back.options
+                    .as_ref()
+                    .and_then(|o| o.get("pathStyle"))
+                    .and_then(|v| v.as_bool()),
+                Some(want),
+                "{stored}: {conf}"
+            );
+        }
+    }
+
     #[test]
     fn test_export_tigris_s3_is_other_with_explicit_region_and_addressing() {
         let export = |options: serde_json::Value, host: &str| {
@@ -14197,6 +14265,57 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
             };
             for user in &users {
                 let user = user.as_str();
+                // Puter signs in with an API token: one guard refuses an
+                // email in the username field on connect and on both exports,
+                // so the email case asserts the same refusal three times
+                // instead of the URL equality below.
+                if *id == "puter-webdav" && user.contains('@') {
+                    let err = webdav_connect_url(id, "", *port, user).unwrap_err();
+                    assert!(
+                        err.contains("not your email address"),
+                        "connect {id} {user}: {err}"
+                    );
+                    let mut rserver =
+                        server_with(id, "webdav", "", *port, Some(id), serde_json::json!({}));
+                    rserver.username = user.to_string();
+                    let (outcome, conf) = export_to_string(&[rserver], "matrix");
+                    assert_eq!(outcome.exported, 0, "rclone {id} {user}: {conf}");
+                    assert!(
+                        outcome
+                            .skipped
+                            .iter()
+                            .any(|s| s.name == *id && s.reason.contains("not your email address")),
+                        "rclone skip {id} {user}: {:?} conf: {conf}",
+                        outcome.skipped
+                    );
+                    let duck_server: crate::cyberduck_import::CyberduckExportServer =
+                        serde_json::from_value(serde_json::json!({
+                            "id": id, "name": id, "host": "", "port": port, "username": user,
+                            "protocol": "webdav", "providerId": id
+                        }))
+                        .unwrap();
+                    let dir = tempfile::tempdir().unwrap();
+                    let duck_outcome = crate::cyberduck_import::export_cyberduck(
+                        &[duck_server],
+                        &std::collections::HashMap::new(),
+                        dir.path(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        duck_outcome.exported, 0,
+                        "cyberduck {id} {user}: {:?}",
+                        duck_outcome.skipped
+                    );
+                    assert!(
+                        duck_outcome
+                            .skipped
+                            .iter()
+                            .any(|s| s.name == *id && s.reason.contains("not your email address")),
+                        "cyberduck skip {id} {user}: {:?}",
+                        duck_outcome.skipped
+                    );
+                    continue;
+                }
                 let expected =
                     crate::connection_manifest::expand_username_in_url(server, user).unwrap();
                 let connect = webdav_connect_url(id, "", *port, user).unwrap();
@@ -14236,6 +14355,14 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
                         .find_map(|l| l.strip_prefix("url = "))
                         .unwrap_or_else(|| panic!("no url for {id}:\n{conf}"));
                     assert_eq!(norm(url), norm(&connect), "rclone {id} {user}");
+                    if *id == "puter-webdav" {
+                        // The account is in the URL; the wire user is the
+                        // literal `-token`, never the account (401 otherwise).
+                        assert!(
+                            conf.contains("user = -token"),
+                            "rclone {id} {user}: no 'user = -token':\n{conf}"
+                        );
+                    }
                 }
 
                 let duck_server: crate::cyberduck_import::CyberduckExportServer =
@@ -14268,6 +14395,14 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
                     norm(&connect),
                     "cyberduck {id} {user}:\n{duck}"
                 );
+                if *id == "puter-webdav" {
+                    // Same wire user as the rclone export: the bookmark's
+                    // Username is `-token`, the account is in the Hostname.
+                    assert!(
+                        duck.contains("<key>Username</key>\n\t<string>-token</string>"),
+                        "cyberduck {id} {user}: no '-token' username:\n{duck}"
+                    );
+                }
             }
             if server.contains("{username}") {
                 assert!(

@@ -398,7 +398,24 @@
                 "refused": "Ekki var skipt um ham",
                 "copyKeptTitle": "Upphafsmöppu haldið",
                 "copyKept": "Upphafsmappan {path} á sér enga samsvörun í {mode}-ham og var haldið óbreyttri."
-            }
+            },
+            "fieldPatternInvalid": "Þetta gildi virðist ekki rétt fyrir þennan reit",
+            "puterUsernameIsEmail": "Þetta er netfang: Puter þarf Puter notandanafnið þitt (Settings > Account > Username)",
+            "resetEndpointToDefault": "Endurstilla á sjálfgefið gildi",
+            "fieldExpectsEmail": "Þessi reitur væntir netfangsins á reikningnum þínum",
+            "fieldNotEmail": "Notaðu notandanafnið þitt hér, ekki netfang",
+            "fieldAwsAccessKeyId": "AWS access key ID byrjar á AKIA eða ASIA og er 20 stafir",
+            "fieldR2AccountId": "Cloudflare reikningsauðkennið er 32 sextándastafir"
+        },
+        "connectUrl": {
+            "title": "Tengjast URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Innskráningarskemu opna samsvarandi vistað prófíl",
+            "password": "Aðgangsorð (valfrjálst, vistað í hvelfingunni)",
+            "inlinePasswordWarning": "Þessi URL inniheldur aðgangsorð í hreinum texta. Notaðu aðgangsorðareitinn eða vistað prófíl svo leyndarmálið lendi ekki í URL-inu.",
+            "saveToServers": "Vista í Þjónarnir mínir",
+            "profileName": "Prófílsheiti",
+            "saveSignInHint": "Innskráningarskemu opna núverandi vistað prófíl"
         },
         "browser": {
             "remote": "Fjartengdur",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "{count} flutning(ar) voru endurheimt(ir). Halda áfram tengist vistaða þjóninum ef þörf krefur og keyrir þá síðan aftur. Fleygja fjarlægir þá.",
             "resumeRestoredAll": "Halda öllu áfram",
             "discardRestored": "Fleygja",
-            "resumeConnectConfirm": "Tengjast „{name}“ og halda áfram með {count} flutning(a)?",
             "connectAndResume": "Tengjast og halda áfram",
             "resumeNeedsConnection": "Tengstu fyrst við þjón, haltu síðan áfram með þennan flutning.",
             "resumeNoProfile": "Þessi flutningur hefur ekkert vistað þjónasnið. Tengstu handvirkt og haltu síðan áfram.",
@@ -771,7 +787,9 @@
             "failedCount": "Mistókst: {count}",
             "queuedForAnotherServer": "Ekki ræst: þessi flutningur var í biðröð fyrir annan netþjón eða reikning. Farðu aftur á flipa hans og reyndu aftur.",
             "queuedOverlayChanged": "Ekki hafið: dulkóðaða overlay-lagið sem þessi flutningur var settur í biðröð undir er læst eða nær ekki lengur yfir þessa möppu. Opnaðu það á þeim netþjóni og reyndu aftur.",
-            "pasteFromAnotherServer": "Ekki límt: þessar skrár voru klipptar eða afritaðar á netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og límdu aftur."
+            "pasteFromAnotherServer": "Ekki límt: þessar skrár voru klipptar eða afritaðar á netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og límdu aftur.",
+            "resumeConnectConfirm_one": "Tengjast \"{name}\" og haltu áfram {count} færslu?",
+            "resumeConnectConfirm_many": "Tengjast \"{name}\" og haltu áfram færslum ({count})?"
         },
         "settings": {
             "title": "Stillingar",
@@ -1442,7 +1460,11 @@
             "templateSelectProfile": "Flytja inn {name}",
             "exportAccountUnbound": "Prófillistinn er ekki tengdur við reikning; ekkert var flutt út.",
             "exportAccountChanged": "Virkalegur reikningur breyttist; ekkert var flutt út.",
-            "exportAccountChangedDuringSave": "Virkalegur reikningur breyttist á meðan vista glugginn var opinn; ekkert var flutt út."
+            "exportAccountChangedDuringSave": "Virkalegur reikningur breyttist á meðan vista glugginn var opinn; ekkert var flutt út.",
+            "autostartStoreDesc": "Í Microsoft Store-útgáfunni stjórnar pakkinn ræsingu við innskráningu (StartupTask).",
+            "autostartStoreDisabledByUser": "Slökkt er á ræsingu AeroFTP í Windows. Kveiktu á henni í Verkefnastjóri > Ræsingarforrit og opnaðu síðan Stillingar aftur.",
+            "autostartStoreDisabledByPolicy": "Ræsing er læst af tækjastefnu (hópstefnu). Hafðu samband við kerfisstjórann þinn.",
+            "fileAssociationIntegrationStore": "Skráargerðir eru skráðar af Microsoft Store-pakkanum; breyttu sjálfgefnum stillingum í Stillingar > Forrit > Sjálfgefin forrit."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2140,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (stækkaði um {percent}%)",
             "extract_details": "{input} → {output} (afþjappað)",
             "download_details": "({size} á {seconds} sek.)",
-            "transfer_details": "({size} á {time})"
+            "transfer_details": "({size} á {time})",
+            "download_error_reason": "Niðurhal {filename} mistókst: {reason}",
+            "upload_error_reason": "Hleðsla {filename} mistókst: {reason}"
         },
         "protocol": {
             "selectProtocol": "Select protocol...",
@@ -2437,7 +2461,7 @@
             "trustPasvAddressHelp": "Slökkt: gagnatengingar fara á gestgjafann sem þú tengdist, eins og curl gerir. Kveiktu aðeins fyrir þjón sem sendir gögn frá öðru vistfangi.",
             "discoverFastly": "Fastly Object Storage: S3-samhæfð geymsla á 12 svæðum (5 GB ókeypis, greiðslukort nauðsynlegt)",
             "discoverNeon": "Neon Object Storage: S3-samhæft geymslupláss fyrir hverja verkgrein (5 GB ókeypis á verk)",
-            "discoverPuter": "Puter skýgeymsla í gegnum WebDAV (25 MB ókeypis, engin kort)",
+            "discoverPuter": "Skýjageymsla Puter um WebDAV (200 MB ókeypis, ekkert kort)",
             "discoverLifetimeCloud": "LifetimeCloud geymsla í gegnum WebDAV (1 GB ókeypis, ekkert kort)",
             "discoverCoritan": "Coritan Object Storage: S3-samhæfð geymsla á 6 svæðum (10 GB ókeypis, ekkert greiðslukort nauðsynlegt)"
         },
@@ -4212,7 +4236,8 @@
             "invalid2FACode": "Ógildur 2FA kóði. Vinsamlegast reyndu aftur.",
             "lockFailed": "Læsing mistókst. Reikningurinn þinn eða hvelfingin gæti þegar verið læst. Athugaðu stöðuna áður en þú reynir aftur.",
             "lockNotConfigured": "Enginn ólæstur reikningur eða hvelfing með aðallykilorði er tiltæk til að læsa.",
-            "lockContextChanged": "Reikningurinn eða læsingarstillingarnar breyttust meðan á beiðninni stóð. Athugaðu núverandi stöðu áður en þú reynir aftur."
+            "lockContextChanged": "Reikningurinn eða læsingarstillingarnar breyttust meðan á beiðninni stóð. Athugaðu núverandi stöðu áður en þú reynir aftur.",
+            "throttled": "Of mörg röng lykilorð. Reyndu aftur eftir {seconds} sek."
         },
         "folderOverwrite": {
             "title": "Mappa er til",
@@ -4546,7 +4571,9 @@
                 "knownHostsExists": "Til staðar (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Pakki",
                 "tauriRuntime": "Tauri Keyrslutími",
-                "browser": "Vafri"
+                "browser": "Vafri",
+                "installFormat": "Uppsetning",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Öll Stig",
@@ -4612,6 +4639,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Tengjast URL...",
             "file": "Skrá",
             "edit": "Breyta",
             "view": "Skoða",

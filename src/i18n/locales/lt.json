@@ -398,7 +398,24 @@
                 "refused": "Režimas nebuvo perjungtas",
                 "copyKeptTitle": "Pradinis aplankas išlaikytas",
                 "copyKept": "Pradinis aplankas {path} neturi atitikmens {mode} režime ir buvo paliktas toks, koks yra."
-            }
+            },
+            "fieldPatternInvalid": "Ši reikšmė neatrodo teisinga šiam laukui",
+            "puterUsernameIsEmail": "Tai el. pašto adresas: Puter reikia jūsų Puter vartotojo vardo (Settings > Account > Username)",
+            "resetEndpointToDefault": "Atkurti numatytąją",
+            "fieldExpectsEmail": "Šiame laukelyje tikimasi paskyros el. pašto adreso",
+            "fieldNotEmail": "Čia įveskite vartotojo vardą, ne el. paštą",
+            "fieldAwsAccessKeyId": "AWS prieigos rakto ID prasideda AKIA arba ASIA ir turi 20 simbolių",
+            "fieldR2AccountId": "Cloudflare paskyros ID turi 32 šešioliktainius simbolius"
+        },
+        "connectUrl": {
+            "title": "Prisijungti prie URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Prisijungimo schemos atidaro atitinkamą išsaugotą profilį",
+            "password": "Slaptažodis (nebūtinas, išsaugomas seife)",
+            "inlinePasswordWarning": "Šiame URL slaptažodis pateiktas atviru tekstu. Naudokite slaptažodžio lauką arba išsaugotą profilį, kad slaptažodis nepatektų į URL.",
+            "saveToServers": "Išsaugoti mano serveriuose",
+            "profileName": "Profilio pavadinimas",
+            "saveSignInHint": "Prisijungimo schemos atidaro esamą išsaugotą profilį"
         },
         "browser": {
             "remote": "Nuotolinis",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "Atkurta perdavimų: {count}. Tęsimas prireikus prisijungia prie išsaugoto serverio, tada juos paleidžia iš naujo. Atmesti juos pašalina.",
             "resumeRestoredAll": "Tęsti visus",
             "discardRestored": "Atsisakyti",
-            "resumeConnectConfirm": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?",
             "connectAndResume": "Prisijungti ir tęsti",
             "resumeNeedsConnection": "Pirmiausia prisijunkite prie serverio, tada tęskite šį perdavimą.",
             "resumeNoProfile": "Šis perdavimas neturi išsaugoto serverio profilio. Prisijunkite rankiniu būdu, tada tęskite.",
@@ -771,7 +787,9 @@
             "failedCount": "Nepavyko: {count}",
             "queuedForAnotherServer": "Nepradėta: šis perkėlimas buvo įtrauktas į eilę kitam serveriui ar paskyrai. Grįžkite į jo skirtuką ir bandykite dar kartą.",
             "queuedOverlayChanged": "Nepradėta: užšifruotas overlay, pagal kurį šis perdavimas buvo įtrauktas į eilę, yra užrakintas arba nebedengia šio aplanko. Atrakinkite jį tame serveryje ir bandykite dar kartą.",
-            "pasteFromAnotherServer": "Neįklijuota: šie failai buvo iškirpti arba nukopijuoti serveryje, paskyroje ar šifruotame sluoksnyje, kuris dabar neaktyvus. Grįžkite į jo skirtuką ir įklijuokite dar kartą."
+            "pasteFromAnotherServer": "Neįklijuota: šie failai buvo iškirpti arba nukopijuoti serveryje, paskyroje ar šifruotame sluoksnyje, kuris dabar neaktyvus. Grįžkite į jo skirtuką ir įklijuokite dar kartą.",
+            "resumeConnectConfirm_one": "Prisijungti prie „{name}\" ir tęsti {count} perkėlimą?",
+            "resumeConnectConfirm_many": "Prisijungti prie „{name}\" ir tęsti perkėlimus ({count})?"
         },
         "settings": {
             "title": "Nustatymai",
@@ -1442,7 +1460,11 @@
             "templateSelectProfile": "Importuoti {name}",
             "exportAccountUnbound": "Profiliai neriebę su paskyra; nieko neeksportuota.",
             "exportAccountChanged": "Aktyvi paskyra pasikeitė; nieko neeksportuota.",
-            "exportAccountChangedDuringSave": "Aktyvi paskyra pasikeitė, kol išsaugoti dialogas buvo atviras; nieko neeksportuota."
+            "exportAccountChangedDuringSave": "Aktyvi paskyra pasikeitė, kol išsaugoti dialogas buvo atviras; nieko neeksportuota.",
+            "autostartStoreDesc": "Microsoft Store versijoje paleidimą prisijungiant valdo paketas (StartupTask).",
+            "autostartStoreDisabledByUser": "AeroFTP paleidimas prisijungiant išjungtas sistemoje Windows. Įjunkite jį per Užduočių tvarkytuvė > Paleisties programos, tada vėl atidarykite Nustatymus.",
+            "autostartStoreDisabledByPolicy": "Paleidimą blokuoja įrenginio strategija (grupės strategija). Kreipkitės į administratorių.",
+            "fileAssociationIntegrationStore": "Failų tipus registruoja Microsoft Store paketas; numatytąsias programas pakeiskite per Parametrai > Programos > Numatytosios programos."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2140,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (padidėjo {percent}%)",
             "extract_details": "{input} → {output} (išskleista)",
             "download_details": "({size} per {seconds} s)",
-            "transfer_details": "({size} per {time})"
+            "transfer_details": "({size} per {time})",
+            "download_error_reason": "Nepavyko atsisiųsti {filename}: {reason}",
+            "upload_error_reason": "Nepavyko įkelti {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Pasirinkti protokolą...",
@@ -2437,7 +2461,7 @@
             "trustPasvAddressHelp": "Išjungta: duomenų ryšiai eina į pagrindinį kompiuterį, prie kurio prisijungėte, kaip daro curl. Įjunkite tik serveriui, kuris siunčia duomenis iš kito adreso.",
             "discoverFastly": "Fastly Object Storage: su S3 suderinama saugykla 12 regionų (5 GB nemokamai, reikalinga kortelė)",
             "discoverNeon": "Neon Object Storage: S3 suderinama saugykla, skirta kiekvienai projekto šakai (5 GB nemokamai projektui)",
-            "discoverPuter": "„Puter“ debesų saugykla per WebDAV (25 MB nemokamai, be kortelės)",
+            "discoverPuter": "„Puter“ debesų saugykla per WebDAV (200 MB nemokamai, be kortelės)",
             "discoverLifetimeCloud": "LifetimeCloud saugykla per WebDAV (1 GB nemokamai, be kortelės)",
             "discoverCoritan": "Coritan Object Storage: su S3 suderinama saugykla 6 regionuose (10 GB nemokamai, kortelė nereikalinga)"
         },
@@ -4212,7 +4236,8 @@
             "invalid2FACode": "Neteisingas 2FA kodas. Bandykite dar kartą.",
             "lockFailed": "Užrakinti nepavyko. Jūsų paskyra arba saugykla jau gali būti užrakinta. Prieš bandydami dar kartą patikrinkite jų būseną.",
             "lockNotConfigured": "Nėra atrakintos paskyros ar saugyklos su pagrindiniu slaptažodžiu, kurią būtų galima užrakinti.",
-            "lockContextChanged": "Užklausos metu pasikeitė paskyra arba užrakinimo nustatymai. Prieš bandydami dar kartą patikrinkite dabartinę būseną."
+            "lockContextChanged": "Užklausos metu pasikeitė paskyra arba užrakinimo nustatymai. Prieš bandydami dar kartą patikrinkite dabartinę būseną.",
+            "throttled": "Per daug neteisingų slaptažodžių. Bandykite dar kartą po {seconds} s."
         },
         "folderOverwrite": {
             "title": "Aplankas jau egzistuoja",
@@ -4546,7 +4571,9 @@
                 "knownHostsExists": "Egzistuoja (~/.ssh/known_hosts)",
                 "snapPackage": "Snap paketas",
                 "tauriRuntime": "Tauri vykdymo aplinka",
-                "browser": "Naršyklė"
+                "browser": "Naršyklė",
+                "installFormat": "Diegimas",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Visi lygiai",
@@ -4612,6 +4639,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Prisijungti prie URL...",
             "file": "Failas",
             "edit": "Redaguoti",
             "view": "Rodymas",

@@ -398,7 +398,24 @@
                 "refused": "Режим није промењен",
                 "copyKeptTitle": "Почетна фасцикла задржана",
                 "copyKept": "Почетна фасцикла {path} нема еквивалент у режиму {mode} и задржана је непромењена."
-            }
+            },
+            "fieldPatternInvalid": "Ова вредност не изгледа исправно за ово поље",
+            "puterUsernameIsEmail": "Ово је имејл адреса: Puter захтева ваше Puter корисничко име (Settings > Account > Username)",
+            "resetEndpointToDefault": "Врати на подразумевано",
+            "fieldExpectsEmail": "Ово поље очекује е-пошту вашег налога",
+            "fieldNotEmail": "Овде унесите корисничко име, не е-пошту",
+            "fieldAwsAccessKeyId": "AWS access key ID почиње са AKIA или ASIA и има 20 знакова",
+            "fieldR2AccountId": "Cloudflare ID налога има 32 хексадецимална знака"
+        },
+        "connectUrl": {
+            "title": "Poveži se na URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Šeme prijave otvaraju odgovarajući sačuvani profil",
+            "password": "Lozinka (opciono, čuva se u sefu)",
+            "inlinePasswordWarning": "Ovaj URL sadrži lozinku u otvorenom tekstu. Koristi polje Lozinka ili sačuvani profil da lozinka ne završi u URL-u.",
+            "saveToServers": "Sačuvaj u Mojim serverima",
+            "profileName": "Naziv profila",
+            "saveSignInHint": "Šeme prijave otvaraju postojeći sačuvani profil"
         },
         "browser": {
             "remote": "Удаљено",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "Враћени преноси: {count}. Наставак се по потреби повезује са сачуваним сервером, а затим их поново покреће. Одбаци их уклања.",
             "resumeRestoredAll": "Настави све",
             "discardRestored": "Одбаци",
-            "resumeConnectConfirm": "Повезати се са „{name}“ и наставити преносе ({count})?",
             "connectAndResume": "Повежи и настави",
             "resumeNeedsConnection": "Прво се повежите са сервером, затим наставите овај пренос.",
             "resumeNoProfile": "Овај пренос нема сачувани профил сервера. Повежите се ручно, затим наставите.",
@@ -771,7 +787,9 @@
             "failedCount": "Неуспешно: {count}",
             "queuedForAnotherServer": "Није покренуто: овај пренос је био у реду за други сервер или налог. Вратите се на његов језичак и покушајте поново.",
             "queuedOverlayChanged": "Није покренуто: шифровани overlay под којим је овај пренос стављен у ред закључан је или више не покрива ову фасциклу. Откључајте га на том серверу, па покушајте поново.",
-            "pasteFromAnotherServer": "Није налепљено: ове датотеке су исечене или копиране на серверу, налогу или шифрованом слоју који тренутно није активан. Вратите се на његов језичак и налепите поново."
+            "pasteFromAnotherServer": "Није налепљено: ове датотеке су исечене или копиране на серверу, налогу или шифрованом слоју који тренутно није активан. Вратите се на његов језичак и налепите поново.",
+            "resumeConnectConfirm_one": "Повежи се на „{name}\" и настави {count} пренос?",
+            "resumeConnectConfirm_many": "Повежи се на „{name}\" и настави преносе ({count})?"
         },
         "settings": {
             "title": "Подешавања",
@@ -1442,7 +1460,11 @@
             "templateSelectProfile": "Увези {name}",
             "exportAccountUnbound": "Листа профила није повезана са налогом; ништа није извезено.",
             "exportAccountChanged": "Активни налог се променио; ништа није извезено.",
-            "exportAccountChangedDuringSave": "Активни налог се променио откако је овај дијалог за чување отворен; ништа није извезено."
+            "exportAccountChangedDuringSave": "Активни налог се променио откако је овај дијалог за чување отворен; ништа није извезено.",
+            "autostartStoreDesc": "У верзији за Microsoft Store покретањем при пријављивању управља пакет (StartupTask).",
+            "autostartStoreDisabledByUser": "Покретање при пријављивању је искључено за AeroFTP у Windows-у. Укључите га у Menadžer zadataka > Aplikacije pri pokretanju, а затим поново отворите Postavke.",
+            "autostartStoreDisabledByPolicy": "Покретање је блокирано смерницама уређаја (групне смернице). Обратите се администратору.",
+            "fileAssociationIntegrationStore": "Типове датотека региструје пакет Microsoft Store-а; подразумеване поставке промените у Postavke > Aplikacije > Podrazumevane aplikacije."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2140,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (повећано {percent}%)",
             "extract_details": "{input} → {output} (распаковано)",
             "download_details": "({size} за {seconds} с)",
-            "transfer_details": "({size} за {time})"
+            "transfer_details": "({size} за {time})",
+            "download_error_reason": "Неуспешно преузимање {filename}: {reason}",
+            "upload_error_reason": "Неуспешно отпремање {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Изабери протокол...",
@@ -2437,7 +2461,7 @@
             "trustPasvAddressHelp": "Искључено: везе за податке иду на хост са којим сте се повезали, као што ради curl. Укључите само за сервер који шаље податке са друге адресе.",
             "discoverFastly": "Fastly Object Storage: складиште компатибилно са S3 у 12 региона (5 GB бесплатно, потребна је картица)",
             "discoverNeon": "Neon Object Storage: S3-компатибилно складиште за сваку грану пројекта (5 GB бесплатно по пројекту)",
-            "discoverPuter": "Puter облачна меморија преко WebDAV-а (25 MB бесплатно, без картице)",
+            "discoverPuter": "Puter облачна меморија преко WebDAV-а (200 MB бесплатно, без картице)",
             "discoverLifetimeCloud": "Складиште LifetimeCloud путем WebDAV-а (1 GB бесплатно, без картице)",
             "discoverCoritan": "Coritan Object Storage: складиште компатибилно са S3 у 6 региона (10 GB бесплатно, није потребна картица)"
         },
@@ -4212,7 +4236,8 @@
             "invalid2FACode": "Неважећи 2FA код. Покушајте поново.",
             "lockFailed": "Закључавање није успело. Ваш налог или трезор су можда већ закључани. Проверите њихово стање пре поновног покушаја.",
             "lockNotConfigured": "Нема откључаног налога или трезора са главном лозинком који се може закључати.",
-            "lockContextChanged": "Налог или подешавања закључавања су промењени током захтева. Проверите тренутно стање пре поновног покушаја."
+            "lockContextChanged": "Налог или подешавања закључавања су промењени током захтева. Проверите тренутно стање пре поновног покушаја.",
+            "throttled": "Превише погрешних лозинки. Покушајте поново за {seconds} с."
         },
         "folderOverwrite": {
             "title": "Фасцикла већ постоји",
@@ -4546,7 +4571,9 @@
                 "knownHostsExists": "Постоји (~/.ssh/known_hosts)",
                 "snapPackage": "Снап пакет",
                 "tauriRuntime": "Таури окружење",
-                "browser": "Претраживач"
+                "browser": "Претраживач",
+                "installFormat": "Инсталација",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Сви нивои",
@@ -4612,6 +4639,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Poveži se na URL...",
             "file": "Фајл",
             "edit": "Уреди",
             "view": "Приказ",

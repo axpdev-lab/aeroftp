@@ -398,7 +398,24 @@
                 "refused": "Tilaa ei vaihdettu",
                 "copyKeptTitle": "Aloituskansio säilytettiin",
                 "copyKept": "Aloituskansiolla {path} ei ole vastinetta {mode}-tilassa, ja se säilytettiin sellaisenaan."
-            }
+            },
+            "fieldPatternInvalid": "Tämä arvo ei näytä oikealta tälle kentälle",
+            "puterUsernameIsEmail": "Tämä on sähköpostiosoite: Puter tarvitsee Puter-käyttäjänimesi (Settings > Account > Username)",
+            "resetEndpointToDefault": "Palauta oletus",
+            "fieldExpectsEmail": "Tämä kenttä odottaa tilisi sähköpostiosoitetta",
+            "fieldNotEmail": "Käytä tässä käyttäjänimeäsi, älä sähköpostia",
+            "fieldAwsAccessKeyId": "AWS access key ID alkaa AKIA:lla tai ASIA:lla ja on 20 merkkiä pitkä",
+            "fieldR2AccountId": "Cloudflare-tilin ID on 32 heksadesimaalimerkkiä"
+        },
+        "connectUrl": {
+            "title": "Yhdistä URL-osoitteeseen",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Kirjautumisskeemat avaavat vastaavan tallennetun profiilin",
+            "password": "Salasana (valinnainen, tallennetaan holviin)",
+            "inlinePasswordWarning": "Tämä URL sisältää salasanan selkokielisenä. Käytä salasanakenttää tai tallennettua profiilia, jotta salaisuus ei päädy URL-osoitteeseen.",
+            "saveToServers": "Tallenna Omiin palvelimiin",
+            "profileName": "Profiilin nimi",
+            "saveSignInHint": "Kirjautumisskeemat avaavat olemassa olevan tallennetun profiilin"
         },
         "browser": {
             "remote": "Etä",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "{count} siirto(a) palautettiin. Jatka yhdistää tarvittaessa tallennettuun palvelimeen ja suorittaa ne sitten uudelleen. Hylkää poistaa ne.",
             "resumeRestoredAll": "Jatka kaikkia",
             "discardRestored": "Hylkää",
-            "resumeConnectConfirm": "Yhdistetäänkö palvelimeen \"{name}\" ja jatketaan {count} siirtoa?",
             "connectAndResume": "Yhdistä ja jatka",
             "resumeNeedsConnection": "Yhdistä ensin palvelimeen ja jatka sitten tätä siirtoa.",
             "resumeNoProfile": "Tällä siirrolla ei ole tallennettua palvelinprofiilia. Yhdistä manuaalisesti ja jatka sitten.",
@@ -771,7 +787,9 @@
             "failedCount": "Epäonnistui: {count}",
             "queuedForAnotherServer": "Ei käynnistetty: tämä siirto oli jonossa toiselle palvelimelle tai tilille. Vaihda takaisin sen välilehteen ja yritä uudelleen.",
             "queuedOverlayChanged": "Ei käynnistynyt: salattu overlay, jonka alla tämä siirto jonotettiin, on lukittu tai ei enää kata tätä kansiota. Avaa se kyseisellä palvelimella ja yritä uudelleen.",
-            "pasteFromAnotherServer": "Ei liimattu: nämä tiedostot leikattiin tai kopioitiin palvelimella, tilillä tai salatulla kerroksella, joka ei ole nyt aktiivinen. Vaihda takaisin sen välilehteen ja liimaa uudelleen."
+            "pasteFromAnotherServer": "Ei liimattu: nämä tiedostot leikattiin tai kopioitiin palvelimella, tilillä tai salatulla kerroksella, joka ei ole nyt aktiivinen. Vaihda takaisin sen välilehteen ja liimaa uudelleen.",
+            "resumeConnectConfirm_one": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
+            "resumeConnectConfirm_many": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?"
         },
         "settings": {
             "title": "Asetukset",
@@ -1442,7 +1460,11 @@
             "templateSelectProfile": "Tuo {name}",
             "exportAccountUnbound": "Profililista ei ole sidottu tiliin; mitään ei viety.",
             "exportAccountChanged": "Aktiivinen tili muuttui; mitään ei viety.",
-            "exportAccountChangedDuringSave": "Aktiivinen tili muuttui tallennusikkunan ollessa auki; mitään ei viety."
+            "exportAccountChangedDuringSave": "Aktiivinen tili muuttui tallennusikkunan ollessa auki; mitään ei viety.",
+            "autostartStoreDesc": "Microsoft Store -versiossa käynnistyksen hallitsee paketti (StartupTask).",
+            "autostartStoreDisabledByUser": "Käynnistys on pois käytöstä AeroFTP:lle Windowsissa. Ota se käyttöön Tehtävienhallinta > Käynnistyssovellukset, avaa sitten Asetukset uudelleen.",
+            "autostartStoreDisabledByPolicy": "Käynnistys on estetty laitteen käytännöllä (ryhmäkäytäntö). Ota yhteyttä järjestelmänvalvojaan.",
+            "fileAssociationIntegrationStore": "Tiedostotyypit rekisteröi Microsoft Store -paketti; muuta oletusasetuksia: Asetukset > Sovellukset > Oletussovellukset."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2140,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (kasvoi {percent}%)",
             "extract_details": "{input} → {output} (purettu)",
             "download_details": "({size}, {seconds} s)",
-            "transfer_details": "({size} ajassa {time})"
+            "transfer_details": "({size} ajassa {time})",
+            "download_error_reason": "Tiedoston {filename} lataus epäonnistui: {reason}",
+            "upload_error_reason": "Tiedoston {filename} lähetys epäonnistui: {reason}"
         },
         "protocol": {
             "selectProtocol": "Valitse protokolla...",
@@ -2437,7 +2461,7 @@
             "trustPasvAddressHelp": "Pois: tietoyhteydet menevät isäntään, johon yhdistit, kuten curl tekee. Ota käyttöön vain palvelimelle, joka lähettää dataa toisesta osoitteesta.",
             "discoverFastly": "Fastly Object Storage: S3-yhteensopiva tallennustila 12 alueella (5 GB ilmaiseksi, kortti vaaditaan)",
             "discoverNeon": "Neon Object Storage: S3-yhteensopiva tallennus projektin haaroittain (5 GB ilmaiseksi projektia kohti)",
-            "discoverPuter": "Puter pilvitallennus WebDAVin kautta (25 Mtä maksutonta, ei korttia)",
+            "discoverPuter": "Puter-pilvitallennus WebDAVin kautta (200 MB ilmaiseksi, ei korttia)",
             "discoverLifetimeCloud": "LifetimeCloud-tallennustila WebDAVin kautta (1 GB ilmaiseksi, ei korttia)",
             "discoverCoritan": "Coritan Object Storage: S3-yhteensopiva tallennustila 6 alueella (10 GB ilmaiseksi, ei korttia)"
         },
@@ -4212,7 +4236,8 @@
             "invalid2FACode": "Virheellinen 2FA-koodi. Yritä uudelleen.",
             "lockFailed": "Lukitseminen epäonnistui. Tilisi tai holvisi saattaa jo olla lukittu. Tarkista niiden tila ennen uutta yritystä.",
             "lockNotConfigured": "Lukittavaksi ei ole saatavilla avattua tiliä tai pääsalasanalla suojattua holvia.",
-            "lockContextChanged": "Tili tai lukitusasetukset muuttuivat pyynnön aikana. Tarkista nykyinen tila ennen uutta yritystä."
+            "lockContextChanged": "Tili tai lukitusasetukset muuttuivat pyynnön aikana. Tarkista nykyinen tila ennen uutta yritystä.",
+            "throttled": "Liian monta väärää salasanaa. Yritä uudelleen {seconds} s kuluttua."
         },
         "folderOverwrite": {
             "title": "Kansio on jo olemassa",
@@ -4546,7 +4571,9 @@
                 "knownHostsExists": "Olemassa (~/.ssh/known_hosts)",
                 "snapPackage": "Snap-paketti",
                 "tauriRuntime": "Tauri-ajoympäristö",
-                "browser": "Selain"
+                "browser": "Selain",
+                "installFormat": "Asennus",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Kaikki tasot",
@@ -4612,6 +4639,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Yhdistä URL-osoitteeseen...",
             "file": "Tiedosto",
             "edit": "Muokkaa",
             "view": "Näytä",

@@ -398,7 +398,24 @@
                 "refused": "Le mode n'a pas été changé",
                 "copyKeptTitle": "Dossier initial conservé",
                 "copyKept": "Le dossier initial {path} n'a pas d'équivalent en mode {mode} et a été conservé tel quel."
-            }
+            },
+            "fieldPatternInvalid": "Cette valeur ne semble pas correcte pour ce champ",
+            "puterUsernameIsEmail": "Ceci est une adresse e-mail : Puter a besoin de votre nom d'utilisateur Puter (Settings > Account > Username)",
+            "resetEndpointToDefault": "Réinitialiser par défaut",
+            "fieldExpectsEmail": "Ce champ attend l'adresse e-mail de votre compte",
+            "fieldNotEmail": "Mettez votre nom d'utilisateur ici, pas votre e-mail",
+            "fieldAwsAccessKeyId": "Un access key ID AWS commence par AKIA ou ASIA et fait 20 caractères",
+            "fieldR2AccountId": "L'ID de compte Cloudflare fait 32 caractères hexadécimaux"
+        },
+        "connectUrl": {
+            "title": "Se connecter à une URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Les schémas de connexion ouvrent le profil enregistré correspondant",
+            "password": "Mot de passe (facultatif, enregistré dans le coffre)",
+            "inlinePasswordWarning": "Cette URL contient un mot de passe en clair. Utilise le champ Mot de passe ou un profil enregistré pour garder le secret hors de l'URL.",
+            "saveToServers": "Enregistrer dans Mes serveurs",
+            "profileName": "Nom du profil",
+            "saveSignInHint": "Les schémas de connexion ouvrent un profil enregistré existant"
         },
         "browser": {
             "remote": "Distant",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "{count} transfert(s) ont été restaurés. Reprendre se connecte au serveur enregistré si nécessaire, puis les relance. Ignorer les supprime.",
             "resumeRestoredAll": "Tout reprendre",
             "discardRestored": "Ignorer",
-            "resumeConnectConfirm": "Se connecter à « {name} » et reprendre {count} transfert(s) ?",
             "connectAndResume": "Connecter et reprendre",
             "resumeNeedsConnection": "Connectez-vous d'abord à un serveur, puis reprenez ce transfert.",
             "resumeNoProfile": "Ce transfert n'a pas de profil de serveur enregistré. Connectez-vous manuellement, puis reprenez.",
@@ -771,7 +787,9 @@
             "failedCount": "Échecs : {count}",
             "queuedForAnotherServer": "Non démarré : ce transfert était en file d'attente pour un autre serveur ou compte. Revenez à son onglet, puis réessayez.",
             "queuedOverlayChanged": "Non démarré : l'overlay chiffré sous lequel ce transfert a été mis en file d'attente est verrouillé ou ne couvre plus ce dossier. Déverrouillez-le sur ce serveur, puis réessayez.",
-            "pasteFromAnotherServer": "Non collé : ces fichiers ont été coupés ou copiés sur un serveur, compte ou surcouche chiffrée qui n'est pas actif actuellement. Revenez à son onglet, puis collez à nouveau."
+            "pasteFromAnotherServer": "Non collé : ces fichiers ont été coupés ou copiés sur un serveur, compte ou surcouche chiffrée qui n'est pas actif actuellement. Revenez à son onglet, puis collez à nouveau.",
+            "resumeConnectConfirm_one": "Se connecter à « {name} » et reprendre {count} transfert ?",
+            "resumeConnectConfirm_many": "Se connecter à « {name} » et reprendre {count} transferts ?"
         },
         "settings": {
             "title": "Paramètres",
@@ -1442,7 +1460,11 @@
             "templateSelectProfile": "Importer {name}",
             "exportAccountUnbound": "La liste des profils n'est pas liée à un compte ; rien n'a été exporté.",
             "exportAccountChanged": "Le compte actif a changé ; rien n'a été exporté.",
-            "exportAccountChangedDuringSave": "Le compte actif a changé pendant que la boîte de dialogue d'enregistrement était ouverte ; rien n'a été exporté."
+            "exportAccountChangedDuringSave": "Le compte actif a changé pendant que la boîte de dialogue d'enregistrement était ouverte ; rien n'a été exporté.",
+            "autostartStoreDesc": "Dans la version Microsoft Store, le démarrage est géré par le package (StartupTask).",
+            "autostartStoreDisabledByUser": "Le démarrage est désactivé pour AeroFTP dans Windows. Activez-le dans Gestionnaire des tâches > Applications de démarrage, puis rouvrez Paramètres.",
+            "autostartStoreDisabledByPolicy": "Le démarrage est bloqué par une stratégie d'appareil (stratégie de groupe). Contactez votre administrateur.",
+            "fileAssociationIntegrationStore": "Les types de fichiers sont enregistrés par le package Microsoft Store ; modifiez les valeurs par défaut dans Paramètres > Applications > Applications par défaut."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2140,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (+{percent} %)",
             "extract_details": "{input} → {output} (décompressé)",
             "download_details": "({size} en {seconds} s)",
-            "transfer_details": "({size} en {time})"
+            "transfer_details": "({size} en {time})",
+            "download_error_reason": "Échec du téléchargement de {filename} : {reason}",
+            "upload_error_reason": "Échec de l’envoi de {filename} : {reason}"
         },
         "protocol": {
             "selectProtocol": "Sélectionner un protocole...",
@@ -2437,7 +2461,7 @@
             "trustPasvAddressHelp": "Désactivé : les connexions de données vont vers l'hôte auquel vous vous êtes connecté, comme le fait curl. N'activez que pour un serveur qui envoie les données depuis une autre adresse.",
             "discoverFastly": "Fastly Object Storage : stockage compatible S3 dans 12 régions (5 GB gratuits, carte requise)",
             "discoverNeon": "Neon Object Storage : stockage compatible avec S3 par branche de projet (5 GB gratuits par projet)",
-            "discoverPuter": "Stockage cloud Puter via WebDAV (25 Mo gratuits, sans carte)",
+            "discoverPuter": "Stockage cloud Puter via WebDAV (200 Mo gratuits, sans carte)",
             "discoverLifetimeCloud": "Stockage LifetimeCloud via WebDAV (1 GB gratuit, sans carte)",
             "discoverCoritan": "Coritan Object Storage : stockage compatible S3 dans 6 régions (10 GB gratuits, sans carte)"
         },
@@ -4212,7 +4236,8 @@
             "invalid2FACode": "Code 2FA invalide. Veuillez réessayer.",
             "lockFailed": "Le verrouillage a échoué. Votre compte ou votre coffre sont peut-être déjà verrouillés. Vérifiez leur état avant de réessayer.",
             "lockNotConfigured": "Aucun compte déverrouillé ni coffre avec mot de passe principal n’est disponible pour le verrouillage.",
-            "lockContextChanged": "Le compte ou les paramètres de verrouillage ont changé pendant la demande. Vérifiez l’état actuel avant de réessayer."
+            "lockContextChanged": "Le compte ou les paramètres de verrouillage ont changé pendant la demande. Vérifiez l’état actuel avant de réessayer.",
+            "throttled": "Trop de mots de passe incorrects. Réessayez dans {seconds} s."
         },
         "folderOverwrite": {
             "title": "Le dossier existe déjà",
@@ -4546,7 +4571,9 @@
                 "knownHostsExists": "Existe (~/.ssh/known_hosts)",
                 "snapPackage": "Paquet Snap",
                 "tauriRuntime": "Runtime Tauri",
-                "browser": "Navigateur"
+                "browser": "Navigateur",
+                "installFormat": "Installation",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Tous les niveaux",
@@ -4612,6 +4639,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Se connecter à une URL...",
             "file": "Fichier",
             "edit": "Édition",
             "view": "Affichage",

@@ -398,7 +398,24 @@
                 "refused": "ไม่ได้สลับโหมด",
                 "copyKeptTitle": "คงโฟลเดอร์เริ่มต้นไว้",
                 "copyKept": "โฟลเดอร์เริ่มต้น {path} ไม่มีตำแหน่งที่เทียบเท่าในโหมด {mode} จึงคงไว้ตามเดิม"
-            }
+            },
+            "fieldPatternInvalid": "ค่านี้ดูไม่ถูกต้องสำหรับช่องนี้",
+            "puterUsernameIsEmail": "นี่คือที่อยู่อีเมล: Puter ต้องการชื่อผู้ใช้ Puter ของคุณ (Settings > Account > Username)",
+            "resetEndpointToDefault": "รีเซ็ตเป็นค่าเริ่มต้น",
+            "fieldExpectsEmail": "ช่องนี้ต้องการอีเมลของบัญชีคุณ",
+            "fieldNotEmail": "ใส่ชื่อผู้ใช้ของคุณที่นี่ ไม่ใช่อีเมล",
+            "fieldAwsAccessKeyId": "AWS access key ID ขึ้นต้นด้วย AKIA หรือ ASIA และมี 20 ตัวอักษร",
+            "fieldR2AccountId": "รหัสบัญชี Cloudflare มี 32 ตัวอักษรฐานสิบหก"
+        },
+        "connectUrl": {
+            "title": "เชื่อมต่อไปยัง URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "สคีมเข้าสู่ระบบจะเปิดโปรไฟล์ที่บันทึกไว้ที่ตรงกัน",
+            "password": "รหัสผ่าน (ไม่บังคับ, จะถูกเก็บในตู้นิรภัย)",
+            "inlinePasswordWarning": "URL นี้มีรหัสผ่านแบบเป็นข้อความธรรมดา โปรดใช้ช่องรหัสผ่านหรือโปรไฟล์ที่บันทึกไว้ เพื่อไม่ให้รหัสผ่านอยู่ใน URL",
+            "saveToServers": "บันทึกไปยังเซิร์ฟเวอร์ของฉัน",
+            "profileName": "ชื่อโปรไฟล์",
+            "saveSignInHint": "สคีมเข้าสู่ระบบจะเปิดโปรไฟล์ที่บันทึกไว้แล้ว"
         },
         "browser": {
             "remote": "ระยะไกล",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "กู้คืนการถ่ายโอน {count} รายการ ดำเนินการต่อจะเชื่อมต่อกับเซิร์ฟเวอร์ที่บันทึกไว้หากจำเป็น แล้วรันอีกครั้ง ละทิ้งจะลบออก",
             "resumeRestoredAll": "ดำเนินการต่อทั้งหมด",
             "discardRestored": "ยกเลิก",
-            "resumeConnectConfirm": "เชื่อมต่อกับ \"{name}\" และดำเนินการต่อการถ่ายโอน {count} รายการหรือไม่?",
             "connectAndResume": "เชื่อมต่อและดำเนินการต่อ",
             "resumeNeedsConnection": "เชื่อมต่อกับเซิร์ฟเวอร์ก่อน แล้วจึงดำเนินการต่อการถ่ายโอนนี้",
             "resumeNoProfile": "การถ่ายโอนนี้ไม่มีโปรไฟล์เซิร์ฟเวอร์ที่บันทึกไว้ เชื่อมต่อด้วยตนเอง แล้วจึงดำเนินการต่อ",
@@ -771,7 +787,9 @@
             "failedCount": "ล้มเหลว {count}",
             "queuedForAnotherServer": "ยังไม่เริ่ม: การถ่ายโอนนี้อยู่ในคิวสำหรับเซิร์ฟเวอร์หรือบัญชีอื่น กลับไปที่แท็บของมัน แล้วลองอีกครั้ง",
             "queuedOverlayChanged": "ยังไม่เริ่ม: โอเวอร์เลย์ที่เข้ารหัสซึ่งใช้จัดคิวการถ่ายโอนนี้ถูกล็อกอยู่ หรือไม่ครอบคลุมโฟลเดอร์นี้อีกต่อไป โปรดปลดล็อกบนเซิร์ฟเวอร์นั้น แล้วลองอีกครั้ง",
-            "pasteFromAnotherServer": "ยังไม่ได้วาง: ไฟล์เหล่านี้ถูกตัดหรือคัดลอกบนเซิร์ฟเวอร์ บัญชี หรือเลเยอร์เข้ารหัสที่ไม่ได้ใช้งานอยู่ในขณะนี้ กลับไปที่แท็บของมัน แล้ววางอีกครั้ง"
+            "pasteFromAnotherServer": "ยังไม่ได้วาง: ไฟล์เหล่านี้ถูกตัดหรือคัดลอกบนเซิร์ฟเวอร์ บัญชี หรือเลเยอร์เข้ารหัสที่ไม่ได้ใช้งานอยู่ในขณะนี้ กลับไปที่แท็บของมัน แล้ววางอีกครั้ง",
+            "resumeConnectConfirm_one": "เชื่อมต่อกับ \"{name}\" และดำเนินการต่อการถ่ายโอน {count} รายการหรือไม่?",
+            "resumeConnectConfirm_many": "เชื่อมต่อกับ \"{name}\" และดำเนินการต่อการถ่ายโอน {count} รายการหรือไม่?"
         },
         "settings": {
             "title": "การตั้งค่า",
@@ -1442,7 +1460,11 @@
             "templateSelectProfile": "นำเข้า {name}",
             "exportAccountUnbound": "รายการโปรไฟล์ไม่ได้เชื่อมโยงกับบัญชี จึงไม่มีการส่งออก",
             "exportAccountChanged": "บัญชีที่ใช้งานอยู่ถูกเปลี่ยนแปลง จึงไม่มีการส่งออก",
-            "exportAccountChangedDuringSave": "บัญชีที่ใช้งานอยู่ถูกเปลี่ยนแปลงขณะกล่องโต้ตอบการบันทึกเปิดอยู่ จึงไม่มีการส่งออก"
+            "exportAccountChangedDuringSave": "บัญชีที่ใช้งานอยู่ถูกเปลี่ยนแปลงขณะกล่องโต้ตอบการบันทึกเปิดอยู่ จึงไม่มีการส่งออก",
+            "autostartStoreDesc": "ในเวอร์ชัน Microsoft Store การเริ่มต้นจะถูกจัดการโดยแพคเกจ (StartupTask)",
+            "autostartStoreDisabledByUser": "การเริ่มต้นถูกปิดสำหรับ AeroFTP ใน Windows โปรดเปิดใน ตัวจัดการงาน > แอปเริ่มต้น จากนั้นเปิดการตั้งค่าอีกครั้ง",
+            "autostartStoreDisabledByPolicy": "การเริ่มต้นถูกบล็อกโดยนโยบายอุปกรณ์ (นโยบายกลุ่ม) โปรดติดต่อผู้ดูแลระบบของคุณ",
+            "fileAssociationIntegrationStore": "ชนิดไฟล์ได้รับการลงทะเบียนโดยแพคเกจ Microsoft Store; เปลี่ยนค่าเริ่มต้นใน การตั้งค่า > แอป > แอปเริ่มต้น"
         },
         "devtools": {
             "title": "AeroTools",
@@ -2140,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (เพิ่มขึ้น {percent}%)",
             "extract_details": "{input} → {output} (แตกไฟล์แล้ว)",
             "download_details": "({size} ใน {seconds} วินาที)",
-            "transfer_details": "({size} ใน {time})"
+            "transfer_details": "({size} ใน {time})",
+            "download_error_reason": "ดาวน์โหลด {filename} ล้มเหลว: {reason}",
+            "upload_error_reason": "อัปโหลด {filename} ล้มเหลว: {reason}"
         },
         "protocol": {
             "selectProtocol": "เลือกโปรโตคอล...",
@@ -2437,7 +2461,7 @@
             "trustPasvAddressHelp": "ปิด: การเชื่อมต่อข้อมูลจะไปยังโฮสต์ที่คุณเชื่อมต่อ เหมือนที่ curl ทำ เปิดเฉพาะกับเซิร์ฟเวอร์ที่ส่งข้อมูลจากที่อยู่อื่น",
             "discoverFastly": "Fastly Object Storage: ที่เก็บข้อมูลที่เข้ากันได้กับ S3 ใน 12 ภูมิภาค (ฟรี 5 GB, ต้องใช้บัตร)",
             "discoverNeon": "Neon Object Storage: ที่จัดเก็บข้อมูลที่เข้ากันได้กับ S3 ต่อสาขาโปรเจกต์ (5 GB ฟรีต่อโปรเจกต์)",
-            "discoverPuter": "ที่เก็บข้อมูลคลาวด์ Puter ผ่าน WebDAV (25 MB ฟรี ไม่ต้องใช้บัตร)",
+            "discoverPuter": "ที่เก็บข้อมูลคลาวด์ Puter ผ่าน WebDAV (200 MB ฟรี ไม่ต้องใช้บัตร)",
             "discoverLifetimeCloud": "พื้นที่จัดเก็บ LifetimeCloud ผ่าน WebDAV (ฟรี 1 GB, ไม่ต้องใช้บัตร)",
             "discoverCoritan": "Coritan Object Storage: ที่เก็บข้อมูลที่เข้ากันได้กับ S3 ใน 6 ภูมิภาค (ฟรี 10 GB, ไม่ต้องใช้บัตร)"
         },
@@ -4212,7 +4236,8 @@
             "invalid2FACode": "รหัส 2FA ไม่ถูกต้อง กรุณาลองอีกครั้ง",
             "lockFailed": "ล็อกไม่สำเร็จ บัญชีหรือคลังข้อมูลของคุณอาจถูกล็อกแล้ว ตรวจสอบสถานะก่อนลองอีกครั้ง",
             "lockNotConfigured": "ไม่มีบัญชีที่ปลดล็อกหรือคลังข้อมูลที่มีรหัสผ่านหลักให้ล็อก",
-            "lockContextChanged": "บัญชีหรือการตั้งค่าการล็อกเปลี่ยนไประหว่างคำขอ ตรวจสอบสถานะปัจจุบันก่อนลองอีกครั้ง"
+            "lockContextChanged": "บัญชีหรือการตั้งค่าการล็อกเปลี่ยนไประหว่างคำขอ ตรวจสอบสถานะปัจจุบันก่อนลองอีกครั้ง",
+            "throttled": "รหัสผ่านไม่ถูกต้องหลายครั้งเกินไป กรุณาลองใหม่ใน {seconds} วินาที"
         },
         "folderOverwrite": {
             "title": "โฟลเดอร์มีอยู่แล้ว",
@@ -4546,7 +4571,9 @@
                 "knownHostsExists": "มีอยู่ (~/.ssh/known_hosts)",
                 "snapPackage": "แพ็คเกจ Snap",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "เบราว์เซอร์"
+                "browser": "เบราว์เซอร์",
+                "installFormat": "การติดตั้ง",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "ทุกระดับ",
@@ -4612,6 +4639,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "เชื่อมต่อไปยัง URL...",
             "file": "ไฟล์",
             "edit": "แก้ไข",
             "view": "มุมมอง",

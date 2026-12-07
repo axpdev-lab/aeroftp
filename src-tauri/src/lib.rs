@@ -178,6 +178,7 @@ pub mod peer;
 pub mod peer_commands;
 pub mod peer_identity;
 pub mod portable;
+pub mod store_startup_task;
 pub mod windows_packaging;
 
 /// Every command that saves a remote folder the user wrote refuses a `..`
@@ -1042,6 +1043,7 @@ mod speech {
 }
 #[cfg(windows)]
 mod cloud_filter_badge;
+pub mod cloud_filter_policy;
 mod image_edit;
 pub mod server_health;
 pub mod settings;
@@ -3524,6 +3526,10 @@ struct PortableInfo {
     /// when they belong to the running exe: the About dialog opens them
     /// first. Never those of another exe.
     pending_notices: Option<String>,
+    /// How the app was installed (deb, msi, portable, msix, ...). The Settings
+    /// panel uses `msix` to drive the StartupTask commands instead of the
+    /// autostart plugin; the Debug panel shows it as the install source.
+    install_format: String,
 }
 
 #[tauri::command]
@@ -3557,6 +3563,7 @@ fn portable_info_blocking() -> PortableInfo {
         } else {
             None
         },
+        install_format: detect_install_format(),
     }
 }
 
@@ -7255,6 +7262,9 @@ struct SystemInfo {
     vault_exists: bool,
     known_hosts_exists: bool,
     dep_versions: std::collections::HashMap<String, String>,
+    /// Install source (deb, msi, portable, msix, ...); `msix` shows as
+    /// "Microsoft Store" in the Debug panel.
+    install_format: String,
 }
 
 #[tauri::command]
@@ -7348,6 +7358,7 @@ fn get_system_info_blocking() -> SystemInfo {
         vault_exists,
         known_hosts_exists,
         dep_versions,
+        install_format: detect_install_format(),
     }
 }
 
@@ -13675,11 +13686,16 @@ pub(crate) fn is_safe_archive_entry(entry_name: &str) -> bool {
 /// declared uncompressed size in both directions. A stream that expands past what
 /// its header claims is a decompression bomb (or a corrupt archive) and is
 /// rejected (CLAUDE-AV-015, CLAUDE-AV-B1-04). A stream that ends before it is
-/// rejected too: sevenz-rust2 verifies an entry's CRC only once the full declared
-/// size has been read, and a tar entry cut short by a truncated archive simply
-/// reaches end of file, so a truncated or corrupt archive, or a 7z opened with a
-/// wrong password whose decrypted stream happens to decode to an early end,
-/// otherwise extracted a short or empty file and reported success. The message
+/// rejected too: a tar entry cut short by a truncated archive simply reaches end
+/// of file, so a truncated or corrupt archive otherwise extracted a short or empty
+/// file and reported success. sevenz-rust2 (0.25 and later) refuses an early end
+/// itself, with a bare `UnexpectedEof` read error, for a corrupt entry and for a 7z
+/// opened with a wrong password whose decrypted stream decodes to an early end; a
+/// read error of that kind that arrives before the declared size is reached is
+/// reported here in the same words, with the bytes received so far, so every
+/// extractor names the early end the same way. Once the declared size has been
+/// read, the same error is passed on unchanged: the byte count alone does not
+/// prove the decoder finished cleanly, so the entry is not accepted. The message
 /// names no password: a caller that holds one words the error for it (7z maps it
 /// to "Wrong password"). Shared by every extractor that knows an entry's size,
 /// whole-archive and single-entry alike.
@@ -13688,8 +13704,16 @@ pub(crate) fn copy_entry_bounded<R: std::io::Read + ?Sized, W: std::io::Write>(
     writer: &mut W,
     declared: u64,
 ) -> std::io::Result<u64> {
-    let mut limited = std::io::Read::take(&mut *reader, declared.saturating_add(1));
-    let written = std::io::copy(&mut limited, writer)?;
+    let mut counted = EarlyEndReader {
+        inner: std::io::Read::take(&mut *reader, declared.saturating_add(1)),
+        read: 0,
+        ended_early: false,
+    };
+    let written = match std::io::copy(&mut counted, writer) {
+        Ok(written) => written,
+        Err(_) if counted.ended_early && counted.read < declared => counted.read,
+        Err(e) => return Err(e),
+    };
     if written > declared {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -13706,6 +13730,34 @@ pub(crate) fn copy_entry_bounded<R: std::io::Read + ?Sized, W: std::io::Write>(
         ));
     }
     Ok(written)
+}
+
+/// The reading side of `copy_entry_bounded`: counts the bytes read and records
+/// a read error of kind `UnexpectedEof`, the form an early end takes when the
+/// decoder itself refuses it. A write error leaves `ended_early` false, so a
+/// destination error is never reported as a short entry, and `copy_entry_bounded`
+/// rewords the read error only while fewer than the declared bytes have arrived.
+struct EarlyEndReader<R> {
+    inner: R,
+    read: u64,
+    ended_early: bool,
+}
+
+impl<R: std::io::Read> std::io::Read for EarlyEndReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => {
+                self.read += n as u64;
+                Ok(n)
+            }
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    self.ended_early = true;
+                }
+                Err(e)
+            }
+        }
+    }
 }
 
 /// Copy `reader` into the new entry `writer`, owner-only (0600 on Unix)
@@ -16181,6 +16233,45 @@ impl SecondLaunch for AppSecondLaunch<'_> {
     }
 }
 
+/// File > Connect to URL...: validate `url` with the one launch-URL parser
+/// the CLI and the single-instance hook read, then queue it exactly like a
+/// second-instance launch, so the existing tab-reuse dispatch in the
+/// frontend opens it. `password` is the dialog's masked Password field,
+/// wrapped in `Zeroizing` until it is copied into the request; a parse error is returned to the modal, which shows
+/// it without closing. The raw URL (it may hold credentials) is never logged.
+#[tauri::command]
+async fn open_launch_url(
+    app: tauri::AppHandle,
+    url: String,
+    password: Option<String>,
+) -> Result<(), String> {
+    // Zeroizing guards the masked field until it is copied into the request;
+    // from there the request's plain `password` field carries it exactly as
+    // the single-instance launch path already does.
+    let password = password.map(zeroize::Zeroizing::new);
+    let masked = password.as_ref().map(|p| p.as_str());
+    let request = open_request::launch_url_request(&url, masked)?;
+    open_request::deliver(&app, vec![request]);
+    Ok(())
+}
+
+/// Parse a launch URL exactly like `open_launch_url` but without queueing it:
+/// the Connect to URL... dialog reads the request to pre-fill and store a
+/// "Save to My Servers" profile. Same parser, same errors, raw URL never
+/// logged. A password (inline in the URL or the dialog's masked field) never
+/// travels back over IPC: the request carries only an opaque `launchSecret`
+/// handle that this process resolves when the connection or the vault write
+/// needs it.
+#[tauri::command]
+async fn parse_launch_url(
+    url: String,
+    password: Option<String>,
+) -> Result<open_request::OpenRequest, String> {
+    let password = password.map(zeroize::Zeroizing::new);
+    let masked = password.as_ref().map(|p| p.as_str());
+    open_request::launch_url_request(&url, masked)
+}
+
 /// Handles a second launch once the UI origin is known to be ours (see
 /// [`SecondLaunchGate`]). Otherwise the
 /// OS "Extract here / to folder" verb (Deliverable G) opens only the
@@ -17186,7 +17277,21 @@ static SPLASH_CREATED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::O
 /// Detected by the `--autostart` arg passed by tauri-plugin-autostart.
 #[tauri::command]
 fn is_autostart_launch() -> bool {
-    std::env::args().any(|a| a == "--autostart")
+    if std::env::args().any(|a| a == "--autostart") {
+        return true;
+    }
+    // Packaged (MSIX) builds: the manifest StartupTask maps to
+    // ActivationKind::StartupTask, read once via AppInstance::GetActivatedEventArgs
+    // at the top of run() (deterministic on 1809+, NAS 3765/3767; no boot-uptime
+    // heuristic). The classic --autostart arg above covers unpackaged builds.
+    #[cfg(windows)]
+    {
+        store_startup_task::startup_task_activation_cached()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn should_show_splash(autostart_launch: bool) -> bool {
@@ -17679,6 +17784,14 @@ fn rebuild_menu_on_main(
                 get("newFolder", "New Folder"),
                 true,
                 accel("CmdOrCtrl+N"),
+            )
+            .map_err(|e| e.to_string())?,
+            &MenuItem::with_id(
+                &app,
+                "connect_url",
+                get("connectToUrl", "Connect to URL..."),
+                true,
+                accel("CmdOrCtrl+L"),
             )
             .map_err(|e| e.to_string())?,
             &PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?,
@@ -21838,10 +21951,20 @@ async fn save_cloud_config_cmd(
     config: CloudConfig,
     read_as: CloudConfig,
 ) -> Result<CloudConfig, String> {
+    let old_local_folder = read_as.local_folder.clone();
     let saved =
         tokio::task::spawn_blocking(move || save_cloud_config_cmd_blocking(config, read_as))
             .await
             .unwrap_or_else(|err| Err(format!("save_cloud_config_cmd task failed: {err}")))?;
+    // A root change while enabled moves the Cloud Filter sync root (tracker
+    // #237): the old root is deregistered only if verified as ours; the new
+    // one is registered by the next start_background_sync.
+    if saved.enabled && saved.local_folder != old_local_folder {
+        #[cfg(windows)]
+        let _ = cloud_filter_badge::unregister_if_owned(&old_local_folder);
+        #[cfg(not(windows))]
+        let _ = &old_local_folder;
+    }
     tray_badge::set_tray_cloud_actions_enabled(&app, saved.enabled);
     Ok(saved)
 }
@@ -22747,8 +22870,31 @@ async fn resume_aerocloud(
 /// defaults. Re-enabling requires going through the setup wizard again.
 #[tauri::command]
 async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    let previous = cloud_config::load_cloud_config();
     if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
         let _ = stop_background_sync(app.clone()).await;
+    }
+
+    // Deregister the Cloud Filter roots this install registered (tracker
+    // #237): a root outlives its process, and Disable must not leave an
+    // orphan behind. Only roots verified as ours are removed.
+    #[cfg(windows)]
+    {
+        let _ = sync_badge::stop_badge_server().await;
+        let extra = vec![previous.local_folder.clone()];
+        let heal = cloud_filter_badge::heal_orphan_roots(&extra, &[], &[]);
+        // On heal error the sidecar may not have been written: resetting the
+        // config now could lose the last persisted reference to a root whose
+        // deregistration failed, making a retry impossible. Refuse to disable.
+        if !cloud_filter_policy::disable_may_reset_after_heal(&heal) {
+            let e = heal.unwrap_err();
+            warn!("Cloud Filter heal on Disable failed: {}", e);
+            return Err(format!(
+                "Cloud Filter cleanup failed, AeroCloud not disabled: {}",
+                e
+            ));
+        }
     }
 
     // Explicit reset to defaults: may overwrite even an unreadable file.
@@ -24546,13 +24692,66 @@ fn write_oauth_app<S: profile_import_plan::SecretSlots>(
     profile_import_plan::apply_secret_writes(slots, writes).map(|_| ())
 }
 
+/// Resolve a launch secret handle in this process: the cleartext secret of a
+/// launch URL never crosses IPC. `target` is the connection the link named
+/// (`protocol`, `server`, `port`, `username`, optional `providerId` and
+/// `options`), the same fields the connect sends back.
+fn resolve_launch_secret_handle(
+    handle: &str,
+    target: &serde_json::Value,
+) -> Result<String, String> {
+    let text = |key: &str| target.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let protocol = text("protocol").to_string();
+    let server = text("server").to_string();
+    let username = text("username").to_string();
+    let port = target.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    let provider_id = target.get("providerId").and_then(|v| v.as_str());
+    let options: std::collections::BTreeMap<String, serde_json::Value> = target
+        .get("options")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|err| err.to_string())?
+        .unwrap_or_default();
+    let destination = crate::open_request::launch_destination(
+        &protocol,
+        &server,
+        port,
+        &username,
+        provider_id,
+        &options,
+    )?;
+    Ok(
+        crate::launch_url::launch_secret::resolve(handle, &protocol, &destination, &username)?
+            .secret,
+    )
+}
+
 #[tauri::command]
 async fn store_credential(
     webview: tauri::Webview,
     account: String,
     password: String,
+    expected_user_id: Option<i64>,
+    secret_handle: Option<String>,
+    launch_target: Option<serde_json::Value>,
 ) -> Result<(), String> {
     only_main_window(webview.label(), "store_credential")?;
+    // A launch handle resolves here, in this process: the cleartext secret of
+    // a launch URL never crosses IPC, the webview passes only the handle and
+    // the connection the link named. Both a cleartext password and a handle
+    // together are refused.
+    let password = match secret_handle.as_deref().filter(|h| !h.is_empty()) {
+        Some(handle) => {
+            if !password.is_empty() {
+                return Err("pass either password or secretHandle, not both".to_string());
+            }
+            let target =
+                launch_target.ok_or_else(|| "secretHandle requires launchTarget".to_string())?;
+            resolve_launch_secret_handle(handle, &target)?
+        }
+        None => password,
+    };
     let store = credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "STORE_NOT_READY".to_string())?;
     // Dual-write. The vault is written for every key (source of truth +
@@ -24566,6 +24765,10 @@ async fn store_credential(
     // job runs or its write gets the lock.
     let user_id = user_partitions::active_user_for_save()
         .map_err(|e| format!("Failed to store credential: {}", e))?;
+    // A caller that read the data it pairs this secret with under one account
+    // passes that account here: when the active one changed since, refuse
+    // instead of writing the secret into the new account's partition.
+    user_partitions::credential_write_user_guard(user_id, expected_user_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         user_partitions::store_credential_dual_as(&store, user_id, &account, &password)
     })
@@ -24596,26 +24799,92 @@ async fn get_credential(webview: tauri::Webview, account: String) -> Result<Stri
     }
 }
 
+/// File > Connect to URL... "Save to My Servers": store the profile list and
+/// the vault credential in ONE backend step, bound to the account and the
+/// revision the frontend read. Either both land or neither does: a refused
+/// write (account switch, stale revision, vault failure) preserves the
+/// previous profile and credential exactly as they were. The credential may
+/// arrive as a launch handle, resolved here in this process like in
+/// `store_credential`, so no cleartext secret crosses IPC.
 #[tauri::command]
-async fn delete_credential(webview: tauri::Webview, account: String) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)] // The GUI save dialog's fields travel as one approved request.
+async fn save_launch_url_profile_atomic(
+    webview: tauri::Webview,
+    app: tauri::AppHandle,
+    profiles: Vec<serde_json::Value>,
+    credential_account: Option<String>,
+    credential_secret: Option<String>,
+    secret_handle: Option<String>,
+    launch_target: Option<serde_json::Value>,
+    expected_user_id: Option<i64>,
+    expected_revision: Option<String>,
+) -> Result<Vec<serde_json::Value>, String> {
+    only_main_window(webview.label(), "save_launch_url_profile_atomic")?;
+    let user_id = user_partitions::active_user_for_save()
+        .map_err(|e| format!("Failed to save profile: {e}"))?;
+    user_partitions::credential_write_user_guard(user_id, expected_user_id)?;
+    let secret = match credential_account.as_deref().filter(|a| !a.is_empty()) {
+        Some(_) => match (
+            credential_secret.as_deref().filter(|s| !s.is_empty()),
+            secret_handle.as_deref().filter(|h| !h.is_empty()),
+            launch_target,
+        ) {
+            (Some(secret), _, _) => secret.to_string(),
+            (None, Some(handle), Some(target)) => resolve_launch_secret_handle(handle, &target)?,
+            _ => {
+                return Err(
+                    "a credential needs credentialSecret or secretHandle with launchTarget"
+                        .to_string(),
+                )
+            }
+        },
+        None => String::new(),
+    };
+    let credential = credential_account
+        .filter(|a| !a.is_empty())
+        .map(|account| (account, secret));
+    user_partitions::user_partitions_save_profiles_and_credential(
+        app,
+        profiles,
+        credential,
+        expected_user_id,
+        expected_revision,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn delete_credential(
+    webview: tauri::Webview,
+    account: String,
+    expected_user_id: Option<i64>,
+) -> Result<(), String> {
     only_main_window(webview.label(), "delete_credential")?;
     let store = credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "STORE_NOT_READY".to_string())?;
-    delete_credential_for_active_account(store, account).await
+    // Like store_credential: a caller that read the data under one account
+    // passes it here, and an account that changed since is refused instead of
+    // deleting from the wrong partition. The checked account is passed on to
+    // the deletion itself, which must not read the active account again: a
+    // switch between the two reads would delete from the new account.
+    let user_id = user_partitions::active_user_for_save()
+        .map_err(|e| format!("Failed to delete credential: {}", e))?;
+    user_partitions::credential_write_user_guard(user_id, expected_user_id)?;
+    delete_credential_for_active_account(store, account, user_id).await
 }
 
-/// Dual-delete. Removes from the vault and, best-effort, the active user's
+/// Dual-delete. Removes from the vault and, best-effort, the account's
 /// partition copy, which readers prefer to the vault. Not a mass purge
-/// (that is MUV-6). The account is the one active now, whatever the key:
-/// the call-sites that mirror with an explicit type (OAuth, Jottacloud)
-/// are not prefix-classified, and a copy left behind is read first. A lookup
-/// that fails is an error before either copy changes, never no account.
+/// (that is MUV-6). `user_id` is the account `delete_credential` just checked
+/// against `expected_user_id`: it is used as is, never read again. The
+/// call-sites that mirror with an explicit type (OAuth, Jottacloud) are not
+/// prefix-classified, and a copy left behind is read first. A lookup that
+/// fails is an error before either copy changes, never no account.
 async fn delete_credential_for_active_account(
     store: credential_store::CredentialStore,
     account: String,
+    user_id: Option<i64>,
 ) -> Result<(), String> {
-    let user_id = user_partitions::active_user_id_for_write()
-        .map_err(|e| format!("Failed to delete credential: {}", e))?;
     tauri::async_runtime::spawn_blocking(move || {
         user_partitions::delete_credential_dual_as(&store, user_id, &account)
     })
@@ -25477,23 +25746,17 @@ async fn unlock_credential_store(
     state: State<'_, master_password::MasterPasswordState>,
     totp_state: State<'_, totp::TotpState>,
 ) -> Result<(), String> {
-    // Step 0: Check throttle (M69: brute-force protection)
-    if let Err(wait_secs) = state.check_throttle() {
-        return Err(format!("THROTTLED:{}", wait_secs));
-    }
-
-    // A2-08: Step 1: Verify master password WITHOUT caching vault key.
-    // The vault key is only cached after TOTP verification succeeds.
+    // A2-08: Verify master password WITHOUT caching vault key.
+    // The vault key is only cached after TOTP verification succeeds. The
+    // wrong-password throttle (M69) is the credential store's, shared with
+    // every other check of the master password.
     let (vault_path, mut vault_key) =
         match credential_store::CredentialStore::verify_master(&password) {
-            Ok(result) => {
-                state.reset_throttle();
-                result
+            Ok(result) => result,
+            Err(credential_store::CredentialError::Throttled(wait_secs)) => {
+                return Err(format!("THROTTLED:{}", wait_secs));
             }
-            Err(e) => {
-                state.record_failed_attempt();
-                return Err(e.to_string());
-            }
+            Err(e) => return Err(e.to_string()),
         };
 
     let totp_secret =
@@ -28722,7 +28985,51 @@ mod linux_renderer_tests {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 // The self-test build exits before the app: the rest of `run` is not reached.
 #[cfg_attr(feature = "page-load-selftest", allow(unreachable_code))]
+/// Every (item id, accelerator) the initial native menu binds. One
+/// accelerator must map to exactly one command: on Windows muda builds the
+/// accelerator table from a HashMap and a duplicate resolves to an arbitrary
+/// item, on macOS to the first in menu order, so a shortcut shared by two
+/// items silently steals one of the two features. The `accel` wrapper in
+/// `run` reads this table (and drops the accelerators on Linux, where the
+/// desktop's own shortcut system owns them); `menu_accelerator_tests` pins
+/// the one-to-one mapping.
+const INITIAL_MENU_ACCELERATORS: &[(&str, &str)] = &[
+    ("quit", "CmdOrCtrl+Q"),
+    ("settings", "CmdOrCtrl+,"),
+    ("refresh", "CmdOrCtrl+R"),
+    ("shortcuts", "F1"),
+    ("new_folder", "CmdOrCtrl+N"),
+    ("connect_url", "CmdOrCtrl+L"),
+    ("toggle_debug_mode", "CmdOrCtrl+Shift+F12"),
+    ("rename", "F2"),
+    ("delete", "Delete"),
+    ("toggle_devtools", "CmdOrCtrl+Shift+D"),
+    ("toggle_editor", "CmdOrCtrl+1"),
+    ("toggle_terminal", "CmdOrCtrl+2"),
+    ("toggle_agent", "CmdOrCtrl+3"),
+    ("toggle_aerofile", "CmdOrCtrl+Shift+A"),
+    ("toggle_theme", "CmdOrCtrl+T"),
+];
+
+/// The accelerator the initial menu binds to `id`, from
+/// [`INITIAL_MENU_ACCELERATORS`].
+fn initial_menu_accelerator(id: &str) -> Option<&'static str> {
+    INITIAL_MENU_ACCELERATORS
+        .iter()
+        .find(|(item, _)| *item == id)
+        .map(|(_, accel)| *accel)
+}
+
 pub fn run() {
+    // WinRT activation arguments are returned only on the FIRST call of the
+    // process, so record the StartupTask activation kind before anything else
+    // (single-instance plugin, window builder, any other WinRT activation code).
+    #[cfg(windows)]
+    if crate::windows_packaging::is_packaged() {
+        // is_packaged is a cached GetCurrentPackageFullName size query (no
+        // WinRT): classic MSI/NSIS/portable launches never touch AppInstance.
+        store_startup_task::record_activation_kind_early();
+    }
     // The WKWebView page-load self-test (U11): a build made with this
     // feature (CI, on demand) runs it on the main thread and exits. Never in
     // a release build.
@@ -28908,6 +29215,11 @@ pub fn run() {
                 // INFO (`write_command; command=Auth(...)`, raw Hello bytes),
                 // a dozen lines on every start; its warnings and errors stay.
                 .filter(|metadata| gui_log_admits(metadata.target(), metadata.level()))
+                // The plugin defaults (40 KB, KeepOne) delete the whole file
+                // at every rotation: see GUI_LOG_MAX_FILE_SIZE and
+                // gui_log_rotation (archives are pruned by our own pruner).
+                .max_file_size(GUI_LOG_MAX_FILE_SIZE)
+                .rotation_strategy(gui_log_rotation())
                 // Stdout, the log file and the Webview fan-out (the `log://log`
                 // event consumed by the in-app DebugPanel).
                 .targets(
@@ -28962,6 +29274,10 @@ pub fn run() {
             // silently keep the existing one.
             let _ = tracing::subscriber::set_global_default(TracingToLogBridge);
 
+            // The plugin keeps every rotated GUI log (KeepAll): prune them
+            // ourselves, strictly by name, now and then hourly.
+            spawn_gui_log_pruner(gui_log_dir(app.handle()));
+
             // Replay the compositing decision taken before this logger existed
             // (see `linux_egl::log_decision`): which path WebKit took is the
             // first thing a blank-window report needs to answer.
@@ -28974,6 +29290,12 @@ pub fn run() {
             // (e.g. the MEGAcmd warmup notice in the provider layer) can emit
             // frontend events without threading a handle through every call.
             crate::app_events::register_app_handle(app.handle().clone());
+
+            // Heal Cloud Filter sync roots owned by AeroFTP (tracker #237): in
+            // the Store package no root is registered, but a root left behind by
+            // an unpackaged 4.2.x install must be removed. Foreign roots are
+            // never touched. Off the startup critical path.
+            tauri::async_runtime::spawn(sync_badge::heal_cloud_roots_on_startup());
 
             // Remove staging leftovers of a crash or a killed transfer from
             // the on-disk scratch folder: since #1199 the crypt and compress
@@ -29341,26 +29663,35 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             webview_pinch::install(&_main);
 
-            let accel = |shortcut: &'static str| -> Option<&'static str> {
+            let accel = |id: &'static str| -> Option<&'static str> {
+                // The table is read on every platform (and pinned by its
+                // test); Linux then drops the accelerators, as the desktop's
+                // own shortcut system owns them.
+                let bound = initial_menu_accelerator(id);
                 #[cfg(target_os = "linux")]
                 {
-                    let _ = shortcut;
+                    let _ = bound;
                     None
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    Some(shortcut)
+                    bound
                 }
             };
 
             // Create menu items
-            let quit = MenuItem::with_id(app, "quit", "Quit AeroFTP", true, accel("CmdOrCtrl+Q"))?;
+            let quit = MenuItem::with_id(app, "quit", "Quit AeroFTP", true, accel("quit"))?;
             let about = MenuItem::with_id(app, "about", "About AeroFTP", true, None::<&str>)?;
             let settings =
-                MenuItem::with_id(app, "settings", "Settings...", true, accel("CmdOrCtrl+,"))?;
-            let refresh = MenuItem::with_id(app, "refresh", "Refresh", true, accel("CmdOrCtrl+R"))?;
-            let shortcuts =
-                MenuItem::with_id(app, "shortcuts", "Keyboard Shortcuts", true, accel("F1"))?;
+                MenuItem::with_id(app, "settings", "Settings...", true, accel("settings"))?;
+            let refresh = MenuItem::with_id(app, "refresh", "Refresh", true, accel("refresh"))?;
+            let shortcuts = MenuItem::with_id(
+                app,
+                "shortcuts",
+                "Keyboard Shortcuts",
+                true,
+                accel("shortcuts"),
+            )?;
             let support =
                 MenuItem::with_id(app, "support", "Support Development ❤️", true, None::<&str>)?;
 
@@ -29371,12 +29702,13 @@ pub fn run() {
                 "File",
                 true,
                 &[
+                    &MenuItem::with_id(app, "new_folder", "New Folder", true, accel("new_folder"))?,
                     &MenuItem::with_id(
                         app,
-                        "new_folder",
-                        "New Folder",
+                        "connect_url",
+                        "Connect to URL...",
                         true,
-                        accel("CmdOrCtrl+N"),
+                        accel("connect_url"),
                     )?,
                     &PredefinedMenuItem::separator(app)?,
                     &settings,
@@ -29386,7 +29718,7 @@ pub fn run() {
                         "toggle_debug_mode",
                         "Debug Mode",
                         true,
-                        accel("CmdOrCtrl+Shift+F12"),
+                        accel("toggle_debug_mode"),
                     )?,
                     &MenuItem::with_id(
                         app,
@@ -29416,8 +29748,8 @@ pub fn run() {
                     &PredefinedMenuItem::separator(app)?,
                     &PredefinedMenuItem::select_all(app, None)?,
                     &PredefinedMenuItem::separator(app)?,
-                    &MenuItem::with_id(app, "rename", "Rename", true, accel("F2"))?,
-                    &MenuItem::with_id(app, "delete", "Delete", true, accel("Delete"))?,
+                    &MenuItem::with_id(app, "rename", "Rename", true, accel("rename"))?,
+                    &MenuItem::with_id(app, "delete", "Delete", true, accel("delete"))?,
                 ],
             )?;
 
@@ -29433,7 +29765,7 @@ pub fn run() {
                         "toggle_devtools",
                         "Toggle DevTools",
                         true,
-                        accel("CmdOrCtrl+Shift+D"),
+                        accel("toggle_devtools"),
                     )?,
                     &PredefinedMenuItem::separator(app)?,
                     &MenuItem::with_id(
@@ -29441,21 +29773,21 @@ pub fn run() {
                         "toggle_editor",
                         "Toggle Editor",
                         true,
-                        accel("CmdOrCtrl+1"),
+                        accel("toggle_editor"),
                     )?,
                     &MenuItem::with_id(
                         app,
                         "toggle_terminal",
                         "Toggle Terminal",
                         true,
-                        accel("CmdOrCtrl+2"),
+                        accel("toggle_terminal"),
                     )?,
                     &MenuItem::with_id(
                         app,
                         "toggle_agent",
                         "Toggle Agent",
                         true,
-                        accel("CmdOrCtrl+3"),
+                        accel("toggle_agent"),
                     )?,
                 ],
             )?;
@@ -29471,7 +29803,7 @@ pub fn run() {
                         "toggle_aerofile",
                         "AeroFile",
                         true,
-                        accel("CmdOrCtrl+L"),
+                        accel("toggle_aerofile"),
                     )?,
                     &PredefinedMenuItem::separator(app)?,
                     &refresh,
@@ -29481,7 +29813,7 @@ pub fn run() {
                         "toggle_theme",
                         "Toggle Theme",
                         true,
-                        accel("CmdOrCtrl+T"),
+                        accel("toggle_theme"),
                     )?,
                     &PredefinedMenuItem::separator(app)?,
                     &devtools_submenu,
@@ -30074,8 +30406,14 @@ pub fn run() {
             file_associations::file_associations_status,
             file_associations::file_associations_set_integration,
             open_request::take_open_requests,
+            open_launch_url,
+            parse_launch_url,
             file_associations::file_associations_set_default,
             file_associations::file_associations_open_settings,
+            // Microsoft Store (MSIX) autostart via the manifest StartupTask
+            store_startup_task::store_startup_task_state,
+            store_startup_task::store_startup_task_enable,
+            store_startup_task::store_startup_task_disable,
             ftp_read_file_base64,
             read_local_file,
             read_local_file_base64,
@@ -30187,6 +30525,7 @@ pub fn run() {
             flatpak_config_import_status,
             flatpak_config_import_apply,
             store_credential,
+            save_launch_url_profile_atomic,
             store_oauth_app,
             store_overlay_metadata,
             get_credential,
@@ -30939,6 +31278,105 @@ fn gui_log_file_target() -> Option<tauri_plugin_log::TargetKind> {
     }
 }
 
+/// Size at which the GUI log file rotates. The plugin default is 40 KB with
+/// `RotationStrategy::KeepOne`, which deletes the file at every rotation: at
+/// the Trace level our crates log at, one start (heal, register, first sync)
+/// passed 40 KB, so the log restarted mid-session and the diagnostic bundle,
+/// the MCP debug snapshot and bug reports lost the lines that mattered.
+const GUI_LOG_MAX_FILE_SIZE: u128 = 5 * 1024 * 1024;
+
+/// Rotated GUI log archives kept beside the active `AeroFTP.log`.
+const GUI_LOG_ARCHIVES_KEPT: usize = 3;
+
+/// How often the archive pruner runs after its first pass at start: a long
+/// session can rotate more than once.
+const GUI_LOG_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Rotation for the GUI log: the plugin renames a full file to
+/// `AeroFTP_<date>.log` and never deletes anything. Pruning is ours
+/// ([`prune_gui_log_archives`]): the plugin's `KeepSome` deletes every
+/// `AeroFTP_*.log` in the folder without checking that the rest of the name is
+/// a timestamp, and never prunes the `.log.bak` copy it makes when two
+/// rotations land in the same second.
+fn gui_log_rotation() -> tauri_plugin_log::RotationStrategy {
+    tauri_plugin_log::RotationStrategy::KeepAll
+}
+
+/// The folder the GUI log file target writes to, resolved the way the plugin
+/// resolves [`gui_log_file_target`] (`LogDir` is the app log dir).
+fn gui_log_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    match gui_log_file_target()? {
+        tauri_plugin_log::TargetKind::Folder { path, .. } => Some(path),
+        tauri_plugin_log::TargetKind::LogDir { .. } => app.path().app_log_dir().ok(),
+        _ => None,
+    }
+}
+
+/// The timestamp of a GUI log archive the plugin wrote, and whether the name
+/// is its `.bak` copy: exactly `AeroFTP_YYYY-MM-DD_HH-MM-SS.log` or
+/// `AeroFTP_YYYY-MM-DD_HH-MM-SS.log.bak`. Any other name is not an archive.
+fn gui_log_archive_stamp(name: &str) -> Option<(&str, bool)> {
+    let stem = portable::APP_LOG_FILE.strip_suffix(".log")?;
+    let rest = name.strip_prefix(stem)?.strip_prefix('_')?;
+    let (stamp, bak) = match rest.strip_suffix(".log.bak") {
+        Some(stamp) => (stamp, true),
+        None => (rest.strip_suffix(".log")?, false),
+    };
+    let timestamp_shaped = stamp.len() == 19
+        && stamp.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 | 13 | 16 => b == b'-',
+            10 => b == b'_',
+            _ => b.is_ascii_digit(),
+        });
+    timestamp_shaped.then_some((stamp, bak))
+}
+
+/// Delete the GUI log archives beyond the newest `keep`. Only names accepted
+/// by [`gui_log_archive_stamp`] are candidates: the active `AeroFTP.log` and
+/// any other file in the folder are never touched. Returns the number of
+/// files removed.
+fn prune_gui_log_archives(dir: &std::path::Path, keep: usize) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut archives: Vec<(String, bool, std::path::PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (stamp, bak) = gui_log_archive_stamp(&name)?;
+            Some((stamp.to_string(), bak, entry.path()))
+        })
+        .collect();
+    // Newest first; within one second the `.bak` copy is the older file.
+    archives.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    archives
+        .iter()
+        .skip(keep)
+        .filter(|(_, _, path)| std::fs::remove_file(path).is_ok())
+        .count()
+}
+
+/// Prune the GUI log archives now and then every [`GUI_LOG_PRUNE_INTERVAL`],
+/// on a thread of its own (file system calls only).
+fn spawn_gui_log_pruner(dir: Option<std::path::PathBuf>) {
+    let Some(dir) = dir else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("gui-log-pruner".into())
+        .spawn(move || loop {
+            let removed = prune_gui_log_archives(&dir, GUI_LOG_ARCHIVES_KEPT);
+            if removed > 0 {
+                log::debug!("GUI log: {} old archive(s) pruned", removed);
+            }
+            std::thread::sleep(GUI_LOG_PRUNE_INTERVAL);
+        });
+    if let Err(e) = spawned {
+        log::warn!("GUI log pruner not started: {}", e);
+    }
+}
+
 /// Dependency targets the GUI log keeps only from WARN up: what they write at
 /// INFO is protocol chatter. `tracing::span` is where `tracing`'s log support
 /// writes span creation for crates such as zbus.
@@ -30959,10 +31397,100 @@ fn gui_log_admits(target: &str, level: log::Level) -> bool {
 #[cfg(test)]
 mod gui_log_filter_tests {
     use super::{
-        decide_extract_webview_lookup, gui_log_admits, should_exit_on_extract_exhaustion,
-        ExtractWebviewLookup,
+        decide_extract_webview_lookup, gui_log_admits, gui_log_archive_stamp, gui_log_rotation,
+        prune_gui_log_archives, should_exit_on_extract_exhaustion, ExtractWebviewLookup,
+        GUI_LOG_ARCHIVES_KEPT, GUI_LOG_MAX_FILE_SIZE,
     };
     use log::Level;
+
+    /// The GUI log rotates at 5 MiB and the plugin only archives (KeepAll):
+    /// never the plugin defaults (40 KB, KeepOne deletes the file).
+    #[test]
+    fn gui_log_rotates_at_five_mib_by_archiving() {
+        assert_eq!(GUI_LOG_MAX_FILE_SIZE, 5 * 1024 * 1024);
+        assert_eq!(GUI_LOG_ARCHIVES_KEPT, 3);
+        assert!(
+            matches!(
+                gui_log_rotation(),
+                tauri_plugin_log::RotationStrategy::KeepAll
+            ),
+            "{:?}",
+            gui_log_rotation()
+        );
+    }
+
+    /// Only the exact archive names the plugin writes are archives.
+    #[test]
+    fn gui_log_archive_names_are_strict() {
+        assert_eq!(
+            gui_log_archive_stamp("AeroFTP_2026-12-05_10-04-59.log"),
+            Some(("2026-12-05_10-04-59", false))
+        );
+        assert_eq!(
+            gui_log_archive_stamp("AeroFTP_2026-12-05_10-04-59.log.bak"),
+            Some(("2026-12-05_10-04-59", true))
+        );
+        for name in [
+            "AeroFTP.log",
+            "AeroFTP_000notes.log",
+            "AeroFTP_2026-12-05.log",
+            "AeroFTP_2026-12-05_10-04-5x.log",
+            "AeroFTP_2026-12-05 10-04-59.log",
+            "AeroFTP_2026-12-05_10-04-59.txt",
+            "AeroFTP_2026-12-05_10-04-59.log.bak.bak",
+            "aeroftp_2026-12-05_10-04-59.log",
+            "Other_2026-12-05_10-04-59.log",
+        ] {
+            assert_eq!(gui_log_archive_stamp(name), None, "{name}");
+        }
+    }
+
+    /// The pruner keeps the newest archives (a `.bak` copy counts as the older
+    /// of its second) and never touches the active log or a foreign file that
+    /// only looks like `AeroFTP_*.log`.
+    #[test]
+    fn gui_log_pruner_keeps_the_newest_archives_and_foreign_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [
+            "AeroFTP.log",
+            "AeroFTP_2026-12-01_09-00-00.log",
+            "AeroFTP_2026-12-02_09-00-00.log",
+            "AeroFTP_2026-12-03_09-00-00.log",
+            "AeroFTP_2026-12-04_09-00-00.log",
+            "AeroFTP_2026-12-05_09-00-00.log",
+            "AeroFTP_2026-12-05_09-00-00.log.bak",
+            "AeroFTP_000notes.log",
+            "notes.txt",
+        ];
+        for name in names {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        std::fs::create_dir(dir.path().join("AeroFTP_2026-11-30_09-00-00.log")).unwrap();
+
+        assert_eq!(prune_gui_log_archives(dir.path(), 3), 3);
+
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "AeroFTP.log",
+                "AeroFTP_000notes.log",
+                "AeroFTP_2026-11-30_09-00-00.log",
+                "AeroFTP_2026-12-04_09-00-00.log",
+                "AeroFTP_2026-12-05_09-00-00.log",
+                "AeroFTP_2026-12-05_09-00-00.log.bak",
+                "notes.txt",
+            ]
+        );
+        // Nothing beyond `keep`: a second pass removes nothing.
+        assert_eq!(prune_gui_log_archives(dir.path(), 3), 0);
+        // A missing folder is not an error.
+        assert_eq!(prune_gui_log_archives(&dir.path().join("missing"), 3), 0);
+    }
 
     #[test]
     fn extract_window_lookup_retries_while_pending_and_opens_on_recovery() {
@@ -31871,16 +32399,19 @@ mod sevenz_mhe_tests {
     const EARLY_END_WRONG: &str = "wrong-388";
 
     // The deterministic form of the wrong-password early end: the entry decodes
-    // to nothing, sevenz-rust2 checks the CRC only after the full declared size,
-    // and the extraction used to write an empty payload.txt and succeed. Both
-    // the whole-archive path and the single-entry browse path must now refuse it
-    // as a wrong password and leave the destination as it was.
+    // to nothing. Up to sevenz-rust2 0.24 the library checked the CRC only after
+    // the full declared size, and the extraction used to write an empty
+    // payload.txt and succeed. Both the whole-archive path and the single-entry
+    // browse path must refuse it as a wrong password and leave the destination
+    // as it was.
     #[tokio::test]
     async fn wrong_7z_password_that_decodes_to_an_early_end_is_refused() {
         // Precondition, measured on the library itself: with the wrong password
-        // the entry yields 0 of its 512 bytes and no error. Should a decoder
-        // change turn this into an error, this fails here instead of the test
-        // quietly no longer exercising the early end.
+        // the entry yields 0 of its 512 bytes, and sevenz-rust2 (0.25 and later)
+        // refuses the early end with an `UnexpectedEof` read error that it reports
+        // as `MaybeBadPassword`. Should a decoder change make the fixture decode
+        // further, or the early end pass silently again, this fails here instead
+        // of the test quietly no longer exercising the early end.
         {
             use sevenz_rust2::{ArchiveReader, Password};
             let mut reader = ArchiveReader::new(
@@ -31889,15 +32420,32 @@ mod sevenz_mhe_tests {
             )
             .expect("the header is in the clear");
             let mut seen = Vec::new();
-            reader
+            let err = reader
                 .for_each_entries(|entry, stream| {
                     let mut buf = Vec::new();
-                    stream.read_to_end(&mut buf)?;
-                    seen.push((entry.size(), buf.len()));
+                    let read = stream.read_to_end(&mut buf);
+                    seen.push((
+                        entry.size(),
+                        buf.len(),
+                        read.as_ref().err().map(|e| e.kind()),
+                    ));
+                    read?;
                     Ok(true)
                 })
-                .expect("the early end carries no error of its own");
-            assert_eq!(seen, vec![(512, 0)], "fixture no longer ends early");
+                .expect_err("sevenz-rust2 refuses the early end");
+            assert_eq!(
+                seen,
+                vec![(512, 0, Some(std::io::ErrorKind::UnexpectedEof))],
+                "fixture no longer ends early"
+            );
+            assert!(
+                matches!(
+                    &err,
+                    sevenz_rust2::Error::MaybeBadPassword(e)
+                        if e.kind() == std::io::ErrorKind::UnexpectedEof
+                ),
+                "unexpected library error: {err:?}"
+            );
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -33041,6 +33589,68 @@ mod standalone_stream_tests {
             copy_entry_bounded(&mut &b""[..], &mut Vec::new(), 0).unwrap(),
             0
         );
+    }
+
+    /// A decoder that refuses an early end itself (sevenz-rust2 0.25 and later)
+    /// hands back an `UnexpectedEof` read error instead of a short stream: it is
+    /// worded like the short stream, with the bytes received before it. The same
+    /// error after the full declared payload is not an early end and is passed on
+    /// unchanged, so the entry still fails. A write error, even one of the same
+    /// kind, stays the error it is.
+    #[test]
+    fn copy_entry_bounded_words_a_decoder_early_end_and_leaves_write_errors_alone() {
+        struct EndsEarly(u8);
+        impl std::io::Read for EndsEarly {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "decoded data shorter than declared CRC size",
+                    ));
+                }
+                self.0 -= 1;
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let mut out = Vec::new();
+        let err = crate::copy_entry_bounded(&mut EndsEarly(3), &mut out, 64)
+            .expect_err("a decoder early end must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            "archive entry ended before its declared size (3 of 64 bytes): \
+             the archive is truncated or corrupt"
+        );
+
+        // The full declared payload, then the same read error on the next read:
+        // the error is kept as it is, never turned into a successful copy.
+        let mut out = Vec::new();
+        let err = crate::copy_entry_bounded(&mut EndsEarly(64), &mut out, 64)
+            .expect_err("a read error after the declared payload must fail the copy");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            err.to_string(),
+            "decoded data shorter than declared CRC size"
+        );
+        assert_eq!(out.len(), 64);
+
+        struct RefusesWrites;
+        impl std::io::Write for RefusesWrites {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "destination closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let err = crate::copy_entry_bounded(&mut &[b'x'; 16][..], &mut RefusesWrites, 16)
+            .expect_err("a write error must fail the copy");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(err.to_string(), "destination closed");
     }
 
     /// One regular 2000-byte entry, `doc.txt`, as a complete plain tar.
@@ -37756,5 +38366,48 @@ mod inline_session_token_selector_tests {
         assert_eq!(inline_s3_session_token(Some(&json!({"other": "x"}))), None);
         let non_string = json!({"sessionToken": 42});
         assert_eq!(inline_s3_session_token(Some(&non_string)), None);
+    }
+}
+
+#[cfg(test)]
+mod menu_accelerator_tests {
+    use super::*;
+
+    #[test]
+    fn every_initial_menu_accelerator_maps_to_exactly_one_command() {
+        let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for (id, accel) in INITIAL_MENU_ACCELERATORS {
+            let previous = seen.insert(accel, id);
+            assert!(
+                previous.is_none(),
+                "accelerator {accel} is bound to both {previous:?} and {id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_menu_item_with_an_accelerator_is_in_the_table() {
+        for id in [
+            "quit",
+            "settings",
+            "refresh",
+            "shortcuts",
+            "new_folder",
+            "connect_url",
+            "toggle_debug_mode",
+            "rename",
+            "delete",
+            "toggle_devtools",
+            "toggle_editor",
+            "toggle_terminal",
+            "toggle_agent",
+            "toggle_aerofile",
+            "toggle_theme",
+        ] {
+            assert!(
+                initial_menu_accelerator(id).is_some(),
+                "menu item {id} has no accelerator row"
+            );
+        }
     }
 }

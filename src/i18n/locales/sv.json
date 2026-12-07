@@ -398,7 +398,24 @@
                 "refused": "Läget byttes inte",
                 "copyKeptTitle": "Startmappen behölls",
                 "copyKept": "Startmappen {path} har ingen motsvarighet i {mode}-läge och behölls som den är."
-            }
+            },
+            "fieldPatternInvalid": "Detta värde ser inte rätt ut för det här fältet",
+            "puterUsernameIsEmail": "Detta är en e-postadress: Puter behöver ditt Puter-användarnamn (Settings > Account > Username)",
+            "resetEndpointToDefault": "Återställ till standard",
+            "fieldExpectsEmail": "Det här fältet förväntar sig e-postadressen till ditt konto",
+            "fieldNotEmail": "Använd ditt användarnamn här, inte din e-post",
+            "fieldAwsAccessKeyId": "Ett AWS access key ID börjar med AKIA eller ASIA och har 20 tecken",
+            "fieldR2AccountId": "Cloudflare-konto-ID:t har 32 hexadecimala tecken"
+        },
+        "connectUrl": {
+            "title": "Anslut till URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Inloggningsscheman öppnar motsvarande sparade profil",
+            "password": "Lösenord (valfritt, sparas i valvet)",
+            "inlinePasswordWarning": "Denna URL innehåller ett lösenord i klartext. Använd lösenordsfältet eller en sparad profil, så att hemligheten inte hamnar i URL:en.",
+            "saveToServers": "Spara i Mina servrar",
+            "profileName": "Profilnamn",
+            "saveSignInHint": "Inloggningsscheman öppnar en befintlig sparad profil"
         },
         "browser": {
             "remote": "Fjärr",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "{count} överföring(ar) återställdes. Återuppta ansluter till den sparade servern vid behov och kör dem sedan igen. Kasta tar bort dem.",
             "resumeRestoredAll": "Återuppta alla",
             "discardRestored": "Kasta",
-            "resumeConnectConfirm": "Anslut till \"{name}\" och återuppta {count} överföring(ar)?",
             "connectAndResume": "Anslut och återuppta",
             "resumeNeedsConnection": "Anslut till en server först och återuppta sedan den här överföringen.",
             "resumeNoProfile": "Den här överföringen har ingen sparad serverprofil. Anslut manuellt och återuppta sedan.",
@@ -771,7 +787,9 @@
             "failedCount": "Misslyckade: {count}",
             "queuedForAnotherServer": "Inte startad: den här överföringen stod i kö för en annan server eller ett annat konto. Växla tillbaka till dess flik och försök igen.",
             "queuedOverlayChanged": "Inte startad: det krypterade overlayet som den här överföringen köades under är låst eller täcker inte längre den här mappen. Lås upp det på den servern och försök igen.",
-            "pasteFromAnotherServer": "Inte inklistrad: de här filerna klipptes ut eller kopierades på en server, ett konto eller ett krypterat överlägg som inte är aktivt nu. Växla tillbaka till dess flik och klistra in igen."
+            "pasteFromAnotherServer": "Inte inklistrad: de här filerna klipptes ut eller kopierades på en server, ett konto eller ett krypterat överlägg som inte är aktivt nu. Växla tillbaka till dess flik och klistra in igen.",
+            "resumeConnectConfirm_one": "Anslut till \"{name}\" och återuppta {count} överföring?",
+            "resumeConnectConfirm_many": "Anslut till \"{name}\" och återuppta {count} överföringar?"
         },
         "settings": {
             "title": "Inställningar",
@@ -1442,7 +1460,11 @@
             "templateSelectProfile": "Importera {name}",
             "exportAccountUnbound": "Profilistan är inte knuten till ett konto; ingenting exporterades.",
             "exportAccountChanged": "Det aktiva kontot ändrades; ingenting exporterades.",
-            "exportAccountChangedDuringSave": "Det aktiva kontot ändrades medan spara-dialogen var öppen; ingenting exporterades."
+            "exportAccountChangedDuringSave": "Det aktiva kontot ändrades medan spara-dialogen var öppen; ingenting exporterades.",
+            "autostartStoreDesc": "I Microsoft Store-versionen hanteras start av paketet (StartupTask).",
+            "autostartStoreDisabledByUser": "Start är inaktiverat för AeroFTP i Windows. Aktivera det i Aktivitetshanteraren > Startappar och öppna sedan Inställningar igen.",
+            "autostartStoreDisabledByPolicy": "Start blockeras av en enhetsprincip (grupprincip). Kontakta administratören.",
+            "fileAssociationIntegrationStore": "Filtyper registreras av Microsoft Store-paketet; ändra standardvärden i Inställningar > Appar > Standardappar."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2140,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (växte {percent} %)",
             "extract_details": "{input} → {output} (uppackad)",
             "download_details": "({size} på {seconds} s)",
-            "transfer_details": "({size} på {time})"
+            "transfer_details": "({size} på {time})",
+            "download_error_reason": "Nedladdning av {filename} misslyckades: {reason}",
+            "upload_error_reason": "Uppladdning av {filename} misslyckades: {reason}"
         },
         "protocol": {
             "selectProtocol": "Välj protokoll...",
@@ -2437,7 +2461,7 @@
             "trustPasvAddressHelp": "Av: dataanslutningar går till värden du anslöt till, som curl gör. Slå bara på för en server som skickar data från en annan adress.",
             "discoverFastly": "Fastly Object Storage: S3-kompatibel lagring i 12 regioner (5 GB gratis, kort krävs)",
             "discoverNeon": "Neon Object Storage: S3-kompatibel lagring per projektgren (5 GB gratis per projekt)",
-            "discoverPuter": "Puter-molnlagring via WebDAV (25 MB gratis, inget kort)",
+            "discoverPuter": "Puter-molnlagring via WebDAV (200 MB gratis, inget kort)",
             "discoverLifetimeCloud": "LifetimeCloud-lagring via WebDAV (1 GB gratis, inget kort)",
             "discoverCoritan": "Coritan Object Storage: S3-kompatibel lagring i 6 regioner (10 GB gratis, inget kort krävs)"
         },
@@ -4212,7 +4236,8 @@
             "invalid2FACode": "Ogiltig 2FA-kod. Försök igen.",
             "lockFailed": "Låsningen misslyckades. Ditt konto eller valv kan redan vara låst. Kontrollera statusen innan du försöker igen.",
             "lockNotConfigured": "Det finns inget upplåst konto eller valv med huvudlösenord att låsa.",
-            "lockContextChanged": "Kontot eller låsinställningarna ändrades under begäran. Kontrollera aktuellt tillstånd innan du försöker igen."
+            "lockContextChanged": "Kontot eller låsinställningarna ändrades under begäran. Kontrollera aktuellt tillstånd innan du försöker igen.",
+            "throttled": "För många felaktiga lösenord. Försök igen om {seconds} s."
         },
         "folderOverwrite": {
             "title": "Mappen finns redan",
@@ -4546,7 +4571,9 @@
                 "knownHostsExists": "Finns (~/.ssh/known_hosts)",
                 "snapPackage": "Snap-paket",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Webbläsare"
+                "browser": "Webbläsare",
+                "installFormat": "Installation",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Alla nivåer",
@@ -4612,6 +4639,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Anslut till URL...",
             "file": "Arkiv",
             "edit": "Redigera",
             "view": "Visa",
