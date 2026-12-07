@@ -251,7 +251,7 @@
             "yandexdiskTokenPlaceholder": "Įklijuokite savo Yandex OAuth žetoną čia",
             "yandexdiskHelp": "Sukurkite programą adresu oauth.yandex.com → Suteikite leidimą → Nukopijuokite OAuth žetoną (galioja 1 metus)",
             "megaConnectionMode": "Ryšio būdas",
-            "megaModeNative": "Vietinė API",
+            "megaModeNative": "Savoji API",
             "megaModeNativeDesc": "Tiesioginė integracija į AeroFTP. Rekomenduojama geriausiai patirčiai.",
             "megaModeCmd": "MEGAcmd",
             "megaModeCmdDesc": "Naudoja MEGAcmd įrankį kaip tiltą. Reikia atskirai įdiegto MEGAcmd.",
@@ -3900,7 +3900,7 @@
                 "alreadyExists": "Įrašas tokiu pavadinimu jau egzistuoja",
                 "diskFull": "Diskas pilnas - nepakanka vietos operacijai užbaigti",
                 "notAVault": "Šis failas nėra galiojantis AeroVault konteineris",
-                "permissionDenied": "Prieiga uždrausta - patikrinkite failo teises",
+                "permissionDenied": "Prieiga uždrausta",
                 "wrongPassword": "Neteisingas slaptažodis - bandykite dar kartą",
                 "unsupportedVersion": "Nepalaikoma saugyklos versija",
                 "corrupted": "Saugyklos failas sugadintas",
@@ -7031,7 +7031,7 @@
                 "rotateCancel": "Atšaukti",
                 "rotateDone": "Naujas AeroFTP-ID:",
                 "discovery_lan": "Tik LAN (mDNS)",
-                "discovery_lan_desc": "Aptikimas lieka vietiniame tinkle per mDNS; niekas neskelbiamas n0 ar viešajame DHT. Veikia visiškai neprisijungus: du įrenginiai tame pačiame tinkle randa vienas kitą be interneto ir be perdavimo mazgo."
+                "discovery_lan_desc": "Aptikimas lieka vietiniame tinkle per mDNS; niekas neskelbiama n0 ar viešajame DHT. Veikia visiškai neprisijungus: du įrenginiai tame pačiame tinkle randa vienas kitą be interneto ir be perdavimo mazgo."
             }
         },
         "extractWindow": {

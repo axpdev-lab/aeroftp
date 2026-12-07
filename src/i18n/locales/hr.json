@@ -204,7 +204,7 @@
                 "zohoRegionHelp": "Odaberite regiju koja odgovara vašem Zoho računu (npr. zoho.eu za Europu).",
                 "redirectUri": "URI preusmjeravanja",
                 "redirectUriHelp": "Kopirajte ovaj URL i zalijepite ga kao URI preusmjeravanja u postavkama svoje razvojne aplikacije.",
-                "redirectUriNoteGoogle": "Preporučeno: u Google Cloud Console izradite ID OAuth klijenta vrste „Aplikacija za računala”; nije potrebno registrirati URI za preusmjeravanje. Za klijenta vrste „Web-aplikacija” registrirajte točno onaj URI za preusmjeravanje koji je prikazan iznad, uključujući njegov port i putanju /callback.",
+                "redirectUriNoteGoogle": "Preporučeno: u Google Cloud Console izradite ID OAuth klijenta vrste „Aplikacija za računala“; nije potrebno registrirati URI za preusmjeravanje. Za klijenta vrste „Web-aplikacija“ registrirajte točno onaj URI za preusmjeravanje koji je prikazan iznad, uključujući njegov port i putanju /callback.",
                 "enablePhotosApi": "Provjerite je li Photos Library API omogućen u vašoj Google Cloud Console.",
                 "enableDriveApi": "Provjerite je li Google Drive API omogućen u vašoj Google Cloud Console.",
                 "zohoRegionOption": "{region} ({domain})",
@@ -325,7 +325,7 @@
             "kdriveTokenScopes": "Token treba opsege drive i user_info. Samo s drive povezuje se i prikazuje datoteke, ali „Dohvati“ se odbija, jer čita profil vašeg računa da bi pronašao Drive ID.",
             "protonCliTitle": "Koristi službeni Proton Drive CLI",
             "protonCliBody": "Instalirajte Proton Drive CLI s proton.me/download/drive/cli, zatim u terminalu pokrenite proton-drive auth login i dovršite u pregledniku. AeroFTP nikad ne vidi vašu lozinku; sesija ostaje u spremištu tajni operacijskog sustava.",
-            "protonConnectHint": "\"Poveži se\" koristi CLI koji je na ovom računalu već prijavljen. Jedan Proton račun po korisniku operacijskog sustava.",
+            "protonConnectHint": "„Poveži se“ koristi CLI koji je na ovom računalu već prijavljen. Jedan Proton račun po korisniku operacijskog sustava.",
             "twakeInstance": "Twake adresa",
             "twakeInstanceHelp": "Vaša vlastita adresa, na primjer yourname.twake.app. Također možete zalijepiti bilo koju adresu Twake stranice iz preglednika.",
             "twakeSignIn": "Prijava putem Twakea",
@@ -379,7 +379,7 @@
                 "megacmdSetupFirst": "Najprije postavite MEGAcmd",
                 "megacmdFetchUrlTitle": "Pokreni {cmd} i automatski ispuni URL",
                 "fetchUrl": "Dohvati URL",
-                "megacmdWebdavHint": "Korisničko ime i lozinka namjerno su izostavljeni. AeroFTP pri povezivanju sam pokreće \"{cmd}\" kako bi pokrenuo most i pročitao ovu adresu: polje možete ostaviti prazno. \"Dohvati URL\" je neobavezno ručno osvježavanje; ovdje promijenite port ako MEGAcmd koristi prilagođeni."
+                "megacmdWebdavHint": "Korisničko ime i lozinka namjerno su izostavljeni. AeroFTP pri povezivanju sam pokreće „{cmd}“ kako bi pokrenuo most i pročitao ovu adresu: polje možete ostaviti prazno. „Dohvati URL“ je neobavezno ručno osvježavanje; ovdje promijenite port ako MEGAcmd koristi prilagođeni."
             },
             "manualStorageUnitLabel": "Jedinica {label}",
             "protonSwitch": {
@@ -432,7 +432,7 @@
             "parentFolder": "Nadređena mapa",
             "newFolder": "Nova mapa",
             "newFolderName": "Naziv nove mape",
-            "deleteConfirm": "Jeste li sigurni da želite izbrisati \"{name}\"?",
+            "deleteConfirm": "Jeste li sigurni da želite izbrisati „{name}“?",
             "deleteConfirmMultiple": "Jeste li sigurni da želite izbrisati odabrane stavke ({count})?",
             "renameTitle": "Preimenuj",
             "renamePlaceholder": "Unesite novo ime",
@@ -449,7 +449,7 @@
             "selected": "odabrano",
             "selectAll": "Odaberi sve",
             "deselectAll": "Poništi odabir svega",
-            "clickConnectPrompt": "Kliknite \"Poveži se\" za pristup udaljenim datotekama",
+            "clickConnectPrompt": "Kliknite „Poveži se“ za pristup udaljenim datotekama",
             "connectToServer": "Poveži se s poslužiteljem",
             "editPathHint": "Kliknite za uređivanje puta, Enter za navigaciju",
             "folderType": "Mapa",
@@ -620,7 +620,7 @@
             "makeAllPrivate": "Postavi sve kao privatno",
             "dropboxRestoreLimit": "AeroFTP može vratiti verzije datoteka koje je moguće oporaviti. Mape vratite iz odjeljka Izbrisane datoteke na dropbox.com. Upitnik znači da Dropbox nije prepoznao vrstu stavke.",
             "openWithDefaultApp": "Otvori zadanom aplikacijom",
-            "extractHereUncheckedConfirm": "Imena unutar {name} ne mogu se pročitati prije izdvajanja, pa AeroFTP ne može provjeriti što bi „Izdvoji ovdje” prepisalo u ovoj mapi. „Izdvoji u mapu” nikada ništa ne prepisuje."
+            "extractHereUncheckedConfirm": "Imena unutar {name} ne mogu se pročitati prije izdvajanja, pa AeroFTP ne može provjeriti što bi „Izdvoji ovdje“ prepisalo u ovoj mapi. „Izdvoji u mapu“ nikada ništa ne prepisuje."
         },
         "transfer": {
             "transferring": "Prijenos...",
@@ -788,8 +788,8 @@
             "queuedForAnotherServer": "Nije pokrenuto: ovaj prijenos bio je u redu za drugi poslužitelj ili račun. Vratite se na njegovu karticu pa pokušajte ponovno.",
             "queuedOverlayChanged": "Nije pokrenuto: šifrirani sloj pod kojim je ovaj prijenos stavljen u red zaključan je ili više ne pokriva ovu mapu. Otključajte ga na tom poslužitelju, zatim pokušajte ponovno.",
             "pasteFromAnotherServer": "Nije zalijepljeno: ove su datoteke izrezane ili kopirane na poslužitelju, računu ili šifriranom sloju koji trenutno nije aktivan. Vratite se na njegovu karticu pa ponovno zalijepite.",
-            "resumeConnectConfirm_one": "Poveži se s \"{name}\" i nastavi {count} prijenos?",
-            "resumeConnectConfirm_many": "Poveži se s \"{name}\" i nastavi prijenose ({count})?"
+            "resumeConnectConfirm_one": "Poveži se s „{name}“ i nastavi {count} prijenos?",
+            "resumeConnectConfirm_many": "Poveži se s „{name}“ i nastavi prijenose ({count})?"
         },
         "settings": {
             "title": "Postavke",
@@ -1143,7 +1143,7 @@
             "protocolFilelu": "FileLu",
             "protocolKoofr": "Koofr",
             "publicUrlBase": "Baza javnog URL-a",
-            "publicUrlBaseDesc": "Omogućite \"Kopiraj poveznicu za dijeljenje\" za datoteke na ovom poslužitelju. Unesite HTTP URL koji odgovara korijenskoj mapi vašeg FTP-a.",
+            "publicUrlBaseDesc": "Omogućite „Kopiraj poveznicu za dijeljenje“ za datoteke na ovom poslužitelju. Unesite HTTP URL koji odgovara korijenskoj mapi vašeg FTP-a.",
             "protocolYandexdisk": "Yandex Disk",
             "protocolOpendrive": "OpenDrive",
             "yandexDiskDesc": "OAuth 2.0 - 5 GB besplatne pohrane",
@@ -1492,9 +1492,9 @@
             "toggleEditor": "Uključi/isključi uređivač",
             "toggleTerminal": "Uključi/isključi terminal",
             "terminalPanel": {
-                "connectPrompt": "Kliknite \"Pokreni\" za povezivanje s {host}.",
-                "launchPrompt": "Kliknite \"Pokreni\" za pokretanje ljuske.",
-                "newShellPrompt": "Kliknite \"Pokreni\" za pokretanje nove ljuske.",
+                "connectPrompt": "Kliknite „Pokreni“ za povezivanje s {host}.",
+                "launchPrompt": "Kliknite „Pokreni“ za pokretanje ljuske.",
+                "newShellPrompt": "Kliknite „Pokreni“ za pokretanje nove ljuske.",
                 "remoteServer": "udaljeni poslužitelj",
                 "restart": "Ponovno pokreni ljusku",
                 "start": "Pokreni",
@@ -1518,7 +1518,7 @@
                 "themeRedLava": "Crvena lava"
             },
             "editorPanel": {
-                "emptyState": "Desnom tipkom kliknite na datoteku i odaberite \"Prikaži izvor\"",
+                "emptyState": "Desnom tipkom kliknite na datoteku i odaberite „Prikaži izvor“",
                 "reset": "Resetiraj",
                 "save": "Spremi",
                 "saving": "Spremanje...",
@@ -1529,7 +1529,7 @@
                 "resetChanges": "Poništi promjene"
             },
             "previewPanel": {
-                "emptyState": "Desnom tipkom kliknite na datoteku i odaberite \"Pregled\""
+                "emptyState": "Desnom tipkom kliknite na datoteku i odaberite „Pregled“"
             },
             "codeEditor": "Uređivač koda",
             "sshTerminal": "SSH terminal",
@@ -1577,7 +1577,7 @@
             "forSharing": "za dijeljenje",
             "manualSyncStarted": "AeroCloud: ručna sinkronizacija pokrenuta",
             "publicUrlBase": "Bazni javni URL",
-            "publicUrlDesc": "Postavite ovo da omogućite \"Dijeli poveznicu\" za datoteke. Vaš web poslužitelj mora posluživati datoteke s istog puta kao vaša FTP udaljena mapa.",
+            "publicUrlDesc": "Postavite ovo da omogućite „Dijeli poveznicu“ za datoteke. Vaš web poslužitelj mora posluživati datoteke s istog puta kao vaša FTP udaljena mapa.",
             "summary": "Sažetak",
             "syncComplete": "AeroCloud sinkronizirano, datoteke: ↑{uploaded} ↓{downloaded}",
             "syncError": "Greške AeroCloud sinkronizacije: {count}",
@@ -1774,7 +1774,7 @@
             "noSavedServers": "Nema spremljenih poslužitelja",
             "saveServerFirst": "Prvo spremite svoj poslužitelj",
             "serverNotFound": "Poslužitelj nije pronađen",
-            "serverProfileNotFound": "Profil poslužitelja \"{name}\" nije pronađen",
+            "serverProfileNotFound": "Profil poslužitelja „{name}“ nije pronađen",
             "connecting": "Povezivanje",
             "connectingTo": "Povezivanje s {server}...",
             "syncStartedTitle": "Sinkronizacija započela",
@@ -1822,7 +1822,7 @@
             "moveToTrashFailed": "Premještanje u smeće nije uspjelo",
             "batchRenameResult": "{success} preimenovano, {errors} neuspjelo",
             "copyCompleted": "Kopiranje dovršeno",
-            "localPathNotFound": "Lokalna mapa \"{path}\" nije pronađena. Navigirano na kućni direktorij.",
+            "localPathNotFound": "Lokalna mapa „{path}“ nije pronađena. Navigirano na kućni direktorij.",
             "zeroByteWarning": "Datoteka od 0 B - može ukazivati na pogrešku prijenosa",
             "megacmdWarmup": "MEGAcmd poslužitelj nije pokrenut, pokretanje u pozadini...",
             "stillConnecting": "Još uvijek se povezuje...",
@@ -1990,7 +1990,7 @@
             "https_established": "HTTPS veza uspostavljena",
             "auth_success": "Autentifikacija uspješna kao {username}",
             "auth_method_key": "Autentificirano s SSH ključem ({username})",
-            "listing_complete": "Listanje mape \"{path}\" završeno (stavki: {count})",
+            "listing_complete": "Listanje mape „{path}“ završeno (stavki: {count})",
             "connected_to": "Povezano s {ip}:{port}",
             "delete_scanning": "Brisanje stavki...",
             "trash_restore_start": "[{provider}] Vraćanje stavki iz smeća: {count}...",
@@ -2120,23 +2120,23 @@
             "extract_error": "Raspakiravanje nije uspjelo: {error}",
             "zoho_document_created": "[{provider}] Stvoren dokument {type}",
             "zoho_document_create_error": "[{provider}] Stvaranje dokumenta {type} nije uspjelo",
-            "note_saved": "[{provider}] Spremljena bilješka \"{title}\"",
+            "note_saved": "[{provider}] Spremljena bilješka „{title}“",
             "note_save_error": "[{provider}] Spremanje bilješke nije uspjelo",
-            "note_created": "[{provider}] Stvorena bilješka \"{title}\"",
+            "note_created": "[{provider}] Stvorena bilješka „{title}“",
             "note_create_error": "[{provider}] Stvaranje bilješke nije uspjelo",
-            "note_favorited": "[{provider}] Bilješka \"{title}\" dodana u favorite",
-            "note_unfavorited": "[{provider}] Bilješka \"{title}\" uklonjena iz favorita",
+            "note_favorited": "[{provider}] Bilješka „{title}“ dodana u favorite",
+            "note_unfavorited": "[{provider}] Bilješka „{title}“ uklonjena iz favorita",
             "note_favorite_error": "[{provider}] Promjena favorita nije uspjela",
-            "note_pinned": "[{provider}] Prikvačena bilješka \"{title}\"",
-            "note_unpinned": "[{provider}] Otkvačena bilješka \"{title}\"",
+            "note_pinned": "[{provider}] Prikvačena bilješka „{title}“",
+            "note_unpinned": "[{provider}] Otkvačena bilješka „{title}“",
             "note_pin_error": "[{provider}] Promjena prikvačivanja nije uspjela",
-            "note_trashed": "[{provider}] Bilješka \"{title}\" premještena u smeće",
+            "note_trashed": "[{provider}] Bilješka „{title}“ premještena u smeće",
             "note_trash_error": "[{provider}] Premještanje bilješke u smeće nije uspjelo",
-            "note_restored": "[{provider}] Vraćena bilješka \"{title}\"",
+            "note_restored": "[{provider}] Vraćena bilješka „{title}“",
             "note_restore_error": "[{provider}] Vraćanje bilješke nije uspjelo",
-            "note_deleted": "[{provider}] Bilješka \"{title}\" trajno izbrisana",
+            "note_deleted": "[{provider}] Bilješka „{title}“ trajno izbrisana",
             "note_delete_error": "[{provider}] Trajno brisanje bilješke nije uspjelo",
-            "note_archived": "[{provider}] Bilješka \"{title}\" arhivirana",
+            "note_archived": "[{provider}] Bilješka „{title}“ arhivirana",
             "note_archive_error": "[{provider}] Arhiviranje bilješke nije uspjelo",
             "note_version_restored": "[{provider}] Verzija bilješke vraćena",
             "note_version_restore_error": "[{provider}] Vraćanje verzije bilješke nije uspjelo",
@@ -3348,7 +3348,7 @@
                 "networkError": "Mrežna greška. Provjerite internetsku vezu i URL davatelja usluge.",
                 "noProvider": "Provjerite jeste li konfigurirali AI davatelja usluge u postavkama.",
                 "rateLimited": "Ograničenje broja zahtjeva od davatelja usluge. Pričekajte trenutak i pokušajte ponovno.",
-                "toolsNotSupported": "Ovaj model ne podržava korištenje alata. Onemogućite \"Alate\" za ovaj model u AI postavkama → Modeli.",
+                "toolsNotSupported": "Ovaj model ne podržava korištenje alata. Onemogućite „Alate“ za ovaj model u AI postavkama → Modeli.",
                 "noProjectContext": "Za memoriju agenta nije dostupan kontekst projekta.",
                 "missingNativeToolState": "Model je zatražio alate bez stanja potrebnog za nastavak. Pokušajte ponovno.",
                 "nativeTurnScopeMismatch": "Odgovor pripada drugom modelu, krajnjoj točki ili potezu i odbačen je.",
@@ -3444,7 +3444,7 @@
             "errorServerError": "Poslužitelj AI pružatelja ima probleme. Pokušajte ponovno za trenutak.",
             "errorServiceUnavailable": "AI pružatelj je privremeno nedostupan (preopterećen). Besplatne usluge mogu imati ograničenja. Pokušajte ponovno kasnije.",
             "errorTimeout": "Isteklo je vrijeme čekanja. Pružatelj je predugo odgovarao.",
-            "errorToolUse": "Ovaj model ne podržava korištenje alata. Onemogućite \"Alate\" za ovaj model u AI postavkama → Modeli ili prijeđite na model koji podržava pozivanje funkcija.",
+            "errorToolUse": "Ovaj model ne podržava korištenje alata. Onemogućite „Alate“ za ovaj model u AI postavkama → Modeli ili prijeđite na model koji podržava pozivanje funkcija.",
             "agentMode": {
                 "title": "Agentski način",
                 "description": "Kontrolira ponašanje odobravanja alata, ograničenja koraka i razinu autonomije.",
@@ -3507,7 +3507,7 @@
                 "thinking": "Razmišljanje",
                 "title": "AI tržište pružatelja",
                 "tools": "Alati",
-                "vision": "Vizija",
+                "vision": "Vid",
                 "bedrockDescription": "Modeli smješteni na AWS-u s pristupom putem regionalnog API ključa. Ručno dodajte svoj model ID.",
                 "bedrockHighlight": "Regionalna krajnja točka AWS-a",
                 "availableCount": "Dostupno: {count}"
@@ -3891,7 +3891,7 @@
             "description_label": "Opis (neobavezno)",
             "vaultName": "Naziv trezora",
             "dirEmpty": "Direktorij je prazan",
-            "directoryCreated": "Mapa \"{name}\" kreirana",
+            "directoryCreated": "Mapa „{name}“ kreirana",
             "dropFiles": "Povucite datoteke za dodavanje u trezor",
             "empty": "Trezor je prazan. Dodajte datoteke za početak.",
             "emptyVaultHint": "Povucite datoteke ovdje ili kliknite Dodaj datoteke za početak",
@@ -4995,7 +4995,7 @@
             "relocateError": "Poslužitelj nije moguće prenijeti: {error}",
             "relocateWrongPassword": "Pogrešna lozinka za {user}.",
             "relocateSecretsNotCopied": "„{name}“ je stigao do {user}, ali spremljena lozinka ili token nisu, pa će ih ondje ponovno zatražiti.",
-            "relocateMovedCleanupFailed": "\"{name}\" je premješten korisniku {user}, ali se njegova Proton Drive sesija nije mogla ukloniti s izvornog računa."
+            "relocateMovedCleanupFailed": "„{name}“ je premješten korisniku {user}, ali se njegova Proton Drive sesija nije mogla ukloniti s izvornog računa."
         },
         "cyberTools": {
             "title": "Sigurnosni alati",
@@ -5105,12 +5105,12 @@
             "pwdBitsCount": "Bitovi: {count}"
         },
         "dialog": {
-            "deleteFile": "Obrisati \"{name}\"?",
+            "deleteFile": "Obrisati „{name}“?",
             "deleteSelectedItems": "Obrisati {count} odabranih stavki?",
             "newFolder": "Nova mapa",
             "selectFilesToUpload": "Odaberite datoteke za prijenos",
-            "deleteOneFile": "Izbrisati datoteku \"{name}\"?",
-            "deleteOneFolder": "Izbrisati mapu \"{name}\"?",
+            "deleteOneFile": "Izbrisati datoteku „{name}“?",
+            "deleteOneFolder": "Izbrisati mapu „{name}“?",
             "deleteFiles": "Izbrisati datoteke (broj: {count})?",
             "deleteFolders": "Izbrisati mape (broj: {count})?",
             "deleteFilesAndFolders": "Izbrisati datoteke i mape (datoteke: {files}, mape: {folders})?"
@@ -5640,7 +5640,7 @@
             "modeAuthorize": "Autoriziraj",
             "modePat": "Pristupni token",
             "modeApp": "App (.pem)",
-            "oauthHint": "Za autentifikaciju putem Device Flow upotrijebite „Autoriziraj putem GitHuba” na zaslonu za povezivanje. Token se sigurno pohranjuje u trezor.",
+            "oauthHint": "Za autentifikaciju putem Device Flow upotrijebite „Autoriziraj putem GitHuba“ na zaslonu za povezivanje. Token se sigurno pohranjuje u trezor.",
             "notAuthorized": "Još nije autorizirano. Prvo se povežite za autorizaciju.",
             "accessToken": "Osobni pristupni token",
             "patHint": "Fino podešen PAT s pristupom repozitoriju",
@@ -5791,7 +5791,7 @@
             "noServers": "Nema spremljenih poslužitelja",
             "noServersHint": "Započnite s brzim povezivanjem ili pregledajte katalog usluga.",
             "noResults": "Nisu pronađeni poslužitelji",
-            "noResultsHint": "Nijedan poslužitelj ne odgovara \"{query}\"",
+            "noResultsHint": "Nijedan poslužitelj ne odgovara „{query}“",
             "backToServers": "Natrag na poslužitelje",
             "addFavorite": "Dodaj u favorite",
             "removeFavorite": "Ukloni iz favorita",
@@ -5809,7 +5809,7 @@
                 "all": "Sve",
                 "devices": "Uređaji"
             },
-            "confirmDeleteServer": "Izbrisati poslužitelj \"{name}\"? Time se uklanjaju spremljene vjerodajnice i ne može se poništiti.",
+            "confirmDeleteServer": "Izbrisati poslužitelj „{name}“? Time se uklanjaju spremljene vjerodajnice i ne može se poništiti.",
             "renameWithHotkey": "Preimenuj (F2)",
             "doubleClickToRename": "Dvostruki klik za preimenovanje",
             "setAsCrossProfileSource": "Postavi kao Cross-Profile izvor",
@@ -6581,13 +6581,13 @@
             "errAckRequired": "Potvrdite da znate da se lozinke računa ne mogu oporaviti.",
             "errCurrentRequired": "Trenutna lozinka računa je obavezna.",
             "errNewRequired": "Nova lozinka računa je obavezna.",
-            "confirmRemovePassword": "Ukloniti lozinku računa za \"{name}\"?",
-            "confirmDelete": "Izbrisati račun \"{name}\"?\n\nŠifrirani podaci za uklanjanje: profili ({profiles}), opsezi postavki ({settings}).",
+            "confirmRemovePassword": "Ukloniti lozinku računa za „{name}“?",
+            "confirmDelete": "Izbrisati račun „{name}“?\n\nŠifrirani podaci za uklanjanje: profili ({profiles}), opsezi postavki ({settings}).",
             "passwordChoiceNote": "Postavljanje lozinke za račun nije obavezno. Sprječava druge osobe koje koriste ovaj uređaj da otvore vaš račun; vaši spremljeni podaci u svakom slučaju ostaju šifrirani. Preskočite ovo ako ste jedini korisnik ili ako vjerujete svima koji koriste ovaj uređaj.",
             "copy": "Dupliciraj korisnika (samo poslužitelji, bez lozinki)",
             "copyLockedHint": "Prvo se prebacite na ovaj račun da biste duplicirali njegove poslužitelje",
             "crossUserDedupTitle": "Već spremljeno s drugog računa",
-            "crossUserDedupMessage": "\"{name}\" koristi poslužiteljski račun koji je na ovom uređaju spremio i: {accounts}",
+            "crossUserDedupMessage": "„{name}“ koristi poslužiteljski račun koji je na ovom uređaju spremio i: {accounts}",
             "destructiveReset": {
                 "closeDialog": "Zatvori dijalog za ponovno postavljanje lozinke",
                 "confirmPassword": "Potvrdite novu lozinku",
@@ -6611,7 +6611,7 @@
                 "accountPassword": "Lozinka računa",
                 "lock": "Zaključaj",
                 "newUser": "Novi korisnik",
-                "noUsers": "Još nema korisnika. Upotrijebite „Novi korisnik” u nastavku da biste dodali prvog.",
+                "noUsers": "Još nema korisnika. Upotrijebite „Novi korisnik“ u nastavku da biste dodali prvog.",
                 "protectionNote": "Vaš je račun zaštićen šifriranjem Argon2id + AES-KW + AES-256-GCM",
                 "users": "Korisnici",
                 "setup": "Postavljanje"
@@ -6778,8 +6778,8 @@
             "defaultSaltValueLabel": "Javna zadana sol (AeroCrypt v3), SHA-256 od",
             "defaultSaltTierMeaning": "Zadana sol znači da trezor otvara samo lozinka: ništa se drugo ne mora nositi i ništa ga drugo ne štiti.",
             "pastedObscured": "Zalijepljeno iz rclone.conf (prikriveno)",
-            "pastedObscuredHint": "Odaberite \"Zalijepljeno iz rclone.conf\" samo ako ste ovu vrijednost kopirali iz datoteke rclone.conf, u kojoj je rclone čuva prikrivenu.",
-            "formNotRecorded": "Nije zabilježeno: ova je vrijednost spremljena prije nego što je AeroFTP to pitao. Odaberite kako je unesena; vrijednost koju je AeroFTP uvezao iz rclone.conf spremljena je kao „Utipkano”.",
+            "pastedObscuredHint": "Odaberite „Zalijepljeno iz rclone.conf“ samo ako ste ovu vrijednost kopirali iz datoteke rclone.conf, u kojoj je rclone čuva prikrivenu.",
+            "formNotRecorded": "Nije zabilježeno: ova je vrijednost spremljena prije nego što je AeroFTP to pitao. Odaberite kako je unesena; vrijednost koju je AeroFTP uvezao iz rclone.conf spremljena je kao „Utipkano“.",
             "secretFormTyped": "Utipkano",
             "secretFormChangeConfirm": "Ovo mijenja način čitanja spremljene vrijednosti, a time i ključ kojim se datoteke otvaraju: otvara ih samo ispravan odabir. Promijeniti ovaj odabir?"
         },
@@ -6920,7 +6920,7 @@
                 "noRecipients": "Još nema primatelja",
                 "shareFolder": "Podijeli mapu",
                 "removeTitle": "Zaustavi dijeljenje",
-                "removeMessage": "Zaustaviti dijeljenje mape \"{name}\" i ukloniti je s ovog popisa? Vaše datoteke ostaju na vašem uređaju; osobe s kojima ste dijelili zadržavaju ono što su već primile, ali više neće dobivati ažuriranja."
+                "removeMessage": "Zaustaviti dijeljenje mape „{name}“ i ukloniti je s ovog popisa? Vaše datoteke ostaju na vašem uređaju; osobe s kojima ste dijelili zadržavaju ono što su već primile, ali više neće dobivati ažuriranja."
             },
             "send": {
                 "menu": "Pošalji putem AeroSharea",
@@ -7079,7 +7079,7 @@
                 "mega": {
                     "headerDescription": "MEGA pohrana u oblaku sa šifriranjem na strani klijenta",
                     "apiDescription": "Izvorni MEGA API s e-poštom + lozinkom (+ neobavezni TOTP). Sve značajke: šifriranje na strani klijenta, kvota pohrane, poveznice za dijeljenje, minijature.",
-                    "webdavDescription": "Lokalni WebDAV most koji poslužuje službeni MEGAcmd CLI, anoniman na 127.0.0.1. AeroFTP pri povezivanju pokreće \"mega-webdav /\" umjesto vas, pa nema ručnog koraka.",
+                    "webdavDescription": "Lokalni WebDAV most koji poslužuje službeni MEGAcmd CLI, anoniman na 127.0.0.1. AeroFTP pri povezivanju pokreće „mega-webdav /“ umjesto vas, pa nema ručnog koraka.",
                     "s4Description": "MEGA S4 objektna pohrana, kompatibilna s S3 (regije EU/CA). Pristupni ključ + tajni ključ + spremnik. Zahtijeva Pro paket."
                 }
             }

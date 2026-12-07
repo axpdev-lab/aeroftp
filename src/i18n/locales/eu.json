@@ -292,7 +292,7 @@
             "unstableTitle": "Hornitzaile esperimentala",
             "unstableBody": "{provider} oraindik ez da egonkorra eta zerbitzua eskuragarri ez egotea gerta daiteke. Konexioak huts egin dezake zure errurik gabe.",
             "persistModeCredentials": "Gogoratu kontu honetako protokolo bakoitzaren kredentzialak",
-            "persistModeCredentialsHint": "Profil bat kontu bakoitzeko: protokolo bakoitzaren kredentzialak (API, WebDAV, S3, ...) gordeta mantentzen ditu, modua aldatzeak berriz galde ez dezan, berrabiarazi ondoren ere. Vault-ean zifratuta gordetzen da. Lehenetsita desaktibatuta.",
+            "persistModeCredentialsHint": "Profil bat kontu bakoitzeko: protokolo bakoitzaren kredentzialak (API, WebDAV, S3, ...) gordeta mantentzen ditu, modua aldatzeak berriz galde ez dezan, berrabiarazi ondoren ere. Kutxa gotorrean zifratuta gordetzen da. Lehenetsita desaktibatuta.",
             "opendriveDefaultPrivacy": "Elementu berrien lehenetsitako pribatutasuna",
             "opendriveDefaultPrivacyHelp": "Sortzen edo igotzen dituzun karpeta eta fitxategiei aplikatzen zaie. WebDAV konexioek OpenDrive-ren lehenetsitako ezarpenak erabiltzen dituzte.",
             "storedTotpAdvanced": "Aurreratua: gorde 2FA sekretua",
@@ -788,8 +788,8 @@
             "queuedForAnotherServer": "Ez da hasi: transferentzia hau beste zerbitzari edo kontu baterako ilaran zegoen. Itzuli bere fitxara eta saiatu berriro.",
             "queuedOverlayChanged": "Ez da hasi: transferentzia hau ilaran jarri zen geruza zifratua blokeatuta dago edo ez du karpeta hau estaltzen jada. Desblokeatu zerbitzari horretan, eta saiatu berriro.",
             "pasteFromAnotherServer": "Ez da itsatsi: fitxategi hauek orain aktibo ez dagoen zerbitzari, kontu edo geruza zifratu batean ebaki edo kopiatu ziren. Itzuli bere fitxara eta itsatsi berriro.",
-            "resumeConnectConfirm_one": "\"{name}\"-ra konektatu eta {count} transferentzia berrekin?",
-            "resumeConnectConfirm_many": "\"{name}\"-ra konektatu eta {count} transferentzia berrekin?"
+            "resumeConnectConfirm_one": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
+            "resumeConnectConfirm_many": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?"
         },
         "settings": {
             "title": "Ezarpenak",
@@ -1250,7 +1250,7 @@
             "downloadSegmentsDesc": "Deskarga bakoitza bytetarte paraleloetan zatitzen du. Balio esplizitu batek FTP/FTPS tresna-barrako abiadura-aurrezarpena gainditzen du; Automatikoak aurrezarpenari erabakitzen uzten dio (Seguruak korronte bakarra mantentzen du). Tarte-eskaerak onartzen dituzten hornitzaileetan (SFTP, FTP/FTPS, S3, HTTP) da eraginkorra, nahikoa handiak diren fitxategietarako.",
             "autoStartTransfers": "Hasiera automatikoa transferentziei",
             "autoStartTransfersHelp": "Aktibatuta dagoenean, arrastatu eta jaregin bidezko eta klik bidezko transferentziak berehala hasten dira. Desaktibatuta dagoenean, Transferentzia-ilaran geratzen dira prestatuta, karpeta-zuhaitzak inausi eta berrordenatu ahal izateko Hasi sakatu aurretik.",
-            "importKeystorePrompt": "Sartu gangaren babeskopia hau zifratzeko erabilitako pasahitza.",
+            "importKeystorePrompt": "Sartu gako-biltegiaren babeskopia hau zifratzeko erabilitako pasahitza.",
             "importServersPrompt": "Sartu zerbitzari-profilen babeskopia hau zifratzeko erabilitako pasahitza.",
             "exportFormatComparisonHint": ".aeroftp fitxategiak profil batek beste gailu batera konektatzeko behar duen guztia daramatza. Kutxa gotorraren babes-kopia osoa egiteko, AI hornitzaileen gakoekin eta ezarpen globalekin batera, erabili .aeroftp-keystore esportazioa horren ordez.",
             "keystoreRestartRequired": "Berrabiarazi AeroFTP berreskuratutako datu-baseak eta pluginak aplikatzeko.",
@@ -2551,11 +2551,11 @@
             "vaultMode": "Zifratutako kutxa pasahitz nagusiarekin",
             "migrate": "Migratu orain",
             "skip": "Saltatu",
-            "skipWarning": "Saltatzeak zure kredentzialak testu laueko fitxategietan utziko ditu",
+            "skipWarning": "Saltatzeak zure kredentzialak testu lauko fitxategietan utziko ditu",
             "inProgress": "Kredentzialak modu seguruan migratzen...",
             "success": "Migrazioa osatuta",
             "credentialsMigrated": "kredentzialak modu seguruan migratuta",
-            "oldFileDeleted": "Testu laueko fitxategi zaharra modu seguruan ezabatuta",
+            "oldFileDeleted": "Testu lauko fitxategi zaharra modu seguruan ezabatuta",
             "error": "Migrazioak huts egin du",
             "close": "Itxi",
             "continue": "Jarraitu"
@@ -5875,7 +5875,7 @@
                     "favorite": "Gogokoa",
                     "saved": "Aurreztua",
                     "savedPct": "Aurreztua %",
-                    "savedTitle": "Konpresioa: {plaintext}-(e)tik {compressed}-(e)ra ({ratio}% aurreztua)"
+                    "savedTitle": "Konpresioa: {plaintext}-(e)tik {compressed}-(e)ra (%{ratio} aurreztua)"
                 },
                 "footerSummaryNoQuota": "{count} profil · {unique} hodeiko unitate bakar",
                 "footerDedupExplained": "Disko fisiko bera partekatzen duten profilak (Koofr WebDAV + REST, OpenDrive WebDAV + REST, access key bera duten Wasabi bucket-ak) unitate bakarrean batzen dira, kuotak behin bakarrik zenbatu daitezen.",
@@ -6768,7 +6768,7 @@
             "passwordStored": "Gordeta (utzi hutsik mantentzeko)",
             "immutableWarn": "Zifratze mota eta pasahitza behin ezartzen dira eta ezin dira gero aldatu: dagoeneko zifratutako fitxategiak irakurtezin bihurtuko lirateke.",
             "lockedNote": "Zifratze mota eta kredentzialak blokeatuta daude: geruza honek dagoeneko zifratutako datuak ditu.",
-            "addToExistingWarn": "Lehendik dagoen profil batean gainjartzea gaitzean: urruneko honetan dauden testu laueko fitxategiak zifratu gabe geratzen dira eta deszifratu ezin den nahaste gisa agertuko dira. Erabili urruneko huts bat.",
+            "addToExistingWarn": "Lehendik dagoen profil batean gainjartzea gaitzean: urruneko honetan dauden testu lauko fitxategiak zifratu gabe geratzen dira eta deszifratu ezin den nahaste gisa agertuko dira. Erabili urruneko huts bat.",
             "scopeHint": "Gainjarrien bideak zehazten du zifratutako esparrua. Urruneko Bideak nabigazioa non hasten den soilik aukeratzen du; Bide Lokalak ez du inoiz zifratzea aldatzen.",
             "overlaysPathLockedNote": "Gainjarrien bidea blokeatuta dago: enkriptatzearen aingura da eta ezin da aldatu gainjarpena lotu ondoren.",
             "remotePathMustReachOverlay": "Urruneko bideak gainjarrien bidea ({path}) edo haren goragoko karpetaren bat izan behar du; bestela, enkriptatutako karpeta saio honetatik kanpo geratzen da.",
@@ -7050,7 +7050,7 @@
                 "rotateCancel": "Utzi",
                 "rotateDone": "AeroFTP-ID berria:",
                 "discovery_lan": "LAN soilik (mDNS)",
-                "discovery_lan_desc": "Aurkikuntza zure sare lokalean geratzen da mDNS bidez; ez da ezer argitaratzen ez n0-n ez DHT publikoan. Erabat lineaz kanpo funtzionatzen du: sare bereko bi gailuk elkar aurkitzen dute interneterik eta errelerik gabe."
+                "discovery_lan_desc": "Aurkikuntza zure sare lokalean geratzen da mDNS bidez; ez da ezer argitaratzen ez n0-n ez DHT publikoan. Erabat lineaz kanpo funtzionatzen du: sare bereko bi gailuk elkar aurkitzen dute internetik eta errelerik gabe."
             }
         },
         "extractWindow": {
