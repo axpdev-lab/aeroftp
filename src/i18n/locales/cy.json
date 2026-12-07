@@ -398,7 +398,24 @@
                 "refused": "Ni newidiwyd y modd",
                 "copyKeptTitle": "Cadwyd y ffolder cychwynnol",
                 "copyKept": "Nid oes gan y ffolder cychwynnol {path} gyfwerth yn y modd {mode}, a chafodd ei gadw fel y mae."
-            }
+            },
+            "fieldPatternInvalid": "Nid yw'r gwerth hwn yn edrych yn iawn ar gyfer y maes hwn",
+            "puterUsernameIsEmail": "Cyfeiriad e-bost yw hwn: mae Puter angen eich enw defnyddiwr Puter (Settings > Account > Username)",
+            "resetEndpointToDefault": "Ailosod i'r rhagosodiad",
+            "fieldExpectsEmail": "Mae'r maes hwn yn disgwyl cyfeiriad e-bost eich cyfrif",
+            "fieldNotEmail": "Defnyddiwch eich enw defnyddiwr yma, nid cyfeiriad e-bost",
+            "fieldAwsAccessKeyId": "Mae AWS access key ID yn dechrau gyda AKIA neu ASIA ac mae ganddo 20 nod",
+            "fieldR2AccountId": "Mae ID cyfrif Cloudflare yn 32 nod hecsadegol"
+        },
+        "connectUrl": {
+            "title": "Cysylltu ag URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Mae cynlluniau mewngofnodi yn agor y proffil a gadwyd cyfatebol",
+            "password": "Cyfrinair (dewisol, wedi'i gadw yn y gist)",
+            "inlinePasswordWarning": "Mae'r URL hon yn cynnwys cyfrinair ar ffurf testun plaen. Defnyddia'r maes Cyfrinair neu broffil a gadwyd fel nad yw'r secret yn yr URL.",
+            "saveToServers": "Cadw i Fy Ngweinydd",
+            "profileName": "Enw proffil",
+            "saveSignInHint": "Mae cynlluniau mewngofnodi yn agor proffil a gadwyd presennol"
         },
         "browser": {
             "remote": "Pell",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "Adferwyd {count} trosglwyddiad(au). Ailgychwyn yn cysylltu â'r gweinydd wedi'i gadw os oes angen, yna'n eu hail-redeg. Gwaredu yn eu gollwng.",
             "resumeRestoredAll": "Ailddechrau popeth",
             "discardRestored": "Taflu",
-            "resumeConnectConfirm": "Cysylltu â \"{name}\" ac ailgychwyn {count} trosglwyddiad(au)?",
             "connectAndResume": "Cysylltu ac Ailgychwyn",
             "resumeNeedsConnection": "Cysylltwch â gweinydd yn gyntaf, yna ailgychwynnwch y trosglwyddiad hwn.",
             "resumeNoProfile": "Nid oes proffil gweinydd wedi'i gadw gan y trosglwyddiad hwn. Cysylltwch â llaw, yna ailgychwynnwch.",
@@ -771,7 +787,9 @@
             "failedCount": "Wedi methu: {count}",
             "queuedForAnotherServer": "Heb ddechrau: roedd y trosglwyddiad hwn wedi'i roi mewn ciw ar gyfer gweinydd neu gyfrif arall. Ewch yn ôl i'w dab, yna ceisiwch eto.",
             "queuedOverlayChanged": "Heb ddechrau: mae'r troshaen wedi'i amgryptio y cafodd y trosglwyddiad hwn ei ciwio oddi tano wedi'i gloi neu nid yw'n cwmpasu'r ffolder hon mwyach. Datgloi ef ar y gweinydd hwnnw, yna ceisiwch eto.",
-            "pasteFromAnotherServer": "Heb ludo: cafodd y ffeiliau hyn eu torri neu eu copïo ar weinydd, cyfrif neu droshaen amgryptiedig nad yw'n weithredol nawr. Ewch yn ôl i'w dab, yna gludwch eto."
+            "pasteFromAnotherServer": "Heb ludo: cafodd y ffeiliau hyn eu torri neu eu copïo ar weinydd, cyfrif neu droshaen amgryptiedig nad yw'n weithredol nawr. Ewch yn ôl i'w dab, yna gludwch eto.",
+            "resumeConnectConfirm_one": "Cysylltu â \"{name}\" ac ailgychwyn {count} trosglwyddiad?",
+            "resumeConnectConfirm_many": "Cysylltu â \"{name}\" ac ailgychwyn {count} trosglwyddiadau?"
         },
         "settings": {
             "title": "Gosodiadau",
@@ -1439,7 +1457,14 @@
             "templateLogImported": "Templed ffurfweddu wedi'i fewnforio: {imported} wedi'u mewnforio, {skipped} wedi'u hepgor, {invalid} yn annilys",
             "templateLogBlocks": "Blociau: {blocks}",
             "templateDuplicateInTemplate": "dyblyg yn y templed",
-            "templateSelectProfile": "Mewnforio {name}"
+            "templateSelectProfile": "Mewnforio {name}",
+            "exportAccountUnbound": "Nid yw y rhestr proffiliau'n gysylltiedig â chyfrif; does dim byd wedi'i allforio.",
+            "exportAccountChanged": "Newidiwyd y cyfrif yn weithredol; does dim byd wedi'i allforio.",
+            "exportAccountChangedDuringSave": "Newidiwyd y cyfrif yn weithredol tra dangosai'r deialog cadw; does dim byd wedi'i allforio.",
+            "autostartStoreDesc": "Yn fersiwn Microsoft Store, mae'r pecyn yn rheoli cychwyn wrth fewngofnodi (StartupTask).",
+            "autostartStoreDisabledByUser": "Mae cychwyn wedi'i ddiffodd ar gyfer AeroFTP yn Windows. Galluogwch ef yn Rheolwr Tasgau > Apiau cychwyn, yna ailagorwch y Gosodiadau.",
+            "autostartStoreDisabledByPolicy": "Mae cychwyn wedi'i rwystro gan bolisi dyfais (polisi grŵp). Cysylltwch â'ch gweinyddwr.",
+            "fileAssociationIntegrationStore": "Mae mathau o ffeiliau wedi'u cofrestru gan becyn Microsoft Store; newidiwch y rhagosodiadau yn Gosodiadau > Apiau > Apiau rhagosodedig."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2137,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (tyfodd {percent}%)",
             "extract_details": "{input} → {output} (wedi ehangu)",
             "download_details": "({size} mewn {seconds}e)",
-            "transfer_details": "({size} mewn {time})"
+            "transfer_details": "({size} mewn {time})",
+            "download_error_reason": "Methodd lawrlwytho {filename}: {reason}",
+            "upload_error_reason": "Methodd uwchlwytho {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Dewis protocol...",
@@ -2292,6 +2319,7 @@
             "infinicloudDiscovering": "Darganfod gweinydd nod InfiniCloud...",
             "rebexDemoDisclaimer": "Gweinydd demo darllen yn unig gan Rebex. Mae Rebex yn datblygu llyfrgelloedd a gweinyddion .NET ar gyfer trosglwyddo ffeiliau yn ddiogel (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Cysylltu ag unrhyw wasanaeth storio cydnaws ag S3",
+            "discoverSwiftGeneric": "Storfa gwrthrychau OpenStack Swift hunan-letyol (Keystone v2 neu TempAuth)",
             "discoverCustomWebdav": "Cysylltu ag unrhyw weinydd cydnaws a WebDAV",
             "discoverAmazonS3": "Storfa gwrthrychau cwmwl Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Storfa gwrthrychau cydnaws ag S3 Google Cloud (5 GB am ddim)",
@@ -2433,7 +2461,7 @@
             "trustPasvAddressHelp": "I ffwrdd: mae cysylltiadau data yn mynd i'r gwesteiwr y gwnaethoch gysylltu ag ef, fel y mae curl yn ei wneud. Trowch ymlaen ar gyfer gweinydd sy'n anfon data o gyfeiriad arall yn unig.",
             "discoverFastly": "Fastly Object Storage: storfa sy'n gydnaws ag S3 mewn 12 rhanbarth (5 GB am ddim, mae angen cerdyn)",
             "discoverNeon": "Neon Object Storage: storio'n gytûn â S3 ar gyfer pob cangen prosiect (5 GB am ddim fesul prosiect)",
-            "discoverPuter": "Storio cymywl Puter ar gyfer WebDAV (25 MB am ddim, dim cerdyn)",
+            "discoverPuter": "Storfa gwmwl Puter drwy WebDAV (200 MB am ddim, dim cerdyn)",
             "discoverLifetimeCloud": "Storio LifetimeCloud drwy WebDAV (1 GB am ddim, dim cerdyn)",
             "discoverCoritan": "Coritan Object Storage: storfa sy'n gydnaws ag S3 mewn 6 rhanbarth (10 GB am ddim, dim angen cerdyn)",
             "discoverMurena": "Murena Workspace (1 GB am ddim, seiliedig ar Nextcloud, EU)"
@@ -4209,7 +4237,8 @@
             "invalid2FACode": "Cod 2FA annilys. Rhowch gynnig arall arni.",
             "lockFailed": "Methodd y cloi. Efallai bod eich cyfrif neu’ch cromgell eisoes wedi’u cloi. Gwiriwch eu statws cyn rhoi cynnig arall arni.",
             "lockNotConfigured": "Nid oes cyfrif wedi’i ddatgloi na chromgell â phrif gyfrinair ar gael i’w chloi.",
-            "lockContextChanged": "Newidiodd y cyfrif neu’r gosodiadau cloi yn ystod y cais. Gwiriwch y cyflwr presennol cyn rhoi cynnig arall arni."
+            "lockContextChanged": "Newidiodd y cyfrif neu’r gosodiadau cloi yn ystod y cais. Gwiriwch y cyflwr presennol cyn rhoi cynnig arall arni.",
+            "throttled": "Gormod o gyfrineiriau anghywir. Rhowch gynnig arni eto ymhen {seconds} eiliad."
         },
         "folderOverwrite": {
             "title": "Mae'r Ffolder Eisoes yn Bodoli",
@@ -4543,7 +4572,9 @@
                 "knownHostsExists": "Yn bodoli (~/.ssh/known_hosts)",
                 "snapPackage": "Pecyn Snap",
                 "tauriRuntime": "Amser Rhedeg Tauri",
-                "browser": "Porwr"
+                "browser": "Porwr",
+                "installFormat": "Gosodiad",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Pob Lefel",
@@ -4609,6 +4640,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Cysylltu ag URL...",
             "file": "Ffeil",
             "edit": "Golygu",
             "view": "Golwg",
@@ -4963,7 +4995,8 @@
             "relocateAlreadyPresent": "Mae \"{name}\" eisoes wedi'i gadw yn {user}",
             "relocateError": "Methu trosglwyddo'r gweinydd: {error}",
             "relocateWrongPassword": "Cyfrinair anghywir ar gyfer {user}.",
-            "relocateSecretsNotCopied": "Cyrhaeddodd \"{name}\" {user}, ond ni chyrhaeddodd y cyfrinair neu'r token a gadwyd, felly bydd yn gofyn amdanynt eto yno."
+            "relocateSecretsNotCopied": "Cyrhaeddodd \"{name}\" {user}, ond ni chyrhaeddodd y cyfrinair neu'r token a gadwyd, felly bydd yn gofyn amdanynt eto yno.",
+            "relocateMovedCleanupFailed": "Symudwyd \"{name}\" i {user}, ond nid oedd modd dileu ei sesiwn Proton Drive o'r cyfrif ffynhonnell."
         },
         "cyberTools": {
             "title": "Offer diogelwch",
@@ -5943,7 +5976,9 @@
                 "months": "{count} mis"
             },
             "demoTabLabel": "Demo: {protocol}",
-            "newTabLabel": "Newydd: {name}"
+            "newTabLabel": "Newydd: {name}",
+            "protonSessionEndsAtUnlock": "Mae sesiwn Proton y proffil hwn yn dod i ben y tro nesaf y caiff y cyfrif hwn ei ddatgloi, oni bai bod cyfrif arall ar y cyfrifiadur hwn yn ei defnyddio.",
+            "profileSecretsNotRemoved": "Cafodd y proffil ei dynnu, ond nid oedd modd dileu rhai o'i fanylion mewngofnodi wedi'u cadw o'r gladdgell."
         },
         "gitlab": {
             "projectPath": "Llwybr y prosiect",

@@ -398,7 +398,24 @@
                 "refused": "Mod değiştirilmedi",
                 "copyKeptTitle": "Başlangıç klasörü korundu",
                 "copyKept": "{path} başlangıç klasörünün {mode} modunda bir karşılığı yok ve olduğu gibi korundu."
-            }
+            },
+            "fieldPatternInvalid": "Bu değer bu alan için doğru görünmüyor",
+            "puterUsernameIsEmail": "Bu bir e-posta adresi: Puter, Puter kullanıcı adınızı ister (Settings > Account > Username)",
+            "resetEndpointToDefault": "Varsayılana sıfırla",
+            "fieldExpectsEmail": "Bu alan hesabınızın e-posta adresini bekler",
+            "fieldNotEmail": "Buraya e-posta değil, kullanıcı adınızı yazın",
+            "fieldAwsAccessKeyId": "Bir AWS access key ID AKIA veya ASIA ile başlar ve 20 karakterdir",
+            "fieldR2AccountId": "Cloudflare hesap kimliği 32 onaltılık karakterdir"
+        },
+        "connectUrl": {
+            "title": "URL'ye bağlan",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Oturum açma şemaları eşleşen kayıtlı profili açar",
+            "password": "Şifre (isteğe bağlı, kasaya kaydedilir)",
+            "inlinePasswordWarning": "Bu URL şifreyi düz metin olarak içeriyor. Şifrenin URL'ye girmemesi için Şifre alanını veya kayıtlı bir profili kullan.",
+            "saveToServers": "Sunucularıma kaydet",
+            "profileName": "Profil adı",
+            "saveSignInHint": "Oturum açma şemaları mevcut kayıtlı profili açar"
         },
         "browser": {
             "remote": "Uzak",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "{count} aktarım geri yüklendi. Sürdür, gerekirse kayıtlı sunucuya bağlanır, ardından bunları yeniden çalıştırır. At, bunları kaldırır.",
             "resumeRestoredAll": "Tümünü devam ettir",
             "discardRestored": "İptal et",
-            "resumeConnectConfirm": "\"{name}\" sunucusuna bağlanıp {count} aktarımı sürdürelim mi?",
             "connectAndResume": "Bağlan ve Sürdür",
             "resumeNeedsConnection": "Önce bir sunucuya bağlanın, ardından bu aktarımı sürdürün.",
             "resumeNoProfile": "Bu aktarımın kayıtlı sunucu profili yok. Elle bağlanın, ardından sürdürün.",
@@ -771,7 +787,9 @@
             "failedCount": "Başarısız: {count}",
             "queuedForAnotherServer": "Başlatılmadı: bu aktarım başka bir sunucu veya hesap için kuyruğa alınmıştı. Sekmesine geri dönün, ardından yeniden deneyin.",
             "queuedOverlayChanged": "Başlatılmadı: bu aktarımın kuyruğa alındığı şifreli overlay kilitli veya artık bu klasörü kapsamıyor. Onu o sunucuda kilidini açın, ardından tekrar deneyin.",
-            "pasteFromAnotherServer": "Yapıştırılmadı: bu dosyalar şu anda etkin olmayan bir sunucuda, hesapta veya şifreli katmanda kesildi ya da kopyalandı. Sekmesine geri dönün, ardından yeniden yapıştırın."
+            "pasteFromAnotherServer": "Yapıştırılmadı: bu dosyalar şu anda etkin olmayan bir sunucuda, hesapta veya şifreli katmanda kesildi ya da kopyalandı. Sekmesine geri dönün, ardından yeniden yapıştırın.",
+            "resumeConnectConfirm_one": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
+            "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?"
         },
         "settings": {
             "title": "Ayarlar",
@@ -1439,7 +1457,14 @@
             "templateLogImported": "Yapılandırma şablonu içe aktarıldı: {imported} içe aktarıldı, {skipped} atlandı, {invalid} geçersiz",
             "templateLogBlocks": "Bloklar: {blocks}",
             "templateDuplicateInTemplate": "şablonda yinelenen",
-            "templateSelectProfile": "{name} öğesini içe aktar"
+            "templateSelectProfile": "{name} öğesini içe aktar",
+            "exportAccountUnbound": "Profil listesi bir hesaba bağlı değil; hiçbir şey dışa aktarılmadı.",
+            "exportAccountChanged": "Etkin hesap değişti; hiçbir şey dışa aktarılmadı.",
+            "exportAccountChangedDuringSave": "Kaydetme iletişim kutusu açıkken etkin hesap değişti; hiçbir şey dışa aktarılmadı.",
+            "autostartStoreDesc": "Microsoft Store sürümünde başlatma, paket (StartupTask) tarafından yönetilir.",
+            "autostartStoreDisabledByUser": "Windows'ta AeroFTP için başlatma kapalı. Görev Yöneticisi > Başlangıç uygulamaları bölümünden açın, sonra Ayarlar'ı yeniden açın.",
+            "autostartStoreDisabledByPolicy": "Başlatma bir cihaz ilkesiyle (grup ilkesi) engellendi. Yöneticinizle iletişime geçin.",
+            "fileAssociationIntegrationStore": "Dosya türleri Microsoft Store paketi tarafından kaydedilir; varsayılanları Ayarlar > Uygulamalar > Varsayılan uygulamalar bölümünden değiştirin."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2137,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (%{percent} büyüdü)",
             "extract_details": "{input} → {output} (açıldı)",
             "download_details": "({size}, {seconds} sn'de)",
-            "transfer_details": "({time} içinde {size})"
+            "transfer_details": "({time} içinde {size})",
+            "download_error_reason": "{filename} indirilemedi: {reason}",
+            "upload_error_reason": "{filename} yüklenemedi: {reason}"
         },
         "protocol": {
             "selectProtocol": "Protokol seç...",
@@ -2292,6 +2319,7 @@
             "infinicloudDiscovering": "InfiniCloud düğüm sunucusu keşfediliyor...",
             "rebexDemoDisclaimer": "Rebex tarafından sağlanan salt okunur demo sunucusu. Rebex, güvenli dosya aktarımı (SFTP, FTP/S, SSH) için .NET kütüphaneleri ve sunucuları geliştirmektedir.",
             "discoverCustomS3": "Herhangi bir S3 uyumlu depolama hizmetine bağlanın",
+            "discoverSwiftGeneric": "Kendi kendine barındırılan OpenStack Swift nesne depolama (Keystone v2 veya TempAuth)",
             "discoverCustomWebdav": "Herhangi bir WebDAV uyumlu sunucuya bağlanın",
             "discoverAmazonS3": "Amazon Web Services S3 bulut nesne depolama",
             "discoverGoogleCloudStorage": "Google Cloud S3 uyumlu nesne depolama (5 GB ücretsiz)",
@@ -2433,7 +2461,7 @@
             "trustPasvAddressHelp": "Kapalı: veri bağlantıları, curl gibi bağlandığınız ana makineye gider. Yalnızca verileri başka bir adresten gönderen sunucu için açın.",
             "discoverFastly": "Fastly Object Storage: 12 bölgede S3 uyumlu depolama (5 GB ücretsiz, kart gerekli)",
             "discoverNeon": "Neon Object Storage: proje dalı başına S3 uyumlu depolama (proje başına 5 GB ücretsiz)",
-            "discoverPuter": "WebDAV üzerinden Puter bulut depolama (25 MB ücretsiz, kart yok)",
+            "discoverPuter": "WebDAV üzerinden Puter bulut depolama (200 MB ücretsiz, kart yok)",
             "discoverLifetimeCloud": "WebDAV üzerinden LifetimeCloud depolama (1 GB ücretsiz, kart gerekmez)",
             "discoverCoritan": "Coritan Object Storage: 6 bölgede S3 uyumlu depolama (10 GB ücretsiz, kart gerekmez)",
             "discoverMurena": "Murena Workspace (1 GB ücretsiz, Nextcloud tabanlı, EU)"
@@ -4209,7 +4237,8 @@
             "invalid2FACode": "Geçersiz 2FA kodu. Lütfen tekrar deneyin.",
             "lockFailed": "Kilitleme başarısız oldu. Hesabınız veya kasanız zaten kilitli olabilir. Tekrar denemeden önce durumlarını kontrol edin.",
             "lockNotConfigured": "Kilitlenecek kilidi açık bir hesap veya ana parolalı kasa yok.",
-            "lockContextChanged": "İstek sırasında hesap veya kilit ayarları değişti. Tekrar denemeden önce mevcut durumu kontrol edin."
+            "lockContextChanged": "İstek sırasında hesap veya kilit ayarları değişti. Tekrar denemeden önce mevcut durumu kontrol edin.",
+            "throttled": "Çok fazla hatalı parola. {seconds} sn sonra tekrar deneyin."
         },
         "folderOverwrite": {
             "title": "Klasör Zaten Var",
@@ -4543,7 +4572,9 @@
                 "knownHostsExists": "Mevcut (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Paketi",
                 "tauriRuntime": "Tauri Çalışma Zamanı",
-                "browser": "Tarayıcı"
+                "browser": "Tarayıcı",
+                "installFormat": "Kurulum",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Tüm Seviyeler",
@@ -4609,6 +4640,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "URL'ye bağlan...",
             "file": "Dosya",
             "edit": "Düzenle",
             "view": "Görünüm",
@@ -4963,7 +4995,8 @@
             "relocateAlreadyPresent": "\"{name}\" zaten {user} hesabında kayıtlı",
             "relocateError": "Sunucu aktarılamadı: {error}",
             "relocateWrongPassword": "{user} için yanlış parola.",
-            "relocateSecretsNotCopied": "\"{name}\" {user} hesabına ulaştı, ancak kayıtlı parola veya token ulaşmadı, bu yüzden orada yeniden istenecek."
+            "relocateSecretsNotCopied": "\"{name}\" {user} hesabına ulaştı, ancak kayıtlı parola veya token ulaşmadı, bu yüzden orada yeniden istenecek.",
+            "relocateMovedCleanupFailed": "\"{name}\", {user} kullanıcısına taşındı ancak Proton Drive oturumu kaynak hesaptan kaldırılamadı."
         },
         "cyberTools": {
             "title": "Güvenlik Araçları",
@@ -5924,7 +5957,9 @@
                 "months": "{count} ay"
             },
             "demoTabLabel": "Demo: {protocol}",
-            "newTabLabel": "Yeni: {name}"
+            "newTabLabel": "Yeni: {name}",
+            "protonSessionEndsAtUnlock": "Bu profilin Proton oturumu, bu bilgisayardaki başka bir hesap kullanmadığı sürece bu hesabın kilidi bir sonraki açılışında sona erer.",
+            "profileSecretsNotRemoved": "Profil kaldırıldı, ancak kayıtlı kimlik bilgilerinden bazıları kasadan silinemedi."
         },
         "gitlab": {
             "projectPath": "Proje Yolu",

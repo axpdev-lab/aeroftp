@@ -1110,7 +1110,7 @@ test('standard SPDX texts: every term of the chosen license needs its text, an o
   };
   try {
     const slotOut = generateNoticesMarkdown([comp('slot-pkg', 'MIT AND BSD-3-Clause', [['LICENSE-MIT', mit]])], []);
-    assert.match(slotOut, /No copyright notice is shipped upstream; authors per https:\/\/example\.com\/slot-pkg: Reviewed BSD Author \(slot-pkg\)/);
+    assert.match(slotOut, /No copyright notice is shipped in the package; authors per https:\/\/example\.com\/slot-pkg: Reviewed BSD Author \(slot-pkg\)/);
     const bsdSection = slotOut.slice(slotOut.indexOf('### Standard License: BSD-3-Clause'));
     const bsdText = bsdSection.slice(bsdSection.indexOf('```text'));
     assert.doesNotMatch(bsdText.slice(0, bsdText.indexOf('\n```\n')), /`LICENSE-MIT`/);
@@ -2011,11 +2011,11 @@ test('standard-license fallback: a holder is inserted literally, a "$&" or "$1" 
   const comp = { name: 'test-literal-holder', version: '1.0.0', license: 'BSD-3-Clause', source: 'cargo', licenseFiles: [], noticeFiles: [], authors: ['Research $& Development $1'] };
   const reviewed = { ...PINNED_FALLBACK_ATTRIBUTIONS, 'test-literal-holder@1.0.0': { author: 'Research $& Development $1', source: 'test fixture' } };
   const md = generateNoticesMarkdown([comp], [], SPDX_STANDARD_LICENSES_FILE, KNOWN_NON_FREE_EXCEPTIONS, undefined, reviewed);
-  assert.match(md, /\nNo copyright notice is shipped upstream; authors per test fixture: Research \$& Development \$1 \(test-literal-holder\)\n/, 'the holder appears as written in the license block');
+  assert.match(md, /\nNo copyright notice is shipped in the package; authors per test fixture: Research \$& Development \$1 \(test-literal-holder\)\n/, 'the holder appears as written in the license block');
   // Control: a plain holder is inserted the same way.
   const reviewedPlain = { ...PINNED_FALLBACK_ATTRIBUTIONS, 'test-literal-holder@1.0.0': { author: 'Plain Holder', source: 'test fixture' } };
   const plain = generateNoticesMarkdown([{ ...comp, authors: ['Plain Holder'] }], [], SPDX_STANDARD_LICENSES_FILE, KNOWN_NON_FREE_EXCEPTIONS, undefined, reviewedPlain);
-  assert.match(plain, /\nNo copyright notice is shipped upstream; authors per test fixture: Plain Holder \(test-literal-holder\)\n/);
+  assert.match(plain, /\nNo copyright notice is shipped in the package; authors per test fixture: Plain Holder \(test-literal-holder\)\n/);
 });
 
 test('standard-license fallback: choices come from the parsed expression, a conjunct is never dropped, an exception keeps its text', () => {
@@ -4108,7 +4108,7 @@ test('fallback placeholders: no <copyright holders> or unpopulated placeholders 
   );
   assert.doesNotMatch(
     content,
-    /No copyright notice is shipped upstream; authors.*\(cx448\)/
+    /No copyright notice is shipped in the package; authors.*\(cx448\)/
   );
 });
 
@@ -4198,6 +4198,88 @@ test('THIRD-PARTY-NOTICES.md contains expected critical crates and packages with
   assert.doesNotMatch(content, /\| typescript \|/);
   assert.doesNotMatch(content, /\| aeroftp \|/);
   assert.doesNotMatch(content, /\| aws-lc-fips-sys \|/);
+});
+
+test('russh-util fallback attributions name only the author on a versioned tag', () => {
+  // russh-util publishes no authors of its own. The parent russh manifest
+  // on the tag that contains that russh-util version lists one author.
+  // v0.66.1 is the tag whose russh-util crate is 0.66.0.
+  const expected = [
+    ['russh-util@0.52.0', 'v0.52.0'],
+    ['russh-util@0.66.0', 'v0.66.1'],
+  ];
+  for (const [key, tag] of expected) {
+    const entry = PINNED_FALLBACK_ATTRIBUTIONS[key];
+    assert.ok(entry, `${key} is pinned`);
+    assert.equal(entry.author, 'Pierre-Étienne Meunier <pe@pijul.org>');
+    assert.match(entry.source, new RegExp(`github.com/warp-tech/russh/blob/${tag}/russh/Cargo.toml`));
+    assert.match(entry.source, /published russh-util package/);
+    assert.doesNotMatch(entry.source, /in the repo|in the repository/);
+    assert.doesNotMatch(entry.source, /blob\/main/);
+    assert.doesNotMatch(entry.author, /Eugeny|Pankov/);
+  }
+});
+
+test('fallback attributions do not claim a missing copyright for a whole repository', () => {
+  // "in repo" states more than a scan of the published crate. The class is
+  // every pinned source, including "in the repo" and "in the repository".
+  const repoClaim = /\bin\s+(?:the\s+)?repo(?:sitory)?\b/i;
+  const claims = (table) => {
+    const found = [];
+    for (const [key, entry] of Object.entries(table)) {
+      if (repoClaim.test(String(entry.source))) found.push(key);
+    }
+    return found;
+  };
+  assert.deepEqual(claims(PINNED_FALLBACK_ATTRIBUTIONS), []);
+  const outside = 'ml-dsa@0.1.2';
+  const original = PINNED_FALLBACK_ATTRIBUTIONS[outside];
+  assert.ok(original, `${outside} is pinned and is outside the published-package list`);
+  try {
+    PINNED_FALLBACK_ATTRIBUTIONS[outside] = {
+      ...original,
+      source: `${original.source} (no copyright notice in the repo)`,
+    };
+    assert.deepEqual(claims(PINNED_FALLBACK_ATTRIBUTIONS), [outside]);
+  } finally {
+    PINNED_FALLBACK_ATTRIBUTIONS[outside] = original;
+  }
+  const published = [
+    'dispatch2@0.3.1',
+    'jni-macros@0.22.4',
+    'libappindicator-sys@0.9.0',
+    'objc2-app-kit@0.3.2',
+    'objc2-cloud-kit@0.3.2',
+    'objc2-core-data@0.3.2',
+    'objc2-core-foundation@0.3.2',
+    'objc2-core-graphics@0.3.2',
+    'objc2-core-image@0.3.2',
+    'objc2-core-location@0.3.2',
+    'objc2-core-services@0.3.2',
+    'objc2-core-text@0.3.2',
+    'objc2-core-wlan@0.3.2',
+    'objc2-encode@4.1.0',
+    'objc2-exception-helper@0.1.1',
+    'objc2-foundation@0.3.2',
+    'objc2-quartz-core@0.3.2',
+    'objc2-security@0.3.2',
+    'objc2-security-foundation@0.3.2',
+    'objc2-system-configuration@0.3.2',
+    'objc2-ui-kit@0.3.2',
+    'objc2-user-notifications@0.3.2',
+    'objc2-web-kit@0.3.2',
+    'rustls-platform-verifier-android@0.1.1',
+    'rustls-platform-verifier-android@0.2.0',
+    'webview2-com@0.38.2',
+    'webview2-com-macros@0.8.1',
+    'webview2-com-sys@0.38.2',
+  ];
+  for (const key of published) {
+    const name = key.slice(0, key.indexOf('@'));
+    const entry = PINNED_FALLBACK_ATTRIBUTIONS[key];
+    assert.ok(entry, `${key} is pinned`);
+    assert.match(entry.source, new RegExp(`no copyright notice in the published ${name} package`));
+  }
 });
 
 test('fallback attributions: every pinned entry declares a non-empty source and fail fast if missing', () => {
@@ -5258,7 +5340,7 @@ test('hasCopyrightHolderInFiles: distinguishes true holders from CC0-1.0 non-hol
   // Also verify in THIRD-PARTY-NOTICES.md that the 5 CC0 crates have "No copyright notice is shipped in the package"
   const noticesFile = path.join(ROOT, 'THIRD-PARTY-NOTICES.md');
   const noticesContent = fs.readFileSync(noticesFile, 'utf8');
-  for (const crate of ['async_io_stream@0.3.3', 'ws_stream_wasm@0.7.5', 'dunce@1.0.5', 'notify@8.2.2', 'whisper-rs@0.16.0']) {
+  for (const crate of ['async_io_stream@0.3.3', 'ws_stream_wasm@0.7.5', 'dunce@1.0.5', 'notify@9.0.0', 'whisper-rs@0.16.0']) {
     assert.match(
       noticesContent,
       new RegExp(`- \`${crate.replace('+', '\\+')}\`[^\n]*\n\\s+- No copyright notice is shipped in the package`)

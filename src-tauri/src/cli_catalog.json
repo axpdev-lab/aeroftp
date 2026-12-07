@@ -122,6 +122,25 @@
     ]
   },
   {
+    "company": "OpenStack Swift",
+    "logoId": "swift",
+    "country": "",
+    "freeGb": null,
+    "freeNote": "self-hosted, Keystone v2/TempAuth",
+    "freeRequiresCard": false,
+    "regions": [],
+    "protocols": [
+      {
+        "label": "Swift",
+        "protocol": "swift",
+        "providerId": null,
+        "paid": false,
+        "category": "object-storage",
+        "note": null
+      }
+    ]
+  },
+  {
     "company": "Storj",
     "logoId": "storj",
     "country": "US",
@@ -790,8 +809,8 @@
     "company": "Puter",
     "logoId": "puter",
     "country": "US",
-    "freeGb": 0.025,
-    "freeNote": "limited: 25 MB in total",
+    "freeGb": 0.2,
+    "freeNote": "limited: 200 MB in total",
     "freeRequiresCard": false,
     "regions": [
       "US"

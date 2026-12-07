@@ -235,7 +235,8 @@
             "invalid2FACode": "Codice 2FA non valido. Riprova.",
             "lockFailed": "Blocco non riuscito. Il tuo account o vault potrebbe essere già bloccato. Controllane lo stato prima di riprovare.",
             "lockNotConfigured": "Non è disponibile alcun account sbloccato o vault con password principale da bloccare.",
-            "lockContextChanged": "L’account o le impostazioni di blocco sono cambiati durante la richiesta. Controlla lo stato attuale prima di riprovare."
+            "lockContextChanged": "L’account o le impostazioni di blocco sono cambiati durante la richiesta. Controlla lo stato attuale prima di riprovare.",
+            "throttled": "Troppe password errate. Riprova tra {seconds} s."
         },
         "connection": {
             "activeSessions": "Sessioni Attive",
@@ -257,6 +258,7 @@
             "disconnected": "Disconnesso",
             "connectionFailed": "Connessione fallita",
             "reconnecting": "Riconnessione in corso...",
+            "puterUsernameIsEmail": "Questo è un indirizzo email: Puter richiede il tuo nome utente Puter (Settings > Account > Username)",
             "quickConnect": "Connessione Rapida",
             "saveServer": "Salva Server",
             "serverName": "Nome Server",
@@ -294,6 +296,7 @@
             "oauth2Connection": "Connessione OAuth2",
             "twoFactorCode": "TOTP a 6 cifre (opzionale, non salvato)",
             "twoFactorOptional": "Codice a 6 cifre (opzionale)",
+            "fieldPatternInvalid": "Questo valore non sembra corretto per questo campo",
             "filenPasswordPlaceholder": "Password account Filen",
             "filenEncryptionTitle": "Crittografia Zero-Knowledge",
             "filenEncryptionDesc": "Tutti i file vengono crittografati lato client con AES-256-GCM prima del caricamento. Filen non può accedere ai tuoi dati. La tua password non lascia mai questo dispositivo.",
@@ -548,7 +551,22 @@
                 "refused": "La modalità non è stata cambiata",
                 "copyKeptTitle": "Cartella iniziale mantenuta",
                 "copyKept": "La cartella iniziale {path} non ha un equivalente in modalità {mode} ed è stata mantenuta così com'è."
-            }
+            },
+            "resetEndpointToDefault": "Ripristina predefinito",
+            "fieldExpectsEmail": "Questo campo richiede l'indirizzo email del tuo account",
+            "fieldNotEmail": "Usa qui il tuo nome utente, non l'indirizzo email",
+            "fieldAwsAccessKeyId": "Un access key ID AWS inizia con AKIA o ASIA e ha 20 caratteri",
+            "fieldR2AccountId": "L'ID account Cloudflare ha 32 caratteri esadecimali"
+        },
+        "connectUrl": {
+            "title": "Connetti a URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Gli schemi di accesso aprono il profilo salvato corrispondente",
+            "password": "Password (opzionale, salvata nel vault)",
+            "inlinePasswordWarning": "Questo URL contiene una password in chiaro. Usa il campo Password o un profilo salvato, così il segreto resta fuori dall'URL.",
+            "saveToServers": "Salva in I miei server",
+            "profileName": "Nome profilo",
+            "saveSignInHint": "Gli schemi di accesso aprono un profilo salvato esistente"
         },
         "twoFactor": {
             "title": "Autenticazione a due fattori richiesta",
@@ -719,6 +737,7 @@
             "infinicloudDiscovering": "Ricerca del server nodo InfiniCloud in corso...",
             "rebexDemoDisclaimer": "Server dimostrativo di sola lettura fornito da Rebex. Rebex sviluppa librerie e server .NET per il trasferimento sicuro di file (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Connetti a qualsiasi servizio di archiviazione S3-compatibile",
+            "discoverSwiftGeneric": "Archiviazione oggetti OpenStack Swift self-hosted (Keystone v2 o TempAuth)",
             "discoverCustomWebdav": "Connetti a qualsiasi server WebDAV-compatibile",
             "discoverAmazonS3": "Amazon Web Services S3 archiviazione oggetti cloud",
             "discoverGoogleCloudStorage": "Google Cloud archiviazione oggetti S3-compatibile (5 GB gratis)",
@@ -855,7 +874,7 @@
             "discoverTigris": "Tigris: archiviazione distribuita globalmente compatibile con S3, senza costi di egress (5 GB gratis)",
             "discoverFastly": "Fastly Object Storage: archiviazione compatibile con S3 in 12 regioni (5 GB gratis, carta richiesta)",
             "discoverNeon": "Neon Object Storage: archiviazione compatibile con S3 per branch di progetto (5 GB gratis per progetto)",
-            "discoverPuter": "Archiviazione cloud Puter via WebDAV (25 MB gratis, senza carta)",
+            "discoverPuter": "Archiviazione cloud Puter via WebDAV (200 MB gratis, senza carta)",
             "discoverLifetimeCloud": "Archiviazione LifetimeCloud tramite WebDAV (1 GB gratis, senza carta)",
             "discoverCoritan": "Coritan Object Storage: archiviazione compatibile con S3 in 6 regioni (10 GB gratis, senza carta)",
             "discoverMurena": "Murena Workspace (1 GB gratis, basato su Nextcloud, EU)"
@@ -1185,7 +1204,8 @@
             "restoredQueueDescription": "{count} trasferimento/i ripristinato/i. Riprendi si connette al server salvato se necessario, quindi li riesegue. Scarta li elimina.",
             "resumeRestoredAll": "Riprendi tutti",
             "discardRestored": "Scarta",
-            "resumeConnectConfirm": "Connettersi a \"{name}\" e riprendere {count} trasferimento/i?",
+            "resumeConnectConfirm_one": "Connettersi a \"{name}\" e riprendere {count} trasferimento?",
+            "resumeConnectConfirm_many": "Connettersi a \"{name}\" e riprendere {count} trasferimenti?",
             "connectAndResume": "Connetti e riprendi",
             "resumeNeedsConnection": "Connettiti prima a un server, poi riprendi questo trasferimento.",
             "resumeNoProfile": "Questo trasferimento non ha un profilo server salvato. Connettiti manualmente, poi riprendi.",
@@ -1927,7 +1947,14 @@
             "templateLogImported": "Modello di configurazione importato: {imported} importati, {skipped} saltati, {invalid} non validi",
             "templateLogBlocks": "Blocchi: {blocks}",
             "templateDuplicateInTemplate": "duplicato nel modello",
-            "templateSelectProfile": "Importa {name}"
+            "templateSelectProfile": "Importa {name}",
+            "exportAccountUnbound": "L'elenco dei profili non è associato a un account; non è stato esportato nulla.",
+            "exportAccountChanged": "L'account attivo è cambiato; non è stato esportato nulla.",
+            "exportAccountChangedDuringSave": "L'account attivo è cambiato mentre la finestra di salvataggio era aperta; non è stato esportato nulla.",
+            "autostartStoreDesc": "Nella build di Microsoft Store, l'avvio è gestito dal pacchetto (StartupTask).",
+            "autostartStoreDisabledByUser": "L'avvio è disattivato per AeroFTP in Windows. Attivalo in Gestione attività > App di avvio, poi riapri Impostazioni.",
+            "autostartStoreDisabledByPolicy": "L'avvio è bloccato da un criterio del dispositivo (criteri di gruppo). Contatta l'amministratore.",
+            "fileAssociationIntegrationStore": "I tipi di file sono registrati dal pacchetto Microsoft Store; modifica i predefiniti in Impostazioni > App > App predefinite."
         },
         "appearance": {
             "patternCross": "Croce",
@@ -2503,11 +2530,13 @@
             "crossprofile_file_success": "[Cross-profile] Copiato {filename} ({index}/{total})",
             "crossprofile_file_error": "[Cross-profile] Errore su {filename}: {error}",
             "upload_error": "[Remoto] Caricamento fallito: {filename}",
+            "upload_error_reason": "[Remoto] Caricamento di {filename} fallito: {reason}",
             "upload_skipped": "[Remoto] Saltato (file esistente): {filename}",
             "upload_overwrite": "[Remoto] Sovrascrittura: {filename}",
             "download_start": "[Locale] Avvio scaricamento: {filename}...",
             "download_success": "[Locale] Completato scaricamento: {filename} {details}",
             "download_error": "[Locale] Scaricamento fallito: {filename}",
+            "download_error_reason": "[Locale] Scaricamento di {filename} fallito: {reason}",
             "download_skipped": "[Locale] Saltato (file esistente): {filename}",
             "download_overwrite": "[Locale] Sovrascrittura: {filename}",
             "move_start": "[{location}] Spostamento: {filename}...",
@@ -4992,7 +5021,9 @@
                 "knownHostsExists": "Presente (~/.ssh/known_hosts)",
                 "snapPackage": "Pacchetto Snap",
                 "tauriRuntime": "Runtime Tauri",
-                "browser": "Browser"
+                "browser": "Browser",
+                "installFormat": "Installazione",
+                "installStore": "Microsoft Store"
             },
             "bundle": {
                 "title": "Esporta bundle diagnostico (ZIP)"
@@ -5058,6 +5089,7 @@
             "title": "Debug"
         },
         "menu": {
+            "connectToUrl": "Connetti a URL...",
             "file": "File",
             "edit": "Modifica",
             "view": "Vista",
@@ -5466,7 +5498,8 @@
             "relocateAlreadyPresent": "\"{name}\" è già salvato in {user}",
             "relocateError": "Impossibile trasferire il server: {error}",
             "relocateWrongPassword": "Password errata per {user}.",
-            "relocateSecretsNotCopied": "\"{name}\" è arrivato in {user}, ma la password o il token salvati no, quindi li chiederà di nuovo lì."
+            "relocateSecretsNotCopied": "\"{name}\" è arrivato in {user}, ma la password o il token salvati no, quindi li chiederà di nuovo lì.",
+            "relocateMovedCleanupFailed": "\"{name}\" è stato spostato a {user}, ma non è stato possibile rimuovere la sua sessione Proton Drive dall'account di origine."
         },
         "dialog": {
             "deleteFile": "Eliminare \"{name}\"?",
@@ -6129,6 +6162,7 @@
             "backToServers": "Torna ai server",
             "addFavorite": "Aggiungi ai preferiti",
             "removeFavorite": "Rimuovi dai preferiti",
+            "protonSessionEndsAtUnlock": "La sessione Proton di questo profilo termina al prossimo sblocco di questo account, a meno che non la usi un altro account su questo computer.",
             "group": {
                 "newGroup": "Nuovo gruppo",
                 "newGroupEllipsis": "Nuovo gruppo...",
@@ -6283,7 +6317,8 @@
                 "months": "{count} mesi"
             },
             "demoTabLabel": "Demo: {protocol}",
-            "newTabLabel": "Nuovo: {name}"
+            "newTabLabel": "Nuovo: {name}",
+            "profileSecretsNotRemoved": "Il profilo è stato rimosso, ma non è stato possibile eliminare dal vault alcune delle sue credenziali salvate."
         },
         "gitlab": {
             "projectPath": "Percorso progetto",

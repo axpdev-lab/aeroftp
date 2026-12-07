@@ -398,7 +398,24 @@
                 "refused": "मोड नहीं बदला गया",
                 "copyKeptTitle": "प्रारंभिक फ़ोल्डर रखा गया",
                 "copyKept": "प्रारंभिक फ़ोल्डर {path} का {mode} मोड में कोई समकक्ष नहीं है और उसे जैसा था वैसा ही रखा गया।"
-            }
+            },
+            "fieldPatternInvalid": "यह मान इस फील्ड के लिए सही नहीं है",
+            "puterUsernameIsEmail": "यह एक ईमेल पता है: Puter को आपका Puter उपयोगकर्ता नाम चाहिए (Settings > Account > Username)",
+            "resetEndpointToDefault": "डिफ़ॉल्ट पर रीसेट करें",
+            "fieldExpectsEmail": "यह फील्ड आपके खाते का ईमेल पता अपेक्षा करता है",
+            "fieldNotEmail": "यहां अपना उपयोगकर्ता नाम डालें, ईमेल नहीं",
+            "fieldAwsAccessKeyId": "AWS access key ID AKIA या ASIA से शुरू होता है और 20 अक्षर का होता है",
+            "fieldR2AccountId": "Cloudflare खाता ID में 32 हेक्साडेसिमल अक्षर होते हैं"
+        },
+        "connectUrl": {
+            "title": "URL से कनेक्ट करें",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "साइन-इन योजनाएँ मिलान सहेजा गया प्रोफ़ाइल खोलती हैं",
+            "password": "पासवर्ड (वैकल्पिक, वॉल्ट में सहेजा जाता है)",
+            "inlinePasswordWarning": "इस URL में पासवर्ड सीधे शब्दों में है। पासवर्ड फ़ील्ड या सहेजा गया प्रोफ़ाइल का उपयोग करें ताकि पासवर्ड URL में न हो",
+            "saveToServers": "मेरे सर्वर में सहेजें",
+            "profileName": "प्रोफ़ाइल का नाम",
+            "saveSignInHint": "साइन-इन योजनाएँ पहले से सहेजा गया प्रोफ़ाइल खोलती हैं"
         },
         "browser": {
             "remote": "दूरस्थ",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "{count} स्थानांतरण पुनर्स्थापित किए गए। फिर से शुरू करने पर ज़रूरत पड़ने पर सहेजे गए सर्वर से कनेक्ट होता है, फिर उन्हें फिर से चलाता है। छोड़ने पर वे हट जाते हैं।",
             "resumeRestoredAll": "सभी फिर से शुरू करें",
             "discardRestored": "त्यागें",
-            "resumeConnectConfirm": "\"{name}\" से कनेक्ट करें और {count} स्थानांतरण फिर से शुरू करें?",
             "connectAndResume": "कनेक्ट और फिर से शुरू",
             "resumeNeedsConnection": "पहले किसी सर्वर से कनेक्ट करें, फिर यह स्थानांतरण फिर से शुरू करें।",
             "resumeNoProfile": "इस स्थानांतरण का कोई सहेजा हुआ सर्वर प्रोफ़ाइल नहीं है। मैन्युअल रूप से कनेक्ट करें, फिर फिर से शुरू करें।",
@@ -771,7 +787,9 @@
             "failedCount": "विफल: {count}",
             "queuedForAnotherServer": "शुरू नहीं हुआ: यह ट्रांसफ़र किसी दूसरे सर्वर या खाते के लिए कतार में था। उसके टैब पर वापस जाएँ, फिर दोबारा कोशिश करें।",
             "queuedOverlayChanged": "शुरू नहीं हुआ: जिस एन्क्रिप्टेड ओवरले के अंतर्गत यह ट्रांसफ़र कतार में लगाया गया था, वह लॉक है या अब इस फ़ोल्डर को कवर नहीं करता। उस सर्वर पर उसे अनलॉक करें, फिर दोबारा प्रयास करें।",
-            "pasteFromAnotherServer": "पेस्ट नहीं हुआ: ये फ़ाइलें ऐसे सर्वर, खाते या एन्क्रिप्टेड ओवरले पर कट या कॉपी की गई थीं जो अभी सक्रिय नहीं है। उसके टैब पर वापस जाएँ, फिर दोबारा पेस्ट करें।"
+            "pasteFromAnotherServer": "पेस्ट नहीं हुआ: ये फ़ाइलें ऐसे सर्वर, खाते या एन्क्रिप्टेड ओवरले पर कट या कॉपी की गई थीं जो अभी सक्रिय नहीं है। उसके टैब पर वापस जाएँ, फिर दोबारा पेस्ट करें।",
+            "resumeConnectConfirm_one": "\"{name}\" से कनेक्ट करें और {count} स्थानांतरण फिर से शुरू करें?",
+            "resumeConnectConfirm_many": "\"{name}\" से कनेक्ट करें और {count} स्थानांतरण फिर से शुरू करें?"
         },
         "settings": {
             "title": "सेटिंग्स",
@@ -1439,7 +1457,14 @@
             "templateLogImported": "कॉन्फ़िगरेशन टेम्प्लेट आयात किया गया: {imported} आयात किए गए, {skipped} छोड़े गए, {invalid} अमान्य",
             "templateLogBlocks": "ब्लॉक: {blocks}",
             "templateDuplicateInTemplate": "टेम्प्लेट में डुप्लिकेट",
-            "templateSelectProfile": "{name} आयात करें"
+            "templateSelectProfile": "{name} आयात करें",
+            "exportAccountUnbound": "प्रोफ़ाइल सूची किसी खाते से बंधी नहीं है; कुछ भी निर्यात नहीं किया गया।",
+            "exportAccountChanged": "सक्रिय खाता बदल गया; कुछ भी निर्यात नहीं किया गया।",
+            "exportAccountChangedDuringSave": "सहेजने का संवाद खुले रहते सक्रिय खाता बदल गया; कुछ भी निर्यात नहीं किया गया।",
+            "autostartStoreDesc": "Microsoft Store संस्करण में स्वतः प्रारंभ का प्रबंधन पैकेज करता है (StartupTask)।",
+            "autostartStoreDisabledByUser": "Windows में AeroFTP के लिए स्वतः प्रारंभ बंद है। इसे टास्क मैनेजर > स्टार्टअप ऐप्स में चालू करें, फिर सेटिंग्स दोबारा खोलें।",
+            "autostartStoreDisabledByPolicy": "स्वतः प्रारंभ को डिवाइस नीति (समूह नीति) द्वारा अवरुद्ध किया गया है। अपने व्यवस्थापक से संपर्क करें।",
+            "fileAssociationIntegrationStore": "फ़ाइल प्रकार Microsoft Store पैकेज द्वारा पंजीकृत किए जाते हैं; डिफ़ॉल्ट को सेटिंग्स > ऐप्स > डिफ़ॉल्ट ऐप्स में बदलें।"
         },
         "devtools": {
             "title": "AeroTools",
@@ -2137,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} ({percent}% बढ़ा)",
             "extract_details": "{input} → {output} (विस्तारित)",
             "download_details": "({seconds} सेकंड में {size})",
-            "transfer_details": "({time} में {size})"
+            "transfer_details": "({time} में {size})",
+            "download_error_reason": "[Local] {filename} का डाउनलोड विफल रहा: {reason}",
+            "upload_error_reason": "[Remote] {filename} का अपलोड विफल रहा: {reason}"
         },
         "protocol": {
             "selectProtocol": "प्रोटोकॉल चुनें...",
@@ -2292,6 +2319,7 @@
             "infinicloudDiscovering": "InfiniCloud नोड सर्वर खोजा जा रहा है...",
             "rebexDemoDisclaimer": "Rebex द्वारा प्रदान किया गया केवल-पढ़ने योग्य डेमो सर्वर। Rebex सुरक्षित फ़ाइल ट्रांसफर (SFTP, FTP/S, SSH) के लिए .NET लाइब्रेरी और सर्वर विकसित करता है।",
             "discoverCustomS3": "किसी भी S3-संगत स्टोरेज सेवा से कनेक्ट करें",
+            "discoverSwiftGeneric": "स्व-होस्टेड OpenStack Swift ऑब्जेक्ट स्टोरेज (Keystone v2 या TempAuth)",
             "discoverCustomWebdav": "किसी भी WebDAV-संगत सर्वर से कनेक्ट करें",
             "discoverAmazonS3": "Amazon Web Services S3 क्लाउड ऑब्जेक्ट स्टोरेज",
             "discoverGoogleCloudStorage": "Google Cloud S3-संगत ऑब्जेक्ट स्टोरेज (5 GB मुफ्त)",
@@ -2433,7 +2461,7 @@
             "trustPasvAddressHelp": "बंद: डेटा कनेक्शन उसी होस्ट पर जाते हैं जिससे आप जुड़े हैं, जैसा curl करता है। केवल ऐसे सर्वर के लिए चालू करें जो किसी अन्य पते से डेटा भेजता है।",
             "discoverFastly": "Fastly Object Storage: 12 क्षेत्रों में S3-संगत स्टोरेज (5 GB मुफ़्त, कार्ड आवश्यक)",
             "discoverNeon": "Neon Object Storage: हर प्रोजेक्ट ब्रांच के लिए S3-संगत स्टोरेज (प्रति प्रोजेक्ट 5 GB मुफ़्त)",
-            "discoverPuter": "WebDAV के माध्यम से Puter क्लाउड स्टोरेज (25 MB मुफ़्त, बिना कार्ड)",
+            "discoverPuter": "WebDAV के माध्यम से Puter क्लाउड स्टोरेज (200 MB मुफ़्त, बिना कार्ड)",
             "discoverLifetimeCloud": "WebDAV के माध्यम से LifetimeCloud स्टोरेज (1 GB मुफ़्त, बिना कार्ड)",
             "discoverCoritan": "Coritan Object Storage: 6 क्षेत्रों में S3-संगत स्टोरेज (10 GB मुफ़्त, कार्ड की आवश्यकता नहीं)",
             "discoverMurena": "Murena Workspace (1 GB मुफ़्त, Nextcloud-आधारित, EU)"
@@ -4209,7 +4237,8 @@
             "invalid2FACode": "अमान्य 2FA कोड। कृपया पुनः प्रयास करें।",
             "lockFailed": "लॉक करना विफल रहा। आपका खाता या वॉल्ट पहले से लॉक हो सकता है। फिर कोशिश करने से पहले उनकी स्थिति जाँचें।",
             "lockNotConfigured": "लॉक करने के लिए कोई अनलॉक किया गया खाता या मास्टर पासवर्ड वाला वॉल्ट उपलब्ध नहीं है।",
-            "lockContextChanged": "अनुरोध के दौरान खाता या लॉक सेटिंग्स बदल गईं। फिर कोशिश करने से पहले मौजूदा स्थिति जाँचें।"
+            "lockContextChanged": "अनुरोध के दौरान खाता या लॉक सेटिंग्स बदल गईं। फिर कोशिश करने से पहले मौजूदा स्थिति जाँचें।",
+            "throttled": "बहुत अधिक गलत पासवर्ड। {seconds} सेकंड बाद पुन: प्रयास करें।"
         },
         "folderOverwrite": {
             "title": "फ़ोल्डर पहले से मौजूद है",
@@ -4543,7 +4572,9 @@
                 "knownHostsExists": "मौजूद है (~/.ssh/known_hosts)",
                 "snapPackage": "Snap पैकेज",
                 "tauriRuntime": "Tauri रनटाइम",
-                "browser": "ब्राउज़र"
+                "browser": "ब्राउज़र",
+                "installFormat": "स्थापना",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "सभी स्तर",
@@ -4609,6 +4640,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "URL से कनेक्ट करें...",
             "file": "फ़ाइल",
             "edit": "संपादित करें",
             "view": "दृश्य",
@@ -4963,7 +4995,8 @@
             "relocateAlreadyPresent": "\"{name}\" पहले से ही {user} में सहेजा गया है",
             "relocateError": "सर्वर स्थानांतरित नहीं किया जा सका: {error}",
             "relocateWrongPassword": "{user} के लिए गलत पासवर्ड।",
-            "relocateSecretsNotCopied": "\"{name}\" {user} तक पहुँच गया, लेकिन उसका सहेजा हुआ पासवर्ड या टोकन नहीं पहुँचा, इसलिए वहाँ उन्हें दोबारा माँगा जाएगा।"
+            "relocateSecretsNotCopied": "\"{name}\" {user} तक पहुँच गया, लेकिन उसका सहेजा हुआ पासवर्ड या टोकन नहीं पहुँचा, इसलिए वहाँ उन्हें दोबारा माँगा जाएगा।",
+            "relocateMovedCleanupFailed": "\"{name}\" को {user} के पास ले जाया गया, लेकिन इसका Proton Drive सत्र स्रोत खाते से हटाया नहीं जा सका।"
         },
         "cyberTools": {
             "title": "सुरक्षा उपकरण",
@@ -5924,7 +5957,9 @@
                 "months": "{count} माह"
             },
             "demoTabLabel": "डेमो: {protocol}",
-            "newTabLabel": "नया: {name}"
+            "newTabLabel": "नया: {name}",
+            "protonSessionEndsAtUnlock": "इस प्रोफ़ाइल का Proton सत्र अगली बार इस खाते के अनलॉक होने पर समाप्त हो जाता है, जब तक कि इस कंप्यूटर पर कोई अन्य खाता इसका उपयोग न करे।",
+            "profileSecretsNotRemoved": "प्रोफ़ाइल हटा दी गई, लेकिन उसके कुछ सहेजे गए क्रेडेंशियल वॉल्ट से मिटाए नहीं जा सके."
         },
         "gitlab": {
             "projectPath": "प्रोजेक्ट पथ",

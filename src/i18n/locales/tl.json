@@ -398,7 +398,24 @@
                 "refused": "Hindi napalitan ang mode",
                 "copyKeptTitle": "Pinanatili ang panimulang folder",
                 "copyKept": "Walang katumbas ang panimulang folder na {path} sa {mode} mode at pinanatili ito nang walang pagbabago."
-            }
+            },
+            "fieldPatternInvalid": "Hindi mukhang tama ang value na ito para sa field na ito",
+            "puterUsernameIsEmail": "Isa itong email address: Kailangan ng Puter ang iyong Puter username (Settings > Account > Username)",
+            "resetEndpointToDefault": "I-reset sa default",
+            "fieldExpectsEmail": "Inaasahan ng field na ito ang email ng iyong account",
+            "fieldNotEmail": "Gamitin dito ang iyong username, hindi ang email",
+            "fieldAwsAccessKeyId": "Ang AWS access key ID ay nagsisimula sa AKIA o ASIA at may 20 character",
+            "fieldR2AccountId": "Ang Cloudflare account ID ay may 32 hexadecimal na character"
+        },
+        "connectUrl": {
+            "title": "Kumonekta sa URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Binubuksan ng mga sign-in scheme ang tumutugmang na-save na profile",
+            "password": "Password (opsyonal, ise-save sa vault)",
+            "inlinePasswordWarning": "Ang URL na ito ay may password sa payak na teksto. Gamitin ang field na Password o isang naka-save na profile para hindi mapunta ang lihim sa URL.",
+            "saveToServers": "I-save sa Aking mga Server",
+            "profileName": "Pangalan ng profile",
+            "saveSignInHint": "Binubuksan ng mga sign-in scheme ang isang umiiral na na-save na profile"
         },
         "browser": {
             "remote": "Remote",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "{count} (na) transfer ang naibalik. Kapag ipinagpatuloy, kumokonekta sa naka-save na server kung kailangan, pagkatapos ay pinapatakbo ulit ang mga ito. Tinatanggal ng Discard ang mga ito.",
             "resumeRestoredAll": "Ipagpatuloy lahat",
             "discardRestored": "Itapon",
-            "resumeConnectConfirm": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} (na) transfer?",
             "connectAndResume": "Kumonekta at Ipagpatuloy",
             "resumeNeedsConnection": "Kumonekta muna sa isang server, pagkatapos ay ipagpatuloy ang transfer na ito.",
             "resumeNoProfile": "Walang naka-save na server profile ang transfer na ito. Manu-manong kumonekta, pagkatapos ay ipagpatuloy.",
@@ -771,7 +787,9 @@
             "failedCount": "Nabigo: {count}",
             "queuedForAnotherServer": "Hindi nasimulan: ang paglilipat na ito ay naka-queue para sa ibang server o account. Bumalik sa tab nito, pagkatapos subukan muli.",
             "queuedOverlayChanged": "Hindi nasimulan: ang naka-encrypt na overlay kung saan na-queue ang paglilipat na ito ay naka-lock o hindi na sumasaklaw sa folder na ito. I-unlock ito sa server na iyon, pagkatapos ay subukan muli.",
-            "pasteFromAnotherServer": "Hindi na-paste: ang mga file na ito ay na-cut o nakopya sa isang server, account o naka-encrypt na overlay na hindi aktibo ngayon. Bumalik sa tab nito, pagkatapos mag-paste muli."
+            "pasteFromAnotherServer": "Hindi na-paste: ang mga file na ito ay na-cut o nakopya sa isang server, account o naka-encrypt na overlay na hindi aktibo ngayon. Bumalik sa tab nito, pagkatapos mag-paste muli.",
+            "resumeConnectConfirm_one": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
+            "resumeConnectConfirm_many": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?"
         },
         "settings": {
             "title": "Mga Setting",
@@ -1439,7 +1457,14 @@
             "templateLogImported": "Na-import ang template ng configuration: {imported} na-import, {skipped} nilaktawan, {invalid} hindi wasto",
             "templateLogBlocks": "Mga Bloke: {blocks}",
             "templateDuplicateInTemplate": "doble sa template",
-            "templateSelectProfile": "I-import ang {name}"
+            "templateSelectProfile": "I-import ang {name}",
+            "exportAccountUnbound": "Ang listahan ng profile ay hindi nakatali sa isang account; walang na-export.",
+            "exportAccountChanged": "Nagbago ang aktibong account; walang na-export.",
+            "exportAccountChangedDuringSave": "Nagbago ang aktibong account habang bukas ang dialog ng pag-save; walang na-export.",
+            "autostartStoreDesc": "Sa Microsoft Store build, ang startup ay pinamamahalaan ng package (StartupTask).",
+            "autostartStoreDisabledByUser": "Naka-off ang startup para sa AeroFTP sa Windows. I-on ito sa Tagapamahala ng Gawain > Mga startup app, pagkatapos buksang muli ang Mga Setting.",
+            "autostartStoreDisabledByPolicy": "Naharang ang startup ng patakaran sa device (group policy). Makipag-ugnayan sa iyong administrator.",
+            "fileAssociationIntegrationStore": "Ang mga uri ng file ay nirerehistro ng Microsoft Store package; baguhin ang mga default sa Mga Setting > Mga app > Mga default na app."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2137,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (lumaki ng {percent}%)",
             "extract_details": "{input} → {output} (na-extract)",
             "download_details": "({size} sa loob ng {seconds} seg)",
-            "transfer_details": "({size} sa loob ng {time})"
+            "transfer_details": "({size} sa loob ng {time})",
+            "download_error_reason": "Hindi na-download ang {filename}: {reason}",
+            "upload_error_reason": "Hindi na-upload ang {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Pumili ng protocol...",
@@ -2292,6 +2319,7 @@
             "infinicloudDiscovering": "Naghahanap ng InfiniCloud node server...",
             "rebexDemoDisclaimer": "Read-only na demo server na ibinibigay ng Rebex. Ang Rebex ay nagde-develop ng mga .NET library at server para sa ligtas na paglipat ng file (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Kumonekta sa anumang serbisyo ng storage na katugma sa S3",
+            "discoverSwiftGeneric": "Self-hosted na object storage ng OpenStack Swift (Keystone v2 o TempAuth)",
             "discoverCustomWebdav": "Kumonekta sa anumang server na katugma sa WebDAV",
             "discoverAmazonS3": "Amazon Web Services S3 cloud object storage",
             "discoverGoogleCloudStorage": "Google Cloud object storage na katugma sa S3 (5 GB libre)",
@@ -2433,7 +2461,7 @@
             "trustPasvAddressHelp": "Naka-off: ang mga koneksyon ng data ay pupunta sa host na kinonektahan mo, tulad ng ginagawa ng curl. I-on lang para sa server na nagpapadala ng data mula sa ibang address.",
             "discoverFastly": "Fastly Object Storage: storage na compatible sa S3 sa 12 rehiyon (5 GB libre, kailangan ng card)",
             "discoverNeon": "Neon Object Storage: S3-compatible na storage para sa bawat project branch (5 GB libre kada proyekto)",
-            "discoverPuter": "Puter cloud storage sa pamamagitan ng WebDAV (25 MB libre, walang card)",
+            "discoverPuter": "Puter cloud storage sa pamamagitan ng WebDAV (200 MB libre, walang card)",
             "discoverLifetimeCloud": "Imbakan ng LifetimeCloud sa pamamagitan ng WebDAV (1 GB libre, walang card)",
             "discoverCoritan": "Coritan Object Storage: storage na compatible sa S3 sa 6 rehiyon (10 GB libre, hindi kailangan ng card)",
             "discoverMurena": "Murena Workspace (1 GB libre, nakabatay sa Nextcloud, EU)"
@@ -4209,7 +4237,8 @@
             "invalid2FACode": "Hindi wastong 2FA code. Pakisubukan muli.",
             "lockFailed": "Nabigo ang pag-lock. Maaaring naka-lock na ang iyong account o vault. Suriin ang kanilang estado bago subukang muli.",
             "lockNotConfigured": "Walang naka-unlock na account o vault na may master password na maaaring i-lock.",
-            "lockContextChanged": "Nagbago ang account o mga setting ng pag-lock habang pinoproseso ang kahilingan. Suriin ang kasalukuyang estado bago subukang muli."
+            "lockContextChanged": "Nagbago ang account o mga setting ng pag-lock habang pinoproseso ang kahilingan. Suriin ang kasalukuyang estado bago subukang muli.",
+            "throttled": "Masyadong maraming maling password. Subukan ulit pagkalipas ng {seconds} segundo."
         },
         "folderOverwrite": {
             "title": "Umiiral na ang Folder",
@@ -4543,7 +4572,9 @@
                 "knownHostsExists": "Umiiral (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Package",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Browser"
+                "browser": "Browser",
+                "installFormat": "Pag-install",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Lahat ng Antas",
@@ -4609,6 +4640,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Kumonekta sa URL...",
             "file": "File",
             "edit": "I-edit",
             "view": "View",
@@ -4963,7 +4995,8 @@
             "relocateAlreadyPresent": "Naka-save na ang \"{name}\" sa {user}",
             "relocateError": "Hindi mailipat ang server: {error}",
             "relocateWrongPassword": "Maling password para sa {user}.",
-            "relocateSecretsNotCopied": "Nakarating ang \"{name}\" sa {user}, pero hindi nakarating ang naka-save na password o token, kaya hihingin ang mga ito muli roon."
+            "relocateSecretsNotCopied": "Nakarating ang \"{name}\" sa {user}, pero hindi nakarating ang naka-save na password o token, kaya hihingin ang mga ito muli roon.",
+            "relocateMovedCleanupFailed": "Inilipat ang \"{name}\" kay {user}, ngunit hindi naalis ang Proton Drive session nito sa pinagmulang account."
         },
         "cyberTools": {
             "title": "Security Tools",
@@ -5943,7 +5976,9 @@
                 "months": "{count} buwan"
             },
             "demoTabLabel": "Demo: {protocol}",
-            "newTabLabel": "Bago: {name}"
+            "newTabLabel": "Bago: {name}",
+            "protonSessionEndsAtUnlock": "Matatapos ang Proton session ng profile na ito sa susunod na pag-unlock ng account na ito, maliban kung ginagamit ito ng ibang account sa computer na ito.",
+            "profileSecretsNotRemoved": "Naalis ang profile, ngunit hindi nabura sa vault ang ilan sa mga naka-save nitong kredensyal."
         },
         "gitlab": {
             "projectPath": "Path ng Project",

@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "6e6f5b440b57c095b0513d7b10b99366f88027007a8d2e865a34bf51163bae95",
+    "enHash": "fe78e3724b052b1f1994ae93ee790a5242fd9b14c833582a73e73e5373268aa0",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -450,6 +450,9 @@
         "introHub.list.searchPlaceholder": [
             "Search providers, protocols..."
         ],
+        "introHub.protonSessionEndsAtUnlock": [
+            "The profile was removed. Its Proton Drive session will be closed the next time {account} is unlocked."
+        ],
         "introHub.tab.discover": [
             "Discover Services"
         ],
@@ -564,6 +567,7 @@
             "S3-compatible, Pro plan required, 4 regions (EU/CA)"
         ],
         "protocol.discoverPuter": [
+            "Puter cloud storage via WebDAV (25 MB free, no card)",
             "Puter cloud storage via WebDAV (25 MB trial, no card)"
         ],
         "protocol.discoverTabDigital": [
@@ -693,6 +697,9 @@
         "providers.versioning": [
             "Versioning"
         ],
+        "savedServers.relocateMovedCleanupFailed": [
+            "Moved \"{name}\" to {user}, but its Proton Drive session could not be removed from this account."
+        ],
         "savedServers.s3Provider": [
             "{bucket} — {provider}",
             "{{bucket}} — {{provider}}"
@@ -736,6 +743,9 @@
         ],
         "settings.duplicatesSkippedCount": [
             "{count} duplicate(s) skipped"
+        ],
+        "settings.fileAssociationIntegrationStore": [
+            "File types are registered by the Microsoft Store package; change defaults in Windows Settings > Default apps."
         ],
         "settings.fontSizeDesc": [
             "Adjust the interface text size"

@@ -398,7 +398,24 @@
                 "refused": "Chế độ chưa được chuyển",
                 "copyKeptTitle": "Đã giữ thư mục ban đầu",
                 "copyKept": "Thư mục ban đầu {path} không có tương đương trong chế độ {mode} và được giữ nguyên."
-            }
+            },
+            "fieldPatternInvalid": "Giá trị này không có vẻ đúng với trường này",
+            "puterUsernameIsEmail": "Đây là một địa chỉ email: Puter cần tên người dùng Puter của bạn (Settings > Account > Username)",
+            "resetEndpointToDefault": "Đặt lại về mặc định",
+            "fieldExpectsEmail": "Trường này yêu cầu địa chỉ email của tài khoản của bạn",
+            "fieldNotEmail": "Nhập tên người dùng của bạn ở đây, không phải email",
+            "fieldAwsAccessKeyId": "AWS access key ID bắt đầu bằng AKIA hoặc ASIA và dài 20 ký tự",
+            "fieldR2AccountId": "ID tài khoản Cloudflare gồm 32 ký tự thập lục phân"
+        },
+        "connectUrl": {
+            "title": "Kết nối tới URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Các lược đồ đăng nhập sẽ mở hồ sơ đã lưu tương ứng",
+            "password": "Mật khẩu (tùy chọn, lưu trong két sắt)",
+            "inlinePasswordWarning": "URL này chứa mật khẩu dạng văn bản thuần. Hãy dùng ô Mật khẩu hoặc hồ sơ đã lưu để bí mật không nằm trong URL.",
+            "saveToServers": "Lưu vào Máy chủ của tôi",
+            "profileName": "Tên hồ sơ",
+            "saveSignInHint": "Các lược đồ đăng nhập sẽ mở một hồ sơ đã lưu hiện có"
         },
         "browser": {
             "remote": "Từ xa",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "Đã khôi phục {count} quá trình truyền. Tiếp tục sẽ kết nối tới máy chủ đã lưu nếu cần, rồi chạy lại chúng. Hủy bỏ sẽ xóa chúng.",
             "resumeRestoredAll": "Tiếp tục tất cả",
             "discardRestored": "Hủy bỏ",
-            "resumeConnectConfirm": "Kết nối tới \"{name}\" và tiếp tục {count} quá trình truyền?",
             "connectAndResume": "Kết nối & Tiếp tục",
             "resumeNeedsConnection": "Hãy kết nối tới máy chủ trước, rồi tiếp tục quá trình truyền này.",
             "resumeNoProfile": "Quá trình truyền này không có hồ sơ máy chủ đã lưu. Hãy kết nối thủ công, rồi tiếp tục.",
@@ -771,7 +787,9 @@
             "failedCount": "Thất bại: {count}",
             "queuedForAnotherServer": "Chưa bắt đầu: lượt truyền này đã được xếp hàng cho máy chủ hoặc tài khoản khác. Hãy quay lại tab của nó, rồi thử lại.",
             "queuedOverlayChanged": "Chưa bắt đầu: overlay được mã hóa mà lượt truyền này được xếp hàng đợi bên dưới đang bị khóa hoặc không còn bao phủ thư mục này. Hãy mở khóa nó trên máy chủ đó, rồi thử lại.",
-            "pasteFromAnotherServer": "Chưa dán: các tệp này đã được cắt hoặc sao chép trên máy chủ, tài khoản hoặc lớp phủ mã hóa hiện không hoạt động. Hãy quay lại tab của nó, rồi dán lại."
+            "pasteFromAnotherServer": "Chưa dán: các tệp này đã được cắt hoặc sao chép trên máy chủ, tài khoản hoặc lớp phủ mã hóa hiện không hoạt động. Hãy quay lại tab của nó, rồi dán lại.",
+            "resumeConnectConfirm_one": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?",
+            "resumeConnectConfirm_many": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?"
         },
         "settings": {
             "title": "Cài đặt",
@@ -1439,7 +1457,14 @@
             "templateLogImported": "Đã nhập mẫu cấu hình: {imported} đã nhập, {skipped} đã bỏ qua, {invalid} không hợp lệ",
             "templateLogBlocks": "Các khối: {blocks}",
             "templateDuplicateInTemplate": "trùng lặp trong mẫu",
-            "templateSelectProfile": "Nhập {name}"
+            "templateSelectProfile": "Nhập {name}",
+            "exportAccountUnbound": "Danh sách hồ sơ không được liên kết với tài khoản; không có gì được xuất.",
+            "exportAccountChanged": "Tài khoản đang hoạt động đã thay đổi; không có gì được xuất.",
+            "exportAccountChangedDuringSave": "Tài khoản đang hoạt động đã thay đổi trong khi hộp thoại lưu đang mở; không có gì được xuất.",
+            "autostartStoreDesc": "Trong bản Microsoft Store, quá trình khởi động do gói (StartupTask) quản lý.",
+            "autostartStoreDisabledByUser": "Khởi động đã bị tắt cho AeroFTP trong Windows. Bật trong Trình quản lý tác vụ > Ứng dụng khởi động, sau đó mở lại Cài đặt.",
+            "autostartStoreDisabledByPolicy": "Khởi động bị chặn bởi chính sách thiết bị (chính sách nhóm). Hãy liên hệ quản trị viên của bạn.",
+            "fileAssociationIntegrationStore": "Các loại tệp được đăng ký bởi gói Microsoft Store; thay đổi mặc định trong Cài đặt > Ứng dụng > Ứng dụng mặc định."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2137,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (tăng {percent}%)",
             "extract_details": "{input} → {output} (đã giải nén)",
             "download_details": "({size} trong {seconds} giây)",
-            "transfer_details": "({size} trong {time})"
+            "transfer_details": "({size} trong {time})",
+            "download_error_reason": "Tải xuống {filename} thất bại: {reason}",
+            "upload_error_reason": "Tải lên {filename} thất bại: {reason}"
         },
         "protocol": {
             "selectProtocol": "Chọn giao thức...",
@@ -2292,6 +2319,7 @@
             "infinicloudDiscovering": "Đang khám phá máy chủ nút InfiniCloud...",
             "rebexDemoDisclaimer": "Máy chủ demo chỉ đọc được cung cấp bởi Rebex. Rebex phát triển các thư viện và máy chủ .NET cho truyền tệp an toàn (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Kết nối với bất kỳ dịch vụ lưu trữ tương thích S3 nào",
+            "discoverSwiftGeneric": "Lưu trữ đối tượng OpenStack Swift tự lưu trữ (Keystone v2 hoặc TempAuth)",
             "discoverCustomWebdav": "Kết nối với bất kỳ máy chủ tương thích WebDAV nào",
             "discoverAmazonS3": "Lưu trữ đối tượng đám mây Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Lưu trữ đối tượng Google Cloud tương thích S3 (5 GB miễn phí)",
@@ -2433,7 +2461,7 @@
             "trustPasvAddressHelp": "Tắt: kết nối dữ liệu đi tới máy chủ bạn đã kết nối, như curl. Chỉ bật cho máy chủ gửi dữ liệu từ một địa chỉ khác.",
             "discoverFastly": "Fastly Object Storage: lưu trữ tương thích S3 tại 12 khu vực (miễn phí 5 GB, cần thẻ)",
             "discoverNeon": "Neon Object Storage: bộ lưu trữ tương thích S3 theo từng nhánh dự án (5 GB miễn phí cho mỗi dự án)",
-            "discoverPuter": "Lưu trữ đám mây Puter qua WebDAV (25 MB miễn phí, không cần thẻ)",
+            "discoverPuter": "Lưu trữ đám mây Puter qua WebDAV (200 MB miễn phí, không cần thẻ)",
             "discoverLifetimeCloud": "Lưu trữ LifetimeCloud qua WebDAV (1 GB miễn phí, không cần thẻ)",
             "discoverCoritan": "Coritan Object Storage: lưu trữ tương thích S3 tại 6 khu vực (miễn phí 10 GB, không cần thẻ)",
             "discoverMurena": "Murena Workspace (1 GB miễn phí, dựa trên Nextcloud, EU)"
@@ -4209,7 +4237,8 @@
             "invalid2FACode": "Mã 2FA không hợp lệ. Vui lòng thử lại.",
             "lockFailed": "Khóa thất bại. Tài khoản hoặc kho lưu trữ của bạn có thể đã được khóa. Kiểm tra trạng thái trước khi thử lại.",
             "lockNotConfigured": "Không có tài khoản đã mở khóa hoặc kho lưu trữ có mật khẩu chính để khóa.",
-            "lockContextChanged": "Tài khoản hoặc cài đặt khóa đã thay đổi trong khi xử lý yêu cầu. Kiểm tra trạng thái hiện tại trước khi thử lại."
+            "lockContextChanged": "Tài khoản hoặc cài đặt khóa đã thay đổi trong khi xử lý yêu cầu. Kiểm tra trạng thái hiện tại trước khi thử lại.",
+            "throttled": "Nhập sai mật khẩu quá nhiều lần. Vui lòng thử lại sau {seconds} giây."
         },
         "folderOverwrite": {
             "title": "Thư mục đã tồn tại",
@@ -4543,7 +4572,9 @@
                 "knownHostsExists": "Tồn tại (~/.ssh/known_hosts)",
                 "snapPackage": "Gói Snap",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Trình duyệt"
+                "browser": "Trình duyệt",
+                "installFormat": "Cài đặt",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Tất cả mức",
@@ -4609,6 +4640,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Kết nối tới URL...",
             "file": "Tệp",
             "edit": "Chỉnh sửa",
             "view": "Xem",
@@ -4963,7 +4995,8 @@
             "relocateAlreadyPresent": "\"{name}\" đã được lưu trong {user}",
             "relocateError": "Không thể chuyển máy chủ: {error}",
             "relocateWrongPassword": "Sai mật khẩu cho {user}.",
-            "relocateSecretsNotCopied": "\"{name}\" đã sang tới {user}, nhưng mật khẩu hoặc token đã lưu thì không, nên sẽ yêu cầu nhập lại ở đó."
+            "relocateSecretsNotCopied": "\"{name}\" đã sang tới {user}, nhưng mật khẩu hoặc token đã lưu thì không, nên sẽ yêu cầu nhập lại ở đó.",
+            "relocateMovedCleanupFailed": "Đã chuyển \"{name}\" sang {user}, nhưng không thể xóa phiên Proton Drive của nó khỏi tài khoản nguồn."
         },
         "cyberTools": {
             "title": "Công cụ bảo mật",
@@ -5924,7 +5957,9 @@
                 "months": "{count} tháng"
             },
             "demoTabLabel": "Dùng thử: {protocol}",
-            "newTabLabel": "Mới: {name}"
+            "newTabLabel": "Mới: {name}",
+            "protonSessionEndsAtUnlock": "Phiên Proton của hồ sơ này kết thúc vào lần mở khóa tài khoản này tiếp theo, trừ khi một tài khoản khác trên máy tính này đang sử dụng nó.",
+            "profileSecretsNotRemoved": "Hồ sơ đã được xóa, nhưng một số thông tin xác thực đã lưu của hồ sơ không thể xóa khỏi kho bảo mật."
         },
         "gitlab": {
             "projectPath": "Đường dẫn dự án",

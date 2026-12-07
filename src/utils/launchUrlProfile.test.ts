@@ -150,6 +150,110 @@ describe('a launch URL and the sessions and profiles it can reuse', () => {
   });
 });
 
+describe('an AWS S3 profile with an empty host field matches a launch URL by its region host (#1534)', () => {
+  const awsProfile = (over: Partial<ServerProfile>): ServerProfile => ({
+    id: 'aws', name: 'AWS', protocol: 's3', host: '', port: 443, username: 'AKID',
+    providerId: 'amazon-s3',
+    options: { bucket: 'b1', region: 'eu-west-1' },
+    ...over,
+  } as ServerProfile);
+  const awsReq = (server: string, options?: OpenRequest['options'], over: Partial<OpenRequest> = {}): OpenRequest => ({
+    kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+    protocol: 's3', server, username: 'AKID', options, ...over,
+  } as OpenRequest);
+
+  it('matches the regional host its region names, with or without ?region=', () => {
+    const profile = awsProfile({});
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1', region: 'eu-west-1' }))).toBe(true);
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1' }))).toBe(true);
+    expect(savedProfileMatchesLaunch(profile, awsReq('S3.EU-WEST-1.AMAZONAWS.COM', { bucket: 'b1' }))).toBe(true);
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.amazonaws.com', { bucket: 'b1', region: 'eu-west-1' }))).toBe(true);
+  });
+
+  it('matches a us-east-1 profile on the global host and on the us-east-1 spelling alike', () => {
+    const profile = awsProfile({ options: { bucket: 'b1', region: 'us-east-1' } });
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.amazonaws.com', { bucket: 'b1' }))).toBe(true);
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.us-east-1.amazonaws.com', { bucket: 'b1' }))).toBe(true);
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.amazonaws.com', { bucket: 'b1', region: 'us-east-1' }))).toBe(true);
+  });
+
+  it('never matches another region, bucket, access key, port, protocol or endpoint', () => {
+    const profile = awsProfile({});
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.eu-central-1.amazonaws.com', { bucket: 'b1', region: 'eu-central-1' }))).toBe(false);
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.amazonaws.com', { bucket: 'b1' }))).toBe(false);
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b2' }))).toBe(false);
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1' }, { username: 'OTHER' }))).toBe(false);
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1' }, { port: 9000 }))).toBe(false);
+    expect(savedProfileMatchesLaunch(awsProfile({ protocol: 'webdav' }), awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1' }))).toBe(false);
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1', endpoint: 'https://minio.example.com' }))).toBe(false);
+  });
+
+  it('matches a profile that stores its endpoint with an empty host', () => {
+    const minio = awsProfile({ providerId: 'custom-s3', options: { bucket: 'b1', endpoint: 'https://minio.lan:9000' } });
+    expect(savedProfileMatchesLaunch(minio, awsReq('minio.lan', { bucket: 'b1' }, { port: 9000 }))).toBe(true);
+    expect(savedProfileMatchesLaunch(minio, awsReq('minio.lan', { bucket: 'b1' }))).toBe(false);
+    expect(savedProfileMatchesLaunch(minio, awsReq('other.lan', { bucket: 'b1' }, { port: 9000 }))).toBe(false);
+  });
+
+  it('never matches when a regional host and the explicit region name different regions', () => {
+    const profile = awsProfile({});
+    // The link's host says eu-west-1 but its ?region= says eu-central-1: contradictory, no match.
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1', region: 'eu-central-1' }))).toBe(false);
+    // They agree: match.
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1', region: 'eu-west-1' }))).toBe(true);
+    // The global host names no region of its own: an explicit region picks it, no conflict.
+    expect(savedProfileMatchesLaunch(profile, awsReq('s3.amazonaws.com', { bucket: 'b1', region: 'eu-west-1' }))).toBe(true);
+    // An internally inconsistent profile (regional host + another region) never matches.
+    const inconsistent = awsProfile({ host: 's3.eu-west-1.amazonaws.com', options: { bucket: 'b1', region: 'eu-central-1' } });
+    expect(savedProfileMatchesLaunch(inconsistent, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1' }))).toBe(false);
+    // Same rule for open-session reuse.
+    const session = { protocol: 's3', server: 's3.eu-west-1.amazonaws.com', port: 443, username: 'AKID', password: 'x', options: { bucket: 'b1', region: 'eu-central-1' } } as ConnectionParams;
+    expect(openSessionMatchesLaunch(session, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1' }))).toBe(false);
+    const agreeing = { ...session, options: { bucket: 'b1', region: 'eu-west-1' } } as ConnectionParams;
+    expect(openSessionMatchesLaunch(agreeing, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1' }))).toBe(true);
+  });
+
+  it('dials a portless endpoint on the scheme default when no port is configured', () => {
+    // No configured port: the backend leaves the scheme's own default, 80
+    // for `http:`, 443 for `https:` (the scheme an endpoint without one
+    // gets), not the connection protocol's default.
+    const minio = awsProfile({ providerId: 'custom-s3', port: undefined, options: { bucket: 'b1', endpoint: 'http://minio.lan' } });
+    expect(savedProfileMatchesLaunch(minio, awsReq('minio.lan', { bucket: 'b1', endpoint: 'http://minio.lan' }, { port: 80 }))).toBe(true);
+    expect(savedProfileMatchesLaunch(minio, awsReq('minio.lan', { bucket: 'b1', endpoint: 'http://minio.lan' }))).toBe(false);
+    expect(savedProfileMatchesLaunch(minio, awsReq('minio.lan', { bucket: 'b1', endpoint: 'http://minio.lan' }, { port: 443 }))).toBe(false);
+    const secure = awsProfile({ providerId: 'custom-s3', port: undefined, options: { bucket: 'b1', endpoint: 'https://minio.lan' } });
+    expect(savedProfileMatchesLaunch(secure, awsReq('minio.lan', { bucket: 'b1', endpoint: 'https://minio.lan' }))).toBe(true);
+    expect(savedProfileMatchesLaunch(secure, awsReq('minio.lan', { bucket: 'b1', endpoint: 'https://minio.lan' }, { port: 80 }))).toBe(false);
+  });
+
+  it('dials a portless endpoint on the configured port, the way the backend adds it', () => {
+    // `port: 9000` configured with an endpoint that spells no port: the
+    // backend (`normalize_s3_endpoint`) dials 9000, so a launch on the
+    // scheme default 443 must not match this profile or reuse its session.
+    const minio = awsProfile({ providerId: 'custom-s3', port: 9000, options: { bucket: 'b1', endpoint: 'https://minio.lan' } });
+    expect(savedProfileMatchesLaunch(minio, awsReq('minio.lan', { bucket: 'b1', endpoint: 'https://minio.lan' }, { port: 9000 }))).toBe(true);
+    expect(savedProfileMatchesLaunch(minio, awsReq('minio.lan', { bucket: 'b1', endpoint: 'https://minio.lan' }))).toBe(false);
+    expect(savedProfileMatchesLaunch(minio, awsReq('minio.lan', { bucket: 'b1', endpoint: 'https://minio.lan' }, { port: 443 }))).toBe(false);
+    // An endpoint that spells its own port wins over the configured one.
+    const spelled = awsProfile({ providerId: 'custom-s3', port: 9000, options: { bucket: 'b1', endpoint: 'https://minio.lan:8443' } });
+    expect(savedProfileMatchesLaunch(spelled, awsReq('minio.lan', { bucket: 'b1', endpoint: 'https://minio.lan:8443' }, { port: 8443 }))).toBe(true);
+    expect(savedProfileMatchesLaunch(spelled, awsReq('minio.lan', { bucket: 'b1', endpoint: 'https://minio.lan:8443' }, { port: 9000 }))).toBe(false);
+    // The open-session matcher compares the same effective port.
+    const open9000 = { protocol: 's3', server: '', port: 9000, username: 'AKID', password: 'x', options: { bucket: 'b1', endpoint: 'https://minio.lan' } } as ConnectionParams;
+    expect(openSessionMatchesLaunch(open9000, awsReq('minio.lan', { bucket: 'b1', endpoint: 'https://minio.lan' }, { port: 9000 }))).toBe(true);
+    expect(openSessionMatchesLaunch(open9000, awsReq('minio.lan', { bucket: 'b1', endpoint: 'https://minio.lan' }))).toBe(false);
+  });
+
+  it('reuses the open tab of the same AWS account, region and bucket', () => {
+    const session = { protocol: 's3', server: '', port: 443, username: 'AKID', password: 'x', options: { bucket: 'b1', region: 'eu-west-1' } } as ConnectionParams;
+    expect(openSessionMatchesLaunch(session, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1', region: 'eu-west-1' }))).toBe(true);
+    expect(openSessionMatchesLaunch(session, awsReq('s3.amazonaws.com', { bucket: 'b1', region: 'eu-west-1' }))).toBe(true);
+    expect(openSessionMatchesLaunch(session, awsReq('s3.eu-central-1.amazonaws.com', { bucket: 'b1', region: 'eu-central-1' }))).toBe(false);
+    expect(openSessionMatchesLaunch(session, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b2' }))).toBe(false);
+    expect(openSessionMatchesLaunch(session, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1' }, { username: 'OTHER' }))).toBe(false);
+  });
+});
+
 describe('launchFolderToOpen', () => {
   it('opens the root a link asks for, like any other folder', () => {
     expect(launchFolderToOpen('/')).toBe('/');

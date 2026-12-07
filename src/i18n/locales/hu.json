@@ -398,7 +398,24 @@
                 "refused": "A mód nem változott",
                 "copyKeptTitle": "A kezdőmappa megmaradt",
                 "copyKept": "A(z) {path} kezdőmappának nincs megfelelője {mode} módban, ezért változatlanul megmaradt."
-            }
+            },
+            "fieldPatternInvalid": "Ez az érték nem tűnik helyesnek ehhez a mezőhöz",
+            "puterUsernameIsEmail": "Ez egy e-mail-cím: a Puter az Ön Puter-felhasználónevét kéri (Settings > Account > Username)",
+            "resetEndpointToDefault": "Alapértelmezett visszaállítása",
+            "fieldExpectsEmail": "Ez a mező a fiókja e-mail-címét várja",
+            "fieldNotEmail": "Itt a felhasználónevét adja meg, ne az e-mail-címét",
+            "fieldAwsAccessKeyId": "Az AWS access key ID AKIA vagy ASIA prefixszel kezdődik és 20 karakter hosszú",
+            "fieldR2AccountId": "A Cloudflare fiókazonosító 32 hexadecimális karakter"
+        },
+        "connectUrl": {
+            "title": "Csatlakozás URL-hez",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "A bejelentkezési sémák a megfelelő mentett profilt nyitják meg",
+            "password": "Jelszó (opcionális, a széfbe mentve)",
+            "inlinePasswordWarning": "Ez az URL nyílt szövegben tartalmazza a jelszót. Használd a Jelszó mezőt vagy egy mentett profilt, hogy a jelszó ne kerüljön az URL-be.",
+            "saveToServers": "Mentés a Saját kiszolgálók közé",
+            "profileName": "Profil neve",
+            "saveSignInHint": "A bejelentkezési sémák egy meglévő mentett profilt nyitnak meg"
         },
         "browser": {
             "remote": "Távoli",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "{count} átvitel helyreállítva. A folytatás szükség esetén csatlakozik a mentett kiszolgálóhoz, majd újrafuttatja őket. Az elvetés eltávolítja őket.",
             "resumeRestoredAll": "Összes folytatása",
             "discardRestored": "Elvetés",
-            "resumeConnectConfirm": "Csatlakozás a(z) „{name}” kiszolgálóhoz és {count} átvitel folytatása?",
             "connectAndResume": "Csatlakozás és folytatás",
             "resumeNeedsConnection": "Először csatlakozzon egy kiszolgálóhoz, majd folytassa ezt az átvitelt.",
             "resumeNoProfile": "Ehhez az átvitelhez nincs mentett kiszolgálóprofil. Csatlakozzon manuálisan, majd folytassa.",
@@ -771,7 +787,9 @@
             "failedCount": "Sikertelen: {count}",
             "queuedForAnotherServer": "Nem indult el: ez az átvitel egy másik szerverhez vagy fiókhoz volt sorba állítva. Váltson vissza a lapjára, majd próbálja újra.",
             "queuedOverlayChanged": "Nem indult el: a titkosított overlay, amely alatt ezt az átvitelt sorba állították, zárolva van, vagy már nem fedi le ezt a mappát. Oldja fel azon a szerveren, majd próbálja újra.",
-            "pasteFromAnotherServer": "Nincs beillesztve: ezeket a fájlokat egy most nem aktív szerveren, fiókban vagy titkosított rétegen vágták ki vagy másolták. Váltson vissza a lapjára, majd illessze be újra."
+            "pasteFromAnotherServer": "Nincs beillesztve: ezeket a fájlokat egy most nem aktív szerveren, fiókban vagy titkosított rétegen vágták ki vagy másolták. Váltson vissza a lapjára, majd illessze be újra.",
+            "resumeConnectConfirm_one": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?",
+            "resumeConnectConfirm_many": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?"
         },
         "settings": {
             "title": "Beállítások",
@@ -1439,7 +1457,14 @@
             "templateLogImported": "Konfigurációs sablon importálva: {imported} importálva, {skipped} kihagyva, {invalid} érvénytelen",
             "templateLogBlocks": "Blokkok: {blocks}",
             "templateDuplicateInTemplate": "duplikátum a sablonban",
-            "templateSelectProfile": "{name} importálása"
+            "templateSelectProfile": "{name} importálása",
+            "exportAccountUnbound": "A profillista nincs fiókhoz kötve; semmi sem került exportálásra.",
+            "exportAccountChanged": "Az aktív fiók megváltozott; semmi sem került exportálásra.",
+            "exportAccountChangedDuringSave": "Az aktív fiók megváltozott, miközben a mentési párbeszédpanel nyitva volt; semmi sem került exportálásra.",
+            "autostartStoreDesc": "A Microsoft Store verzióban az indítást a csomag kezeli (StartupTask).",
+            "autostartStoreDisabledByUser": "Az indítás ki van kapcsolva az AeroFTP számára a Windowsban. Kapcsolja be a Feladatkezelő > Indítási alkalmazások alatt, majd nyissa meg újra a Beállításokat.",
+            "autostartStoreDisabledByPolicy": "Az indítást egy eszközszabályzat (csoportházirend) blokkolja. Forduljon a rendszergazdához.",
+            "fileAssociationIntegrationStore": "A fájltípusokat a Microsoft Store csomag regisztrálja; módosítsa az alapértelmezéseket a Beállítások > Alkalmazások > Alapértelmezett alkalmazások helyen."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2137,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} ({percent}% növekedés)",
             "extract_details": "{input} → {output} (kibontva)",
             "download_details": "({size}, {seconds} mp alatt)",
-            "transfer_details": "({size}, {time} alatt)"
+            "transfer_details": "({size}, {time} alatt)",
+            "download_error_reason": "{filename} letöltése sikertelen: {reason}",
+            "upload_error_reason": "{filename} feltöltése sikertelen: {reason}"
         },
         "protocol": {
             "selectProtocol": "Protokoll kiválasztása...",
@@ -2292,6 +2319,7 @@
             "infinicloudDiscovering": "InfiniCloud csomópontszerver felfedezése...",
             "rebexDemoDisclaimer": "Csak olvasható demókiszolgáló a Rebex-től. A Rebex .NET könyvtárakat és kiszolgálókat fejleszt biztonságos fájlátvitelhez (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Csatlakozás bármely S3-kompatibilis tárolószolgáltatáshoz",
+            "discoverSwiftGeneric": "Saját üzemeltetésű OpenStack Swift objektumtároló (Keystone v2 vagy TempAuth)",
             "discoverCustomWebdav": "Csatlakozás bármely WebDAV-kompatibilis szerverhez",
             "discoverAmazonS3": "Amazon Web Services S3 felhőalapú objektumtárolás",
             "discoverGoogleCloudStorage": "Google Cloud S3-kompatibilis objektumtárolás (5 GB ingyenes)",
@@ -2433,7 +2461,7 @@
             "trustPasvAddressHelp": "Ki: az adatkapcsolatok arra a gazdagépre mennek, amelyhez csatlakozott, ahogy a curl is teszi. Csak olyan szervernél kapcsolja be, amely más címről küldi az adatokat.",
             "discoverFastly": "Fastly Object Storage: S3-kompatibilis tárhely 12 régióban (5 GB ingyenes, kártya szükséges)",
             "discoverNeon": "Neon Object Storage: S3-kompatibilis tárhely projekti áganként (5 GB ingyen projektenként)",
-            "discoverPuter": "Puter felhőalapú tároló WebDAV-on keresztül (25 MB ingyenes, kártya nélkül)",
+            "discoverPuter": "Puter felhőalapú tároló WebDAV-on keresztül (200 MB ingyenes, kártya nélkül)",
             "discoverLifetimeCloud": "LifetimeCloud tárhely WebDAV-on keresztül (1 GB ingyen, kártya nélkül)",
             "discoverCoritan": "Coritan Object Storage: S3-kompatibilis tárhely 6 régióban (10 GB ingyenes, kártya nélkül)",
             "discoverMurena": "Murena Workspace (1 GB ingyenes, Nextcloud-alapú, EU)"
@@ -4209,7 +4237,8 @@
             "invalid2FACode": "Érvénytelen 2FA kód. Kérjük, próbálja újra.",
             "lockFailed": "A zárolás sikertelen. Lehet, hogy a fiókja vagy a széfje már zárolva van. Újrapróbálkozás előtt ellenőrizze az állapotukat.",
             "lockNotConfigured": "Nincs zárolható feloldott fiók vagy mesterjelszóval védett széf.",
-            "lockContextChanged": "A kérés során megváltozott a fiók vagy a zárolási beállítások. Újrapróbálkozás előtt ellenőrizze az aktuális állapotot."
+            "lockContextChanged": "A kérés során megváltozott a fiók vagy a zárolási beállítások. Újrapróbálkozás előtt ellenőrizze az aktuális állapotot.",
+            "throttled": "Túl sok hibás jelszó. Próbálja újra {seconds} mp múlva."
         },
         "folderOverwrite": {
             "title": "A mappa már létezik",
@@ -4543,7 +4572,9 @@
                 "knownHostsExists": "Létezik (~/.ssh/known_hosts)",
                 "snapPackage": "Snap csomag",
                 "tauriRuntime": "Tauri futtatókörnyezet",
-                "browser": "Böngésző"
+                "browser": "Böngésző",
+                "installFormat": "Telepítés",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Minden szint",
@@ -4609,6 +4640,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Csatlakozás URL-hez...",
             "file": "Fájl",
             "edit": "Szerkesztés",
             "view": "Nézet",
@@ -4963,7 +4995,8 @@
             "relocateAlreadyPresent": "A(z) „{name}” már mentve van itt: {user}",
             "relocateError": "A kiszolgálót nem sikerült átvinni: {error}",
             "relocateWrongPassword": "Helytelen jelszó a következőhöz: {user}.",
-            "relocateSecretsNotCopied": "A(z) „{name}” megérkezett ide: {user}, de a mentett jelszava vagy tokenje nem, ezért ott újra kérni fogja őket."
+            "relocateSecretsNotCopied": "A(z) „{name}” megérkezett ide: {user}, de a mentett jelszava vagy tokenje nem, ezért ott újra kérni fogja őket.",
+            "relocateMovedCleanupFailed": "A(z) \"{name}\" átkerült {user} fiókjához, de a Proton Drive-munkamenetét nem sikerült eltávolítani a forrásfiókról."
         },
         "cyberTools": {
             "title": "Biztonsági eszközök",
@@ -5924,7 +5957,9 @@
                 "months": "{count} hó"
             },
             "demoTabLabel": "Bemutató: {protocol}",
-            "newTabLabel": "Új: {name}"
+            "newTabLabel": "Új: {name}",
+            "protonSessionEndsAtUnlock": "Ennek a profilnak a Proton-munkamenete a fiók következő feloldásakor véget ér, hacsak nem használja egy másik fiók ezen a számítógépen.",
+            "profileSecretsNotRemoved": "A profil el lett távolítva, de néhány mentett hitelesítő adatát nem sikerült törölni a széfből."
         },
         "gitlab": {
             "projectPath": "Projekt útvonal",

@@ -69,6 +69,38 @@ mod tests {
         );
     }
 
+    /// russh 0.66 makes 3DES, DSA and sntrup opt-in. The shared client must
+    /// keep advertising the same cipher list as 0.65, and must not grow a
+    /// legacy algorithm just because the crate bumped.
+    #[test]
+    fn shared_policy_keeps_legacy_algorithms_opt_in() {
+        let configured = preferred();
+        let ciphers: Vec<&str> = configured.cipher.iter().map(|name| name.as_ref()).collect();
+        assert_eq!(
+            ciphers,
+            [
+                "chacha20-poly1305@openssh.com",
+                "aes256-gcm@openssh.com",
+                "aes256-ctr",
+                "aes192-ctr",
+                "aes128-ctr",
+            ]
+        );
+        let kex: Vec<&str> = configured.kex.iter().map(|name| name.as_ref()).collect();
+        assert!(kex.iter().all(|name| !name.contains("sntrup")));
+        let keys: Vec<&str> = configured.key.iter().map(|algo| algo.as_str()).collect();
+        assert!(keys.iter().all(|name| *name != "ssh-dss"));
+        assert!(keys.starts_with(&[
+            "ssh-ed25519",
+            "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp384",
+            "ecdsa-sha2-nistp521",
+            "rsa-sha2-512",
+            "rsa-sha2-256",
+            "ssh-rsa",
+        ]));
+    }
+
     #[test]
     fn without_gex_nist_ecdh_still_precedes_the_extension_markers() {
         let configured = with_nist_ecdh(Preferred {

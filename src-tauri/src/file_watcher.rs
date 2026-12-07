@@ -2,14 +2,16 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 // AeroSync Filesystem Watcher
-// Dropbox-style real-time change detection using notify v6 + notify-debouncer-full 0.6
+// Dropbox-style real-time change detection using notify 9 + notify-debouncer-full 0.8
 // Replaces dead watcher.rs (226 lines) with production-grade implementation
 
 #[cfg(test)]
 use notify::event::{CreateKind, RemoveKind};
 use notify::event::{ModifyKind, RenameMode};
-use notify::{Config, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher};
-use notify_debouncer_full::{new_debouncer, DebounceEventResult, Debouncer, RecommendedCache};
+use notify::{
+    Config, EventKind, EventKindMask, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher,
+};
+use notify_debouncer_full::{new_debouncer_opt, DebounceEventResult, Debouncer, RecommendedCache};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -289,8 +291,27 @@ fn error_loses_events(error: &notify::Error) -> bool {
         notify::ErrorKind::Io(io) => io.kind() != std::io::ErrorKind::NotFound,
         notify::ErrorKind::Generic(_)
         | notify::ErrorKind::InvalidConfig(_)
-        | notify::ErrorKind::MaxFilesWatch => true,
+        | notify::ErrorKind::MaxFilesWatch
+        | notify::ErrorKind::WatchStartFailed => true,
+        // `ErrorKind` is non-exhaustive: a kind added later is not explained,
+        // so it counts as lost events and the consumer rescans.
+        _ => true,
     }
+}
+
+/// The debouncer settings of the native watcher. The tick never exceeds the
+/// quiet period, which the debouncer refuses (a 100 ms debounce would fail to
+/// start with the 250 ms default tick). The backend reports the core kinds
+/// plus a close after a write: a program that writes through a memory map
+/// produces nothing else, while an open or a read-only close changes nothing.
+/// notify-debouncer-full 0.8 drops every access kind by default.
+fn debouncer_config(timeout: Duration) -> notify_debouncer_full::Config {
+    notify_debouncer_full::Config::default()
+        .with_timeout(timeout)
+        .with_tick_rate(DEBOUNCE_TICK_RATE.min(timeout))
+        .with_notify_config(
+            Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -448,9 +469,8 @@ impl FileWatcher {
 
         let lost_events = self.lost_events.clone();
         let debounce_timeout = self.debounce_timeout;
-        let mut debouncer = new_debouncer(
-            debounce_timeout,
-            Some(DEBOUNCE_TICK_RATE),
+        let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, RecommendedCache>(
+            debouncer_config(debounce_timeout),
             move |result: DebounceEventResult| {
                 match result {
                     Ok(events) => {
@@ -498,6 +518,7 @@ impl FileWatcher {
                     }
                 }
             },
+            RecommendedCache::new(),
         )
         .map_err(|e| format!("Failed to create debounced watcher: {}", e))?;
 
@@ -856,6 +877,81 @@ mod tests {
             notify::ErrorKind::MaxFilesWatch
         )));
         assert!(error_loses_events(&notify::Error::generic("queue")));
+        // FSEvents could not start the stream: the tree is not watched at all.
+        assert!(error_loses_events(&notify::Error::new(
+            notify::ErrorKind::WatchStartFailed
+        )));
+    }
+
+    /// The tick follows a quiet period shorter than the default tick, and the
+    /// backend keeps the close after a write while dropping opens and
+    /// read-only closes.
+    #[test]
+    fn the_debouncer_config_keeps_close_after_write_and_a_valid_tick() {
+        let kinds = EventKindMask::CORE | EventKindMask::ACCESS_CLOSE;
+        let expected = |timeout: Duration, tick: Duration| {
+            notify_debouncer_full::Config::default()
+                .with_timeout(timeout)
+                .with_tick_rate(tick)
+                .with_notify_config(Config::default().with_event_kinds(kinds))
+        };
+        assert_eq!(
+            debouncer_config(DEBOUNCE_TIMEOUT),
+            expected(DEBOUNCE_TIMEOUT, DEBOUNCE_TICK_RATE)
+        );
+        let short = Duration::from_millis(100);
+        assert_eq!(debouncer_config(short), expected(short, short));
+        assert!(!kinds.contains(EventKindMask::ACCESS_OPEN));
+        assert!(!kinds.contains(EventKindMask::ACCESS_CLOSE_NOWRITE));
+    }
+
+    /// The real native watcher on inotify: a read (an open and a read-only
+    /// close) reaches nothing, while a file opened for writing and closed
+    /// with nothing written (an open and a close after a write, as a
+    /// memory-mapped write) is delivered. `collect_changes` does not filter
+    /// access kinds itself, so the backend mask is what decides both.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_native_watcher_drops_reads_and_delivers_a_close_after_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mapped.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut watcher = FileWatcher::new(tx).with_debounce_ms(100);
+        watcher.start_native(dir.path()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(rx.try_recv().is_err(), "a read was delivered");
+
+        drop(std::fs::OpenOptions::new().write(true).open(&file).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let event = loop {
+            match rx.try_recv() {
+                Ok(event) => break event,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(e) => panic!("a close after a write was not delivered: {e:?}"),
+            }
+        };
+        assert!(
+            event.paths.iter().any(|p| p.ends_with("mapped.bin")),
+            "{event:?}"
+        );
+        watcher.stop();
+    }
+
+    /// The shortest debounce the setting accepts starts a real watcher: the
+    /// debouncer refuses a tick longer than its quiet period.
+    #[test]
+    fn the_shortest_debounce_starts_a_native_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let mut watcher = FileWatcher::new(tx).with_debounce_ms(0);
+        watcher.start_native(dir.path()).unwrap();
+        watcher.stop();
     }
 
     /// A full channel drops the event; the flag is what tells the consumer.

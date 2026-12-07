@@ -398,7 +398,24 @@
                 "refused": "Ez da modua aldatu",
                 "copyKeptTitle": "Hasierako karpeta mantendu da",
                 "copyKept": "{path} hasierako karpetak ez du baliokiderik {mode} moduan, eta dagoen bezala mantendu da."
-            }
+            },
+            "fieldPatternInvalid": "Balio hau ez da zuzena eremu honetarako",
+            "puterUsernameIsEmail": "Hau e-posta helbide bat da: Puter-ek zure Puter erabiltzaile-izena behar du (Settings > Account > Username)",
+            "resetEndpointToDefault": "Berrezarri balio lehenetsia",
+            "fieldExpectsEmail": "Eremu honek zure kontuko e-posta helbidea espero du",
+            "fieldNotEmail": "Erabili hemen zure erabiltzaile-izena, ez e-posta",
+            "fieldAwsAccessKeyId": "AWS access key ID bat AKIA edo ASIA-rekin hasten da eta 20 karaktere ditu",
+            "fieldR2AccountId": "Cloudflare kontuko IDak 32 karaktere hamaseitarrak ditu"
+        },
+        "connectUrl": {
+            "title": "Konektatu URL batera",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Saioa hasteko eskemek dagokion gordetako profila irekitzen dute",
+            "password": "Pasahitza (hautazkoa, kutxan gordea)",
+            "inlinePasswordWarning": "URL honek pasahitza testu irekian darama. Erabili pasahitzaren eremua edo gordetako profil bat, sekretua URL-an ez izateko.",
+            "saveToServers": "Gorde Nire zerbitzarietan",
+            "profileName": "Profilaren izena",
+            "saveSignInHint": "Saioa hasteko eskemek gordetako profil bat irekitzen dute"
         },
         "browser": {
             "remote": "Urrunekoa",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "{count} transferentzia leheneratu dira. Berrekin behar izanez gero gordetako zerbitzarira konektatzen da, eta ondoren berriro exekutatzen ditu. Baztertu haiek kentzen ditu.",
             "resumeRestoredAll": "Berrekin denak",
             "discardRestored": "Baztertu",
-            "resumeConnectConfirm": "\"{name}\"-ra konektatu eta {count} transferentzia berrekin?",
             "connectAndResume": "Konektatu eta berrekin",
             "resumeNeedsConnection": "Konektatu lehenik zerbitzari batera, eta ondoren berrekin transferentzia hau.",
             "resumeNoProfile": "Transferentzia honek ez du gordetako zerbitzari-profilik. Konektatu eskuz, eta ondoren berrekin.",
@@ -771,7 +787,9 @@
             "failedCount": "Huts eginda: {count}",
             "queuedForAnotherServer": "Ez da hasi: transferentzia hau beste zerbitzari edo kontu baterako ilaran zegoen. Itzuli bere fitxara eta saiatu berriro.",
             "queuedOverlayChanged": "Ez da hasi: transferentzia hau ilaran jarri zen overlay zifratua blokeatuta dago edo ez du karpeta hau estaltzen jada. Desblokeatu zerbitzari horretan, eta saiatu berriro.",
-            "pasteFromAnotherServer": "Ez da itsatsi: fitxategi hauek orain aktibo ez dagoen zerbitzari, kontu edo geruza zifratu batean ebaki edo kopiatu ziren. Itzuli bere fitxara eta itsatsi berriro."
+            "pasteFromAnotherServer": "Ez da itsatsi: fitxategi hauek orain aktibo ez dagoen zerbitzari, kontu edo geruza zifratu batean ebaki edo kopiatu ziren. Itzuli bere fitxara eta itsatsi berriro.",
+            "resumeConnectConfirm_one": "Konektatu \"{name}\"-ra eta berreskuratu {count} transferentzia?",
+            "resumeConnectConfirm_many": "Konektatu \"{name}\"-ra eta berreskuratu {count} transferentzia?"
         },
         "settings": {
             "title": "Ezarpenak",
@@ -1439,7 +1457,14 @@
             "templateLogImported": "Konfigurazio-txantiloia inportatu da: {imported} inportatuta, {skipped} saltatuta, {invalid} baliogabe",
             "templateLogBlocks": "Blokeak: {blocks}",
             "templateDuplicateInTemplate": "bikoiztua txantiloian",
-            "templateSelectProfile": "Inportatu {name}"
+            "templateSelectProfile": "Inportatu {name}",
+            "exportAccountUnbound": "Profilen zerrenda ez dago kontu bati lotuta; ezer ez da esportatu.",
+            "exportAccountChanged": "Kontu aktiboa aldatu da; ezer ez da esportatu.",
+            "exportAccountChangedDuringSave": "Kontu aktiboa aldatu da gorde elkarrizketa irekitakoan; ezer ez da esportatu.",
+            "autostartStoreDesc": "Microsoft Store bertsioan, saioa hastean abiaraztea paketeak kudeatzen du (StartupTask).",
+            "autostartStoreDisabledByUser": "AeroFTP-ren abiaraztea desaktibatuta dago Windows-en. Aktibatu Ataza-kudeatzailea > Abioko aplikazioak atalean, eta ireki berriro Ezarpenak.",
+            "autostartStoreDisabledByPolicy": "Abiaraztea gailuaren gidalerro batek blokeatu du (talde-gidalerroa). Jarri harremanetan administratzailearekin.",
+            "fileAssociationIntegrationStore": "Fitxategi motak Microsoft Store paketeak erregistratzen ditu; aldatu lehenetsiak Ezarpenak > Aplikazioak > Aplikazio lehenetsiak atalean."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2137,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (%{percent} handitu da)",
             "extract_details": "{input} → {output} (zabalduta)",
             "download_details": "({size} {seconds} s-tan)",
-            "transfer_details": "({size} {time} denboran)"
+            "transfer_details": "({size} {time} denboran)",
+            "download_error_reason": "{filename} deskargatzeak huts egin du: {reason}",
+            "upload_error_reason": "{filename} igotzeak huts egin du: {reason}"
         },
         "protocol": {
             "selectProtocol": "Aukeratu protokoloa...",
@@ -2292,6 +2319,7 @@
             "infinicloudDiscovering": "InfiniCloud nodo zerbitzaria bilatzen...",
             "rebexDemoDisclaimer": "Rebex-ek eskainitako irakurtzeko soilik den demo zerbitzaria. Rebex-ek fitxategi-transferentzia segurua (SFTP, FTP/S, SSH) egiteko .NET liburutegiak eta zerbitzariak garatzen ditu.",
             "discoverCustomS3": "Konektatu edozein S3-rekin bateragarria den biltegiratze-zerbitzura",
+            "discoverSwiftGeneric": "Auto-ostatutako OpenStack Swift objektu biltegiratzea (Keystone v2 edo TempAuth)",
             "discoverCustomWebdav": "Konektatu edozein WebDAV-rekin bateragarria den zerbitzarira",
             "discoverAmazonS3": "Amazon Web Services S3 hodei-objektu biltegiratzea",
             "discoverGoogleCloudStorage": "Google Cloud S3-rekin bateragarria den objektu biltegiratzea (5 GB doan)",
@@ -2433,7 +2461,7 @@
             "trustPasvAddressHelp": "Desaktibatuta: datu-konexioak konektatu zaren ostalarira doaz, curl-ek egiten duen bezala. Aktibatu soilik datuak beste helbide batetik bidaltzen dituen zerbitzari baterako.",
             "discoverFastly": "Fastly Object Storage: S3rekin bateragarria den biltegiratzea 12 eskualdetan (5 GB doan, txartela behar da)",
             "discoverNeon": "Neon Object Storage: S3-rekin bateragarria den biltegiratzea proiektu-adar bakoitzerako (5 GB doan proiektu bakoitzeko)",
-            "discoverPuter": "Puter hodei-urrunera WebDAV bidez (25 MB doan, txartelik gabe)",
+            "discoverPuter": "Puter hodei-urrunera WebDAV bidez (200 MB doan, txartelik gabe)",
             "discoverLifetimeCloud": "LifetimeCloud biltegiratzea WebDAV bidez (1 GB doan, txartelik gabe)",
             "discoverCoritan": "Coritan Object Storage: S3rekin bateragarria den biltegiratzea 6 eskualdetan (10 GB doan, txartelik gabe)",
             "discoverMurena": "Murena Workspace (1 GB doan, Nextcloud-ean oinarritua, EU)"
@@ -4209,7 +4237,8 @@
             "invalid2FACode": "2FA kode baliogabea. Mesedez, saiatu berriro.",
             "lockFailed": "Blokeoak huts egin du. Baliteke zure kontua edo kutxa gotorra dagoeneko blokeatuta egotea. Egiaztatu haien egoera berriro saiatu aurretik.",
             "lockNotConfigured": "Ez dago blokeatzeko kontu desblokeaturik edo pasahitz nagusidun kutxa gotorrik erabilgarri.",
-            "lockContextChanged": "Kontua edo blokeo-ezarpenak aldatu dira eskaeran zehar. Egiaztatu uneko egoera berriro saiatu aurretik."
+            "lockContextChanged": "Kontua edo blokeo-ezarpenak aldatu dira eskaeran zehar. Egiaztatu uneko egoera berriro saiatu aurretik.",
+            "throttled": "Pasahitz oker gehiegi. Saiatu berriro {seconds} s barru."
         },
         "folderOverwrite": {
             "title": "Karpeta badago lehendik",
@@ -4543,7 +4572,9 @@
                 "knownHostsExists": "Existitzen da (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Paketea",
                 "tauriRuntime": "Tauri Exekuzio-ingurunea",
-                "browser": "Nabigatzailea"
+                "browser": "Nabigatzailea",
+                "installFormat": "Instalazioa",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Maila Guztiak",
@@ -4609,6 +4640,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Konektatu URL batera...",
             "file": "Fitxategia",
             "edit": "Editatu",
             "view": "Ikusi",
@@ -4963,7 +4995,8 @@
             "relocateAlreadyPresent": "«{name}» dagoeneko gordeta dago {user}(e)n",
             "relocateError": "Ezin izan da zerbitzaria transferitu: {error}",
             "relocateWrongPassword": "Pasahitz okerra {user}(r)entzat.",
-            "relocateSecretsNotCopied": "«{name}» {user}(e)ra iritsi da, baina gordetako pasahitza edo tokena ez, beraz, han berriro eskatuko ditu."
+            "relocateSecretsNotCopied": "«{name}» {user}(e)ra iritsi da, baina gordetako pasahitza edo tokena ez, beraz, han berriro eskatuko ditu.",
+            "relocateMovedCleanupFailed": "\"{name}\" {user} erabiltzailearengana eraman da, baina bere Proton Drive saioa ezin izan da jatorrizko kontutik kendu."
         },
         "cyberTools": {
             "title": "Segurtasun tresnak",
@@ -5943,7 +5976,9 @@
                 "months": "{count} hil."
             },
             "demoTabLabel": "Demoa: {protocol}",
-            "newTabLabel": "Berria: {name}"
+            "newTabLabel": "Berria: {name}",
+            "protonSessionEndsAtUnlock": "Profil honen Proton saioa kontu hau desblokeatzen den hurrengo aldian amaituko da, ordenagailu honetako beste kontu batek erabiltzen ez badu.",
+            "profileSecretsNotRemoved": "Profila kendu da, baina gordetako kredentzial batzuk ezin izan dira kutxa gotorretik ezabatu."
         },
         "gitlab": {
             "projectPath": "Proiektuaren bidea",

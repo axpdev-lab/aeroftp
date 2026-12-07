@@ -398,7 +398,24 @@
                 "refused": "Mode tidak diganti",
                 "copyKeptTitle": "Folder awal dipertahankan",
                 "copyKept": "Folder awal {path} tidak memiliki padanan dalam mode {mode} dan dipertahankan apa adanya."
-            }
+            },
+            "fieldPatternInvalid": "Nilai ini tidak terlihat benar untuk kolom ini",
+            "puterUsernameIsEmail": "Ini adalah alamat email: Puter memerlukan nama pengguna Puter Anda (Settings > Account > Username)",
+            "resetEndpointToDefault": "Setel ulang ke default",
+            "fieldExpectsEmail": "Kolom ini mengharapkan alamat email akun Anda",
+            "fieldNotEmail": "Gunakan nama pengguna Anda di sini, bukan email",
+            "fieldAwsAccessKeyId": "AWS access key ID dimulai dengan AKIA atau ASIA dan 20 karakter",
+            "fieldR2AccountId": "ID akun Cloudflare terdiri dari 32 karakter heksadesimal"
+        },
+        "connectUrl": {
+            "title": "Hubungkan ke URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Skema masuk membuka profil tersimpan yang cocok",
+            "password": "Kata sandi (opsional, disimpan di brankas)",
+            "inlinePasswordWarning": "URL ini memuat kata sandi secara langsung. Gunakan kolom Kata sandi atau profil tersimpan agar rahasia tidak masuk ke URL.",
+            "saveToServers": "Simpan di Server Saya",
+            "profileName": "Nama profil",
+            "saveSignInHint": "Skema masuk membuka profil tersimpan yang sudah ada"
         },
         "browser": {
             "remote": "Jarak Jauh",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "{count} transfer dipulihkan. Lanjutkan terhubung ke server tersimpan jika diperlukan, lalu menjalankannya ulang. Buang menghapusnya.",
             "resumeRestoredAll": "Lanjutkan semua",
             "discardRestored": "Buang",
-            "resumeConnectConfirm": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?",
             "connectAndResume": "Hubungkan & Lanjutkan",
             "resumeNeedsConnection": "Hubungkan ke server terlebih dahulu, lalu lanjutkan transfer ini.",
             "resumeNoProfile": "Transfer ini tidak memiliki profil server tersimpan. Hubungkan secara manual, lalu lanjutkan.",
@@ -771,7 +787,9 @@
             "failedCount": "Gagal: {count}",
             "queuedForAnotherServer": "Tidak dimulai: transfer ini diantrekan untuk server atau akun lain. Kembali ke tab-nya, lalu coba lagi.",
             "queuedOverlayChanged": "Belum dimulai: overlay terenkripsi tempat transfer ini diantrekan terkunci atau tidak lagi mencakup folder ini. Buka kunci di server tersebut, lalu coba lagi.",
-            "pasteFromAnotherServer": "Tidak ditempel: file ini dipotong atau disalin di server, akun, atau overlay terenkripsi yang tidak aktif saat ini. Kembali ke tab-nya, lalu tempel lagi."
+            "pasteFromAnotherServer": "Tidak ditempel: file ini dipotong atau disalin di server, akun, atau overlay terenkripsi yang tidak aktif saat ini. Kembali ke tab-nya, lalu tempel lagi.",
+            "resumeConnectConfirm_one": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?",
+            "resumeConnectConfirm_many": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?"
         },
         "settings": {
             "title": "Pengaturan",
@@ -1439,7 +1457,14 @@
             "templateLogImported": "Templat konfigurasi diimpor: {imported} diimpor, {skipped} dilewati, {invalid} tidak valid",
             "templateLogBlocks": "Blok: {blocks}",
             "templateDuplicateInTemplate": "duplikat dalam templat",
-            "templateSelectProfile": "Impor {name}"
+            "templateSelectProfile": "Impor {name}",
+            "exportAccountUnbound": "Daftar profil tidak terikat ke akun; tidak ada yang diekspor.",
+            "exportAccountChanged": "Akun aktif berubah; tidak ada yang diekspor.",
+            "exportAccountChangedDuringSave": "Akun aktif berubah saat dialog penyimpanan terbuka; tidak ada yang diekspor.",
+            "autostartStoreDesc": "Di build Microsoft Store, startup dikelola oleh paket (StartupTask).",
+            "autostartStoreDisabledByUser": "Startup untuk AeroFTP dimatikan di Windows. Aktifkan di Pengelola Tugas > Aplikasi startup, lalu buka lagi Pengaturan.",
+            "autostartStoreDisabledByPolicy": "Startup diblokir oleh kebijakan perangkat (kebijakan grup). Hubungi administrator Anda.",
+            "fileAssociationIntegrationStore": "Jenis file didaftarkan oleh paket Microsoft Store; ubah default di Pengaturan > Aplikasi > Aplikasi default."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2137,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (bertambah {percent}%)",
             "extract_details": "{input} → {output} (diekstrak)",
             "download_details": "({size} dalam {seconds} dtk)",
-            "transfer_details": "({size} dalam {time})"
+            "transfer_details": "({size} dalam {time})",
+            "download_error_reason": "Gagal mengunduh {filename}: {reason}",
+            "upload_error_reason": "Gagal mengunggah {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Pilih protokol...",
@@ -2292,6 +2319,7 @@
             "infinicloudDiscovering": "Menemukan server node InfiniCloud...",
             "rebexDemoDisclaimer": "Server demo hanya-baca yang disediakan oleh Rebex. Rebex mengembangkan pustaka dan server .NET untuk transfer file yang aman (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Hubungkan ke layanan penyimpanan S3-kompatibel mana pun",
+            "discoverSwiftGeneric": "Penyimpanan objek OpenStack Swift self-hosted (Keystone v2 atau TempAuth)",
             "discoverCustomWebdav": "Hubungkan ke server WebDAV-kompatibel mana pun",
             "discoverAmazonS3": "Amazon Web Services S3 penyimpanan objek cloud",
             "discoverGoogleCloudStorage": "Google Cloud penyimpanan objek S3-kompatibel (5 GB gratis)",
@@ -2433,7 +2461,7 @@
             "trustPasvAddressHelp": "Nonaktif: koneksi data menuju host tempat Anda terhubung, seperti yang dilakukan curl. Aktifkan hanya untuk server yang mengirim data dari alamat lain.",
             "discoverFastly": "Fastly Object Storage: penyimpanan kompatibel S3 di 12 wilayah (5 GB gratis, perlu kartu)",
             "discoverNeon": "Neon Object Storage: penyimpanan kompatibel S3 untuk setiap cabang proyek (5 GB gratis per proyek)",
-            "discoverPuter": "Penyimpanan cloud Puter melalui WebDAV (25 MB gratis, tanpa kartu)",
+            "discoverPuter": "Penyimpanan cloud Puter melalui WebDAV (200 MB gratis, tanpa kartu)",
             "discoverLifetimeCloud": "Penyimpanan LifetimeCloud melalui WebDAV (1 GB gratis, tanpa kartu)",
             "discoverCoritan": "Coritan Object Storage: penyimpanan kompatibel S3 di 6 wilayah (10 GB gratis, tanpa kartu)",
             "discoverMurena": "Murena Workspace (1 GB gratis, berbasis Nextcloud, EU)"
@@ -4209,7 +4237,8 @@
             "invalid2FACode": "Kode 2FA tidak valid. Silakan coba lagi.",
             "lockFailed": "Penguncian gagal. Akun atau brankas Anda mungkin sudah terkunci. Periksa statusnya sebelum mencoba lagi.",
             "lockNotConfigured": "Tidak ada akun yang terbuka atau brankas dengan kata sandi utama yang tersedia untuk dikunci.",
-            "lockContextChanged": "Akun atau pengaturan penguncian berubah selama permintaan. Periksa keadaan saat ini sebelum mencoba lagi."
+            "lockContextChanged": "Akun atau pengaturan penguncian berubah selama permintaan. Periksa keadaan saat ini sebelum mencoba lagi.",
+            "throttled": "Terlalu banyak kata sandi salah. Coba lagi dalam {seconds} dtk."
         },
         "folderOverwrite": {
             "title": "Folder Sudah Ada",
@@ -4543,7 +4572,9 @@
                 "knownHostsExists": "Ada (~/.ssh/known_hosts)",
                 "snapPackage": "Paket Snap",
                 "tauriRuntime": "Runtime Tauri",
-                "browser": "Browser"
+                "browser": "Browser",
+                "installFormat": "Instalasi",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Semua Level",
@@ -4609,6 +4640,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Hubungkan ke URL...",
             "file": "File",
             "edit": "Edit",
             "view": "Tampilan",
@@ -4963,7 +4995,8 @@
             "relocateAlreadyPresent": "\"{name}\" sudah tersimpan di {user}",
             "relocateError": "Server tidak dapat ditransfer: {error}",
             "relocateWrongPassword": "Kata sandi salah untuk {user}.",
-            "relocateSecretsNotCopied": "\"{name}\" sudah sampai ke {user}, tetapi kata sandi atau token yang tersimpan tidak ikut sampai, sehingga akan diminta lagi di sana."
+            "relocateSecretsNotCopied": "\"{name}\" sudah sampai ke {user}, tetapi kata sandi atau token yang tersimpan tidak ikut sampai, sehingga akan diminta lagi di sana.",
+            "relocateMovedCleanupFailed": "\"{name}\" dipindahkan ke {user}, tetapi sesi Proton Drive-nya tidak dapat dihapus dari akun sumber."
         },
         "cyberTools": {
             "title": "Alat Keamanan",
@@ -5924,7 +5957,9 @@
                 "months": "{count} bln"
             },
             "demoTabLabel": "Demo: {protocol}",
-            "newTabLabel": "Baru: {name}"
+            "newTabLabel": "Baru: {name}",
+            "protonSessionEndsAtUnlock": "Sesi Proton profil ini berakhir saat akun ini dibuka kuncinya berikutnya, kecuali akun lain di komputer ini menggunakannya.",
+            "profileSecretsNotRemoved": "Profil telah dihapus, tetapi beberapa kredensial tersimpannya tidak dapat dihapus dari brankas."
         },
         "gitlab": {
             "projectPath": "Jalur Proyek",

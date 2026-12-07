@@ -398,7 +398,24 @@
                 "refused": "Der Modus wurde nicht gewechselt",
                 "copyKeptTitle": "Startordner beibehalten",
                 "copyKept": "Der Startordner {path} hat im Modus {mode} keine Entsprechung und wurde unverändert beibehalten."
-            }
+            },
+            "fieldPatternInvalid": "Dieser Wert sieht für dieses Feld nicht richtig aus",
+            "puterUsernameIsEmail": "Dies ist eine E-Mail-Adresse: Puter benötigt Ihren Puter-Benutzernamen (Settings > Account > Username)",
+            "resetEndpointToDefault": "Auf Standard zurücksetzen",
+            "fieldExpectsEmail": "Dieses Feld erwartet die E-Mail-Adresse Ihres Kontos",
+            "fieldNotEmail": "Verwenden Sie hier Ihren Benutzernamen, nicht Ihre E-Mail-Adresse",
+            "fieldAwsAccessKeyId": "Eine AWS Access Key ID beginnt mit AKIA oder ASIA und hat 20 Zeichen",
+            "fieldR2AccountId": "Die Cloudflare-Konto-ID hat 32 hexadezimale Zeichen"
+        },
+        "connectUrl": {
+            "title": "Mit URL verbinden",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Anmeldeschemata öffnen das passende gespeicherte Profil",
+            "password": "Passwort (optional, im Tresor gespeichert)",
+            "inlinePasswordWarning": "Diese URL enthält ein Passwort im Klartext. Verwenden Sie das Passwortfeld oder ein gespeichertes Profil, damit das Passwort nicht in der URL steht.",
+            "saveToServers": "In „Meine Server“ speichern",
+            "profileName": "Profilname",
+            "saveSignInHint": "Anmeldeschemata öffnen ein vorhandenes gespeichertes Profil"
         },
         "browser": {
             "remote": "Remote",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "{count} Übertragung(en) wurden wiederhergestellt. Fortsetzen verbindet bei Bedarf mit dem gespeicherten Server und führt sie dann erneut aus. Verwerfen entfernt sie.",
             "resumeRestoredAll": "Alle fortsetzen",
             "discardRestored": "Verwerfen",
-            "resumeConnectConfirm": "Mit „{name}“ verbinden und {count} Übertragung(en) fortsetzen?",
             "connectAndResume": "Verbinden & fortsetzen",
             "resumeNeedsConnection": "Verbinden Sie sich zuerst mit einem Server, und setzen Sie diese Übertragung dann fort.",
             "resumeNoProfile": "Diese Übertragung hat kein gespeichertes Serverprofil. Manuell verbinden, dann fortsetzen.",
@@ -771,7 +787,9 @@
             "failedCount": "Fehlgeschlagen: {count}",
             "queuedForAnotherServer": "Nicht gestartet: Diese Übertragung war für einen anderen Server oder ein anderes Konto eingereiht. Wechseln Sie zurück zu dessen Tab und versuchen Sie es erneut.",
             "queuedOverlayChanged": "Nicht gestartet: Das verschlüsselte Overlay, unter dem diese Übertragung eingereiht wurde, ist gesperrt oder deckt diesen Ordner nicht mehr ab. Entsperre es auf diesem Server und versuche es dann erneut.",
-            "pasteFromAnotherServer": "Nicht eingefügt: Diese Dateien wurden auf einem Server, Konto oder verschlüsselten Overlay ausgeschnitten oder kopiert, das jetzt nicht aktiv ist. Wechseln Sie zurück zu dessen Tab und fügen Sie sie erneut ein."
+            "pasteFromAnotherServer": "Nicht eingefügt: Diese Dateien wurden auf einem Server, Konto oder verschlüsselten Overlay ausgeschnitten oder kopiert, das jetzt nicht aktiv ist. Wechseln Sie zurück zu dessen Tab und fügen Sie sie erneut ein.",
+            "resumeConnectConfirm_one": "Mit \"{name}\" verbinden und {count} Übertragung fortsetzen?",
+            "resumeConnectConfirm_many": "Mit \"{name}\" verbinden und {count} Übertragungen fortsetzen?"
         },
         "settings": {
             "title": "Einstellungen",
@@ -1439,7 +1457,14 @@
             "templateLogImported": "Konfigurationsvorlage importiert: {imported} importiert, {skipped} übersprungen, {invalid} ungültig",
             "templateLogBlocks": "Blöcke: {blocks}",
             "templateDuplicateInTemplate": "Duplikat in Vorlage",
-            "templateSelectProfile": "{name} importieren"
+            "templateSelectProfile": "{name} importieren",
+            "exportAccountUnbound": "Die Profilliste ist mit keinem Konto verknüpft; es wurde nichts exportiert.",
+            "exportAccountChanged": "Das aktive Konto hat sich geändert; es wurde nichts exportiert.",
+            "exportAccountChangedDuringSave": "Das aktive Konto hat sich geändert, während das Speicherdialogfenster geöffnet war; es wurde nichts exportiert.",
+            "autostartStoreDesc": "In der Microsoft Store-Version wird der Start vom Paket verwaltet (StartupTask).",
+            "autostartStoreDisabledByUser": "Der Start ist für AeroFTP in Windows deaktiviert. Aktivieren Sie ihn in Task-Manager > Start-Apps und öffnen Sie dann die Einstellungen erneut.",
+            "autostartStoreDisabledByPolicy": "Der Start wird durch eine Geräterichtlinie blockiert (Gruppenrichtlinie). Wenden Sie sich an Ihren Administrator.",
+            "fileAssociationIntegrationStore": "Dateitypen werden vom Microsoft Store-Paket registriert; ändern Sie die Standardeinstellungen unter Einstellungen > Apps > Standard-Apps."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2137,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} ({percent}% größer)",
             "extract_details": "{input} → {output} (entpackt)",
             "download_details": "({size} in {seconds} s)",
-            "transfer_details": "({size} in {time})"
+            "transfer_details": "({size} in {time})",
+            "download_error_reason": "Download von {filename} fehlgeschlagen: {reason}",
+            "upload_error_reason": "Upload von {filename} fehlgeschlagen: {reason}"
         },
         "protocol": {
             "selectProtocol": "Protokoll auswählen...",
@@ -2292,6 +2319,7 @@
             "infinicloudDiscovering": "InfiniCloud-Knotenserver wird erkannt...",
             "rebexDemoDisclaimer": "Schreibgeschützter Demoserver von Rebex. Rebex entwickelt .NET-Bibliotheken und Server für sichere Dateiübertragung (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Verbindung zu jedem S3-kompatiblen Speicherdienst",
+            "discoverSwiftGeneric": "OpenStack-Swift-Objektspeicher zum Selbsthosten (Keystone v2 oder TempAuth)",
             "discoverCustomWebdav": "Verbindung zu jedem WebDAV-kompatiblen Server",
             "discoverAmazonS3": "Amazon Web Services S3 Cloud-Objektspeicher",
             "discoverGoogleCloudStorage": "Google Cloud S3-kompatibler Objektspeicher (5 GB kostenlos)",
@@ -2433,7 +2461,7 @@
             "trustPasvAddressHelp": "Aus: Datenverbindungen gehen an den Host, mit dem Sie verbunden sind, wie bei curl. Nur für einen Server aktivieren, der Daten von einer anderen Adresse sendet.",
             "discoverFastly": "Fastly Object Storage: S3-kompatibler Speicher in 12 Regionen (5 GB kostenlos, Karte erforderlich)",
             "discoverNeon": "Neon Object Storage: S3-kompatibler Speicher pro Projekt-Branch (5 GB kostenlos pro Projekt)",
-            "discoverPuter": "Puter-Cloudspeicher über WebDAV (25 MB kostenlos, ohne Karte)",
+            "discoverPuter": "Puter-Cloudspeicher über WebDAV (200 MB kostenlos, ohne Karte)",
             "discoverLifetimeCloud": "LifetimeCloud-Speicher über WebDAV (1 GB kostenlos, ohne Karte)",
             "discoverCoritan": "Coritan Object Storage: S3-kompatibler Speicher in 6 Regionen (10 GB kostenlos, keine Karte erforderlich)",
             "discoverMurena": "Murena Workspace (1 GB kostenlos, Nextcloud-basiert, EU)"
@@ -4209,7 +4237,8 @@
             "invalid2FACode": "Ungültiger 2FA-Code. Bitte versuchen Sie es erneut.",
             "lockFailed": "Das Sperren ist fehlgeschlagen. Ihr Konto oder Tresor ist möglicherweise bereits gesperrt. Prüfen Sie den Status, bevor Sie es erneut versuchen.",
             "lockNotConfigured": "Es ist kein entsperrtes Konto oder Tresor mit Master-Passwort zum Sperren verfügbar.",
-            "lockContextChanged": "Das Konto oder die Sperreinstellungen wurden während der Anfrage geändert. Prüfen Sie den aktuellen Zustand, bevor Sie es erneut versuchen."
+            "lockContextChanged": "Das Konto oder die Sperreinstellungen wurden während der Anfrage geändert. Prüfen Sie den aktuellen Zustand, bevor Sie es erneut versuchen.",
+            "throttled": "Zu viele falsche Passwörter. Bitte versuchen Sie es in {seconds} s erneut."
         },
         "folderOverwrite": {
             "title": "Ordner existiert bereits",
@@ -4543,7 +4572,9 @@
                 "knownHostsExists": "Vorhanden (~/.ssh/known_hosts)",
                 "snapPackage": "Snap-Paket",
                 "tauriRuntime": "Tauri-Laufzeitumgebung",
-                "browser": "Browser"
+                "browser": "Browser",
+                "installFormat": "Installation",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Alle Stufen",
@@ -4609,6 +4640,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Mit URL verbinden...",
             "file": "Datei",
             "edit": "Bearbeiten",
             "view": "Ansicht",
@@ -4963,7 +4995,8 @@
             "relocateAlreadyPresent": "„{name}“ ist bereits in {user} gespeichert",
             "relocateError": "Server konnte nicht übertragen werden: {error}",
             "relocateWrongPassword": "Falsches Passwort für {user}.",
-            "relocateSecretsNotCopied": "„{name}“ ist bei {user} angekommen, das gespeicherte Passwort oder Token jedoch nicht, daher wird dort erneut danach gefragt."
+            "relocateSecretsNotCopied": "„{name}“ ist bei {user} angekommen, das gespeicherte Passwort oder Token jedoch nicht, daher wird dort erneut danach gefragt.",
+            "relocateMovedCleanupFailed": "\"{name}\" wurde zu {user} verschoben, aber die zugehörige Proton Drive-Sitzung konnte nicht aus dem Quellkonto entfernt werden."
         },
         "cyberTools": {
             "title": "Sicherheitstools",
@@ -5924,7 +5957,9 @@
                 "months": "{count} Mon."
             },
             "demoTabLabel": "Demo: {protocol}",
-            "newTabLabel": "Neu: {name}"
+            "newTabLabel": "Neu: {name}",
+            "protonSessionEndsAtUnlock": "Die Proton-Sitzung dieses Profils endet, wenn dieses Konto das nächste Mal entsperrt wird, es sei denn, ein anderes Konto auf diesem Computer verwendet sie.",
+            "profileSecretsNotRemoved": "Das Profil wurde entfernt, aber einige seiner gespeicherten Zugangsdaten konnten nicht aus dem Tresor gelöscht werden."
         },
         "gitlab": {
             "projectPath": "Projektpfad",

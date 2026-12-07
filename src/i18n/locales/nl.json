@@ -398,7 +398,24 @@
                 "refused": "De modus is niet gewisseld",
                 "copyKeptTitle": "Beginmap behouden",
                 "copyKept": "De beginmap {path} heeft geen equivalent in de {mode}-modus en is ongewijzigd behouden."
-            }
+            },
+            "fieldPatternInvalid": "Deze waarde ziet er niet goed uit voor dit veld",
+            "puterUsernameIsEmail": "Dit is een e-mailadres: Puter heeft uw Puter-gebruikersnaam nodig (Settings > Account > Username)",
+            "resetEndpointToDefault": "Standaard herstellen",
+            "fieldExpectsEmail": "Dit veld verwacht het e-mailadres van uw account",
+            "fieldNotEmail": "Gebruik hier uw gebruikersnaam, niet uw e-mailadres",
+            "fieldAwsAccessKeyId": "Een AWS access key ID begint met AKIA of ASIA en heeft 20 tekens",
+            "fieldR2AccountId": "Het Cloudflare-account-ID heeft 32 hexadecimale tekens"
+        },
+        "connectUrl": {
+            "title": "Verbinden met URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Inlogschema's openen het bijbehorende opgeslagen profiel",
+            "password": "Wachtwoord (optioneel, opgeslagen in de kluis)",
+            "inlinePasswordWarning": "Deze URL bevat een inline wachtwoord. Gebruik het wachtwoordveld of een opgeslagen profiel, zodat het geheim buiten de URL blijft.",
+            "saveToServers": "Opslaan in Mijn servers",
+            "profileName": "Profielnaam",
+            "saveSignInHint": "Inlogschema's openen een bestaand opgeslagen profiel"
         },
         "browser": {
             "remote": "Extern",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "{count} overdracht(en) zijn hersteld. Hervatten maakt indien nodig verbinding met de opgeslagen server en voert ze daarna opnieuw uit. Verwerpen verwijdert ze.",
             "resumeRestoredAll": "Alles hervatten",
             "discardRestored": "Verwerpen",
-            "resumeConnectConfirm": "Verbinden met \"{name}\" en {count} overdracht(en) hervatten?",
             "connectAndResume": "Verbinden en hervatten",
             "resumeNeedsConnection": "Maak eerst verbinding met een server en hervat daarna deze overdracht.",
             "resumeNoProfile": "Deze overdracht heeft geen opgeslagen serverprofiel. Maak handmatig verbinding en hervat daarna.",
@@ -771,7 +787,9 @@
             "failedCount": "Mislukt: {count}",
             "queuedForAnotherServer": "Niet gestart: deze overdracht stond in de wachtrij voor een andere server of een ander account. Ga terug naar het tabblad ervan en probeer het opnieuw.",
             "queuedOverlayChanged": "Niet gestart: de versleutelde overlay waaronder deze overdracht in de wachtrij was gezet, is vergrendeld of dekt deze map niet meer. Ontgrendel hem op die server en probeer het opnieuw.",
-            "pasteFromAnotherServer": "Niet geplakt: deze bestanden zijn geknipt of gekopieerd op een server, account of versleutelde overlay die nu niet actief is. Ga terug naar het tabblad ervan en plak opnieuw."
+            "pasteFromAnotherServer": "Niet geplakt: deze bestanden zijn geknipt of gekopieerd op een server, account of versleutelde overlay die nu niet actief is. Ga terug naar het tabblad ervan en plak opnieuw.",
+            "resumeConnectConfirm_one": "Verbinden met \"{name}\" en {count} overdracht hervatten?",
+            "resumeConnectConfirm_many": "Verbinden met \"{name}\" en {count} overdrachten hervatten?"
         },
         "settings": {
             "title": "Instellingen",
@@ -1439,7 +1457,14 @@
             "templateLogImported": "Configuratiesjabloon geïmporteerd: {imported} geïmporteerd, {skipped} overgeslagen, {invalid} ongeldig",
             "templateLogBlocks": "Blokken: {blocks}",
             "templateDuplicateInTemplate": "duplicaat in sjabloon",
-            "templateSelectProfile": "{name} importeren"
+            "templateSelectProfile": "{name} importeren",
+            "exportAccountUnbound": "De profielenlijst is niet gekoppeld aan een account; er is niets geëxporteerd.",
+            "exportAccountChanged": "Het actieve account is gewijzigd; er is niets geëxporteerd.",
+            "exportAccountChangedDuringSave": "Het actieve account is gewijzigd terwijl het opslaandialoogvenster open was; er is niets geëxporteerd.",
+            "autostartStoreDesc": "In de Microsoft Store-versie wordt het opstarten beheerd door het pakket (StartupTask).",
+            "autostartStoreDisabledByUser": "Opstarten is uitgeschakeld voor AeroFTP in Windows. Schakel het in via Taakbeheer > Opstart-apps en open Instellingen daarna opnieuw.",
+            "autostartStoreDisabledByPolicy": "Opstarten wordt geblokkeerd door een apparaatbeleid (groepsbeleid). Neem contact op met uw beheerder.",
+            "fileAssociationIntegrationStore": "Bestandstypen worden geregistreerd door het Microsoft Store-pakket; wijzig de standaardwaarden in Instellingen > Apps > Standaard-apps."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2137,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} ({percent}% gegroeid)",
             "extract_details": "{input} → {output} (uitgepakt)",
             "download_details": "({size} in {seconds} s)",
-            "transfer_details": "({size} in {time})"
+            "transfer_details": "({size} in {time})",
+            "download_error_reason": "Downloaden van {filename} mislukt: {reason}",
+            "upload_error_reason": "Uploaden van {filename} mislukt: {reason}"
         },
         "protocol": {
             "selectProtocol": "Selecteer protocol...",
@@ -2292,6 +2319,7 @@
             "infinicloudDiscovering": "InfiniCloud-knoopserver ontdekken...",
             "rebexDemoDisclaimer": "Alleen-lezen demoserver aangeboden door Rebex. Rebex ontwikkelt .NET-bibliotheken en servers voor veilige bestandsoverdracht (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Verbind met elke S3-compatibele opslagdienst",
+            "discoverSwiftGeneric": "Zelfgehoste OpenStack Swift-objectopslag (Keystone v2 of TempAuth)",
             "discoverCustomWebdav": "Verbind met elke WebDAV-compatibele server",
             "discoverAmazonS3": "Amazon Web Services S3 cloudobjectopslag",
             "discoverGoogleCloudStorage": "Google Cloud S3-compatibele objectopslag (5 GB gratis)",
@@ -2433,7 +2461,7 @@
             "trustPasvAddressHelp": "Uit: dataverbindingen gaan naar de host waarmee je verbonden bent, zoals curl doet. Zet dit alleen aan voor een server die data vanaf een ander adres verstuurt.",
             "discoverFastly": "Fastly Object Storage: S3-compatibele opslag in 12 regio's (5 GB gratis, kaart vereist)",
             "discoverNeon": "Neon Object Storage: S3-compatibele opslag per projectbranch (5 GB gratis per project)",
-            "discoverPuter": "Puter-cloudopslag via WebDAV (25 MB gratis, zonder kaart)",
+            "discoverPuter": "Puter-cloudopslag via WebDAV (200 MB gratis, zonder kaart)",
             "discoverLifetimeCloud": "LifetimeCloud-opslag via WebDAV (1 GB gratis, geen kaart)",
             "discoverCoritan": "Coritan Object Storage: S3-compatibele opslag in 6 regio's (10 GB gratis, geen kaart vereist)",
             "discoverMurena": "Murena Workspace (1 GB gratis, Nextcloud-gebaseerd, EU)"
@@ -4209,7 +4237,8 @@
             "invalid2FACode": "Ongeldige 2FA-code. Probeer het opnieuw.",
             "lockFailed": "Vergrendelen is mislukt. Uw account of kluis is mogelijk al vergrendeld. Controleer de status voordat u het opnieuw probeert.",
             "lockNotConfigured": "Er is geen ontgrendeld account of kluis met hoofdwachtwoord beschikbaar om te vergrendelen.",
-            "lockContextChanged": "Het account of de vergrendelingsinstellingen zijn tijdens het verzoek gewijzigd. Controleer de huidige status voordat u het opnieuw probeert."
+            "lockContextChanged": "Het account of de vergrendelingsinstellingen zijn tijdens het verzoek gewijzigd. Controleer de huidige status voordat u het opnieuw probeert.",
+            "throttled": "Te veel onjuiste wachtwoorden. Probeer het over {seconds} s opnieuw."
         },
         "folderOverwrite": {
             "title": "Map bestaat al",
@@ -4543,7 +4572,9 @@
                 "knownHostsExists": "Bestaat (~/.ssh/known_hosts)",
                 "snapPackage": "Snap-pakket",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Browser"
+                "browser": "Browser",
+                "installFormat": "Installatie",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Alle niveaus",
@@ -4609,6 +4640,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Verbinden met URL...",
             "file": "Bestand",
             "edit": "Bewerken",
             "view": "Weergave",
@@ -4963,7 +4995,8 @@
             "relocateAlreadyPresent": "\"{name}\" is al opgeslagen in {user}",
             "relocateError": "Kan de server niet overdragen: {error}",
             "relocateWrongPassword": "Onjuist wachtwoord voor {user}.",
-            "relocateSecretsNotCopied": "\"{name}\" is bij {user} aangekomen, maar het opgeslagen wachtwoord of token niet, dus er wordt daar opnieuw naar gevraagd."
+            "relocateSecretsNotCopied": "\"{name}\" is bij {user} aangekomen, maar het opgeslagen wachtwoord of token niet, dus er wordt daar opnieuw naar gevraagd.",
+            "relocateMovedCleanupFailed": "\"{name}\" is verplaatst naar {user}, maar de Proton Drive-sessie kon niet van het bronaccount worden verwijderd."
         },
         "cyberTools": {
             "title": "Beveiligingstools",
@@ -5924,7 +5957,9 @@
                 "months": "{count} mnd"
             },
             "demoTabLabel": "Demo: {protocol}",
-            "newTabLabel": "Nieuw: {name}"
+            "newTabLabel": "Nieuw: {name}",
+            "protonSessionEndsAtUnlock": "De Proton-sessie van dit profiel eindigt wanneer dit account de volgende keer wordt ontgrendeld, tenzij een ander account op deze computer deze gebruikt.",
+            "profileSecretsNotRemoved": "Het profiel is verwijderd, maar een deel van de opgeslagen inloggegevens kon niet uit de kluis worden gewist."
         },
         "gitlab": {
             "projectPath": "Projectpad",

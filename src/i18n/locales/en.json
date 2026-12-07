@@ -103,6 +103,7 @@
             "disconnect_success": "Disconnected from server",
             "connect_cancelled": "Cancelled by user: listing stopped, disconnected from server",
             "download_error": "[Local] Download of {filename} failed",
+            "download_error_reason": "[Local] Download of {filename} failed: {reason}",
             "download_overwrite": "[Local] Overwriting: {filename}",
             "download_skipped": "[Local] Skipped (file exists): {filename}",
             "download_start": "[Local] Downloading {filename}...",
@@ -139,6 +140,7 @@
             "update_error": "Update check failed: {error}",
             "update_uptodate": "Up to date (v{version})",
             "upload_error": "[Remote] Upload of {filename} failed",
+            "upload_error_reason": "[Remote] Upload of {filename} failed: {reason}",
             "upload_overwrite": "[Remote] Overwriting: {filename}",
             "upload_skipped": "[Remote] Skipped (file exists): {filename}",
             "upload_start": "[Remote] Uploading {filename}...",
@@ -1765,6 +1767,7 @@
             "azureAccessKey": "Access Key",
             "azureAccountName": "Account Name",
             "azureEndpoint": "Endpoint (optional)",
+            "resetEndpointToDefault": "Reset to default",
             "connectTo": "Connect to {provider}",
             "activeSessions": "Active Sessions",
             "aerocloudConfigured": "AeroCloud is already configured and syncing",
@@ -1797,6 +1800,11 @@
             "b2NativeAdvBucketUsage": "Bucket-level storage usage shown in the status bar",
             "b2NativeAdvShareLinks": "Share links with custom expiration (up to 7 days)",
             "b2NativeAdvVersions": "Full file version history per object",
+            "fieldPatternInvalid": "This value does not look right for this field",
+            "fieldExpectsEmail": "This field expects the email address of your account",
+            "fieldNotEmail": "Use your username here, not your email address",
+            "fieldAwsAccessKeyId": "An AWS access key ID starts with AKIA or ASIA and has 20 characters",
+            "fieldR2AccountId": "The Cloudflare account ID is 32 hexadecimal characters",
             "filenEncryptionDesc": "All files are encrypted client-side with AES-256-GCM before upload. Filen cannot access your data. Your password never leaves this device.",
             "filenEncryptionTitle": "Zero-Knowledge Encryption",
             "filenPasswordPlaceholder": "Filen account password",
@@ -1954,6 +1962,7 @@
             "passwordPlaceholder": "••••••••",
             "port": "Port",
             "protocol": "Protocol",
+            "puterUsernameIsEmail": "This is an email address: Puter needs your Puter username (Settings > Account > Username)",
             "quickConnect": "Quick Connect",
             "reconnecting": "Reconnecting...",
             "rememberPassword": "Remember password",
@@ -2071,6 +2080,16 @@
                 "copyKeptTitle": "Initial folder kept",
                 "copyKept": "The initial folder {path} has no equivalent in {mode} mode and was kept as it is."
             }
+        },
+        "connectUrl": {
+            "title": "Connect to URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Sign-in schemes open the matching saved profile",
+            "password": "Password (optional, saved to the vault)",
+            "inlinePasswordWarning": "This URL carries a password inline. Prefer the Password field or a saved profile, so the secret stays out of the URL.",
+            "saveToServers": "Save to My Servers",
+            "profileName": "Profile name",
+            "saveSignInHint": "Sign-in schemes open an existing saved profile"
         },
         "twoFactor": {
             "title": "Two-Factor Authentication Required",
@@ -2534,6 +2553,8 @@
             },
             "system": {
                 "appVersion": "AeroFTP Version",
+                "installFormat": "Install",
+                "installStore": "Microsoft Store",
                 "browser": "Browser",
                 "configDir": "Config Directory",
                 "keyringBackend": "Keyring Backend",
@@ -2974,6 +2995,7 @@
         "lockScreen": {
             "enterPassword": "Enter your master password",
             "invalidPassword": "Invalid password. Please try again.",
+            "throttled": "Too many wrong passwords. Try again in {seconds}s.",
             "locked": "App Locked",
             "patternBubbles": "Bubbles",
             "patternCircuit": "Circuit",
@@ -3022,6 +3044,7 @@
         },
         "menu": {
             "about": "About AeroFTP",
+            "connectToUrl": "Connect to URL...",
             "debugMode": "Debug Mode",
             "delete": "Delete",
             "dependencies": "Dependencies...",
@@ -3664,6 +3687,7 @@
             "devicesInfoLine2": "MTP is exclusive and on-demand: Connect claims the device for the session; disconnect returns it. Transfers are whole-file only (no resume, no drive letter).",
             "discoverMtpPortable": "Phone, camera, or tablet over USB MTP",
             "discoverCustomS3": "Connect to any S3-compatible storage service",
+            "discoverSwiftGeneric": "Self-hosted OpenStack Swift object storage (Keystone v2 or TempAuth)",
             "discoverCustomWebdav": "Connect to any WebDAV-compatible server",
             "discoverAmazonS3": "Amazon Web Services S3 cloud object storage",
             "discoverGoogleCloudStorage": "Google Cloud S3-compatible object storage (5 GB free)",
@@ -3779,7 +3803,7 @@
             "cloudinaryDesc": "Media CDN (25 credits/month free)",
             "backblazeDesc": "Backblaze B2 native API v4",
             "discoverNeon": "Neon Object Storage: S3-compatible storage per project branch (5 GB free per project)",
-            "discoverPuter": "Puter cloud storage via WebDAV (25 MB free, no card)"
+            "discoverPuter": "Puter cloud storage via WebDAV (200 MB free, no card)"
         },
         "quickLook": {
             "noPreview": "No preview available",
@@ -3826,7 +3850,8 @@
             "relocateAlreadyPresent": "\"{name}\" is already saved in {user}",
             "relocateError": "Could not transfer the server: {error}",
             "relocateWrongPassword": "Wrong password for {user}.",
-            "relocateSecretsNotCopied": "{name} reached {user}, but its saved password or token did not, so it will ask for them again there."
+            "relocateSecretsNotCopied": "{name} reached {user}, but its saved password or token did not, so it will ask for them again there.",
+            "relocateMovedCleanupFailed": "Moved \"{name}\" to {user}, but its Proton Drive session could not be removed from the source account."
         },
         "search": {
             "clear": "Clear search",
@@ -3984,6 +4009,9 @@
             "exportKeystoreDesc": "Export all encrypted credentials to a backup file",
             "exportServers": "Export Servers",
             "exportSuccess": "Exported {count} servers successfully",
+            "exportAccountUnbound": "The profile list is not bound to an account; nothing was exported.",
+            "exportAccountChanged": "The active account changed; nothing was exported.",
+            "exportAccountChangedDuringSave": "The active account changed while the save dialog was open; nothing was exported.",
             "selectServersToExport": "Select servers to export",
             "selectAll": "Select All",
             "deselectAll": "Deselect All",
@@ -4237,6 +4265,9 @@
             "keystoreExportModeVaultOnlyDesc": "Just the encrypted credentials and server profiles. Smaller, faster, identical to pre-v3.7.8 exports. Useful when migrating servers between machines without dragging chat history along.",
             "launchOnStartup": "Launch on system startup",
             "launchOnStartupDesc": "Automatically start AeroFTP when your computer boots. Recommended if you use AeroCloud Sync.",
+            "autostartStoreDesc": "In the Microsoft Store build, startup is managed by the package (StartupTask).",
+            "autostartStoreDisabledByUser": "Startup is turned off for AeroFTP in Windows. Enable it in Task Manager > Startup apps, then reopen Settings.",
+            "autostartStoreDisabledByPolicy": "Startup is blocked by a device policy (group policy). Contact your administrator.",
             "startMinimizedOnAutostart": "Start minimized to tray",
             "startMinimizedOnAutostartDesc": "Hide the main window on autostart launch. AeroFTP keeps running in the system tray - open it from the tray icon when you need it.",
             "closeToTray": "Close to tray instead of quitting",
@@ -4504,6 +4535,7 @@
             "fileAssociationIntegrationDesc": "Changes take effect now and are kept during updates. Windows manages your default apps separately.",
             "fileAssociationIntegrationPortable": "Install AeroFTP to change Windows integration.",
             "fileAssociationIntegrationAdmin": "Windows may request administrator permission to change these options.",
+            "fileAssociationIntegrationStore": "File types are registered by the Microsoft Store package; change defaults in Settings > Apps > Default apps.",
             "migrationServerProfilesFound": "{count} server profiles found in unencrypted storage",
             "migrationAiSettingsFound": "AI configuration found in unencrypted storage",
             "migrationOauthFound": "{count} OAuth credentials found in unencrypted storage",
@@ -5179,7 +5211,8 @@
             "restoredQueueDescription": "{count} transfer(s) were restored. Resume connects to the saved server if needed, then re-runs them. Discard drops them.",
             "resumeRestoredAll": "Resume all",
             "discardRestored": "Discard",
-            "resumeConnectConfirm": "Connect to \"{name}\" and resume {count} transfer(s)?",
+            "resumeConnectConfirm_one": "Connect to \"{name}\" and resume {count} transfer?",
+            "resumeConnectConfirm_many": "Connect to \"{name}\" and resume {count} transfers?",
             "connectAndResume": "Connect & Resume",
             "resumeNeedsConnection": "Connect to a server first, then resume this transfer.",
             "resumeNoProfile": "This transfer has no saved server profile. Connect manually, then resume.",
@@ -6108,6 +6141,8 @@
             "backToServers": "Back to servers",
             "addFavorite": "Add to favorites",
             "removeFavorite": "Remove from favorites",
+            "protonSessionEndsAtUnlock": "The Proton session of this profile ends when this account is next unlocked, unless another account on this computer uses it.",
+            "profileSecretsNotRemoved": "The profile was removed, but some of its saved credentials could not be deleted from the vault.",
             "exportProfile": "Export...",
             "group": {
                 "newGroup": "New group",

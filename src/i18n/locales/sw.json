@@ -398,7 +398,24 @@
                 "refused": "Hali haikubadilishwa",
                 "copyKeptTitle": "Folda ya mwanzo imehifadhiwa",
                 "copyKept": "Folda ya mwanzo {path} haina kilinganishi katika hali ya {mode} na imehifadhiwa kama ilivyo."
-            }
+            },
+            "fieldPatternInvalid": "Thamani hii haionekani sawa kwa uwanja huu",
+            "puterUsernameIsEmail": "Hii ni anwani ya barua pepe: Puter inahitaji jina lako la mtumiaji wa Puter (Settings > Account > Username)",
+            "resetEndpointToDefault": "Rudisha kwa chaguo-msingi",
+            "fieldExpectsEmail": "Sehemu hii inatarajia barua pepe ya akaunti yako",
+            "fieldNotEmail": "Tumia jina la mtumiaji hapa, si barua pepe",
+            "fieldAwsAccessKeyId": "AWS access key ID huanza na AKIA au ASIA na ina herufi 20",
+            "fieldR2AccountId": "Kitambulisho cha akaunti ya Cloudflare kina herufi 32 za hexadesimal"
+        },
+        "connectUrl": {
+            "title": "Unganisha kwa URL",
+            "placeholder": "sftp://user@host/path",
+            "signInHint": "Mifumo ya kuingia hufungua wasifu unaolingana",
+            "password": "Nenosiri (hiari, huhifadhiwa kwenye hazina)",
+            "inlinePasswordWarning": "URL hii ina nenosiri kwa maandishi wazi. Tumia sehemu ya Nenosiri au wasifu ulioshifadhiwa ili siri isiendelee kwenye URL.",
+            "saveToServers": "Hifadhi kwa Seva Zangu",
+            "profileName": "Jina la wasifu",
+            "saveSignInHint": "Mifumo ya kuingia hufungua wasifu uliohifadhiwa"
         },
         "browser": {
             "remote": "Mbali",
@@ -703,7 +720,6 @@
             "restoredQueueDescription": "Uhamishaji {count} umerejeshwa. Endelea inaunganisha kwenye seva iliyohifadhiwa inapohitajika, kisha inazitekeleza tena. Tupa inaziondoa.",
             "resumeRestoredAll": "Endelea yote",
             "discardRestored": "Batilisha",
-            "resumeConnectConfirm": "Unganisha kwenye \"{name}\" na uendelee na uhamishaji {count}?",
             "connectAndResume": "Unganisha na Endelea",
             "resumeNeedsConnection": "Unganisha kwenye seva kwanza, kisha uendelee na uhamishaji huu.",
             "resumeNoProfile": "Uhamishaji huu hauna wasifu wa seva uliohifadhiwa. Unganisha kwa mikono, kisha uendelee.",
@@ -771,7 +787,9 @@
             "failedCount": "Zilizoshindwa: {count}",
             "queuedForAnotherServer": "Haijaanza: uhamishaji huu uliwekwa kwenye foleni kwa seva au akaunti nyingine. Rudi kwenye kichupo chake, kisha jaribu tena.",
             "queuedOverlayChanged": "Haijaanza: overlay iliyosimbwa ambayo uhamishaji huu uliwekwa kwenye foleni chini yake imefungwa au haifuniki tena folda hii. Ifungue kwenye seva hiyo, kisha jaribu tena.",
-            "pasteFromAnotherServer": "Haijabandikwa: faili hizi zilikatwa au kunakiliwa kwenye seva, akaunti au tabaka lililosimbwa ambalo halitumiki sasa. Rudi kwenye kichupo chake, kisha bandika tena."
+            "pasteFromAnotherServer": "Haijabandikwa: faili hizi zilikatwa au kunakiliwa kwenye seva, akaunti au tabaka lililosimbwa ambalo halitumiki sasa. Rudi kwenye kichupo chake, kisha bandika tena.",
+            "resumeConnectConfirm_one": "Unganisha na \"{name}\" na uendelee kuhamisha {count}?",
+            "resumeConnectConfirm_many": "Unganisha na \"{name}\" na uendelee kuhamisha {count}?"
         },
         "settings": {
             "title": "Mipangilio",
@@ -1439,7 +1457,14 @@
             "templateLogImported": "Kiolezo cha usanidi kimeletwa: {imported} vimeletwa, {skipped} vimerukwa, {invalid} si sahihi",
             "templateLogBlocks": "Vitalu: {blocks}",
             "templateDuplicateInTemplate": "nakala rudufu katika kiolezo",
-            "templateSelectProfile": "Leta {name}"
+            "templateSelectProfile": "Leta {name}",
+            "exportAccountUnbound": "Orodha ya wasifu haijafungwa na akaunti; hakuna kilichochukuliwa nje.",
+            "exportAccountChanged": "Akaunti hai ilibadilika; hakuna kilichochukuliwa nje.",
+            "exportAccountChangedDuringSave": "Akaunti hai ilibadilika wakati dirisha la kuhifadhi lilipokuwa wazi; hakuna kilichochukuliwa nje.",
+            "autostartStoreDesc": "Katika toleo la Microsoft Store, uanzishaji wakati wa kuingia husimamiwa na kifurushi (StartupTask).",
+            "autostartStoreDisabledByUser": "Uanzishaji wa AeroFTP umezimwa katika Windows. Uwashe katika Kidhibiti cha Kazi > Programu za kuanzisha, kisha ufungue Mipangilio tena.",
+            "autostartStoreDisabledByPolicy": "Uanzishaji umezuiwa na sera ya kifaa (sera ya kikundi). Wasiliana na msimamizi wako.",
+            "fileAssociationIntegrationStore": "Aina za faili husajiliwa na kifurushi cha Microsoft Store; badilisha chaguo-msingi katika Mipangilio > Programu > Programu chaguo-msingi."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2137,7 +2162,9 @@
             "compress_details_grew": "{input} → {output} (imeongezeka {percent}%)",
             "extract_details": "{input} → {output} (imefunguliwa)",
             "download_details": "({size} kwa sekunde {seconds})",
-            "transfer_details": "({size} kwa {time})"
+            "transfer_details": "({size} kwa {time})",
+            "download_error_reason": "Imeshindikana kupakua {filename}: {reason}",
+            "upload_error_reason": "Imeshindikana kupakia {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Chagua itifaki...",
@@ -2292,6 +2319,7 @@
             "infinicloudDiscovering": "Inagundua seva ya nodi ya InfiniCloud...",
             "rebexDemoDisclaimer": "Seva ya maonyesho ya kusoma tu iliyotolewa na Rebex. Rebex inatengeneza maktaba na seva za .NET kwa uhamishaji salama wa faili (SFTP, FTP/S, SSH).",
             "discoverCustomS3": "Unganisha na huduma yoyote ya hifadhi inayolingana na S3",
+            "discoverSwiftGeneric": "Hifadhi ya vitu ya OpenStack Swift inayohifadhiwa binafsi (Keystone v2 au TempAuth)",
             "discoverCustomWebdav": "Unganisha na seva yoyote inayolingana na WebDAV",
             "discoverAmazonS3": "Hifadhi ya vitu kwenye wingu la Amazon Web Services S3",
             "discoverGoogleCloudStorage": "Hifadhi ya vitu ya Google Cloud inayolingana na S3 (5 GB bure)",
@@ -2433,7 +2461,7 @@
             "trustPasvAddressHelp": "Zima: miunganisho ya data huenda kwa mwenyeji uliyeunganishwa naye, kama curl inavyofanya. Washa tu kwa seva inayotuma data kutoka anwani nyingine.",
             "discoverFastly": "Fastly Object Storage: hifadhi inayooana na S3 katika maeneo 12 (5 GB bila malipo, kadi inahitajika)",
             "discoverNeon": "Neon Object Storage: hifadhi inayooana na S3 kwa kila tawi la mradi (5 GB bure kwa mradi)",
-            "discoverPuter": "Hifadhi ya wingu ya Puter kupitia WebDAV (MB 25 bila malipo, bila kadi)",
+            "discoverPuter": "Hifadhi ya wingu ya Puter kupitia WebDAV (MB 200 bila malipo, bila kadi)",
             "discoverLifetimeCloud": "Hifadhi ya LifetimeCloud kupitia WebDAV (1 GB bure, bila kadi)",
             "discoverCoritan": "Coritan Object Storage: hifadhi inayooana na S3 katika maeneo 6 (10 GB bila malipo, kadi haihitajiki)",
             "discoverMurena": "Murena Workspace (1 GB bure, inategemea Nextcloud, EU)"
@@ -4209,7 +4237,8 @@
             "invalid2FACode": "Msimbo wa 2FA si sahihi. Tafadhali jaribu tena.",
             "lockFailed": "Kufunga kumeshindwa. Akaunti au hifadhi yako huenda tayari imefungwa. Angalia hali yake kabla ya kujaribu tena.",
             "lockNotConfigured": "Hakuna akaunti iliyofunguliwa au hifadhi yenye nenosiri kuu inayopatikana kufungwa.",
-            "lockContextChanged": "Akaunti au mipangilio ya kufunga ilibadilika wakati wa ombi. Angalia hali ya sasa kabla ya kujaribu tena."
+            "lockContextChanged": "Akaunti au mipangilio ya kufunga ilibadilika wakati wa ombi. Angalia hali ya sasa kabla ya kujaribu tena.",
+            "throttled": "Manenosiri mengi mno yasiyo sahihi. Jaribu tena baada ya sekunde {seconds}."
         },
         "folderOverwrite": {
             "title": "Folda Tayari Ipo",
@@ -4543,7 +4572,9 @@
                 "knownHostsExists": "Ipo (~/.ssh/known_hosts)",
                 "snapPackage": "Snap Package",
                 "tauriRuntime": "Tauri Runtime",
-                "browser": "Kivinjari"
+                "browser": "Kivinjari",
+                "installFormat": "Usakinishaji",
+                "installStore": "Microsoft Store"
             },
             "logs": {
                 "allLevels": "Viwango Vyote",
@@ -4609,6 +4640,7 @@
             }
         },
         "menu": {
+            "connectToUrl": "Unganisha kwa URL...",
             "file": "Faili",
             "edit": "Hariri",
             "view": "Mtazamo",
@@ -4963,7 +4995,8 @@
             "relocateAlreadyPresent": "\"{name}\" tayari imehifadhiwa katika {user}",
             "relocateError": "Seva haikuweza kuhamishwa: {error}",
             "relocateWrongPassword": "Nenosiri si sahihi kwa {user}.",
-            "relocateSecretsNotCopied": "\"{name}\" imefika kwa {user}, lakini nywila au tokeni zilizohifadhiwa hazikufika, kwa hivyo itaziomba tena huko."
+            "relocateSecretsNotCopied": "\"{name}\" imefika kwa {user}, lakini nywila au tokeni zilizohifadhiwa hazikufika, kwa hivyo itaziomba tena huko.",
+            "relocateMovedCleanupFailed": "\"{name}\" imehamishiwa kwa {user}, lakini kipindi chake cha Proton Drive hakikuweza kuondolewa kwenye akaunti ya chanzo."
         },
         "cyberTools": {
             "title": "Zana za Usalama",
@@ -5924,7 +5957,9 @@
                 "months": "miezi {count}"
             },
             "demoTabLabel": "Onyesho: {protocol}",
-            "newTabLabel": "Mpya: {name}"
+            "newTabLabel": "Mpya: {name}",
+            "protonSessionEndsAtUnlock": "Kipindi cha Proton cha wasifu huu kinaisha akaunti hii itakapofunguliwa tena, isipokuwa akaunti nyingine kwenye kompyuta hii inakitumia.",
+            "profileSecretsNotRemoved": "Wasifu uliondolewa, lakini baadhi ya vitambulisho vyake vilivyohifadhiwa havikuweza kufutwa kwenye hifadhi salama."
         },
         "gitlab": {
             "projectPath": "Njia ya mradi",
