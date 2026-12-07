@@ -239,10 +239,13 @@ pub fn is_webdav_preset(provider_id: Option<&str>) -> bool {
                 | "mailru-cloud"
                 | "jianguoyun"
                 | "filelu-webdav"
-                | "felicloud-webdav"
                 | "puter-webdav"
                 | "lifetimecloud"
                 | "murena"
+                // Hosted Nextcloud presets on one fixed server: the account is
+                // the user name, so the port a profile writes never splits it.
+                | "felicloud"
+                | "tabdigital"
         )
     )
 }
@@ -354,6 +357,13 @@ pub fn is_native_api_protocol(proto: &str) -> bool {
 /// credential fingerprint in `user_partitions` (EF-19 Baton-1 / F4). The
 /// cross-user soft-warning path also filters empty-key S3 *before* tagging
 /// (F5, EF-19(a)) — see `cross_user_dedup_matches`.
+/// Provider ids older profiles of a hosted Nextcloud preset carry, with the
+/// preset they name. Mirrors the TS `LEGACY_HOSTED_NEXTCLOUD_IDS`.
+const LEGACY_HOSTED_NEXTCLOUD_IDS: &[(&str, &str)] = &[
+    ("tabdigital-webdav", "tabdigital"),
+    ("felicloud-webdav", "felicloud"),
+];
+
 pub fn dedup_key(profile: &ProfileView<'_>) -> String {
     // A stored alias (`fastly-object-storage`) keys like its preset, or one
     // account would count twice, once per spelling.
@@ -370,12 +380,21 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
     // one account twice.
     let profile = &ProfileView {
         provider_id: match profile.provider_id {
+            // The host as every key reads it (`normalize_host`, the TS
+            // `normalizeHost`): a query or a path never decides the drive.
             Some("nextcloud") if profile.protocol == "webdav" => {
-                crate::bridge_shared::nextcloud_preset_for_host(profile.host)
+                crate::bridge_shared::nextcloud_preset_for_host(&normalize_host(profile.host))
                     .map(crate::connection_manifest::canonical_preset_id)
                     .or(profile.provider_id)
             }
-            other => other,
+            // The ids older profiles of a hosted Nextcloud preset were saved
+            // with name that preset's one server: the same account.
+            Some(legacy) => LEGACY_HOSTED_NEXTCLOUD_IDS
+                .iter()
+                .find(|(id, _)| *id == legacy)
+                .map(|(_, preset)| *preset)
+                .or(Some(legacy)),
+            None => None,
         },
         ..profile.clone()
     };
@@ -672,7 +691,6 @@ mod tests {
             "mailru-cloud",
             "jianguoyun",
             "filelu-webdav",
-            "felicloud-webdav",
             "puter-webdav",
             "lifetimecloud",
             "murena",
@@ -1733,5 +1751,33 @@ mod tests {
             aggregate(&[alice_tmpl, alice_exp, bob_tmpl]).unique_count,
             2
         );
+    }
+
+    /// One table with the TS `getStorageDedupKey`
+    /// (`src/shared/hosted-nextcloud-dedup-cases.json`): a hosted Nextcloud
+    /// account keys once whatever URL, port or query the profile wrote, and a
+    /// self-hosted one keeps its host and effective port.
+    #[test]
+    fn hosted_nextcloud_profiles_key_as_the_shared_table_says() {
+        let table: serde_json::Value = serde_json::from_str(include_str!(
+            "../../src/shared/hosted-nextcloud-dedup-cases.json"
+        ))
+        .unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for case in cases {
+            let name = case["case"].as_str().unwrap();
+            let view = ProfileView {
+                id: name,
+                protocol: "webdav",
+                provider_id: case["providerId"].as_str(),
+                host: case["host"].as_str().unwrap(),
+                port: case["port"].as_u64().unwrap(),
+                username: case["username"].as_str().unwrap(),
+                used: None,
+                total: None,
+            };
+            assert_eq!(dedup_key(&view), case["key"].as_str().unwrap(), "{name}");
+        }
     }
 }

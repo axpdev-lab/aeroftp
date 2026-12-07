@@ -10,6 +10,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { ServerProfile } from '../types';
+import hostedNextcloudDedupCases from '../shared/hosted-nextcloud-dedup-cases.json';
 import {
     aggregateByDedupKey,
     getStorageDedupKey,
@@ -792,5 +793,18 @@ describe('a generic Nextcloud profile on a hosted preset domain', () => {
         const tsBody = ts.slice(tsStart, ts.indexOf('];', tsStart));
         const tsTable = [...tsBody.matchAll(/\['([^']+)', '([^']+)'\]/g)].map(m => [m[1], m[2]]);
         expect(tsTable).toEqual(rustTable);
+    });
+});
+
+// One table with the Rust `dedup_key` (src/shared/hosted-nextcloud-dedup-cases.json):
+// a hosted Nextcloud account keys once whatever URL, port or query the profile
+// wrote, and a self-hosted one keeps its host and effective port.
+describe('hosted Nextcloud keys (src/shared/hosted-nextcloud-dedup-cases.json)', () => {
+    it('keys every profile as the shared table says', () => {
+        expect(hostedNextcloudDedupCases.cases.length).toBeGreaterThanOrEqual(10);
+        for (const c of hostedNextcloudDedupCases.cases) {
+            expect(getStorageDedupKey(make({ id: c.case, protocol: 'webdav', providerId: c.providerId,
+                host: c.host, port: c.port, username: c.username })), c.case).toBe(c.key);
+        }
     });
 });

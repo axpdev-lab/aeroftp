@@ -65,11 +65,21 @@ const WEBDAV_PRESET_IDS = new Set<string>([
     'mailru-cloud',
     'jianguoyun',
     'filelu-webdav',
-    'felicloud-webdav',
     'puter-webdav',
     'lifetimecloud',
     'murena',
+    // Hosted Nextcloud presets on one fixed server: the account is the user
+    // name, so the port a profile writes never splits it (Rust `is_webdav_preset`).
+    'felicloud',
+    'tabdigital',
 ]);
+
+// Provider ids older profiles of a hosted Nextcloud preset carry, with the
+// preset they name: the same account. Mirrors the Rust `LEGACY_HOSTED_NEXTCLOUD_IDS`.
+const LEGACY_HOSTED_NEXTCLOUD_IDS: Record<string, string> = {
+    'tabdigital-webdav': 'tabdigital',
+    'felicloud-webdav': 'felicloud',
+};
 
 const S3_PRESET_IDS = new Set<string>([
     'backblaze',
@@ -322,7 +332,9 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
     const hostedPreset = canonical === 'nextcloud' && proto === 'webdav'
         ? hostedNextcloudPresetForHost(server.host)
         : undefined;
-    const providerId = hostedPreset ? (canonicalPresetId(hostedPreset) ?? hostedPreset) : canonical;
+    const providerId = hostedPreset
+        ? (canonicalPresetId(hostedPreset) ?? hostedPreset)
+        : (canonical && LEGACY_HOSTED_NEXTCLOUD_IDS[canonical]) ?? canonical;
     const userNorm = normalizeUser(server.username);
     const userOrId = userNorm || `id:${server.id}`;
 
