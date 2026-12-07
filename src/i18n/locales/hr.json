@@ -404,15 +404,15 @@
             "resetEndpointToDefault": "Vrati na zadano",
             "fieldExpectsEmail": "Ovo polje očekuje e-mail adresu vašeg računa",
             "fieldNotEmail": "Ovdje unesite svoje korisničko ime, ne e-mail",
-            "fieldAwsAccessKeyId": "AWS access key ID počinje s AKIA ili ASIA i ima 20 znakova",
+            "fieldAwsAccessKeyId": "ID AWS pristupnog ključa počinje s AKIA ili ASIA i ima 20 znakova",
             "fieldR2AccountId": "Cloudflare ID računa ima 32 heksadecimalna znaka"
         },
         "connectUrl": {
             "title": "Poveži se na URL",
             "placeholder": "sftp://user@host/path",
             "signInHint": "Sheme prijave otvaraju odgovarajući spremljeni profil",
-            "password": "Lozinka (izborno, sprema se u sef)",
-            "inlinePasswordWarning": "Ovaj URL sadrži lozinku u čistom tekstu. Koristi polje Lozinka ili spremljeni profil kako lozinka ne bi završila u URL-u.",
+            "password": "Lozinka (izborno, sprema se u trezor)",
+            "inlinePasswordWarning": "Ovaj URL sadrži lozinku u čistom tekstu. Koristite polje Lozinka ili spremljeni profil kako lozinka ne bi završila u URL-u.",
             "saveToServers": "Spremi u Moje poslužitelje",
             "profileName": "Naziv profila",
             "saveSignInHint": "Sheme prijave otvaraju postojeći spremljeni profil"
@@ -2163,8 +2163,8 @@
             "extract_details": "{input} → {output} (raspakirano)",
             "download_details": "({size} za {seconds} s)",
             "transfer_details": "({size} za {time})",
-            "download_error_reason": "Preuzimanje {filename} nije uspjelo: {reason}",
-            "upload_error_reason": "Prijenos {filename} nije uspio: {reason}"
+            "download_error_reason": "[Lokalno] Preuzimanje {filename} nije uspjelo: {reason}",
+            "upload_error_reason": "[Udaljeno] Prijenos {filename} nije uspio: {reason}"
         },
         "protocol": {
             "selectProtocol": "Odaberi protokol...",

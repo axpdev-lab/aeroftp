@@ -401,7 +401,7 @@
             },
             "fieldPatternInvalid": "Ši reikšmė neatrodo teisinga šiam laukui",
             "puterUsernameIsEmail": "Tai el. pašto adresas: Puter reikia jūsų Puter vartotojo vardo (Settings > Account > Username)",
-            "resetEndpointToDefault": "Atkurti numatytąją",
+            "resetEndpointToDefault": "Atkurti numatytąją reikšmę",
             "fieldExpectsEmail": "Šiame laukelyje tikimasi paskyros el. pašto adreso",
             "fieldNotEmail": "Čia įveskite vartotojo vardą, ne el. paštą",
             "fieldAwsAccessKeyId": "AWS prieigos rakto ID prasideda AKIA arba ASIA ir turi 20 simbolių",
@@ -411,9 +411,9 @@
             "title": "Prisijungti prie URL",
             "placeholder": "sftp://user@host/path",
             "signInHint": "Prisijungimo schemos atidaro atitinkamą išsaugotą profilį",
-            "password": "Slaptažodis (nebūtinas, išsaugomas seife)",
-            "inlinePasswordWarning": "Šiame URL slaptažodis pateiktas atviru tekstu. Naudokite slaptažodžio lauką arba išsaugotą profilį, kad slaptažodis nepatektų į URL.",
-            "saveToServers": "Išsaugoti mano serveriuose",
+            "password": "Slaptažodis (nebūtinas, išsaugomas saugykloje)",
+            "inlinePasswordWarning": "Šiame URL įrašytas slaptažodis. Geriau naudokite slaptažodžio lauką arba išsaugotą profilį, kad slaptažodis nepatektų į URL.",
+            "saveToServers": "Išsaugoti skiltyje Mano serveriai",
             "profileName": "Profilio pavadinimas",
             "saveSignInHint": "Prisijungimo schemos atidaro esamą išsaugotą profilį"
         },
@@ -788,8 +788,8 @@
             "queuedForAnotherServer": "Nepradėta: šis perkėlimas buvo įtrauktas į eilę kitam serveriui ar paskyrai. Grįžkite į jo skirtuką ir bandykite dar kartą.",
             "queuedOverlayChanged": "Nepradėta: užšifruotas sluoksnis, kuriame šis perdavimas buvo įtrauktas į eilę, yra užrakintas arba nebedengia šio aplanko. Atrakinkite jį tame serveryje ir bandykite dar kartą.",
             "pasteFromAnotherServer": "Neįklijuota: šie failai buvo iškirpti arba nukopijuoti serveryje, paskyroje ar šifruotame sluoksnyje, kuris dabar neaktyvus. Grįžkite į jo skirtuką ir įklijuokite dar kartą.",
-            "resumeConnectConfirm_one": "Prisijungti prie „{name}\" ir tęsti {count} perkėlimą?",
-            "resumeConnectConfirm_many": "Prisijungti prie „{name}\" ir tęsti perkėlimus ({count})?"
+            "resumeConnectConfirm_one": "Prisijungti prie „{name}“ ir tęsti {count} perdavimą?",
+            "resumeConnectConfirm_many": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?"
         },
         "settings": {
             "title": "Nustatymai",
@@ -1462,9 +1462,9 @@
             "exportAccountChanged": "Aktyvi paskyra pasikeitė; nieko neeksportuota.",
             "exportAccountChangedDuringSave": "Aktyvi paskyra pasikeitė, kol buvo atidarytas išsaugojimo dialogo langas; nieko neeksportuota.",
             "autostartStoreDesc": "Microsoft Store versijoje paleidimą prisijungiant valdo paketas (StartupTask).",
-            "autostartStoreDisabledByUser": "AeroFTP paleidimas prisijungiant išjungtas sistemoje Windows. Įjunkite jį per Užduočių tvarkytuvė > Paleisties programos, tada vėl atidarykite Nustatymus.",
+            "autostartStoreDisabledByUser": "AeroFTP paleidimas prisijungiant išjungtas sistemoje Windows. Įjunkite jį skiltyje Užduočių tvarkytuvė > Paleisties programėlės, tada vėl atidarykite Nustatymus.",
             "autostartStoreDisabledByPolicy": "Paleidimą blokuoja įrenginio strategija (grupės strategija). Kreipkitės į administratorių.",
-            "fileAssociationIntegrationStore": "Failų tipus registruoja Microsoft Store paketas; numatytąsias programas pakeiskite per Parametrai > Programos > Numatytosios programos."
+            "fileAssociationIntegrationStore": "Failų tipus registruoja Microsoft Store paketas; numatytąsias programas pakeiskite skiltyje Parametrai > Programėlės > Numatytosios programėlės."
         },
         "devtools": {
             "title": "AeroTools",
@@ -2163,8 +2163,8 @@
             "extract_details": "{input} → {output} (išskleista)",
             "download_details": "({size} per {seconds} s)",
             "transfer_details": "({size} per {time})",
-            "download_error_reason": "Nepavyko atsisiųsti {filename}: {reason}",
-            "upload_error_reason": "Nepavyko įkelti {filename}: {reason}"
+            "download_error_reason": "[Vietinis] Nepavyko atsisiųsti {filename}: {reason}",
+            "upload_error_reason": "[Nuotolinis] Nepavyko įkelti {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Pasirinkti protokolą...",

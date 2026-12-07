@@ -404,18 +404,18 @@
             "resetEndpointToDefault": "Ailosod i'r rhagosodiad",
             "fieldExpectsEmail": "Mae'r maes hwn yn disgwyl cyfeiriad e-bost eich cyfrif",
             "fieldNotEmail": "Defnyddiwch eich enw defnyddiwr yma, nid cyfeiriad e-bost",
-            "fieldAwsAccessKeyId": "Mae AWS access key ID yn dechrau gyda AKIA neu ASIA ac mae ganddo 20 nod",
+            "fieldAwsAccessKeyId": "Mae ID allwedd mynediad AWS yn dechrau gydag AKIA neu ASIA ac mae ganddo 20 nod",
             "fieldR2AccountId": "Mae ID cyfrif Cloudflare yn 32 nod hecsadegol"
         },
         "connectUrl": {
             "title": "Cysylltu ag URL",
             "placeholder": "sftp://user@host/path",
-            "signInHint": "Mae cynlluniau mewngofnodi yn agor y proffil a gadwyd cyfatebol",
-            "password": "Cyfrinair (dewisol, wedi'i gadw yn y gist)",
-            "inlinePasswordWarning": "Mae'r URL hon yn cynnwys cyfrinair ar ffurf testun plaen. Defnyddia'r maes Cyfrinair neu broffil a gadwyd fel nad yw'r secret yn yr URL.",
-            "saveToServers": "Cadw i Fy Ngweinydd",
+            "signInHint": "Mae cynlluniau mewngofnodi yn agor y proffil cyfatebol sydd wedi'i gadw",
+            "password": "Cyfrinair (dewisol, wedi'i gadw yn y gladdgell)",
+            "inlinePasswordWarning": "Mae'r URL hwn yn cynnwys cyfrinair yn uniongyrchol. Mae'n well defnyddio'r maes Cyfrinair neu broffil sydd wedi'i gadw, fel bod y gyfrinach yn aros allan o'r URL.",
+            "saveToServers": "Cadw yn Fy Ngweinyddion",
             "profileName": "Enw proffil",
-            "saveSignInHint": "Mae cynlluniau mewngofnodi yn agor proffil a gadwyd presennol"
+            "saveSignInHint": "Mae cynlluniau mewngofnodi yn agor proffil sydd eisoes wedi'i gadw"
         },
         "browser": {
             "remote": "Pell",
@@ -789,7 +789,7 @@
             "queuedOverlayChanged": "Heb ddechrau: mae'r troshaen wedi'i amgryptio y cafodd y trosglwyddiad hwn ei giwio oddi tano wedi'i gloi neu nid yw'n cwmpasu'r ffolder hon mwyach. Datgloiwch ef ar y gweinydd hwnnw, yna ceisiwch eto.",
             "pasteFromAnotherServer": "Heb ludo: cafodd y ffeiliau hyn eu torri neu eu copïo ar weinydd, cyfrif neu droshaen amgryptiedig nad yw'n weithredol nawr. Ewch yn ôl i'w dab, yna gludwch eto.",
             "resumeConnectConfirm_one": "Cysylltu â \"{name}\" ac ailgychwyn {count} trosglwyddiad?",
-            "resumeConnectConfirm_many": "Cysylltu â \"{name}\" ac ailgychwyn {count} trosglwyddiadau?"
+            "resumeConnectConfirm_many": "Cysylltu â \"{name}\" ac ailgychwyn {count} o drosglwyddiadau?"
         },
         "settings": {
             "title": "Gosodiadau",
@@ -2163,8 +2163,8 @@
             "extract_details": "{input} → {output} (wedi ehangu)",
             "download_details": "({size} mewn {seconds}e)",
             "transfer_details": "({size} mewn {time})",
-            "download_error_reason": "Methodd lawrlwytho {filename}: {reason}",
-            "upload_error_reason": "Methodd uwchlwytho {filename}: {reason}"
+            "download_error_reason": "[Lleol] Methodd lawrlwytho {filename}: {reason}",
+            "upload_error_reason": "[Pell] Methodd uwchlwytho {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Dewis protocol...",

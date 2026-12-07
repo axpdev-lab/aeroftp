@@ -404,8 +404,8 @@
             "resetEndpointToDefault": "Berrezarri balio lehenetsia",
             "fieldExpectsEmail": "Eremu honek zure kontuko e-posta helbidea espero du",
             "fieldNotEmail": "Erabili hemen zure erabiltzaile-izena, ez e-posta",
-            "fieldAwsAccessKeyId": "AWS access key ID bat AKIA edo ASIA-rekin hasten da eta 20 karaktere ditu",
-            "fieldR2AccountId": "Cloudflare kontuko IDak 32 karaktere hamaseitarrak ditu"
+            "fieldAwsAccessKeyId": "AWS sarbide-gakoaren IDa AKIA edo ASIA-rekin hasten da eta 20 karaktere ditu",
+            "fieldR2AccountId": "Cloudflare kontuaren IDak 32 karaktere hamaseitar ditu"
         },
         "connectUrl": {
             "title": "Konektatu URL batera",
@@ -788,8 +788,8 @@
             "queuedForAnotherServer": "Ez da hasi: transferentzia hau beste zerbitzari edo kontu baterako ilaran zegoen. Itzuli bere fitxara eta saiatu berriro.",
             "queuedOverlayChanged": "Ez da hasi: transferentzia hau ilaran jarri zen geruza zifratua blokeatuta dago edo ez du karpeta hau estaltzen jada. Desblokeatu zerbitzari horretan, eta saiatu berriro.",
             "pasteFromAnotherServer": "Ez da itsatsi: fitxategi hauek orain aktibo ez dagoen zerbitzari, kontu edo geruza zifratu batean ebaki edo kopiatu ziren. Itzuli bere fitxara eta itsatsi berriro.",
-            "resumeConnectConfirm_one": "Konektatu \"{name}\"-ra eta berreskuratu {count} transferentzia?",
-            "resumeConnectConfirm_many": "Konektatu \"{name}\"-ra eta berreskuratu {count} transferentzia?"
+            "resumeConnectConfirm_one": "\"{name}\"-ra konektatu eta {count} transferentzia berrekin?",
+            "resumeConnectConfirm_many": "\"{name}\"-ra konektatu eta {count} transferentzia berrekin?"
         },
         "settings": {
             "title": "Ezarpenak",
@@ -2163,8 +2163,8 @@
             "extract_details": "{input} → {output} (zabalduta)",
             "download_details": "({size} {seconds} s-tan)",
             "transfer_details": "({size} {time} denboran)",
-            "download_error_reason": "{filename} deskargatzeak huts egin du: {reason}",
-            "upload_error_reason": "{filename} igotzeak huts egin du: {reason}"
+            "download_error_reason": "[Tokikoa] {filename} deskargatzeak huts egin du: {reason}",
+            "upload_error_reason": "[Urrunekoa] {filename} igotzeak huts egin du: {reason}"
         },
         "protocol": {
             "selectProtocol": "Aukeratu protokoloa...",

@@ -404,18 +404,18 @@
             "resetEndpointToDefault": "Врати на подразумевано",
             "fieldExpectsEmail": "Ово поље очекује е-пошту вашег налога",
             "fieldNotEmail": "Овде унесите корисничко име, не е-пошту",
-            "fieldAwsAccessKeyId": "AWS access key ID почиње са AKIA или ASIA и има 20 знакова",
+            "fieldAwsAccessKeyId": "ID приступног кључа за AWS почиње са AKIA или ASIA и има 20 знакова",
             "fieldR2AccountId": "Cloudflare ID налога има 32 хексадецимална знака"
         },
         "connectUrl": {
-            "title": "Poveži se na URL",
+            "title": "Повежи се на URL",
             "placeholder": "sftp://user@host/path",
-            "signInHint": "Šeme prijave otvaraju odgovarajući sačuvani profil",
-            "password": "Lozinka (opciono, čuva se u sefu)",
-            "inlinePasswordWarning": "Ovaj URL sadrži lozinku u otvorenom tekstu. Koristi polje Lozinka ili sačuvani profil da lozinka ne završi u URL-u.",
-            "saveToServers": "Sačuvaj u Mojim serverima",
-            "profileName": "Naziv profila",
-            "saveSignInHint": "Šeme prijave otvaraju postojeći sačuvani profil"
+            "signInHint": "Шеме пријаве отварају одговарајући сачувани профил",
+            "password": "Лозинка (опционо, чува се у сефу)",
+            "inlinePasswordWarning": "Овај URL садржи лозинку у отвореном тексту. Радије користите поље Лозинка или сачувани профил, да лозинка не би завршила у URL-у.",
+            "saveToServers": "Сачувај у Моје сервере",
+            "profileName": "Назив профила",
+            "saveSignInHint": "Шеме пријаве отварају постојећи сачувани профил"
         },
         "browser": {
             "remote": "Удаљено",
@@ -788,8 +788,8 @@
             "queuedForAnotherServer": "Није покренуто: овај пренос је био у реду за други сервер или налог. Вратите се на његов језичак и покушајте поново.",
             "queuedOverlayChanged": "Није покренуто: шифровани слој под којим је овај пренос стављен у ред закључан је или више не покрива ову фасциклу. Откључајте га на том серверу, па покушајте поново.",
             "pasteFromAnotherServer": "Није налепљено: ове датотеке су исечене или копиране на серверу, налогу или шифрованом слоју који тренутно није активан. Вратите се на његов језичак и налепите поново.",
-            "resumeConnectConfirm_one": "Повежи се на „{name}\" и настави {count} пренос?",
-            "resumeConnectConfirm_many": "Повежи се на „{name}\" и настави преносе ({count})?"
+            "resumeConnectConfirm_one": "Повежи се на „{name}“ и настави {count} пренос?",
+            "resumeConnectConfirm_many": "Повежи се на „{name}“ и настави преносе ({count})?"
         },
         "settings": {
             "title": "Подешавања",
@@ -2163,8 +2163,8 @@
             "extract_details": "{input} → {output} (распаковано)",
             "download_details": "({size} за {seconds} с)",
             "transfer_details": "({size} за {time})",
-            "download_error_reason": "Неуспешно преузимање {filename}: {reason}",
-            "upload_error_reason": "Неуспешно отпремање {filename}: {reason}"
+            "download_error_reason": "[Локално] Неуспешно преузимање {filename}: {reason}",
+            "upload_error_reason": "[Удаљено] Неуспешно отпремање {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Изабери протокол...",
@@ -2461,7 +2461,7 @@
             "trustPasvAddressHelp": "Искључено: везе за податке иду на хост са којим сте се повезали, као што ради curl. Укључите само за сервер који шаље податке са друге адресе.",
             "discoverFastly": "Fastly Object Storage: складиште компатибилно са S3 у 12 региона (5 GB бесплатно, потребна је картица)",
             "discoverNeon": "Neon Object Storage: S3-компатибилно складиште за сваку грану пројекта (5 GB бесплатно по пројекту)",
-            "discoverPuter": "Puter облачна меморија преко WebDAV-а (200 MB бесплатно, без картице)",
+            "discoverPuter": "Puter складиште у облаку преко WebDAV-а (200 MB бесплатно, без картице)",
             "discoverLifetimeCloud": "Складиште LifetimeCloud путем WebDAV-а (1 GB бесплатно, без картице)",
             "discoverCoritan": "Coritan Object Storage: складиште компатибилно са S3 у 6 региона (10 GB бесплатно, није потребна картица)"
         },
@@ -4639,7 +4639,7 @@
             }
         },
         "menu": {
-            "connectToUrl": "Poveži se na URL...",
+            "connectToUrl": "Повежи се на URL...",
             "file": "Фајл",
             "edit": "Уреди",
             "view": "Приказ",

@@ -400,22 +400,22 @@
                 "copyKept": "Upphafsmappan {path} á sér enga samsvörun í {mode}-ham og henni var haldið óbreyttri."
             },
             "fieldPatternInvalid": "Þetta gildi virðist ekki rétt fyrir þennan reit",
-            "puterUsernameIsEmail": "Þetta er netfang: Puter þarf Puter notandanafnið þitt (Settings > Account > Username)",
+            "puterUsernameIsEmail": "Þetta er netfang: Puter þarf Puter-notandanafnið þitt (Settings > Account > Username)",
             "resetEndpointToDefault": "Endurstilla á sjálfgefið gildi",
             "fieldExpectsEmail": "Þessi reitur væntir netfangsins á reikningnum þínum",
             "fieldNotEmail": "Notaðu notandanafnið þitt hér, ekki netfang",
-            "fieldAwsAccessKeyId": "AWS access key ID byrjar á AKIA eða ASIA og er 20 stafir",
-            "fieldR2AccountId": "Cloudflare reikningsauðkennið er 32 sextándastafir"
+            "fieldAwsAccessKeyId": "Aðgangslykils-ID fyrir AWS byrjar á AKIA eða ASIA og er 20 stafa langt",
+            "fieldR2AccountId": "Reikningsauðkenni Cloudflare er 32 stafir í sextándakerfi"
         },
         "connectUrl": {
             "title": "Tengjast URL",
             "placeholder": "sftp://user@host/path",
-            "signInHint": "Innskráningarskemu opna samsvarandi vistað prófíl",
-            "password": "Aðgangsorð (valfrjálst, vistað í hvelfingunni)",
-            "inlinePasswordWarning": "Þessi URL inniheldur aðgangsorð í hreinum texta. Notaðu aðgangsorðareitinn eða vistað prófíl svo leyndarmálið lendi ekki í URL-inu.",
+            "signInHint": "Innskráningarskemu opna samsvarandi vistað snið",
+            "password": "Lykilorð (valfrjálst, vistað í hvelfingunni)",
+            "inlinePasswordWarning": "Þetta URL inniheldur lykilorðið beint. Notaðu frekar lykilorðsreitinn eða vistað snið svo leyndarmálið sé ekki í URL-inu.",
             "saveToServers": "Vista í Þjónarnir mínir",
-            "profileName": "Prófílsheiti",
-            "saveSignInHint": "Innskráningarskemu opna núverandi vistað prófíl"
+            "profileName": "Nafn sniðs",
+            "saveSignInHint": "Innskráningarskemu opna vistað snið sem er þegar til"
         },
         "browser": {
             "remote": "Fjartengdur",
@@ -788,8 +788,8 @@
             "queuedForAnotherServer": "Ekki ræst: þessi flutningur var í biðröð fyrir annan netþjón eða reikning. Farðu aftur á flipa hans og reyndu aftur.",
             "queuedOverlayChanged": "Ekki hafið: dulkóðaða yfirlagið sem þessi flutningur var settur í biðröð undir er læst eða nær ekki lengur yfir þessa möppu. Aflæstu því á þeim netþjóni og reyndu aftur.",
             "pasteFromAnotherServer": "Ekki límt: þessar skrár voru klipptar eða afritaðar á netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og límdu aftur.",
-            "resumeConnectConfirm_one": "Tengjast \"{name}\" og haltu áfram {count} færslu?",
-            "resumeConnectConfirm_many": "Tengjast \"{name}\" og haltu áfram færslum ({count})?"
+            "resumeConnectConfirm_one": "Tengjast \"{name}\" og halda áfram {count} flutningi?",
+            "resumeConnectConfirm_many": "Tengjast \"{name}\" og halda áfram flutningum ({count})?"
         },
         "settings": {
             "title": "Stillingar",
@@ -2163,8 +2163,8 @@
             "extract_details": "{input} → {output} (afþjappað)",
             "download_details": "({size} á {seconds} sek.)",
             "transfer_details": "({size} á {time})",
-            "download_error_reason": "Niðurhal {filename} mistókst: {reason}",
-            "upload_error_reason": "Hleðsla {filename} mistókst: {reason}"
+            "download_error_reason": "[Staðbundinn] Niðurhal {filename} mistókst: {reason}",
+            "upload_error_reason": "[Fjartengdur] Upphleðsla {filename} mistókst: {reason}"
         },
         "protocol": {
             "selectProtocol": "Veldu samskiptareglu...",

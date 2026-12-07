@@ -404,7 +404,7 @@
             "resetEndpointToDefault": "ডিফল্টে রিসেট করুন",
             "fieldExpectsEmail": "আপনার অ্যাকাউন্টের ইমেইল ঠিকানা দিন",
             "fieldNotEmail": "এখানে আপনার ব্যবহারকারী নাম দিন, ইমেইল নয়",
-            "fieldAwsAccessKeyId": "AWS access key ID AKIA বা ASIA দিয়ে শুরু হয় এবং 20 অক্ষরের হয়",
+            "fieldAwsAccessKeyId": "AWS অ্যাক্সেস কী আইডি AKIA বা ASIA দিয়ে শুরু হয় এবং 20 অক্ষরের হয়",
             "fieldR2AccountId": "Cloudflare অ্যাকাউন্ট আইডিতে 32টি হেক্সাডেসিমাল অক্ষর থাকে"
         },
         "connectUrl": {
@@ -2163,8 +2163,8 @@
             "extract_details": "{input} → {output} (প্রসারিত)",
             "download_details": "({seconds} সেকেন্ডে {size})",
             "transfer_details": "({time}-এ {size})",
-            "download_error_reason": "{filename}-এর ডাউনলোড ব্যর্থ: {reason}",
-            "upload_error_reason": "{filename}-এর আপলোড ব্যর্থ: {reason}"
+            "download_error_reason": "[Local] {filename}-এর ডাউনলোড ব্যর্থ: {reason}",
+            "upload_error_reason": "[Remote] {filename}-এর আপলোড ব্যর্থ: {reason}"
         },
         "protocol": {
             "selectProtocol": "প্রোটোকল নির্বাচন করুন...",
@@ -4572,7 +4572,7 @@
                 "snapPackage": "Snap প্যাকেজ",
                 "tauriRuntime": "Tauri রানটাইম",
                 "browser": "ব্রাউজার",
-                "installFormat": "স্থাপন",
+                "installFormat": "ইনস্টলেশন",
                 "installStore": "Microsoft Store"
             },
             "logs": {
@@ -4639,7 +4639,7 @@
             }
         },
         "menu": {
-            "connectToUrl": "সংযোগ URL...",
+            "connectToUrl": "URL-এ সংযোগ করুন...",
             "file": "ফাইল",
             "edit": "সম্পাদনা",
             "view": "দেখুন",

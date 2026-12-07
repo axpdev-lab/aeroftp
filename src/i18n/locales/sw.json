@@ -399,23 +399,23 @@
                 "copyKeptTitle": "Folda ya mwanzo imehifadhiwa",
                 "copyKept": "Folda ya mwanzo {path} haina kilinganishi katika hali ya {mode} na imehifadhiwa kama ilivyo."
             },
-            "fieldPatternInvalid": "Thamani hii haionekani sawa kwa uwanja huu",
+            "fieldPatternInvalid": "Thamani hii haionekani sahihi kwa sehemu hii",
             "puterUsernameIsEmail": "Hii ni anwani ya barua pepe: Puter inahitaji jina lako la mtumiaji wa Puter (Settings > Account > Username)",
             "resetEndpointToDefault": "Rudisha kwa chaguo-msingi",
             "fieldExpectsEmail": "Sehemu hii inatarajia barua pepe ya akaunti yako",
             "fieldNotEmail": "Tumia jina la mtumiaji hapa, si barua pepe",
-            "fieldAwsAccessKeyId": "AWS access key ID huanza na AKIA au ASIA na ina herufi 20",
+            "fieldAwsAccessKeyId": "Kitambulisho cha Ufunguo wa Ufikiaji cha AWS huanza na AKIA au ASIA na kina herufi 20",
             "fieldR2AccountId": "Kitambulisho cha akaunti ya Cloudflare kina herufi 32 za hexadesimal"
         },
         "connectUrl": {
             "title": "Unganisha kwa URL",
             "placeholder": "sftp://user@host/path",
-            "signInHint": "Mifumo ya kuingia hufungua wasifu unaolingana",
+            "signInHint": "Mifumo ya kuingia hufungua wasifu uliohifadhiwa unaolingana",
             "password": "Nenosiri (hiari, huhifadhiwa kwenye hazina)",
-            "inlinePasswordWarning": "URL hii ina nenosiri kwa maandishi wazi. Tumia sehemu ya Nenosiri au wasifu ulioshifadhiwa ili siri isiendelee kwenye URL.",
-            "saveToServers": "Hifadhi kwa Seva Zangu",
+            "inlinePasswordWarning": "URL hii ina nenosiri kwa maandishi wazi. Tumia sehemu ya Nenosiri au wasifu uliohifadhiwa ili siri isibaki kwenye URL.",
+            "saveToServers": "Hifadhi katika Seva Zangu",
             "profileName": "Jina la wasifu",
-            "saveSignInHint": "Mifumo ya kuingia hufungua wasifu uliohifadhiwa"
+            "saveSignInHint": "Mifumo ya kuingia hufungua wasifu uliopo uliohifadhiwa"
         },
         "browser": {
             "remote": "Mbali",
@@ -2163,8 +2163,8 @@
             "extract_details": "{input} → {output} (imefunguliwa)",
             "download_details": "({size} kwa sekunde {seconds})",
             "transfer_details": "({size} kwa {time})",
-            "download_error_reason": "Imeshindikana kupakua {filename}: {reason}",
-            "upload_error_reason": "Imeshindikana kupakia {filename}: {reason}"
+            "download_error_reason": "[Ndani] Imeshindikana kupakua {filename}: {reason}",
+            "upload_error_reason": "[Mbali] Imeshindikana kupakia {filename}: {reason}"
         },
         "protocol": {
             "selectProtocol": "Chagua itifaki...",
