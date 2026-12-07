@@ -1637,7 +1637,7 @@ async fn my_provider_connect(/* params */) -> Result<(), String> { ... }
 ### Step 6: Frontend Integration
 
 1. Add to `ProviderType` enum in TypeScript
-2. Add provider card to `ProtocolSelector.tsx` or `ProviderSelector.tsx`
+2. Add provider card to `ProtocolSelector.tsx`
 3. Add connection form fields
 4. Add i18n keys (`protocol.myProvider`, `protocol.myProviderDesc`)
 5. Run `npm run i18n:sync` to propagate to 47 languages

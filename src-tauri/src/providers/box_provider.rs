@@ -1255,44 +1255,6 @@ impl BoxProvider {
         Ok(())
     }
 
-    /// Move a file or folder to a different parent folder
-    pub async fn move_item(
-        &mut self,
-        from_path: &str,
-        to_folder: &str,
-    ) -> Result<(), ProviderError> {
-        if !self.connected {
-            return Err(ProviderError::NotConnected);
-        }
-
-        let (item_id, item_type) = self.resolve_item_id_and_type(from_path).await?;
-        let target_id = self.resolve_folder_id(to_folder).await?;
-        let token = self.get_token().await?;
-
-        let endpoint = if item_type == "folder" {
-            "folders"
-        } else {
-            "files"
-        };
-        let url = format!("{}/{}/{}", self.api_base(), endpoint, item_id);
-
-        let resp = self
-            .client
-            .put(&url)
-            .header(AUTHORIZATION, Self::bearer_header(&token)?)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .body(format!(r#"{{"parent":{{"id":"{}"}}}}"#, target_id))
-            .send()
-            .await
-            .map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            return Err(box_error_from_response(resp, "Move failed:").await);
-        }
-        info!("Box: moved {} {} -> {}", item_type, from_path, to_folder);
-        Ok(())
-    }
-
     /// List comments on a file
     pub async fn list_comments(&mut self, path: &str) -> Result<Vec<BoxComment>, ProviderError> {
         if !self.connected {
