@@ -241,6 +241,20 @@ fn sftp_ssh_client_config(timeout_secs: u64, preferred: Preferred) -> Config {
 /// left such a request waiting until the transport watch ended it.
 const SFTP_REPLY_SENDER_DROPPED: &str = "sender dropped";
 
+/// Whether an SFTP error is russh-sftp's own [`SFTP_REPLY_SENDER_DROPPED`]:
+/// exactly that text, or that text inside russh-sftp's `I/O: ` wrapper, which
+/// it adds when the error passed through a `File` (a whole-file read). A
+/// server status displays as its status code first (`Failure: ...`), so one
+/// that only contains the phrase (a path such as `/x/sender dropped`) is the
+/// server's answer.
+fn is_reply_sender_dropped(message: &str) -> bool {
+    let mut message = message.trim();
+    while let Some(inner) = message.strip_prefix("I/O: ") {
+        message = inner;
+    }
+    message == SFTP_REPLY_SENDER_DROPPED
+}
+
 /// The client settings every SFTP session of this provider runs with.
 ///
 /// russh-sftp 4 changed the defaults this provider is tuned on: 16 WRITEs in
@@ -274,7 +288,7 @@ fn classify_russh_err(
     fallback: impl FnOnce(String) -> ProviderError,
 ) -> ProviderError {
     let s = e.to_string();
-    if is_session_closed_error_message(&s) || s.contains(SFTP_REPLY_SENDER_DROPPED) {
+    if is_session_closed_error_message(&s) || is_reply_sender_dropped(&s) {
         ProviderError::ConnectionLost(s)
     } else if is_request_timeout(&s) {
         ProviderError::Timeout
@@ -670,16 +684,19 @@ impl SftpWriteBuffer {
 /// russh-sftp's per-request timeout outside an upload's writes: its default.
 const SFTP_REQUEST_TIMEOUT_SECS: u64 = 10;
 
-/// The per-request timeout while an upload sends its WRITEs. russh-sftp 2.x
-/// put no timeout on a WRITE's acknowledgement and left it to
-/// [`SFTP_WRITE_ACK_BOUND`]; 4.x gives every request its session timeout,
-/// counted once the request is on the channel. With 8 WRITEs of about 256 KiB
-/// in flight, 10 s failed every upload over a link slower than about
-/// 200 KB/s. Twice the bound, so the bound is still the one that ends a
-/// stalled upload, as a lost connection.
-const SFTP_WRITE_REQUEST_TIMEOUT: std::time::Duration = SFTP_WRITE_ACK_BOUND.saturating_mul(2);
+/// The per-request timeout while an upload sends its WRITEs: the longest
+/// russh-sftp keeps (`u32::MAX` seconds), in effect none, as in 2.x. 4.x
+/// gives every request its session timeout, counted once the request is on
+/// the channel, and acknowledgements of the WRITEs before it do not restart
+/// it: a WRITE sent behind 8 others waits for all of their replies. 10 s
+/// failed every upload over a link slower than about 200 KB/s, and any finite
+/// timer fails an upload that is slow for longer than it and still moving.
+/// Every wait on a WRITE's acknowledgement is bounded by
+/// [`SFTP_WRITE_ACK_BOUND`] instead ([`until_sftp_acks`]), which ends a
+/// stalled upload as a lost connection.
+const SFTP_WRITE_REQUEST_TIMEOUT_SECS: u64 = u32::MAX as u64;
 
-/// Holds the session's request timeout at [`SFTP_WRITE_REQUEST_TIMEOUT`] while
+/// Holds the session's request timeout at [`SFTP_WRITE_REQUEST_TIMEOUT_SECS`] while
 /// an upload's WRITEs are sent, and puts it back on drop, on every exit. russh-sftp reads the timeout when it sends a request, and the
 /// provider sends nothing else on this session meanwhile (`&mut self`).
 struct UploadRequestTimeout<'a> {
@@ -688,7 +705,7 @@ struct UploadRequestTimeout<'a> {
 
 impl<'a> UploadRequestTimeout<'a> {
     fn raise(session: &'a SftpSession) -> Self {
-        session.set_timeout(SFTP_WRITE_REQUEST_TIMEOUT.as_secs());
+        session.set_timeout(SFTP_WRITE_REQUEST_TIMEOUT_SECS);
         Self { session }
     }
 }
@@ -1438,7 +1455,7 @@ impl ReadaheadSession {
         }
         // As `File` does: 13 bytes of the packet go to the READ reply's frame
         // and header, and a stated read length never exceeds what is left.
-        let packet_read_len = u64::from(packet_len.saturating_sub(13));
+        let packet_read_len = u64::from(packet_len.saturating_sub(SFTP_READ_REPLY_OVERHEAD));
         let max_read_len = read_len.unwrap_or(packet_read_len).min(packet_read_len);
         Ok(Self {
             raw,
@@ -3926,74 +3943,18 @@ impl StorageProvider for SftpProvider {
                             tracing::info!("SFTP: Resuming download from offset {}", resume_offset);
                         }
 
-                        // Read and write in chunks with optional rate limiting
-                        let mut buffer = vec![0u8; buffer_size];
-                        let mut transferred: u64 = resume_offset;
-                        if let Some(ref progress) = on_progress {
-                            progress(transferred, total_size);
-                        }
-                        let start = std::time::Instant::now();
-                        // DAG-P2-01: shared process-global bandwidth bucket (no-op when unset).
-                        let global_bw = crate::transfer_dag::governor::global();
-
-                        loop {
-                            if total_size > 0 && transferred >= total_size {
-                                break;
-                            }
-                            // Reserve global tokens before the remote read so concurrent jobs
-                            // cannot put bytes on the wire before the shared cap admits them.
-                            // A short final read can over-reserve only the unused tail of one
-                            // buffer, which is conservative and never lets the cap burst.
-                            let remaining = total_size.saturating_sub(transferred);
-                            let allowance = if remaining == 0 {
-                                buffer.len() as u64
-                            } else {
-                                remaining.min(buffer.len() as u64)
-                            };
-                            global_bw
-                                .charge(
-                                    crate::transfer_dag::governor::TransferDirection::Download,
-                                    allowance,
-                                )
-                                .await;
-                            let bytes_read = until_sftp_ends(ended, remote_file.read(&mut buffer))
-                                .await
-                                .map_err(|e| {
-                                    classify_russh_err(e, |s| {
-                                        ProviderError::TransferFailed(format!("Read error: {}", s))
-                                    })
-                                })?;
-
-                            if bytes_read == 0 {
-                                break;
-                            }
-
-                            resumable
-                                .write_all(&buffer[..bytes_read])
-                                .await
-                                .map_err(|e| {
-                                    ProviderError::TransferFailed(format!("Write error: {}", e))
-                                })?;
-
-                            transferred += bytes_read as u64;
-
-                            if let Some(ref progress) = on_progress {
-                                progress(transferred, total_size);
-                            }
-
-                            // Apply bandwidth throttling on bytes moved THIS session, so a
-                            // resume does not over-sleep for already-downloaded data.
-                            if download_limit_bps > 0 {
-                                let session_bytes = transferred - resume_offset;
-                                let expected = std::time::Duration::from_secs_f64(
-                                    session_bytes as f64 / download_limit_bps as f64,
-                                );
-                                let elapsed = start.elapsed();
-                                if expected > elapsed {
-                                    tokio::time::sleep(expected - elapsed).await;
-                                }
-                            }
-                        }
+                        let transferred = sftp_serial_read(
+                            remote_file,
+                            resumable,
+                            ended,
+                            &crate::transfer_dag::governor::global(),
+                            buffer_size,
+                            total_size,
+                            resume_offset,
+                            download_limit_bps,
+                            &mut on_progress,
+                        )
+                        .await?;
                         Ok((transferred, false))
                     }
                 }
@@ -5676,6 +5637,108 @@ async fn close_sftp_files(files: Vec<russh_sftp::client::fs::File>, ended: &Canc
     for file in files {
         close_sftp_file(file, ended).await;
     }
+}
+
+/// The most one READ of a `File` asks for: russh-sftp 4 sizes it itself, at
+/// most the packet less the 13 bytes of the reply's frame and header (a
+/// server's stated read or packet length can only lower it).
+fn sftp_file_max_read_len() -> usize {
+    sftp_client_config()
+        .max_packet_len
+        .saturating_sub(SFTP_READ_REPLY_OVERHEAD) as usize
+}
+
+/// The bytes of a READ reply's packet that are not data: length, type,
+/// request id and data length.
+const SFTP_READ_REPLY_OVERHEAD: u32 = 13;
+
+/// The serial download's copy from `remote` (an open handle, already at
+/// `resume_offset`) into `local`, under the shared bandwidth cap `governor`
+/// and the transfer's own `download_limit_bps`. Returns the offset reached.
+///
+/// The cap is paid before a READ goes out, for all the READ can bring back.
+/// russh-sftp 4 sizes a `File`'s READ itself: the first after an open or a
+/// seek asks for [`sftp_file_max_read_len`], the next ones for what the
+/// first reply carried, and what the caller's buffer does not take waits for
+/// the next read. So the buffer holds at least one whole reply, every read
+/// takes exactly one reply and sends exactly one READ, and each READ is paid
+/// for in full, the unused tail of the last one included. `buffer_size`
+/// (`--buffer-size`) can make the buffer larger, never a READ smaller.
+#[allow(clippy::too_many_arguments)]
+async fn sftp_serial_read<R>(
+    remote: &mut R,
+    local: &mut super::atomic_write::ResumableFile,
+    ended: &CancellationToken,
+    governor: &crate::transfer_dag::governor::GlobalTransferGovernor,
+    buffer_size: usize,
+    total_size: u64,
+    resume_offset: u64,
+    download_limit_bps: u64,
+    on_progress: &mut Option<Box<dyn Fn(u64, u64) + Send>>,
+) -> Result<u64, ProviderError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let max_read = sftp_file_max_read_len();
+    let mut buffer = vec![0u8; buffer_size.max(max_read)];
+    // What the session's READs ask for once the first reply has sized them.
+    let mut read_len: Option<u64> = None;
+    let mut transferred: u64 = resume_offset;
+    if let Some(progress) = on_progress.as_ref() {
+        progress(transferred, total_size);
+    }
+    let start = std::time::Instant::now();
+    loop {
+        if total_size > 0 && transferred >= total_size {
+            break;
+        }
+        let request = read_len.unwrap_or(max_read as u64);
+        let remaining = total_size.saturating_sub(transferred);
+        let allowance = if remaining == 0 {
+            request
+        } else {
+            remaining.min(request)
+        };
+        governor
+            .charge(
+                crate::transfer_dag::governor::TransferDirection::Download,
+                allowance,
+            )
+            .await;
+        let bytes_read = until_sftp_ends(ended, remote.read(&mut buffer))
+            .await
+            .map_err(|e| {
+                classify_russh_err(e, |s| {
+                    ProviderError::TransferFailed(format!("Read error: {}", s))
+                })
+            })?;
+        if bytes_read == 0 {
+            break;
+        }
+        read_len.get_or_insert(bytes_read as u64);
+        local
+            .write_all(&buffer[..bytes_read])
+            .await
+            .map_err(|e| ProviderError::TransferFailed(format!("Write error: {}", e)))?;
+        transferred += bytes_read as u64;
+        if let Some(progress) = on_progress.as_ref() {
+            progress(transferred, total_size);
+        }
+        // Throttle on the bytes moved THIS session, so a resume does not
+        // over-sleep for already-downloaded data.
+        if download_limit_bps > 0 {
+            let session_bytes = transferred - resume_offset;
+            let expected = std::time::Duration::from_secs_f64(
+                session_bytes as f64 / download_limit_bps as f64,
+            );
+            let elapsed = start.elapsed();
+            if expected > elapsed {
+                tokio::time::sleep(expected - elapsed).await;
+            }
+        }
+    }
+    Ok(transferred)
 }
 
 /// Awaited close of a write handle. `File::shutdown` drains pending WRITE
@@ -8529,6 +8592,9 @@ mod tests {
         OpenDir,
         /// Stays, and answers every WRITE after this long.
         SlowWrites(std::time::Duration),
+        /// Stays, answers each of the first n WRITEs after this long and the
+        /// rest at once: a link that is slow for a while, then recovers.
+        SlowFirstWrites(usize, std::time::Duration),
         /// Stays, and refuses every STAT, LSTAT and FSTAT.
         StatRefused,
         /// Goes away at the first OPEN (a create is an OPEN too).
@@ -8694,6 +8760,11 @@ mod tests {
             }
             if let GoAwayAt::SlowWrites(delay) = self.at {
                 tokio::time::sleep(delay).await;
+            }
+            if let GoAwayAt::SlowFirstWrites(n, delay) = self.at {
+                if self.writes <= n {
+                    tokio::time::sleep(delay).await;
+                }
             }
             Ok(Self::ok(id))
         }
@@ -9284,6 +9355,43 @@ mod tests {
         );
     }
 
+    /// russh-sftp's own "sender dropped" (a request whose session ended) is a
+    /// lost connection, also when it reaches us inside an `io::Error` from a
+    /// file handle, or wrapped back into an SFTP error by a whole-file read
+    /// (`I/O: sender dropped`). A server status whose text only contains the
+    /// phrase (a path) is the server's answer and keeps its own class: a stat
+    /// refusal on `/sender dropped` must not reconnect.
+    #[test]
+    fn only_russh_sftps_own_sender_drop_is_a_lost_connection() {
+        use russh_sftp::client::error::Error as SftpError;
+        let dropped = || SftpError::UnexpectedBehavior(SFTP_REPLY_SENDER_DROPPED.into());
+        assert!(classify_russh_err(dropped(), ProviderError::NotFound).is_connection_lost());
+        assert!(
+            classify_russh_err(std::io::Error::from(dropped()), ProviderError::NotFound)
+                .is_connection_lost()
+        );
+        let wrapped = SftpError::from(std::io::Error::from(dropped()));
+        assert_eq!(wrapped.to_string(), "I/O: sender dropped");
+        assert!(classify_russh_err(wrapped, ProviderError::NotFound).is_connection_lost());
+        let refusal = SftpError::Status(russh_sftp::protocol::Status {
+            id: 7,
+            status_code: russh_sftp::protocol::StatusCode::Failure,
+            error_message: "cannot stat /sender dropped".into(),
+            language_tag: "en".into(),
+        });
+        assert!(matches!(
+            classify_sftp_status_err(refusal, "Failed to stat"),
+            ProviderError::ServerError(_)
+        ));
+        assert!(matches!(
+            classify_russh_err(
+                "No such file: open /x/sender dropped",
+                ProviderError::NotFound
+            ),
+            ProviderError::NotFound(_)
+        ));
+    }
+
     /// A listing in flight when the server goes away ends as a lost
     /// connection as soon as the transport ends (the request is raced with
     /// it), which the command layer retries. It waited out russh-sftp's 10 s
@@ -9374,6 +9482,33 @@ mod tests {
         .await
         .expect("the upload hung");
         uploaded.expect("every WRITE was acknowledged in time");
+    }
+
+    /// A WRITE queued behind the others in flight is not given up while
+    /// acknowledgements keep coming. The server takes 100 s over each of its
+    /// first 12 WRITEs (each wait well inside the 300 s bound per
+    /// acknowledgement), then recovers: the ninth WRITE goes out when the
+    /// first is acknowledged and is answered 800 s later, behind 8 others.
+    /// russh-sftp 4 times every request from when it is sent, and the 600 s
+    /// an upload's WRITEs were given failed this upload; 2.x put no timer on a
+    /// WRITE and it went through.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_queued_behind_slow_acknowledgements_is_not_timed_out() {
+        let size = 6 * 1024 * 1024;
+        let mut provider = provider_on_a_server_that_goes_away(
+            GoAwayAt::SlowFirstWrites(12, std::time::Duration::from_secs(100)),
+            vec![0u8; size],
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = local_file(&dir, size);
+        let uploaded = tokio::time::timeout(
+            SFTP_WRITE_ACK_BOUND * 20,
+            provider.upload(&local, "/big.bin", None),
+        )
+        .await
+        .expect("the upload hung");
+        uploaded.expect("acknowledgements kept coming, so no WRITE was given up");
     }
 
     /// OpenSSH's write length, as its sftp-server announces it through
@@ -10011,6 +10146,16 @@ mod tests {
         /// Handles are bytes that are not UTF-8, and any other handle is
         /// refused: the server keeps the handle as an opaque token.
         binary_handles: bool,
+        /// The handles this channel issued and has not closed, byte for byte.
+        issued: Vec<Vec<u8>>,
+        /// Handles issued so far on this channel: each one is unique.
+        handles_issued: u32,
+        /// A bandwidth cap whose paid bytes each READ's reply is logged
+        /// against, in [`Self::paid_reads`].
+        paid: Option<Arc<crate::transfer_dag::governor::GlobalTransferGovernor>>,
+        /// Per READ: the bytes its reply puts on the wire, and the download
+        /// bytes `paid` had granted when the READ came in.
+        paid_reads: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
     }
 
     /// The prefix of [`ReadCappingServer::binary_handles`]: not UTF-8.
@@ -10036,12 +10181,17 @@ mod tests {
                 live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 reads: Arc::new(std::sync::Mutex::new(Vec::new())),
                 binary_handles: false,
+                issued: Vec::new(),
+                handles_issued: 0,
+                paid: None,
+                paid_reads: Arc::new(std::sync::Mutex::new(Vec::new())),
             }
         }
 
-        /// Whether `handle` is one this server could have issued.
+        /// Whether `handle` is, byte for byte, one this channel issued and
+        /// has not closed.
         fn knows(&self, handle: &russh_sftp::protocol::SftpHandle) -> bool {
-            !self.binary_handles || handle.as_bytes().starts_with(BINARY_HANDLE_PREFIX)
+            !self.binary_handles || self.issued.iter().any(|h| h == handle.as_bytes())
         }
 
         /// A provider whose SFTP session runs over this server's transport.
@@ -10139,7 +10289,15 @@ mod tests {
                 .fetch_max(self.open_now, std::sync::atomic::Ordering::SeqCst);
             self.live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let handle = if self.binary_handles {
-                [BINARY_HANDLE_PREFIX, filename.as_bytes()].concat().into()
+                self.handles_issued += 1;
+                let token = [
+                    BINARY_HANDLE_PREFIX,
+                    &self.handles_issued.to_be_bytes(),
+                    filename.as_bytes(),
+                ]
+                .concat();
+                self.issued.push(token.clone());
+                token.into()
             } else {
                 filename.into()
             };
@@ -10154,6 +10312,7 @@ mod tests {
             if !self.knows(&handle) {
                 return Err(russh_sftp::protocol::StatusCode::Failure);
             }
+            self.issued.retain(|h| h != handle.as_bytes());
             if let Some(release) = self.release_on_close.take() {
                 let _ = release.send(());
             }
@@ -10230,6 +10389,17 @@ mod tests {
             }
             let cap = self.first_cap.take().unwrap_or(self.cap);
             let end = self.data.len().min(start + (len as usize).min(cap));
+            if let Some(paid) = &self.paid {
+                let granted = paid
+                    .directional_bandwidth(
+                        crate::transfer_dag::governor::TransferDirection::Download,
+                    )
+                    .granted_bytes();
+                self.paid_reads
+                    .lock()
+                    .expect("paid read log")
+                    .push(((end - start) as u64, granted));
+            }
             Ok(russh_sftp::protocol::Data {
                 id,
                 data: self.data[start..end].to_vec(),
@@ -10315,6 +10485,75 @@ mod tests {
     }
 
     /// Downloads `/down.bin` through `provider` and returns its bytes.
+    /// A capped serial download pays for every byte before it can reach the
+    /// wire, whatever buffer it reads into. russh-sftp 4 sizes a `File`'s
+    /// READ itself (the most a reply can carry, about 256 KiB) and keeps what
+    /// the caller's buffer did not take: with `--buffer-size 32K` the loop
+    /// paid 32 KiB and the server sent 255 KiB, so the cap let through eight
+    /// times what it admitted. 2.4 asked for the buffer exactly.
+    #[tokio::test(start_paused = true)]
+    async fn a_capped_serial_download_pays_for_each_read_before_it_is_on_the_wire() {
+        use crate::transfer_dag::governor::{GlobalTransferGovernor, GovernorConfig};
+        let data = pattern(1024 * 1024 + 7);
+        let governor = GlobalTransferGovernor::new(GovernorConfig {
+            buffer_bytes: 0,
+            bandwidth_bps: 0,
+            endpoint_slots: 4,
+            disk_device_slots: 4,
+        });
+        governor.set_transfer_limits(0, 512 * 1024);
+        let mut server = ReadCappingServer::new(&data, OPENSSH_MAX_WRITE, true);
+        server.paid = Some(Arc::clone(&governor));
+        let paid_reads = Arc::clone(&server.paid_reads);
+        let provider = server.serve().await;
+        let sftp = provider.sftp.as_ref().expect("session");
+        let mut remote = sftp.open("/down.bin").await.expect("open");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_path = dir.path().join("down.bin");
+        let mut local =
+            super::super::atomic_write::ResumableFile::open_fresh(&local_path.to_string_lossy())
+                .await
+                .expect("local part");
+        let reached = sftp_serial_read(
+            &mut remote,
+            &mut local,
+            &sftp.ended,
+            &governor,
+            32 * 1024,
+            data.len() as u64,
+            0,
+            0,
+            &mut None,
+        )
+        .await
+        .expect("capped download");
+        assert_eq!(reached, data.len() as u64);
+        local.commit().await.expect("commit");
+        assert!(
+            std::fs::read(&local_path).expect("downloaded") == data,
+            "the bytes differ"
+        );
+
+        let paid_reads = paid_reads.lock().expect("paid read log").clone();
+        assert!(!paid_reads.is_empty(), "no READ reached the server");
+        let mut sent = 0u64;
+        for (reply, granted) in &paid_reads {
+            sent += reply;
+            assert!(
+                sent <= *granted,
+                "{sent} bytes on the wire with {granted} paid for: a READ ran ahead of the cap"
+            );
+        }
+        let paid = governor
+            .directional_bandwidth(crate::transfer_dag::governor::TransferDirection::Download)
+            .granted_bytes();
+        assert!(
+            paid < data.len() as u64 + 256 * 1024,
+            "{paid} bytes paid for {} downloaded: more than one READ over",
+            data.len()
+        );
+    }
+
     async fn download_bytes(provider: &mut SftpProvider) -> Result<Vec<u8>, ProviderError> {
         let dir = tempfile::tempdir().expect("tempdir");
         let local = dir.path().join("down.bin");
@@ -10641,27 +10880,51 @@ mod tests {
     /// A handle is an opaque token: a server may issue bytes that are not
     /// UTF-8, and only those exact bytes name the open file. russh-sftp 2.x
     /// decoded handles as lossy UTF-8, so such a server refused every READ and
-    /// CLOSE. Both the main session and the read-ahead's own channel must send
-    /// the handle back byte for byte, and close every one.
+    /// CLOSE. The server here accepts only a handle it issued, byte for byte,
+    /// and not yet closed. Both paths must send it back unchanged and close
+    /// every one: the read-ahead's own channel, and the main session's file
+    /// handles when the server refuses that channel.
     #[tokio::test]
     async fn a_binary_handle_is_sent_back_byte_for_byte() {
         let data = pattern(2 * 1024 * 1024 + 7);
-        let mut server = ReadCappingServer::new(&data, OPENSSH_MAX_WRITE, true);
-        server.binary_handles = true;
-        let live = server.live_handles();
-        let (mut provider, opened) = server.serve_with_readahead_channel().await;
-        let got = download_bytes(&mut provider)
+        for own_channel in [true, false] {
+            let case = if own_channel {
+                "read-ahead channel"
+            } else {
+                "main session"
+            };
+            let mut server = ReadCappingServer::new(&data, OPENSSH_MAX_WRITE, true);
+            server.binary_handles = true;
+            let live = server.live_handles();
+            let (mut provider, opened) = if own_channel {
+                server.serve_with_readahead_channel().await
+            } else {
+                let mut provider = server.serve().await;
+                let asked = Arc::new(AtomicU64::new(0));
+                let counted = Arc::clone(&asked);
+                provider.readahead_opener = Some(Arc::new(move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async {
+                        Err(ProviderError::ServerError(
+                            "administratively prohibited".to_string(),
+                        ))
+                    })
+                }));
+                (provider, asked)
+            };
+            let got = download_bytes(&mut provider)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: download over binary handles: {e:?}"));
+            assert!(got == data, "{case}: the bytes differ");
+            assert_eq!(opened.load(Ordering::SeqCst), 1, "{case}: channel asked");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while live.load(Ordering::SeqCst) != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
             .await
-            .unwrap_or_else(|e| panic!("download over binary handles: {e:?}"));
-        assert!(got == data, "the bytes differ");
-        assert_eq!(opened.load(Ordering::SeqCst), 1, "no read-ahead channel");
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while live.load(Ordering::SeqCst) != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("a binary handle was left open");
+            .unwrap_or_else(|_| panic!("{case}: a binary handle was left open"));
+        }
     }
 
     /// A server may refuse a second channel (sshd's `MaxSessions 1`). The
