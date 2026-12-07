@@ -5586,12 +5586,6 @@ pub fn set_active_user_credential(
     )
 }
 
-/// Active-user wrapper for [`delete_user_credential_for`].
-pub fn delete_active_user_credential(conn: &Connection, credential_id: &str) -> Result<(), String> {
-    let user_id = active_user_id(conn)?.ok_or_else(|| "NO_ACTIVE_USER".to_string())?;
-    delete_user_credential_for(conn, user_id, credential_id)
-}
-
 // --- MUV-2: copy-only migration of legacy vault secrets into user_credentials -
 //
 // The bulk copy moves each user's raw secrets from the global `vault.db` into
@@ -9727,35 +9721,6 @@ pub(crate) fn delete_credential_checked_with(
 // relying on the `server_`-only prefix classifier. Readers use the shared
 // `resolve_active_credential` (partition first, vault fallback). The vault stays
 // source of truth + fallback during the rollout; no entry is removed (MUV-6).
-
-/// Mirror of an explicitly-typed secret into the active user's partition. For
-/// call-sites with bespoke vault-write logic (OAuth runtime, Jottacloud persist)
-/// that have already written the vault and only need the partition mirror. No
-/// active user -> no-op. A failed mirror is an error ([`mirror_into_partition`]).
-pub fn mirror_active_credential(
-    store: &CredentialStore,
-    credential_id: &str,
-    credential_type: &str,
-    secret: &str,
-) -> Result<(), String> {
-    match active_user_id_for_write()? {
-        Some(user_id) => {
-            mirror_credential_for_user_typed(store, user_id, credential_id, credential_type, secret)
-        }
-        None => Ok(()),
-    }
-}
-
-/// Removal of one secret from the active user's partition. The partition
-/// half of an explicit token delete (OAuth/Jottacloud logout), so a failure,
-/// and an account that cannot be read, are returned: the row left behind is
-/// the one every reader takes first.
-pub fn unmirror_active_credential(credential_id: &str) -> Result<(), String> {
-    match active_user_id_for_write()? {
-        Some(user_id) => unmirror_deleted_credential(user_id, credential_id),
-        None => Ok(()),
-    }
-}
 
 /// Token types that belong to one user only: OAuth tokens, Jottacloud
 /// refresh chains, native Proton Drive sessions, and AWS STS session tokens.
