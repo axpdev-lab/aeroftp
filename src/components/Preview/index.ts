@@ -29,7 +29,6 @@ export type {
 export {
     getPreviewCategory,
     isPreviewable,
-    isCodeFile,
     getFileExtension,
     getMimeType,
     formatFileSize,

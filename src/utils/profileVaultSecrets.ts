@@ -3,27 +3,6 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
-// Base prefixes of the per-profile vault keys, kept for reference and for the
-// copy-result flag lookups below. The AUTHORITATIVE enumeration now lives in the
-// Rust `per_profile_vault_keys` (single source of truth shared by delete,
-// duplicate and export), reached through the `purge_profile_secrets` /
-// `copy_profile_secrets` commands so the GUI and CLI can never drift. Do not
-// delete/copy by iterating this list on the frontend: call the commands.
-export const PROFILE_VAULT_SECRET_PREFIXES = [
-  'server',
-  'server_modes',
-  'jottacloud_refresh',
-  'aerocrypt_overlay_pw',
-  'aerocrypt_overlay_salt',
-  'aerocrypt_overlay_keyfile_path',
-  'aerocrypt_overlay_config',
-  'filen_api_key',
-  'aws_session_token',
-  'onedrive_drive_id',
-  'onedrive_drive_type',
-  // OAuth token key is `oauth_<slug>_<id>`; the backend derives the slug.
-] as const;
-
 export type ProfileVaultSecretCopyResult = Record<string, boolean>;
 
 export const getCredentialWithRetry = async (account: string, maxRetries = 3): Promise<string> => {
