@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "Alegeți „Lipit din rclone.conf” doar dacă ați copiat această valoare dintr-un fișier rclone.conf, unde rclone o păstrează obscurizată.",
             "formNotRecorded": "Neînregistrat: această valoare a fost salvată înainte ca AeroFTP să întrebe. Alegeți cum a fost introdusă; o valoare pe care AeroFTP a importat-o din rclone.conf a fost salvată ca „Tastat”.",
             "secretFormTyped": "Tastat",
-            "secretFormChangeConfirm": "Aceasta schimbă modul în care este citită valoarea salvată și, prin urmare, cheia cu care se deschid fișierele: doar alegerea corectă le deschide. Schimbați această alegere?"
+            "secretFormChangeConfirm": "Aceasta schimbă modul în care este citită valoarea salvată și, prin urmare, cheia cu care se deschid fișierele: doar alegerea corectă le deschide. Schimbați această alegere?",
+            "undecryptedTitle": "Unele intrări nu se decriptează",
+            "undecryptedBody": "{count} din {total} intrări din folderul criptat nu se decriptează: sunt fișiere care nu au fost criptate sau fișiere criptate cu o altă parolă. Rămân ascunse cât timp vizualizarea criptată este activă.",
+            "undecryptedRcloneHint": "Dacă toate ar trebui să se decripteze, verificați dacă parola și salt-ul au fost tastate sau lipite din rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operațiune în curs",

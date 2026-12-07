@@ -40,6 +40,9 @@ struct PooledConnection {
     /// What the profile connected to when this connection was opened: one
     /// opened before the profile was edited to another host is not reused.
     identity: Option<String>,
+    /// The crypt overlay's notice when it was wrapped: entries in its folder
+    /// whose names do not decrypt.
+    crypt_notice: Option<String>,
 }
 
 /// Process-wide monotonic anchor used to convert `Instant` to a 64-bit
@@ -149,22 +152,32 @@ impl ConnectionPool {
         // `OverlayUnlockParams` that MCP Compare builds via
         // `resolve_overlay_secrets`. Fail-closed: a bound profile with no usable
         // secret returns Err and the raw provider is never pooled.
-        let connected = match resolve_overlay_secrets(&profile_id, "") {
+        let (connected, crypt_notice) = match resolve_overlay_secrets(&profile_id, "") {
             Ok(Some((params, password, salt, keyfile_digest))) => {
                 // Tier 1 keyfile second factor: the digest comes resolved
                 // (fail-closed) from resolve_overlay_secrets, so a keyfile
                 // vault is never unlocked password-only.
-                crate::crypt_overlay_provider::wrap_provider_with_overlay_if_bound(
-                    connected,
-                    Some(&params),
-                    &password,
-                    &salt,
-                    keyfile_digest.as_ref(),
-                )
-                .await
-                .map_err(|e| format!("Crypt overlay unlock failed for '{}': {}", server_query, e))?
+                let mut wrapped =
+                    crate::crypt_overlay_provider::wrap_provider_with_overlay_if_bound(
+                        connected,
+                        Some(&params),
+                        &password,
+                        &salt,
+                        keyfile_digest.as_ref(),
+                    )
+                    .await
+                    .map_err(|e| {
+                        format!("Crypt overlay unlock failed for '{}': {}", server_query, e)
+                    })?;
+                // Informational only: the connection is pooled either way.
+                let notice =
+                    crate::crypt_overlay_provider::overlay_undecrypted_note(wrapped.as_mut()).await;
+                if let Some(notice) = notice.as_deref() {
+                    eprintln!("[mcp-pool] {name}: {notice}");
+                }
+                (wrapped, notice)
             }
-            Ok(None) => connected,
+            Ok(None) => (connected, None),
             Err(e) => return Err(e),
         };
 
@@ -179,6 +192,7 @@ impl ConnectionPool {
             auth_deadline,
             requests_served: AtomicU64::new(1),
             identity,
+            crypt_notice,
         };
 
         // Evict oldest if at capacity. Candidates are selected inside the map
@@ -251,6 +265,7 @@ impl ConnectionPool {
             auth_deadline: None,
             requests_served: AtomicU64::new(0),
             identity: None,
+            crypt_notice: None,
         };
         self.connections
             .lock()
@@ -360,6 +375,7 @@ impl ConnectionPool {
                 "idle_secs": idle_secs,
                 "connected_at": entry.connected_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 "requests_served": requests_served,
+                "crypt_notice": entry.crypt_notice,
             }));
         }
         result
@@ -1258,7 +1274,9 @@ mod tests {
         let held = pool
             .insert_for_test("srv_probe", "probe", Box::new(fake))
             .await;
-        assert_eq!(pool.status().await.len(), 1);
+        let status = pool.status().await;
+        assert_eq!(status.len(), 1);
+        assert!(status[0]["crypt_notice"].is_null(), "{status:?}");
         let listed = held.lock().await.list("/").await.unwrap_err();
         assert!(listed.to_string().contains("Connection lost"), "{listed}");
         drop(held);

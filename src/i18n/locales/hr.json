@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "Odaberite \"Zalijepljeno iz rclone.conf\" samo ako ste ovu vrijednost kopirali iz datoteke rclone.conf, u kojoj je rclone čuva prikrivenu.",
             "formNotRecorded": "Nije zabilježeno: ova je vrijednost spremljena prije nego što je AeroFTP to pitao. Odaberite kako je unesena; vrijednost koju je AeroFTP uvezao iz rclone.conf spremljena je kao „Utipkano”.",
             "secretFormTyped": "Utipkano",
-            "secretFormChangeConfirm": "Ovo mijenja način čitanja spremljene vrijednosti, a time i ključ kojim se datoteke otvaraju: otvara ih samo ispravan odabir. Promijeniti ovaj odabir?"
+            "secretFormChangeConfirm": "Ovo mijenja način čitanja spremljene vrijednosti, a time i ključ kojim se datoteke otvaraju: otvara ih samo ispravan odabir. Promijeniti ovaj odabir?",
+            "undecryptedTitle": "Neki zapisi se ne dešifriraju",
+            "undecryptedBody": "{count} od {total} zapisa u šifriranoj mapi se ne dešifrira: to su datoteke koje nisu bile šifrirane ili datoteke šifrirane drugom lozinkom. Ostaju skrivene dok je šifrirani prikaz uključen.",
+            "undecryptedRcloneHint": "Ako bi se svi trebali dešifrirati, provjerite jesu li lozinka i sol upisani ručno ili zalijepljeni iz rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operacija u tijeku",

@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "Zvoľte „Vložené z rclone.conf“ iba vtedy, ak ste túto hodnotu skopírovali zo súboru rclone.conf, kde ju rclone uchováva zamaskovanú.",
             "formNotRecorded": "Nezaznamenané: táto hodnota bola uložená skôr, než sa AeroFTP začal pýtať. Zvoľte, ako bola zadaná; hodnota, ktorú AeroFTP importoval z rclone.conf, bola uložená ako „Zadané ručne“.",
             "secretFormTyped": "Zadané ručne",
-            "secretFormChangeConfirm": "Tým sa zmení spôsob čítania uloženej hodnoty, a teda aj kľúč, ktorým sa súbory otvárajú: otvorí ich iba správna voľba. Zmeniť túto voľbu?"
+            "secretFormChangeConfirm": "Tým sa zmení spôsob čítania uloženej hodnoty, a teda aj kľúč, ktorým sa súbory otvárajú: otvorí ich iba správna voľba. Zmeniť túto voľbu?",
+            "undecryptedTitle": "Niektoré položky sa nedešifrujú",
+            "undecryptedBody": "{count} z {total} položiek v šifrovanom priečinku sa nedešifruje: sú to súbory, ktoré neboli zašifrované, alebo súbory zašifrované iným heslom. Zostávajú skryté, kým je zapnuté šifrované zobrazenie.",
+            "undecryptedRcloneHint": "Ak sa majú dešifrovať všetky, skontrolujte, či boli heslo a soľ napísané ručne, alebo vložené z rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Prebieha operácia",

@@ -688,8 +688,9 @@ impl CryptOverlayProvider {
 
     /// `list`, with the number of rows inside the encrypted subtree and how
     /// many of those decrypted. Rows whose name does not decrypt are dropped
-    /// (a foreign or corrupt file); when none decrypts, the key is probably
-    /// wrong, which [`apply_overlay_in_place`] reports once.
+    /// (a file that was not encrypted, or one encrypted with another key);
+    /// [`Self::undecrypted_entries`] counts them once, when the overlay is
+    /// applied.
     async fn list_counting(
         &mut self,
         path: &str,
@@ -736,6 +737,19 @@ impl CryptOverlayProvider {
             }
         }
         Ok((out, encrypted_rows, decrypted_rows))
+    }
+
+    /// List the overlay's folder once and count the entries whose names do
+    /// not decrypt. `None` when every one decrypts, when the folder is empty,
+    /// and when the listing fails: this only informs.
+    async fn undecrypted_entries(&mut self) -> Option<UndecryptedEntries> {
+        let folder = if self.bound_scope.is_empty() {
+            "/".to_string()
+        } else {
+            self.bound_scope.clone()
+        };
+        let (_, rows, decrypted_rows) = self.list_counting(&folder).await.ok()?;
+        UndecryptedEntries::from_counts(rows, decrypted_rows)
     }
 
     /// Wrap `inner` with the unlocked `keys` bound to the plaintext `scope`
@@ -2461,6 +2475,17 @@ async fn wrap_provider_with_overlay_in_scope(
     Ok(Box::new(provider))
 }
 
+/// [`UndecryptedEntries::note`] for a provider that is a crypt overlay whose
+/// folder holds entries that do not decrypt; `None` otherwise. The CLI and the
+/// MCP server call it right after [`wrap_provider_with_overlay_if_bound`].
+pub async fn overlay_undecrypted_note(provider: &mut dyn StorageProvider) -> Option<String> {
+    let overlay = provider
+        .as_any_mut()
+        .downcast_mut::<CryptOverlayProvider>()?;
+    let entries = overlay.undecrypted_entries().await?;
+    Some(entries.note(overlay.keys.kind_str()))
+}
+
 /// True when a provider slot is already the plaintext crypt-overlay decorator.
 ///
 /// Compare/reconcile code uses this to avoid unlocking and normalizing a second
@@ -3435,11 +3460,48 @@ pub fn profile_protocol_class(profile: &serde_json::Value) -> &'static str {
     protocol_class(proto)
 }
 
-/// A folder whose every encrypted name fails to decrypt is the sign of a
-/// wrong password or salt (a foreign file among them drops alone). The rows
-/// are dropped either way; this only decides whether to say so.
-fn no_name_decrypted(encrypted_rows: usize, decrypted_rows: usize) -> bool {
-    encrypted_rows > 0 && decrypted_rows == 0
+/// Entries directly in an overlay's folder whose names do not decrypt. They
+/// are files that were never encrypted, or files encrypted with another
+/// password; the overlay hides them either way. Binding a folder that already
+/// holds files can be intended (a new account encrypted from its root), so
+/// this only informs, once, when the overlay is applied: it never refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndecryptedEntries {
+    /// Entries whose name does not decrypt.
+    pub undecrypted: usize,
+    /// Entries in the folder, the overlay's own control files excluded.
+    pub total: usize,
+}
+
+impl UndecryptedEntries {
+    /// `Some` when at least one of `rows` names did not decrypt.
+    fn from_counts(rows: usize, decrypted_rows: usize) -> Option<Self> {
+        let undecrypted = rows.saturating_sub(decrypted_rows);
+        (undecrypted > 0).then_some(Self {
+            undecrypted,
+            total: rows,
+        })
+    }
+
+    /// The notice as one English line, for CLI stderr and the MCP server.
+    /// rclone-crypt derives a key from any password, so when no name decrypts
+    /// there it also points at the password and salt.
+    pub fn note(&self, kind: &str) -> String {
+        let mut note = format!(
+            "{} of {} entries in the encrypted folder do not decrypt: they are files that \
+             were not encrypted, or files encrypted with a different password. They stay \
+             hidden while the encrypted view is on.",
+            self.undecrypted, self.total
+        );
+        if kind == "rclone-crypt" && self.undecrypted == self.total {
+            note.push_str(
+                " If they should all decrypt, check whether the password and salt were typed \
+                 or pasted from rclone.conf.",
+            );
+        }
+        note
+    }
 }
 
 /// Extract the [`OverlayUnlockParams`] binding from a saved profile's
@@ -4162,6 +4224,8 @@ pub struct ApplyOverlayResult {
     pub marker_path: Option<String>,
     /// One-shot safety warning for the user (CLI stderr / GUI toast).
     pub warning: Option<String>,
+    /// Entries in the overlay's folder whose names do not decrypt, when any.
+    pub undecrypted: Option<UndecryptedEntries>,
     /// True when only the legacy `.aeroftp-crypt.json` marker is present (no TSV).
     pub has_legacy_marker: bool,
     /// True when the current `.aerocrypt.tsv` marker is present.
@@ -4413,31 +4477,15 @@ pub async fn apply_overlay_in_place(
         .expect("provider present after a successful unlock");
     let mut wrapped = CryptOverlayProvider::new(raw, outcome.keys, &binding.remote_scope);
     let scope = norm_anchor(&binding.remote_scope);
-    // rclone-crypt derives a key from whatever it is given, so a wrong password
-    // or salt unlocks without error and every name then fails to decrypt. Look
-    // once, here, rather than on every listing.
-    let mut warning = outcome.warning;
-    if binding.kind == "rclone-crypt" {
-        if let Ok((_, encrypted, decrypted)) = wrapped.list_counting(&scope).await {
-            if no_name_decrypted(encrypted, decrypted) {
-                let note = format!(
-                    "None of the {encrypted} names in the encrypted folder decrypted with this \
-                     password and salt: they are probably not the ones the files were written \
-                     with. Check whether each was typed or pasted from rclone.conf."
-                );
-                warning = Some(match warning {
-                    Some(previous) => format!("{previous} {note}"),
-                    None => note,
-                });
-            }
-        }
-    }
+    // Look once, here, rather than on every listing.
+    let undecrypted = wrapped.undecrypted_entries().await;
     *slot = Some(Box::new(wrapped));
     Ok(ApplyOverlayResult {
         scope,
         marker_restored: outcome.marker_restored,
         marker_path: outcome.marker_path,
-        warning,
+        warning: outcome.warning,
+        undecrypted,
         has_legacy_marker: outcome.has_legacy_marker,
         has_current_marker: outcome.has_current_marker,
     })
@@ -4481,10 +4529,44 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn a_listing_is_flagged_only_when_no_encrypted_name_decrypts() {
-        assert!(no_name_decrypted(3, 0));
-        assert!(!no_name_decrypted(3, 1));
-        assert!(!no_name_decrypted(0, 0));
+    fn a_folder_is_noted_only_when_some_name_does_not_decrypt() {
+        assert_eq!(
+            UndecryptedEntries::from_counts(3, 0),
+            Some(UndecryptedEntries {
+                undecrypted: 3,
+                total: 3
+            })
+        );
+        assert_eq!(
+            UndecryptedEntries::from_counts(3, 1),
+            Some(UndecryptedEntries {
+                undecrypted: 2,
+                total: 3
+            })
+        );
+        assert_eq!(UndecryptedEntries::from_counts(3, 3), None);
+        assert_eq!(UndecryptedEntries::from_counts(0, 0), None);
+    }
+
+    #[test]
+    fn the_note_names_both_readings_and_the_rclone_secrets_only_when_none_decrypts() {
+        let some = UndecryptedEntries {
+            undecrypted: 1,
+            total: 3,
+        };
+        let all = UndecryptedEntries {
+            undecrypted: 3,
+            total: 3,
+        };
+        for kind in ["aerocrypt", "rclone-crypt"] {
+            let note = some.note(kind);
+            assert!(note.starts_with("1 of 3 entries"), "{note}");
+            assert!(note.contains("not encrypted"), "{note}");
+            assert!(note.contains("different password"), "{note}");
+            assert!(!note.contains("rclone.conf"), "{note}");
+        }
+        assert!(all.note("rclone-crypt").contains("rclone.conf"));
+        assert!(!all.note("aerocrypt").contains("rclone.conf"));
     }
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -5817,6 +5899,186 @@ pub(crate) mod tests {
                 .all(|line| !line.contains(&root_part)),
             "{:?}",
             server.seen.lock().unwrap()
+        );
+    }
+
+    /// Entries in an overlay's folder whose names do not decrypt are counted
+    /// once, when the overlay is wrapped, for both overlay kinds, in either
+    /// spelling of the folder and on the whole account; the entries stay out
+    /// of the listing and nothing is refused. An empty folder, a folder whose
+    /// names all decrypt, and a plain file outside the folder say nothing.
+    #[tokio::test]
+    async fn entries_that_do_not_decrypt_are_noted_and_never_refuse() {
+        let full = |tail: &str| format!("{NC_ROOT}{tail}");
+        for keys in [
+            rclone_keys(FilenameEncryption::Standard, true, ""),
+            aerocrypt_keys(),
+        ] {
+            let kind = keys.kind_str();
+            let sealed = keys.encode_name("report.txt", false).unwrap();
+            let in_vault = format!("Vault/{sealed}");
+            let wrap = |webdav, scope: &str| -> Box<dyn StorageProvider> {
+                Box::new(CryptOverlayProvider::new(
+                    Box::new(webdav),
+                    keys.clone(),
+                    scope,
+                ))
+            };
+
+            for scope in ["/Vault".to_string(), full("Vault")] {
+                let server = NextcloudStandIn::start(&[
+                    ("Vault", true),
+                    (&in_vault, false),
+                    ("Vault/notes.txt", false),
+                ])
+                .await;
+                let mut overlay = wrap(server.provider(&server.origin).await, &scope);
+                let note = overlay_undecrypted_note(overlay.as_mut())
+                    .await
+                    .unwrap_or_else(|| panic!("{kind} {scope}: no note"));
+                assert!(note.starts_with("1 of 2 entries"), "{kind} {scope}: {note}");
+                assert_eq!(
+                    listed(overlay.list(&scope).await.unwrap()),
+                    vec![("report.txt".to_string(), full("Vault/report.txt"))],
+                    "{kind} {scope}"
+                );
+            }
+
+            let server = NextcloudStandIn::start(&[
+                ("Vault", true),
+                (&in_vault, false),
+                ("Other", true),
+                ("Other/plain.txt", false),
+            ])
+            .await;
+            let mut overlay = wrap(server.provider(&server.origin).await, "/Vault");
+            assert_eq!(
+                overlay_undecrypted_note(overlay.as_mut()).await,
+                None,
+                "{kind}: every name decrypts, the plain file is outside"
+            );
+
+            let server = NextcloudStandIn::start(&[("Vault", true)]).await;
+            let mut overlay = wrap(server.provider(&server.origin).await, "/Vault");
+            assert_eq!(
+                overlay_undecrypted_note(overlay.as_mut()).await,
+                None,
+                "{kind}: empty folder"
+            );
+
+            let server = NextcloudStandIn::start(&[(&sealed, false), ("plain.txt", false)]).await;
+            let mut overlay = wrap(server.provider(&server.origin).await, "");
+            let note = overlay_undecrypted_note(overlay.as_mut())
+                .await
+                .unwrap_or_else(|| panic!("{kind} whole account: no note"));
+            assert!(note.starts_with("1 of 2 entries"), "{kind}: {note}");
+        }
+
+        let server = NextcloudStandIn::start(&[("plain.txt", false)]).await;
+        let mut raw: Box<dyn StorageProvider> = Box::new(server.provider(&server.origin).await);
+        assert_eq!(
+            overlay_undecrypted_note(raw.as_mut()).await,
+            None,
+            "no overlay"
+        );
+    }
+
+    /// The applied overlay carries the count for the GUI: none for an empty
+    /// folder or one whose names all decrypt, the count once a plain file sits
+    /// next to an encrypted one, and the overlay is applied all the same.
+    #[tokio::test]
+    async fn the_applied_overlay_reports_entries_that_do_not_decrypt() {
+        let binding = OverlayUnlockParams {
+            kind: "rclone-crypt".to_string(),
+            remote_scope: "/Vault".to_string(),
+            filename_encryption: "standard".to_string(),
+            directory_name_encryption: true,
+            off_suffix: None,
+            profile_id: None,
+            local_config_json: None,
+            local_config_salt: None,
+            with_header: false,
+            use_default_salt: false,
+            password_form: None,
+            salt_form: None,
+        };
+        let mut mem = MemProvider::new();
+        mem.seed_raw_dir("/Vault");
+        let mut slot: Option<Box<dyn StorageProvider>> = Some(Box::new(mem));
+        async fn apply(
+            slot: &mut Option<Box<dyn StorageProvider>>,
+            binding: &OverlayUnlockParams,
+        ) -> Option<UndecryptedEntries> {
+            apply_overlay_in_place(slot, binding, "pw", "salt", None, false, true)
+                .await
+                .unwrap()
+                .undecrypted
+        }
+        assert_eq!(apply(&mut slot, &binding).await, None, "empty folder");
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("report.txt");
+        std::fs::write(&local, b"quarterly figures").unwrap();
+        let provider = slot.as_mut().unwrap();
+        provider
+            .upload(local.to_str().unwrap(), "/Vault/report.txt", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            apply(&mut slot, &binding).await,
+            None,
+            "every name decrypts"
+        );
+
+        assert!(clear_overlay_in_place(&mut slot));
+        let raw = slot.as_mut().unwrap();
+        raw.upload(local.to_str().unwrap(), "/Vault/notes.txt", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            apply(&mut slot, &binding).await,
+            Some(UndecryptedEntries {
+                undecrypted: 1,
+                total: 2
+            })
+        );
+        assert!(is_crypt_overlay_provider(slot.as_mut().unwrap().as_mut()));
+    }
+
+    /// A plain file in an overlay's folder stays out of the encrypted view: the
+    /// listing leaves it out, and a download or a rename by its name asks the
+    /// server for the encoded name only, so the plain file is neither read nor
+    /// moved.
+    #[tokio::test]
+    async fn a_plain_file_in_an_overlay_folder_stays_out_of_the_encrypted_view() {
+        let keys = rclone_keys(FilenameEncryption::Standard, true, "");
+        let notes = keys.encode_name("notes.txt", false).unwrap();
+        let server = NextcloudStandIn::start(&[("Vault", true), ("Vault/notes.txt", false)]).await;
+        let webdav = server.provider(&server.origin).await;
+        let mut overlay = CryptOverlayProvider::new(Box::new(webdav), keys, "/Vault");
+        assert!(overlay.list("/Vault").await.unwrap().is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("notes.txt");
+        server.seen.lock().unwrap().clear();
+        assert!(overlay
+            .download("/Vault/notes.txt", local.to_str().unwrap(), None)
+            .await
+            .is_err());
+        assert!(!local.exists());
+        assert!(overlay
+            .rename("/Vault/notes.txt", "/Vault/renamed.txt")
+            .await
+            .is_err());
+        let seen = server.seen.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|line| line.contains(&notes)),
+            "the encoded name is asked for: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .all(|line| !line.ends_with("/notes.txt") && !line.contains("renamed.txt")),
+            "the plain name is never touched: {seen:?}"
         );
     }
 
@@ -7200,7 +7462,7 @@ pub(crate) mod tests {
 
     /// rclone-crypt unlocks with any password; the sign of a wrong one is that
     /// no name decrypts. `apply_overlay_in_place` says so once, in its result,
-    /// and says nothing when the key is right.
+    /// and says nothing when the key is right or the folder is empty.
     #[tokio::test]
     async fn applying_rclone_crypt_with_the_wrong_key_warns_once() {
         let binding = |_: ()| OverlayUnlockParams {
@@ -7223,7 +7485,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         assert!(
-            applied.warning.is_none(),
+            applied.warning.is_none() && applied.undecrypted.is_none(),
             "an empty folder is not a wrong key"
         );
 
@@ -7242,12 +7504,19 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(right.warning.is_none(), "{:?}", right.warning);
+        assert_eq!(right.undecrypted, None);
         let wrong =
             apply_overlay_in_place(&mut slot, &binding(()), "other", "salt", None, true, true)
                 .await
                 .unwrap();
-        let warning = wrong.warning.expect("a wrong key is reported");
-        assert!(warning.contains("None of the 1 names"), "{warning}");
+        assert_eq!(
+            wrong.undecrypted,
+            Some(UndecryptedEntries {
+                undecrypted: 1,
+                total: 1
+            }),
+            "a wrong key is reported"
+        );
     }
 
     /// Phase 3 on-demand model: applying an overlay to a live slot wraps the raw

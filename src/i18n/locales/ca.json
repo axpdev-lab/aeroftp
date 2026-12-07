@@ -6801,7 +6801,10 @@
             "pastedObscuredHint": "Triï \"Enganxat des de rclone.conf\" només si ha copiat aquest valor d'un fitxer rclone.conf, on rclone el desa ofuscat.",
             "formNotRecorded": "No registrat: aquest valor es va desar abans que AeroFTP ho preguntés. Triï com es va introduir; un valor que AeroFTP va importar des de rclone.conf es va desar com a escrit.",
             "secretFormTyped": "Escrit",
-            "secretFormChangeConfirm": "Això canvia com es llegeix el valor desat i, per tant, la clau amb què s'obren els fitxers: només l'opció correcta els obre. Vol canviar aquesta opció?"
+            "secretFormChangeConfirm": "Això canvia com es llegeix el valor desat i, per tant, la clau amb què s'obren els fitxers: només l'opció correcta els obre. Vol canviar aquesta opció?",
+            "undecryptedTitle": "Algunes entrades no es desxifren",
+            "undecryptedBody": "{count} de {total} entrades de la carpeta xifrada no es desxifren: són fitxers que no s'han xifrat o fitxers xifrats amb una contrasenya diferent. Romanen ocults mentre la vista xifrada està activada.",
+            "undecryptedRcloneHint": "Si haurien de desxifrar-se totes, comproveu si la contrasenya i la sal s'han escrit a mà o enganxat des de rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operació en curs",

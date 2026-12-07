@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "Pilih \"Ditempel dari rclone.conf\" hanya jika Anda menyalin nilai ini dari file rclone.conf, tempat rclone menyimpannya dalam bentuk tersamar.",
             "formNotRecorded": "Tidak tercatat: nilai ini disimpan sebelum AeroFTP menanyakannya. Pilih cara nilai ini dimasukkan; nilai yang diimpor AeroFTP dari rclone.conf disimpan sebagai diketik.",
             "secretFormTyped": "Diketik",
-            "secretFormChangeConfirm": "Ini mengubah cara nilai tersimpan dibaca, dan karenanya kunci yang membuka file: hanya pilihan yang benar yang dapat membukanya. Ubah pilihan ini?"
+            "secretFormChangeConfirm": "Ini mengubah cara nilai tersimpan dibaca, dan karenanya kunci yang membuka file: hanya pilihan yang benar yang dapat membukanya. Ubah pilihan ini?",
+            "undecryptedTitle": "Beberapa entri tidak dapat didekripsi",
+            "undecryptedBody": "{count} dari {total} entri di folder terenkripsi tidak dapat didekripsi: berkas tersebut belum pernah dienkripsi, atau dienkripsi dengan kata sandi lain. Entri ini tetap tersembunyi selama tampilan terenkripsi aktif.",
+            "undecryptedRcloneHint": "Jika semuanya seharusnya dapat didekripsi, periksa apakah kata sandi dan salt diketik manual atau ditempel dari rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operasi berlangsung",

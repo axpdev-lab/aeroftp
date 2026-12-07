@@ -6831,7 +6831,10 @@
             "pastedObscuredHint": "Choose \"Pasted from rclone.conf\" only if you copied this value from an rclone.conf file, where rclone keeps it obscured.",
             "formNotRecorded": "Not recorded: this value was saved before AeroFTP asked. Choose how it was entered; a value AeroFTP imported from rclone.conf was stored as typed.",
             "secretFormTyped": "Typed",
-            "secretFormChangeConfirm": "This changes how the stored value is read, and so the key the files open with: only the right choice opens them. Change this choice?"
+            "secretFormChangeConfirm": "This changes how the stored value is read, and so the key the files open with: only the right choice opens them. Change this choice?",
+            "undecryptedTitle": "Some entries do not decrypt",
+            "undecryptedBody": "{count} of {total} entries in the encrypted folder do not decrypt: they are files that were not encrypted, or files encrypted with a different password. They stay hidden while the encrypted view is on.",
+            "undecryptedRcloneHint": "If they should all decrypt, check whether the password and salt were typed or pasted from rclone.conf."
         },
         "modalView": {
             "listView": "List view",

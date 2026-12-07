@@ -53,7 +53,7 @@ import { assertOverlayActivationCurrent, profileOverlayApplyParams } from './uti
 import { cryptUnlockTargetKey, overlayAnchor, type CryptUnlockTarget } from './utils/cryptUnlockTarget';
 import type { OverlayActivationOwnership, ProviderCryptOverlayApply, ProviderCryptOverlayKind } from './utils/profileOverlayUnlock';
 import { bannerAnchorFolder, bannerOverlayParams } from './utils/rcloneCryptBanner';
-import { overlayWarningTitleKey } from './utils/overlayWarningTitle';
+import { overlayWarningTitleKey, undecryptedEntriesNotice, type UndecryptedEntries } from './utils/overlayWarningTitle';
 import { refusalFor, type OverlayRefusal } from './utils/overlayRefusal';
 import { canonicalSyncSuffixEqual, isWithinSyncFolder, relativeSyncSegments } from './utils/syncNavigationPath';
 import { cryptSyncBoundaryActive, planProviderSyncMirror, syncMirrorConflictText } from './utils/syncNavigationMirror';
@@ -201,6 +201,7 @@ interface ProviderApplyCryptOverlayResult {
   markerRestored?: boolean;
   markerPath?: string | null;
   warning?: string | null;
+  undecrypted?: UndecryptedEntries | null;
   hasLegacyMarker?: boolean;
   hasCurrentMarker?: boolean;
 }
@@ -6740,14 +6741,21 @@ const App: React.FC = () => {
     // tolerate a plain string for forward/back compat during hot reload.
     assertOverlayActivationCurrent(ownership);
     const appliedScope = typeof result === 'string' ? result : result.scope;
-    // The backend's one-time notices (the AeroCrypt marker notices, or an
-    // rclone-crypt key under which no name decrypts), titled by what they are
-    // about rather than all as a restored marker.
+    // The backend's one-time notices (the AeroCrypt marker notices), titled
+    // by what they are about rather than all as a restored marker.
     if (typeof result !== 'string' && result.warning) {
       notify.warning(
         t(overlayWarningTitleKey(params.kind, result.markerRestored)),
         result.warning,
       );
+    }
+    // Entries in the folder whose names do not decrypt: said once, never a refusal.
+    if (typeof result !== 'string' && result.undecrypted) {
+      const notice = undecryptedEntriesNotice(params.kind, result.undecrypted);
+      // Two whole translated sentences; the count is a placeholder inside the first.
+      const sentences = [t(notice.bodyKey, notice.params)];
+      if (notice.hintKey) sentences.push(t(notice.hintKey));
+      notify.warning(t(notice.titleKey), sentences.join(' '));
     }
     return normCryptScope(appliedScope);
   };

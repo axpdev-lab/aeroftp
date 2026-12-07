@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "Vælg \"Indsat fra rclone.conf\" kun hvis du har kopieret denne værdi fra en rclone.conf-fil, hvor rclone gemmer den sløret.",
             "formNotRecorded": "Ikke registreret: denne værdi blev gemt, før AeroFTP spurgte. Vælg, hvordan den blev angivet; en værdi, som AeroFTP importerede fra rclone.conf, blev gemt som indtastet.",
             "secretFormTyped": "Indtastet",
-            "secretFormChangeConfirm": "Dette ændrer, hvordan den gemte værdi læses, og dermed den nøgle, filerne åbnes med: kun det rigtige valg åbner dem. Vil du ændre dette valg?"
+            "secretFormChangeConfirm": "Dette ændrer, hvordan den gemte værdi læses, og dermed den nøgle, filerne åbnes med: kun det rigtige valg åbner dem. Vil du ændre dette valg?",
+            "undecryptedTitle": "Nogle poster dekrypteres ikke",
+            "undecryptedBody": "{count} af {total} poster i den krypterede mappe dekrypteres ikke: det er filer, der ikke blev krypteret, eller filer krypteret med en anden adgangskode. De forbliver skjulte, mens den krypterede visning er slået til.",
+            "undecryptedRcloneHint": "Hvis alle skulle dekrypteres, så tjek om adgangskoden og saltet blev skrevet manuelt eller indsat fra rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Handling i gang",

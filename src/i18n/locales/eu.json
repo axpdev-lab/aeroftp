@@ -6801,7 +6801,10 @@
             "pastedObscuredHint": "Aukeratu \"rclone.conf-etik itsatsia\" balio hau rclone.conf fitxategi batetik kopiatu baduzu soilik; bertan, rclone-k ezkutatuta gordetzen du.",
             "formNotRecorded": "Erregistratu gabe: balio hau AeroFTP-k galdetu aurretik gorde zen. Aukeratu nola sartu zen; AeroFTP-k rclone.conf-etik inportatutako balio bat «Idatzia» gisa gorde zen.",
             "secretFormTyped": "Idatzia",
-            "secretFormChangeConfirm": "Honek gordetako balioa nola irakurtzen den aldatzen du, eta, beraz, fitxategiak irekitzen dituen gakoa: aukera zuzenak soilik irekitzen ditu. Aukera hau aldatu?"
+            "secretFormChangeConfirm": "Honek gordetako balioa nola irakurtzen den aldatzen du, eta, beraz, fitxategiak irekitzen dituen gakoa: aukera zuzenak soilik irekitzen ditu. Aukera hau aldatu?",
+            "undecryptedTitle": "Sarrera batzuk ez dira deszifratzen",
+            "undecryptedBody": "Karpeta zifratuko {total} sarreratik {count} ez dira deszifratzen: zifratu gabeko fitxategiak dira, edo beste pasahitz batekin zifratutakoak. Ezkutuan geratzen dira ikuspegi zifratua aktibo dagoen bitartean.",
+            "undecryptedRcloneHint": "Guztiak deszifratu beharko balira, egiaztatu pasahitza eta gatza eskuz idatzi ala rclone.conf-etik itsatsi diren."
         },
         "modalGuard": {
             "busyTitle": "Eragiketa abian",

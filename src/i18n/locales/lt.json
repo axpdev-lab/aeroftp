@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "Pasirinkite „Įklijuota iš rclone.conf“ tik jei šią reikšmę nukopijavote iš rclone.conf failo, kuriame rclone ją laiko užmaskuotą.",
             "formNotRecorded": "Neužfiksuota: ši reikšmė buvo įrašyta dar prieš AeroFTP pradedant to klausti. Pasirinkite, kaip ji buvo įvesta; reikšmė, kurią AeroFTP importavo iš rclone.conf, buvo įrašyta kaip „Įvesta ranka“.",
             "secretFormTyped": "Įvesta ranka",
-            "secretFormChangeConfirm": "Tai pakeičia, kaip nuskaitoma įrašyta reikšmė, taigi ir raktą, kuriuo atidaromi failai: juos atidaro tik teisingas pasirinkimas. Pakeisti šį pasirinkimą?"
+            "secretFormChangeConfirm": "Tai pakeičia, kaip nuskaitoma įrašyta reikšmė, taigi ir raktą, kuriuo atidaromi failai: juos atidaro tik teisingas pasirinkimas. Pakeisti šį pasirinkimą?",
+            "undecryptedTitle": "Kai kurių įrašų nepavyksta iššifruoti",
+            "undecryptedBody": "{count} iš {total} įrašų užšifruotame aplanke nepavyksta iššifruoti: tai failai, kurie nebuvo užšifruoti, arba failai, užšifruoti kitu slaptažodžiu. Jie lieka paslėpti, kol įjungtas užšifruotas rodinys.",
+            "undecryptedRcloneHint": "Jei visi turėtų iššifruotis, patikrinkite, ar slaptažodis ir druska buvo įvesti ranka, ar įklijuoti iš rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Vykdoma operacija",

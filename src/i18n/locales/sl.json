@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "Izberite »Prilepljeno iz rclone.conf« samo, če ste to vrednost kopirali iz datoteke rclone.conf, v kateri jo rclone hrani zakrito.",
             "formNotRecorded": "Ni zabeleženo: ta vrednost je bila shranjena, preden je AeroFTP to vprašal. Izberite, kako je bila vnesena; vrednost, ki jo je AeroFTP uvozil iz rclone.conf, je bila shranjena kot „Vtipkano“.",
             "secretFormTyped": "Vtipkano",
-            "secretFormChangeConfirm": "To spremeni način branja shranjene vrednosti in s tem ključ, s katerim se datoteke odprejo: odpre jih le pravilna izbira. Želite spremeniti to izbiro?"
+            "secretFormChangeConfirm": "To spremeni način branja shranjene vrednosti in s tem ključ, s katerim se datoteke odprejo: odpre jih le pravilna izbira. Želite spremeniti to izbiro?",
+            "undecryptedTitle": "Nekaterih vnosov ni mogoče dešifrirati",
+            "undecryptedBody": "{count} od {total} vnosov v šifrirani mapi se ne dešifrira: to so datoteke, ki niso bile šifrirane, ali datoteke, šifrirane z drugim geslom. Ostanejo skrite, dokler je šifrirani pogled vklopljen.",
+            "undecryptedRcloneHint": "Če bi se morali dešifrirati vsi, preverite, ali sta bila geslo in sol vtipkana ročno ali prilepljena iz rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operacija poteka",

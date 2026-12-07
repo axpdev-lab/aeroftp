@@ -6791,7 +6791,10 @@
             "pastedObscuredHint": "Scegli \"Incollato da rclone.conf\" solo se hai copiato questo valore da un file rclone.conf, dove rclone lo tiene offuscato.",
             "formNotRecorded": "Non registrato: questo valore è stato salvato prima che AeroFTP lo chiedesse. Scegli come è stato inserito; un valore che AeroFTP ha importato da rclone.conf è stato salvato come digitato.",
             "secretFormTyped": "Digitato",
-            "secretFormChangeConfirm": "Questo cambia come viene letto il valore salvato, e quindi la chiave con cui si aprono i file: solo la scelta giusta li apre. Vuoi cambiare questa scelta?"
+            "secretFormChangeConfirm": "Questo cambia come viene letto il valore salvato, e quindi la chiave con cui si aprono i file: solo la scelta giusta li apre. Vuoi cambiare questa scelta?",
+            "undecryptedTitle": "Alcune voci non si decifrano",
+            "undecryptedBody": "{count} voci su {total} nella cartella cifrata non si decifrano: sono file che non sono stati cifrati oppure file cifrati con una password diversa. Restano nascoste finché la vista cifrata è attiva.",
+            "undecryptedRcloneHint": "Se dovrebbero decifrarsi tutte, controlla se password e salt sono stati digitati a mano o incollati da rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operazione in corso",

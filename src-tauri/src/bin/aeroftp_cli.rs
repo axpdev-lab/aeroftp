@@ -32650,12 +32650,22 @@ async fn cli_apply_crypt_overlay(
     )
     .await
     {
-        Ok(wrapped) => {
+        Ok(mut wrapped) => {
             if cli.verbose > 0 {
                 eprintln!(
                     "Crypt overlay active ({}): paths and content are transparently encrypted",
                     params.kind
                 );
+            }
+            if !cli.quiet {
+                if let Some(note) =
+                    ftp_client_gui_lib::crypt_overlay_provider::overlay_undecrypted_note(
+                        wrapped.as_mut(),
+                    )
+                    .await
+                {
+                    eprintln!("Warning: {note}");
+                }
             }
             Ok(wrapped)
         }

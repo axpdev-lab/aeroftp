@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "Wählen Sie „Aus rclone.conf eingefügt“ nur, wenn Sie diesen Wert aus einer rclone.conf-Datei kopiert haben, in der rclone ihn verschleiert speichert.",
             "formNotRecorded": "Nicht erfasst: Dieser Wert wurde gespeichert, bevor AeroFTP danach gefragt hat. Wählen Sie, wie er eingegeben wurde; ein Wert, den AeroFTP aus rclone.conf importiert hat, wurde als eingetippt gespeichert.",
             "secretFormTyped": "Eingetippt",
-            "secretFormChangeConfirm": "Dies ändert, wie der gespeicherte Wert gelesen wird, und damit den Schlüssel, mit dem sich die Dateien öffnen lassen: Nur die richtige Wahl öffnet sie. Diese Wahl ändern?"
+            "secretFormChangeConfirm": "Dies ändert, wie der gespeicherte Wert gelesen wird, und damit den Schlüssel, mit dem sich die Dateien öffnen lassen: Nur die richtige Wahl öffnet sie. Diese Wahl ändern?",
+            "undecryptedTitle": "Einige Einträge lassen sich nicht entschlüsseln",
+            "undecryptedBody": "{count} von {total} Einträgen im verschlüsselten Ordner lassen sich nicht entschlüsseln: Es sind Dateien, die nicht verschlüsselt wurden, oder Dateien, die mit einem anderen Passwort verschlüsselt wurden. Sie bleiben ausgeblendet, solange die verschlüsselte Ansicht aktiv ist.",
+            "undecryptedRcloneHint": "Falls sich alle entschlüsseln lassen sollten, prüfen Sie, ob Passwort und Salt von Hand eingegeben oder aus rclone.conf eingefügt wurden."
         },
         "modalGuard": {
             "busyTitle": "Vorgang läuft",

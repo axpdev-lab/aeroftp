@@ -6801,7 +6801,10 @@
             "pastedObscuredHint": "Dewiswch \"Wedi'i ludo o rclone.conf\" dim ond os gwnaethoch gopïo'r gwerth hwn o ffeil rclone.conf, lle mae rclone yn ei gadw wedi'i guddio.",
             "formNotRecorded": "Heb ei gofnodi: cafodd y gwerth hwn ei gadw cyn i AeroFTP ofyn. Dewiswch sut y cafodd ei roi; cafodd gwerth a fewnforiodd AeroFTP o rclone.conf ei gadw fel un wedi'i deipio.",
             "secretFormTyped": "Wedi'i deipio",
-            "secretFormChangeConfirm": "Mae hyn yn newid sut mae'r gwerth sydd wedi'i gadw yn cael ei ddarllen, ac felly'r allwedd sy'n agor y ffeiliau: dim ond y dewis cywir sy'n eu hagor. Newid y dewis hwn?"
+            "secretFormChangeConfirm": "Mae hyn yn newid sut mae'r gwerth sydd wedi'i gadw yn cael ei ddarllen, ac felly'r allwedd sy'n agor y ffeiliau: dim ond y dewis cywir sy'n eu hagor. Newid y dewis hwn?",
+            "undecryptedTitle": "Nid yw rhai cofnodion yn dadgryptio",
+            "undecryptedBody": "Nid yw {count} o {total} cofnod yn y ffolder wedi'i hamgryptio yn dadgryptio: ffeiliau nas amgryptiwyd ydyn nhw, neu ffeiliau wedi'u hamgryptio â chyfrinair gwahanol. Maen nhw'n aros yn guddiedig tra bo'r olwg amgryptiedig ymlaen.",
+            "undecryptedRcloneHint": "Os dylai pob un ddadgryptio, gwiriwch a gafodd y cyfrinair a'r halen eu teipio neu eu gludo o rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Gweithrediad ar y gweill",

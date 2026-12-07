@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "이 값을 rclone.conf 파일에서 복사한 경우에만 \"rclone.conf에서 붙여넣음\"을 선택하세요. rclone은 이 파일에 값을 난독화하여 보관합니다.",
             "formNotRecorded": "기록되지 않음: 이 값은 AeroFTP가 묻기 전에 저장되었습니다. 입력 방식을 선택하세요. AeroFTP가 rclone.conf에서 가져온 값은 '직접 입력'으로 저장되었습니다.",
             "secretFormTyped": "직접 입력",
-            "secretFormChangeConfirm": "저장된 값을 읽는 방식이 바뀌며, 따라서 파일을 여는 키도 바뀝니다. 올바른 선택만 파일을 열 수 있습니다. 이 선택을 변경하시겠습니까?"
+            "secretFormChangeConfirm": "저장된 값을 읽는 방식이 바뀌며, 따라서 파일을 여는 키도 바뀝니다. 올바른 선택만 파일을 열 수 있습니다. 이 선택을 변경하시겠습니까?",
+            "undecryptedTitle": "일부 항목을 복호화할 수 없습니다",
+            "undecryptedBody": "암호화된 폴더의 항목 {total}개 중 {count}개를 복호화할 수 없습니다. 암호화되지 않은 파일이거나 다른 비밀번호로 암호화된 파일입니다. 암호화 보기가 켜져 있는 동안에는 숨겨진 상태로 유지됩니다.",
+            "undecryptedRcloneHint": "모두 복호화되어야 한다면, 비밀번호와 솔트를 직접 입력했는지 rclone.conf에서 붙여넣었는지 확인하세요."
         },
         "modalGuard": {
             "busyTitle": "작업 진행 중",

@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "Izvēlieties „Ielīmēts no rclone.conf“ tikai tad, ja šo vērtību nokopējāt no rclone.conf faila, kurā rclone to glabā maskētu.",
             "formNotRecorded": "Nav reģistrēts: šī vērtība tika saglabāta, pirms AeroFTP to jautāja. Izvēlieties, kā tā tika ievadīta; vērtība, ko AeroFTP importēja no rclone.conf, tika saglabāta kā „Ierakstīts”.",
             "secretFormTyped": "Ierakstīts",
-            "secretFormChangeConfirm": "Tas maina to, kā tiek nolasīta saglabātā vērtība, un līdz ar to atslēgu, ar kuru atveras faili: tos atver tikai pareizā izvēle. Mainīt šo izvēli?"
+            "secretFormChangeConfirm": "Tas maina to, kā tiek nolasīta saglabātā vērtība, un līdz ar to atslēgu, ar kuru atveras faili: tos atver tikai pareizā izvēle. Mainīt šo izvēli?",
+            "undecryptedTitle": "Dažus ierakstus nevar atšifrēt",
+            "undecryptedBody": "{count} no {total} ierakstiem šifrētajā mapē nevar atšifrēt: tie ir faili, kas netika šifrēti, vai faili, kas šifrēti ar citu paroli. Tie paliek paslēpti, kamēr šifrētais skats ir ieslēgts.",
+            "undecryptedRcloneHint": "Ja visiem vajadzētu atšifrēties, pārbaudiet, vai parole un sāls tika ievadīti ar roku vai ielīmēti no rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Notiek darbība",

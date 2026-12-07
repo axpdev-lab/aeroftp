@@ -6801,7 +6801,10 @@
             "pastedObscuredHint": "Velg «Limt inn fra rclone.conf» bare hvis du kopierte denne verdien fra en rclone.conf-fil, der rclone lagrer den tilslørt.",
             "formNotRecorded": "Ikke registrert: denne verdien ble lagret før AeroFTP spurte. Velg hvordan den ble angitt; en verdi som AeroFTP importerte fra rclone.conf, ble lagret som skrevet inn.",
             "secretFormTyped": "Skrevet inn",
-            "secretFormChangeConfirm": "Dette endrer hvordan den lagrede verdien leses, og dermed nøkkelen filene åpnes med: bare riktig valg åpner dem. Vil du endre dette valget?"
+            "secretFormChangeConfirm": "Dette endrer hvordan den lagrede verdien leses, og dermed nøkkelen filene åpnes med: bare riktig valg åpner dem. Vil du endre dette valget?",
+            "undecryptedTitle": "Noen oppføringer dekrypteres ikke",
+            "undecryptedBody": "{count} av {total} oppføringer i den krypterte mappen dekrypteres ikke: det er filer som ikke ble kryptert, eller filer kryptert med et annet passord. De forblir skjult mens den krypterte visningen er på.",
+            "undecryptedRcloneHint": "Hvis alle skulle dekrypteres, sjekk om passordet og saltet ble skrevet inn manuelt eller limt inn fra rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operasjon pågår",

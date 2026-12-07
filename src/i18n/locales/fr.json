@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "Choisissez « Collé depuis rclone.conf » uniquement si vous avez copié cette valeur depuis un fichier rclone.conf, où rclone la conserve obscurcie.",
             "formNotRecorded": "Non renseigné : cette valeur a été enregistrée avant qu'AeroFTP ne pose la question. Choisissez comment elle a été saisie ; une valeur importée par AeroFTP depuis rclone.conf a été enregistrée comme « Saisi ».",
             "secretFormTyped": "Saisi",
-            "secretFormChangeConfirm": "Cela change la façon dont la valeur enregistrée est lue, et donc la clé qui ouvre les fichiers : seul le bon choix les ouvre. Modifier ce choix ?"
+            "secretFormChangeConfirm": "Cela change la façon dont la valeur enregistrée est lue, et donc la clé qui ouvre les fichiers : seul le bon choix les ouvre. Modifier ce choix ?",
+            "undecryptedTitle": "Certaines entrées ne se déchiffrent pas",
+            "undecryptedBody": "{count} entrées sur {total} du dossier chiffré ne se déchiffrent pas : ce sont des fichiers qui n'ont pas été chiffrés, ou des fichiers chiffrés avec un autre mot de passe. Elles restent masquées tant que la vue chiffrée est activée.",
+            "undecryptedRcloneHint": "Si toutes devraient se déchiffrer, vérifiez si le mot de passe et le sel ont été saisis à la main ou collés depuis rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Opération en cours",

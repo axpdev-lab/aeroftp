@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "Chagua \"Imebandikwa kutoka rclone.conf\" tu ikiwa ulinakili thamani hii kutoka kwenye faili la rclone.conf, ambamo rclone huihifadhi ikiwa imefichwa.",
             "formNotRecorded": "Haijarekodiwa: thamani hii ilihifadhiwa kabla AeroFTP haijauliza. Chagua jinsi ilivyoingizwa; thamani ambayo AeroFTP iliingiza kutoka rclone.conf ilihifadhiwa kama “Imechapwa”.",
             "secretFormTyped": "Imechapwa",
-            "secretFormChangeConfirm": "Hii inabadilisha jinsi thamani iliyohifadhiwa inavyosomwa, na hivyo ufunguo unaofungua faili: ni chaguo sahihi pekee linalozifungua. Badilisha chaguo hili?"
+            "secretFormChangeConfirm": "Hii inabadilisha jinsi thamani iliyohifadhiwa inavyosomwa, na hivyo ufunguo unaofungua faili: ni chaguo sahihi pekee linalozifungua. Badilisha chaguo hili?",
+            "undecryptedTitle": "Baadhi ya vipengee havifunguliwi",
+            "undecryptedBody": "{count} kati ya vipengee {total} katika folda iliyosimbwa havifunguliwi: ni faili ambazo hazikusimbwa, au faili zilizosimbwa kwa nenosiri tofauti. Vinabaki vimefichwa wakati mwonekano uliosimbwa umewashwa.",
+            "undecryptedRcloneHint": "Ikiwa vyote vinapaswa kufunguliwa, angalia kama nenosiri na chumvi viliandikwa kwa mkono au vilibandikwa kutoka rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operesheni inaendelea",

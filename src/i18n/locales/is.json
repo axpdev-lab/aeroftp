@@ -6801,7 +6801,10 @@
             "pastedObscuredHint": "Veldu „Límt úr rclone.conf“ aðeins ef þú afritaðir þetta gildi úr rclone.conf-skrá, þar sem rclone geymir það hulið.",
             "formNotRecorded": "Ekki skráð: þetta gildi var vistað áður en AeroFTP spurði. Veldu hvernig það var slegið inn; gildi sem AeroFTP flutti inn úr rclone.conf var vistað sem slegið inn.",
             "secretFormTyped": "Slegið inn",
-            "secretFormChangeConfirm": "Þetta breytir því hvernig vistaða gildið er lesið, og þar með lyklinum sem opnar skrárnar: aðeins rétt val opnar þær. Breyta þessu vali?"
+            "secretFormChangeConfirm": "Þetta breytir því hvernig vistaða gildið er lesið, og þar með lyklinum sem opnar skrárnar: aðeins rétt val opnar þær. Breyta þessu vali?",
+            "undecryptedTitle": "Sumar færslur afkóðast ekki",
+            "undecryptedBody": "{count} af {total} færslum í dulrituðu möppunni afkóðast ekki: það eru skrár sem voru ekki dulritaðar, eða skrár dulritaðar með öðru lykilorði. Þær haldast faldar á meðan dulritaða sýnin er í gangi.",
+            "undecryptedRcloneHint": "Ef allar ættu að afkóðast skaltu athuga hvort lykilorðið og saltið voru slegin inn handvirkt eða límd úr rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Aðgerð í gangi",

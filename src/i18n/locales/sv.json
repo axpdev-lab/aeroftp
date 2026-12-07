@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "Välj ”Inklistrat från rclone.conf” endast om du kopierade värdet från en rclone.conf-fil, där rclone lagrar det maskerat.",
             "formNotRecorded": "Inte registrerat: värdet sparades innan AeroFTP frågade. Välj hur det angavs; ett värde som AeroFTP importerade från rclone.conf sparades som ”Inskriven”.",
             "secretFormTyped": "Inskriven",
-            "secretFormChangeConfirm": "Detta ändrar hur det sparade värdet läses, och därmed nyckeln som filerna öppnas med: bara rätt val öppnar dem. Ändra detta val?"
+            "secretFormChangeConfirm": "Detta ändrar hur det sparade värdet läses, och därmed nyckeln som filerna öppnas med: bara rätt val öppnar dem. Ändra detta val?",
+            "undecryptedTitle": "Vissa poster dekrypteras inte",
+            "undecryptedBody": "{count} av {total} poster i den krypterade mappen dekrypteras inte: det är filer som inte krypterades, eller filer krypterade med ett annat lösenord. De förblir dolda medan den krypterade vyn är på.",
+            "undecryptedRcloneHint": "Om alla borde dekrypteras, kontrollera om lösenordet och saltet skrevs in manuellt eller klistrades in från rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Åtgärd pågår",

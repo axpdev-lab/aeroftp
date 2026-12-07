@@ -6801,7 +6801,10 @@
             "pastedObscuredHint": "Escolla \"Pegado desde rclone.conf\" só se copiou este valor dun ficheiro rclone.conf, onde rclone o garda ofuscado.",
             "formNotRecorded": "Non rexistrado: este valor gardouse antes de que AeroFTP o preguntase. Escolla como se introduciu; un valor que AeroFTP importou desde rclone.conf gardouse como escrito.",
             "secretFormTyped": "Escrito",
-            "secretFormChangeConfirm": "Isto cambia como se le o valor gardado e, polo tanto, a chave coa que se abren os ficheiros: só a opción correcta os abre. Cambiar esta opción?"
+            "secretFormChangeConfirm": "Isto cambia como se le o valor gardado e, polo tanto, a chave coa que se abren os ficheiros: só a opción correcta os abre. Cambiar esta opción?",
+            "undecryptedTitle": "Algunhas entradas non se descifran",
+            "undecryptedBody": "{count} de {total} entradas do cartafol cifrado non se descifran: son ficheiros que non se cifraron ou ficheiros cifrados con outro contrasinal. Permanecen agochadas mentres a vista cifrada está activada.",
+            "undecryptedRcloneHint": "Se todas deberían descifrarse, comproba se o contrasinal e o sal se escribiron a man ou se pegaron desde rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operación en curso",

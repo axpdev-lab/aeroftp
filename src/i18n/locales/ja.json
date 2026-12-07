@@ -6782,7 +6782,10 @@
             "pastedObscuredHint": "「rclone.conf から貼り付け」は、この値を rclone.conf ファイルからコピーした場合にのみ選択してください。rclone はこのファイルに値を難読化して保存しています。",
             "formNotRecorded": "未記録：この値は AeroFTP が確認するようになる前に保存されました。入力方法を選択してください。AeroFTP が rclone.conf からインポートした値は「手入力」として保存されています。",
             "secretFormTyped": "手入力",
-            "secretFormChangeConfirm": "保存された値の読み取り方が変わり、それに伴いファイルを開く鍵も変わります。正しい選択でなければファイルは開けません。この選択を変更しますか？"
+            "secretFormChangeConfirm": "保存された値の読み取り方が変わり、それに伴いファイルを開く鍵も変わります。正しい選択でなければファイルは開けません。この選択を変更しますか？",
+            "undecryptedTitle": "復号できない項目があります",
+            "undecryptedBody": "暗号化フォルダー内の {total} 件中 {count} 件の項目を復号できません。暗号化されていないファイル、または別のパスワードで暗号化されたファイルです。暗号化ビューがオンの間、これらは非表示のままです。",
+            "undecryptedRcloneHint": "すべて復号できるはずの場合は、パスワードとソルトを手入力したか、rclone.conf から貼り付けたかを確認してください。"
         },
         "modalGuard": {
             "busyTitle": "操作の実行中",
