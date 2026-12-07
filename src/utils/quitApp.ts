@@ -23,6 +23,15 @@ export async function cancelPreparedQuit(): Promise<void> {
 }
 
 /**
+ * Acknowledge a backend `native-quit-request` (native menu Quit or tray Quit)
+ * so the backend yields to the frontend's guarded two-phase `handleQuit` flow
+ * (editor lock, dirty checks, `prepare_quit_app`, and `quit_app`).
+ */
+export async function ackNativeQuitRequest(requestId: number): Promise<boolean> {
+  return await invoke<boolean>('ack_native_quit_request', { requestId });
+}
+
+/**
  * Quit the whole application through the `quit_app` backend command, which
  * runs the shared exit path (Cloud Filter cleanup, mount and vault unmount,
  * `app.exit(0)`) on the main thread. The custom titlebar's File > Quit uses

@@ -28,7 +28,7 @@ import * as React from 'react';
 import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, type Dispatch, type SetStateAction } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { prepareQuitApp, cancelPreparedQuit, quitApp, isQuitShortcut, hasActiveTransfers } from './utils/quitApp';
+import { ackNativeQuitRequest, prepareQuitApp, cancelPreparedQuit, quitApp, isQuitShortcut, hasActiveTransfers } from './utils/quitApp';
 import { useTauriListener, guardedUnlisten } from './hooks/useTauriListener';
 import { useSelectionFolderSizes } from './hooks/useSelectionFolderSizes';
 import type { BackendSwapDetail } from './hooks/useOAuth2';
@@ -3126,6 +3126,20 @@ const App: React.FC = () => {
           },
         }),
       );
+      // If Tray > Quit was refused while the window was hidden to tray,
+      // reveal and focus it so the user sees the dirty editor or warning.
+      void (async () => {
+        try {
+          const win = getCurrentWindow();
+          if (!(await win.isVisible())) {
+            await win.show();
+            await win.unminimize();
+            await win.setFocus();
+          }
+        } catch {
+          // Non-Tauri / test environment
+        }
+      })();
     };
     const refusalTitle = (): string | null => {
       if (previewDirtyRef.current || devToolsDirtyRef.current) {
@@ -3201,6 +3215,7 @@ const App: React.FC = () => {
         return;
       }
       console.error('quit_app failed', err);
+      refuseQuit(String(err));
     } finally {
       // Keep preview and DevTools editors locked after quit_app succeeds until
       // the main-thread process exit finishes; unlock only on refusal/failure
@@ -3221,6 +3236,20 @@ const App: React.FC = () => {
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [handleQuit]);
+
+  // Route native menu Quit and tray Quit through the same guarded two-phase
+  // `handleQuit` flow so editors lock and dirty checks run before exit (7Aom0X).
+  // Only run `handleQuit` if the backend accepted the ACK (mutual exclusion
+  // with the backend fallback timeout).
+  useTauriListener<number>('native-quit-request', (event) => {
+    void ackNativeQuitRequest(event.payload)
+      .then((accepted) => {
+        if (accepted) {
+          void handleQuit();
+        }
+      })
+      .catch(() => undefined);
+  });
 
   // Issue #215: cross-component toast bus. Any component can dispatch a
   // `CustomEvent('aeroftp-toast', { detail: {...} })` to surface a toast

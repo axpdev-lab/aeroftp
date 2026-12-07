@@ -2160,4 +2160,75 @@ describe('quit guard behavioral regressions', () => {
       unmountToast();
     }
   });
+
+  it('Greptile P1 7Aom0X: native menu and tray Quit route through handleQuit editor lock and abort when an edit arrives during cleanup wait', async () => {
+    // Wiring check: App.tsx listens to `native-quit-request`, gates
+    // `handleQuit()` on `accepted` (mutual exclusion with backend fallback),
+    // and surfaces refusals even when hidden to tray.
+    const listenerAt = APP.indexOf("useTauriListener<number>('native-quit-request'");
+    expect(listenerAt).toBeGreaterThan(-1);
+    const listenerSnippet = APP.slice(listenerAt, listenerAt + 320);
+    expect(listenerSnippet).toContain('ackNativeQuitRequest(event.payload)');
+    expect(listenerSnippet).toContain('if (accepted)');
+    expect(listenerSnippet).toContain('void handleQuit();');
+
+    // Behavioral check: simulate a native Quit arriving while editor is clean,
+    // then an edit dirtying the editor while `prepareQuitApp` is waiting ->
+    // `handleQuit` must cancel prepared quit, unlock editors, and NOT exit.
+    const devToolsDirtyRef = { current: false };
+    const previewDirtyRef = { current: false };
+    const quitPendingRef = { current: false };
+    const setQuitPending = vi.fn((v: boolean) => { quitPendingRef.current = v; });
+    const setShowActivityLog = vi.fn();
+    const prepareQuitApp = vi.fn();
+    const cancelPreparedQuit = vi.fn(async () => undefined);
+    const quitApp = vi.fn(async () => undefined);
+    const ackNativeQuitRequest = vi.fn(async (_id: number) => true);
+
+    let resolvePrepare!: () => void;
+    prepareQuitApp.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolvePrepare = resolve; }),
+    );
+
+    const handleQuit = await compileHandleQuit({
+      quitPendingRef,
+      setQuitPending,
+      previewDirtyRef,
+      devToolsDirtyRef,
+      activeTransferRef: { current: null },
+      batchOperationPendingRef: { current: null },
+      transfersInFlightRef: { current: 0 },
+      transferQueue: { hasActiveTransfersNow: () => false },
+      cloudSyncing: false,
+      setShowActivityLog,
+      prepareQuitApp,
+      cancelPreparedQuit,
+      quitApp,
+    });
+
+    // Late ACK (backend already timed out and took fallback) -> must NOT invoke handleQuit().
+    ackNativeQuitRequest.mockResolvedValueOnce(false);
+    if (await ackNativeQuitRequest(41)) {
+      await handleQuit();
+    }
+    expect(prepareQuitApp).not.toHaveBeenCalled();
+
+    // Timely ACK -> runs handleQuit() with editor lock + post-wait dirty recheck.
+    ackNativeQuitRequest.mockResolvedValueOnce(true);
+    const accepted = await ackNativeQuitRequest(42);
+    expect(accepted).toBe(true);
+    const pendingNativeQuit = handleQuit();
+    expect(quitPendingRef.current).toBe(true);
+    expect(setQuitPending).toHaveBeenCalledWith(true);
+    expect(prepareQuitApp).toHaveBeenCalledTimes(1);
+
+    // An edit lands while backend cleanup wait is in flight.
+    devToolsDirtyRef.current = true;
+    resolvePrepare();
+    await pendingNativeQuit;
+
+    expect(cancelPreparedQuit).toHaveBeenCalledTimes(1);
+    expect(quitApp).not.toHaveBeenCalled();
+    expect(quitPendingRef.current).toBe(false);
+  });
 });

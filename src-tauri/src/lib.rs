@@ -2448,57 +2448,125 @@ where
     commit_prepared_quit_on(exiting, active, state, teardown, dispatch, restart).await
 }
 
-/// Gracefully exit the application, performing AeroCloud quiesce and mount
-/// cleanup before terminating. Used by the native app menu Quit and the tray
-/// Quit so that an explicit quit always exits when idle (even when AeroCloud's
-/// hide-to-tray is active) while refusing to cut off an active AeroCloud cycle
-/// or failing mount teardown (outside-diff mount_manager.rs:958, 7AbgmM).
+static NATIVE_QUIT_ACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+static NATIVE_QUIT_ACKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Called by the frontend `native-quit-request` listener as soon as it starts
+/// the guarded two-phase `handleQuit` flow (locking editors and running dirty
+/// checks), so `exit_app` yields cleanly instead of bypassing frontend guards
+/// (Greptile P1 7Aom0X).
+#[tauri::command]
+fn ack_native_quit_request(request_id: u64) -> bool {
+    let tx = NATIVE_QUIT_ACKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&request_id);
+    tx.is_some_and(|tx| tx.send(()).is_ok())
+}
+
+/// Delegate native menu / tray Quit to the frontend's guarded `handleQuit`
+/// flow (editor lock + pre/post-wait dirty checks + `prepare_quit_app` +
+/// `quit_app`) whenever a main window is alive and acknowledges within
+/// `ack_timeout`; otherwise fall back to `fallback_exit` so tray Quit still
+/// exits if the WebView is absent or unresponsive (Greptile P1 7Aom0X).
+async fn request_native_quit_with<E, F, FFut>(
+    has_window: bool,
+    ack_timeout: std::time::Duration,
+    emit_request: E,
+    fallback_exit: F,
+) where
+    E: FnOnce(u64) -> Result<(), String>,
+    F: FnOnce() -> FFut,
+    FFut: std::future::Future<Output = ()>,
+{
+    if has_window {
+        let request_id = NATIVE_QUIT_ACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        NATIVE_QUIT_ACKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(request_id, tx);
+        if emit_request(request_id).is_ok()
+            && matches!(tokio::time::timeout(ack_timeout, rx).await, Ok(Ok(())))
+        {
+            return;
+        }
+        NATIVE_QUIT_ACKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&request_id);
+    }
+    fallback_exit().await;
+}
+
+/// Gracefully exit the application, delegating to the frontend's guarded
+/// `handleQuit` flow (editor lock + dirty checks) when the main window is
+/// alive, and falling back to AeroCloud quiesce + mount cleanup when the
+/// WebView is absent or unresponsive (outside-diff mount_manager.rs:958,
+/// 7AbgmM, Greptile P1 7Aom0X).
 fn exit_app(app: &tauri::AppHandle) {
     let app_handle = app.clone();
+    let has_window = app_handle.get_webview_window("main").is_some();
     tauri::async_runtime::spawn(async move {
-        let app_for_recover = app_handle.clone();
-        let app_for_restart = app_handle.clone();
-        let app_for_finish = app_handle.clone();
-        let result = run_native_exit_with(
-            &EXITING,
-            &EXIT_ACTIVE,
-            std::time::Duration::from_secs(2),
-            move |stop_epoch| {
-                restart_background_sync_after_refused_quit(app_for_recover, stop_epoch);
-            },
-            run_exit_teardown,
-            move |prepared_state| {
-                let handle = app_for_finish.clone();
-                app_for_finish
-                    .run_on_main_thread(move || {
-                        let _prepared_state = prepared_state;
-                        finish_exit_on_main_thread(&handle);
-                    })
+        let app_for_emit = app_handle.clone();
+        request_native_quit_with(
+            has_window,
+            std::time::Duration::from_millis(1500),
+            move |request_id| {
+                app_for_emit
+                    .emit_to("main", "native-quit-request", request_id)
                     .map_err(|e| e.to_string())
             },
-            move |stop_epoch| {
-                let app_c = app_for_restart.clone();
-                async move {
-                    do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
-                        .await
-                        .map(|_| ())
+            move || async move {
+                let app_for_recover = app_handle.clone();
+                let app_for_restart = app_handle.clone();
+                let app_for_finish = app_handle.clone();
+                let result = run_native_exit_with(
+                    &EXITING,
+                    &EXIT_ACTIVE,
+                    std::time::Duration::from_secs(2),
+                    move |stop_epoch| {
+                        restart_background_sync_after_refused_quit(app_for_recover, stop_epoch);
+                    },
+                    run_exit_teardown,
+                    move |prepared_state| {
+                        let handle = app_for_finish.clone();
+                        app_for_finish
+                            .run_on_main_thread(move || {
+                                let _prepared_state = prepared_state;
+                                finish_exit_on_main_thread(&handle);
+                            })
+                            .map_err(|e| e.to_string())
+                    },
+                    move |stop_epoch| {
+                        let app_c = app_for_restart.clone();
+                        async move {
+                            do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                                .await
+                                .map(|_| ())
+                        }
+                    },
+                )
+                .await;
+                if let Err(msg) = result {
+                    warn!("exit_app aborted: {msg}");
+                    // Surface refusal to the user even when native/tray Quit runs while
+                    // the main window is hidden (review 6213152952, lib.rs:2346).
+                    let body = format_native_exit_notification(&msg);
+                    use tauri_plugin_notification::NotificationExt;
+                    let _ = app_handle
+                        .notification()
+                        .builder()
+                        .title("AeroFTP")
+                        .body(body)
+                        .show();
                 }
             },
         )
         .await;
-        if let Err(msg) = result {
-            warn!("exit_app aborted: {msg}");
-            // Surface refusal to the user even when native/tray Quit runs while
-            // the main window is hidden (review 6213152952, lib.rs:2346).
-            let body = format_native_exit_notification(&msg);
-            use tauri_plugin_notification::NotificationExt;
-            let _ = app_handle
-                .notification()
-                .builder()
-                .title("AeroFTP")
-                .body(body)
-                .show();
-        }
     });
 }
 
@@ -27688,7 +27756,7 @@ mod background_sync_quit_guard_tests {
             config.watcher_cooldown_secs = 0;
             config.sync_interval_secs = 3600;
             config.sync_direction = sync::CompareDirection::LocalToRemote;
-            cloud_config::save_cloud_config_unchecked(&config).unwrap();
+            cloud_config::save_cloud_config(&config).unwrap();
             sync_scheduler::save_sync_schedule(&sync_scheduler::SyncSchedule {
                 enabled: false,
                 ..Default::default()
@@ -27775,10 +27843,73 @@ mod background_sync_quit_guard_tests {
             // Disable the test pair before stopping, so shutdown does not
             // leave a new reconciliation request for a discarded temp root.
             config.enabled = false;
-            cloud_config::save_cloud_config_unchecked(&config).unwrap();
+            cloud_config::save_cloud_config(&config).unwrap();
             retry_stop.cancel();
             worker.await.unwrap();
         });
+    }
+
+    /// Greptile P1 7Aom0X: native/tray Quit delegates to the frontend's
+    /// guarded `handleQuit` flow (editor lock + dirty check) when acknowledged,
+    /// and falls back to backend teardown when no window exists or the WebView
+    /// does not acknowledge in time.
+    #[tokio::test]
+    async fn native_quit_delegates_to_frontend_when_acked_and_falls_back_when_unresponsive() {
+        let fallbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Case 1: main window is alive and frontend ACKs -> ack returns true and fallback MUST NOT run.
+        let fb1 = Arc::clone(&fallbacks);
+        request_native_quit_with(
+            true,
+            std::time::Duration::from_millis(200),
+            |request_id| {
+                assert!(
+                    ack_native_quit_request(request_id),
+                    "timely frontend ACK must be accepted"
+                );
+                Ok(())
+            },
+            move || async move {
+                fb1.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 0);
+
+        // Case 2: main window is unresponsive (no ACK before timeout) -> fallback runs
+        // AND a late ACK after timeout returns false so frontend does not race fallback.
+        let fb2 = Arc::clone(&fallbacks);
+        let timed_out_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let timed_out_id_c = Arc::clone(&timed_out_id);
+        request_native_quit_with(
+            true,
+            std::time::Duration::from_millis(30),
+            move |request_id| {
+                timed_out_id_c.store(request_id, Ordering::SeqCst);
+                Ok(())
+            },
+            move || async move {
+                fb2.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 1);
+        assert!(
+            !ack_native_quit_request(timed_out_id.load(Ordering::SeqCst)),
+            "late ACK after timeout must return false to prevent dual execution"
+        );
+
+        // Case 3: no main window exists -> fallback runs immediately.
+        let fb3 = Arc::clone(&fallbacks);
+        request_native_quit_with(
+            false,
+            std::time::Duration::from_millis(200),
+            |_request_id| panic!("must not emit when no window exists"),
+            move || async move {
+                fb3.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 2);
     }
 
     /// 7AbgmM: native menu and tray Quit (`run_native_exit_with`, called by
@@ -34182,6 +34313,7 @@ pub fn run() {
             transfer_queue_scan::transfer_queue_scan_remote_tree,
             app_ready,
             set_close_to_tray,
+            ack_native_quit_request,
             prepare_quit_app,
             cancel_prepared_quit,
             quit_app,
