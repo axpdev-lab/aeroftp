@@ -1083,6 +1083,17 @@ struct AeroVaultOverlaySessionRuntime {
     busy_holds: u32,
 }
 
+impl AeroVaultOverlaySessionRuntime {
+    /// Idle past its timeout and not held by a running transfer. Every
+    /// command's own expiry check and the sweeper use this, so a call that
+    /// arrives while a long file holds the session (a refresh, say) cannot
+    /// expire it out from under the transfer.
+    fn is_expired(&self, now: Instant) -> bool {
+        self.busy_holds == 0
+            && now.duration_since(self.last_activity).as_secs() > self.idle_timeout_secs
+    }
+}
+
 struct AeroVaultOverlayState {
     sessions: Arc<Mutex<HashMap<String, AeroVaultOverlaySessionRuntime>>>,
 }
@@ -1214,18 +1225,10 @@ fn drain_expired_overlay_sessions(
     }
     let to_evict: Vec<String> = sessions
         .iter()
-        .filter(|(_, s)| {
-            // Busy sessions skip the sweep even past the idle timeout:
-            // a planner-driven batch transfer (Z.3.6) holds the lock for
-            // the duration of the operation. Stale holds (e.g. process
-            // crash mid-transfer) would resurface as soon as the next
-            // sweep arrives because the in-memory state is rebuilt on
-            // every restart.
-            if s.busy_holds > 0 {
-                return false;
-            }
-            now.duration_since(s.last_activity).as_secs() > s.idle_timeout_secs
-        })
+        // Busy sessions skip the sweep even past the idle timeout: a file
+        // transfer holds the session for the duration of the call. Holds do
+        // not outlive the process: the in-memory state is rebuilt on restart.
+        .filter(|(_, s)| s.is_expired(now))
         .map(|(id, _)| id.clone())
         .collect();
     to_evict
@@ -1341,8 +1344,7 @@ async fn aerovault_overlay_unlock(
         .map(|(id, _)| id.clone())
     {
         if let Some(existing) = sessions.get_mut(&existing_id) {
-            let is_expired =
-                now.duration_since(existing.last_activity).as_secs() > existing.idle_timeout_secs;
+            let is_expired = existing.is_expired(now);
             if !is_expired {
                 existing.last_activity = now;
                 existing.idle_timeout_secs = idle_timeout_secs;
@@ -1400,8 +1402,7 @@ async fn aerovault_overlay_list(
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -1599,8 +1600,7 @@ async fn aerovault_overlay_extract_entry(
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -1690,8 +1690,7 @@ async fn aerovault_overlay_add_file(
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -1854,8 +1853,7 @@ async fn aerovault_overlay_create_directory(
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -1903,8 +1901,7 @@ async fn aerovault_overlay_delete_entries(
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -1964,8 +1961,7 @@ async fn aerovault_overlay_move_entry(
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -2017,8 +2013,7 @@ async fn aerovault_overlay_rename_entry(
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -2081,8 +2076,7 @@ async fn aerovault_overlay_copy_entry(
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -36200,6 +36194,34 @@ mod overlay_helpers_tests {
         let evicted = drain_expired_overlay_sessions(&mut sessions, now);
         assert_eq!(evicted.len(), 1);
         assert!(sessions.is_empty());
+    }
+
+    #[test]
+    fn a_call_during_a_held_transfer_does_not_expire_the_session() {
+        // A refresh that arrives while a long file holds the session must not
+        // expire it: every command checks expiry through `is_expired`, which
+        // respects the hold the same way the sweeper does.
+        let now = Instant::now();
+        let mut session = make_session(30, now - Duration::from_secs(300), "local");
+        session.busy_holds = 1;
+        assert!(!session.is_expired(now), "held: never expired");
+        session.busy_holds = 0;
+        assert!(session.is_expired(now), "released and idle: expired");
+        let fresh = make_session(30, now - Duration::from_secs(10), "local");
+        assert!(!fresh.is_expired(now));
+    }
+
+    #[test]
+    fn every_overlay_expiry_check_goes_through_is_expired() {
+        // A command that compared `last_activity` itself would expire a held
+        // session again (Greptile on #1698).
+        let source = include_str!("lib.rs");
+        let needle = concat!("last_activity).as_secs()", " > ");
+        assert_eq!(
+            source.matches(needle).count(),
+            1,
+            "only is_expired compares the idle time"
+        );
     }
 }
 
