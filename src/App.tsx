@@ -4364,7 +4364,7 @@ const App: React.FC = () => {
             // The start folder the connection opens, `/` for a stripped root:
             // falling back to the legacy path scanned the root a second time
             // below itself (`/remote.php/dav/files/<user>/` twice).
-            profileRoot: profileScanRoot(resolved ?? prof.initialPath, prof.providerId, cp.username),
+            profileRoot: profileScanRoot(resolved ?? prof.initialPath, prof.providerId, cp.username, prof.host, !!prof.aeroCryptOverlay?.enabled),
           });
         }
         const m = prof.options?.manualTotalBytes;
@@ -7126,6 +7126,17 @@ const App: React.FC = () => {
   // activation gate of maybeAutoUnlockProfileOverlay (enabled + a stored
   // password), so we only suppress when the unlock will actually be attempted.
   // Returns the overlay kind + anchored remote folder, or null.
+  // Whether the saved profile behind a connect has an encrypted folder bound:
+  // an old-preset Jianguoyun `/dav` start folder is then kept as written
+  // (startAndScope). Profiles that cannot be read count as bound, which keeps
+  // the start folder as the profile wrote it.
+  const savedOverlayBound = async (savedServerId?: string): Promise<boolean> => {
+    if (!savedServerId) return false;
+    const profiles = await loadSavedServerProfiles().catch(() => null);
+    if (!profiles) return true;
+    return !!profiles.find((p) => p.id === savedServerId)?.aeroCryptOverlay?.enabled;
+  };
+
   const getProfileOverlayHint = async (
     savedServerId?: string,
     landingPath?: string | null,
@@ -9476,11 +9487,14 @@ const App: React.FC = () => {
         // start folder as the root, by the rule the overlay folder is read
         // with (see startAndScope).
         const qcTemplateResolved = providerStartFolder;
+        const qcBound = await savedOverlayBound(effectiveParams.savedServerId);
         const resolvedRemoteDir = startAndScope(
           qcTemplateResolved,
           null,
           effectiveParams.providerId,
           effectiveParams.username,
+          effectiveParams.server,
+          qcBound,
         ).start;
         const providerPayload = await buildProviderParams(effectiveParams, resolvedRemoteDir);
         effectiveParams = providerPayload.effectiveParams;
@@ -14136,6 +14150,12 @@ const App: React.FC = () => {
               initialPath: activeUnifiedRemoteProfile.initialPath,
               username: liveConnectionParams.username || '',
               providerId: activeUnifiedRemoteProfile.providerId,
+              // The server URL and the binding of the saved profile, which
+              // the CLI reads: an old-preset Jianguoyun `/dav` opens the
+              // root unless an encrypted folder is bound.
+              host: endpointSelectorProfiles.find(p => p.id === activeUnifiedRemoteProfile.savedProfileId)?.host
+                ?? liveConnectionParams.server,
+              aeroCryptOverlay: endpointSelectorProfiles.find(p => p.id === activeUnifiedRemoteProfile.savedProfileId)?.aeroCryptOverlay,
             }).start ?? undefined
             : undefined,
           activeProfileSaved: activeUnifiedRemoteProfile?.saved,
@@ -22259,11 +22279,14 @@ const App: React.FC = () => {
                     // start folder as the root, by the rule the overlay
                     // folder is read with (see startAndScope).
                     const templateResolved = savedProviderStartFolder;
+                    const savedBound = await connectScope.step(() => savedOverlayBound(normalizedParams.savedServerId));
                     const resolvedSavedInitialPath = startAndScope(
                         templateResolved,
                         null,
                         normalizedParams.providerId,
                         normalizedParams.username,
+                        normalizedParams.server,
+                        savedBound,
                     ).start;
                     const providerPayload = await connectScope.step(() => buildProviderParams(normalizedParams, resolvedSavedInitialPath, connectScope));
                     const connectedParams = providerPayload.effectiveParams;

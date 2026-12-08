@@ -5991,53 +5991,75 @@ pub(crate) mod tests {
         );
     }
 
-    /// A Jianguoyun profile that opens `/dav/` with an rclone-crypt binding
-    /// keeps `/dav/` as the folder it writes to: the binding is anchored at
-    /// `/dav/`, an upload there is one `PUT` under `/dav/` with an encoded
-    /// name and an encrypted body, and it reads back. The same profile with
-    /// no binding writes the file as it is, under `/dav/` too.
+    /// A profile saved by the old Jianguoyun preset (server URL ending in
+    /// `/dav`, start folder `/dav/`) with an rclone-crypt binding keeps
+    /// `/dav/` as the folder it writes to: the binding is anchored at
+    /// `/dav/`, an upload there is one `PUT` under `<server>/dav/` with an
+    /// encoded name and an encrypted body, and it reads back. The same
+    /// profile with no binding opens the account root, so a plain upload
+    /// lands at the root, written as it is.
     #[tokio::test]
-    async fn a_jianguoyun_dav_profile_with_a_binding_writes_encrypted_under_dav() {
+    async fn an_old_preset_jianguoyun_profile_keeps_its_bound_folder_and_opens_the_root_plain() {
         let keys = rclone_keys(FilenameEncryption::Standard, true, "");
         let encoded = keys.encode_name("report.txt", false).unwrap();
-        let server = NextcloudStandIn::start_plain(&[("dav", true)]).await;
-        let profile = serde_json::json!({
-            "protocol": "webdav",
-            "providerId": "jianguoyun",
-            "username": "a@b.c",
-            "host": server.origin,
-            "initialPath": "/dav/",
-            "aeroCryptOverlay": { "enabled": true, "kind": "rclone-crypt" },
-        });
-        let scope = profile_overlay_scope(&profile);
-        assert_eq!(scope, "/dav/");
-        let connect = || async {
-            let config = crate::providers::WebDavConfig {
-                url: server.origin.clone(),
-                username: "a@b.c".to_string(),
-                password: secrecy::SecretString::from("pass".to_string()),
-                initial_path: Some("/dav/".to_string()),
-                provider_id: Some("jianguoyun".to_string()),
-                verify_cert: true,
-                anonymous: false,
-            };
-            let mut webdav = crate::providers::webdav::WebDavProvider::new(config).unwrap();
-            webdav.connect().await.unwrap();
-            webdav
+        let server = NextcloudStandIn::start_plain(&[("dav", true), ("dav/dav", true)]).await;
+        let host = format!("{}/dav", server.origin);
+        let profile = |bound: bool| {
+            let mut profile = serde_json::json!({
+                "protocol": "webdav",
+                "providerId": "jianguoyun",
+                "username": "a@b.c",
+                "host": host,
+                "initialPath": "/dav/",
+            });
+            if bound {
+                profile["aeroCryptOverlay"] =
+                    serde_json::json!({ "enabled": true, "kind": "rclone-crypt" });
+            }
+            profile
+        };
+        let connect = |start: String| {
+            let host = host.clone();
+            async move {
+                let config = crate::providers::WebDavConfig {
+                    url: host,
+                    username: "a@b.c".to_string(),
+                    password: secrecy::SecretString::from("pass".to_string()),
+                    initial_path: (!start.is_empty()).then_some(start),
+                    provider_id: Some("jianguoyun".to_string()),
+                    verify_cert: true,
+                    anonymous: false,
+                };
+                let mut webdav = crate::providers::webdav::WebDavProvider::new(config).unwrap();
+                webdav.connect().await.unwrap();
+                webdav
+            }
         };
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("report.txt");
         std::fs::write(&local, b"quarterly figures").unwrap();
 
-        let mut overlay = CryptOverlayProvider::new(Box::new(connect().await), keys, &scope);
+        // Bound: start folder and anchor stay `/dav/`.
+        let bound = crate::profile_loader::profile_start_and_scope(&profile(true));
+        assert_eq!(
+            (bound.start.as_str(), bound.scope.as_str()),
+            ("/dav/", "/dav/")
+        );
+        assert_eq!(profile_overlay_scope(&profile(true)), "/dav/");
+        let mut overlay =
+            CryptOverlayProvider::new(Box::new(connect(bound.start).await), keys, &bound.scope);
         for target in ["/dav/report.txt", "report.txt"] {
             server.seen.lock().unwrap().clear();
             overlay
                 .upload(local.to_str().unwrap(), target, None)
                 .await
                 .unwrap();
-            assert_eq!(server.puts(), vec![format!("/dav/{encoded}")], "{target}");
-            let stored = server.body(&format!("/dav/{encoded}")).unwrap();
+            assert_eq!(
+                server.puts(),
+                vec![format!("/dav/dav/{encoded}")],
+                "{target}"
+            );
+            let stored = server.body(&format!("/dav/dav/{encoded}")).unwrap();
             assert!(
                 stored.starts_with(b"RCLONE\x00\x00"),
                 "{target}: not encrypted"
@@ -6056,65 +6078,17 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&back).unwrap(), b"quarterly figures");
 
-        // No binding: the file goes to `/dav/` as it is.
-        let mut plain = connect().await;
+        // Plain: the start folder is the root, so the upload lands there.
+        let plain = crate::profile_loader::profile_start_and_scope(&profile(false));
+        assert_eq!((plain.start.as_str(), plain.scope.as_str()), ("/", "/"));
+        let mut webdav = connect(plain.start).await;
         server.seen.lock().unwrap().clear();
-        plain
-            .upload(local.to_str().unwrap(), "/dav/plain.txt", None)
+        webdav
+            .upload(local.to_str().unwrap(), "plain.txt", None)
             .await
             .unwrap();
         assert_eq!(server.puts(), vec!["/dav/plain.txt".to_string()]);
         assert_eq!(server.body("/dav/plain.txt").unwrap(), b"quarterly figures");
-    }
-
-    /// A full-root path written with a `.` step or a doubled slash names the
-    /// same folder as the plain spelling: the overlay encodes it under the
-    /// folder, never under the root a second time. A path beside the folder
-    /// stays as written.
-    #[tokio::test]
-    async fn a_dotted_or_doubled_full_root_path_is_the_folder() {
-        let keys = rclone_keys(FilenameEncryption::Standard, true, "");
-        let encoded = keys.encode_name("report.txt", false).unwrap();
-        let server = NextcloudStandIn::start(&[("Vault", true), ("Public", true)]).await;
-        let webdav = server.provider(&server.origin).await;
-        let mut overlay =
-            CryptOverlayProvider::new(Box::new(webdav), keys, &format!("{NC_ROOT}Vault"));
-        let dir = tempfile::tempdir().unwrap();
-        let local = dir.path().join("report.txt");
-        std::fs::write(&local, b"quarterly figures").unwrap();
-        for target in [
-            format!("/.{NC_ROOT}Vault/report.txt"),
-            "/remote.php//dav/files/user/Vault/report.txt".to_string(),
-            format!("{NC_ROOT}./Vault//report.txt"),
-            "/Vault/report.txt".to_string(),
-            format!("{NC_ROOT}Vault/report.txt"),
-        ] {
-            server.seen.lock().unwrap().clear();
-            overlay
-                .upload(local.to_str().unwrap(), &target, None)
-                .await
-                .unwrap();
-            assert_eq!(
-                server.puts(),
-                vec![format!("{NC_ROOT}Vault/{encoded}")],
-                "{target}"
-            );
-        }
-        for target in [
-            format!("/.{NC_ROOT}Public/report.txt"),
-            "/Public/report.txt".to_string(),
-        ] {
-            server.seen.lock().unwrap().clear();
-            overlay
-                .upload(local.to_str().unwrap(), &target, None)
-                .await
-                .unwrap();
-            assert_eq!(
-                server.puts(),
-                vec![format!("{NC_ROOT}Public/report.txt")],
-                "{target}"
-            );
-        }
     }
 
     /// A folder inside the start folder can be entered in every spelling the

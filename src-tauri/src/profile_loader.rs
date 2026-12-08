@@ -262,6 +262,47 @@ fn strip_legacy_nextcloud_webdav_root(path: &str, provider_id: &str, username: &
     path.to_string()
 }
 
+/// The path of a server URL (`https://dav.jianguoyun.com/dav` gives
+/// `/dav`), `""` when it has none.
+fn server_url_path(host: &str) -> &str {
+    let host = host.trim();
+    let after_scheme = match host.find("://") {
+        Some(i) if !host[..i].contains(['/', '?', '#']) => &host[i + 3..],
+        _ => host,
+    };
+    let path = after_scheme
+        .find('/')
+        .map_or("", |start| &after_scheme[start..]);
+    path.find(['?', '#']).map_or(path, |end| &path[..end])
+}
+
+/// A Jianguoyun start folder `/dav` under a server URL that already ends in
+/// `/dav`: the old preset carried `/dav/` both as the server path and as the
+/// start folder, so such a profile asks for `/dav/dav/`, a folder the
+/// account does not have (measured live on 2026-12-08: the account root
+/// holds `Cloud/` and the default folder, no `dav/`, and the released CLI
+/// fails to list the start folder of such a profile). It is the root. A
+/// profile with an encrypted folder bound keeps it as written, so it goes on
+/// writing where it wrote before; `/dav/projects`, or `/dav` under a server
+/// URL without that path, is a folder of its own.
+fn is_legacy_jianguoyun_dav(path: &str, provider_id: &str, host: &str, bound: bool) -> bool {
+    !bound
+        && provider_id == "jianguoyun"
+        && path.trim_end_matches('/') == "/dav"
+        && server_url_path(host)
+            .trim_end_matches('/')
+            .ends_with("/dav")
+}
+
+/// Whether a saved profile has an encrypted folder bound (an enabled
+/// `aeroCryptOverlay`, either kind).
+pub fn profile_overlay_bound(profile: &serde_json::Value) -> bool {
+    profile
+        .pointer("/aeroCryptOverlay/enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 /// Where a saved profile opens and where its crypt overlay is bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartAndScope {
@@ -286,16 +327,25 @@ pub struct StartAndScope {
 /// the MCP pool, the AeroCloud root (`profile_root`) and the overlay anchor
 /// (`profile_overlay_scope`). The GUI twin is `startAndScope` in
 /// `src/utils/legacyStartFolder.ts`; both run the case table
-/// `src/shared/start-and-scope-cases.json`. Any other folder is kept as
-/// written: a Jianguoyun `/dav` is a folder of the account, not the server
-/// root, whatever preset saved it.
+/// `src/shared/start-and-scope-cases.json`. A Jianguoyun `/dav` that the
+/// server URL already names is the root too, unless an encrypted folder is
+/// bound (`bound`, [`is_legacy_jianguoyun_dav`]); any other folder is kept as
+/// written. `host` is the profile's server URL.
 pub fn start_and_scope(
     initial_path: &str,
     remote_scope: &str,
     provider_id: &str,
     username: &str,
+    host: &str,
+    bound: bool,
 ) -> StartAndScope {
-    let read = |path: &str| strip_legacy_nextcloud_webdav_root(path, provider_id, username);
+    let read = |path: &str| {
+        if is_legacy_jianguoyun_dav(path, provider_id, host, bound) {
+            "/".to_string()
+        } else {
+            strip_legacy_nextcloud_webdav_root(path, provider_id, username)
+        }
+    };
     let start = read(initial_path);
     let scope = if remote_scope.is_empty() {
         start.clone()
@@ -327,6 +377,8 @@ pub fn profile_start_and_scope(profile: &serde_json::Value) -> StartAndScope {
         &filled(text("/aeroCryptOverlay/remoteScope")),
         text("/providerId"),
         username,
+        text("/host"),
+        profile_overlay_bound(profile),
     )
 }
 
@@ -1119,6 +1171,11 @@ mod tests {
             let user = case["user"].as_str().unwrap();
             let initial = case.get("initialPath").and_then(|v| v.as_str());
             let scope = case.get("remoteScope").and_then(|v| v.as_str());
+            let host = case.get("host").and_then(|v| v.as_str()).unwrap_or("");
+            // A binding that names a folder is enabled, as the profile form
+            // saves it; `bound` binds one with no folder of its own.
+            let bound =
+                scope.is_some() || case.get("bound").and_then(|v| v.as_bool()).unwrap_or(false);
             let expected = StartAndScope {
                 start: case["start"].as_str().unwrap().to_string(),
                 scope: case["scope"].as_str().unwrap().to_string(),
@@ -1127,17 +1184,26 @@ mod tests {
                 let id = id.as_str().unwrap();
                 if case.get("template").is_none() {
                     assert_eq!(
-                        start_and_scope(initial.unwrap_or(""), scope.unwrap_or(""), id, user),
+                        start_and_scope(
+                            initial.unwrap_or(""),
+                            scope.unwrap_or(""),
+                            id,
+                            user,
+                            host,
+                            bound
+                        ),
                         expected,
                         "{name} ({id})"
                     );
                 }
-                let mut profile = json!({ "providerId": id, "username": user });
+                let mut profile = json!({ "providerId": id, "username": user, "host": host });
                 if let Some(initial) = initial {
                     profile["initialPath"] = json!(initial);
                 }
                 if let Some(scope) = scope {
                     profile["aeroCryptOverlay"] = json!({ "enabled": true, "remoteScope": scope });
+                } else if bound {
+                    profile["aeroCryptOverlay"] = json!({ "enabled": true });
                 }
                 assert_eq!(
                     profile_start_and_scope(&profile),

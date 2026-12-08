@@ -755,9 +755,15 @@ pub(crate) fn profile_root(profile: &serde_json::Value) -> Result<String, String
     // never opened.
     let folder = filled_starting_folder(profile)?;
     let text = |key: &str| profile.get(key).and_then(|v| v.as_str()).unwrap_or("");
-    let start =
-        crate::profile_loader::start_and_scope(&folder, "", text("providerId"), text("username"))
-            .start;
+    let start = crate::profile_loader::start_and_scope(
+        &folder,
+        "",
+        text("providerId"),
+        text("username"),
+        text("host"),
+        crate::profile_loader::profile_overlay_bound(profile),
+    )
+    .start;
     Ok(placed_root(&start, profile))
 }
 

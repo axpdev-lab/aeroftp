@@ -29,6 +29,36 @@ const isLegacyNextcloudRoot = (
     return !!user.trim() && path.replace(/\/+$/, '') === `/remote.php/dav/files/${user}`;
 };
 
+/** The path of a server URL (`https://dav.jianguoyun.com/dav` gives `/dav`), '' when it has none. */
+const serverUrlPath = (host: string | null | undefined): string => {
+    const raw = (host || '').trim();
+    const scheme = raw.indexOf('://');
+    const afterScheme = scheme !== -1 && !/[/?#]/.test(raw.slice(0, scheme)) ? raw.slice(scheme + 3) : raw;
+    const start = afterScheme.indexOf('/');
+    const path = start === -1 ? '' : afterScheme.slice(start);
+    const end = path.search(/[?#]/);
+    return end === -1 ? path : path.slice(0, end);
+};
+
+/**
+ * A Jianguoyun start folder `/dav` under a server URL that already ends in
+ * `/dav`: the old preset carried `/dav/` both as the server path and as the
+ * start folder, so such a profile asks for `/dav/dav/`, a folder the account
+ * does not have. It is the root. A profile with an encrypted folder bound
+ * keeps it as written, so it goes on writing where it wrote before;
+ * `/dav/projects`, or `/dav` under a server URL without that path, is a folder
+ * of its own. Mirrors `is_legacy_jianguoyun_dav` in profile_loader.rs.
+ */
+const isLegacyJianguoyunDav = (
+    path: string,
+    providerId: string | null | undefined,
+    host: string | null | undefined,
+    bound: boolean,
+): boolean => !bound
+    && providerId === 'jianguoyun'
+    && path.replace(/\/+$/, '') === '/dav'
+    && serverUrlPath(host).replace(/\/+$/, '').endsWith('/dav');
+
 /** Where a saved profile opens and where its crypt overlay is bound. */
 export interface StartAndScope {
     /**
@@ -53,19 +83,24 @@ export interface StartAndScope {
  *
  * Mirrors `start_and_scope` in `src-tauri/src/profile_loader.rs`, which the
  * CLI, MCP and AeroCloud use; both run `src/shared/start-and-scope-cases.json`.
- * Any other folder is kept as written: a Jianguoyun `/dav` is a folder of the
- * account, not the server root.
+ * A Jianguoyun `/dav` that the server URL already names is the root too,
+ * unless an encrypted folder is bound (`bound`, isLegacyJianguoyunDav); any
+ * other folder is kept as written. `host` is the profile's server URL.
  */
 export const startAndScope = (
     initialPath: string | null | undefined,
     remoteScope: string | null | undefined,
     providerId: string | null | undefined,
     username: string | null | undefined,
+    host: string | null | undefined,
+    bound: boolean,
 ): StartAndScope => {
-    const startIsRoot = !!initialPath && isLegacyNextcloudRoot(initialPath, providerId, username);
+    const isRoot = (path: string) => isLegacyNextcloudRoot(path, providerId, username)
+        || isLegacyJianguoyunDav(path, providerId, host, bound);
+    const startIsRoot = !!initialPath && isRoot(initialPath);
     const start = startIsRoot ? null : initialPath ?? null;
     const scope = remoteScope
-        ? (isLegacyNextcloudRoot(remoteScope, providerId, username) ? '/' : remoteScope)
+        ? (isRoot(remoteScope) ? '/' : remoteScope)
         : (startIsRoot ? '/' : initialPath || '');
     return { start, scope };
 };
@@ -76,7 +111,7 @@ export const startAndScope = (
  * name as stored (left as written when the name cannot fill it).
  */
 export const profileStartAndScope = (
-    profile: Pick<ServerProfile, 'aeroCryptOverlay' | 'initialPath' | 'username' | 'providerId'>,
+    profile: Pick<ServerProfile, 'aeroCryptOverlay' | 'initialPath' | 'username' | 'providerId'> & Partial<Pick<ServerProfile, 'host'>>,
 ): StartAndScope => {
     // As `resolveUsernameTemplate` fills it (imported from there, this
     // module would import cryptScope.ts, which imports this one).
@@ -86,6 +121,8 @@ export const profileStartAndScope = (
         filled(profile.aeroCryptOverlay?.remoteScope),
         profile.providerId,
         profile.username,
+        profile.host,
+        !!profile.aeroCryptOverlay?.enabled,
     );
 };
 
@@ -97,4 +134,6 @@ export const profileScanRoot = (
     resolvedInitialPath: string,
     providerId: string | null | undefined,
     username: string | null | undefined,
-): string => startAndScope(resolvedInitialPath, null, providerId, username).start || '/';
+    host: string | null | undefined,
+    bound: boolean,
+): string => startAndScope(resolvedInitialPath, null, providerId, username, host, bound).start || '/';

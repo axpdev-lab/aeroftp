@@ -12,6 +12,8 @@ type Case = {
     user: string;
     initialPath?: string;
     remoteScope?: string;
+    host?: string;
+    bound?: boolean;
     template?: boolean;
     start: string;
     scope: string;
@@ -19,13 +21,17 @@ type Case = {
 };
 
 const profileOf = (c: Case, providerId: string): ServerProfile => ({
-    id: 'p', name: 'p', host: 'https://cloud.example.test', port: 443, protocol: 'webdav',
+    id: 'p', name: 'p', host: c.host ?? '', port: 443, protocol: 'webdav',
     providerId, username: c.user,
     ...(c.initialPath !== undefined ? { initialPath: c.initialPath } : {}),
     ...(c.remoteScope !== undefined
         ? { aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: c.remoteScope } }
-        : {}),
+        : c.bound ? { aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt' } } : {}),
 } as ServerProfile);
+
+// A binding that names a folder is enabled, as the profile form saves it;
+// `bound` binds one with no folder of its own.
+const boundOf = (c: Case): boolean => c.remoteScope !== undefined || !!c.bound;
 
 describe('startAndScope (src/shared/start-and-scope-cases.json, run by the Rust twin too)', () => {
     const table = cases.cases as Case[];
@@ -37,7 +43,7 @@ describe('startAndScope (src/shared/start-and-scope-cases.json, run by the Rust 
             for (const id of c.providerIds) {
                 const label = `${c.case} (${id})`;
                 const results = [profileStartAndScope(profileOf(c, id))];
-                if (!c.template) results.push(startAndScope(c.initialPath, c.remoteScope, id, c.user));
+                if (!c.template) results.push(startAndScope(c.initialPath, c.remoteScope, id, c.user, c.host ?? '', boundOf(c)));
                 for (const r of results) {
                     // A legacy root comes back as null so the WebDAV
                     // auto-detect drives; an unset start as it came.
@@ -69,14 +75,22 @@ describe('startAndScope (src/shared/start-and-scope-cases.json, run by the Rust 
 
 describe('profileScanRoot', () => {
     it('scans the root when the start folder is a legacy Nextcloud root, not the legacy path again', () => {
-        expect(profileScanRoot('/remote.php/dav/files/alice/', 'murena', 'alice')).toBe('/');
+        expect(profileScanRoot('/remote.php/dav/files/alice/', 'murena', 'alice', 'https://murena.io', false)).toBe('/');
+    });
+
+    it('scans the root of an old-preset Jianguoyun profile, the folder it now opens', () => {
+        expect(profileScanRoot('/dav/', 'jianguoyun', 'a@b.c', 'https://dav.jianguoyun.com/dav', false)).toBe('/');
+        expect(profileScanRoot('/dav', 'jianguoyun', 'a@b.c', 'https://dav.jianguoyun.com/dav/', false)).toBe('/');
     });
 
     it('scans the start folder the connection opens otherwise', () => {
-        expect(profileScanRoot('/remote.php/dav/files/alice/Docs/', 'murena', 'alice'))
+        expect(profileScanRoot('/remote.php/dav/files/alice/Docs/', 'murena', 'alice', 'https://murena.io', false))
             .toBe('/remote.php/dav/files/alice/Docs/');
-        expect(profileScanRoot('/dav/', 'jianguoyun', 'a@b.c')).toBe('/dav/');
-        expect(profileScanRoot('', 'murena', 'alice')).toBe('/');
+        // Bound, the old-preset folder is kept, and so is the scan.
+        expect(profileScanRoot('/dav/', 'jianguoyun', 'a@b.c', 'https://dav.jianguoyun.com/dav', true)).toBe('/dav/');
+        // Under a server URL without /dav, /dav is a folder of its own.
+        expect(profileScanRoot('/dav/', 'jianguoyun', 'a@b.c', 'https://dav.jianguoyun.com', false)).toBe('/dav/');
+        expect(profileScanRoot('', 'murena', 'alice', 'https://murena.io', false)).toBe('/');
     });
 });
 
@@ -87,18 +101,20 @@ describe('the GUI connects', () => {
     // written put a hosted Nextcloud root in one spelling and the overlay
     // folder in another.
     const CONNECTS = [
-        { template: 'qcTemplateResolved', input: 'providerStartFolder', start: 'resolvedRemoteDir', params: 'effectiveParams' },
-        { template: 'templateResolved', input: 'savedProviderStartFolder', start: 'resolvedSavedInitialPath', params: 'normalizedParams' },
+        { template: 'qcTemplateResolved', input: 'providerStartFolder', start: 'resolvedRemoteDir', params: 'effectiveParams', bound: 'qcBound' },
+        { template: 'templateResolved', input: 'savedProviderStartFolder', start: 'resolvedSavedInitialPath', params: 'normalizedParams', bound: 'savedBound' },
     ];
 
-    it.each(CONNECTS)('reads the start folder through startAndScope ($start)', ({ template, input, start, params }) => {
+    it.each(CONNECTS)('reads the start folder through startAndScope ($start)', ({ template, input, start, params, bound }) => {
         const at = appSource.indexOf(`const ${template} = ${input};`);
         expect(at, template).toBeGreaterThan(0);
         const call = appSource.indexOf('buildProviderParams(', at);
         const block = appSource.slice(at, call + 120);
         expect(block).toMatch(new RegExp(
-            `const ${start} = startAndScope\\(\\s*${template},\\s*null,\\s*${params}\\.providerId,\\s*${params}\\.username,\\s*\\)\\.start;`,
+            `const ${start} = startAndScope\\(\\s*${template},\\s*null,\\s*${params}\\.providerId,\\s*${params}\\.username,\\s*${params}\\.server,\\s*${bound},\\s*\\)\\.start;`,
         ));
+        // The binding is read from the saved profile behind the connect.
+        expect(block).toMatch(new RegExp(`const ${bound} = await .*savedOverlayBound\\(${params}\\.savedServerId\\)`));
         expect(block).toContain(`buildProviderParams(${params}, ${start}`);
     });
 

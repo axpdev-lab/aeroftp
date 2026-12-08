@@ -99,8 +99,10 @@ pub fn normalize_host(raw: &str) -> String {
     }
     // The authority ends at the path, the query or the fragment; none of
     // them names the server, and a query can carry a credential that a
-    // dedup key printed by the logs must never hold.
-    if let Some(end) = s.find(['/', '?', '#']) {
+    // dedup key printed by the logs must never hold. A backslash ends it
+    // too, as it does for the URL the connection opens
+    // (`https://a.example\@b.example/` reaches `a.example`).
+    if let Some(end) = s.find(['/', '\\', '?', '#']) {
         s.truncate(end);
     }
     // URL userinfo (`user:pass@host`) is never part of the server identity
@@ -364,6 +366,26 @@ const LEGACY_HOSTED_NEXTCLOUD_IDS: &[(&str, &str)] = &[
     ("felicloud-webdav", "felicloud"),
 ];
 
+/// The host (without its port) and the effective port of a WebDAV profile.
+/// An embedded `:port` in the host and the port field name the same
+/// endpoint: the embedded one is effective, and it is kept out of the host so
+/// both spellings key alike. No port at all is the scheme's default.
+fn effective_webdav_endpoint(profile: &ProfileView<'_>) -> (String, u64) {
+    let normalized = normalize_host(profile.host);
+    let (host, embedded_port) = match normalized.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+            (h.to_string(), p.parse::<u64>().ok())
+        }
+        _ => (normalized, None),
+    };
+    let port = embedded_port.unwrap_or(if profile.port == 0 {
+        default_webdav_port(profile.host)
+    } else {
+        profile.port
+    });
+    (host, port)
+}
+
 pub fn dedup_key(profile: &ProfileView<'_>) -> String {
     // A stored alias (`fastly-object-storage`) keys like its preset, or one
     // account would count twice, once per spelling.
@@ -438,27 +460,28 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
         }
         if is_user_hosted_webdav_preset(profile.provider_id) {
             let pid = profile.provider_id.unwrap_or(proto);
-            // An embedded `:port` in the host and the port field name the
-            // same endpoint: take the embedded one as effective and keep it
-            // out of the host portion so both spellings key alike.
-            let normalized = normalize_host(profile.host);
-            let (host, embedded_port) = match normalized.rsplit_once(':') {
-                Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-                    (h.to_string(), p.parse::<u64>().ok())
-                }
-                _ => (normalized, None),
-            };
-            let port = embedded_port.unwrap_or(if profile.port == 0 {
-                default_webdav_port(profile.host)
-            } else {
-                profile.port
-            });
+            let (host, port) = effective_webdav_endpoint(profile);
             let port_part = if port == 443 {
                 String::new()
             } else {
                 format!(":{port}")
             };
             return format!("webdav:{}:{}{}:{}", pid, host, port_part, user_or_id());
+        }
+        // A hosted Nextcloud preset is keyed by its account, not by its
+        // host. A port other than the default names another endpoint, so it
+        // stays in the key: `:443`, the port field alone and no port at all
+        // are one drive, another port is another.
+        if let Some(pid) = profile
+            .provider_id
+            .filter(|id| crate::bridge_shared::is_hosted_nextcloud_preset(id))
+        {
+            let (_, port) = effective_webdav_endpoint(profile);
+            return if port == 443 {
+                format!("webdav:{}:{}", pid, user_or_id())
+            } else {
+                format!("webdav:{}:{}:{}", pid, port, user_or_id())
+            };
         }
         if is_webdav_preset(profile.provider_id) {
             let pid = profile.provider_id.unwrap_or(proto);
@@ -1757,6 +1780,33 @@ mod tests {
     /// (`src/shared/hosted-nextcloud-dedup-cases.json`): a hosted Nextcloud
     /// account keys once whatever URL, port or query the profile wrote, and a
     /// self-hosted one keeps its host and effective port.
+    /// The host a key names is the host the connection reaches: for each of
+    /// these spellings `normalize_host` gives the host a URL parser (the `url`
+    /// crate, which the HTTP client uses) reads, `www.` and the port aside.
+    #[test]
+    fn the_key_host_is_the_host_the_connection_reaches() {
+        for raw in [
+            "https://murena.io/?next=a@b.example",
+            "https://evil.example\\@murena.io/",
+            "https://evil.example\\@murena.io",
+            "https://murena.io@evil.example/",
+            "https://user:pw@murena.io/",
+            "https://evil.example#@murena.io",
+            "https://evil.example?@murena.io",
+            "https://evil.example;@murena.io/",
+            "https://murena.io.evil.example/",
+            "https://evil.example/@murena.io",
+            "https://murena.io\\remote.php\\dav",
+            "https://Cloud.Example.com:8443/remote.php/dav/files/alice/",
+        ] {
+            let parsed = url::Url::parse(raw).unwrap();
+            let expected = parsed.host_str().unwrap();
+            let key_host = normalize_host(raw);
+            let key_host = key_host.split(':').next().unwrap();
+            assert_eq!(key_host, expected.trim_start_matches("www."), "{raw}");
+        }
+    }
+
     #[test]
     fn hosted_nextcloud_profiles_key_as_the_shared_table_says() {
         let table: serde_json::Value = serde_json::from_str(include_str!(

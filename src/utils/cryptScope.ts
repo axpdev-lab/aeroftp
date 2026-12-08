@@ -157,7 +157,7 @@ export const resolveBoundCryptScope = (
  * folder the session never opened.
  */
 export const profileOverlayScope = (
-  profile: Pick<ServerProfile, 'aeroCryptOverlay' | 'initialPath' | 'username' | 'protocol' | 'providerId'>,
+  profile: Pick<ServerProfile, 'aeroCryptOverlay' | 'initialPath' | 'username' | 'protocol' | 'providerId'> & Partial<Pick<ServerProfile, 'host'>>,
 ): string => loginRelativeForm(profileStartAndScope(profile).scope, profile.protocol);
 
 /** A restored path outside the encrypted island is ordinary plaintext. Unknown

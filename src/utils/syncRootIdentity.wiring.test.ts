@@ -70,6 +70,8 @@ function openAeroSync(roots: { local: string; right: string; localLocal: boolean
         connectionAtAction: () => null,
         // The start folder the CLI opens, offered to the Plan's CLI command.
         profileStartAndScope, liveConnectionParams: { username: 'u' },
+        // The saved profiles, for the server URL and the binding the CLI reads.
+        endpointSelectorProfiles: [],
     };
     const open = new Function(...Object.keys(context), `${openCode}; return openAeroSync;`)(...Object.values(context));
     open('compare', [], '.versions', true);

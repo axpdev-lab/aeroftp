@@ -1,19 +1,23 @@
 {
   "_doc": [
     "One table for the storage summary key of a WebDAV profile on a hosted Nextcloud preset's domain (murena.io, felicloud.com, tab.digital), or saved under an older id of such a preset (tabdigital-webdav, felicloud-webdav), run by the Rust tests (src-tauri/src/storage_dedup.rs: dedup_key) and the TS tests (src/utils/storageDedup.test.ts: getStorageDedupKey), so the GUI and the CLI count one account once.",
-    "A generic Nextcloud profile on such a domain keys like the preset; the host is read as the key reads every host (scheme, userinfo, path, query and fragment dropped), and the port of a hosted preset is not part of its key. A self-hosted Nextcloud keeps its host and its effective port."
+    "A generic Nextcloud profile on such a domain keys like the preset; the host is read as the key reads every host (scheme, userinfo, path, query and fragment dropped), and a hosted preset is keyed by its account: its default port, written or not, is not part of the key, another port is. A backslash ends the host, as it does for the URL the connection opens. A self-hosted Nextcloud keeps its host and its effective port."
   ],
   "cases": [
     { "case": "the Murena preset", "providerId": "murena", "host": "https://murena.io", "port": 443, "username": "alice", "key": "webdav:murena:alice" },
     { "case": "a generic Nextcloud profile on murena.io", "providerId": "nextcloud", "host": "https://murena.io", "port": 443, "username": "alice", "key": "webdav:murena:alice" },
     { "case": "a query with an at sign is not the host", "providerId": "nextcloud", "host": "https://murena.io/?next=a@b.example", "port": 443, "username": "alice", "key": "webdav:murena:alice" },
+    { "case": "a backslash ends the host, as it does for the connection", "providerId": "nextcloud", "host": "https://evil.example\\@murena.io/", "port": 443, "username": "alice", "key": "webdav:nextcloud:evil.example:alice" },
+    { "case": "a backslash path after the host keeps the host", "providerId": "nextcloud", "host": "https://murena.io\\remote.php\\dav", "port": 443, "username": "alice", "key": "webdav:murena:alice" },
     { "case": "the files root in the URL is not the host", "providerId": "nextcloud", "host": "https://murena.io/remote.php/dav/files/alice/", "port": 0, "username": "alice", "key": "webdav:murena:alice" },
     { "case": "the Felicloud preset", "providerId": "felicloud", "host": "https://cloud.felicloud.com", "port": 443, "username": "alice", "key": "webdav:felicloud:alice" },
     { "case": "a generic Nextcloud profile on Felicloud", "providerId": "nextcloud", "host": "https://cloud.felicloud.com", "port": 443, "username": "alice", "key": "webdav:felicloud:alice" },
     { "case": "the same Felicloud account with the default port written", "providerId": "nextcloud", "host": "https://cloud.felicloud.com:443", "port": 443, "username": "alice", "key": "webdav:felicloud:alice" },
     { "case": "the same Felicloud account with no port field", "providerId": "nextcloud", "host": "cloud.felicloud.com", "port": 0, "username": "alice", "key": "webdav:felicloud:alice" },
-    { "case": "the Felicloud preset on another port is the same account: a hosted preset is keyed by account, never by port", "providerId": "felicloud", "host": "https://cloud.felicloud.com:8443", "port": 8443, "username": "alice", "key": "webdav:felicloud:alice" },
-    { "case": "a generic Nextcloud profile on Felicloud on another port keys like the preset", "providerId": "nextcloud", "host": "https://cloud.felicloud.com:8443", "port": 8443, "username": "alice", "key": "webdav:felicloud:alice" },
+    { "case": "the Felicloud preset on another port is another endpoint", "providerId": "felicloud", "host": "https://cloud.felicloud.com:8443", "port": 8443, "username": "alice", "key": "webdav:felicloud:8443:alice" },
+    { "case": "a generic Nextcloud profile on Felicloud on another port keys like the preset on that port", "providerId": "nextcloud", "host": "https://cloud.felicloud.com:8443", "port": 8443, "username": "alice", "key": "webdav:felicloud:8443:alice" },
+    { "case": "the port field alone names that other port", "providerId": "nextcloud", "host": "https://cloud.felicloud.com", "port": 8443, "username": "alice", "key": "webdav:felicloud:8443:alice" },
+    { "case": "a Murena profile on another port is another endpoint", "providerId": "nextcloud", "host": "https://murena.io:8443/remote.php/dav/files/alice/", "port": 0, "username": "alice", "key": "webdav:murena:8443:alice" },
     { "case": "the tab.digital preset", "providerId": "tabdigital", "host": "https://tab.digital", "port": 443, "username": "alice", "key": "webdav:tabdigital:alice" },
     { "case": "a generic Nextcloud profile on tab.digital", "providerId": "nextcloud", "host": "https://tab.digital:443/", "port": 443, "username": "alice", "key": "webdav:tabdigital:alice" },
     { "case": "an older tab.digital profile (tabdigital-webdav) is the same account", "providerId": "tabdigital-webdav", "host": "https://fie.nl.tab.digital/remote.php/dav/files/alice/", "port": 443, "username": "alice", "key": "webdav:tabdigital:alice" },

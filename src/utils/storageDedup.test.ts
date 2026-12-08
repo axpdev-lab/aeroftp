@@ -801,12 +801,37 @@ describe('a generic Nextcloud profile on a hosted preset domain', () => {
             .toMatch(/^webdav:nextcloud:/);
     });
 
+    // The host a key names is the host the connection reaches: for each of
+    // these spellings normalizeHost gives the host the URL parser reads (as
+    // the Rust twin the_key_host_is_the_host_the_connection_reaches does with
+    // the url crate), `www.` and the port aside.
+    it('reads the host the connection reaches', () => {
+        for (const raw of [
+            'https://murena.io/?next=a@b.example',
+            'https://evil.example\\@murena.io/',
+            'https://evil.example\\@murena.io',
+            'https://murena.io@evil.example/',
+            'https://user:pw@murena.io/',
+            'https://evil.example#@murena.io',
+            'https://evil.example?@murena.io',
+            'https://evil.example;@murena.io/',
+            'https://murena.io.evil.example/',
+            'https://evil.example/@murena.io',
+            'https://murena.io\\remote.php\\dav',
+            'https://Cloud.Example.com:8443/remote.php/dav/files/alice/',
+        ]) {
+            const expected = new URL(raw).hostname.replace(/^www\./, '');
+            expect(normalizeHost(raw).split(':')[0], raw).toBe(expected);
+        }
+        expect(hostedNextcloudPresetForHost('https://evil.example\\@murena.io/')).toBeUndefined();
+    });
+
     // The rclone import names a remote after its host with this table; the
     // dedup must read the same one, or a re-import counts as a second drive.
-    it('uses the domain table of nextcloud_preset_for_host', () => {
+    it('uses the domain table of nextcloud_preset_for_host (HOSTED_NEXTCLOUD_DOMAINS)', () => {
         const rust = readFileSync(new URL('../../src-tauri/src/bridge_shared.rs', import.meta.url), 'utf8');
-        const start = rust.indexOf('pub(crate) fn nextcloud_preset_for_host');
-        const body = rust.slice(start, rust.indexOf('\n}\n', start));
+        const start = rust.indexOf('pub(crate) const HOSTED_NEXTCLOUD_DOMAINS');
+        const body = rust.slice(start, rust.indexOf('];', start));
         const rustTable = [...body.matchAll(/\("([^"]+)", "([^"]+)"\)/g)].map(m => [m[1], m[2]]);
         expect(rustTable.length).toBeGreaterThan(0);
         for (const [domain, preset] of rustTable) {

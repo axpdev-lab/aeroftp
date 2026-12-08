@@ -208,14 +208,25 @@ pub(crate) fn nextcloud_preset_for_host(host: &str) -> Option<&'static str> {
         .unwrap_or("")
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    [
-        ("murena.io", "murena"),
-        ("felicloud.com", "felicloud"),
-        ("tab.digital", "tabdigital"),
-    ]
-    .into_iter()
-    .find(|(domain, _)| host == *domain || host.ends_with(&format!(".{domain}")))
-    .map(|(_, id)| id)
+    HOSTED_NEXTCLOUD_DOMAINS
+        .iter()
+        .find(|(domain, _)| host == *domain || host.ends_with(&format!(".{domain}")))
+        .map(|(_, id)| *id)
+}
+
+/// Hosted Nextcloud presets by the domain they live on. Held equal to
+/// `HOSTED_NEXTCLOUD_PRESET_DOMAINS` in `src/utils/storageDedup.ts`.
+pub(crate) const HOSTED_NEXTCLOUD_DOMAINS: &[(&str, &str)] = &[
+    ("murena.io", "murena"),
+    ("felicloud.com", "felicloud"),
+    ("tab.digital", "tabdigital"),
+];
+
+/// A hosted Nextcloud preset id (`murena`, `felicloud`, `tabdigital`).
+pub(crate) fn is_hosted_nextcloud_preset(provider_id: &str) -> bool {
+    HOSTED_NEXTCLOUD_DOMAINS
+        .iter()
+        .any(|(_, id)| *id == provider_id)
 }
 
 // ============ URL / host helpers ============
@@ -358,6 +369,9 @@ pub(crate) fn split_endpoint(endpoint: &str) -> Option<EndpointParts<'_>> {
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let (authority, rest) = after_scheme.split_at(authority_end);
+    if authority_has_backslash(authority) {
+        return None;
+    }
     let (path, tail) = match rest.find(['?', '#']) {
         Some(idx) => rest.split_at(idx),
         None => (rest, ""),
@@ -383,6 +397,22 @@ pub(crate) fn split_endpoint(endpoint: &str) -> Option<EndpointParts<'_>> {
         host_port,
         path,
     })
+}
+
+/// The authority of `endpoint` (after an optional `scheme://`, up to the
+/// path, query or fragment) holds a backslash. A URL parser ends the
+/// authority there (`https://a.example\@b.example/` reaches `a.example`),
+/// while a split at `/` reads `b.example`, so such an endpoint is refused
+/// rather than read as a server it does not name.
+pub(crate) fn authority_has_backslash(endpoint: &str) -> bool {
+    let after_scheme = match endpoint.find("://") {
+        Some(i) if !endpoint[..i].contains(['/', '?', '#']) => &endpoint[i + 3..],
+        _ => endpoint,
+    };
+    let end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    after_scheme[..end].contains('\\')
 }
 
 /// Safe display label derived from a host/URL field when a profile or bookmark
@@ -2587,6 +2617,37 @@ mod tests {
         let mut names = ExportEntryNames::exact(Vec::<String>::new());
         assert_eq!(names.claim("x"), "x");
         assert_eq!(names.claim("x"), "x-2");
+    }
+
+    /// A backslash in the authority ends it for a URL parser, so
+    /// `https://a.example\\@b.example/` reaches `a.example`; read at `/` it
+    /// would name `b.example`. Such an endpoint is refused, and it never
+    /// names a hosted Nextcloud preset. A backslash after the authority, or
+    /// in a query, is not part of it.
+    #[test]
+    fn a_backslash_in_the_authority_is_refused() {
+        for endpoint in [
+            "https://evil.example\\@murena.io/",
+            "https://evil.example\\@murena.io",
+            "evil.example\\@murena.io",
+            "https://murena.io\\remote.php\\dav",
+        ] {
+            assert!(authority_has_backslash(endpoint), "{endpoint}");
+            assert_eq!(try_endpoint_host(endpoint), None, "{endpoint}");
+            assert_eq!(nextcloud_preset_for_host(endpoint), None, "{endpoint}");
+        }
+        for endpoint in [
+            "https://murena.io/a\\b",
+            "https://murena.io/?next=a\\b",
+            "murena.io/x?u=http://a\\b",
+        ] {
+            assert!(!authority_has_backslash(endpoint), "{endpoint}");
+            assert_eq!(
+                try_endpoint_host(endpoint).as_deref(),
+                Some("murena.io"),
+                "{endpoint}"
+            );
+        }
     }
 
     #[test]

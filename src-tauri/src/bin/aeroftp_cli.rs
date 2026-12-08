@@ -19300,28 +19300,59 @@ mod pwd_root_tests {
         }
     }
 
-    /// A Jianguoyun `/dav` start folder is the account's own `dav` folder,
-    /// under any server URL: `pwd` reports it as saved.
+    /// A Jianguoyun `/dav` start folder under a server URL that already ends
+    /// in `/dav` (the old preset) asks for `/dav/dav/`, a folder the account
+    /// does not have: `pwd`, the connect and the agent connect open the root.
+    /// With an encrypted folder bound it is kept, so the profile goes on
+    /// writing where it wrote; a subfolder, or `/dav` under a server URL
+    /// without that path, is a folder of its own.
     #[test]
-    fn a_jianguoyun_dav_start_folder_is_kept() {
-        let profile = |initial: &str, host: &str| {
-            json!({
+    fn an_old_preset_jianguoyun_dav_start_folder_opens_the_root_unless_bound() {
+        let profile = |initial: &str, host: &str, bound: bool| {
+            let mut profile = json!({
                 "protocol": "webdav",
                 "providerId": "jianguoyun",
                 "username": "a@b.c",
                 "host": host,
                 "initialPath": initial,
-            })
+            });
+            if bound {
+                profile["aeroCryptOverlay"] = json!({ "enabled": true, "kind": "rclone-crypt" });
+            }
+            profile
         };
-        for host in [
-            "https://dav.jianguoyun.com/dav",
-            "https://dav.jianguoyun.com",
+        for (initial, host, bound, opens) in [
+            ("/dav/", "https://dav.jianguoyun.com/dav", false, "/"),
+            ("/dav", "https://dav.jianguoyun.com/dav/", false, "/"),
+            ("/dav/", "https://dav.jianguoyun.com/dav", true, "/dav/"),
+            ("/dav", "https://dav.jianguoyun.com/dav/", true, "/dav"),
+            (
+                "/dav/projects",
+                "https://dav.jianguoyun.com/dav",
+                false,
+                "/dav/projects",
+            ),
+            ("/dav/", "https://dav.jianguoyun.com", false, "/dav/"),
+            ("/dav", "https://dav.jianguoyun.com", true, "/dav"),
         ] {
-            for initial in ["/dav", "/dav/", "/dav/projects"] {
+            let profile = profile(initial, host, bound);
+            let case = format!("{initial} on {host} bound={bound}");
+            assert_eq!(pwd_root(&profile).0, opens, "{case}: pwd");
+            assert_eq!(
+                super::profile_connect_start(&profile).unwrap(),
+                opens,
+                "{case}: connect"
+            );
+            assert_eq!(
+                super::profile_start_folder(&profile),
+                opens,
+                "{case}: agent"
+            );
+            if bound {
                 assert_eq!(
-                    pwd_root(&profile(initial, host)).0,
-                    initial,
-                    "{initial} on {host}"
+                    ftp_client_gui_lib::crypt_overlay_provider::profile_overlay_scope(&profile),
+                    opens,
+                    "{case}: anchor"
                 );
             }
         }
@@ -32248,6 +32279,8 @@ fn profile_connect_start(profile: &serde_json::Value) -> Result<String, (i32, St
         "",
         text("providerId").unwrap_or(""),
         username,
+        text("host").unwrap_or(""),
+        ftp_client_gui_lib::profile_loader::profile_overlay_bound(profile),
     )
     .start)
 }

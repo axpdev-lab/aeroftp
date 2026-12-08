@@ -1436,6 +1436,11 @@ fn map_remote(
             if url.is_empty() {
                 return Err("webdav remote has no url".to_string());
             }
+            // rclone refuses such a URL, and the split below would read the
+            // server after the backslash instead of the one before it.
+            if crate::bridge_shared::authority_has_backslash(url.trim()) {
+                return Err("webdav remote url has a backslash in its host".to_string());
+            }
             let vendor = get_str("vendor").unwrap_or("other");
             let provider_id = crate::bridge_shared::map_webdav_vendor(vendor);
 
@@ -13821,6 +13826,40 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
                 );
             }
         }
+    }
+
+    /// A WebDAV remote whose URL has a backslash in its host is refused:
+    /// rclone refuses it too, and reading it at `/` would name the server
+    /// after the backslash (`murena.io`) instead of the one a URL parser
+    /// reaches (`evil.example`). A backslash in the path is kept.
+    #[test]
+    fn a_webdav_url_with_a_backslash_in_its_host_is_refused() {
+        let remote = |url: &str| {
+            RcloneRemote::from([
+                ("type".to_string(), "webdav".to_string()),
+                ("url".to_string(), url.to_string()),
+                ("vendor".to_string(), "nextcloud".to_string()),
+                ("user".to_string(), "alice".to_string()),
+            ])
+        };
+        for url in [
+            "https://evil.example\\@murena.io/remote.php/dav/files/alice/",
+            "https://murena.io\\remote.php\\dav",
+        ] {
+            assert!(
+                map_remote("r", &remote(url), None, ImportSourceKind::Template).is_err(),
+                "{url}"
+            );
+        }
+        let kept = map_remote(
+            "r",
+            &remote("https://murena.io/remote.php/dav/files/alice/a\\b/"),
+            None,
+            ImportSourceKind::Template,
+        )
+        .unwrap();
+        assert_eq!(kept.provider_id.as_deref(), Some("murena"));
+        assert_eq!(kept.host, "murena.io");
     }
 
     /// A generic Nextcloud profile saved on murena.io before the Murena

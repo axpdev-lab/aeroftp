@@ -114,8 +114,10 @@ export const normalizeHost = (raw: string | undefined): string => {
     }
     // The authority ends at the path, the query or the fragment; none of
     // them names the server, and a query can carry a credential that a
-    // dedup key printed by the logs must never hold.
-    const authorityEnd = s.search(/[/?#]/);
+    // dedup key printed by the logs must never hold. A backslash ends it
+    // too, as it does for the URL the connection opens
+    // (`https://a.example\@b.example/` reaches `a.example`).
+    const authorityEnd = s.search(/[/\\?#]/);
     if (authorityEnd !== -1) {
         s = s.slice(0, authorityEnd);
     }
@@ -316,6 +318,20 @@ export const hostedNextcloudPresetForHost = (host: string | undefined): string |
 };
 
 /**
+ * The host (without its port) and the effective port of a WebDAV profile. An
+ * embedded `:port` in the host and the port field name the same endpoint: the
+ * embedded one is effective, and it is kept out of the host so both spellings
+ * key alike. No port at all is the scheme's default.
+ */
+const effectiveWebDavEndpoint = (server: ServerProfile): { host: string; port: number } => {
+    const normalized = normalizeHost(server.host);
+    const embedded = /:(\d+)$/.exec(normalized);
+    const host = embedded ? normalized.slice(0, embedded.index) : normalized;
+    const port = embedded ? Number(embedded[1]) : server.port || defaultWebDavPort(server.host);
+    return { host, port };
+};
+
+/**
  * Compute the canonical dedup key for `server`. See the Phase 4 handoff for
  * the per-category formula. The fallback is `id:<profileId>` so distinct
  * profiles never collapse by mistake.
@@ -363,17 +379,17 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
             return `webdav:puter-webdav:${userOrId}`;
         }
         if (isUserHostedWebDavPreset(providerId)) {
-            // An embedded `:port` in the host and the port field name the
-            // same endpoint: take the embedded one as effective and keep it
-            // out of the host portion so both spellings key alike.
-            const normalized = normalizeHost(server.host);
-            const embedded = /:(\d+)$/.exec(normalized);
-            const host = embedded ? normalized.slice(0, embedded.index) : normalized;
-            const port = embedded
-                ? Number(embedded[1])
-                : server.port || defaultWebDavPort(server.host);
+            const { host, port } = effectiveWebDavEndpoint(server);
             const portPart = port === 443 ? '' : `:${port}`;
             return `webdav:${providerId}:${host}${portPart}:${userOrId}`;
+        }
+        // A hosted Nextcloud preset is keyed by its account, not by its host.
+        // A port other than the default names another endpoint, so it stays in
+        // the key: `:443`, the port field alone and no port at all are one
+        // drive, another port is another. Mirrors the Rust `dedup_key`.
+        if (providerId && HOSTED_NEXTCLOUD_PRESET_DOMAINS.some(([, id]) => id === providerId)) {
+            const { port } = effectiveWebDavEndpoint(server);
+            return port === 443 ? `webdav:${providerId}:${userOrId}` : `webdav:${providerId}:${port}:${userOrId}`;
         }
         if (isWebDavPreset(providerId)) {
             return `webdav:${providerId}:${userOrId}`;

@@ -9160,6 +9160,8 @@ mod tests {
             "",
             "nextcloud",
             "user",
+            &base,
+            false,
         )
         .start;
         assert_eq!(start, "/");
