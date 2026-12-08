@@ -38,32 +38,11 @@
       "twin": "opdatér",
       "reason": "Danish writes the acute on an imperative only optionally, and kopier here is the plural noun copies, not the imperative."
     },
-    "da\u001fbrowser.syncPathMismatch\u001fStierne er ikke synkroniserede - naviger til matchende mapper eller deaktiver synkroniseret navigation": {
-      "locale": "da",
-      "key": "browser.syncPathMismatch",
-      "folded": "naviger",
-      "twin": "navigér",
-      "reason": "Danish writes the acute on an imperative only optionally, and kopier here is the plural noun copies, not the imperative."
-    },
-    "da\u001fcontextMenu.deleteShareLinkPrompt\u001fIndtast link-ID for at slette (eller annuller):": {
-      "locale": "da",
-      "key": "contextMenu.deleteShareLinkPrompt",
-      "folded": "annuller",
-      "twin": "annullér",
-      "reason": "Danish writes the acute on an imperative only optionally, and kopier here is the plural noun copies, not the imperative."
-    },
     "da\u001fsettings.migrationCleanup\u001fFjern ukrypterede kopier": {
       "locale": "da",
       "key": "settings.migrationCleanup",
       "folded": "kopier",
       "twin": "kopiér",
-      "reason": "Danish writes the acute on an imperative only optionally, and kopier here is the plural noun copies, not the imperative."
-    },
-    "da\u001fai.createEditFiles\u001fOpret og rediger filer": {
-      "locale": "da",
-      "key": "ai.createEditFiles",
-      "folded": "rediger",
-      "twin": "redigér",
       "reason": "Danish writes the acute on an imperative only optionally, and kopier here is the plural noun copies, not the imperative."
     },
     "da\u001fduplicates.copies\u001fkopier": {
@@ -276,13 +255,6 @@
       "twin": "trạng",
       "reason": "Trang is page or site; the toned twin is an unrelated word."
     },
-    "vi\u001fpreview.pdf.page\u001fTrang": {
-      "locale": "vi",
-      "key": "preview.pdf.page",
-      "folded": "trang",
-      "twin": "trạng",
-      "reason": "Trang is page or site; the toned twin is an unrelated word."
-    },
     "cy\u001fsettings.githubOauthDesc\u001fDevice Flow OAuth, dim angen Client ID": "Correct as written. The flagged word is 'Client' inside 'Client ID', which is the literal name of the field in GitHub's OAuth app settings and must stay in English so the user can match it on screen. Welsh 'client' in the ordinary sense is indeed spelled clïent, which is why it folds onto the six other occurrences in this file, but that is a different word from this identifier.",
     "lv\u001fsyncPanel.schedulerTimeWindow\u001fLaika logs": "Correct as written. 'laika' is the genitive of 'laiks', which is the case Latvian needs for 'window OF time'. The form the detector prefers, 'laika' with a macron, is the locative and means 'in time' or 'during', a different sentence. The accented twin is more frequent in this file simply because it is the commoner form in prose, not because it is right here.",
     "et\u001fabout.team.title\u001fAxpdev Labi meeskond": {
@@ -460,13 +432,6 @@
       "twin": "détails",
       "reason": "Dashboard - Account Details names the Cloudinary console screens as Cloudinary shows them, in English, as every locale does for this hint."
     },
-    "lv\u001fpreview.pdf.page\u001fLapa": {
-      "locale": "lv",
-      "key": "preview.pdf.page",
-      "folded": "lapa",
-      "twin": "lapā",
-      "reason": "Lapa is the nominative label for a PDF page; lapā is the locative case, which this label does not use."
-    },
     "da\u001fsyncPanel.multiPathEnablePair\u001fAktiver": {
       "locale": "da",
       "key": "syncPanel.multiPathEnablePair",
@@ -627,13 +592,6 @@
       "folded": "copia",
       "twin": "còpia",
       "reason": "Copia labels the button that performs the copy. The verb copiar takes no accent here; còpia is the noun."
-    },
-    "ca\u001fspeedTest.copyResult\u001fCopia resultat": {
-      "locale": "ca",
-      "key": "speedTest.copyResult",
-      "folded": "copia",
-      "twin": "còpia",
-      "reason": "Copia resultat is the command to copy a speed-test result. The verb copiar takes no accent here; còpia is the noun."
     },
     "ca\u001faerofile.copyToOtherPanel\u001fCopia a l'altre panell": {
       "locale": "ca",
