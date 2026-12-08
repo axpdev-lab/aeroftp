@@ -227,7 +227,6 @@ const JSX_NEUTRAL: Record<string, string[]> = {
     'src/components/SiteCommand/SiteCommandDialog.tsx': ['· TLS', 'SITE'],
     // The player badge: its cyber theme and the OpenGL visualizer mode.
     'src/components/Preview/viewers/AudioPlayer.tsx': ['// CYBER', 'GL', '// GL:'],
-    'src/components/DevTools/GeminiCodeBlock.tsx': ['OK'],
     // End of file, where a patch hunk expected more lines.
     'src/components/DevTools/CodingPatchReview.tsx': ['EOF'],
     // Pricing tier badges.
