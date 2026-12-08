@@ -9274,11 +9274,30 @@ fn parse_age_filter(s: &str) -> Result<u64, String> {
         Some(b'y') => (&s[..s.len() - 1], 31536000u64), // 365 days
         _ => (s, 86400u64),                            // default: days
     };
-    num_str
+    let n = num_str
         .trim()
         .parse::<f64>()
-        .map(|n| (n * multiplier as f64) as u64)
-        .map_err(|e| format!("Invalid duration '{}': {}", s, e))
+        .map_err(|e| format!("Invalid duration '{}': {}", s, e))?;
+    // A negative, infinite or NaN age used to saturate to 0 ("everything is
+    // old enough"), which lets a typo make every recent file or unfinished
+    // upload eligible for removal.
+    if !n.is_finite() || n < 0.0 {
+        return Err(format!(
+            "Invalid duration '{}': must be a finite, non-negative number",
+            s
+        ));
+    }
+    let secs = n * multiplier as f64;
+    if secs > i64::MAX as f64 {
+        return Err(format!("Invalid duration '{}': too large", s));
+    }
+    Ok(secs as u64)
+}
+
+/// An age from [`parse_age_filter`] as signed seconds, refused instead of
+/// wrapping negative when it does not fit.
+fn age_secs_as_i64(secs: u64) -> Result<i64, String> {
+    i64::try_from(secs).map_err(|_| format!("duration of {secs} seconds is too large"))
 }
 
 /// Parse a human storage size into bytes for the manual quota override
@@ -9483,12 +9502,12 @@ fn build_filter(cli: &Cli) -> FilterFn {
         .min_age
         .as_ref()
         .and_then(|s| parse_age_filter(s).ok())
-        .map(|secs| now - secs);
+        .map(|secs| now.saturating_sub(secs));
     let max_age_ts = cli
         .max_age
         .as_ref()
         .and_then(|s| parse_age_filter(s).ok())
-        .map(|secs| now - secs);
+        .map(|secs| now.saturating_sub(secs));
 
     Box::new(move |name: &str, size: u64, modified: Option<u64>| {
         // Include filter: if set, file must match at least one include pattern
@@ -55241,8 +55260,8 @@ async fn cmd_cleanup(
 ) -> i32 {
     // CLEAN-01: parse the staleness threshold up front so an invalid value fails
     // before we connect or delete anything.
-    let min_age_secs = match parse_age_filter(min_age) {
-        Ok(secs) => secs as i64,
+    let min_age_secs = match parse_age_filter(min_age).and_then(age_secs_as_i64) {
+        Ok(secs) => secs,
         Err(e) => {
             print_error(
                 format,
@@ -55252,20 +55271,21 @@ async fn cmd_cleanup(
             return 5;
         }
     };
-    let unfinished_min_age_secs = match parse_age_filter(unfinished_min_age) {
-        Ok(secs) => secs as i64,
-        Err(e) => {
-            print_error(
-                format,
-                &format!(
-                    "invalid --unfinished-min-age '{}': {}",
-                    unfinished_min_age, e
-                ),
-                5,
-            );
-            return 5;
-        }
-    };
+    let unfinished_min_age_secs =
+        match parse_age_filter(unfinished_min_age).and_then(age_secs_as_i64) {
+            Ok(secs) => secs,
+            Err(e) => {
+                print_error(
+                    format,
+                    &format!(
+                        "invalid --unfinished-min-age '{}': {}",
+                        unfinished_min_age, e
+                    ),
+                    5,
+                );
+                return 5;
+            }
+        };
 
     let (mut provider, initial_path) = match create_and_connect(url, cli, format).await {
         Ok(v) => v,
@@ -96243,6 +96263,14 @@ mod tests {
         /// relative path is listed under it, as FTP, SFTP and the cloud
         /// providers that keep a current folder resolve one.
         cwd: Option<String>,
+        /// Unfinished uploads `list_abandoned_uploads` answers with: `None`
+        /// is the trait default (no such concept), `Some(Err)` a refused
+        /// listing.
+        abandoned: Option<Result<Vec<ftp_client_gui_lib::providers::AbandonedUpload>, String>>,
+        /// Upload ids whose cancel is refused.
+        abandoned_cancel_refused: std::collections::HashSet<String>,
+        /// Every upload id `cancel_abandoned_upload` was called with.
+        abandoned_cancel_attempts: Arc<Mutex<Vec<String>>>,
     }
 
     impl MemTreeProvider {
@@ -96288,6 +96316,27 @@ mod tests {
     impl StorageProvider for MemTreeProvider {
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
+        }
+        async fn list_abandoned_uploads(
+            &mut self,
+            _path: &str,
+        ) -> Result<Option<Vec<ftp_client_gui_lib::providers::AbandonedUpload>>, ProviderError>
+        {
+            match &self.abandoned {
+                None => Ok(None),
+                Some(Ok(list)) => Ok(Some(list.clone())),
+                Some(Err(e)) => Err(ProviderError::PermissionDenied(e.clone())),
+            }
+        }
+        async fn cancel_abandoned_upload(&mut self, id: &str) -> Result<(), ProviderError> {
+            self.abandoned_cancel_attempts
+                .lock()
+                .unwrap()
+                .push(id.to_string());
+            if self.abandoned_cancel_refused.contains(id) {
+                return Err(ProviderError::PermissionDenied(id.to_string()));
+            }
+            Ok(())
         }
         fn provider_type(&self) -> ProviderType {
             self.kind.unwrap_or(ProviderType::Sftp)
@@ -103892,6 +103941,126 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 code, 4,
                 "{path}: the folder it did not list makes the run partial"
             );
+        }
+    }
+
+    /// A remote with an empty `/root` and three unfinished uploads: one two
+    /// days old, one started a minute ago, one with no known start.
+    fn remote_with_abandoned_uploads() -> MemTreeProvider {
+        use ftp_client_gui_lib::providers::AbandonedUpload;
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut remote = listed_remote(&[("/root", &[])], &[]);
+        remote.abandoned = Some(Ok(vec![
+            AbandonedUpload {
+                id: "old".to_string(),
+                path: "/root/old.bin".to_string(),
+                started_at_millis: Some(now - 48 * 3600 * 1000),
+            },
+            AbandonedUpload {
+                id: "recent".to_string(),
+                path: "/root/recent.bin".to_string(),
+                started_at_millis: Some(now - 60 * 1000),
+            },
+            AbandonedUpload {
+                id: "unknown".to_string(),
+                path: "/root/unknown.bin".to_string(),
+                started_at_millis: None,
+            },
+        ]));
+        remote
+    }
+
+    fn run_cleanup(remote: MemTreeProvider, force: bool, unfinished_min_age: &str) -> i32 {
+        let unfinished_min_age = unfinished_min_age.to_string();
+        run_against_remote(remote, || async move {
+            cmd_cleanup(
+                "memory://",
+                "/root",
+                force,
+                "1h",
+                &unfinished_min_age,
+                &quiet_cli(),
+                OutputFormat::Json,
+            )
+            .await
+        })
+    }
+
+    /// A dry run reports unfinished uploads and cancels none of them, even
+    /// with no `.aerotmp` orphan to report.
+    #[test]
+    fn cleanup_dry_run_cancels_no_unfinished_upload() {
+        let remote = remote_with_abandoned_uploads();
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        assert_eq!(run_cleanup(remote, false, "24h"), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+    }
+
+    /// With `--force` and no `.aerotmp` orphan, only the upload proven older
+    /// than `--unfinished-min-age` is cancelled: the recent one and the one
+    /// with no start time may be transfers still running elsewhere.
+    #[test]
+    fn cleanup_force_cancels_only_the_stale_unfinished_upload() {
+        let remote = remote_with_abandoned_uploads();
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        assert_eq!(run_cleanup(remote, true, "24h"), 0);
+        assert_eq!(*cancels.lock().unwrap(), ["old"]);
+    }
+
+    /// A refused cancel makes the run partial, and the other eligible uploads
+    /// are still cancelled.
+    #[test]
+    fn cleanup_a_refused_cancel_makes_the_run_partial_and_the_rest_still_runs() {
+        let mut remote = remote_with_abandoned_uploads();
+        remote.abandoned_cancel_refused.insert("old".to_string());
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        // A one-second threshold makes "recent" eligible too.
+        assert_eq!(run_cleanup(remote, true, "1s"), 4);
+        assert_eq!(*cancels.lock().unwrap(), ["old", "recent"]);
+    }
+
+    /// A refused listing of unfinished uploads counts as a scan error: the
+    /// run is partial and nothing is cancelled.
+    #[test]
+    fn cleanup_a_refused_unfinished_listing_makes_the_run_partial() {
+        let mut remote = listed_remote(&[("/root", &[])], &[]);
+        remote.abandoned = Some(Err("denied".to_string()));
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        assert_eq!(run_cleanup(remote, true, "24h"), 4);
+        assert!(cancels.lock().unwrap().is_empty());
+    }
+
+    /// A provider that lists no unfinished upload ends like one without the
+    /// concept: clean exit, nothing cancelled.
+    #[test]
+    fn cleanup_with_no_unfinished_upload_exits_clean() {
+        let mut remote = listed_remote(&[("/root", &[])], &[]);
+        remote.abandoned = Some(Ok(Vec::new()));
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        assert_eq!(run_cleanup(remote, true, "24h"), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+    }
+
+    /// An invalid `--unfinished-min-age` (negative, infinite, not a number)
+    /// used to saturate to zero and make every upload eligible. It is now
+    /// refused before any remote call, so nothing is cancelled.
+    #[test]
+    fn cleanup_refuses_an_invalid_unfinished_min_age_and_cancels_nothing() {
+        for age in ["-1h", "inf", "NaN", "abc", "1e300y"] {
+            let remote = remote_with_abandoned_uploads();
+            let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+            assert_eq!(run_cleanup(remote, true, age), 5, "{age}");
+            assert!(cancels.lock().unwrap().is_empty(), "{age}");
+        }
+    }
+
+    /// `parse_age_filter` refuses what used to saturate silently.
+    #[test]
+    fn parse_age_filter_refuses_negative_non_finite_and_oversized_ages() {
+        assert_eq!(parse_age_filter("2h"), Ok(7200));
+        assert_eq!(parse_age_filter("0"), Ok(0));
+        for bad in ["-1h", "-0.5d", "inf", "NaN", "1e300y"] {
+            assert!(parse_age_filter(bad).is_err(), "{bad}");
         }
     }
 

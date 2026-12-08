@@ -3574,6 +3574,9 @@ async fn cleanup(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
     let root = normalize_path_arg(args, "path", "/");
     validate_remote_path(&root, "path")?;
     let dry_run = get_bool_opt(args, "dry_run").unwrap_or(true);
+    // Refused before any remote call: a bad threshold must never reach the
+    // cancel loop.
+    let abandoned_min_age_secs = abandoned_min_age_secs(args)?;
     let backend = ctx.remote_backend(&server).await.map_err(backend_error)?;
 
     // BFS scan for `.aerotmp` entries. Mirrors `cmd_cleanup` in CLI.
@@ -3641,7 +3644,6 @@ async fn cleanup(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
     // listing failure counts as one scan error; the .aerotmp result still
     // reports. `None` means the provider has no such concept and adds no
     // keys at all.
-    let abandoned_min_age_secs = abandoned_min_age_secs(args);
     let now_millis = chrono::Utc::now().timestamp_millis();
     let abandoned: Option<Vec<(AbandonedUpload, bool)>> =
         match backend.list_abandoned_uploads(&root).await {
@@ -3753,13 +3755,24 @@ async fn cleanup(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
 }
 
 /// The abandoned-upload staleness threshold in seconds, from the tool's
-/// `min_age_hours` argument (default 24, the provider-side default).
-fn abandoned_min_age_secs(args: &Value) -> i64 {
-    let hours = args
-        .get("min_age_hours")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(crate::providers::ABANDONED_UPLOAD_DEFAULT_MIN_AGE_SECS as f64 / 3600.0);
-    (hours.max(0.0) * 3600.0) as i64
+/// `min_age_hours` argument (default 24, the provider-side default). A value
+/// that is not a number, negative, or too large is refused: clamping it to
+/// zero would make an upload started a second ago eligible for cancel.
+fn abandoned_min_age_secs(args: &Value) -> Result<i64, ToolError> {
+    let Some(value) = args.get("min_age_hours").filter(|v| !v.is_null()) else {
+        return Ok(crate::providers::ABANDONED_UPLOAD_DEFAULT_MIN_AGE_SECS);
+    };
+    let invalid = || ToolError::InvalidArgs {
+        tool: "aeroftp_cleanup".to_string(),
+        reason: format!("min_age_hours must be a non-negative number of hours, got {value}"),
+    };
+    let hours = value.as_f64().ok_or_else(invalid)?;
+    let secs = hours * 3600.0;
+    // The age gate compares milliseconds, so the seconds must fit i64 / 1000.
+    if !secs.is_finite() || hours < 0.0 || secs > (i64::MAX / 1000) as f64 {
+        return Err(invalid());
+    }
+    Ok(secs as i64)
 }
 
 /// The `abandoned_*` JSON fragment of a cleanup report: counts of every
@@ -8244,6 +8257,32 @@ mod tests {
         let report = cleanup(&ctx, &args).await.expect("cleanup runs");
         assert_eq!(report["abandoned_stale"], 1, "{report}");
         assert_eq!(report["abandoned_min_age_secs"], 1800, "{report}");
+    }
+
+    /// An invalid `min_age_hours` used to clamp to zero and make every
+    /// upload eligible; it is now refused before any remote call, so a real
+    /// run cancels nothing.
+    #[tokio::test]
+    async fn cleanup_refuses_an_invalid_min_age_hours_and_cancels_nothing() {
+        for bad in [json!(-1), json!(-0.5), json!("24"), json!(1e300)] {
+            let mut backend = FakeBackend::sample();
+            backend.abandoned = Some(Ok(vec![abandoned("up", "/big.bin", Some(1.0))]));
+            let backend = Arc::new(backend);
+            let ctx = test_ctx(Arc::clone(&backend));
+            let args =
+                json!({"server": "srv", "path": "/root", "dry_run": false, "min_age_hours": bad});
+            let err = cleanup(&ctx, &args)
+                .await
+                .expect_err("invalid age is refused");
+            assert!(
+                matches!(err, ToolError::InvalidArgs { .. }),
+                "{bad}: {err:?}"
+            );
+            assert!(
+                backend.abandoned_cancelled.lock().unwrap().is_empty(),
+                "{bad}"
+            );
+        }
     }
 
     /// A real run cancels only the uploads proven stale, one by one, even
