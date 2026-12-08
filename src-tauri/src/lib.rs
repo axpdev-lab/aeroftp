@@ -1081,6 +1081,11 @@ struct AeroVaultOverlaySessionRuntime {
     /// bool) so nested holds or concurrent transfers on the same vault
     /// stay correct. See [APPENDIX-Z Z.3.6](../../docs/dev/roadmap/APPENDIX-Z_AeroRsync-and-AeroFile-Convergence.md).
     busy_holds: u32,
+    /// When the current holds began (the 0 to 1 transition); `None` while
+    /// none is held. A hold older than `OVERLAY_BUSY_HOLD_MAX_SECS` no longer
+    /// protects the session: a release lost to a webview reload must not keep
+    /// the vault password in memory past the idle auto-lock for good.
+    busy_since: Option<Instant>,
 }
 
 impl AeroVaultOverlaySessionRuntime {
@@ -1089,8 +1094,16 @@ impl AeroVaultOverlaySessionRuntime {
     /// arrives while a long file holds the session (a refresh, say) cannot
     /// expire it out from under the transfer.
     fn is_expired(&self, now: Instant) -> bool {
-        self.busy_holds == 0
+        !self.is_held(now)
             && now.duration_since(self.last_activity).as_secs() > self.idle_timeout_secs
+    }
+
+    /// A hold counts only for `OVERLAY_BUSY_HOLD_MAX_SECS` after it began.
+    fn is_held(&self, now: Instant) -> bool {
+        self.busy_holds > 0
+            && self.busy_since.is_some_and(|since| {
+                now.duration_since(since).as_secs() <= OVERLAY_BUSY_HOLD_MAX_SECS
+            })
     }
 }
 
@@ -1102,6 +1115,9 @@ const OVERLAY_IDLE_TIMEOUT_DEFAULT_SECS: u64 = 30 * 60;
 const OVERLAY_IDLE_TIMEOUT_MIN_SECS: u64 = 30;
 const OVERLAY_IDLE_TIMEOUT_MAX_SECS: u64 = 24 * 60 * 60;
 const OVERLAY_SWEEPER_INTERVAL_SECS: u64 = 15;
+/// Longest a busy hold keeps an idle overlay session alive. Holds bracket one
+/// file call, so this only bounds a hold whose release never arrived.
+const OVERLAY_BUSY_HOLD_MAX_SECS: u64 = 6 * 60 * 60;
 
 impl AeroVaultOverlayState {
     fn new() -> Self {
@@ -1282,6 +1298,9 @@ async fn aerovault_overlay_busy_acquire(
     let runtime = sessions
         .get_mut(&session_id)
         .ok_or_else(|| format!("overlay session '{}' not found", session_id))?;
+    if runtime.busy_holds == 0 {
+        runtime.busy_since = Some(Instant::now());
+    }
     runtime.busy_holds = runtime.busy_holds.saturating_add(1);
     // Refresh activity so the sweeper sees a fresh timer when the lock
     // is finally released, instead of immediately evicting on the next
@@ -1303,6 +1322,9 @@ async fn aerovault_overlay_busy_release(
         .get_mut(&session_id)
         .ok_or_else(|| format!("overlay session '{}' not found", session_id))?;
     runtime.busy_holds = runtime.busy_holds.saturating_sub(1);
+    if runtime.busy_holds == 0 {
+        runtime.busy_since = None;
+    }
     runtime.last_activity = Instant::now();
     Ok(runtime.busy_holds)
 }
@@ -1371,6 +1393,7 @@ async fn aerovault_overlay_unlock(
             idle_timeout_secs,
             last_activity: now,
             busy_holds: 0,
+            busy_since: None,
         },
     );
 
@@ -35901,6 +35924,7 @@ mod overlay_helpers_tests {
             idle_timeout_secs,
             last_activity,
             busy_holds: 0,
+            busy_since: None,
         }
     }
 
@@ -36166,6 +36190,7 @@ mod overlay_helpers_tests {
         let mut sessions: HashMap<String, AeroVaultOverlaySessionRuntime> = HashMap::new();
         let mut busy = make_session(30, now - Duration::from_secs(300), "local");
         busy.busy_holds = 1;
+        busy.busy_since = Some(now);
         sessions.insert("busy".to_string(), busy);
         sessions.insert(
             "free".to_string(),
@@ -36186,6 +36211,7 @@ mod overlay_helpers_tests {
         let mut sessions: HashMap<String, AeroVaultOverlaySessionRuntime> = HashMap::new();
         let mut session = make_session(30, now - Duration::from_secs(120), "local");
         session.busy_holds = 1;
+        session.busy_since = Some(now);
         sessions.insert("s".to_string(), session);
         assert!(drain_expired_overlay_sessions(&mut sessions, now).is_empty());
         if let Some(s) = sessions.get_mut("s") {
@@ -36204,11 +36230,36 @@ mod overlay_helpers_tests {
         let now = Instant::now();
         let mut session = make_session(30, now - Duration::from_secs(300), "local");
         session.busy_holds = 1;
+        session.busy_since = Some(now);
         assert!(!session.is_expired(now), "held: never expired");
         session.busy_holds = 0;
         assert!(session.is_expired(now), "released and idle: expired");
         let fresh = make_session(30, now - Duration::from_secs(10), "local");
         assert!(!fresh.is_expired(now));
+    }
+
+    #[test]
+    fn a_hold_whose_release_never_came_stops_protecting_the_session() {
+        // A webview reload mid-transfer loses the release: past the hold
+        // limit the session expires again, so the vault password does not
+        // stay in memory past the auto-lock for good (Greptile on #1698).
+        let now = Instant::now();
+        let limit = Duration::from_secs(OVERLAY_BUSY_HOLD_MAX_SECS);
+        let mut session = make_session(30, now - limit - Duration::from_secs(60), "local");
+        session.busy_holds = 1;
+        session.busy_since = Some(now - limit);
+        assert!(
+            !session.is_expired(now),
+            "at the limit the hold still counts"
+        );
+        session.busy_since = Some(now - limit - Duration::from_secs(1));
+        assert!(
+            session.is_expired(now),
+            "past the limit the idle session expires"
+        );
+        let mut sessions: HashMap<String, AeroVaultOverlaySessionRuntime> = HashMap::new();
+        sessions.insert("lost".to_string(), session);
+        assert_eq!(drain_expired_overlay_sessions(&mut sessions, now).len(), 1);
     }
 
     #[test]
