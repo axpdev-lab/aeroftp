@@ -87,6 +87,12 @@ static USER_PATH_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 /// user paths, then the length is capped. The scrub runs before the cut: a
 /// token the cut shortened below what the scrub recognises would otherwise
 /// leave its first characters behind.
+///
+/// [`DeltaSyncResult::fallback`] and [`DeltaSyncResult::hard_error`] apply it
+/// themselves, so a reason is redacted however it was built; the log lines
+/// that quote a peer's words apply it too. A second pass changes nothing.
+/// The local file a stage error names stays named: it is the user's own
+/// target, and the error is useless without it.
 fn sanitize_rsync_message(raw: &str) -> String {
     let mut s = crate::ai::sanitize_error_message(raw);
     for re in USER_PATH_PATTERNS.iter() {
@@ -168,22 +174,25 @@ impl DeltaSyncResult {
         }
     }
 
-    fn fallback(reason: impl Into<String>) -> Self {
+    /// The reason goes through [`sanitize_rsync_message`] here, once, so no
+    /// fallback can reach a caller with what the peer printed unredacted.
+    fn fallback(reason: impl AsRef<str>) -> Self {
         Self {
             used_delta: false,
             stats: None,
-            fallback_reason: Some(reason.into()),
+            fallback_reason: Some(sanitize_rsync_message(reason.as_ref())),
             hard_error: None,
             fallback_metadata: None,
         }
     }
 
-    fn hard_error(reason: impl Into<String>) -> Self {
+    /// Redacted as a fallback is ([`Self::fallback`]).
+    fn hard_error(reason: impl AsRef<str>) -> Self {
         Self {
             used_delta: false,
             stats: None,
             fallback_reason: None,
-            hard_error: Some(reason.into()),
+            hard_error: Some(sanitize_rsync_message(reason.as_ref())),
             fallback_metadata: None,
         }
     }
@@ -527,15 +536,15 @@ fn hard_rejection_result(msg: &str) -> DeltaSyncResult {
     if crate::rsync_over_ssh::is_transient_native_envelope(msg) {
         tracing::warn!(
             "delta transport drop: {}: falling back to the classic path",
-            msg
+            sanitize_rsync_message(msg)
         );
-        DeltaSyncResult::fallback(sanitize_rsync_message(&format!(
-            "delta transport drop: {}",
-            msg
-        )))
+        DeltaSyncResult::fallback(format!("delta transport drop: {msg}"))
     } else {
-        tracing::error!("delta hard rejection: {}: classic fallback suppressed", msg);
-        DeltaSyncResult::hard_error(sanitize_rsync_message(msg))
+        tracing::error!(
+            "delta hard rejection: {}: classic fallback suppressed",
+            sanitize_rsync_message(msg)
+        );
+        DeltaSyncResult::hard_error(msg)
     }
 }
 
@@ -833,11 +842,13 @@ pub async fn transfer_with_delta(
             // TransferFailed, SpawnFailed, Io, Cancelled, VersionTooOld, ProbeFailed →
             // all map to fallback with the error message. Caller decides whether to
             // retry the classic transfer or surface the error.
-            tracing::warn!("delta sync {:?} failed: {}", direction, e);
-            Ok(DeltaSyncResult::fallback(sanitize_rsync_message(&format!(
-                "rsync failed: {}",
-                e
-            ))))
+            let e = e.to_string();
+            tracing::warn!(
+                "delta sync {:?} failed: {}",
+                direction,
+                sanitize_rsync_message(&e)
+            );
+            Ok(DeltaSyncResult::fallback(format!("rsync failed: {e}")))
         }
     };
     result.map(|result| attach_owed_metadata(result, owed_metadata))
@@ -870,11 +881,13 @@ pub async fn try_delta_transfer_with_transport(
     match result {
         Ok(r) => Some(r),
         Err(reason) => {
-            tracing::warn!("delta transfer adapter error: {}", reason);
-            Some(DeltaSyncResult::fallback(sanitize_rsync_message(&format!(
-                "adapter error: {}",
-                reason
-            ))))
+            tracing::warn!(
+                "delta transfer adapter error: {}",
+                sanitize_rsync_message(&reason)
+            );
+            Some(DeltaSyncResult::fallback(format!(
+                "adapter error: {reason}"
+            )))
         }
     }
 }
@@ -1086,9 +1099,9 @@ fn s3_delta_result(
             warnings: vec![],
         }),
         Err(error) => match classify_delta_failure(&error) {
-            DeltaFailureDecision::Hard => DeltaSyncResult::hard_error(sanitize_rsync_message(
-                &error.into_provider_error().to_string(),
-            )),
+            DeltaFailureDecision::Hard => {
+                DeltaSyncResult::hard_error(error.into_provider_error().to_string())
+            }
             DeltaFailureDecision::Fallback(reason) => DeltaSyncResult::fallback(reason),
         },
     }
@@ -1304,8 +1317,9 @@ pub async fn open_delta_batch_with_transport(
         }
         Err(e) => {
             tracing::warn!(
-                "delta batch open: begin_batch failed on transport={}: {e}",
-                transport.name()
+                "delta batch open: begin_batch failed on transport={}: {}",
+                transport.name(),
+                sanitize_rsync_message(&e.to_string())
             );
             Ok(None)
         }
@@ -1351,8 +1365,13 @@ pub async fn try_delta_transfer_with_batch(
         )),
         Err(RsyncError::HardRejection(msg)) => hard_rejection_result(&msg),
         Err(e) => {
-            tracing::warn!("delta batch {:?} failed: {e}", direction);
-            DeltaSyncResult::fallback(sanitize_rsync_message(&format!("batch delta failed: {e}")))
+            let e = e.to_string();
+            tracing::warn!(
+                "delta batch {:?} failed: {}",
+                direction,
+                sanitize_rsync_message(&e)
+            );
+            DeltaSyncResult::fallback(format!("batch delta failed: {e}"))
         }
     };
     attach_owed_metadata(result, owed_metadata)
@@ -3661,5 +3680,84 @@ mod tests {
         let cut = sanitize_rsync_message(&format!("{prefix}Bearer {token} trailing"));
         assert!(!cut.contains(&token[..8]), "{cut}");
         assert!(cut.contains("[REDACTED]"), "{cut}");
+    }
+
+    /// Moon L1 on #1666: a probe that fails with what the peer printed (a
+    /// version banner, a local probe's error) became a fallback reason
+    /// unredacted, and under a strict record that cannot bind that reason
+    /// became the hard error. Both probes, remote and local, now reach the
+    /// caller without the token or the user's name.
+    #[tokio::test]
+    async fn a_probe_failure_is_redacted_before_it_becomes_the_hard_error() {
+        use crate::delta_transport::DeltaTransport;
+        use async_trait::async_trait;
+
+        const TOKEN: &str = "abcdefghijklmnopqrstuvwxyz0123456789";
+        fn leak() -> String {
+            format!("unexpected version output: \"Bearer {TOKEN} /home/alice/.cache\"")
+        }
+
+        struct LeakingProbe {
+            remote_fails: bool,
+        }
+
+        #[async_trait]
+        impl DeltaTransport for LeakingProbe {
+            fn name(&self) -> &'static str {
+                "leaking-probe-test-transport"
+            }
+            async fn probe_remote(&self) -> Result<RsyncCapability, RsyncError> {
+                if self.remote_fails {
+                    Err(RsyncError::ProbeFailed(leak()))
+                } else {
+                    Ok(RsyncCapability {
+                        version: "test".into(),
+                        protocol: 31,
+                    })
+                }
+            }
+            async fn probe_local(&self) -> Result<(), RsyncError> {
+                Err(RsyncError::ProbeFailed(leak()))
+            }
+            async fn download(
+                &self,
+                _remote: &str,
+                _local: &Path,
+            ) -> Result<RsyncStats, RsyncError> {
+                unreachable!("a failed probe runs no transfer")
+            }
+            async fn upload(&self, _local: &Path, _remote: &str) -> Result<RsyncStats, RsyncError> {
+                unreachable!("downloads only")
+            }
+            fn download_metadata_policy(
+                &self,
+            ) -> Option<Arc<dyn crate::delta_transport::ClassicFallbackMetadata>> {
+                Some(owed(false, true))
+            }
+        }
+
+        let _cache_guard = PROBE_CACHE_TEST_GUARD.lock().await;
+        clear_probe_cache().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("file.bin");
+        for remote_fails in [true, false] {
+            let result = transfer_with_delta(
+                &LeakingProbe { remote_fails },
+                SyncDirection::Download,
+                &local,
+                "/remote/file.bin",
+                &format!("test-leaking-probe-{remote_fails}"),
+                None,
+            )
+            .await
+            .expect("a result");
+            let hard = result
+                .hard_error
+                .expect("a strict record that cannot bind refuses the loss");
+            assert!(!hard.contains(&TOKEN[..8]), "remote {remote_fails}: {hard}");
+            assert!(!hard.contains("alice"), "remote {remote_fails}: {hard}");
+            assert!(hard.contains("[REDACTED]"), "remote {remote_fails}: {hard}");
+        }
+        clear_probe_cache().await;
     }
 }
