@@ -1103,11 +1103,7 @@ async fn connect_provider(
 /// vault, locates the profile, attempts to connect, then collects
 /// per-block status. Always returns a payload: failures surface as
 /// `status: error` / `unavailable` on the offending block.
-pub async fn build_agent_connect_payload(query: &str) -> Value {
-    build_agent_connect_payload_with(query, false).await
-}
-
-/// [`build_agent_connect_payload`], with the CLI's `--no-scp-fallback`.
+/// `no_scp_fallback` carries the CLI's `--no-scp-fallback`.
 pub async fn build_agent_connect_payload_with(query: &str, no_scp_fallback: bool) -> Value {
     let store = match CredentialStore::from_cache() {
         Some(s) => s,

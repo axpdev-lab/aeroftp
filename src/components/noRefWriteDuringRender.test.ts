@@ -152,7 +152,7 @@ const LATEST_VALUE_REFS: Record<string, string[]> = {
     '/src/components/AISettings/AISettingsPanel.tsx': ['settingsRef'],
     '/src/components/ConnectionScreen.tsx': ['onTabLabelChangeRef'],
     '/src/components/DevTools/AIChat.tsx': ['toolRegistryRef', 'rowHandlersRef'],
-    '/src/components/DevTools/ChatSearchOverlay.tsx': ['onSearchResultsRef', 'onHighlightMessageRef'],
+    '/src/components/DevTools/ChatSearchOverlay.tsx': ['onHighlightMessageRef'],
     '/src/components/DevTools/useAIChatConversations.ts': ['messagesRef', 'conversationsRef', 'activeConversationIdRef'],
     '/src/components/GitHubActionsBrowser.tsx': ['runsRef'],
     '/src/components/PlacesSidebar.tsx': ['activePortableDeviceIdRef', 'onPortableDeviceClosedRef'],

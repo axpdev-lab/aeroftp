@@ -105,13 +105,6 @@ export function isSourceViewable(filename: string): boolean {
 }
 
 /**
- * Check if file should open in code editor
- */
-export function isCodeFile(filename: string): boolean {
-    return getPreviewCategory(filename) === 'code';
-}
-
-/**
  * Get MIME type for file
  */
 export function getMimeType(filename: string): string {

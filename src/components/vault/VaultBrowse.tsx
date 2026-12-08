@@ -36,8 +36,8 @@ export const VaultBrowse: React.FC<VaultBrowseProps> = ({ state, iconProvider })
     // stack rank: the new-folder bar below the scrub modal below the repair
     // modal). VaultSyncDialog and VaultReceipt register on their own mount,
     // so they always sit on top. The panel above stays suspended meanwhile.
-    const newDirEscape = useGuardedClose({ guard: null, onClose: () => state.setShowNewDirDialog(false), escape: state.showNewDirDialog });
-    const scrubEscape = useGuardedClose({ guard: null, onClose: () => state.setShowScrubDialog(false), escape: state.showScrubDialog });
+    useGuardedClose({ guard: null, onClose: () => state.setShowNewDirDialog(false), escape: state.showNewDirDialog });
+    useGuardedClose({ guard: null, onClose: () => state.setShowScrubDialog(false), escape: state.showScrubDialog });
     const closeRepair = React.useCallback(() => state.setShowRepairDialog(false), [state]);
     const repairGuard = useGuardedClose({ guard: state.isRepairing ? 'busy' : null, onClose: closeRepair, escape: state.showRepairDialog });
     const modalView = useModalFileView();

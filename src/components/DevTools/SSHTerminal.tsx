@@ -584,7 +584,6 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
     // Kept for back-compat with code paths that still need *some* container
     // (e.g. ResizeObserver). It always points at the active tab's container.
     const terminalRef = useRef<HTMLDivElement>(null);
-    const styleInjectedRef = useRef(false);
 
     const activeTab = tabs.find(t => t.id === activeTabId) || null;
 
