@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: proje dalı başına S3 uyumlu depolama (proje başına 5 GB ücretsiz)",
             "discoverPuter": "WebDAV üzerinden Puter bulut depolama (200 MB ücretsiz, kart yok)",
             "discoverLifetimeCloud": "WebDAV üzerinden LifetimeCloud depolama (1 GB ücretsiz, kart gerekmez)",
-            "discoverCoritan": "Coritan Object Storage: 6 bölgede S3 uyumlu depolama (10 GB ücretsiz, kart gerekmez)"
+            "discoverCoritan": "Coritan Object Storage: 6 bölgede S3 uyumlu depolama (10 GB ücretsiz, kart gerekmez)",
+            "discover4sharedWebdav": "WebDAV üzerinden 4shared bulut depolama",
+            "discoverFilenDesktopS3": "Oturum açılmış bir Filen Desktop örneğine yerel S3 uyumlu köprü. Varsayılan bağlantı noktası 1800, local.s3.filen.io üzerinden 127.0.0.1 adresinde çalışır. Yol stili adresleme; Filen sürücünüzdeki her üst düzey klasör bir bucket'tır.",
+            "discoverFilenDesktopWebdav": "Oturum açılmış bir Filen Desktop örneğine yerel WebDAV köprüsü. Varsayılan bağlantı noktası 1900, local.webdav.filen.io üzerinden 127.0.0.1 adresinde çalışır.",
+            "discoverIbmCos": "S3 uyumlu nesne depolama (IBM Cloud ücretsiz katman)",
+            "discoverMailruCloud": "WebDAV destekli Rus bulut depolama (8 GB ücretsiz)",
+            "discoverMegacmdWebdav": "Resmi MEGAcmd CLI aracılığıyla MEGA'ya yerel WebDAV köprüsü. Anonim, 127.0.0.1 adresinde çalışır.",
+            "discoverOpenDriveWebdav": "WebDAV üzerinden OpenDrive bulut depolama",
+            "discoverS3Drive": "Storj üzerine kurulu S3 uyumlu bulut (12 GB ücretsiz). Depolama kotası standart S3 API tarafından sunulmaz.",
+            "discoverYandexDiskWebdav": "WebDAV üzerinden Yandex Disk bulut depolama (5 GB ücretsiz)"
         },
         "shortcuts": {
             "title": "Klavye Kısayolları",

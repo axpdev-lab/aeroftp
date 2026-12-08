@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: S3-kompatibler Speicher pro Projekt-Branch (5 GB kostenlos pro Projekt)",
             "discoverPuter": "Puter-Cloudspeicher über WebDAV (200 MB kostenlos, ohne Karte)",
             "discoverLifetimeCloud": "LifetimeCloud-Speicher über WebDAV (1 GB kostenlos, ohne Karte)",
-            "discoverCoritan": "Coritan Object Storage: S3-kompatibler Speicher in 6 Regionen (10 GB kostenlos, keine Karte erforderlich)"
+            "discoverCoritan": "Coritan Object Storage: S3-kompatibler Speicher in 6 Regionen (10 GB kostenlos, keine Karte erforderlich)",
+            "discover4sharedWebdav": "4shared Cloud-Speicher über WebDAV",
+            "discoverFilenDesktopS3": "Lokale S3-kompatible Brücke zu einer angemeldeten Filen Desktop-Instanz. Standardport 1800, läuft auf 127.0.0.1 über local.s3.filen.io. Pfadbasierte Adressierung; jeder Ordner der obersten Ebene Ihres Filen-Laufwerks ist ein Bucket.",
+            "discoverFilenDesktopWebdav": "Lokale WebDAV-Brücke zu einer angemeldeten Filen Desktop-Instanz. Standardport 1900, läuft auf 127.0.0.1 über local.webdav.filen.io.",
+            "discoverIbmCos": "S3-kompatibler Objektspeicher (kostenlose Stufe von IBM Cloud)",
+            "discoverMailruCloud": "Russischer Cloud-Speicher mit WebDAV (8 GB kostenlos)",
+            "discoverMegacmdWebdav": "Lokale WebDAV-Brücke zu MEGA über die offizielle MEGAcmd CLI. Anonym, läuft auf 127.0.0.1.",
+            "discoverOpenDriveWebdav": "OpenDrive Cloud-Speicher über WebDAV",
+            "discoverS3Drive": "S3-kompatible Cloud auf Basis von Storj (12 GB kostenlos). Das Speicherkontingent wird von der Standard-S3-API nicht bereitgestellt.",
+            "discoverYandexDiskWebdav": "Yandex Disk Cloud-Speicher über WebDAV (5 GB kostenlos)"
         },
         "shortcuts": {
             "title": "Tastenkombinationen",

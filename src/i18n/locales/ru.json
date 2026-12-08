@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: хранилище, совместимое с S3, для каждой ветки проекта (5 GB бесплатно на проект)",
             "discoverPuter": "Облачное хранилище Puter через WebDAV (200 МБ бесплатно, без карты)",
             "discoverLifetimeCloud": "Хранилище LifetimeCloud через WebDAV (1 GB бесплатно, без карты)",
-            "discoverCoritan": "Coritan Object Storage: S3-совместимое хранилище в 6 регионах (10 GB бесплатно, карта не требуется)"
+            "discoverCoritan": "Coritan Object Storage: S3-совместимое хранилище в 6 регионах (10 GB бесплатно, карта не требуется)",
+            "discover4sharedWebdav": "Облачное хранилище 4shared через WebDAV",
+            "discoverFilenDesktopS3": "Локальный S3-совместимый мост к Filen Desktop с выполненным входом. Порт по умолчанию 1800, работает на 127.0.0.1 через local.s3.filen.io. Адресация в стиле пути; каждая папка верхнего уровня вашего диска Filen является бакетом.",
+            "discoverFilenDesktopWebdav": "Локальный WebDAV-мост к Filen Desktop с выполненным входом. Порт по умолчанию 1900, работает на 127.0.0.1 через local.webdav.filen.io.",
+            "discoverIbmCos": "S3-совместимое объектное хранилище (бесплатный тариф IBM Cloud)",
+            "discoverMailruCloud": "Российское облачное хранилище с WebDAV (8 GB бесплатно)",
+            "discoverMegacmdWebdav": "Локальный WebDAV-мост к MEGA через официальный MEGAcmd CLI. Анонимный, работает на 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Облачное хранилище OpenDrive через WebDAV",
+            "discoverS3Drive": "S3-совместимое облако на базе Storj (12 GB бесплатно). Квота хранилища не предоставляется стандартным S3 API.",
+            "discoverYandexDiskWebdav": "Облачное хранилище Yandex Disk через WebDAV (5 GB бесплатно)"
         },
         "shortcuts": {
             "title": "Горячие клавиши",

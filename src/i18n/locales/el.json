@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: αποθήκευση συμβατή με S3 για κάθε branch έργου (5 GB δωρεάν ανά έργο)",
             "discoverPuter": "Αποθήκευση cloud Puter μέσω WebDAV (200 MB δωρεάν, χωρίς κάρτα)",
             "discoverLifetimeCloud": "Αποθήκευση LifetimeCloud μέσω WebDAV (1 GB δωρεάν, χωρίς κάρτα)",
-            "discoverCoritan": "Coritan Object Storage: αποθήκευση συμβατή με S3 σε 6 περιοχές (10 GB δωρεάν, χωρίς κάρτα)"
+            "discoverCoritan": "Coritan Object Storage: αποθήκευση συμβατή με S3 σε 6 περιοχές (10 GB δωρεάν, χωρίς κάρτα)",
+            "discover4sharedWebdav": "Αποθήκευση cloud 4shared μέσω WebDAV",
+            "discoverFilenDesktopS3": "Τοπική γέφυρα συμβατή με S3 προς μια συνδεδεμένη εγκατάσταση του Filen Desktop. Προεπιλεγμένη θύρα 1800, εκτελείται στο 127.0.0.1 μέσω local.s3.filen.io. Διευθυνσιοδότηση τύπου διαδρομής· κάθε φάκελος ανώτατου επιπέδου του δίσκου Filen σας είναι ένα bucket.",
+            "discoverFilenDesktopWebdav": "Τοπική γέφυρα WebDAV προς μια συνδεδεμένη εγκατάσταση του Filen Desktop. Προεπιλεγμένη θύρα 1900, εκτελείται στο 127.0.0.1 μέσω local.webdav.filen.io.",
+            "discoverIbmCos": "Αποθήκευση αντικειμένων συμβατή με S3 (δωρεάν βαθμίδα IBM Cloud)",
+            "discoverMailruCloud": "Ρωσική αποθήκευση cloud με WebDAV (8 GB δωρεάν)",
+            "discoverMegacmdWebdav": "Τοπική γέφυρα WebDAV προς το MEGA μέσω του επίσημου MEGAcmd CLI. Ανώνυμη, εκτελείται στο 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Αποθήκευση cloud OpenDrive μέσω WebDAV",
+            "discoverS3Drive": "Cloud συμβατό με S3 βασισμένο στο Storj (12 GB δωρεάν). Το όριο αποθήκευσης δεν εκτίθεται από το τυπικό S3 API.",
+            "discoverYandexDiskWebdav": "Αποθήκευση cloud Yandex Disk μέσω WebDAV (5 GB δωρεάν)"
         },
         "shortcuts": {
             "title": "Συντομεύσεις πληκτρολογίου",

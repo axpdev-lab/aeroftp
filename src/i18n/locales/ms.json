@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: storan serasi S3 untuk setiap cabang projek (5 GB percuma setiap projek)",
             "discoverPuter": "Storan awan Puter melalui WebDAV (200 MB percuma, tanpa kad)",
             "discoverLifetimeCloud": "Storan LifetimeCloud melalui WebDAV (1 GB percuma, tanpa kad)",
-            "discoverCoritan": "Coritan Object Storage: storan serasi S3 di 6 wilayah (10 GB percuma, tanpa kad)"
+            "discoverCoritan": "Coritan Object Storage: storan serasi S3 di 6 wilayah (10 GB percuma, tanpa kad)",
+            "discover4sharedWebdav": "Storan awan 4shared melalui WebDAV",
+            "discoverFilenDesktopS3": "Jambatan tempatan serasi S3 ke tika Filen Desktop yang telah log masuk. Port lalai 1800, berjalan pada 127.0.0.1 melalui local.s3.filen.io. Pengalamatan gaya laluan; setiap folder peringkat atas dalam pemacu Filen anda ialah bucket.",
+            "discoverFilenDesktopWebdav": "Jambatan WebDAV tempatan ke tika Filen Desktop yang telah log masuk. Port lalai 1900, berjalan pada 127.0.0.1 melalui local.webdav.filen.io.",
+            "discoverIbmCos": "Storan objek serasi S3 (peringkat percuma IBM Cloud)",
+            "discoverMailruCloud": "Storan awan Rusia dengan WebDAV (8 GB percuma)",
+            "discoverMegacmdWebdav": "Jambatan WebDAV tempatan ke MEGA melalui CLI rasmi MEGAcmd. Tanpa nama, berjalan pada 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Storan awan OpenDrive melalui WebDAV",
+            "discoverS3Drive": "Awan serasi S3 yang dibina atas Storj (12 GB percuma). Kuota storan tidak didedahkan oleh API S3 standard.",
+            "discoverYandexDiskWebdav": "Storan awan Yandex Disk melalui WebDAV (5 GB percuma)"
         },
         "shortcuts": {
             "title": "Pintasan Papan Kekunci",

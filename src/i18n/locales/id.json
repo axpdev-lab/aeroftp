@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: penyimpanan kompatibel S3 untuk setiap cabang proyek (5 GB gratis per proyek)",
             "discoverPuter": "Penyimpanan cloud Puter melalui WebDAV (200 MB gratis, tanpa kartu)",
             "discoverLifetimeCloud": "Penyimpanan LifetimeCloud melalui WebDAV (1 GB gratis, tanpa kartu)",
-            "discoverCoritan": "Coritan Object Storage: penyimpanan kompatibel S3 di 6 wilayah (10 GB gratis, tanpa kartu)"
+            "discoverCoritan": "Coritan Object Storage: penyimpanan kompatibel S3 di 6 wilayah (10 GB gratis, tanpa kartu)",
+            "discover4sharedWebdav": "Penyimpanan cloud 4shared melalui WebDAV",
+            "discoverFilenDesktopS3": "Jembatan lokal kompatibel S3 ke instans Filen Desktop yang sudah masuk. Port bawaan 1800, berjalan di 127.0.0.1 melalui local.s3.filen.io. Pengalamatan gaya path; setiap folder tingkat atas di drive Filen Anda adalah sebuah bucket.",
+            "discoverFilenDesktopWebdav": "Jembatan WebDAV lokal ke instans Filen Desktop yang sudah masuk. Port bawaan 1900, berjalan di 127.0.0.1 melalui local.webdav.filen.io.",
+            "discoverIbmCos": "Penyimpanan objek kompatibel S3 (tingkat gratis IBM Cloud)",
+            "discoverMailruCloud": "Penyimpanan cloud Rusia dengan WebDAV (8 GB gratis)",
+            "discoverMegacmdWebdav": "Jembatan WebDAV lokal ke MEGA melalui CLI resmi MEGAcmd. Anonim, berjalan di 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Penyimpanan cloud OpenDrive melalui WebDAV",
+            "discoverS3Drive": "Cloud kompatibel S3 yang dibangun di atas Storj (12 GB gratis). Kuota penyimpanan tidak tersedia melalui API S3 standar.",
+            "discoverYandexDiskWebdav": "Penyimpanan cloud Yandex Disk melalui WebDAV (5 GB gratis)"
         },
         "shortcuts": {
             "title": "Pintasan Keyboard",

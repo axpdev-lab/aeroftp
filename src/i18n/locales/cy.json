@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: storio'n gytûn â S3 ar gyfer pob cangen prosiect (5 GB am ddim fesul prosiect)",
             "discoverPuter": "Storfa gwmwl Puter drwy WebDAV (200 MB am ddim, dim cerdyn)",
             "discoverLifetimeCloud": "Storio LifetimeCloud drwy WebDAV (1 GB am ddim, dim cerdyn)",
-            "discoverCoritan": "Coritan Object Storage: storfa sy'n gydnaws ag S3 mewn 6 rhanbarth (10 GB am ddim, dim angen cerdyn)"
+            "discoverCoritan": "Coritan Object Storage: storfa sy'n gydnaws ag S3 mewn 6 rhanbarth (10 GB am ddim, dim angen cerdyn)",
+            "discover4sharedWebdav": "Storfa cwmwl 4shared drwy WebDAV",
+            "discoverFilenDesktopS3": "Pont lleol sy'n gydnaws ag S3 i enghraifft o Filen Desktop sydd wedi mewngofnodi. Porth rhagosodedig 1800, yn rhedeg ar 127.0.0.1 drwy local.s3.filen.io. Cyfeirio ar ffurf llwybr; mae pob ffolder lefel uchaf yn eich gyriant Filen yn fwced.",
+            "discoverFilenDesktopWebdav": "Pont WebDAV leol i enghraifft o Filen Desktop sydd wedi mewngofnodi. Porth rhagosodedig 1900, yn rhedeg ar 127.0.0.1 drwy local.webdav.filen.io.",
+            "discoverIbmCos": "Storfa gwrthrychau sy'n gydnaws ag S3 (haen am ddim IBM Cloud)",
+            "discoverMailruCloud": "Storfa cwmwl Rwsiaidd gyda WebDAV (8 GB am ddim)",
+            "discoverMegacmdWebdav": "Pont WebDAV leol i MEGA drwy'r CLI swyddogol MEGAcmd. Dienw, yn rhedeg ar 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Storfa cwmwl OpenDrive drwy WebDAV",
+            "discoverS3Drive": "Cwmwl sy'n gydnaws ag S3 wedi'i adeiladu ar Storj (12 GB am ddim). Nid yw'r API S3 safonol yn datgelu'r cwota storio.",
+            "discoverYandexDiskWebdav": "Storfa cwmwl Yandex Disk drwy WebDAV (5 GB am ddim)"
         },
         "shortcuts": {
             "title": "Llwybrau Byr Bysellfwrdd",

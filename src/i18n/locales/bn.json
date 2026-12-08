@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: প্রতিটি প্রজেক্ট ব্রাঞ্চের জন্য S3-এর সাথে সামঞ্জস্যপূর্ণ স্টোরেজ (প্রতি প্রজেক্টে 5 GB ফ্রি)",
             "discoverPuter": "Puter ক্লাউড স্টোরেজ WebDAV-এর মাধ্যমে (200 MB ফ্রি, কোনো কার্ড লাগে না)",
             "discoverLifetimeCloud": "WebDAV-এর মাধ্যমে LifetimeCloud স্টোরেজ (1 GB ফ্রি, কার্ড ছাড়া)",
-            "discoverCoritan": "Coritan Object Storage: ৬টি অঞ্চলে S3-সামঞ্জস্যপূর্ণ স্টোরেজ (10 GB বিনামূল্যে, কার্ড লাগবে না)"
+            "discoverCoritan": "Coritan Object Storage: ৬টি অঞ্চলে S3-সামঞ্জস্যপূর্ণ স্টোরেজ (10 GB বিনামূল্যে, কার্ড লাগবে না)",
+            "discover4sharedWebdav": "WebDAV-এর মাধ্যমে 4shared ক্লাউড স্টোরেজ",
+            "discoverFilenDesktopS3": "লগ ইন করা Filen Desktop ইনস্ট্যান্সের সাথে স্থানীয় S3-সামঞ্জস্যপূর্ণ ব্রিজ। ডিফল্ট পোর্ট 1800, local.s3.filen.io-এর মাধ্যমে 127.0.0.1-এ চলে। পাথ-স্টাইল অ্যাড্রেসিং; আপনার Filen ড্রাইভের প্রতিটি শীর্ষ-স্তরের ফোল্ডার একটি বাকেট।",
+            "discoverFilenDesktopWebdav": "লগ ইন করা Filen Desktop ইনস্ট্যান্সের সাথে স্থানীয় WebDAV ব্রিজ। ডিফল্ট পোর্ট 1900, local.webdav.filen.io-এর মাধ্যমে 127.0.0.1-এ চলে।",
+            "discoverIbmCos": "S3-সামঞ্জস্যপূর্ণ অবজেক্ট স্টোরেজ (IBM Cloud ফ্রি টিয়ার)",
+            "discoverMailruCloud": "WebDAV সহ রাশিয়ান ক্লাউড স্টোরেজ (8 GB বিনামূল্যে)",
+            "discoverMegacmdWebdav": "অফিসিয়াল MEGAcmd CLI-এর মাধ্যমে MEGA-তে স্থানীয় WebDAV ব্রিজ। বেনামী, 127.0.0.1-এ চলে।",
+            "discoverOpenDriveWebdav": "WebDAV-এর মাধ্যমে OpenDrive ক্লাউড স্টোরেজ",
+            "discoverS3Drive": "Storj-এর উপর নির্মিত S3-সামঞ্জস্যপূর্ণ ক্লাউড (12 GB বিনামূল্যে)। স্টোরেজ কোটা স্ট্যান্ডার্ড S3 API দ্বারা প্রকাশ করা হয় না।",
+            "discoverYandexDiskWebdav": "WebDAV-এর মাধ্যমে Yandex Disk ক্লাউড স্টোরেজ (5 GB বিনামূল্যে)"
         },
         "shortcuts": {
             "title": "কীবোর্ড শর্টকাট",

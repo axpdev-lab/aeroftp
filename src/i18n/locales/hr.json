@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: pohrana kompatibilna sa S3 za svaku granu projekta (5 GB besplatno po projektu)",
             "discoverPuter": "Puter pohrana u oblaku putem WebDAV-a (200 MB besplatno, bez kartice)",
             "discoverLifetimeCloud": "LifetimeCloud pohrana putem WebDAV-a (1 GB besplatno, bez kartice)",
-            "discoverCoritan": "Coritan Object Storage: pohrana kompatibilna sa S3 u 6 regija (10 GB besplatno, bez kartice)"
+            "discoverCoritan": "Coritan Object Storage: pohrana kompatibilna sa S3 u 6 regija (10 GB besplatno, bez kartice)",
+            "discover4sharedWebdav": "4shared pohrana u oblaku putem WebDAV-a",
+            "discoverFilenDesktopS3": "Lokalni most kompatibilan s S3 prema prijavljenoj instanci Filen Desktop. Zadani port 1800, radi na 127.0.0.1 putem local.s3.filen.io. Adresiranje u stilu putanje; svaka mapa najviše razine na vašem Filen disku je bucket.",
+            "discoverFilenDesktopWebdav": "Lokalni WebDAV most prema prijavljenoj instanci Filen Desktop. Zadani port 1900, radi na 127.0.0.1 putem local.webdav.filen.io.",
+            "discoverIbmCos": "Objektna pohrana kompatibilna s S3 (besplatna razina IBM Cloud)",
+            "discoverMailruCloud": "Ruska pohrana u oblaku s WebDAV-om (8 GB besplatno)",
+            "discoverMegacmdWebdav": "Lokalni WebDAV most prema MEGA putem službenog MEGAcmd CLI-ja. Anoniman, radi na 127.0.0.1.",
+            "discoverOpenDriveWebdav": "OpenDrive pohrana u oblaku putem WebDAV-a",
+            "discoverS3Drive": "Oblak kompatibilan s S3 izgrađen na Storju (12 GB besplatno). Standardni S3 API ne prikazuje kvotu pohrane.",
+            "discoverYandexDiskWebdav": "Yandex Disk pohrana u oblaku putem WebDAV-a (5 GB besplatno)"
         },
         "shortcuts": {
             "title": "Tipkovnički prečaci",

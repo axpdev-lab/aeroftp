@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: S3-compatible na storage para sa bawat project branch (5 GB libre kada proyekto)",
             "discoverPuter": "Puter cloud storage sa pamamagitan ng WebDAV (200 MB libre, walang card)",
             "discoverLifetimeCloud": "Imbakan ng LifetimeCloud sa pamamagitan ng WebDAV (1 GB libre, walang card)",
-            "discoverCoritan": "Coritan Object Storage: storage na compatible sa S3 sa 6 rehiyon (10 GB libre, hindi kailangan ng card)"
+            "discoverCoritan": "Coritan Object Storage: storage na compatible sa S3 sa 6 rehiyon (10 GB libre, hindi kailangan ng card)",
+            "discover4sharedWebdav": "4shared cloud storage sa pamamagitan ng WebDAV",
+            "discoverFilenDesktopS3": "Lokal na S3-compatible na tulay papunta sa naka-log in na instance ng Filen Desktop. Default na port 1800, tumatakbo sa 127.0.0.1 sa pamamagitan ng local.s3.filen.io. Path-style na addressing; ang bawat top-level na folder ng iyong Filen drive ay isang bucket.",
+            "discoverFilenDesktopWebdav": "Lokal na WebDAV na tulay papunta sa naka-log in na instance ng Filen Desktop. Default na port 1900, tumatakbo sa 127.0.0.1 sa pamamagitan ng local.webdav.filen.io.",
+            "discoverIbmCos": "S3-compatible na object storage (libreng tier ng IBM Cloud)",
+            "discoverMailruCloud": "Russian na cloud storage na may WebDAV (8 GB libre)",
+            "discoverMegacmdWebdav": "Lokal na WebDAV na tulay papunta sa MEGA sa pamamagitan ng opisyal na MEGAcmd CLI. Anonymous, tumatakbo sa 127.0.0.1.",
+            "discoverOpenDriveWebdav": "OpenDrive cloud storage sa pamamagitan ng WebDAV",
+            "discoverS3Drive": "S3-compatible na cloud na binuo sa Storj (12 GB libre). Hindi inilalantad ng karaniwang S3 API ang storage quota.",
+            "discoverYandexDiskWebdav": "Yandex Disk cloud storage sa pamamagitan ng WebDAV (5 GB libre)"
         },
         "shortcuts": {
             "title": "Keyboard Shortcuts",

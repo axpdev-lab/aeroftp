@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage : stockage compatible avec S3 par branche de projet (5 GB gratuits par projet)",
             "discoverPuter": "Stockage cloud Puter via WebDAV (200 Mo gratuits, sans carte)",
             "discoverLifetimeCloud": "Stockage LifetimeCloud via WebDAV (1 GB gratuit, sans carte)",
-            "discoverCoritan": "Coritan Object Storage : stockage compatible S3 dans 6 régions (10 GB gratuits, sans carte)"
+            "discoverCoritan": "Coritan Object Storage : stockage compatible S3 dans 6 régions (10 GB gratuits, sans carte)",
+            "discover4sharedWebdav": "Stockage cloud 4shared via WebDAV",
+            "discoverFilenDesktopS3": "Passerelle locale compatible S3 vers une instance Filen Desktop connectée. Port par défaut 1800, s'exécute sur 127.0.0.1 via local.s3.filen.io. Adressage de type chemin ; chaque dossier de premier niveau de votre disque Filen est un bucket.",
+            "discoverFilenDesktopWebdav": "Passerelle WebDAV locale vers une instance Filen Desktop connectée. Port par défaut 1900, s'exécute sur 127.0.0.1 via local.webdav.filen.io.",
+            "discoverIbmCos": "Stockage objet compatible S3 (offre gratuite IBM Cloud)",
+            "discoverMailruCloud": "Stockage cloud russe avec WebDAV (8 GB gratuits)",
+            "discoverMegacmdWebdav": "Passerelle WebDAV locale vers MEGA via la CLI officielle MEGAcmd. Anonyme, s'exécute sur 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Stockage cloud OpenDrive via WebDAV",
+            "discoverS3Drive": "Cloud compatible S3 basé sur Storj (12 GB gratuits). Le quota de stockage n'est pas exposé par l'API S3 standard.",
+            "discoverYandexDiskWebdav": "Stockage cloud Yandex Disk via WebDAV (5 GB gratuits)"
         },
         "shortcuts": {
             "title": "Raccourcis clavier",

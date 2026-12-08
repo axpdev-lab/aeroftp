@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: ที่จัดเก็บข้อมูลที่เข้ากันได้กับ S3 ต่อสาขาโปรเจกต์ (5 GB ฟรีต่อโปรเจกต์)",
             "discoverPuter": "ที่เก็บข้อมูลคลาวด์ Puter ผ่าน WebDAV (200 MB ฟรี ไม่ต้องใช้บัตร)",
             "discoverLifetimeCloud": "พื้นที่จัดเก็บ LifetimeCloud ผ่าน WebDAV (ฟรี 1 GB, ไม่ต้องใช้บัตร)",
-            "discoverCoritan": "Coritan Object Storage: ที่เก็บข้อมูลที่เข้ากันได้กับ S3 ใน 6 ภูมิภาค (ฟรี 10 GB, ไม่ต้องใช้บัตร)"
+            "discoverCoritan": "Coritan Object Storage: ที่เก็บข้อมูลที่เข้ากันได้กับ S3 ใน 6 ภูมิภาค (ฟรี 10 GB, ไม่ต้องใช้บัตร)",
+            "discover4sharedWebdav": "พื้นที่จัดเก็บคลาวด์ 4shared ผ่าน WebDAV",
+            "discoverFilenDesktopS3": "บริดจ์ภายในที่เข้ากันได้กับ S3 ไปยัง Filen Desktop ที่ลงชื่อเข้าใช้แล้ว พอร์ตเริ่มต้น 1800 ทำงานบน 127.0.0.1 ผ่าน local.s3.filen.io การระบุที่อยู่แบบพาธ; โฟลเดอร์ระดับบนสุดแต่ละโฟลเดอร์ในไดรฟ์ Filen ของคุณคือหนึ่ง bucket",
+            "discoverFilenDesktopWebdav": "บริดจ์ WebDAV ภายในไปยัง Filen Desktop ที่ลงชื่อเข้าใช้แล้ว พอร์ตเริ่มต้น 1900 ทำงานบน 127.0.0.1 ผ่าน local.webdav.filen.io",
+            "discoverIbmCos": "พื้นที่จัดเก็บออบเจ็กต์ที่เข้ากันได้กับ S3 (ระดับฟรีของ IBM Cloud)",
+            "discoverMailruCloud": "พื้นที่จัดเก็บคลาวด์ของรัสเซียพร้อม WebDAV (ฟรี 8 GB)",
+            "discoverMegacmdWebdav": "บริดจ์ WebDAV ภายในไปยัง MEGA ผ่าน MEGAcmd CLI อย่างเป็นทางการ ไม่ระบุตัวตน ทำงานบน 127.0.0.1",
+            "discoverOpenDriveWebdav": "พื้นที่จัดเก็บคลาวด์ OpenDrive ผ่าน WebDAV",
+            "discoverS3Drive": "คลาวด์ที่เข้ากันได้กับ S3 สร้างบน Storj (ฟรี 12 GB) S3 API มาตรฐานไม่แสดงโควตาพื้นที่จัดเก็บ",
+            "discoverYandexDiskWebdav": "พื้นที่จัดเก็บคลาวด์ Yandex Disk ผ่าน WebDAV (ฟรี 5 GB)"
         },
         "shortcuts": {
             "title": "แป้นพิมพ์ลัด",

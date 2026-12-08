@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: S3-თან თავსებადი შენახვა თითოეული პროექტის ბრენჩისთვის (5 GB უფასო თითო პროექტზე)",
             "discoverPuter": "Puter-ის ღრუბლოვანი მეხსიერება WebDAV-ის მეშვეობით (200 MB უფასო, ბარათის გარეშე)",
             "discoverLifetimeCloud": "LifetimeCloud საცავი WebDAV-ის მეშვეობით (1 GB უფასო, ბარათის გარეშე)",
-            "discoverCoritan": "Coritan Object Storage: S3-თან თავსებადი საცავი 6 რეგიონში (10 GB უფასო, ბარათი არ არის საჭირო)"
+            "discoverCoritan": "Coritan Object Storage: S3-თან თავსებადი საცავი 6 რეგიონში (10 GB უფასო, ბარათი არ არის საჭირო)",
+            "discover4sharedWebdav": "4shared ღრუბლოვანი საცავი WebDAV-ით",
+            "discoverFilenDesktopS3": "ლოკალური S3-თავსებადი ხიდი შესულ Filen Desktop ეგზემპლართან. ნაგულისხმევი პორტი 1800, მუშაობს 127.0.0.1-ზე local.s3.filen.io-ის მეშვეობით. ბილიკის სტილის მისამართება; თქვენი Filen დისკის ყოველი ზედა დონის საქაღალდე არის bucket.",
+            "discoverFilenDesktopWebdav": "ლოკალური WebDAV ხიდი შესულ Filen Desktop ეგზემპლართან. ნაგულისხმევი პორტი 1900, მუშაობს 127.0.0.1-ზე local.webdav.filen.io-ის მეშვეობით.",
+            "discoverIbmCos": "S3-თავსებადი ობიექტური საცავი (IBM Cloud უფასო დონე)",
+            "discoverMailruCloud": "რუსული ღრუბლოვანი საცავი WebDAV-ით (8 GB უფასოდ)",
+            "discoverMegacmdWebdav": "ლოკალური WebDAV ხიდი MEGA-სთან ოფიციალური MEGAcmd CLI-ის მეშვეობით. ანონიმური, მუშაობს 127.0.0.1-ზე.",
+            "discoverOpenDriveWebdav": "OpenDrive ღრუბლოვანი საცავი WebDAV-ით",
+            "discoverS3Drive": "Storj-ზე აგებული S3-თავსებადი ღრუბელი (12 GB უფასოდ). საცავის კვოტა სტანდარტული S3 API-ით არ არის ხელმისაწვდომი.",
+            "discoverYandexDiskWebdav": "Yandex Disk ღრუბლოვანი საცავი WebDAV-ით (5 GB უფასოდ)"
         },
         "shortcuts": {
             "title": "კლავიატურის მალსახმობები",

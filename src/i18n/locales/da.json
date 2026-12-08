@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: S3-kompatibel lagring pr. projektgren (5 GB gratis pr. projekt)",
             "discoverPuter": "Puter-skystorage via WebDAV (200 MB gratis, intet kort)",
             "discoverLifetimeCloud": "LifetimeCloud-lagring via WebDAV (1 GB gratis, intet kort)",
-            "discoverCoritan": "Coritan Object Storage: S3-kompatibel lagring i 6 regioner (10 GB gratis, uden kort)"
+            "discoverCoritan": "Coritan Object Storage: S3-kompatibel lagring i 6 regioner (10 GB gratis, uden kort)",
+            "discover4sharedWebdav": "4shared cloudlager via WebDAV",
+            "discoverFilenDesktopS3": "Lokal S3-kompatibel bro til en logget ind Filen Desktop-instans. Standardport 1800, kører på 127.0.0.1 via local.s3.filen.io. Stibaseret adressering; hver mappe på øverste niveau i dit Filen-drev er en bucket.",
+            "discoverFilenDesktopWebdav": "Lokal WebDAV-bro til en logget ind Filen Desktop-instans. Standardport 1900, kører på 127.0.0.1 via local.webdav.filen.io.",
+            "discoverIbmCos": "S3-kompatibelt objektlager (IBM Cloud gratis niveau)",
+            "discoverMailruCloud": "Russisk cloudlager med WebDAV (8 GB gratis)",
+            "discoverMegacmdWebdav": "Lokal WebDAV-bro til MEGA via den officielle MEGAcmd CLI. Anonym, kører på 127.0.0.1.",
+            "discoverOpenDriveWebdav": "OpenDrive cloudlager via WebDAV",
+            "discoverS3Drive": "S3-kompatibel cloud bygget på Storj (12 GB gratis). Lagerkvoten eksponeres ikke af standard-S3 API'et.",
+            "discoverYandexDiskWebdav": "Yandex Disk cloudlager via WebDAV (5 GB gratis)"
         },
         "shortcuts": {
             "title": "Tastaturgenveje",

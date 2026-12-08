@@ -2055,7 +2055,7 @@
             "pcloudTooltip": "pCloud Drive - 10 GB bezplatného úložiska, regióny US/EU",
             "s3Tooltip": "S3-kompatibilné úložisko - AWS S3, MinIO, Cloudflare R2, Backblaze B2",
             "sftpTooltip": "SFTP cez SSH - bezpečný prenos súborov, podpora autentifikácie kľúčom",
-            "webdavTooltip": "Protokol WebDAV - kompatibilny s Nextcloud, CloudMe, Koofr, Synology NAS",
+            "webdavTooltip": "Protokol WebDAV - kompatibilný s Nextcloud, CloudMe, Koofr, Synology NAS",
             "insecureCertTitle": "Varovanie bezpecnosti",
             "insecureCertAccept": "Prija riziko",
             "zohoworkdriveDesc": "Tímové cloudové úložisko",
@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: úložisko kompatibilné s S3 pre každú vetvu projektu (5 GB zadarmo na projekt)",
             "discoverPuter": "Cloudové úložisko Puter cez WebDAV (200 MB zadarmo, bez karty)",
             "discoverLifetimeCloud": "Úložisko LifetimeCloud cez WebDAV (1 GB zadarmo, bez karty)",
-            "discoverCoritan": "Coritan Object Storage: úložisko kompatibilné s S3 v 6 regiónoch (10 GB zdarma, bez karty)"
+            "discoverCoritan": "Coritan Object Storage: úložisko kompatibilné s S3 v 6 regiónoch (10 GB zdarma, bez karty)",
+            "discover4sharedWebdav": "Cloudové úložisko 4shared cez WebDAV",
+            "discoverFilenDesktopS3": "Lokálny most kompatibilný s S3 k prihlásenej inštancii Filen Desktop. Predvolený port 1800, beží na 127.0.0.1 cez local.s3.filen.io. Adresovanie v štýle cesty; každý priečinok najvyššej úrovne na vašom disku Filen je bucket.",
+            "discoverFilenDesktopWebdav": "Lokálny WebDAV most k prihlásenej inštancii Filen Desktop. Predvolený port 1900, beží na 127.0.0.1 cez local.webdav.filen.io.",
+            "discoverIbmCos": "Objektové úložisko kompatibilné s S3 (bezplatná úroveň IBM Cloud)",
+            "discoverMailruCloud": "Ruské cloudové úložisko s WebDAV (8 GB zadarmo)",
+            "discoverMegacmdWebdav": "Lokálny WebDAV most k MEGA cez oficiálne MEGAcmd CLI. Anonymný, beží na 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Cloudové úložisko OpenDrive cez WebDAV",
+            "discoverS3Drive": "Cloud kompatibilný s S3 postavený na Storj (12 GB zadarmo). Kvóta úložiska nie je dostupná cez štandardné S3 API.",
+            "discoverYandexDiskWebdav": "Cloudové úložisko Yandex Disk cez WebDAV (5 GB zadarmo)"
         },
         "shortcuts": {
             "title": "Klávesové skratky",

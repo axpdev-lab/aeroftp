@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: сховище, сумісне з S3, для кожної гілки проєкту (5 GB безкоштовно на проєкт)",
             "discoverPuter": "Хмарне сховище Puter через WebDAV (200 МБ безкоштовно, без картки)",
             "discoverLifetimeCloud": "Сховище LifetimeCloud через WebDAV (1 GB безкоштовно, без картки)",
-            "discoverCoritan": "Coritan Object Storage: S3-сумісне сховище у 6 регіонах (10 GB безкоштовно, картка не потрібна)"
+            "discoverCoritan": "Coritan Object Storage: S3-сумісне сховище у 6 регіонах (10 GB безкоштовно, картка не потрібна)",
+            "discover4sharedWebdav": "Хмарне сховище 4shared через WebDAV",
+            "discoverFilenDesktopS3": "Локальний S3-сумісний міст до Filen Desktop із виконаним входом. Порт за замовчуванням 1800, працює на 127.0.0.1 через local.s3.filen.io. Адресація у стилі шляху; кожна папка верхнього рівня вашого диска Filen є бакетом.",
+            "discoverFilenDesktopWebdav": "Локальний WebDAV-міст до Filen Desktop із виконаним входом. Порт за замовчуванням 1900, працює на 127.0.0.1 через local.webdav.filen.io.",
+            "discoverIbmCos": "S3-сумісне об'єктне сховище (безкоштовний рівень IBM Cloud)",
+            "discoverMailruCloud": "Російське хмарне сховище з WebDAV (8 GB безкоштовно)",
+            "discoverMegacmdWebdav": "Локальний WebDAV-міст до MEGA через офіційний MEGAcmd CLI. Анонімний, працює на 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Хмарне сховище OpenDrive через WebDAV",
+            "discoverS3Drive": "S3-сумісна хмара на основі Storj (12 GB безкоштовно). Квота сховища не надається стандартним S3 API.",
+            "discoverYandexDiskWebdav": "Хмарне сховище Yandex Disk через WebDAV (5 GB безкоштовно)"
         },
         "shortcuts": {
             "title": "Грячі клавіші",

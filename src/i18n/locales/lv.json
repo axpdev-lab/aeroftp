@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: ar S3 saderīga krātuve katram projekta zaram (5 GB bez maksas par projektu)",
             "discoverPuter": "Puter mākoņdatu krātuve caur WebDAV (200 MB bez maksas, bez kartes)",
             "discoverLifetimeCloud": "LifetimeCloud krātuve, izmantojot WebDAV (1 GB bez maksas, bez kartes)",
-            "discoverCoritan": "Coritan Object Storage: ar S3 saderīga krātuve 6 reģionos (10 GB bez maksas, karte nav nepieciešama)"
+            "discoverCoritan": "Coritan Object Storage: ar S3 saderīga krātuve 6 reģionos (10 GB bez maksas, karte nav nepieciešama)",
+            "discover4sharedWebdav": "4shared mākoņkrātuve caur WebDAV",
+            "discoverFilenDesktopS3": "Lokāls ar S3 saderīgs tilts uz pierakstītu Filen Desktop instanci. Noklusējuma ports 1800, darbojas uz 127.0.0.1 caur local.s3.filen.io. Ceļa stila adresācija; katra jūsu Filen diska augstākā līmeņa mape ir bucket.",
+            "discoverFilenDesktopWebdav": "Lokāls WebDAV tilts uz pierakstītu Filen Desktop instanci. Noklusējuma ports 1900, darbojas uz 127.0.0.1 caur local.webdav.filen.io.",
+            "discoverIbmCos": "Ar S3 saderīga objektu krātuve (IBM Cloud bezmaksas līmenis)",
+            "discoverMailruCloud": "Krievijas mākoņkrātuve ar WebDAV (8 GB bez maksas)",
+            "discoverMegacmdWebdav": "Lokāls WebDAV tilts uz MEGA caur oficiālo MEGAcmd CLI. Anonīms, darbojas uz 127.0.0.1.",
+            "discoverOpenDriveWebdav": "OpenDrive mākoņkrātuve caur WebDAV",
+            "discoverS3Drive": "Ar S3 saderīgs mākonis, veidots uz Storj (12 GB bez maksas). Standarta S3 API neatklāj krātuves kvotu.",
+            "discoverYandexDiskWebdav": "Yandex Disk mākoņkrātuve caur WebDAV (5 GB bez maksas)"
         },
         "shortcuts": {
             "title": "Tastatūras saīsnes",

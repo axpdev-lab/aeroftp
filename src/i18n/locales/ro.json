@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: stocare compatibilă cu S3 pentru fiecare ramură de proiect (5 GB gratuite pe proiect)",
             "discoverPuter": "Stocare cloud Puter prin WebDAV (200 MB gratuit, fără card)",
             "discoverLifetimeCloud": "Stocare LifetimeCloud prin WebDAV (1 GB gratuit, fără card)",
-            "discoverCoritan": "Coritan Object Storage: stocare compatibilă S3 în 6 regiuni (10 GB gratuit, fără card)"
+            "discoverCoritan": "Coritan Object Storage: stocare compatibilă S3 în 6 regiuni (10 GB gratuit, fără card)",
+            "discover4sharedWebdav": "Stocare în cloud 4shared prin WebDAV",
+            "discoverFilenDesktopS3": "Punte locală compatibilă S3 către o instanță Filen Desktop autentificată. Port implicit 1800, rulează pe 127.0.0.1 prin local.s3.filen.io. Adresare în stil cale; fiecare dosar de nivel superior din unitatea ta Filen este un bucket.",
+            "discoverFilenDesktopWebdav": "Punte WebDAV locală către o instanță Filen Desktop autentificată. Port implicit 1900, rulează pe 127.0.0.1 prin local.webdav.filen.io.",
+            "discoverIbmCos": "Stocare de obiecte compatibilă S3 (nivel gratuit IBM Cloud)",
+            "discoverMailruCloud": "Stocare în cloud rusească cu WebDAV (8 GB gratuit)",
+            "discoverMegacmdWebdav": "Punte WebDAV locală către MEGA prin CLI-ul oficial MEGAcmd. Anonimă, rulează pe 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Stocare în cloud OpenDrive prin WebDAV",
+            "discoverS3Drive": "Cloud compatibil S3 construit pe Storj (12 GB gratuit). Cota de stocare nu este expusă de API-ul S3 standard.",
+            "discoverYandexDiskWebdav": "Stocare în cloud Yandex Disk prin WebDAV (5 GB gratuit)"
         },
         "shortcuts": {
             "title": "Scurtături tastatură",

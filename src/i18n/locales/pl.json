@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: magazyn zgodny z S3 dla każdej gałęzi projektu (5 GB bezpłatnie na projekt)",
             "discoverPuter": "Chmura Puter przez WebDAV (200 MB za darmo, bez karty)",
             "discoverLifetimeCloud": "Pamięć LifetimeCloud przez WebDAV (1 GB bezpłatnie, bez karty)",
-            "discoverCoritan": "Coritan Object Storage: pamięć masowa zgodna z S3 w 6 regionach (10 GB za darmo, bez karty)"
+            "discoverCoritan": "Coritan Object Storage: pamięć masowa zgodna z S3 w 6 regionach (10 GB za darmo, bez karty)",
+            "discover4sharedWebdav": "Pamięć w chmurze 4shared przez WebDAV",
+            "discoverFilenDesktopS3": "Lokalny most zgodny z S3 do zalogowanej instancji Filen Desktop. Domyślny port 1800, działa na 127.0.0.1 przez local.s3.filen.io. Adresowanie w stylu ścieżki; każdy folder najwyższego poziomu na dysku Filen jest bucketem.",
+            "discoverFilenDesktopWebdav": "Lokalny most WebDAV do zalogowanej instancji Filen Desktop. Domyślny port 1900, działa na 127.0.0.1 przez local.webdav.filen.io.",
+            "discoverIbmCos": "Pamięć obiektowa zgodna z S3 (darmowy plan IBM Cloud)",
+            "discoverMailruCloud": "Rosyjska pamięć w chmurze z WebDAV (8 GB za darmo)",
+            "discoverMegacmdWebdav": "Lokalny most WebDAV do MEGA przez oficjalne CLI MEGAcmd. Anonimowy, działa na 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Pamięć w chmurze OpenDrive przez WebDAV",
+            "discoverS3Drive": "Chmura zgodna z S3 zbudowana na Storj (12 GB za darmo). Limit miejsca nie jest udostępniany przez standardowe API S3.",
+            "discoverYandexDiskWebdav": "Pamięć w chmurze Yandex Disk przez WebDAV (5 GB za darmo)"
         },
         "shortcuts": {
             "title": "Skróty klawiszowe",

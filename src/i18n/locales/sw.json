@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: hifadhi inayooana na S3 kwa kila tawi la mradi (5 GB bure kwa mradi)",
             "discoverPuter": "Hifadhi ya wingu ya Puter kupitia WebDAV (MB 200 bila malipo, bila kadi)",
             "discoverLifetimeCloud": "Hifadhi ya LifetimeCloud kupitia WebDAV (1 GB bure, bila kadi)",
-            "discoverCoritan": "Coritan Object Storage: hifadhi inayooana na S3 katika maeneo 6 (10 GB bila malipo, kadi haihitajiki)"
+            "discoverCoritan": "Coritan Object Storage: hifadhi inayooana na S3 katika maeneo 6 (10 GB bila malipo, kadi haihitajiki)",
+            "discover4sharedWebdav": "Hifadhi ya wingu ya 4shared kupitia WebDAV",
+            "discoverFilenDesktopS3": "Daraja la ndani linalooana na S3 kwa Filen Desktop iliyoingia. Mlango chaguo-msingi 1800, inaendeshwa kwenye 127.0.0.1 kupitia local.s3.filen.io. Uelekezaji wa mtindo wa njia; kila folda ya ngazi ya juu ya hifadhi yako ya Filen ni bucket.",
+            "discoverFilenDesktopWebdav": "Daraja la WebDAV la ndani kwa Filen Desktop iliyoingia. Mlango chaguo-msingi 1900, inaendeshwa kwenye 127.0.0.1 kupitia local.webdav.filen.io.",
+            "discoverIbmCos": "Hifadhi ya vitu inayooana na S3 (kiwango cha bure cha IBM Cloud)",
+            "discoverMailruCloud": "Hifadhi ya wingu ya Kirusi yenye WebDAV (8 GB bure)",
+            "discoverMegacmdWebdav": "Daraja la WebDAV la ndani kwa MEGA kupitia MEGAcmd CLI rasmi. Bila jina, inaendeshwa kwenye 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Hifadhi ya wingu ya OpenDrive kupitia WebDAV",
+            "discoverS3Drive": "Wingu linalooana na S3 lililojengwa juu ya Storj (12 GB bure). Kiwango cha hifadhi hakionyeshwi na S3 API ya kawaida.",
+            "discoverYandexDiskWebdav": "Hifadhi ya wingu ya Yandex Disk kupitia WebDAV (5 GB bure)"
         },
         "shortcuts": {
             "title": "Njia za Mkato",

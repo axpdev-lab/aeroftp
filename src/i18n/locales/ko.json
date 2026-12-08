@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: 프로젝트 브랜치별 S3 호환 스토리지 (프로젝트당 5 GB 무료)",
             "discoverPuter": "WebDAV를 통한 Puter 클라우드 스토리지 (200 MB 무료, 카드 불필요)",
             "discoverLifetimeCloud": "WebDAV를 통한 LifetimeCloud 스토리지 (1 GB 무료, 카드 불필요)",
-            "discoverCoritan": "Coritan Object Storage: 6개 리전의 S3 호환 스토리지 (10 GB 무료, 카드 불필요)"
+            "discoverCoritan": "Coritan Object Storage: 6개 리전의 S3 호환 스토리지 (10 GB 무료, 카드 불필요)",
+            "discover4sharedWebdav": "WebDAV를 통한 4shared 클라우드 스토리지",
+            "discoverFilenDesktopS3": "로그인된 Filen Desktop 인스턴스에 대한 로컬 S3 호환 브리지입니다. 기본 포트 1800, local.s3.filen.io를 통해 127.0.0.1에서 실행됩니다. 경로 스타일 주소 지정. Filen 드라이브의 각 최상위 폴더가 버킷입니다.",
+            "discoverFilenDesktopWebdav": "로그인된 Filen Desktop 인스턴스에 대한 로컬 WebDAV 브리지입니다. 기본 포트 1900, local.webdav.filen.io를 통해 127.0.0.1에서 실행됩니다.",
+            "discoverIbmCos": "S3 호환 오브젝트 스토리지 (IBM Cloud 무료 티어)",
+            "discoverMailruCloud": "WebDAV를 지원하는 러시아 클라우드 스토리지 (8 GB 무료)",
+            "discoverMegacmdWebdav": "공식 MEGAcmd CLI를 통한 MEGA 로컬 WebDAV 브리지입니다. 익명, 127.0.0.1에서 실행됩니다.",
+            "discoverOpenDriveWebdav": "WebDAV를 통한 OpenDrive 클라우드 스토리지",
+            "discoverS3Drive": "Storj 기반 S3 호환 클라우드 (12 GB 무료). 저장 용량 할당량은 표준 S3 API로 제공되지 않습니다.",
+            "discoverYandexDiskWebdav": "WebDAV를 통한 Yandex Disk 클라우드 스토리지 (5 GB 무료)"
         },
         "shortcuts": {
             "title": "단축키",

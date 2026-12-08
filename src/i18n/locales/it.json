@@ -839,7 +839,16 @@
             "discoverNeon": "Neon Object Storage: archiviazione compatibile con S3 per branch di progetto (5 GB gratis per progetto)",
             "discoverPuter": "Archiviazione cloud Puter via WebDAV (200 MB gratis, senza carta)",
             "discoverLifetimeCloud": "Archiviazione LifetimeCloud tramite WebDAV (1 GB gratis, senza carta)",
-            "discoverCoritan": "Coritan Object Storage: archiviazione compatibile con S3 in 6 regioni (10 GB gratis, senza carta)"
+            "discoverCoritan": "Coritan Object Storage: archiviazione compatibile con S3 in 6 regioni (10 GB gratis, senza carta)",
+            "discover4sharedWebdav": "Archiviazione cloud 4shared tramite WebDAV",
+            "discoverFilenDesktopS3": "Bridge locale compatibile S3 verso un'istanza di Filen Desktop con accesso effettuato. Porta predefinita 1800, in esecuzione su 127.0.0.1 tramite local.s3.filen.io. Indirizzamento path-style; ogni cartella di primo livello del tuo drive Filen è un bucket.",
+            "discoverFilenDesktopWebdav": "Bridge WebDAV locale verso un'istanza di Filen Desktop con accesso effettuato. Porta predefinita 1900, in esecuzione su 127.0.0.1 tramite local.webdav.filen.io.",
+            "discoverIbmCos": "Archiviazione a oggetti compatibile S3 (piano gratuito IBM Cloud)",
+            "discoverMailruCloud": "Archiviazione cloud russa con WebDAV (8 GB gratuiti)",
+            "discoverMegacmdWebdav": "Bridge WebDAV locale verso MEGA tramite la CLI ufficiale MEGAcmd. Anonimo, in esecuzione su 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Archiviazione cloud OpenDrive tramite WebDAV",
+            "discoverS3Drive": "Cloud compatibile S3 basato su Storj (12 GB gratuiti). La quota di archiviazione non è esposta dall'API S3 standard.",
+            "discoverYandexDiskWebdav": "Archiviazione cloud Yandex Disk tramite WebDAV (5 GB gratuiti)"
         },
         "browser": {
             "remote": "Remoto",

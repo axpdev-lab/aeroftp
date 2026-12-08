@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: S3-kompatibilis tárhely projekti áganként (5 GB ingyen projektenként)",
             "discoverPuter": "Puter felhőalapú tároló WebDAV-on keresztül (200 MB ingyenes, kártya nélkül)",
             "discoverLifetimeCloud": "LifetimeCloud tárhely WebDAV-on keresztül (1 GB ingyen, kártya nélkül)",
-            "discoverCoritan": "Coritan Object Storage: S3-kompatibilis tárhely 6 régióban (10 GB ingyenes, kártya nélkül)"
+            "discoverCoritan": "Coritan Object Storage: S3-kompatibilis tárhely 6 régióban (10 GB ingyenes, kártya nélkül)",
+            "discover4sharedWebdav": "4shared felhőtárhely WebDAV-on keresztül",
+            "discoverFilenDesktopS3": "Helyi S3-kompatibilis híd egy bejelentkezett Filen Desktop példányhoz. Alapértelmezett port 1800, a 127.0.0.1 címen fut a local.s3.filen.io révén. Útvonal stílusú címzés; a Filen meghajtó minden legfelső szintű mappája egy bucket.",
+            "discoverFilenDesktopWebdav": "Helyi WebDAV-híd egy bejelentkezett Filen Desktop példányhoz. Alapértelmezett port 1900, a 127.0.0.1 címen fut a local.webdav.filen.io révén.",
+            "discoverIbmCos": "S3-kompatibilis objektumtároló (IBM Cloud ingyenes csomag)",
+            "discoverMailruCloud": "Orosz felhőtárhely WebDAV-val (8 GB ingyenes)",
+            "discoverMegacmdWebdav": "Helyi WebDAV-híd a MEGA-hoz a hivatalos MEGAcmd CLI-n keresztül. Névtelen, a 127.0.0.1 címen fut.",
+            "discoverOpenDriveWebdav": "OpenDrive felhőtárhely WebDAV-on keresztül",
+            "discoverS3Drive": "Storjra épülő S3-kompatibilis felhő (12 GB ingyenes). A tárhelykvótát a szabványos S3 API nem teszi elérhetővé.",
+            "discoverYandexDiskWebdav": "Yandex Disk felhőtárhely WebDAV-on keresztül (5 GB ingyenes)"
         },
         "shortcuts": {
             "title": "Billentyűparancsok",

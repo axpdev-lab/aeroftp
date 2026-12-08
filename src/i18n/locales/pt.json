@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: armazenamento compatível com S3 por ramificação de projeto (5 GB grátis por projeto)",
             "discoverPuter": "Armazenamento em nuvem Puter via WebDAV (200 MB grátis, sem cartão)",
             "discoverLifetimeCloud": "Armazenamento LifetimeCloud via WebDAV (1 GB grátis, sem cartão)",
-            "discoverCoritan": "Coritan Object Storage: armazenamento compatível com S3 em 6 regiões (10 GB grátis, sem cartão)"
+            "discoverCoritan": "Coritan Object Storage: armazenamento compatível com S3 em 6 regiões (10 GB grátis, sem cartão)",
+            "discover4sharedWebdav": "Armazenamento em nuvem 4shared via WebDAV",
+            "discoverFilenDesktopS3": "Ponte local compatível com S3 para uma instância do Filen Desktop com sessão iniciada. Porta padrão 1800, executa em 127.0.0.1 via local.s3.filen.io. Endereçamento em estilo de caminho; cada pasta de nível superior da sua unidade Filen é um bucket.",
+            "discoverFilenDesktopWebdav": "Ponte WebDAV local para uma instância do Filen Desktop com sessão iniciada. Porta padrão 1900, executa em 127.0.0.1 via local.webdav.filen.io.",
+            "discoverIbmCos": "Armazenamento de objetos compatível com S3 (nível gratuito do IBM Cloud)",
+            "discoverMailruCloud": "Armazenamento em nuvem russo com WebDAV (8 GB grátis)",
+            "discoverMegacmdWebdav": "Ponte WebDAV local para o MEGA via a CLI oficial MEGAcmd. Anônima, executa em 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Armazenamento em nuvem OpenDrive via WebDAV",
+            "discoverS3Drive": "Nuvem compatível com S3 construída sobre Storj (12 GB grátis). A cota de armazenamento não é exposta pela API S3 padrão.",
+            "discoverYandexDiskWebdav": "Armazenamento em nuvem Yandex Disk via WebDAV (5 GB grátis)"
         },
         "shortcuts": {
             "title": "Atalhos de Teclado",

@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: shrambe, združljive s S3, za vsako vejo projekta (5 GB brezplačno na projekt)",
             "discoverPuter": "Shranjevanje v oblaku Puter prek WebDAV-a (200 MB brezplačno, brez kartice)",
             "discoverLifetimeCloud": "Shramba LifetimeCloud prek WebDAV (1 GB brezplačno, brez kartice)",
-            "discoverCoritan": "Coritan Object Storage: shramba, združljiva z S3, v 6 regijah (10 GB brezplačno, brez kartice)"
+            "discoverCoritan": "Coritan Object Storage: shramba, združljiva z S3, v 6 regijah (10 GB brezplačno, brez kartice)",
+            "discover4sharedWebdav": "Shramba v oblaku 4shared prek WebDAV",
+            "discoverFilenDesktopS3": "Lokalni most, združljiv s S3, do prijavljenega primerka Filen Desktop. Privzeta vrata 1800, deluje na 127.0.0.1 prek local.s3.filen.io. Naslavljanje v slogu poti; vsaka mapa najvišje ravni na vašem pogonu Filen je bucket.",
+            "discoverFilenDesktopWebdav": "Lokalni WebDAV most do prijavljenega primerka Filen Desktop. Privzeta vrata 1900, deluje na 127.0.0.1 prek local.webdav.filen.io.",
+            "discoverIbmCos": "Objektna shramba, združljiva s S3 (brezplačna raven IBM Cloud)",
+            "discoverMailruCloud": "Ruska shramba v oblaku z WebDAV (8 GB brezplačno)",
+            "discoverMegacmdWebdav": "Lokalni WebDAV most do MEGA prek uradnega MEGAcmd CLI. Anonimen, deluje na 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Shramba v oblaku OpenDrive prek WebDAV",
+            "discoverS3Drive": "Oblak, združljiv s S3, zgrajen na Storj (12 GB brezplačno). Standardni S3 API ne razkrije kvote shrambe.",
+            "discoverYandexDiskWebdav": "Shramba v oblaku Yandex Disk prek WebDAV (5 GB brezplačno)"
         },
         "shortcuts": {
             "title": "Bližnjice na tipkovnici",

@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: S3-samhæft geymslupláss fyrir hverja verkgrein (5 GB ókeypis á verk)",
             "discoverPuter": "Skýjageymsla Puter um WebDAV (200 MB ókeypis, ekkert kort)",
             "discoverLifetimeCloud": "LifetimeCloud geymsla í gegnum WebDAV (1 GB ókeypis, ekkert kort)",
-            "discoverCoritan": "Coritan Object Storage: S3-samhæfð geymsla á 6 svæðum (10 GB ókeypis, ekkert greiðslukort nauðsynlegt)"
+            "discoverCoritan": "Coritan Object Storage: S3-samhæfð geymsla á 6 svæðum (10 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
+            "discover4sharedWebdav": "4shared skýjageymsla um WebDAV",
+            "discoverFilenDesktopS3": "Staðbundin S3-samhæfð brú að innskráðu Filen Desktop tilviki. Sjálfgefin gátt 1800, keyrir á 127.0.0.1 um local.s3.filen.io. Slóðarmiðuð vistfangagerð; hver efsta stigs mappa á Filen drifinu þínu er bucket.",
+            "discoverFilenDesktopWebdav": "Staðbundin WebDAV brú að innskráðu Filen Desktop tilviki. Sjálfgefin gátt 1900, keyrir á 127.0.0.1 um local.webdav.filen.io.",
+            "discoverIbmCos": "S3-samhæfð hlutageymsla (ókeypis þrep IBM Cloud)",
+            "discoverMailruCloud": "Rússnesk skýjageymsla með WebDAV (8 GB ókeypis)",
+            "discoverMegacmdWebdav": "Staðbundin WebDAV brú að MEGA um opinbera MEGAcmd CLI. Nafnlaus, keyrir á 127.0.0.1.",
+            "discoverOpenDriveWebdav": "OpenDrive skýjageymsla um WebDAV",
+            "discoverS3Drive": "S3-samhæft ský byggt á Storj (12 GB ókeypis). Staðlaða S3 API sýnir ekki geymslukvóta.",
+            "discoverYandexDiskWebdav": "Yandex Disk skýjageymsla um WebDAV (5 GB ókeypis)"
         },
         "shortcuts": {
             "title": "Keyboard Shortcuts",

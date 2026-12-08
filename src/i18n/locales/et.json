@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: S3-ga ühilduv salvestusruum iga projekti haru jaoks (5 GB tasuta projekti kohta)",
             "discoverPuter": "Puter pilvesalvestus WebDAV-i kaudu (200 MB tasuta, kaarti pole vaja)",
             "discoverLifetimeCloud": "LifetimeCloud salvestusruum WebDAV-i kaudu (1 GB tasuta, kaardita)",
-            "discoverCoritan": "Coritan Object Storage: S3-ühilduv salvestusruum 6 piirkonnas (10 GB tasuta, kaarti pole vaja)"
+            "discoverCoritan": "Coritan Object Storage: S3-ühilduv salvestusruum 6 piirkonnas (10 GB tasuta, kaarti pole vaja)",
+            "discover4sharedWebdav": "4shared pilvesalvestus WebDAV kaudu",
+            "discoverFilenDesktopS3": "Kohalik S3-ühilduv sild sisselogitud Filen Desktopi eksemplarini. Vaikeport 1800, töötab aadressil 127.0.0.1 läbi local.s3.filen.io. Teepõhine adresseerimine; iga Fileni draivi ülemise taseme kaust on bucket.",
+            "discoverFilenDesktopWebdav": "Kohalik WebDAV sild sisselogitud Filen Desktopi eksemplarini. Vaikeport 1900, töötab aadressil 127.0.0.1 läbi local.webdav.filen.io.",
+            "discoverIbmCos": "S3-ühilduv objektisalvestus (IBM Cloud tasuta tase)",
+            "discoverMailruCloud": "Venemaa pilvesalvestus WebDAV-toega (8 GB tasuta)",
+            "discoverMegacmdWebdav": "Kohalik WebDAV sild MEGA-sse ametliku MEGAcmd CLI kaudu. Anonüümne, töötab aadressil 127.0.0.1.",
+            "discoverOpenDriveWebdav": "OpenDrive pilvesalvestus WebDAV kaudu",
+            "discoverS3Drive": "Storjile ehitatud S3-ühilduv pilv (12 GB tasuta). Standardne S3 API salvestuskvooti ei avalda.",
+            "discoverYandexDiskWebdav": "Yandex Disk pilvesalvestus WebDAV kaudu (5 GB tasuta)"
         },
         "shortcuts": {
             "title": "Kiirklahvid",

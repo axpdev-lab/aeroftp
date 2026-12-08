@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: S3-compatibele opslag per projectbranch (5 GB gratis per project)",
             "discoverPuter": "Puter-cloudopslag via WebDAV (200 MB gratis, zonder kaart)",
             "discoverLifetimeCloud": "LifetimeCloud-opslag via WebDAV (1 GB gratis, geen kaart)",
-            "discoverCoritan": "Coritan Object Storage: S3-compatibele opslag in 6 regio's (10 GB gratis, geen kaart vereist)"
+            "discoverCoritan": "Coritan Object Storage: S3-compatibele opslag in 6 regio's (10 GB gratis, geen kaart vereist)",
+            "discover4sharedWebdav": "4shared-cloudopslag via WebDAV",
+            "discoverFilenDesktopS3": "Lokale S3-compatibele brug naar een aangemelde Filen Desktop-instantie. Standaardpoort 1800, draait op 127.0.0.1 via local.s3.filen.io. Padgebaseerde adressering; elke map op het hoogste niveau van je Filen-schijf is een bucket.",
+            "discoverFilenDesktopWebdav": "Lokale WebDAV-brug naar een aangemelde Filen Desktop-instantie. Standaardpoort 1900, draait op 127.0.0.1 via local.webdav.filen.io.",
+            "discoverIbmCos": "S3-compatibele objectopslag (gratis laag van IBM Cloud)",
+            "discoverMailruCloud": "Russische cloudopslag met WebDAV (8 GB gratis)",
+            "discoverMegacmdWebdav": "Lokale WebDAV-brug naar MEGA via de officiële MEGAcmd CLI. Anoniem, draait op 127.0.0.1.",
+            "discoverOpenDriveWebdav": "OpenDrive-cloudopslag via WebDAV",
+            "discoverS3Drive": "S3-compatibele cloud gebouwd op Storj (12 GB gratis). Het opslagquotum wordt niet weergegeven door de standaard S3 API.",
+            "discoverYandexDiskWebdav": "Yandex Disk-cloudopslag via WebDAV (5 GB gratis)"
         },
         "shortcuts": {
             "title": "Sneltoetsen",

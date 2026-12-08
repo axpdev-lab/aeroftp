@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: úložiště kompatibilní se S3 pro každou větev projektu (5 GB zdarma pro projekt)",
             "discoverPuter": "Cloudové úložiště Puter přes WebDAV (200 MB zdarma, bez karty)",
             "discoverLifetimeCloud": "Úložiště LifetimeCloud přes WebDAV (1 GB zdarma, bez karty)",
-            "discoverCoritan": "Coritan Object Storage: úložiště kompatibilní s S3 v 6 regionech (10 GB zdarma, bez karty)"
+            "discoverCoritan": "Coritan Object Storage: úložiště kompatibilní s S3 v 6 regionech (10 GB zdarma, bez karty)",
+            "discover4sharedWebdav": "Cloudové úložiště 4shared přes WebDAV",
+            "discoverFilenDesktopS3": "Místní most kompatibilní s S3 k přihlášené instanci Filen Desktop. Výchozí port 1800, běží na 127.0.0.1 přes local.s3.filen.io. Adresování ve stylu cesty; každá složka nejvyšší úrovně na vašem disku Filen je bucket.",
+            "discoverFilenDesktopWebdav": "Místní WebDAV most k přihlášené instanci Filen Desktop. Výchozí port 1900, běží na 127.0.0.1 přes local.webdav.filen.io.",
+            "discoverIbmCos": "Objektové úložiště kompatibilní s S3 (bezplatná úroveň IBM Cloud)",
+            "discoverMailruCloud": "Ruské cloudové úložiště s WebDAV (8 GB zdarma)",
+            "discoverMegacmdWebdav": "Místní WebDAV most k MEGA přes oficiální MEGAcmd CLI. Anonymní, běží na 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Cloudové úložiště OpenDrive přes WebDAV",
+            "discoverS3Drive": "Cloud kompatibilní s S3 postavený na Storj (12 GB zdarma). Kvóta úložiště není přes standardní S3 API dostupná.",
+            "discoverYandexDiskWebdav": "Cloudové úložiště Yandex Disk přes WebDAV (5 GB zdarma)"
         },
         "shortcuts": {
             "title": "Klávesové zkratky",

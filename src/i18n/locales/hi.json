@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: हर प्रोजेक्ट ब्रांच के लिए S3-संगत स्टोरेज (प्रति प्रोजेक्ट 5 GB मुफ़्त)",
             "discoverPuter": "WebDAV के माध्यम से Puter क्लाउड स्टोरेज (200 MB मुफ़्त, बिना कार्ड)",
             "discoverLifetimeCloud": "WebDAV के माध्यम से LifetimeCloud स्टोरेज (1 GB मुफ़्त, बिना कार्ड)",
-            "discoverCoritan": "Coritan Object Storage: 6 क्षेत्रों में S3-संगत स्टोरेज (10 GB मुफ़्त, कार्ड की आवश्यकता नहीं)"
+            "discoverCoritan": "Coritan Object Storage: 6 क्षेत्रों में S3-संगत स्टोरेज (10 GB मुफ़्त, कार्ड की आवश्यकता नहीं)",
+            "discover4sharedWebdav": "WebDAV के माध्यम से 4shared क्लाउड स्टोरेज",
+            "discoverFilenDesktopS3": "लॉग इन किए गए Filen Desktop इंस्टेंस के लिए स्थानीय S3-संगत ब्रिज। डिफ़ॉल्ट पोर्ट 1800, local.s3.filen.io के माध्यम से 127.0.0.1 पर चलता है। पाथ-स्टाइल एड्रेसिंग; आपकी Filen ड्राइव का प्रत्येक शीर्ष-स्तरीय फ़ोल्डर एक बकेट है।",
+            "discoverFilenDesktopWebdav": "लॉग इन किए गए Filen Desktop इंस्टेंस के लिए स्थानीय WebDAV ब्रिज। डिफ़ॉल्ट पोर्ट 1900, local.webdav.filen.io के माध्यम से 127.0.0.1 पर चलता है।",
+            "discoverIbmCos": "S3-संगत ऑब्जेक्ट स्टोरेज (IBM Cloud फ्री टियर)",
+            "discoverMailruCloud": "WebDAV के साथ रूसी क्लाउड स्टोरेज (8 GB मुफ़्त)",
+            "discoverMegacmdWebdav": "आधिकारिक MEGAcmd CLI के माध्यम से MEGA के लिए स्थानीय WebDAV ब्रिज। अनाम, 127.0.0.1 पर चलता है।",
+            "discoverOpenDriveWebdav": "WebDAV के माध्यम से OpenDrive क्लाउड स्टोरेज",
+            "discoverS3Drive": "Storj पर निर्मित S3-संगत क्लाउड (12 GB मुफ़्त)। मानक S3 API स्टोरेज कोटा प्रदर्शित नहीं करता।",
+            "discoverYandexDiskWebdav": "WebDAV के माध्यम से Yandex Disk क्लाउड स्टोरेज (5 GB मुफ़्त)"
         },
         "shortcuts": {
             "title": "कीबोर्ड शॉर्टकट",

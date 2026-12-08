@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: emmagatzematge compatible amb S3 per branca de projecte (5 GB gratuïts per projecte)",
             "discoverPuter": "Emmagatzematge al núvol Puter via WebDAV (200 MB gratis, sense targeta)",
             "discoverLifetimeCloud": "Emmagatzematge LifetimeCloud mitjançant WebDAV (1 GB gratuït, sense targeta)",
-            "discoverCoritan": "Coritan Object Storage: emmagatzematge compatible amb S3 en 6 regions (10 GB gratis, sense targeta)"
+            "discoverCoritan": "Coritan Object Storage: emmagatzematge compatible amb S3 en 6 regions (10 GB gratis, sense targeta)",
+            "discover4sharedWebdav": "Emmagatzematge al núvol 4shared via WebDAV",
+            "discoverFilenDesktopS3": "Pont local compatible amb S3 cap a una instància de Filen Desktop amb sessió iniciada. Port predeterminat 1800, s'executa a 127.0.0.1 via local.s3.filen.io. Adreçament d'estil ruta; cada carpeta de nivell superior del teu disc Filen és un bucket.",
+            "discoverFilenDesktopWebdav": "Pont WebDAV local cap a una instància de Filen Desktop amb sessió iniciada. Port predeterminat 1900, s'executa a 127.0.0.1 via local.webdav.filen.io.",
+            "discoverIbmCos": "Emmagatzematge d'objectes compatible amb S3 (nivell gratuït d'IBM Cloud)",
+            "discoverMailruCloud": "Emmagatzematge al núvol rus amb WebDAV (8 GB gratuïts)",
+            "discoverMegacmdWebdav": "Pont WebDAV local cap a MEGA mitjançant la CLI oficial MEGAcmd. Anònim, s'executa a 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Emmagatzematge al núvol OpenDrive via WebDAV",
+            "discoverS3Drive": "Núvol compatible amb S3 construït sobre Storj (12 GB gratuïts). L'API S3 estàndard no exposa la quota d'emmagatzematge.",
+            "discoverYandexDiskWebdav": "Emmagatzematge al núvol Yandex Disk via WebDAV (5 GB gratuïts)"
         },
         "shortcuts": {
             "title": "Dreceres de Teclat",

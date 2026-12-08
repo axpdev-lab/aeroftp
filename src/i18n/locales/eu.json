@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: S3-rekin bateragarria den biltegiratzea proiektu-adar bakoitzerako (5 GB doan proiektu bakoitzeko)",
             "discoverPuter": "Puter hodei-urrunera WebDAV bidez (200 MB doan, txartelik gabe)",
             "discoverLifetimeCloud": "LifetimeCloud biltegiratzea WebDAV bidez (1 GB doan, txartelik gabe)",
-            "discoverCoritan": "Coritan Object Storage: S3rekin bateragarria den biltegiratzea 6 eskualdetan (10 GB doan, txartelik gabe)"
+            "discoverCoritan": "Coritan Object Storage: S3rekin bateragarria den biltegiratzea 6 eskualdetan (10 GB doan, txartelik gabe)",
+            "discover4sharedWebdav": "4shared hodeiko biltegiratzea WebDAV bidez",
+            "discoverFilenDesktopS3": "S3rekin bateragarria den zubi lokala saioa hasita duen Filen Desktop instantzia batera. Ataka lehenetsia 1800, 127.0.0.1 helbidean exekutatzen da local.s3.filen.io bidez. Bide-estiloko helbideratzea; zure Filen unitateko goi-mailako karpeta bakoitza bucket bat da.",
+            "discoverFilenDesktopWebdav": "WebDAV zubi lokala saioa hasita duen Filen Desktop instantzia batera. Ataka lehenetsia 1900, 127.0.0.1 helbidean exekutatzen da local.webdav.filen.io bidez.",
+            "discoverIbmCos": "S3rekin bateragarria den objektu-biltegiratzea (IBM Cloud doako maila)",
+            "discoverMailruCloud": "Errusiako hodeiko biltegiratzea WebDAVekin (8 GB doan)",
+            "discoverMegacmdWebdav": "MEGArako WebDAV zubi lokala MEGAcmd CLI ofizialaren bidez. Anonimoa, 127.0.0.1 helbidean exekutatzen da.",
+            "discoverOpenDriveWebdav": "OpenDrive hodeiko biltegiratzea WebDAV bidez",
+            "discoverS3Drive": "Storj-en gainean eraikitako S3rekin bateragarria den hodeia (12 GB doan). S3 API estandarrak ez du biltegiratze-kuota erakusten.",
+            "discoverYandexDiskWebdav": "Yandex Disk hodeiko biltegiratzea WebDAV bidez (5 GB doan)"
         },
         "shortcuts": {
             "title": "Teklatu lasterbideak",

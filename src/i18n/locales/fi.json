@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: S3-yhteensopiva tallennus projektin haaroittain (5 GB ilmaiseksi projektia kohti)",
             "discoverPuter": "Puter-pilvitallennus WebDAVin kautta (200 MB ilmaiseksi, ei korttia)",
             "discoverLifetimeCloud": "LifetimeCloud-tallennustila WebDAVin kautta (1 GB ilmaiseksi, ei korttia)",
-            "discoverCoritan": "Coritan Object Storage: S3-yhteensopiva tallennustila 6 alueella (10 GB ilmaiseksi, ei korttia)"
+            "discoverCoritan": "Coritan Object Storage: S3-yhteensopiva tallennustila 6 alueella (10 GB ilmaiseksi, ei korttia)",
+            "discover4sharedWebdav": "4shared-pilvitallennus WebDAVin kautta",
+            "discoverFilenDesktopS3": "Paikallinen S3-yhteensopiva silta kirjautuneeseen Filen Desktop -instanssiin. Oletusportti 1800, toimii osoitteessa 127.0.0.1 local.s3.filen.io:n kautta. Polkutyylinen osoitus; jokainen Filen-asemasi ylimmän tason kansio on bucket.",
+            "discoverFilenDesktopWebdav": "Paikallinen WebDAV-silta kirjautuneeseen Filen Desktop -instanssiin. Oletusportti 1900, toimii osoitteessa 127.0.0.1 local.webdav.filen.io:n kautta.",
+            "discoverIbmCos": "S3-yhteensopiva objektitallennus (IBM Cloudin ilmainen taso)",
+            "discoverMailruCloud": "Venäläinen pilvitallennus WebDAV-tuella (8 GB ilmaiseksi)",
+            "discoverMegacmdWebdav": "Paikallinen WebDAV-silta MEGAan virallisen MEGAcmd CLI:n kautta. Anonyymi, toimii osoitteessa 127.0.0.1.",
+            "discoverOpenDriveWebdav": "OpenDrive-pilvitallennus WebDAVin kautta",
+            "discoverS3Drive": "Storjin päälle rakennettu S3-yhteensopiva pilvi (12 GB ilmaiseksi). Tavallinen S3 API ei näytä tallennuskiintiötä.",
+            "discoverYandexDiskWebdav": "Yandex Disk -pilvitallennus WebDAVin kautta (5 GB ilmaiseksi)"
         },
         "shortcuts": {
             "title": "Pikanäppäimet",

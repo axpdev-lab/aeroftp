@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: складиште компатибилно со S3 по гранка на проект (5 GB бесплатно по проект)",
             "discoverPuter": "Puter облачно складиште преку WebDAV (200 MB бесплатно, без картичка)",
             "discoverLifetimeCloud": "Складирање LifetimeCloud преку WebDAV (1 GB бесплатно, без картичка)",
-            "discoverCoritan": "Coritan Object Storage: складиште компатибилно со S3 во 6 региони (10 GB бесплатно, не е потребна картичка)"
+            "discoverCoritan": "Coritan Object Storage: складиште компатибилно со S3 во 6 региони (10 GB бесплатно, не е потребна картичка)",
+            "discover4sharedWebdav": "Облак складиште 4shared преку WebDAV",
+            "discoverFilenDesktopS3": "Локален S3-компатибилен мост кон најавена инстанца на Filen Desktop. Стандардна порта 1800, работи на 127.0.0.1 преку local.s3.filen.io. Адресирање во стил на патека; секоја папка од највисоко ниво на вашиот Filen диск е bucket.",
+            "discoverFilenDesktopWebdav": "Локален WebDAV мост кон најавена инстанца на Filen Desktop. Стандардна порта 1900, работи на 127.0.0.1 преку local.webdav.filen.io.",
+            "discoverIbmCos": "S3-компатибилно објектно складиште (бесплатно ниво на IBM Cloud)",
+            "discoverMailruCloud": "Руско облак складиште со WebDAV (8 GB бесплатно)",
+            "discoverMegacmdWebdav": "Локален WebDAV мост кон MEGA преку официјалниот MEGAcmd CLI. Анонимен, работи на 127.0.0.1.",
+            "discoverOpenDriveWebdav": "Облак складиште OpenDrive преку WebDAV",
+            "discoverS3Drive": "S3-компатибилен облак изграден на Storj (12 GB бесплатно). Квотата за складирање не е достапна преку стандардниот S3 API.",
+            "discoverYandexDiskWebdav": "Облак складиште Yandex Disk преку WebDAV (5 GB бесплатно)"
         },
         "shortcuts": {
             "title": "Кратенки на тастатура",

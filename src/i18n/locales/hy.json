@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage: S3-համատեղելի պահոց նախագծի յուրաքանչյուր ճյուղի համար (5 GB անվճար մեկ նախագծի համար)",
             "discoverPuter": "Puter-ի ամպային պահոցը WebDAV-ով (200 MB անվճար, առանց քարտի)",
             "discoverLifetimeCloud": "LifetimeCloud պահեստ WebDAV-ի միջոցով (1 GB անվճար, առանց քարտի)",
-            "discoverCoritan": "Coritan Object Storage: S3-ի հետ համատեղելի պահոց 6 տարածաշրջանում (10 GB անվճար, քարտ չի պահանջվում)"
+            "discoverCoritan": "Coritan Object Storage: S3-ի հետ համատեղելի պահոց 6 տարածաշրջանում (10 GB անվճար, քարտ չի պահանջվում)",
+            "discover4sharedWebdav": "4shared ամպային պահոց WebDAV-ի միջոցով",
+            "discoverFilenDesktopS3": "Տեղային S3-համատեղելի կամուրջ դեպի մուտք գործած Filen Desktop օրինակ։ Լռելյայն պորտ 1800, աշխատում է 127.0.0.1-ում local.s3.filen.io-ի միջոցով։ Ուղու ոճի հասցեավորում. ձեր Filen սկավառակի յուրաքանչյուր վերին մակարդակի թղթապանակ bucket է։",
+            "discoverFilenDesktopWebdav": "Տեղային WebDAV կամուրջ դեպի մուտք գործած Filen Desktop օրինակ։ Լռելյայն պորտ 1900, աշխատում է 127.0.0.1-ում local.webdav.filen.io-ի միջոցով։",
+            "discoverIbmCos": "S3-համատեղելի օբյեկտային պահոց (IBM Cloud անվճար փաթեթ)",
+            "discoverMailruCloud": "Ռուսական ամպային պահոց WebDAV-ով (8 GB անվճար)",
+            "discoverMegacmdWebdav": "Տեղային WebDAV կամուրջ դեպի MEGA պաշտոնական MEGAcmd CLI-ի միջոցով։ Անանուն, աշխատում է 127.0.0.1-ում։",
+            "discoverOpenDriveWebdav": "OpenDrive ամպային պահոց WebDAV-ի միջոցով",
+            "discoverS3Drive": "Storj-ի վրա կառուցված S3-համատեղելի ամպ (12 GB անվճար)։ Պահոցի քվոտան չի տրամադրվում ստանդարտ S3 API-ի կողմից։",
+            "discoverYandexDiskWebdav": "Yandex Disk ամպային պահոց WebDAV-ի միջոցով (5 GB անվճար)"
         },
         "shortcuts": {
             "title": "Ստեղնաշարի դյուրանցումներ",

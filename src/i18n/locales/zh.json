@@ -2277,7 +2277,16 @@
             "discoverNeon": "Neon Object Storage：按项目分支提供的 S3 兼容存储（每个项目免费 5 GB）",
             "discoverPuter": "通过WebDAV使用Puter云存储（200 MB免费，无需银行卡）",
             "discoverLifetimeCloud": "通过 WebDAV 的 LifetimeCloud 存储 (1 GB 免费，无需银行卡)",
-            "discoverCoritan": "Coritan Object Storage：覆盖 6 个区域的 S3 兼容存储（免费 10 GB，无需银行卡）"
+            "discoverCoritan": "Coritan Object Storage：覆盖 6 个区域的 S3 兼容存储（免费 10 GB，无需银行卡）",
+            "discover4sharedWebdav": "通过 WebDAV 访问 4shared 云存储",
+            "discoverFilenDesktopS3": "连接到已登录 Filen Desktop 实例的本地 S3 兼容桥接。默认端口 1800，通过 local.s3.filen.io 在 127.0.0.1 上运行。路径式寻址；Filen 云盘中的每个顶层文件夹都是一个存储桶。",
+            "discoverFilenDesktopWebdav": "连接到已登录 Filen Desktop 实例的本地 WebDAV 桥接。默认端口 1900，通过 local.webdav.filen.io 在 127.0.0.1 上运行。",
+            "discoverIbmCos": "S3 兼容对象存储（IBM Cloud 免费套餐）",
+            "discoverMailruCloud": "支持 WebDAV 的俄罗斯云存储（8 GB 免费）",
+            "discoverMegacmdWebdav": "通过官方 MEGAcmd CLI 连接 MEGA 的本地 WebDAV 桥接。匿名，在 127.0.0.1 上运行。",
+            "discoverOpenDriveWebdav": "通过 WebDAV 访问 OpenDrive 云存储",
+            "discoverS3Drive": "基于 Storj 构建的 S3 兼容云（12 GB 免费）。标准 S3 API 不提供存储配额信息。",
+            "discoverYandexDiskWebdav": "通过 WebDAV 访问 Yandex Disk 云存储（5 GB 免费）"
         },
         "shortcuts": {
             "title": "键盘快捷键",
