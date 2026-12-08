@@ -13,6 +13,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { withOverlayBusyLock } from './aerovaultOverlayBusy';
+import appSource from '../App.tsx?raw';
 
 describe('withOverlayBusyLock', () => {
     beforeEach(() => {
@@ -66,5 +67,20 @@ describe('withOverlayBusyLock', () => {
         expect(fn).not.toHaveBeenCalled();
         // Only the acquire call landed; release was never attempted.
         expect(mockInvoke).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('overlay data calls hold the session', () => {
+    // A file that takes longer than the overlay idle timeout lost its session
+    // to the sweeper, so the next file of the batch failed. Every overlay call
+    // that moves file data in the GUI runs under the busy lock.
+    it('wraps extract, add and copy in withOverlayBusyLock', () => {
+        const app = appSource;
+        for (const command of ['aerovault_overlay_extract_entry', 'aerovault_overlay_add_file', 'aerovault_overlay_copy_entry']) {
+            const calls = app.split(`'${command}'`).length - 1;
+            const wrapped = app.split(`withOverlayBusyLock(overlaySessionId, () => invoke<string>('${command}'`).length - 1;
+            expect(calls, command).toBeGreaterThan(0);
+            expect(wrapped, command).toBe(calls);
+        }
     });
 });
