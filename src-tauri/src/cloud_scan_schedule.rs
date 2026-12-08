@@ -57,10 +57,16 @@ pub fn pair_key(config: &CloudConfig) -> String {
     )
 }
 
+/// Minimum backoff before retrying a pending reconciliation scan whose
+/// previous attempt failed (e.g. offline/connect error; 7Abf1K).
+pub const FAILED_SCAN_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Default, Clone)]
 struct PairScanState {
     /// When the last full scan started (attempted, whatever its outcome).
     last_full_scan: Option<Instant>,
+    /// Earliest instant a failed pending full scan may be retried.
+    retry_after: Option<Instant>,
     /// What the provider said the last time a cycle connected.
     traits: Option<ProviderScanTraits>,
     /// Why a full scan was asked for and has not run yet.
@@ -98,12 +104,15 @@ impl ScanLedger {
     }
 
     /// Whether a full scan asked for outside the schedule (the watcher lost
-    /// events, a change too large) may run now: only the provider's floor
-    /// holds it back, not the user's interval.
+    /// events, a change too large) may run now: only the provider's floor and
+    /// any post-failure retry backoff hold it back, not the user's interval.
     pub fn full_scan_allowed(&self, key: &str, now: Instant) -> bool {
         let Some(state) = self.pairs.get(key) else {
             return true;
         };
+        if state.retry_after.is_some_and(|ready| now < ready) {
+            return false;
+        }
         match (state.last_full_scan, state.floor()) {
             (Some(last), Some(floor)) => now.saturating_duration_since(last) >= floor,
             _ => true,
@@ -135,9 +144,23 @@ impl ScanLedger {
 
     /// A full scan of the pair started at `at`: it answers any request.
     pub fn record_full_scan(&mut self, key: &str, at: Instant) {
+        self.record_full_scan_attempt(key, at, true);
+    }
+
+    /// Record a full-scan attempt at `at`. Always updates `last_full_scan` for
+    /// scan spacing, but clears a pending reconciliation request ONLY when
+    /// `succeeded` is true; on failure (e.g. connect error) keeps `pending`
+    /// armed with retry backoff so gap edits sync once connectivity returns
+    /// without needing a second watcher event (7Abf1K).
+    pub fn record_full_scan_attempt(&mut self, key: &str, at: Instant, succeeded: bool) {
         let state = self.pairs.entry(key.to_string()).or_default();
         state.last_full_scan = Some(at);
-        state.pending = None;
+        if succeeded {
+            state.pending = None;
+            state.retry_after = None;
+        } else if state.pending.is_some() {
+            state.retry_after = Some(at + FAILED_SCAN_RETRY_BACKOFF);
+        }
     }
 
     /// The pair keyed `from` connected and is now keyed `to`: a `~/...`
@@ -395,6 +418,48 @@ impl ChangeBacklog {
             );
         }
     }
+
+    /// Merge another backlog into `self`, preserving every pending path and
+    /// rename. Used to carry queued watcher changes across a Quit-triggered
+    /// worker restart (7AWzXr). Returns true if merging exceeded the cap and
+    /// requires a full scan instead.
+    pub fn merge_from(&mut self, other: ChangeBacklog) -> bool {
+        for (path, pending) in other.paths {
+            self.paths.entry(path).or_insert(pending);
+        }
+        for (rename, covered) in other.renames {
+            self.renames.entry(rename).or_insert(covered);
+        }
+        if self.paths.len() > BACKLOG_PATH_CAP || self.renames.len() > BACKLOG_PATH_CAP {
+            self.paths.clear();
+            self.renames.clear();
+            return true;
+        }
+        false
+    }
+}
+
+static PRESERVED_BACKLOG: LazyLock<Mutex<ChangeBacklog>> = LazyLock::new(Mutex::default);
+
+/// Stash unsynced watcher changes when a background worker exits so a
+/// restarted worker (after Quit cancel or timeout recovery) syncs them without
+/// waiting for a second filesystem event (7AWzXr).
+pub fn preserve_backlog(backlog: ChangeBacklog) -> bool {
+    if backlog.is_empty() {
+        return false;
+    }
+    let mut slot = PRESERVED_BACKLOG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slot.merge_from(backlog)
+}
+
+/// Take any watcher changes preserved from a previous worker exit.
+pub fn take_preserved_backlog() -> ChangeBacklog {
+    let mut slot = PRESERVED_BACKLOG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *slot)
 }
 
 /// What one pair does in a cycle.
