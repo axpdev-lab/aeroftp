@@ -1638,9 +1638,10 @@ async fn my_provider_connect(/* params */) -> Result<(), String> { ... }
 
 1. Add to `ProviderType` enum in TypeScript
 2. For a cloud provider, add its entry to `CLOUD_SERVICES` in `src/components/IntroHub/discoverData.ts` (grid view) and to `PROVIDER_CATALOG` in `src/components/providerCatalog.ts` (list view). `ProtocolSelector.tsx` is shown only while editing an FTP, FTPS, SFTP or SCP profile, so a card there does not appear in Add Service.
-3. Add connection form fields
-4. Add i18n keys (`protocol.myProvider`, `protocol.myProviderDesc`)
-5. Run `npm run i18n:sync` to propagate to 47 languages
+3. Map the card id to its description key in `DISCOVER_DESC_KEYS` (same file as `CLOUD_SERVICES`). Without it the card shows its English description in every language; `discoverData.test.ts` fails for a card with no mapping or a mapping to a missing key.
+4. Add connection form fields
+5. Add i18n keys (`protocol.myProvider`, `protocol.myProviderDesc`, and the card description key from step 3)
+6. Run `npm run i18n:sync` to propagate to 47 languages, then translate every new key in all of them
 
 ### Step 7: Test
 
