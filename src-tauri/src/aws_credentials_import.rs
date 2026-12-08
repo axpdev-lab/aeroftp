@@ -2843,6 +2843,7 @@ region = eu-west-1
 
     #[test]
     fn export_refuses_credentials_output_named_config_in_any_case() {
+        let _env = crate::test_env::lock();
         // Real hazard: uppercase `CONFIG` when lowercase `config` is absent.
         // `same_file` cannot fire because `config` does not exist; only the
         // case-folded `named_config` rule blocks the collision.
@@ -2859,6 +2860,7 @@ region = eu-west-1
 
     #[test]
     fn export_refuses_credentials_output_named_config_without_writing() {
+        let _env = crate::test_env::lock();
         // Real hazard: `config` does not exist yet, so `same_existing_file` is
         // false and only `named_config` prevents writing credentials into the
         // sibling config path.
@@ -3029,6 +3031,7 @@ region = eu-west-1
 
     #[test]
     fn credentials_written_under_a_side_file_name_are_never_replaced_by_the_config() {
+        let _env = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("config.aeroftp");
         // First export with no user config writes AeroFTP-marked credentials
@@ -3126,6 +3129,7 @@ region = eu-west-1
 
     #[test]
     fn a_profile_name_with_spaces_keeps_its_endpoint_for_the_aws_cli() {
+        let _env = crate::test_env::lock();
         let (outcome, dir) = export_named("My MinIO");
         assert_eq!(outcome.exported, 1, "{:?}", outcome.skipped);
         let config = std::fs::read_to_string(dir.path().join("config")).unwrap();
@@ -3137,6 +3141,7 @@ region = eu-west-1
 
     #[test]
     fn a_profile_name_no_config_header_carries_is_refused() {
+        let _env = crate::test_env::lock();
         for name in ["lab \"x\"", "lab\\x"] {
             let (outcome, dir) = export_named(name);
             assert_eq!(outcome.exported, 0, "{name}");
@@ -3486,6 +3491,7 @@ region = eu-west-1
 
     #[test]
     fn partial_write_after_config_persist_reports_written_config_without_secrets() {
+        let _env = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let cred_path = dir.path().join("credentials");
         let config_path = dir.path().join("config");
@@ -3644,6 +3650,7 @@ region = eu-west-1
     /// original endpoint.
     #[test]
     fn existing_pair_restores_previous_config_when_credentials_persist_fails() {
+        let _env = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let cred_path = dir.path().join("credentials");
         let config_path = dir.path().join("config");
@@ -3737,6 +3744,7 @@ region = eu-west-1
     /// from the same export.
     #[test]
     fn concurrent_exports_to_same_destination_pair_never_mix_config_and_credentials() {
+        let _env = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let cred_path = dir.path().join("credentials");
         let config_path = dir.path().join("config");
@@ -3887,6 +3895,7 @@ region = eu-west-1
     /// instead of deleting it.
     #[test]
     fn absent_config_racing_to_replace_restores_replaced_config_on_cred_failure() {
+        let _env = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let cred_path = dir.path().join("credentials");
         let config_path = dir.path().join("config");
@@ -3946,6 +3955,7 @@ region = eu-west-1
     /// instead of discarded and the newer `config` edit is preserved.
     #[test]
     fn late_credentials_race_propagates_config_rollback_failure() {
+        let _env = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let cred_path = dir.path().join("credentials");
         let config_path = dir.path().join("config");
@@ -3999,6 +4009,7 @@ region = eu-west-1
     /// is rolled back so no mismatched pair is left behind.
     #[test]
     fn side_file_config_is_rolled_back_when_credentials_persist_fails() {
+        let _env = crate::test_env::lock();
         // Case A: newly created `config.aeroftp` is removed on credentials failure.
         let dir_a = tempfile::tempdir().unwrap();
         let cred_a = dir_a.path().join("credentials");
@@ -4091,6 +4102,7 @@ region = eu-west-1
     /// external edit after publication is preserved.
     #[test]
     fn rollback_preserves_post_publication_config_edit() {
+        let _env = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let cred_path = dir.path().join("credentials");
         let config_path = dir.path().join("config");
@@ -4433,6 +4445,72 @@ region = eu-west-1
         );
         assert_eq!(lock_dir, data_root.join("locks").as_path());
         assert_ne!(lock_dir, std::env::temp_dir().as_path());
+    }
+
+    /// Every test in this file and in `bridge_export_endpoint_tests.rs` that
+    /// reaches the AWS export lock holds `crate::test_env::lock()`. The lock
+    /// directory follows the data root, which in test builds follows
+    /// XDG_CONFIG_HOME, and the XDG tests remove their tempdir while another
+    /// test may be creating its lock inside it. `import_pair` takes the lock
+    /// itself, so a test that calls it counts as holding it.
+    #[test]
+    fn every_test_reaching_the_aws_export_lock_holds_the_env_lock() {
+        // Names without "(": the call form is built below, so this test's own
+        // list does not match itself.
+        const REACH: [&str; 8] = [
+            "export_aws_credentials",
+            "persist_aws_export_pair",
+            "aws_export_lock_path",
+            "acquire_aws_export_file_lock",
+            "aws_export_lock_dir",
+            "export_static",
+            "export_static_to",
+            "export_named",
+        ];
+        let sources = [
+            (
+                "aws_credentials_import.rs",
+                include_str!("aws_credentials_import.rs"),
+                "\n    }\n",
+            ),
+            (
+                "bridge_export_endpoint_tests.rs",
+                include_str!("bridge_export_endpoint_tests.rs"),
+                "\n}\n",
+            ),
+        ];
+        let test_attr = concat!("#[", "test]");
+        let mut checked = 0;
+        let mut missing = Vec::new();
+        for (file, source, closing) in sources {
+            for chunk in source.split(test_attr).skip(1) {
+                let Some(start) = chunk.find("fn ") else {
+                    continue;
+                };
+                let name: String = chunk[start + 3..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                let body = chunk.find(closing).map_or(chunk, |end| &chunk[..end]);
+                let reaches = REACH.iter().any(|r| body.contains(&format!("{r}(")));
+                if !reaches {
+                    continue;
+                }
+                checked += 1;
+                let holds = body.contains("test_env::lock()") || body.contains("import_pair(");
+                if !holds {
+                    missing.push(format!("{file}: {name}"));
+                }
+            }
+        }
+        assert!(
+            checked >= 40,
+            "the guard found only {checked} tests: the scan is broken"
+        );
+        assert!(
+            missing.is_empty(),
+            "tests reaching the AWS export lock without crate::test_env::lock(): {missing:?}"
+        );
     }
 
     // ---- PR #1613 review round + NAS 2266 regression tests ----
@@ -5603,6 +5681,7 @@ region = eu-west-1
     #[test]
     fn late_credentials_race_restores_replaced_side_credentials_even_when_active_config_rollback_fails(
     ) {
+        let _env = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let cred_path = dir.path().join("credentials");
         let cfg_path = dir.path().join("config");
@@ -5796,6 +5875,7 @@ region = eu-west-1
     /// free pair slot. The old pair is never split.
     #[test]
     fn export_side_pair_survives_write_time_collision_without_splitting_old_pair() {
+        let _env = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let cred = dir.path().join("credentials");
         let cfg = dir.path().join("config");
@@ -5887,6 +5967,7 @@ region = eu-west-1
     /// holds an older owned side file.
     #[test]
     fn config_redirect_replans_both_files_as_one_pair() {
+        let _env = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let cred = dir.path().join("credentials");
         let cfg = dir.path().join("config");
@@ -5960,6 +6041,7 @@ region = eu-west-1
     /// stay untouched.
     #[test]
     fn credentials_redirect_replans_both_files_as_one_pair() {
+        let _env = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let cred = dir.path().join("credentials");
         let cfg = dir.path().join("config");
@@ -6551,6 +6633,7 @@ region = eu-west-1
     /// matched pair before any credentials write.
     #[test]
     fn an_active_config_redirect_replans_before_any_active_credentials_write() {
+        let _env = crate::test_env::lock();
         let dir = tempfile::tempdir().unwrap();
         let cred = dir.path().join("credentials");
         let cfg = dir.path().join("config");
