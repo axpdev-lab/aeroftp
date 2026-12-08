@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+/**
+ * localStorage keys that older versions wrote and nothing reads any more.
+ * They are deleted at startup so data a retired feature left behind does
+ * not stay on the user's disk.
+ *
+ * - `aeroftp-terminal-scrollback`: the terminal saved every tab's output here
+ *   in plain text on close (up to 500 KB) and never restored it. Terminal
+ *   output can hold secrets, so the copy is removed rather than kept.
+ */
+export const RETIRED_LOCAL_STORAGE_KEYS: readonly string[] = [
+    'aeroftp-terminal-scrollback',
+];
+
+export function purgeRetiredLocalStorageKeys(storage: Pick<Storage, 'removeItem'> = localStorage): void {
+    for (const key of RETIRED_LOCAL_STORAGE_KEYS) {
+        try {
+            storage.removeItem(key);
+        } catch {
+            // Storage unavailable: nothing to purge.
+        }
+    }
+}
