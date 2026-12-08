@@ -2781,6 +2781,7 @@ impl B2Provider {
         let mut out = Vec::new();
         let mut start: Option<String> = None;
         let mut first_call = true;
+        let mut cursors_seen = std::collections::HashSet::new();
         loop {
             let page = match self
                 .list_unfinished_large_files_page(start.as_deref(), DEFAULT_LIST_PAGE)
@@ -2806,7 +2807,16 @@ impl B2Provider {
                 });
             }
             match page.next_file_id {
-                Some(next) if !next.is_empty() => start = Some(next),
+                Some(next) if !next.is_empty() => {
+                    // A server that answers a cursor already followed would
+                    // page for ever: stop with an error, not a partial list.
+                    if !cursors_seen.insert(next.clone()) {
+                        return Err(ProviderError::ServerError(format!(
+                            "b2_list_unfinished_large_files answered the cursor {next} twice"
+                        )));
+                    }
+                    start = Some(next);
+                }
                 _ => break,
             }
         }
@@ -8475,6 +8485,22 @@ mod tests {
                         .to_string()
                         .into_response();
                     }
+                    if uri.path().ends_with("b2_list_unfinished_large_files") {
+                        let next_id = match next {
+                            NextCursor::Repeat => serde_json::json!("big-cursor"),
+                            _ => serde_json::Value::Null,
+                        };
+                        return serde_json::json!({
+                            "files": [
+                                {"fileId": "big-1", "fileName": "dir/a.bin",
+                                 "uploadTimestamp": 1_794_841_500_000u64},
+                                {"fileId": "big-2", "fileName": "dirx/b.bin"}
+                            ],
+                            "nextFileId": next_id
+                        })
+                        .to_string()
+                        .into_response();
+                    }
                     if uri.path().ends_with("b2_download_file_by_id") {
                         if uri.query().is_some_and(|q| q.contains("fileId=part")) {
                             return (axum::http::StatusCode::PARTIAL_CONTENT, "wh").into_response();
@@ -8939,6 +8965,42 @@ mod tests {
             .await
             .expect("a whole body is saved");
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "whole");
+    }
+
+    /// Unfinished uploads are listed for the folder asked only (not a
+    /// sibling sharing its prefix), and a server that answers the same
+    /// cursor again ends the listing with an error after the second page
+    /// instead of paging for ever.
+    #[tokio::test]
+    async fn unfinished_uploads_keep_the_folder_and_stop_on_a_repeated_cursor() {
+        let (mut provider, _) = b2_version_reader_double(NextCursor::End).await;
+        let uploads = provider
+            .list_abandoned_uploads("/dir")
+            .await
+            .unwrap()
+            .expect("B2 lists abandoned uploads");
+        assert_eq!(
+            uploads,
+            [AbandonedUpload {
+                id: "big-1".into(),
+                path: "/dir/a.bin".into(),
+                started_at_millis: Some(1_794_841_500_000),
+            }]
+        );
+
+        let (mut provider, seen) = b2_version_reader_double(NextCursor::Repeat).await;
+        let listed = provider.list_abandoned_uploads("/dir").await;
+        assert!(
+            matches!(&listed, Err(ProviderError::ServerError(m)) if m.contains("twice")),
+            "{listed:?}"
+        );
+        let pages = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("b2_list_unfinished_large_files"))
+            .count();
+        assert_eq!(pages, 2, "{:?}", seen.lock().unwrap());
     }
 
     /// A listing that answers the same cursor again ends with an error

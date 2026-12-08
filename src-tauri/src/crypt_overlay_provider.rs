@@ -82,8 +82,8 @@ use crate::aerocrypt::overlay::{self, OverlayConfig};
 use crate::aerocrypt::{names, KEY_SIZE};
 use crate::crypt_compare::{rclone_decrypted_size, OverlayUnlockParams};
 use crate::providers::{
-    ChecksumCapability, FileVersion, ProviderError, ProviderType, RemoteEntry, StorageProvider,
-    TrashEntry,
+    AbandonedUpload, ChecksumCapability, FileVersion, ProviderError, ProviderType, RemoteEntry,
+    StorageProvider, TrashEntry,
 };
 use crate::rclone_crypt::{self, FilenameEncryption, RcloneCryptKeys};
 
@@ -2066,6 +2066,28 @@ impl StorageProvider for CryptOverlayProvider {
 
     fn supports_version_restore(&self) -> bool {
         self.inner.supports_version_restore()
+    }
+
+    async fn list_abandoned_uploads(
+        &mut self,
+        path: &str,
+    ) -> Result<Option<Vec<AbandonedUpload>>, ProviderError> {
+        self.settle_scope_alias().await?;
+        let enc = self.map(path, true, AccessKind::Read)?;
+        let Some(mut uploads) = self.inner.list_abandoned_uploads(&enc).await? else {
+            return Ok(None);
+        };
+        // An upload's name is the object it would have become: decoded like
+        // a listed file, only below the anchor.
+        for upload in &mut uploads {
+            let wire = self.unalias(&upload.path).into_owned();
+            upload.path = decode_scoped(&self.keys, &self.scope, &wire, false);
+        }
+        Ok(Some(uploads))
+    }
+
+    async fn cancel_abandoned_upload(&mut self, id: &str) -> Result<(), ProviderError> {
+        self.inner.cancel_abandoned_upload(id).await
     }
 
     async fn list_versions(&mut self, path: &str) -> Result<Vec<FileVersion>, ProviderError> {
@@ -8028,6 +8050,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct WireLog {
         seen: Mutex<Vec<String>>,
+        /// What `list_abandoned_uploads` answers, paths as on the wire.
+        abandoned: Vec<AbandonedUpload>,
         /// The folder a `cd` entered, as given (`/` before any); `cd_up`
         /// drops its last step as written and is logged as `<cdup>`.
         cwd: Option<String>,
@@ -8062,6 +8086,17 @@ pub(crate) mod tests {
     impl StorageProvider for WireLog {
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
+        }
+        async fn list_abandoned_uploads(
+            &mut self,
+            path: &str,
+        ) -> Result<Option<Vec<AbandonedUpload>>, ProviderError> {
+            self.saw(&[path]);
+            Ok(Some(self.abandoned.clone()))
+        }
+        async fn cancel_abandoned_upload(&mut self, id: &str) -> Result<(), ProviderError> {
+            self.saw(&[id]);
+            Ok(())
         }
         fn provider_type(&self) -> ProviderType {
             ProviderType::S3
@@ -8301,6 +8336,47 @@ pub(crate) mod tests {
                 Some(&b"deep single"[..]),
                 "{label}"
             );
+        }
+    }
+
+    /// Abandoned uploads go through the overlay like a listing: the folder
+    /// is asked for by its wire name, the uploads below the anchor come back
+    /// as plaintext paths, one outside it as the provider wrote it, and a
+    /// cancel reaches the provider by the provider's own upload id.
+    #[tokio::test]
+    async fn abandoned_uploads_are_listed_and_cancelled_through_the_overlay() {
+        for (label, keys) in both_kinds() {
+            let mut p = CryptOverlayProvider::new(Box::new(WireLog::default()), keys, "/Vault");
+            let wire_dir = p.map("/Vault/docs", true, AccessKind::Read).unwrap();
+            let wire_file = p
+                .map("/Vault/docs/big.bin", false, AccessKind::Read)
+                .unwrap();
+            assert_ne!(wire_file, "/Vault/docs/big.bin", "{label}");
+            let log = p.inner.as_any_mut().downcast_mut::<WireLog>().unwrap();
+            log.abandoned = vec![
+                AbandonedUpload {
+                    id: "up-in".into(),
+                    path: wire_file.clone(),
+                    started_at_millis: Some(1),
+                },
+                AbandonedUpload {
+                    id: "up-out".into(),
+                    path: "/public/x.bin".into(),
+                    started_at_millis: None,
+                },
+            ];
+            let uploads = p
+                .list_abandoned_uploads("/Vault/docs")
+                .await
+                .unwrap()
+                .expect("the inner provider supports it");
+            let paths: Vec<&str> = uploads.iter().map(|u| u.path.as_str()).collect();
+            assert_eq!(paths, ["/Vault/docs/big.bin", "/public/x.bin"], "{label}");
+            assert_eq!(uploads[0].started_at_millis, Some(1), "{label}");
+            p.cancel_abandoned_upload("up-in").await.unwrap();
+            let log = p.inner.as_any_mut().downcast_mut::<WireLog>().unwrap();
+            let seen = std::mem::take(&mut *log.seen.lock().unwrap());
+            assert_eq!(seen, [wire_dir.as_str(), "up-in"], "{label}");
         }
     }
 

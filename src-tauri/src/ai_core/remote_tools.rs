@@ -3772,7 +3772,9 @@ fn abandoned_min_age_secs(args: &Value) -> Result<i64, ToolError> {
     if !secs.is_finite() || hours < 0.0 || secs > (i64::MAX / 1000) as f64 {
         return Err(invalid());
     }
-    Ok(secs as i64)
+    // Round up: a fractional threshold never shrinks to a smaller one, so
+    // 0.0001 h is 1 s, not 0 s (which would make every upload stale).
+    Ok(secs.ceil() as i64)
 }
 
 /// The `abandoned_*` JSON fragment of a cleanup report: counts of every
@@ -8283,6 +8285,28 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// A fractional threshold rounds up, never down to zero: 0.0001 h is
+    /// 1 s, so an upload started a moment ago stays and one 2 s old goes.
+    #[tokio::test]
+    async fn cleanup_rounds_a_fractional_min_age_up() {
+        assert_eq!(
+            abandoned_min_age_secs(&json!({"min_age_hours": 0.0001})).unwrap(),
+            1
+        );
+        let mut backend = FakeBackend::sample();
+        backend.abandoned = Some(Ok(vec![
+            abandoned("up-fresh", "/big/fresh.bin", Some(0.1 / 3600.0)),
+            abandoned("up-old", "/big/old.bin", Some(2.0 / 3600.0)),
+        ]));
+        let backend = Arc::new(backend);
+        let ctx = test_ctx(Arc::clone(&backend));
+        let args =
+            json!({"server": "srv", "path": "/root", "dry_run": false, "min_age_hours": 0.0001});
+        let report = cleanup(&ctx, &args).await.expect("cleanup runs");
+        assert_eq!(report["abandoned_min_age_secs"], 1, "{report}");
+        assert_eq!(*backend.abandoned_cancelled.lock().unwrap(), ["up-old"]);
     }
 
     /// A real run cancels only the uploads proven stale, one by one, even
