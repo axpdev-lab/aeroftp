@@ -5975,6 +5975,64 @@ pub(crate) mod tests {
         }
     }
 
+    /// A folder inside the start folder can be entered in every spelling the
+    /// overlay hands the session: under a URL that already ends in the files
+    /// root with the start folder saved in the full form, and under a start
+    /// folder written relative. A folder above the start folder is still
+    /// refused.
+    #[tokio::test]
+    async fn an_overlay_folder_inside_the_start_folder_is_entered_in_every_spelling() {
+        let keys = rclone_keys(FilenameEncryption::Standard, true, "");
+        let sub = keys.encode_name("Sub", true).unwrap();
+
+        let server =
+            NextcloudStandIn::start(&[("Docs", true), (&format!("Docs/{sub}"), true)]).await;
+        let webdav = server
+            .provider_at(
+                &format!("{}{NC_ROOT}", server.origin),
+                Some(&format!("{NC_ROOT}Docs")),
+            )
+            .await;
+        let mut overlay =
+            CryptOverlayProvider::new(Box::new(webdav), keys.clone(), &format!("{NC_ROOT}Docs"));
+        for target in [
+            format!("{NC_ROOT}Docs/Sub"),
+            "/Docs/Sub".to_string(),
+            format!("{NC_ROOT}Docs"),
+            "/Docs".to_string(),
+        ] {
+            overlay
+                .cd(&target)
+                .await
+                .unwrap_or_else(|e| panic!("{target}: {e}"));
+        }
+        for above in [NC_ROOT, "/Other"] {
+            assert!(overlay.inner.cd(above).await.is_err(), "{above}");
+        }
+
+        let server =
+            NextcloudStandIn::start_plain(&[("docs", true), (&format!("docs/{sub}"), true)]).await;
+        let config = crate::providers::WebDavConfig {
+            url: server.origin.clone(),
+            username: "user".to_string(),
+            password: secrecy::SecretString::from("pass".to_string()),
+            initial_path: Some("docs".to_string()),
+            provider_id: None,
+            verify_cert: true,
+            anonymous: false,
+        };
+        let mut webdav = crate::providers::webdav::WebDavProvider::new(config).unwrap();
+        webdav.connect().await.unwrap();
+        let mut overlay = CryptOverlayProvider::new(Box::new(webdav), keys, "docs");
+        for target in ["docs/Sub", "/docs/Sub", "/Sub", "docs", "/docs"] {
+            overlay
+                .cd(target)
+                .await
+                .unwrap_or_else(|e| panic!("{target}: {e}"));
+        }
+        assert!(overlay.inner.cd("/other").await.is_err());
+    }
+
     /// A whole-account overlay on a root found at connect anchors at that
     /// root: a listing of `/` and of the root decodes the same names, an
     /// upload in either spelling lands encoded directly under the root, and

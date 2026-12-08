@@ -2002,6 +2002,18 @@ impl WebDavProvider {
         }
     }
 
+    /// `path` in the spelling the `cd` boundary compares: a files root the URL
+    /// carries is read from the URL, and a relative folder (`docs`) is the
+    /// absolute folder (`/docs`) a request names.
+    fn boundary_form(&self, path: &str) -> String {
+        let path = self.without_url_files_root(path);
+        if path.is_empty() || path.starts_with('/') {
+            path
+        } else {
+            format!("/{path}")
+        }
+    }
+
     /// Compose a caller path under the auto-detected `server_root`.
     ///
     /// On Nextcloud / ownCloud the real WebDAV root lives under a versioned
@@ -6088,7 +6100,13 @@ impl StorageProvider for WebDavProvider {
             .unwrap_or("/")
             .to_string();
         let path = if path == "/" { root.as_str() } else { path };
-        if path_violates_root(path, boundary) {
+        // The target and the boundary are compared in the spelling a request
+        // names (`canonical_path` hands the overlay the short form under a URL
+        // that carries the files root, and `/docs` for a start folder written
+        // `docs`), so a folder inside the start folder is inside it however
+        // either is written.
+        let bounded = boundary.map(|b| self.boundary_form(b));
+        if path_violates_root(&self.boundary_form(path), bounded.as_deref()) {
             return Err(ProviderError::InvalidPath(format!(
                 "Cannot navigate above WebDAV root: {}",
                 boundary.unwrap_or("/")
