@@ -4088,7 +4088,8 @@ mod tests {
                 root,
                 "{initial}"
             );
-            let saved = initial.replace("{username}", "alice");
+            let saved =
+                crate::connection_manifest::expand_username_in_path(initial, "alice").unwrap();
             for remote_folder in ["/Sync", "Sync", ""] {
                 assert_eq!(
                     identity_root(&profile, remote_folder).unwrap(),
