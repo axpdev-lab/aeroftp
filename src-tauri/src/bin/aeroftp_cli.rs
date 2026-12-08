@@ -9471,6 +9471,25 @@ fn invalid_global_filter(cli: &Cli) -> Option<String> {
             }
         }
     }
+    // A pattern file is read the same way `build_filter` reads it: a file
+    // that cannot be read, or a line that is not a glob, would otherwise be
+    // dropped and widen an `rm -r` / `purge` scope the file meant to narrow.
+    let files = [
+        ("--include-from", &cli.include_from),
+        ("--exclude-from", &cli.exclude_from),
+    ];
+    for (flag, path) in files {
+        let Some(path) = path else { continue };
+        let lines = match load_patterns_from_file(path) {
+            Ok(lines) => lines,
+            Err(e) => return Some(format!("invalid {flag}: {e}")),
+        };
+        for value in &lines {
+            if let Err(e) = globset::Glob::new(value) {
+                return Some(format!("invalid {flag} pattern '{value}' in '{path}': {e}"));
+            }
+        }
+    }
     None
 }
 
@@ -104130,6 +104149,40 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         ];
         for cli in &refused {
             assert!(invalid_global_filter(cli).is_some());
+        }
+
+        // Pattern files: a readable file of valid globs passes; a bad line
+        // or an unreadable file is refused, never skipped.
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let good = file("good.txt", "# keep\n*.log\n\nbackup/**\n");
+        let bad = file("bad.txt", "*.log\nbackup[\n");
+        let missing = dir.path().join("missing.txt").to_str().unwrap().to_string();
+        let with_files = |include_from: Option<&str>, exclude_from: Option<&str>| Cli {
+            include_from: include_from.map(str::to_string),
+            exclude_from: exclude_from.map(str::to_string),
+            ..test_cli()
+        };
+        assert_eq!(
+            invalid_global_filter(&with_files(Some(&good), Some(&good))),
+            None
+        );
+        for cli in [
+            with_files(None, Some(&bad)),
+            with_files(Some(&bad), None),
+            with_files(None, Some(&missing)),
+            with_files(Some(&missing), None),
+        ] {
+            assert!(
+                invalid_global_filter(&cli).is_some(),
+                "{:?} {:?}",
+                cli.include_from,
+                cli.exclude_from
+            );
         }
     }
 
