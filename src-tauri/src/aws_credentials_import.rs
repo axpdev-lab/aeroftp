@@ -4356,8 +4356,11 @@ region = eu-west-1
         let lock_dir = lock_path.parent().expect("lock dir");
         let data_root = crate::portable::try_aeroftp_data_root().unwrap();
         assert_eq!(lock_dir, data_root.join("locks").as_path());
-        assert!(
-            !lock_path.starts_with(std::env::temp_dir()),
+        // The property is "not directly in the shared temp_dir": a private
+        // data root may itself live beneath it (a pinned XDG_CONFIG_HOME).
+        assert_ne!(
+            lock_dir,
+            std::env::temp_dir().as_path(),
             "export lock must never be created in shared temp_dir: {}",
             lock_path.display()
         );
@@ -4372,6 +4375,47 @@ region = eu-west-1
             assert_eq!(file_mode, 0o600);
         }
         let _ = std::fs::remove_file(&lock_path);
+    }
+
+    /// A private data root beneath temp_dir (an absolute XDG_CONFIG_HOME a
+    /// runner or a test pins there) keeps the lock under that root: the lock
+    /// is refused only directly in the shared temp_dir, never for living
+    /// somewhere below it.
+    #[test]
+    fn aws_export_lock_path_follows_a_private_data_root_beneath_temp_dir() {
+        let _env = crate::test_env::lock();
+        struct RestoreEnv(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                    None => std::env::remove_var("XDG_CONFIG_HOME"),
+                }
+                match &self.1 {
+                    Some(v) => std::env::set_var("AEROFTP_TEST_INSTALLED_BASE", v),
+                    None => std::env::remove_var("AEROFTP_TEST_INSTALLED_BASE"),
+                }
+            }
+        }
+        let _restore = RestoreEnv(
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("AEROFTP_TEST_INSTALLED_BASE"),
+        );
+        std::env::remove_var("AEROFTP_TEST_INSTALLED_BASE");
+        let base = tempfile::tempdir().unwrap();
+        assert!(base.path().starts_with(std::env::temp_dir()));
+        std::env::set_var("XDG_CONFIG_HOME", base.path());
+
+        let lock_path = aws_export_lock_path("unit-test-destination-dir").unwrap();
+        let lock_dir = lock_path.parent().expect("lock dir");
+        let data_root = crate::portable::try_aeroftp_data_root().unwrap();
+        assert!(
+            data_root.starts_with(base.path()),
+            "{}",
+            data_root.display()
+        );
+        assert_eq!(lock_dir, data_root.join("locks").as_path());
+        assert_ne!(lock_dir, std::env::temp_dir().as_path());
     }
 
     // ---- PR #1613 review round + NAS 2266 regression tests ----
