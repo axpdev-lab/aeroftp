@@ -991,9 +991,10 @@ mod webdav_methods {
 /// `boundary` is the effective root (auto-detected `server_root` if known,
 /// otherwise the user-supplied `initial_path`). Issue #175.
 ///
-/// The check trims trailing slashes for case-insensitive prefix matching,
-/// and short-circuits on empty / "/" boundaries (no-op since the WebDAV
-/// server has effectively no boundary to enforce in those cases).
+/// The check trims trailing slashes and compares case-sensitively, step by
+/// step (`/Docsx` is not under `/Docs`), and short-circuits on empty / "/"
+/// boundaries (no-op since the WebDAV server has effectively no boundary to
+/// enforce in those cases).
 fn path_violates_root(path: &str, boundary: Option<&str>) -> bool {
     let Some(boundary) = boundary else {
         return false;
@@ -2002,17 +2003,48 @@ impl WebDavProvider {
         }
     }
 
-    /// `path` in the spelling the `cd` boundary compares: a files root the URL
-    /// carries is read from the URL and, under a start folder written
-    /// relative (`relative_root`), a relative folder (`docs`) is the absolute
-    /// folder (`/docs`) a request names. Under an absolute start folder a
-    /// relative path stays relative, so the boundary refuses it as before.
+    /// `path` in the spelling the `cd` boundary compares: its `.` and `..`
+    /// steps resolved as the request URL resolves them (`/Docs/../Other` is
+    /// `/Other`), a files root the URL carries read from the URL and, under a
+    /// start folder written relative (`relative_root`), a relative folder
+    /// (`docs`) the absolute folder (`/docs`) a request names. Under an
+    /// absolute start folder a relative path stays relative, so the boundary
+    /// refuses it as before.
     fn boundary_form(&self, path: &str, relative_root: bool) -> String {
-        let path = self.without_url_files_root(path);
-        if !relative_root || path.is_empty() || path.starts_with('/') {
+        let path = self.without_url_files_root(&Self::without_dot_steps(path));
+        let path = if !relative_root || path.is_empty() || path.starts_with('/') {
             path
         } else {
             format!("/{path}")
+        };
+        Self::without_dot_steps(&path)
+    }
+
+    /// `path` with its `.` and `..` steps resolved, as a URL resolves them
+    /// before the request leaves: a `..` at the top of an absolute path stays
+    /// at the top, and a relative path keeps the `..` steps it starts with.
+    /// A path without such a step comes back as given.
+    fn without_dot_steps(path: &str) -> String {
+        if !path.split('/').any(|step| step == "." || step == "..") {
+            return path.to_string();
+        }
+        let absolute = path.starts_with('/');
+        let mut steps: Vec<&str> = Vec::new();
+        for step in path.split('/').filter(|step| !step.is_empty()) {
+            match step {
+                "." => {}
+                ".." if steps.last().is_some_and(|last| *last != "..") => {
+                    steps.pop();
+                }
+                ".." if absolute => {}
+                other => steps.push(other),
+            }
+        }
+        let joined = steps.join("/");
+        if absolute {
+            format!("/{joined}")
+        } else {
+            joined
         }
     }
 
@@ -13037,6 +13069,38 @@ exit 1
             other => other.to_string(),
         };
         assert_eq!(resolved, "/remote.php/dav/files/testuser/");
+    }
+
+    /// Up from a folder the start folder does not contain lands on the start
+    /// folder: a parent that only shares a prefix with it (`/Docsx`) is not
+    /// inside it.
+    #[tokio::test]
+    async fn up_from_outside_the_start_folder_clamps_at_the_start_folder() {
+        let mut provider = WebDavProvider::new(test_config("https://cloud.example.com")).unwrap();
+        provider.connected = true;
+        provider.server_root = Some("/Docs".to_string());
+        for outside in ["/Docsx/a", "/Other/a", "/Docs/../Other/a"] {
+            provider.current_path = outside.to_string();
+            provider.cd_up().await.unwrap();
+            assert_eq!(provider.current_path, "/Docs", "{outside}");
+        }
+    }
+
+    /// The boundary reads `.` and `..` steps as the request URL does.
+    #[test]
+    fn the_boundary_resolves_dot_steps_as_the_request_url_does() {
+        for (path, resolved) in [
+            ("/Docs/../Other", "/Other"),
+            ("/Docs/./Sub/..", "/Docs"),
+            ("/../../Docs", "/Docs"),
+            ("/Docs//a/../b/", "/Docs/b"),
+            ("docs/../x", "x"),
+            ("../x", "../x"),
+            ("/Docs/Sub", "/Docs/Sub"),
+            ("docs/a/", "docs/a/"),
+        ] {
+            assert_eq!(WebDavProvider::without_dot_steps(path), resolved, "{path}");
+        }
     }
 
     #[test]

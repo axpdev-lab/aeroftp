@@ -5989,15 +5989,22 @@ pub(crate) mod tests {
     /// A folder inside the start folder can be entered in every spelling the
     /// overlay hands the session: under a URL that already ends in the files
     /// root with the start folder saved in the full form, and under a start
-    /// folder written relative. A folder above the start folder is still
-    /// refused.
+    /// folder written relative. A folder above the start folder, dotted or
+    /// not, is still refused.
     #[tokio::test]
     async fn an_overlay_folder_inside_the_start_folder_is_entered_in_every_spelling() {
         let keys = rclone_keys(FilenameEncryption::Standard, true, "");
         let sub = keys.encode_name("Sub", true).unwrap();
 
-        let server =
-            NextcloudStandIn::start(&[("Docs", true), (&format!("Docs/{sub}"), true)]).await;
+        // Every folder named below exists, so only the boundary can refuse it.
+        let refused = |result: Result<(), ProviderError>| matches!(result, Err(ProviderError::InvalidPath(ref m)) if m.starts_with("Cannot navigate above"));
+        let server = NextcloudStandIn::start(&[
+            ("Docs", true),
+            (&format!("Docs/{sub}"), true),
+            ("Docs/Sub", true),
+            ("Other", true),
+        ])
+        .await;
         let webdav = server
             .provider_at(
                 &format!("{}{NC_ROOT}", server.origin),
@@ -6026,12 +6033,23 @@ pub(crate) mod tests {
         }
         // Above the start folder, and a relative path under an absolute
         // start folder, are refused as before.
-        for above in [NC_ROOT, "/Other", "Docs/Sub"] {
-            assert!(overlay.inner.cd(above).await.is_err(), "{above}");
+        for above in [
+            NC_ROOT.to_string(),
+            "/Other".to_string(),
+            "Docs/Sub".to_string(),
+            "/Docs/../Other".to_string(),
+            format!("{NC_ROOT}Docs/../Other"),
+            format!("/Docs/{sub}/../../Other"),
+        ] {
+            assert!(refused(overlay.inner.cd(&above).await), "{above}");
         }
 
-        let server =
-            NextcloudStandIn::start_plain(&[("docs", true), (&format!("docs/{sub}"), true)]).await;
+        let server = NextcloudStandIn::start_plain(&[
+            ("docs", true),
+            (&format!("docs/{sub}"), true),
+            ("other", true),
+        ])
+        .await;
         let config = crate::providers::WebDavConfig {
             url: server.origin.clone(),
             username: "user".to_string(),
@@ -6063,7 +6081,9 @@ pub(crate) mod tests {
                 "{target}: {wire}"
             );
         }
-        assert!(overlay.inner.cd("/other").await.is_err());
+        for above in ["/other", "docs/../other", "/docs/../other"] {
+            assert!(refused(overlay.inner.cd(above).await), "{above}");
+        }
     }
 
     /// Up from a folder below the start folder goes one level up in the
