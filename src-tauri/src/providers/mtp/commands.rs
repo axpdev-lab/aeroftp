@@ -327,15 +327,6 @@ pub async fn mtp_close_device(
     mtp_close_device_inner(&state, device_id).await
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MtpBackendStatusDto {
-    pub linked: bool,
-    pub platform: String,
-    pub open_device_id: Option<String>,
-    pub build_backend: String,
-}
-
 /// Whether the desktop is set up to automount MTP devices (gvfs on Linux).
 ///
 /// Used by the PLACES Portable devices row: when an automounter is present but
