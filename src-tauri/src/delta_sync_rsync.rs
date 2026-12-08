@@ -217,8 +217,11 @@ fn attach_owed_metadata(
         return result;
     };
     if !owed.can_bind() && owed.fail_on_metadata_loss() {
+        // The refusal goes first and the reason after it: the length cap of
+        // `hard_error` keeps the head, and a long reason (a probe's banner)
+        // must not push out what the error is.
         return DeltaSyncResult::hard_error(format!(
-            "{reason}; no native session can bind the remote {} to a classic download, and the loss is refused",
+            "no native session can bind the remote {} to a classic download, and the loss is refused: {reason}",
             owed.kept()
         ));
     }
@@ -1579,9 +1582,21 @@ mod tests {
         assert!(refused
             .hard_error
             .as_deref()
-            .is_some_and(|e| e.starts_with("drop;")
+            .is_some_and(|e| e.starts_with("no native session can bind")
                 && e.contains("extended attributes")
-                && e.contains("the loss is refused")));
+                && e.ends_with("the loss is refused: drop")));
+        // Moon L1 on #1666: a reason at the length cap (a probe's long
+        // banner) still leaves the refusal whole, ahead of the cut.
+        let long = "b".repeat(600);
+        let capped =
+            attach_owed_metadata(DeltaSyncResult::fallback(&long), Some(owed(false, true)));
+        let capped = capped.hard_error.expect("a refused loss");
+        assert!(
+            capped.starts_with("no native session can bind the remote extended attributes")
+                && capped.contains("the loss is refused: b")
+                && capped.ends_with("…[truncated]"),
+            "{capped}"
+        );
         let hard =
             attach_owed_metadata(DeltaSyncResult::hard_error("pin"), Some(owed(true, false)));
         assert!(hard.fallback_metadata.is_none());
