@@ -5549,6 +5549,22 @@ impl NextcloudMultipartHandle {
 
 #[async_trait]
 impl StorageProvider for WebDavProvider {
+    /// A URL that already ends in the files root reads a path under that root
+    /// as the path without it, and under the root plus the start folder as
+    /// the path inside the start folder: both are spellings of `/`.
+    fn root_aliases(&self) -> Vec<String> {
+        let Some(files_root) = self.url_files_root() else {
+            return Vec::new();
+        };
+        let start = self.canonical_path("/");
+        let start = start.trim_end_matches('/');
+        let mut roots = vec![files_root.clone()];
+        if !start.is_empty() {
+            roots.push(format!("{files_root}{start}"));
+        }
+        roots
+    }
+
     /// An absolute path in the form every request resolves it to: under the
     /// files root found at connect time (`/docs` and `<root>docs` are one
     /// folder on Nextcloud), with its empty and `.` steps dropped first, as

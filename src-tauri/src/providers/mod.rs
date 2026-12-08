@@ -3278,6 +3278,15 @@ pub trait StorageProvider: Send + Sync {
         path.to_string()
     }
 
+    /// The folders, besides `canonical_path("/")`, whose paths this provider
+    /// reads as the same paths without them: a WebDAV URL that already ends
+    /// in the files root reads `<root>/docs` as `/docs`. A layer that must
+    /// recognize a path in every spelling (the raw-write guard) reads it with
+    /// each. Empty for providers with a single spelling.
+    fn root_aliases(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Downcast to concrete provider type for provider-specific operations
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 

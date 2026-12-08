@@ -1198,11 +1198,18 @@ impl CryptOverlayProvider {
         target == self.scope || target.starts_with(&format!("{}/", self.scope))
     }
 
-    /// The folder the inner provider reads `/` as, normalized (`""` when it
-    /// is `/` itself): the raw-write guard reads a path in both spellings
-    /// with it while the overlay is set aside.
-    pub fn provider_root(&self) -> String {
-        norm_anchor(&self.inner.canonical_path("/"))
+    /// Every folder the inner provider reads as `/`, normalized: the one it
+    /// reads `/` as, and the ones a path may carry that it reads as the path
+    /// without them (see `StorageProvider::root_aliases`). `/` itself is left
+    /// out. The raw-write guard reads a path in every spelling with these
+    /// while the overlay is set aside.
+    pub fn provider_roots(&self) -> Vec<String> {
+        let mut roots = vec![norm_anchor(&self.inner.canonical_path("/"))];
+        roots.extend(self.inner.root_aliases().iter().map(|r| norm_anchor(r)));
+        roots.retain(|r| !r.is_empty());
+        roots.sort();
+        roots.dedup();
+        roots
     }
 
     /// Borrow the unlocked overlay keys. Used only by the connection-scoped key
@@ -1558,6 +1565,10 @@ impl StorageProvider for CryptOverlayProvider {
     /// absolute plaintext path is spelled as the wrapped provider spells it.
     fn canonical_path(&self, path: &str) -> String {
         self.inner.canonical_path(path)
+    }
+
+    fn root_aliases(&self) -> Vec<String> {
+        self.inner.root_aliases()
     }
 
     fn provider_type(&self) -> ProviderType {
@@ -5668,7 +5679,7 @@ pub(crate) mod tests {
 
         /// A connected WebDAV provider for a `nextcloud` profile on `url`,
         /// opening `start`.
-        async fn provider_at(
+        pub(crate) async fn provider_at(
             &self,
             url: &str,
             start: Option<&str>,
