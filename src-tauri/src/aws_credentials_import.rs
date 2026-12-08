@@ -4349,6 +4349,9 @@ region = eu-west-1
     /// root (`<data_root>/locks`), never in shared `std::env::temp_dir()`.
     #[test]
     fn aws_export_lock_path_lives_in_private_aeroftp_data_root_not_temp_dir() {
+        // The tests that pin XDG_CONFIG_HOME to a tempdir hold this lock; without
+        // it the data root read here could follow one of them into temp_dir.
+        let _env = crate::test_env::lock();
         let lock_path = aws_export_lock_path("unit-test-destination-dir").unwrap();
         let lock_dir = lock_path.parent().expect("lock dir");
         let data_root = crate::portable::try_aeroftp_data_root().unwrap();

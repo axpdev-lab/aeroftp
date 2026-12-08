@@ -1821,10 +1821,12 @@ mod tests {
     }
 
     /// The isolation the tests that `set_var("XDG_CONFIG_HOME", ...)`
-    /// assume must hold on every OS: without the cfg(test) hook in
-    /// `try_aeroftp_data_root`, Windows and macOS resolve the runner's real
-    /// config dir and ignore the tempdir. This test is red on Windows CI
-    /// without the hook; on Linux it is green either way because
+    /// assume must hold on every OS. It pins both the data root from
+    /// `try_aeroftp_data_root` and the legacy folder from
+    /// `legacy_app_config_dir`. Without the cfg(test) hooks in both
+    /// functions, Windows and macOS resolve the runner's real config dir
+    /// and ignore the tempdir. This test is red on Windows and macOS
+    /// without the hooks. On Linux it is green either way because
     /// `dirs::config_dir()` already honors XDG_CONFIG_HOME there.
     #[test]
     fn xdg_config_home_pins_the_data_root_on_every_os() {
@@ -1851,6 +1853,10 @@ mod tests {
         let root = try_aeroftp_data_root().expect("the data root resolves");
         assert_eq!(root, dir.path().join(aeroftp_data_leaf()));
         assert!(root.starts_with(dir.path()));
+        assert_eq!(
+            legacy_app_config_dir(),
+            Some(dir.path().join(LEGACY_APP_IDENTIFIER))
+        );
     }
 
     /// Audit 4.2.5 W0-b: the portable banner called the shared
@@ -3117,6 +3123,20 @@ mod identifier_scoped_state_tests {
         // `legacy_app_config_dir` could follow one of them while
         // `dirs::config_dir` keeps the runner's own folder (Windows, macOS).
         let _env = crate::test_env::lock();
+        // A runner that exports XDG_CONFIG_HOME would move the cfg(test)
+        // legacy_app_config_dir while dirs::config_dir stays put on Windows
+        // and macOS: run this test without it and restore it afterwards.
+        struct RestoreXdg(Option<std::ffi::OsString>);
+        impl Drop for RestoreXdg {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                    None => std::env::remove_var("XDG_CONFIG_HOME"),
+                }
+            }
+        }
+        let _restore = RestoreXdg(std::env::var_os("XDG_CONFIG_HOME"));
+        std::env::remove_var("XDG_CONFIG_HOME");
         assert!(!is_portable(), "the test binary is not a portable install");
         assert_eq!(
             app_data_dir().unwrap(),
