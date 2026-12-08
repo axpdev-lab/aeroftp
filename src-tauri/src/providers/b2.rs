@@ -17,9 +17,10 @@ use sha1::{Digest, Sha1};
 use std::time::Duration;
 
 use super::{
-    sanitize_api_error, send_with_retry, FileVersion, HttpRetryConfig, MultipartHandle,
-    ProviderConfig, ProviderError, RemoteEntry, ShareLinkCapabilities, ShareLinkOptions,
-    ShareLinkResult, StorageInfo, StorageProvider, UploadedPart, MAX_DOWNLOAD_TO_BYTES,
+    sanitize_api_error, send_with_retry, AbandonedUpload, FileVersion, HttpRetryConfig,
+    MultipartHandle, ProviderConfig, ProviderError, RemoteEntry, ShareLinkCapabilities,
+    ShareLinkOptions, ShareLinkResult, StorageInfo, StorageProvider, UploadedPart,
+    MAX_DOWNLOAD_TO_BYTES,
 };
 
 const AUTHORIZE_URL: &str = "https://api.backblazeb2.com/b2api/v4/b2_authorize_account";
@@ -635,8 +636,6 @@ struct UnfinishedFileWire {
     file_name: String,
     #[serde(default)]
     upload_timestamp: Option<i64>,
-    #[serde(default)]
-    content_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -651,11 +650,10 @@ struct ListUnfinishedLargeFilesResponse {
 /// finished. Returned by `B2Provider::list_unfinished_uploads`. Each session
 /// holds onto its uploaded parts and counts toward storage until cancelled.
 #[derive(Debug, Clone)]
-pub struct B2UnfinishedUpload {
-    pub file_id: String,
-    pub file_name: String,
-    pub upload_timestamp_millis: Option<i64>,
-    pub content_type: Option<String>,
+struct B2UnfinishedUpload {
+    file_id: String,
+    file_name: String,
+    upload_timestamp_millis: Option<i64>,
 }
 
 // ─── Provider ───
@@ -2776,9 +2774,7 @@ impl B2Provider {
     /// Enumerate every unfinished large-file upload in the current bucket.
     /// Walks `b2_list_unfinished_large_files` to exhaustion, with single-shot
     /// reauth on the master token.
-    pub async fn list_unfinished_uploads(
-        &mut self,
-    ) -> Result<Vec<B2UnfinishedUpload>, ProviderError> {
+    async fn list_unfinished_uploads(&mut self) -> Result<Vec<B2UnfinishedUpload>, ProviderError> {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -2807,7 +2803,6 @@ impl B2Provider {
                     file_id: f.file_id,
                     file_name: f.file_name,
                     upload_timestamp_millis: f.upload_timestamp,
-                    content_type: f.content_type,
                 });
             }
             match page.next_file_id {
@@ -2821,7 +2816,7 @@ impl B2Provider {
     /// Cancel one unfinished large-file upload session, releasing every part
     /// already uploaded for it. Idempotent: a 404 is mapped to NotFound and
     /// surfaced for the caller to handle.
-    pub async fn cancel_unfinished_upload(&mut self, file_id: &str) -> Result<(), ProviderError> {
+    async fn cancel_unfinished_upload(&mut self, file_id: &str) -> Result<(), ProviderError> {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -4498,6 +4493,44 @@ impl StorageProvider for B2Provider {
         // does not name its window would do the same with a success code.
         super::ranged_read_window(resp, offset, len, "b2 range read", path).await
     }
+
+    async fn list_abandoned_uploads(
+        &mut self,
+        path: &str,
+    ) -> Result<Option<Vec<AbandonedUpload>>, ProviderError> {
+        let folder_key = self.b2_key(&self.resolved_path(path));
+        let uploads = self.list_unfinished_uploads().await?;
+        Ok(Some(
+            uploads
+                .iter()
+                .filter(|u| upload_is_under(&folder_key, &u.file_name))
+                .map(|u| AbandonedUpload {
+                    id: u.file_id.clone(),
+                    path: format!("/{}", u.file_name),
+                    started_at_millis: u.upload_timestamp_millis,
+                })
+                .collect(),
+        ))
+    }
+
+    async fn cancel_abandoned_upload(&mut self, id: &str) -> Result<(), ProviderError> {
+        self.cancel_unfinished_upload(id).await
+    }
+}
+
+/// Whether an unfinished upload's B2 file name sits strictly inside the
+/// folder `folder_key` (already resolved and without a leading `/`). The
+/// empty key is the bucket root and keeps every name. A name keeps only when
+/// what follows the folder key starts with `/`, so folder `a/b` keeps
+/// `a/b/x` and `a/b/c/y` but not sibling prefix `a/bc`, and not `a/b`
+/// itself.
+fn upload_is_under(folder_key: &str, file_name: &str) -> bool {
+    if folder_key.is_empty() {
+        return true;
+    }
+    file_name
+        .strip_prefix(folder_key)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 // ─── Helpers ───
@@ -4788,6 +4821,29 @@ mod tests {
     fn normalize_strips_double_slashes_and_trailing() {
         assert_eq!(normalize_path("/foo//bar/"), "/foo/bar");
         assert_eq!(normalize_path("///a///b///"), "/a/b");
+    }
+
+    /// The unfinished-upload folder filter: the bucket root keeps every
+    /// name, a folder keeps what sits strictly under it, and a sibling that
+    /// merely shares the prefix (`a/bc` for folder `a/b`, or `a/b` itself)
+    /// is not inside it.
+    #[test]
+    fn upload_is_under_scopes_to_the_folder_and_below() {
+        // Root keeps everything, including top-level names.
+        assert!(upload_is_under("", "top.bin"));
+        assert!(upload_is_under("", "a/b/c.bin"));
+
+        // Exact folder: direct children and deeper ones stay.
+        assert!(upload_is_under("a/b", "a/b/x"));
+        assert!(upload_is_under("a/b", "a/b/c/y"));
+        // The folder name itself and a sibling prefix do not.
+        assert!(!upload_is_under("a/b", "a/b"));
+        assert!(!upload_is_under("a/b", "a/bc"));
+        assert!(!upload_is_under("a/b", "a/bc/d"));
+        // Names with spaces are ordinary names.
+        assert!(upload_is_under("a/b", "a/b/my file.bin"));
+        assert!(upload_is_under("my folder", "my folder/x.bin"));
+        assert!(!upload_is_under("my folder", "my folderx/y.bin"));
     }
 
     #[test]

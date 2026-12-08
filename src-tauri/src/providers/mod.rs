@@ -3250,6 +3250,45 @@ pub fn declared_mtime_precision(provider: ProviderType) -> Option<std::time::Dur
 /// `rclone serve` bridges on this machine with a local cache in front of Filen.
 pub const FILEN_DESKTOP_BRIDGE_NOTE: &str = "Filen Desktop preset: these figures measure the local Filen Desktop bridge and its cache, not the Filen servers. The bridge answers an upload from its cache and sends it on to Filen afterwards; a write-back wait printed apart is that send.";
 
+/// An upload the provider started but never finished, still holding storage
+/// on the server until it is cancelled. Returned by
+/// [`StorageProvider::list_abandoned_uploads`]; `id` is the provider's own
+/// handle for [`StorageProvider::cancel_abandoned_upload`], `path` is the
+/// remote path with a leading `/` like every other API in this crate, and
+/// `started_at_millis` is when the upload began, when the provider knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbandonedUpload {
+    pub id: String,
+    pub path: String,
+    pub started_at_millis: Option<i64>,
+}
+
+/// Default minimum age of an abandoned upload before `cleanup` may cancel
+/// it. Separate from the `.aerotmp` threshold because a large-file upload
+/// can legitimately run for hours, and cancelling one destroys the transfer
+/// it belongs to.
+pub const ABANDONED_UPLOAD_DEFAULT_MIN_AGE_SECS: i64 = 24 * 60 * 60;
+
+/// Whether an abandoned upload is old enough to cancel: its start time is
+/// known, not in the future and not negative, and its age is at least
+/// `min_age_secs` (`>=`, so an upload exactly at the threshold counts).
+/// An unknown start time is never stale: it is reported but never cancelled,
+/// because it cannot be proven abandoned.
+pub fn abandoned_upload_is_stale(
+    started_at_millis: Option<i64>,
+    now_millis: i64,
+    min_age_secs: i64,
+) -> bool {
+    let Some(started) = started_at_millis else {
+        return false;
+    };
+    if started < 0 {
+        return false;
+    }
+    let age_ms = now_millis.saturating_sub(started);
+    age_ms >= min_age_secs.max(0).saturating_mul(1000)
+}
+
 /// Unified storage provider trait
 ///
 /// All storage backends must implement this trait to be used with AeroFTP.
@@ -4719,6 +4758,28 @@ pub trait StorageProvider: Send + Sync {
         _len: u64,
     ) -> Result<Vec<u8>, ProviderError> {
         Err(ProviderError::NotSupported("read_range".to_string()))
+    }
+
+    /// Upload sessions the provider started but never finished, still
+    /// billing their uploaded parts as storage until cancelled (Backblaze
+    /// B2 `b2_start_large_file` sessions; `rclone cleanup` removes the same
+    /// ones). `path` scopes the result to that folder and everything below
+    /// it. The default `Ok(None)` means this provider has no such concept;
+    /// callers must not report or cancel anything for it.
+    async fn list_abandoned_uploads(
+        &mut self,
+        _path: &str,
+    ) -> Result<Option<Vec<AbandonedUpload>>, ProviderError> {
+        Ok(None)
+    }
+
+    /// Cancel one abandoned upload by the `id`
+    /// [`Self::list_abandoned_uploads`] reported, releasing its parts. The
+    /// default refuses: only a provider that lists them can cancel them.
+    async fn cancel_abandoned_upload(&mut self, _id: &str) -> Result<(), ProviderError> {
+        Err(ProviderError::NotSupported(
+            "abandoned upload cancel".to_string(),
+        ))
     }
 }
 
@@ -6828,6 +6889,43 @@ mod http_resume_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The abandoned-upload age gate `cleanup` shares: only a start time
+    /// that is known, not negative and not in the future, and at least
+    /// `min_age_secs` old (`>=`, an upload exactly at the threshold counts),
+    /// makes an upload eligible for cancel.
+    #[test]
+    fn abandoned_upload_is_stale_needs_a_known_age_past_the_threshold() {
+        use super::abandoned_upload_is_stale;
+        let now = 1_800_000_000_000i64; // millis
+        let hour_ms = 60 * 60 * 1000;
+        // Known and older than the threshold: stale.
+        assert!(abandoned_upload_is_stale(
+            Some(now - 25 * hour_ms),
+            now,
+            24 * 60 * 60
+        ));
+        // Known and recent: kept.
+        assert!(!abandoned_upload_is_stale(
+            Some(now - hour_ms),
+            now,
+            24 * 60 * 60
+        ));
+        // Exactly at the threshold counts as stale (>=).
+        assert!(abandoned_upload_is_stale(
+            Some(now - 24 * hour_ms),
+            now,
+            24 * 60 * 60
+        ));
+        // Unknown start time: reported, never cancelled.
+        assert!(!abandoned_upload_is_stale(None, now, 24 * 60 * 60));
+        // Negative and future timestamps never stale.
+        assert!(!abandoned_upload_is_stale(Some(-1), now, 0));
+        assert!(!abandoned_upload_is_stale(Some(now + hour_ms), now, 0));
+        // A zero threshold still needs a known, non-future start.
+        assert!(abandoned_upload_is_stale(Some(now), now, 0));
+        assert!(!abandoned_upload_is_stale(None, now, 0));
+    }
+
     /// A start folder the user name cannot fill is refused by the factory for
     /// every family, before a provider exists (so no request can be sent); a
     /// folder the user name fills, or one with no template, still builds.

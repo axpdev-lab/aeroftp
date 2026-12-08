@@ -950,6 +950,8 @@ aeroftp-cli cleanup --profile "server" /remote/path/ --force
 
 Scans a remote directory recursively for `.aerotmp` files left behind by interrupted downloads. Dry-run by default. Use `--force` to delete. JSON output includes `orphans`, `bytes`, and `bytes_freed`.
 
+On Backblaze B2 it also lists the unfinished large-file uploads under the path (sessions started with `b2_start_large_file` and never finished, which keep billing their uploaded parts as storage). With `--force` it cancels those older than `--unfinished-min-age` (default `24h`, e.g. `6h`, `2d`); an upload with no known start time is reported but never cancelled, because it may be a transfer still running on another machine. JSON output then adds `abandoned_uploads`, `abandoned_stale`, `abandoned_min_age_secs`, `abandoned_files`, and with `--force` `abandoned_cancelled` and `abandoned_cancel_errors`.
+
 ### sync - Synchronize Directories
 
 ```bash

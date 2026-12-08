@@ -2678,6 +2678,15 @@ enum Commands {
         /// Files without a known modification time are never deleted. Default: 1h.
         #[arg(long, default_value = "1h")]
         min_age: String,
+        /// Only cancel unfinished large-file uploads older than this age
+        /// (e.g. 30m, 2h, 1d). On Backblaze B2 an upload started with
+        /// b2_start_large_file and never finished keeps billing its parts
+        /// until cancelled; one still running on another machine looks the
+        /// same, so the threshold is deliberately higher than --min-age.
+        /// Uploads without a known start time are reported but never
+        /// cancelled. Default: 24h.
+        #[arg(long, default_value = "24h")]
+        unfinished_min_age: String,
     },
     /// Find duplicate files on a remote by content hash and optionally remove them.
     Dedupe {
@@ -55136,11 +55145,97 @@ async fn cmd_trash_delete(id: &str, url: &str, cli: &Cli, format: OutputFormat) 
     }
 }
 
+/// Human age of an unfinished upload for the cleanup report: the largest
+/// whole unit ("3d", "26h", "45m", "12s"), or "unknown age" when the
+/// provider did not say when the session started.
+fn abandoned_upload_age_label(started_at_millis: Option<i64>, now_millis: i64) -> String {
+    let Some(started) = started_at_millis else {
+        return "unknown age".to_string();
+    };
+    let age_secs = ((now_millis - started) / 1000).max(0);
+    if age_secs >= 86_400 {
+        format!("{}d", age_secs / 86_400)
+    } else if age_secs >= 3_600 {
+        format!("{}h", age_secs / 3_600)
+    } else if age_secs >= 60 {
+        format!("{}m", age_secs / 60)
+    } else {
+        format!("{}s", age_secs)
+    }
+}
+
+/// The human section listing every unfinished upload the provider reported:
+/// path, age (or "unknown age") and whether the age gate keeps or cancels it.
+fn print_abandoned_uploads(
+    entries: &[(ftp_client_gui_lib::providers::AbandonedUpload, bool)],
+    now_millis: i64,
+    min_age_label: &str,
+) {
+    eprintln!(
+        "\nUnfinished large-file uploads still billing storage ({} found, {} eligible when older than {}):",
+        entries.len(),
+        entries.iter().filter(|(_, eligible)| *eligible).count(),
+        min_age_label
+    );
+    for (u, eligible) in entries {
+        eprintln!(
+            "  {} ({}, {})",
+            u.path,
+            abandoned_upload_age_label(u.started_at_millis, now_millis),
+            if *eligible { "eligible" } else { "kept" }
+        );
+    }
+}
+
+/// The `abandoned_*` keys of a cleanup JSON report, the same shape the
+/// `aeroftp_cleanup` agent tool emits: counts of every upload found and of
+/// the eligible ones, the threshold applied, one entry per upload, and on a
+/// real run the cancel tallies. Callers add these keys only when the
+/// provider listed uploads at all.
+fn abandoned_uploads_json(
+    entries: &[(ftp_client_gui_lib::providers::AbandonedUpload, bool)],
+    min_age_secs: i64,
+    cancelled: Option<(u32, u32)>,
+) -> serde_json::Value {
+    let files: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|(u, eligible)| {
+            serde_json::json!({
+                "path": u.path,
+                "started_at_millis": u.started_at_millis,
+                "eligible": eligible,
+            })
+        })
+        .collect();
+    let mut out = serde_json::json!({
+        "abandoned_uploads": entries.len(),
+        "abandoned_stale": entries.iter().filter(|(_, eligible)| *eligible).count(),
+        "abandoned_min_age_secs": min_age_secs,
+        "abandoned_files": files,
+    });
+    if let Some((cancelled, cancel_errors)) = cancelled {
+        out.as_object_mut()
+            .expect("abandoned fragment is an object")
+            .insert(
+                "abandoned_cancelled".to_string(),
+                serde_json::json!(cancelled),
+            );
+        out.as_object_mut()
+            .expect("abandoned fragment is an object")
+            .insert(
+                "abandoned_cancel_errors".to_string(),
+                serde_json::json!(cancel_errors),
+            );
+    }
+    out
+}
+
 async fn cmd_cleanup(
     url: &str,
     path: &str,
     force: bool,
     min_age: &str,
+    unfinished_min_age: &str,
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
@@ -55152,6 +55247,20 @@ async fn cmd_cleanup(
             print_error(
                 format,
                 &format!("invalid --min-age '{}': {}", min_age, e),
+                5,
+            );
+            return 5;
+        }
+    };
+    let unfinished_min_age_secs = match parse_age_filter(unfinished_min_age) {
+        Ok(secs) => secs as i64,
+        Err(e) => {
+            print_error(
+                format,
+                &format!(
+                    "invalid --unfinished-min-age '{}': {}",
+                    unfinished_min_age, e
+                ),
                 5,
             );
             return 5;
@@ -55247,8 +55356,45 @@ async fn cmd_cleanup(
         path.as_str()
     });
 
-    if orphans.is_empty() {
+    // Unfinished large-file uploads still billing parts (Backblaze B2).
+    // `None` means the provider has no such concept and adds no output; a
+    // listing failure counts as one scan error and the run goes partial,
+    // exactly like a folder the walk could not list.
+    let now_millis = chrono::Utc::now().timestamp_millis();
+    let abandoned: Option<Vec<(ftp_client_gui_lib::providers::AbandonedUpload, bool)>> =
+        match provider.list_abandoned_uploads(path).await {
+            Ok(None) => None,
+            Ok(Some(list)) => Some(
+                list.into_iter()
+                    .map(|u| {
+                        let eligible = ftp_client_gui_lib::providers::abandoned_upload_is_stale(
+                            u.started_at_millis,
+                            now_millis,
+                            unfinished_min_age_secs,
+                        );
+                        (u, eligible)
+                    })
+                    .collect(),
+            ),
+            Err(e) => {
+                scan_errors += 1;
+                if exit_code == 0 {
+                    exit_code = provider_error_to_exit_code(&e);
+                }
+                if !quiet {
+                    eprintln!("  Failed to list unfinished uploads: {}", e);
+                }
+                None
+            }
+        };
+
+    // Nothing to report or act on: no orphan, and no unfinished upload (a
+    // provider that lists none, B2 included, ends here with its keys).
+    if orphans.is_empty() && abandoned.as_ref().is_none_or(Vec::is_empty) {
         if !quiet {
+            if abandoned.is_some() {
+                eprintln!("No unfinished large-file uploads found.");
+            }
             if scan_errors == 0 {
                 eprintln!("No orphaned .aerotmp files found.");
             } else {
@@ -55259,7 +55405,7 @@ async fn cmd_cleanup(
             }
         }
         if matches!(format, OutputFormat::Json) {
-            print_json(&serde_json::json!({
+            let mut out = serde_json::json!({
                 "status": if scan_errors == 0 { "ok" } else { "partial" },
                 "cleaned": 0,
                 "bytes_freed": 0,
@@ -55270,7 +55416,15 @@ async fn cmd_cleanup(
                 "skipped_no_mtime": 0,
                 "scan_errors": scan_errors,
                 "delete_errors": 0,
-            }));
+            });
+            if let Some(entries) = &abandoned {
+                let tallies = force.then_some((0, 0));
+                let extra = abandoned_uploads_json(entries, unfinished_min_age_secs, tallies);
+                out.as_object_mut()
+                    .expect("cleanup report is an object")
+                    .extend(extra.as_object().expect("fragment is an object").clone());
+            }
+            print_json(&out);
         }
         let _ = provider.disconnect().await;
         return if scan_errors == 0 {
@@ -55319,14 +55473,17 @@ async fn cmd_cleanup(
                 for (p, s) in &eligible {
                     eprintln!("  {} ({})", p, format_size(*s));
                 }
-                eprintln!("\nUse --force to delete the eligible files (adjust --min-age to change the staleness window).");
+                if let Some(entries) = &abandoned {
+                    print_abandoned_uploads(entries, now_millis, unfinished_min_age);
+                }
+                eprintln!("\nUse --force to delete the eligible files and cancel the eligible unfinished uploads (adjust --min-age and --unfinished-min-age to change the staleness windows).");
             }
             OutputFormat::Json => {
                 let files: Vec<serde_json::Value> = eligible
                     .iter()
                     .map(|(p, s)| serde_json::json!({"path": p, "size": s}))
                     .collect();
-                print_json(&serde_json::json!({
+                let mut out = serde_json::json!({
                     "status": if scan_errors == 0 { "dry_run" } else { "partial" },
                     "dry_run": true,
                     "orphans": orphans.len(),
@@ -55341,7 +55498,14 @@ async fn cmd_cleanup(
                     "scan_errors": scan_errors,
                     "delete_errors": 0,
                     "files": files,
-                }));
+                });
+                if let Some(entries) = &abandoned {
+                    let extra = abandoned_uploads_json(entries, unfinished_min_age_secs, None);
+                    out.as_object_mut()
+                        .expect("cleanup report is an object")
+                        .extend(extra.as_object().expect("fragment is an object").clone());
+                }
+                print_json(&out);
             }
         }
         let _ = provider.disconnect().await;
@@ -55374,7 +55538,34 @@ async fn cmd_cleanup(
         }
     }
 
-    let had_partial_errors = scan_errors > 0 || delete_errors > 0;
+    // Cancel only the unfinished uploads proven stale: an unknown or recent
+    // start time may be a transfer still running on another machine.
+    let mut abandoned_cancelled = 0u32;
+    let mut abandoned_cancel_errors = 0u32;
+    if let Some(entries) = &abandoned {
+        if !quiet {
+            print_abandoned_uploads(entries, now_millis, unfinished_min_age);
+        }
+        for (u, _) in entries.iter().filter(|(_, eligible)| *eligible) {
+            match provider.cancel_abandoned_upload(&u.id).await {
+                Ok(()) => {
+                    abandoned_cancelled += 1;
+                    if !quiet {
+                        eprintln!("  Cancelled unfinished upload {}", u.path);
+                    }
+                }
+                Err(e) => {
+                    abandoned_cancel_errors += 1;
+                    if exit_code == 0 {
+                        exit_code = provider_error_to_exit_code(&e);
+                    }
+                    eprintln!("  Failed to cancel unfinished upload {}: {}", u.path, e);
+                }
+            }
+        }
+    }
+
+    let had_partial_errors = scan_errors > 0 || delete_errors > 0 || abandoned_cancel_errors > 0;
 
     match format {
         OutputFormat::Text => {
@@ -55385,6 +55576,19 @@ async fn cmd_cleanup(
                 skipped_recent,
                 skipped_no_mtime
             );
+            if abandoned.is_some() {
+                eprintln!(
+                    "Cancelled {} unfinished upload(s), {} kept, {} failed to cancel.",
+                    abandoned_cancelled,
+                    abandoned
+                        .as_ref()
+                        .map(|entries| {
+                            entries.iter().filter(|(_, eligible)| !*eligible).count()
+                        })
+                        .unwrap_or(0),
+                    abandoned_cancel_errors
+                );
+            }
             if had_partial_errors {
                 eprintln!(
                     "Completed with {} scan error(s) and {} delete error(s).",
@@ -55393,7 +55597,7 @@ async fn cmd_cleanup(
             }
         }
         OutputFormat::Json => {
-            print_json(&serde_json::json!({
+            let mut out = serde_json::json!({
                 "status": if had_partial_errors { "partial" } else { "ok" },
                 "cleaned": cleaned,
                 "bytes_freed": bytes_freed,
@@ -55405,7 +55609,18 @@ async fn cmd_cleanup(
                 "truncated": truncated,
                 "scan_errors": scan_errors,
                 "delete_errors": delete_errors,
-            }));
+            });
+            if let Some(entries) = &abandoned {
+                let extra = abandoned_uploads_json(
+                    entries,
+                    unfinished_min_age_secs,
+                    Some((abandoned_cancelled, abandoned_cancel_errors)),
+                );
+                out.as_object_mut()
+                    .expect("cleanup report is an object")
+                    .extend(extra.as_object().expect("fragment is an object").clone());
+            }
+            print_json(&out);
         }
     }
 
@@ -82016,9 +82231,10 @@ async fn main() {
             path,
             force,
             min_age,
+            unfinished_min_age,
         } => {
             let (u, p) = (url.as_str(), path.as_str());
-            cmd_cleanup(u, p, *force, min_age, &cli, format).await
+            cmd_cleanup(u, p, *force, min_age, unfinished_min_age, &cli, format).await
         }
         Commands::Dedupe {
             url,
@@ -103709,6 +103925,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 "/root/",
                 true,
                 "1h",
+                "24h",
                 &quiet_cli(),
                 OutputFormat::Json,
             )
@@ -103758,6 +103975,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 "/root",
                 true,
                 "1h",
+                "24h",
                 &quiet_cli(),
                 OutputFormat::Json,
             )
@@ -103796,6 +104014,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 "/root",
                 true,
                 "1h",
+                "24h",
                 &quiet_cli(),
                 OutputFormat::Json,
             )
@@ -103803,6 +104022,70 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         });
         assert_eq!(*deletes.lock().unwrap(), ["/root/x.aerotmp"]);
         assert_eq!(code, 4, "the orphan it refused makes the run partial");
+    }
+
+    /// The cleanup report's age label: the largest whole unit for a known
+    /// start, "unknown age" when the provider did not say.
+    #[test]
+    fn abandoned_upload_age_label_formats_known_and_unknown_ages() {
+        let now = 1_800_000_000_000i64;
+        assert_eq!(abandoned_upload_age_label(None, now), "unknown age");
+        assert_eq!(
+            abandoned_upload_age_label(Some(now - (3 * 86_400 + 5 * 3_600) * 1000), now),
+            "3d"
+        );
+        assert_eq!(
+            abandoned_upload_age_label(Some(now - 26 * 3_600_000), now),
+            "1d"
+        );
+        assert_eq!(
+            abandoned_upload_age_label(Some(now - 20 * 3_600_000), now),
+            "20h"
+        );
+        assert_eq!(
+            abandoned_upload_age_label(Some(now - 45 * 60_000), now),
+            "45m"
+        );
+        assert_eq!(abandoned_upload_age_label(Some(now - 12_000), now), "12s");
+        // A start in the future clamps to zero rather than going negative.
+        assert_eq!(abandoned_upload_age_label(Some(now + 60_000), now), "0s");
+    }
+
+    /// The `abandoned_*` JSON fragment counts every upload and the eligible
+    /// ones, lists one entry per upload, and carries the cancel tallies only
+    /// on a real run.
+    #[test]
+    fn abandoned_uploads_json_reports_counts_entries_and_cancel_tallies() {
+        use ftp_client_gui_lib::providers::AbandonedUpload;
+        let entries = vec![
+            (
+                AbandonedUpload {
+                    id: "a".into(),
+                    path: "/x".into(),
+                    started_at_millis: Some(1),
+                },
+                true,
+            ),
+            (
+                AbandonedUpload {
+                    id: "b".into(),
+                    path: "/y".into(),
+                    started_at_millis: None,
+                },
+                false,
+            ),
+        ];
+        let dry = abandoned_uploads_json(&entries, 86_400, None);
+        assert_eq!(dry["abandoned_uploads"], 2);
+        assert_eq!(dry["abandoned_stale"], 1);
+        assert_eq!(dry["abandoned_min_age_secs"], 86_400);
+        assert_eq!(dry["abandoned_files"][0]["path"], "/x");
+        assert_eq!(dry["abandoned_files"][0]["eligible"], true);
+        assert_eq!(dry["abandoned_files"][1]["eligible"], false);
+        assert!(dry.get("abandoned_cancelled").is_none());
+        let real = abandoned_uploads_json(&entries, 86_400, Some((1, 1)));
+        assert_eq!(real["abandoned_cancelled"], 1);
+        assert_eq!(real["abandoned_cancel_errors"], 1);
     }
 
     /// `rmdirs` followed a folder spelled `/` out of its root, then removed an

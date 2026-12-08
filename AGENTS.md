@@ -194,7 +194,7 @@ Read `cryptOverlay` before writing to a path: on a bound profile the CLI decrypt
 | `sync --size-only` | `aeroftp-cli sync --profile NAME ./local/ /remote/ --size-only` | Skip on size alone (alias `--skip-matching`); cannot be combined with `--checksum` |
 | `sync --files-from` | `aeroftp-cli sync --profile NAME ./local/ /remote/ --files-from list.txt` | Transfer only listed files |
 | `sync --fast-list` | `aeroftp-cli sync --profile NAME ./local/ /remote/ --fast-list` | S3 recursive listing (fewer API calls) |
-| `cleanup` | `aeroftp-cli cleanup --profile NAME /path/ [--force]` | Find/delete orphaned .aerotmp files |
+| `cleanup` | `aeroftp-cli cleanup --profile NAME /path/ [--force] [--unfinished-min-age AGE]` | Find/delete orphaned .aerotmp files; on B2 also lists/cancels unfinished large-file uploads older than `--unfinished-min-age` (default 24h) |
 | `dedupe` | `aeroftp-cli dedupe --profile NAME /path/ --mode list` | Find duplicate files |
 | `transfer` | `aeroftp-cli transfer "SRC" "DST" /src /dst --recursive` | Cross-profile transfer between saved servers |
 | `transfer-doctor` | `aeroftp-cli transfer-doctor "SRC" "DST" /src /dst --json` | Preflight plan and risk summary |

@@ -17,6 +17,7 @@ use crate::providers::bulk::{
     error_goes_back_to_single_file, remote_parent, uncertain_items, BulkTransferItem,
     BulkTransferOutcome,
 };
+use crate::providers::AbandonedUpload;
 use crate::transfer_bulk::{
     bulk_item, group_key, plan_groups_by_key, settle_bulk_outcome, BulkSettlement,
 };
@@ -3636,12 +3637,43 @@ async fn cleanup(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
     crate::sync_core::retain_first_per_path(&mut orphans, |(path, _)| path.as_str());
     let total_bytes: u64 = orphans.iter().map(|(_, s)| *s).sum();
 
-    if dry_run || orphans.is_empty() {
+    // Abandoned large-file uploads (Backblaze B2 unfinished sessions). A
+    // listing failure counts as one scan error; the .aerotmp result still
+    // reports. `None` means the provider has no such concept and adds no
+    // keys at all.
+    let abandoned_min_age_secs = abandoned_min_age_secs(args);
+    let now_millis = chrono::Utc::now().timestamp_millis();
+    let abandoned: Option<Vec<(AbandonedUpload, bool)>> =
+        match backend.list_abandoned_uploads(&root).await {
+            Ok(None) => None,
+            Ok(Some(list)) => Some(
+                list.into_iter()
+                    .map(|u| {
+                        let eligible = crate::providers::abandoned_upload_is_stale(
+                            u.started_at_millis,
+                            now_millis,
+                            abandoned_min_age_secs,
+                        );
+                        (u, eligible)
+                    })
+                    .collect(),
+            ),
+            Err(e) => {
+                scan_errors += 1;
+                tracing::debug!("cleanup: failed to list abandoned uploads: {}", e);
+                None
+            }
+        };
+    let abandoned_json = abandoned
+        .as_ref()
+        .map(|entries| abandoned_uploads_json(entries, abandoned_min_age_secs, None));
+
+    if dry_run || (orphans.is_empty() && abandoned.is_none()) {
         let files: Vec<Value> = orphans
             .iter()
             .map(|(p, s)| json!({"path": p, "size": s}))
             .collect();
-        return Ok(json!({
+        let mut out = json!({
             "server": server,
             "path": root,
             "dry_run": dry_run,
@@ -3652,7 +3684,13 @@ async fn cleanup(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
             "cleaned": 0,
             "bytes_freed": 0,
             "files": files,
-        }));
+        });
+        if let Some(extra) = abandoned_json {
+            out.as_object_mut()
+                .expect("cleanup report is an object")
+                .extend(extra.as_object().expect("fragment is an object").clone());
+        }
+        return Ok(out);
     }
 
     let mut cleaned: u32 = 0;
@@ -3672,7 +3710,24 @@ async fn cleanup(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
         }
     }
 
-    Ok(json!({
+    // Cancel only the uploads proven stale: an unknown or recent start time
+    // may be a transfer still running elsewhere.
+    let mut abandoned_cancelled: u32 = 0;
+    let mut abandoned_cancel_errors: u32 = 0;
+    if let Some(entries) = &abandoned {
+        for (u, _) in entries.iter().filter(|(_, eligible)| *eligible) {
+            crate::ai_core::tools::check_cancelled(ctx)?;
+            match backend.cancel_abandoned_upload(&u.id).await {
+                Ok(()) => abandoned_cancelled += 1,
+                Err(e) => {
+                    abandoned_cancel_errors += 1;
+                    errors.push(json!({"abandoned_upload": u.path, "error": e}));
+                }
+            }
+        }
+    }
+
+    let mut out = json!({
         "server": server,
         "path": root,
         "dry_run": false,
@@ -3683,7 +3738,63 @@ async fn cleanup(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
         "cleaned": cleaned,
         "bytes_freed": bytes_freed,
         "errors": errors,
-    }))
+    });
+    if let Some(entries) = &abandoned {
+        let extra = abandoned_uploads_json(
+            entries,
+            abandoned_min_age_secs,
+            Some((abandoned_cancelled, abandoned_cancel_errors)),
+        );
+        out.as_object_mut()
+            .expect("cleanup report is an object")
+            .extend(extra.as_object().expect("fragment is an object").clone());
+    }
+    Ok(out)
+}
+
+/// The abandoned-upload staleness threshold in seconds, from the tool's
+/// `min_age_hours` argument (default 24, the provider-side default).
+fn abandoned_min_age_secs(args: &Value) -> i64 {
+    let hours = args
+        .get("min_age_hours")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(crate::providers::ABANDONED_UPLOAD_DEFAULT_MIN_AGE_SECS as f64 / 3600.0);
+    (hours.max(0.0) * 3600.0) as i64
+}
+
+/// The `abandoned_*` JSON fragment of a cleanup report: counts of every
+/// upload found and of the eligible ones, the threshold applied, one entry
+/// per upload, and on a real run the cancel tallies.
+fn abandoned_uploads_json(
+    entries: &[(AbandonedUpload, bool)],
+    min_age_secs: i64,
+    cancelled: Option<(u32, u32)>,
+) -> Value {
+    let files: Vec<Value> = entries
+        .iter()
+        .map(|(u, eligible)| {
+            json!({
+                "path": u.path,
+                "started_at_millis": u.started_at_millis,
+                "eligible": eligible,
+            })
+        })
+        .collect();
+    let mut out = json!({
+        "abandoned_uploads": entries.len(),
+        "abandoned_stale": entries.iter().filter(|(_, eligible)| *eligible).count(),
+        "abandoned_min_age_secs": min_age_secs,
+        "abandoned_files": files,
+    });
+    if let Some((cancelled, cancel_errors)) = cancelled {
+        out.as_object_mut()
+            .expect("abandoned fragment is an object")
+            .insert("abandoned_cancelled".to_string(), json!(cancelled));
+        out.as_object_mut()
+            .expect("abandoned fragment is an object")
+            .insert("abandoned_cancel_errors".to_string(), json!(cancel_errors));
+    }
+    out
 }
 
 async fn speed(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
@@ -4934,6 +5045,14 @@ mod tests {
         /// When set, the backend refuses the whole bulk with this text, as
         /// one refused before any item reached the wire.
         bulk_refusal: Option<String>,
+        /// Abandoned-upload capability: `None` answers unsupported (the
+        /// trait default), `Some(Err)` a listing failure, `Some(Ok)` the
+        /// list `list_abandoned_uploads` reports.
+        abandoned: Option<Result<Vec<AbandonedUpload>, String>>,
+        /// Per-id cancel failures; an id absent here cancels cleanly.
+        abandoned_cancel_errors: std::collections::HashMap<String, String>,
+        /// Every id `cancel_abandoned_upload` accepted, in call order.
+        abandoned_cancelled: Mutex<Vec<String>>,
     }
 
     impl FakeBackend {
@@ -4996,6 +5115,9 @@ mod tests {
                 bulk_calls: Mutex::new(Vec::new()),
                 bulk_hangs: false,
                 bulk_refusal: None,
+                abandoned: None,
+                abandoned_cancel_errors: std::collections::HashMap::new(),
+                abandoned_cancelled: Mutex::new(Vec::new()),
             }
         }
 
@@ -5251,6 +5373,26 @@ mod tests {
                 dry_run,
             ));
             Ok((7, 1234))
+        }
+        async fn list_abandoned_uploads(
+            &self,
+            _path: &str,
+        ) -> Result<Option<Vec<AbandonedUpload>>, String> {
+            match &self.abandoned {
+                None => Ok(None),
+                Some(Err(e)) => Err(e.clone()),
+                Some(Ok(list)) => Ok(Some(list.clone())),
+            }
+        }
+        async fn cancel_abandoned_upload(&self, id: &str) -> Result<(), String> {
+            if let Some(msg) = self.abandoned_cancel_errors.get(id) {
+                return Err(msg.clone());
+            }
+            self.abandoned_cancelled
+                .lock()
+                .unwrap()
+                .push(id.to_string());
+            Ok(())
         }
     }
 
@@ -8036,6 +8178,132 @@ mod tests {
             assert_eq!(report["orphans"], 1, "{root}: {report}");
             assert_eq!(report["scan_errors"], scan_errors, "{root}: {report}");
         }
+    }
+
+    /// An abandoned upload fixture: `age_hours` back from now, or `None`
+    /// for the unknown start time B2 sometimes reports.
+    fn abandoned(id: &str, path: &str, age_hours: Option<f64>) -> AbandonedUpload {
+        AbandonedUpload {
+            id: id.to_string(),
+            path: path.to_string(),
+            started_at_millis: age_hours
+                .map(|h| chrono::Utc::now().timestamp_millis() - (h * 3_600_000.0) as i64),
+        }
+    }
+
+    /// A provider without the concept reports byte-identical output: no
+    /// `abandoned_*` key at all.
+    #[tokio::test]
+    async fn cleanup_adds_no_abandoned_keys_when_unsupported() {
+        let backend = Arc::new(FakeBackend::sample());
+        let ctx = test_ctx(backend);
+        let args = json!({"server": "srv", "path": "/root"});
+        let report = cleanup(&ctx, &args).await.expect("cleanup runs");
+        assert!(report.get("abandoned_uploads").is_none(), "{report}");
+        assert!(report.get("abandoned_files").is_none(), "{report}");
+        assert!(report.get("abandoned_min_age_secs").is_none(), "{report}");
+    }
+
+    /// A dry run lists every unfinished upload with its eligibility and
+    /// cancels nothing, even the proven-stale ones.
+    #[tokio::test]
+    async fn cleanup_dry_run_reports_abandoned_uploads_and_cancels_nothing() {
+        let mut backend = FakeBackend::sample();
+        backend.abandoned = Some(Ok(vec![
+            abandoned("up-old", "/big/old.bin", Some(25.0)),
+            abandoned("up-new", "/big/new.bin", Some(1.0)),
+            abandoned("up-unknown", "/big/unknown.bin", None),
+        ]));
+        let backend = Arc::new(backend);
+        let ctx = test_ctx(Arc::clone(&backend));
+        let args = json!({"server": "srv", "path": "/root"});
+        let report = cleanup(&ctx, &args).await.expect("cleanup runs");
+        assert_eq!(report["abandoned_uploads"], 3, "{report}");
+        assert_eq!(report["abandoned_stale"], 1, "{report}");
+        assert_eq!(report["abandoned_min_age_secs"], 24 * 3600, "{report}");
+        assert_eq!(report["abandoned_files"][0]["path"], "/big/old.bin");
+        assert_eq!(report["abandoned_files"][0]["eligible"], true);
+        assert_eq!(report["abandoned_files"][1]["eligible"], false);
+        assert_eq!(report["abandoned_files"][2]["eligible"], false);
+        assert!(report.get("abandoned_cancelled").is_none(), "{report}");
+        assert!(
+            backend.abandoned_cancelled.lock().unwrap().is_empty(),
+            "a dry run cancelled an upload"
+        );
+    }
+
+    /// `min_age_hours` moves the threshold: the same 1-hour-old upload is
+    /// kept at the 24 h default and eligible at 30 minutes.
+    #[tokio::test]
+    async fn cleanup_min_age_hours_moves_the_abandoned_threshold() {
+        let mut backend = FakeBackend::sample();
+        backend.abandoned = Some(Ok(vec![abandoned("up", "/big.bin", Some(1.0))]));
+        let backend = Arc::new(backend);
+        let ctx = test_ctx(Arc::clone(&backend));
+        let args = json!({"server": "srv", "path": "/root", "min_age_hours": 0.5});
+        let report = cleanup(&ctx, &args).await.expect("cleanup runs");
+        assert_eq!(report["abandoned_stale"], 1, "{report}");
+        assert_eq!(report["abandoned_min_age_secs"], 1800, "{report}");
+    }
+
+    /// A real run cancels only the uploads proven stale, one by one, even
+    /// when the tree holds no `.aerotmp` orphan at all.
+    #[tokio::test]
+    async fn cleanup_real_run_cancels_only_stale_abandoned_uploads() {
+        let mut backend = FakeBackend::sample();
+        backend.abandoned = Some(Ok(vec![
+            abandoned("up-old", "/big/old.bin", Some(48.0)),
+            abandoned("up-new", "/big/new.bin", Some(2.0)),
+            abandoned("up-unknown", "/big/unknown.bin", None),
+            abandoned("up-older", "/big/older.bin", Some(30.0)),
+        ]));
+        let backend = Arc::new(backend);
+        let ctx = test_ctx(Arc::clone(&backend));
+        let args = json!({"server": "srv", "path": "/root", "dry_run": false});
+        let report = cleanup(&ctx, &args).await.expect("cleanup runs");
+        assert_eq!(
+            *backend.abandoned_cancelled.lock().unwrap(),
+            ["up-old", "up-older"]
+        );
+        assert_eq!(report["abandoned_uploads"], 4, "{report}");
+        assert_eq!(report["abandoned_stale"], 2, "{report}");
+        assert_eq!(report["abandoned_cancelled"], 2, "{report}");
+        assert_eq!(report["abandoned_cancel_errors"], 0, "{report}");
+    }
+
+    /// A refused cancel is counted and the remaining uploads still run.
+    #[tokio::test]
+    async fn cleanup_counts_an_abandoned_cancel_error_and_continues() {
+        let mut backend = FakeBackend::sample();
+        backend.abandoned = Some(Ok(vec![
+            abandoned("up-bad", "/big/bad.bin", Some(48.0)),
+            abandoned("up-good", "/big/good.bin", Some(30.0)),
+        ]));
+        backend
+            .abandoned_cancel_errors
+            .insert("up-bad".to_string(), "cancel refused".to_string());
+        let backend = Arc::new(backend);
+        let ctx = test_ctx(Arc::clone(&backend));
+        let args = json!({"server": "srv", "path": "/root", "dry_run": false});
+        let report = cleanup(&ctx, &args).await.expect("cleanup runs");
+        assert_eq!(*backend.abandoned_cancelled.lock().unwrap(), ["up-good"]);
+        assert_eq!(report["abandoned_cancelled"], 1, "{report}");
+        assert_eq!(report["abandoned_cancel_errors"], 1, "{report}");
+        assert_eq!(report["errors"][0]["abandoned_upload"], "/big/bad.bin");
+    }
+
+    /// A listing failure counts as one scan error; the `.aerotmp` result
+    /// still reports and no `abandoned_*` key appears.
+    #[tokio::test]
+    async fn cleanup_counts_an_abandoned_listing_error_as_a_scan_error() {
+        let mut backend = FakeBackend::sample();
+        backend.abandoned = Some(Err("list unfinished failed".to_string()));
+        let backend = Arc::new(backend);
+        let ctx = test_ctx(backend);
+        let args = json!({"server": "srv", "path": "/root"});
+        let report = cleanup(&ctx, &args).await.expect("cleanup runs");
+        assert_eq!(report["scan_errors"], 1, "{report}");
+        assert!(report.get("abandoned_uploads").is_none(), "{report}");
     }
 
     /// A listing that names a folder twice: the walk lists it once, and
