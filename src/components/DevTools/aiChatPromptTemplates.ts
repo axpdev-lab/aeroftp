@@ -215,19 +215,3 @@ export async function loadCustomTemplates(): Promise<PromptTemplate[]> {
     }
 }
 
-/**
- * Save custom templates to vault storage.
- * Only persists non-built-in templates; built-in templates are always
- * available from DEFAULT_TEMPLATES.
- */
-export async function saveCustomTemplates(templates: PromptTemplate[]): Promise<void> {
-    const custom = templates.filter(t => !t.isBuiltIn);
-    try {
-        await invoke('vault_set', {
-            key: 'ai_prompt_templates',
-            value: JSON.stringify(custom),
-        });
-    } catch {
-        // Vault might not be available, silently fail
-    }
-}

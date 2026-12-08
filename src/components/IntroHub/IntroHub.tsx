@@ -1,5 +1,4 @@
 import { ConnectScope, type ProfileConnectOutcome, type RegisterProfileConnector } from '../../gui/connectScope';
-import * as React from 'react';
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { ConnectionParams, ServerProfile } from '../../types';
 import type { BackendMark, ConnectReceipt } from '../../utils/backendMark';
@@ -103,8 +102,6 @@ function generateTabId(): string {
 
 export function IntroHub(props: IntroHubProps) {
     const {
-        connectionParams,
-        quickConnectDirs,
         loading,
         onConnectionParamsChange,
         onQuickConnectDirsChange,

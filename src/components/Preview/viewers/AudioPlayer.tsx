@@ -24,7 +24,7 @@ import { formatDuration } from '../utils/fileTypes';
 import { AudioVisualizer, VisualizerMode } from '../controls/AudioVisualizer';
 import { WebGLVisualizer } from '../controls/WebGLVisualizer';
 import type { WebGLShaderName } from '../controls/shaders';
-import { AudioMixer, EQ_BANDS } from '../controls/AudioMixer';
+import { AudioMixer } from '../controls/AudioMixer';
 import { logger } from '../../../utils/logger';
 import { useI18n } from '../../../i18n';
 
@@ -118,7 +118,6 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
     const [cyberMode, setCyberMode] = useState(false);
     const [showMixer, setShowMixer] = useState(false);
     const [showVisualizerMenu, setShowVisualizerMenu] = useState(false);
-    const [isAudioReady, setIsAudioReady] = useState(false);
     const [isBuffering, setIsBuffering] = useState(true);
     const [isPlayQueued, setIsPlayQueued] = useState(false);
     const [isFullscreen, setIsFullscreen] = useState(false);
@@ -216,7 +215,6 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
         warmupInProgressRef.current = false;
         suppressPlaybackUiRef.current = false;
         pendingUserPlayRef.current = false;
-        setIsAudioReady(false);
         setIsBuffering(true);
         setIsPlayQueued(false);
         setLoadError(null);
@@ -304,7 +302,6 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
         suppressPlaybackUiRef.current = true;
 
         const previousMuted = audioEl.muted;
-        const previousVolume = audioEl.volume;
 
         logger.debug('[AudioDebug] warmup start');
 
@@ -408,8 +405,6 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
         const audioEl = audioRef.current;
         if (!audioEl) return;
 
-        const delay = (ms: number) => new Promise(resolve => window.setTimeout(resolve, ms));
-
         if (warmupInProgressRef.current) {
             logger.debug('[AudioDebug] interrupting warmup due to user play request');
             suppressPlaybackUiRef.current = false;
@@ -492,7 +487,6 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
             logger.debug(
                 `[AudioDebug] loadedmetadata duration=${audioRef.current.duration} readyState=${audioRef.current.readyState}`
             );
-            setIsAudioReady(true);
             setIsBuffering(false);
             setLoadError(null);
             setRetryCount(0);
@@ -516,7 +510,6 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
         logger.debug(
             `[AudioDebug] canplay readyState=${audioEl?.readyState ?? -1} currentTime=${audioEl?.currentTime ?? 0}`
         );
-        setIsAudioReady(true);
         if (!pendingUserPlayRef.current) {
             setIsBuffering(false);
         }

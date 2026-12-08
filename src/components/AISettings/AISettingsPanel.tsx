@@ -5,7 +5,7 @@ import React, { useState, useEffect, useCallback, useRef, useMemo, useLayoutEffe
 import { invoke } from '@tauri-apps/api/core';
 import { TransferProgressBar } from '../TransferProgressBar';
 import { Checkbox } from '../ui/Checkbox';
-import { X, Plus, Trash2, Edit2, Check, AlertCircle, ShieldAlert, ShieldCheck, Shield, Zap, Server, Key, Globe, Cpu, ChevronDown, ChevronRight, Sliders, MessageSquare, Puzzle, Layers, Eye, EyeOff, List } from 'lucide-react';
+import { X, Plus, Trash2, Edit2, Check, AlertCircle, ShieldCheck, Shield, Zap, Server, Key, Globe, Cpu, ChevronDown, ChevronRight, Sliders, MessageSquare, Puzzle, Layers, Eye, EyeOff, List } from 'lucide-react';
 import type { PluginManifest } from '../../types/plugins';
 import { DEFAULT_MACROS } from '../DevTools/aiChatToolMacros';
 
@@ -314,7 +314,6 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
             .then(setPlugins)
             .catch(() => setPlugins([]));
     }, []);
-    const [editingProvider, setEditingProvider] = useState<AIProvider | null>(null);
     const [expandedProviders, setExpandedProviders] = useState<Set<string>>(new Set());
     // null means every model group is open. The first toggle freezes the set
     // so a later provider does not pop back open on its own.
@@ -627,7 +626,6 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ isOpen, onClos
     // Update provider
     const updateProvider = (provider: AIProvider, commit = true) => {
         saveSettings(withProviderEdit(settingsRef.current, provider, commit));
-        setEditingProvider(null);
     };
 
     // Delete provider
