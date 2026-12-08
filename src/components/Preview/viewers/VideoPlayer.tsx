@@ -18,7 +18,7 @@
 import React, { useRef, useState, useEffect, useCallback } from 'react';
 import {
     Play, Pause, Volume2, VolumeX, Maximize, Minimize,
-    PictureInPicture2, Gauge, SkipBack, SkipForward, Settings
+    PictureInPicture2, Gauge, SkipBack, SkipForward,
 } from 'lucide-react';
 import { ViewerBaseProps, PlaybackState } from '../types';
 import { formatDuration } from '../utils/fileTypes';
