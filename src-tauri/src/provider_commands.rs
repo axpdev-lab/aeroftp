@@ -3978,6 +3978,10 @@ pub struct RearmCryptOverlayResult {
     pub scope: String,
     /// Wire tag: `"rclone-crypt"` | `"aerocrypt"`.
     pub kind: String,
+    /// The GUI target epoch this re-arm set. Any lock, clear, re-arm or
+    /// connection change after it moves the epoch on, so the window publishes
+    /// the re-armed state only while the live epoch still equals this one.
+    pub gui_target_epoch: u64,
 }
 
 /// Instant re-arm from the connection-scoped key cache: re-wrap the live raw
@@ -3991,6 +3995,12 @@ pub struct RearmCryptOverlayResult {
 pub async fn provider_rearm_cached_crypt_overlay(
     state: State<'_, ProviderState>,
 ) -> Result<RearmCryptOverlayResult, String> {
+    provider_rearm_cached_crypt_overlay_inner(&state).await
+}
+
+async fn provider_rearm_cached_crypt_overlay_inner(
+    state: &ProviderState,
+) -> Result<RearmCryptOverlayResult, String> {
     // Hold the provider lock across the whole re-arm so a concurrent
     // connect/disconnect (which bumps the generation under the same lock) cannot
     // interleave between the generation check and the re-wrap.
@@ -4000,6 +4010,7 @@ pub async fn provider_rearm_cached_crypt_overlay(
         .cached_overlay_for_rearm()
         .ok_or_else(|| "no cached overlay key for this connection".to_string())?;
     state.advance_gui_target();
+    let gui_target_epoch = state.gui_target_epoch.load(Ordering::SeqCst);
     // Revert any existing overlay first so we never stack two decorators, then
     // take the raw inner, wrap it with the cached keys, and put it back.
     crate::crypt_overlay_provider::clear_overlay_in_place(&mut guard);
@@ -4012,7 +4023,11 @@ pub async fn provider_rearm_cached_crypt_overlay(
     state.active_crypt_overlay.store(true, Ordering::SeqCst);
     state.overlay_wrapped.store(true, Ordering::SeqCst);
     drop(guard);
-    Ok(RearmCryptOverlayResult { scope, kind })
+    Ok(RearmCryptOverlayResult {
+        scope,
+        kind,
+        gui_target_epoch,
+    })
 }
 
 /// #390 smart re-anchor probe. After arming the overlay, report whether the
@@ -27974,6 +27989,46 @@ mod overlay_activation_generation_tests {
         }
     }
 
+    /// A re-arm answers the GUI target epoch it set, and a lock after it
+    /// moves the epoch on: the window compares the two before it shows the
+    /// overlay as unlocked.
+    #[tokio::test]
+    async fn a_rearm_answers_the_gui_target_epoch_it_set() {
+        use crate::crypt_overlay_provider::tests::{NextcloudStandIn, NC_ROOT};
+        let server = NextcloudStandIn::start(&[("Vault", true)]).await;
+        let url = format!("{}{NC_ROOT}", server.origin);
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(server.provider_at(&url, None).await));
+        let params: ApplyCryptOverlayParams = serde_json::from_value(serde_json::json!({
+            "kind": "rclone-crypt", "password": "synthetic-test-only",
+            "remoteScope": "/Vault", "expectedGeneration": 0
+        }))
+        .unwrap();
+        provider_apply_crypt_overlay_inner(&state, params)
+            .await
+            .unwrap();
+        let before = state.gui_target_epoch.load(Ordering::SeqCst);
+        let rearm = provider_rearm_cached_crypt_overlay_inner(&state)
+            .await
+            .unwrap();
+        assert!(rearm.gui_target_epoch > before);
+        assert_eq!(
+            rearm.gui_target_epoch,
+            state.gui_target_epoch.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            serde_json::to_value(&rearm).unwrap()["guiTargetEpoch"],
+            serde_json::json!(rearm.gui_target_epoch)
+        );
+        clear_crypt_overlay_with_wait(&state, true, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_ne!(
+            rearm.gui_target_epoch,
+            state.gui_target_epoch.load(Ordering::SeqCst)
+        );
+    }
+
     #[tokio::test]
     async fn stale_overlay_apply_refuses_before_dispatching_to_the_provider() {
         let state = ProviderState::new();
@@ -30741,7 +30796,7 @@ mod connect_install_cancel_tests {
                 ),
                 (
                     "provider_commands.rs".to_string(),
-                    "provider_rearm_cached_crypt_overlay".to_string()
+                    "provider_rearm_cached_crypt_overlay_inner".to_string()
                 ),
             ]
         );

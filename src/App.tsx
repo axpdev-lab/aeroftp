@@ -4987,14 +4987,25 @@ const App: React.FC = () => {
     if (sess?.savedServerId) {
       const savedId = sess.savedServerId;
       void (async () => {
+        // The GUI target epoch moves on every lock, clear, re-arm and
+        // connection change. Read when the attempt starts, it tells whether
+        // anything else decided the overlay while this attempt was waiting.
+        let startEpoch: number | null = null;
         try {
-          const rearm = await invoke<{ scope: string; kind: 'rclone-crypt' | 'aerocrypt' }>(
+          startEpoch = await invoke<number>('provider_gui_target_epoch');
+          const rearm = await invoke<{ scope: string; kind: 'rclone-crypt' | 'aerocrypt'; guiTargetEpoch: number }>(
             'provider_rearm_cached_crypt_overlay',
           );
           // The folder as the panel lists it: the cache keeps the one applied.
           // Placed before any state is published, so a lock taken from the lit
           // badge cannot land between the state and the binding.
           const placedScope = await placeRemotePath(rearm.scope, placeRemote) ?? undefined;
+          // A lock (the badge menu offers it while the badge is still dark),
+          // a disconnect, a tab switch or another re-arm while the folder was
+          // being placed moved the target past this re-arm: that one decided
+          // the overlay, so this attempt publishes nothing. No await follows
+          // the check, so nothing can land between it and the state below.
+          if (await invoke<number>('provider_gui_target_epoch') !== rearm.guiTargetEpoch) return;
           const vaultId = cryptOverlaySentinel(rearm.kind, savedId);
           if (rearm.kind === 'rclone-crypt') {
             setAeroCryptVaultId(null);
@@ -5008,6 +5019,10 @@ const App: React.FC = () => {
           humanLog.logRaw('activity.overlay_unlocked', 'CONNECT', {}, 'success');
           await loadRemoteFiles(undefined, true);
         } catch {
+          // A lock, a connection change or another re-arm since this attempt
+          // started decided the overlay: no re-derive behind it.
+          const liveEpoch = await invoke<number>('provider_gui_target_epoch').catch(() => null);
+          if (startEpoch === null || liveEpoch !== startEpoch) return;
           // Cache miss (different connection, disconnect, or hard lock). The
           // profile's binding re-derives only the vault it describes: an overlay
           // this tab opened from the dialog in another folder goes back to the
