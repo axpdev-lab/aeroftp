@@ -9112,9 +9112,12 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = axum::Router::new().fallback(axum::routing::any(
             |req: axum::extract::Request| async move {
-                if req.method().as_str() == "PROPFIND"
-                    && req.uri().path() == "/remote.php/dav/files/user/"
-                {
+                let propfind_root = req.method().as_str() == "PROPFIND"
+                    && req.uri().path() == "/remote.php/dav/files/user/";
+                // Read the request body before answering: a reply sent while
+                // the client still writes can reset the connection (Windows).
+                let _ = axum::body::to_bytes(req.into_body(), 1 << 16).await;
+                if propfind_root {
                     axum::http::StatusCode::MULTI_STATUS
                 } else {
                     axum::http::StatusCode::METHOD_NOT_ALLOWED
@@ -9139,9 +9142,12 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = axum::Router::new().fallback(axum::routing::any(
             |req: axum::extract::Request| async move {
-                if req.method().as_str() == "PROPFIND"
-                    && req.uri().path() == "/remote.php/dav/files/user/"
-                {
+                let propfind_root = req.method().as_str() == "PROPFIND"
+                    && req.uri().path() == "/remote.php/dav/files/user/";
+                // Read the request body before answering: a reply sent while
+                // the client still writes can reset the connection (Windows).
+                let _ = axum::body::to_bytes(req.into_body(), 1 << 16).await;
+                if propfind_root {
                     axum::http::StatusCode::MULTI_STATUS
                 } else {
                     axum::http::StatusCode::METHOD_NOT_ALLOWED
@@ -14343,6 +14349,10 @@ exit 1
                             .and_then(|v| v.to_str().ok())
                             .map(str::to_string),
                     ));
+                    // Read the whole body before answering: a reply sent while
+                    // the client still writes the upload resets the
+                    // connection on Windows (os error 10053).
+                    let _ = axum::body::to_bytes(req.into_body(), usize::MAX).await;
                     axum::http::StatusCode::CREATED.into_response()
                 }
             }));
