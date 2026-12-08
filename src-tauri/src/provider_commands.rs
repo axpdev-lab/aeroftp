@@ -977,6 +977,39 @@ impl ProviderState {
     /// Both sides go through `norm_anchor`, which resolves `..`, so a crafted
     /// `/outside/../vault/secret` cannot pose as out-of-scope.
     fn path_is_outside_crypt_scope(scope: &str, path: &str) -> bool {
+        // A server may read two spellings of a name as one: Unicode composed
+        // and decomposed forms (Nextcloud stores the composed one), case
+        // beyond ASCII on a case-insensitive store, a trailing dot or space a
+        // Windows server drops. Outside only when outside as written AND as
+        // folded, so the folding can add a refusal, never remove one.
+        Self::path_is_outside_crypt_scope_as_written(scope, path)
+            && Self::path_is_outside_crypt_scope_as_written(
+                &Self::folded_as_a_server_may_read(scope),
+                &Self::folded_as_a_server_may_read(path),
+            )
+    }
+
+    /// `path` lowercased in full Unicode, composed (NFC), and with the
+    /// trailing dots and spaces of each step dropped (a step of dots alone,
+    /// `.` or `..`, is kept), separators read as `/`.
+    fn folded_as_a_server_may_read(path: &str) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        let folded: String = path.replace('\\', "/").to_lowercase().nfc().collect();
+        folded
+            .split('/')
+            .map(|step| {
+                if step.chars().all(|c| c == '.') {
+                    step
+                } else {
+                    step.trim_end_matches(['.', ' '])
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// [`Self::path_is_outside_crypt_scope`] on the spellings as given.
+    fn path_is_outside_crypt_scope_as_written(scope: &str, path: &str) -> bool {
         // Provider paths are not uniformly cased or separated: Windows-backed
         // remotes may return `\\`, and case-insensitive servers may change case.
         // Fold both forms for this security boundary. False negatives merely
@@ -20668,6 +20701,21 @@ mod tests {
         assert!(!out("/Vault", "/vault/secret"));
         assert!(!out("/VAULT/Inner", "/vault"));
 
+        // Spellings a server may fold into the folder's name: composed and
+        // decomposed Unicode, case beyond ASCII, a trailing dot or space.
+        assert!(!out("/Caf\u{e9}", "/Cafe\u{301}/secret"));
+        assert!(!out("/Cafe\u{301}", "/Caf\u{e9}/secret"));
+        assert!(!out("/Coffre\u{e9}", "/COFFRE\u{c9}/secret"));
+        assert!(!out("/Vault", "/Vault./secret"));
+        assert!(!out("/Vault", "/Vault /secret"));
+        assert!(!out("/Vault.", "/Vault/secret"));
+        assert!(!out("/Vault/Inner", "/Vault. "));
+        // Folding never turns a different name into the folder's.
+        assert!(out("/Caf\u{e9}", "/Cafes/secret"));
+        assert!(out("/Vault", "/Vault.d/secret"));
+        assert!(out("/Vault", "/Vaultx./secret"));
+        assert!(out("/Vault", "/Plain./secret"));
+
         // Whole-remote anchor owns everything.
         assert!(!out("", "/anything"));
         assert!(!out("/", "/anything"));
@@ -20762,9 +20810,11 @@ mod tests {
         assert!(state
             .guard_no_raw_crypt_write_outside("Delete", &["/reports "])
             .is_err());
+        // A server that drops a trailing space (Windows) reads `/reports` as
+        // the folder itself, so a raw write there stays refused too.
         assert!(state
             .guard_no_raw_crypt_write_outside("Upload", &["/reports/plain.txt"])
-            .is_ok());
+            .is_err());
         assert!(state
             .guard_no_raw_crypt_write_outside("Upload", &["/other/plain.txt"])
             .is_ok());
