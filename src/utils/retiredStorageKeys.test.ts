@@ -18,7 +18,11 @@ describe('retired localStorage keys', () => {
     });
 
     it('survives a storage that throws', () => {
-        expect(() => purgeRetiredLocalStorageKeys({ removeItem: () => { throw new Error('denied'); } })).not.toThrow();
+        expect(() => purgeRetiredLocalStorageKeys(() => ({ removeItem: () => { throw new Error('denied'); } }))).not.toThrow();
+    });
+
+    it('survives a webview that denies localStorage itself', () => {
+        expect(() => purgeRetiredLocalStorageKeys(() => { throw new DOMException('denied', 'SecurityError'); })).not.toThrow();
     });
 
     it('runs at startup and no source writes a retired key again', () => {

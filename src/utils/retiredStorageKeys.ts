@@ -14,7 +14,17 @@ export const RETIRED_LOCAL_STORAGE_KEYS: readonly string[] = [
     'aeroftp-terminal-scrollback',
 ];
 
-export function purgeRetiredLocalStorageKeys(storage: Pick<Storage, 'removeItem'> = localStorage): void {
+export function purgeRetiredLocalStorageKeys(
+    getStorage: () => Pick<Storage, 'removeItem'> = () => window.localStorage,
+): void {
+    // Reading `localStorage` itself throws when the webview denies storage:
+    // this runs before the first render, so nothing here may throw.
+    let storage: Pick<Storage, 'removeItem'>;
+    try {
+        storage = getStorage();
+    } catch {
+        return;
+    }
     for (const key of RETIRED_LOCAL_STORAGE_KEYS) {
         try {
             storage.removeItem(key);
