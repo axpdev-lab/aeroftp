@@ -792,7 +792,7 @@ source version and its SHA-256.
 | rusqlite | 0.32.1 | MIT | [Link](https://github.com/rusqlite/rusqlite) |
 | russh | 0.66.1 | Apache-2.0 | [Link](https://github.com/warp-tech/russh) |
 | russh-cryptovec | 0.66.0 | Apache-2.0 | [Link](https://github.com/warp-tech/russh) |
-| russh-sftp | 2.4.0 | Apache-2.0 | [Link](https://github.com/AspectUnk/russh-sftp) |
+| russh-sftp | 4.0.0 | Apache-2.0 | [Link](https://github.com/AspectUnk/russh-sftp) |
 | russh-util | 0.66.0 | Apache-2.0 | [Link](https://github.com/warp-tech/russh) |
 | rustc-hash | 2.1.4 | Apache-2.0 OR MIT | [Link](https://github.com/rust-lang/rustc-hash) |
 | rustc_version | 0.4.1 | MIT OR Apache-2.0 | [Link](https://github.com/djc/rustc-version-rs) |
@@ -12900,7 +12900,7 @@ DEALINGS IN THE SOFTWARE.
   - Copyright (c) 2022 Christopher Berner (src/tree_store/page_store/xxh3.rs)
 - `redb@4.6.0` (cargo, file: `LICENSE-APACHE`)
   - Copyright (c) 2022 Christopher Berner (src/tree_store/page_store/xxh3.rs)
-- `russh-sftp@2.4.0` (cargo, file: `LICENSE`)
+- `russh-sftp@4.0.0` (cargo, file: `LICENSE`)
   - No copyright notice is shipped in the package
 - `rustls-platform-verifier@0.7.1` (cargo, file: `LICENSE-APACHE`)
 - `secrecy@0.10.3` (cargo, file: `LICENSE-APACHE`)
