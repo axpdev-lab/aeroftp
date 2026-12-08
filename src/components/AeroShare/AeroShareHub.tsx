@@ -17,6 +17,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { Send, Download, X, Check, Inbox, Users, Loader2, FolderOpen, Hand } from 'lucide-react';
 import { useTranslation } from '../../i18n';
@@ -25,6 +26,7 @@ import { useActivityLog } from '../../hooks/useActivityLog';
 import { useNotificationCenter } from '../../hooks/useNotificationCenter';
 import { useGuardedClose } from '../../hooks/useGuardedClose';
 import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
+import { MODAL_Z } from '../../utils/modalLayers';
 import { loadSavedServerProfiles } from '../../utils/serverProfileStore';
 import { useAeroShareReceiveSettings } from '../../hooks/useAeroShareReceiveSettings';
 import {
@@ -870,8 +872,11 @@ export function InboxModal({
     });
   }, []);
 
-  return (
-    <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/50" onClick={onClose}>
+  // Portaled to <body>: the AeroShare dialog it opens over is portaled there
+  // too, and inside the app root (an isolated stacking context) no z-index
+  // could lift the Inbox above it. One tier above that dialog, below the lock.
+  return createPortal(
+    <div className={`fixed inset-0 ${MODAL_Z.elevatedConfirm} flex items-center justify-center bg-black/50`} onClick={onClose}>
       <div
         className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[480px] max-h-[80vh] flex flex-col animate-scale-in"
         onClick={(e) => e.stopPropagation()}
@@ -944,7 +949,8 @@ export function InboxModal({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

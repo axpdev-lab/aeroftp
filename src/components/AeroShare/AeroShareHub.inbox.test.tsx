@@ -38,7 +38,7 @@ afterEach(async () => {
 const items: InboxItem[] = [
     { name: 'a.txt', senderAfid: 'afid-1', senderAlias: 'peer', path: '/home/u/AeroShare Inbox/a.txt', atMs: 1 },
 ];
-const dialog = () => host.querySelector<HTMLElement>('[role="dialog"]')!;
+const dialog = () => document.querySelector<HTMLElement>('[role="dialog"][aria-labelledby]')!;
 const tab = (shiftKey = false) => act(async () => {
     document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true }));
 });
@@ -64,6 +64,37 @@ it('takes focus on open, keeps Tab inside, and gives focus back on close', async
 
     await act(async () => root.render(<></>));
     expect(document.activeElement).toBe(opener);
+});
+
+it('renders on <body>, one tier above the AeroShare dialog it opens over', async () => {
+    // The dialog is portaled to <body>; inside the isolated app root no
+    // z-index could lift the Inbox above it (CodeRabbit on #1698).
+    await act(async () => root.render(<InboxModal items={items} receiving={false} onClose={vi.fn()} />));
+    const overlay = dialog().parentElement!;
+    expect(overlay.parentElement).toBe(document.body);
+    expect(host.contains(overlay)).toBe(false);
+    expect(overlay.className).toContain('z-[10000]');
+});
+
+it('lets the lock screen keep Tab while it holds focus', async () => {
+    // Locking leaves the Inbox mounted under the lock screen: Tab on the lock
+    // screen must stay there, not jump into the covered Inbox.
+    await act(async () => root.render(<InboxModal items={items} receiving={false} onClose={vi.fn()} />));
+    const lock = document.createElement('div');
+    lock.setAttribute('role', 'dialog');
+    lock.setAttribute('aria-modal', 'true');
+    const password = document.createElement('input');
+    lock.append(password, document.createElement('button'));
+    document.body.append(lock);
+    try {
+        password.focus();
+        const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+        await act(async () => { password.dispatchEvent(event); });
+        expect(event.defaultPrevented).toBe(false);
+        expect(document.activeElement).toBe(password);
+    } finally {
+        lock.remove();
+    }
 });
 
 it('closes on Escape', async () => {

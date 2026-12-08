@@ -234,7 +234,12 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
         // this overlay has to outrank every dialog. At z-100 it did not: any
         // dialog of the z-9999 tier left open when the idle probe fired stayed
         // legible on top of the lock screen.
-        <div className={`fixed inset-0 ${MODAL_Z.lock} flex items-center justify-center bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900`}>
+        <div
+            className={`fixed inset-0 ${MODAL_Z.lock} flex items-center justify-center bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900`}
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('lockScreen.locked')}
+        >
             {lockFeedback}
             {/* Background pattern overlay */}
             {pattern.svg && (

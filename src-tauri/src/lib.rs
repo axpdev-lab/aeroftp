@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use sigstore::bundle::verify::{blocking::Verifier as SigstoreVerifier, policy};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -1086,6 +1086,30 @@ struct AeroVaultOverlaySessionRuntime {
     /// protects the session: a release lost to a webview reload must not keep
     /// the vault password in memory past the idle auto-lock for good.
     busy_since: Option<Instant>,
+    /// Native file calls (extract, add, copy) running on this session right
+    /// now, each counted by a [`NativeOverlayCall`] for exactly as long as
+    /// it runs. Unlike a frontend hold it cannot be lost, so it protects the
+    /// session with no time limit: a file that takes longer than
+    /// `OVERLAY_BUSY_HOLD_MAX_SECS` must not be locked out mid-call.
+    native_calls: Arc<AtomicU32>,
+}
+
+/// Marks one native file call as running on an overlay session, from its
+/// creation to its drop, so neither the sweeper nor another command expires
+/// the session under it.
+struct NativeOverlayCall(Arc<AtomicU32>);
+
+impl NativeOverlayCall {
+    fn enter(session: &AeroVaultOverlaySessionRuntime) -> Self {
+        session.native_calls.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(&session.native_calls))
+    }
+}
+
+impl Drop for NativeOverlayCall {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl AeroVaultOverlaySessionRuntime {
@@ -1098,8 +1122,12 @@ impl AeroVaultOverlaySessionRuntime {
             && now.duration_since(self.last_activity).as_secs() > self.idle_timeout_secs
     }
 
-    /// A hold counts only for `OVERLAY_BUSY_HOLD_MAX_SECS` after it began.
+    /// A native call in flight always holds the session; a frontend hold
+    /// counts only for `OVERLAY_BUSY_HOLD_MAX_SECS` after it began.
     fn is_held(&self, now: Instant) -> bool {
+        if self.native_calls.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
         self.busy_holds > 0
             && self.busy_since.is_some_and(|since| {
                 now.duration_since(since).as_secs() <= OVERLAY_BUSY_HOLD_MAX_SECS
@@ -1413,6 +1441,7 @@ async fn aerovault_overlay_unlock(
             last_activity: now,
             busy_holds: 0,
             busy_since: None,
+            native_calls: Arc::new(AtomicU32::new(0)),
         },
     );
 
@@ -1635,7 +1664,7 @@ async fn aerovault_overlay_extract_entry(
     validate_path(&output_path)?;
     let entry_name = normalize_overlay_relative_path(&entry_path)?;
 
-    let (vault_path, password, version) = {
+    let (vault_path, password, version, _native_call) = {
         let mut sessions = overlay_state.sessions.lock().await;
         let now = Instant::now();
         let expired = {
@@ -1659,6 +1688,7 @@ async fn aerovault_overlay_extract_entry(
             session.vault_path.clone(),
             session.password.expose_secret().to_string(),
             session.version,
+            NativeOverlayCall::enter(session),
         )
     };
 
@@ -1725,7 +1755,7 @@ async fn aerovault_overlay_add_file(
         return Err("Local plaintext path must be a regular file".to_string());
     }
 
-    let (vault_path, password, version, current_dir) = {
+    let (vault_path, password, version, current_dir, _native_call) = {
         let mut sessions = overlay_state.sessions.lock().await;
         let now = Instant::now();
         let expired = {
@@ -1750,6 +1780,7 @@ async fn aerovault_overlay_add_file(
             session.password.expose_secret().to_string(),
             session.version,
             session.current_dir.clone(),
+            NativeOverlayCall::enter(session),
         )
     };
 
@@ -2111,7 +2142,7 @@ async fn aerovault_overlay_copy_entry(
     let from_rel = normalize_overlay_relative_path(&from_path)?;
     let to_rel = normalize_overlay_relative_path(&to_path)?;
 
-    let (vault_path, password, version) = {
+    let (vault_path, password, version, _native_call) = {
         let mut sessions = overlay_state.sessions.lock().await;
         let now = Instant::now();
         let expired = {
@@ -2135,6 +2166,7 @@ async fn aerovault_overlay_copy_entry(
             session.vault_path.clone(),
             session.password.expose_secret().to_string(),
             session.version,
+            NativeOverlayCall::enter(session),
         )
     };
 
@@ -35944,6 +35976,7 @@ mod overlay_helpers_tests {
             last_activity,
             busy_holds: 0,
             busy_since: None,
+            native_calls: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -36279,6 +36312,29 @@ mod overlay_helpers_tests {
         let mut sessions: HashMap<String, AeroVaultOverlaySessionRuntime> = HashMap::new();
         sessions.insert("lost".to_string(), session);
         assert_eq!(drain_expired_overlay_sessions(&mut sessions, now).len(), 1);
+    }
+
+    #[test]
+    fn a_native_call_keeps_its_session_past_the_hold_limit() {
+        // CodeRabbit on #1698: an extract running longer than the frontend
+        // hold limit lost its session to the sweeper mid-call. The native call
+        // itself holds the session for as long as it runs, with no limit.
+        let now = Instant::now();
+        let limit = Duration::from_secs(OVERLAY_BUSY_HOLD_MAX_SECS);
+        let mut session = make_session(30, now - limit - Duration::from_secs(60), "local");
+        session.busy_holds = 1;
+        session.busy_since = Some(now - limit - Duration::from_secs(60));
+        let call = NativeOverlayCall::enter(&session);
+        assert!(!session.is_expired(now), "a running native call holds it");
+        let mut sessions: HashMap<String, AeroVaultOverlaySessionRuntime> = HashMap::new();
+        sessions.insert("busy".to_string(), session);
+        assert!(drain_expired_overlay_sessions(&mut sessions, now).is_empty());
+        drop(call);
+        assert_eq!(
+            drain_expired_overlay_sessions(&mut sessions, now).len(),
+            1,
+            "once the call ends, the lost hold no longer protects it"
+        );
     }
 
     #[test]

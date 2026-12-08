@@ -38,6 +38,13 @@ export function useModalFocusTrap(
         const focusable = () => Array.from(panelRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? []);
         const onKey = (event: KeyboardEvent) => {
             if (event.key !== 'Tab') return;
+            // Another modal opened above this one (the lock screen, a confirm
+            // portaled elsewhere) owns the keyboard while focus is in it: Tab
+            // must move between its controls, not be pulled back into a panel
+            // the user cannot see.
+            const owner = document.activeElement?.closest('[aria-modal="true"]');
+            const panel = panelRef.current;
+            if (owner && panel && !panel.contains(owner) && !owner.contains(panel)) return;
             event.stopPropagation();
             const items = focusable();
             if (items.length === 0) {

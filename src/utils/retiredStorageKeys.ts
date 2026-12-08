@@ -3,8 +3,9 @@
 
 /**
  * localStorage keys that older versions wrote and nothing reads any more.
- * They are deleted at startup so data a retired feature left behind does
- * not stay on the user's disk.
+ * Startup asks the browser storage to remove them (best effort: a storage
+ * error leaves a key in place), so a retired feature's leftovers are not
+ * kept in the app's storage.
  *
  * - `aeroftp-terminal-scrollback`: the terminal saved every tab's output here
  *   in plain text on close (up to 500 KB) and never restored it. Terminal
