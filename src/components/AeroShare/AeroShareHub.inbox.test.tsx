@@ -12,7 +12,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('../../i18n', () => ({ useTranslation: () => (key: string) => key }));
 
-import { InboxModal, type InboxItem } from './AeroShareHub';
+import { IncomingOfferModal, InboxModal, type InboxItem } from './AeroShareHub';
 
 let host: HTMLDivElement;
 let root: Root;
@@ -104,4 +104,50 @@ it('closes on Escape', async () => {
         document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     });
     expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+const escape = () => act(async () => {
+    (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+});
+
+it('an offer that arrives over the Inbox is drawn above it and is the only one Escape answers', async () => {
+    // Before, the offer listened on the window on its own: one Escape closed
+    // the Inbox and declined an offer the Inbox covered (CodeRabbit on #1698).
+    const closeInbox = vi.fn();
+    const decline = vi.fn();
+    await act(async () => root.render(<InboxModal items={items} receiving={false} onClose={closeInbox} />));
+    const prompt = { offer: { transfer_id: 't1', sender_afid: 'afid-2', name: 'b.bin', size: 5, at_ms: 2 } };
+    await act(async () => root.render(
+        <>
+            <InboxModal items={items} receiving={false} onClose={closeInbox} />
+            <IncomingOfferModal prompt={prompt} onAccept={vi.fn()} onDecline={decline} />
+        </>,
+    ));
+    const overlays = [...document.body.children].filter(el => el.querySelector('[aria-modal="true"]'));
+    expect(overlays).toHaveLength(2);
+    expect(overlays[1].textContent).toContain('aeroShare.receive.offerTitle');
+    expect(overlays[1].className).toContain('z-[10000]');
+
+    await escape();
+    expect(decline).toHaveBeenCalledTimes(1);
+    expect(closeInbox).not.toHaveBeenCalled();
+});
+
+it('leaves focus on the lock screen when the Inbox closes underneath it', async () => {
+    // Escape on the lock screen can still close the covered Inbox; giving
+    // focus back to the Inbox opener would pull it off the unlock form.
+    await act(async () => root.render(<InboxModal items={items} receiving={false} onClose={vi.fn()} />));
+    const lock = document.createElement('div');
+    lock.setAttribute('role', 'dialog');
+    lock.setAttribute('aria-modal', 'true');
+    const password = document.createElement('input');
+    lock.append(password);
+    document.body.append(lock);
+    try {
+        password.focus();
+        await act(async () => root.render(<></>));
+        expect(document.activeElement).toBe(password);
+    } finally {
+        lock.remove();
+    }
 });

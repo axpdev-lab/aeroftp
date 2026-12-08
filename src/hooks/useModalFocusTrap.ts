@@ -20,7 +20,7 @@ const FOCUSABLE_SELECTOR = [
  * panel underneath. On mount focus moves to `initialFocusRef` (or the first
  * control of the panel), Tab and Shift+Tab wrap at its ends, and on unmount
  * focus goes back to the element that had it, the same contract as
- * `ConfirmOverlay`.
+ * `ConfirmOverlay`, unless another modal above it holds focus by then.
  *
  * Tab is also kept from the window-level shortcuts: the file manager binds it
  * to switching panels, and that handler would swallow the key and switch the
@@ -35,6 +35,7 @@ export function useModalFocusTrap(
 ): void {
     useEffect(() => {
         const returnTo = document.activeElement as HTMLElement | null;
+        const panelAtMount = panelRef.current;
         const focusable = () => Array.from(panelRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? []);
         const onKey = (event: KeyboardEvent) => {
             if (event.key !== 'Tab') return;
@@ -67,6 +68,10 @@ export function useModalFocusTrap(
         (initialFocusRef?.current ?? focusable()[0])?.focus();
         return () => {
             document.removeEventListener('keydown', onKey, true);
+            // A modal opened above this one (the lock screen) keeps focus when
+            // this one closes underneath it: the opener sits behind it.
+            const owner = document.activeElement?.closest('[aria-modal="true"]');
+            if (owner && owner !== panelAtMount && !panelAtMount?.contains(owner) && !owner.contains(panelAtMount)) return;
             returnTo?.focus?.();
         };
     }, [panelRef, initialFocusRef]);

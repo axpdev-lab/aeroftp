@@ -26,8 +26,12 @@ describe('retired localStorage keys', () => {
     });
 
     it('runs at startup and no source writes a retired key again', () => {
-        const main = readFileSync(resolve(__dirname, '../main.tsx'), 'utf8');
-        expect(main).toContain('purgeRetiredLocalStorageKeys()');
+        // The call must be live code at the top level of the entry point: a
+        // commented-out or nested call does not count.
+        const main = readFileSync(resolve(__dirname, '../main.tsx'), 'utf8')
+            .replace(/\/\*[^]*?\*\//g, '')
+            .replace(/^\s*\/\/.*$/gm, '');
+        expect(main).toMatch(/^purgeRetiredLocalStorageKeys\(\);$/m);
         const terminal = readFileSync(resolve(__dirname, '../components/DevTools/SSHTerminal.tsx'), 'utf8');
         for (const key of RETIRED_LOCAL_STORAGE_KEYS) {
             expect(terminal).not.toContain(key);

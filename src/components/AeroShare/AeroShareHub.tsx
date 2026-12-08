@@ -57,7 +57,7 @@ import { knockLabelKey, knockReplies } from '../../utils/aeroShareKnock';
 import { nextFrameSpeed, type FrameSpeed } from '../../utils/frameSpeed';
 import { useLiveSpeed } from '../../utils/liveSpeed';
 
-interface IncomingPrompt {
+export interface IncomingPrompt {
   offer: PeerIncomingOfferEvent;
   /** Resolved friend alias (when the sender is a saved friend). */
   alias?: string;
@@ -468,7 +468,8 @@ export function AeroShareHub() {
 // Incoming Accept/Decline modal
 // ---------------------------------------------------------------------------
 
-function IncomingOfferModal({
+/** Exported for its Escape-order test (AeroShareHub.inbox.test.tsx). */
+export function IncomingOfferModal({
   prompt,
   onAccept,
   onDecline,
@@ -481,16 +482,16 @@ function IncomingOfferModal({
   const { offer, alias } = prompt;
   const senderLabel = alias || t('aeroShare.receive.unknownSender');
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onDecline();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onDecline]);
+  // ESC through the shared stack, so one key closes one modal: the offer
+  // mounts after anything already open (the Inbox, the AeroShare dialog) and
+  // is drawn above it, so ESC declines the offer the user is looking at and
+  // nothing behind it.
+  useGuardedClose({ guard: null, onClose: onDecline, escape: true });
 
-  return (
-    <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/50">
+  // Portaled to <body> after the Inbox portal, at the same tier: drawn above
+  // it, where the Inbox would otherwise cover the prompt.
+  return createPortal(
+    <div className={`fixed inset-0 ${MODAL_Z.elevatedConfirm} flex items-center justify-center bg-black/50`}>
       <div
         className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[420px] animate-scale-in"
         role="dialog"
@@ -532,7 +533,8 @@ function IncomingOfferModal({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

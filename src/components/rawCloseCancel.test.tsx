@@ -48,13 +48,14 @@ const flush = () => act(async () => { await Promise.resolve(); await Promise.res
 
 // Cancel on a dirty dialog asks first; Keep editing leaves it open with the
 // edits, and a second Cancel then Discard closes it once.
-async function expectCancelAsksThenDiscards(onClose: ReturnType<typeof vi.fn>) {
+async function expectCancelAsksThenDiscards(onClose: ReturnType<typeof vi.fn>, expectEditsKept?: () => void) {
     await click(buttonByText('common.cancel')!);
     expect(host.textContent).toContain('modalGuard.dirtyTitle');
     expect(onClose).not.toHaveBeenCalled();
     await click(buttonByText('modalGuard.keepEditing')!);
     expect(host.textContent).not.toContain('modalGuard.dirtyTitle');
     expect(onClose).not.toHaveBeenCalled();
+    expectEditsKept?.();
     await click(buttonByText('common.cancel')!);
     expect(host.textContent).toContain('modalGuard.dirtyTitle');
     await click(buttonByText('modalGuard.discardAndClose')!);
@@ -77,7 +78,11 @@ it('MasterPasswordSetupDialog Cancel asks before dropping typed passwords', asyn
     expect(passwords.length).toBeGreaterThanOrEqual(2);
     await typeInto(passwords[0], 'long-enough-passphrase');
     await typeInto(passwords[1], 'long-enough-passphrase');
-    await expectCancelAsksThenDiscards(onClose);
+    // Either field alone keeps the dialog dirty, so check both survive.
+    await expectCancelAsksThenDiscards(onClose, () => {
+        expect(passwords[0].value).toBe('long-enough-passphrase');
+        expect(passwords[1].value).toBe('long-enough-passphrase');
+    });
 });
 
 it('S3TagsDialog Cancel asks before dropping edited tags', async () => {
