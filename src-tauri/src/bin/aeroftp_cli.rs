@@ -100271,6 +100271,90 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         assert!(!down.expect_err("the file error").session_lost, "download");
     }
 
+    /// Ctrl-C while the bind of a staged sync download runs ends the bind:
+    /// the job fails with the worker loop's `cancelled`, the old local file
+    /// stays, the stage is gone and the session is kept. The bind never
+    /// returns on its own, so only the Stop can end the job; the timeout is
+    /// a ceiling that turns a missed Stop into a failure, not a speed check.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stop_during_the_bind_of_a_staged_sync_download_keeps_the_old_file() {
+        #[derive(Debug)]
+        struct BindUntilStopped {
+            entered: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata for BindUntilStopped {
+            fn kept(&self) -> &'static str {
+                "extended attributes"
+            }
+            fn can_bind(&self) -> bool {
+                true
+            }
+            fn fail_on_metadata_loss(&self) -> bool {
+                true
+            }
+            async fn bind(
+                &self,
+                _remote_path: &str,
+                _staged: &Path,
+            ) -> Result<Vec<String>, ftp_client_gui_lib::rsync_over_ssh::RsyncError> {
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let local = dir.path().join("down.bin");
+        std::fs::write(&local, b"old").unwrap();
+        let state = WorkerFake::state();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/root/down.bin".to_string(), vec![1u8; 10]);
+        let cli = test_cli();
+        let mut conn = WorkerFake::held(&state);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            Arc::new(BindUntilStopped {
+                entered: entered.clone(),
+            });
+        let cancelled = AtomicBool::new(false);
+        let job = download_staged_on(
+            conn.as_mut(),
+            &owed,
+            "/root/down.bin".to_string(),
+            local.to_string_lossy().into_owned(),
+            None,
+            &cli,
+            None,
+            None,
+            None,
+            &cancelled,
+        );
+        let stop = async {
+            entered.notified().await;
+            cancelled.store(true, Ordering::Relaxed);
+        };
+        let (outcome, ()) =
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(job, stop) })
+                .await
+                .expect("Stop ends the job while the bind still waits");
+        let err = outcome.expect_err("a stopped bind publishes nothing");
+        assert_eq!(err.message, "cancelled");
+        assert!(!err.session_lost, "a Stop keeps the session");
+        assert_eq!(std::fs::read(&local).unwrap(), b"old");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            left,
+            [std::ffi::OsString::from("down.bin")],
+            "the stage is gone"
+        );
+    }
+
     /// The `--immutable` size check compares only a size it can trust: not
     /// on a provider that says its sizes are not exact (the size-changing
     /// overlays), not on Proton Drive, and not a 0 on WebDAV or Google Drive
