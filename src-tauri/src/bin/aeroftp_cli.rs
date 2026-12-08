@@ -9439,6 +9439,41 @@ fn load_patterns_from_file(path: &str) -> Result<Vec<String>, String> {
 /// Filter predicate: (filename, size_bytes, modified_timestamp_secs) -> passes
 type FilterFn = Box<dyn Fn(&str, u64, Option<u64>) -> bool + Send + Sync>;
 
+/// The first global filter value that does not parse, as a message for the
+/// user. `build_filter` drops a filter it cannot parse, and a dropped age,
+/// size or exclude filter widens what a command touches (`rm -rf
+/// --max-age=-1d` would delete every file), so `main` refuses the run first.
+fn invalid_global_filter(cli: &Cli) -> Option<String> {
+    let ages = [("--min-age", &cli.min_age), ("--max-age", &cli.max_age)];
+    for (flag, value) in ages {
+        if let Some(value) = value {
+            if let Err(e) = parse_age_filter(value) {
+                return Some(format!("invalid {flag} '{value}': {e}"));
+            }
+        }
+    }
+    let sizes = [("--min-size", &cli.min_size), ("--max-size", &cli.max_size)];
+    for (flag, value) in sizes {
+        if let Some(value) = value {
+            if let Err(e) = parse_size_filter(value) {
+                return Some(format!("invalid {flag} '{value}': {e}"));
+            }
+        }
+    }
+    let patterns = [
+        ("--include", &cli.include),
+        ("--exclude", &cli.exclude_global),
+    ];
+    for (flag, values) in patterns {
+        for value in values {
+            if let Err(e) = globset::Glob::new(value) {
+                return Some(format!("invalid {flag} pattern '{value}': {e}"));
+            }
+        }
+    }
+    None
+}
+
 fn build_filter(cli: &Cli) -> FilterFn {
     use globset::{Glob, GlobSetBuilder};
 
@@ -81258,6 +81293,10 @@ async fn main() {
         print_error(format, &error.message(), 2);
         std::process::exit(2);
     }
+    if let Some(error) = invalid_global_filter(&cli) {
+        print_error(format, &error, 5);
+        std::process::exit(5);
+    }
     // The one answer to "JSON or text" for the handlers that take a bool:
     // `--json` in any position, `--machine`, AEROFTP_MACHINE and `--format
     // json`, all folded into `format`. Their subcommands used to declare a
@@ -104051,6 +104090,46 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
             assert_eq!(run_cleanup(remote, true, age), 5, "{age}");
             assert!(cancels.lock().unwrap().is_empty(), "{age}");
+        }
+    }
+
+    /// A global filter that does not parse is refused before any command
+    /// runs: `build_filter` would drop it and widen what the command touches.
+    #[test]
+    fn an_invalid_global_filter_is_refused_not_dropped() {
+        assert_eq!(invalid_global_filter(&test_cli()), None);
+        let valid = Cli {
+            min_age: Some("1h".to_string()),
+            max_age: Some("7d".to_string()),
+            min_size: Some("1K".to_string()),
+            exclude_global: vec!["*.tmp".to_string()],
+            ..test_cli()
+        };
+        assert_eq!(invalid_global_filter(&valid), None);
+        let refused = [
+            Cli {
+                max_age: Some("-1d".to_string()),
+                ..test_cli()
+            },
+            Cli {
+                min_age: Some("abc".to_string()),
+                ..test_cli()
+            },
+            Cli {
+                max_size: Some("lots".to_string()),
+                ..test_cli()
+            },
+            Cli {
+                exclude_global: vec!["[".to_string()],
+                ..test_cli()
+            },
+            Cli {
+                include: vec!["a[".to_string()],
+                ..test_cli()
+            },
+        ];
+        for cli in &refused {
+            assert!(invalid_global_filter(cli).is_some());
         }
     }
 
