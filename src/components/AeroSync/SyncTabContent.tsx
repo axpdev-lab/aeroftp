@@ -246,6 +246,7 @@ export const SyncTabContent: React.FC<SyncTabContentProps> = ({
             setError(t('aerosync.sync.errorPathsRequired') || 'Source and destination are required');
             return;
         }
+        onRunningChange?.(true);
         setRunning(true);
         setCancelling(false);
         try {
@@ -268,6 +269,7 @@ export const SyncTabContent: React.FC<SyncTabContentProps> = ({
         } catch (e) {
             setError(String(e));
         } finally {
+            onRunningChange?.(false);
             setRunning(false);
             setCancelling(false);
         }

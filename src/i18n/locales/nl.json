@@ -398,7 +398,14 @@
                 "refused": "De modus is niet gewisseld",
                 "copyKeptTitle": "Beginmap behouden",
                 "copyKept": "De beginmap {path} heeft geen equivalent in de {mode}-modus en is ongewijzigd behouden."
-            }
+            },
+            "fieldPatternInvalid": "Deze waarde ziet er niet goed uit voor dit veld",
+            "puterUsernameIsEmail": "Dit is een e-mailadres: Puter heeft uw Puter-gebruikersnaam nodig (Settings > Account > Username)",
+            "resetEndpointToDefault": "Standaard herstellen",
+            "fieldExpectsEmail": "Dit veld verwacht het e-mailadres van uw account",
+            "fieldNotEmail": "Gebruik hier uw gebruikersnaam, niet uw e-mailadres",
+            "fieldAwsAccessKeyId": "Een AWS access key ID begint met AKIA of ASIA en heeft 20 tekens",
+            "fieldR2AccountId": "Het Cloudflare-account-ID heeft 32 hexadecimale tekens"
         },
         "connectUrl": {
             "title": "Verbinden met URL",
@@ -2454,7 +2461,7 @@
             "trustPasvAddressHelp": "Uit: dataverbindingen gaan naar de host waarmee je verbonden bent, zoals curl doet. Zet dit alleen aan voor een server die data vanaf een ander adres verstuurt.",
             "discoverFastly": "Fastly Object Storage: S3-compatibele opslag in 12 regio's (5 GB gratis, kaart vereist)",
             "discoverNeon": "Neon Object Storage: S3-compatibele opslag per projectbranch (5 GB gratis per project)",
-            "discoverPuter": "Puter-cloudopslag via WebDAV (25 MB gratis, zonder kaart)",
+            "discoverPuter": "Puter-cloudopslag via WebDAV (200 MB gratis, zonder kaart)",
             "discoverLifetimeCloud": "LifetimeCloud-opslag via WebDAV (1 GB gratis, geen kaart)",
             "discoverCoritan": "Coritan Object Storage: S3-compatibele opslag in 6 regio's (10 GB gratis, geen kaart vereist)"
         },
@@ -4229,7 +4236,8 @@
             "invalid2FACode": "Ongeldige 2FA-code. Probeer het opnieuw.",
             "lockFailed": "Vergrendelen is mislukt. Uw account of kluis is mogelijk al vergrendeld. Controleer de status voordat u het opnieuw probeert.",
             "lockNotConfigured": "Er is geen ontgrendeld account of kluis met hoofdwachtwoord beschikbaar om te vergrendelen.",
-            "lockContextChanged": "Het account of de vergrendelingsinstellingen zijn tijdens het verzoek gewijzigd. Controleer de huidige status voordat u het opnieuw probeert."
+            "lockContextChanged": "Het account of de vergrendelingsinstellingen zijn tijdens het verzoek gewijzigd. Controleer de huidige status voordat u het opnieuw probeert.",
+            "throttled": "Te veel onjuiste wachtwoorden. Probeer het over {seconds} s opnieuw."
         },
         "folderOverwrite": {
             "title": "Map bestaat al",

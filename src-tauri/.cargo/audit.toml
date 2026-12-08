@@ -93,15 +93,21 @@
 #           ed25519-dalek 3), lock version, checksum and edges only. Added the ID
 #           for the 4.1.3 copy, which has no patched 4.x release, and for the
 #           5.0.0-rc.0 copy in the standalone peer-l0 lock; see below.)
+# Reviewed: 2026-12-06 (rsa 0.9.10 is reached by openidconnect, pgp 0.21.1
+#           and vendor/proton-rpgp. No patched 0.9 release. Path A still
+#           only verifies. Path C, pgp and proton-rpgp, decrypts Proton
+#           session keys and passphrases locally when the address key is
+#           RSA. RUSTSEC-2023-0071 stays ignored as a tolerable risk. The
+#           Dependabot ignore is in dependabot.yml.)
 
 [advisories]
 ignore = [
     # ----------------------------------------------------------------
     # RUSTSEC-2023-0071 - Marvin Attack on RSA decryption
     # ----------------------------------------------------------------
-    # Marvin is a timing side-channel observable when an attacker can request
-    # repeated RSA *decrypt* operations and measure response time. AeroFTP's
-    # two transitive paths to the `rsa` crate never expose a decrypt oracle:
+    # Marvin is a timing side-channel observable when an attacker can submit
+    # many chosen RSA ciphertexts and measure each decrypt precisely.
+    # Three copies of the situation, not two:
     #
     #   Path A (rsa 0.9.10):
     #     rsa <- openidconnect 4.0.1 <- sigstore 0.14.0 <- aeroftp
@@ -119,11 +125,23 @@ ignore = [
     #   Used to parse user SSH private keys (id_rsa, etc.) and sign SSH auth
     #   challenges in providers/sftp.rs and aerorsync/russh_session_transport.rs.
     #   AeroFTP only ever SIGNS with the user's RSA private key (RFC 4252 +
-    #   RFC 8332 client publickey auth flow); the server VERIFIES. We never
-    #   decrypt RSA ciphertext. The Marvin precondition (attacker-observable
-    #   RSA decrypt) is not reachable through our SSH client surface.
+    #   RFC 8332 client publickey auth flow); the server VERIFIES. This SSH
+    #   path does not decrypt RSA ciphertext.
     #
-    # Both paths await upstream resolution (see APPENDIX-RUSSH and the
+    #   Path C (rsa 0.9.10):
+    #     rsa <- pgp 0.21.1 and vendor/proton-rpgp <- proton_native
+    #   Legacy Proton address keys can be RSA. open_with
+    #   (client.rs:353) passes every address private key to
+    #   drive_crypto::decrypt_key (drive_crypto.rs:64) to decrypt the share
+    #   passphrase. Node passphrases use the same function (client.rs:658).
+    #   Content keys call decrypt_session_key from decrypt_content_key
+    #   (drive_crypto.rs:147). Those calls return to the caller and send no
+    #   network response. open_with runs them only after the My Files body
+    #   is already parsed. The ciphertexts are fields Proton's API returned
+    #   over authenticated TLS. This is a local decrypt, accepted as a
+    #   tolerable risk, not unused code.
+    #
+    # The three paths wait on upstream (see APPENDIX-RUSSH and the
     # planned APPENDIX-SIGSTORE for the deferred decommission playbooks).
     # russh `main` has introduced a `rsa` feature flag that will allow
     # opt-out, but it has not landed in a published release as of 2026-05-06.
