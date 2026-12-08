@@ -1816,10 +1816,9 @@ mod tests {
         let strict = owed(false, true);
         let refused = with_download_policy(DeltaSyncResult::fallback("noop"), Some(&strict));
         assert!(refused.fallback_reason.is_none() && refused.fallback_metadata.is_none());
-        assert!(refused
-            .hard_error
-            .as_deref()
-            .is_some_and(|e| e.starts_with("noop;")));
+        assert!(refused.hard_error.as_deref().is_some_and(|e| {
+            e.starts_with("no native session can bind") && e.ends_with("the loss is refused: noop")
+        }));
 
         let lenient = owed(false, false);
         let carried = with_download_policy(DeltaSyncResult::fallback("noop"), Some(&lenient));
@@ -1843,7 +1842,11 @@ mod tests {
             .is_some_and(|m| Arc::ptr_eq(m, &recorded)));
 
         let err = owed_without_delta("no delta batch", Some(&strict)).expect_err("refused");
-        assert!(err.starts_with("no delta batch;"), "{err}");
+        assert!(
+            err.starts_with("no native session can bind")
+                && err.ends_with("the loss is refused: no delta batch"),
+            "{err}"
+        );
         assert!(owed_without_delta("no delta batch", Some(&lenient))
             .expect("permissive")
             .is_some_and(|m| Arc::ptr_eq(&m, &lenient)));
