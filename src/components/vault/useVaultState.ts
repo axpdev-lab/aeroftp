@@ -558,7 +558,7 @@ function parentDir(p: string): string {
 // --- Hook implementation ---
 
 export function useVaultState(props: UseVaultStateProps): VaultState {
-    const { initialMode, initialContainerKind, initialPath, initialFiles, initialFolderPath, initialOutputDir, onClose, onVaultCreated, onActivityLog } = props;
+    const { initialMode, initialContainerKind, initialPath, initialFiles, initialFolderPath, initialOutputDir, onVaultCreated, onActivityLog } = props;
     const t = useTranslation();
 
     // Core state

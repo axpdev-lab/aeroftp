@@ -154,7 +154,7 @@ pub use internxt::InternxtProvider;
 pub use jottacloud::JottacloudProvider;
 pub use kdrive::KDriveProvider;
 pub use koofr::KoofrProvider;
-pub use mega::{MegaCmdProvider, MegaProvider};
+pub use mega::MegaCmdProvider;
 pub use mega_native::MegaNativeProvider;
 pub use mtp::{
     fingerprint_equal, list_mtp_devices, match_live_device_id, mtp_device_fingerprint, MtpProvider,

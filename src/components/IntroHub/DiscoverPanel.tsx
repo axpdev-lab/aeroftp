@@ -6,10 +6,10 @@ import {
 } from 'lucide-react';
 import { ProviderType } from '../../types';
 import { PROVIDER_LOGOS } from '../ProviderLogos';
-import { ProtocolIcon, ProtocolBadge, isSecureBadge, isCipherStrengthBadge } from '../ProtocolSelector';
+import { ProtocolIcon, isSecureBadge, isCipherStrengthBadge } from '../ProtocolSelector';
 import { useTranslation } from '../../i18n';
 import { SearchBox } from '../SearchBox';
-import { buildDiscoverCategories, DiscoverCategory, DiscoverItem, DISCOVER_DESC_KEYS, PROVIDER_HEALTH_URLS, SYNTHETIC_TILE_COUNT } from './discoverData';
+import { buildDiscoverCategories, DiscoverItem, DISCOVER_DESC_KEYS, PROVIDER_HEALTH_URLS, SYNTHETIC_TILE_COUNT } from './discoverData';
 import { getProviderById } from '../../providers';
 import { CatalogCategoryId } from '../../types/catalog';
 import type { CatalogCompany } from '../providerCatalog';
