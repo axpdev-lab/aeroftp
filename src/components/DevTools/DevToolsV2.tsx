@@ -3,7 +3,7 @@
 
 import { normalizeLocalPath, editorPathsMatch } from '../../utils/localPath';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { Code, Terminal, MessageSquare, X, Maximize2, Minimize2, Columns2, Columns3, LayoutList } from 'lucide-react';
+import { Code, Terminal, MessageSquare, X, Maximize2, Minimize2, Columns3 } from 'lucide-react';
 import { PreviewFile, PanelVisibility, panelsWithIncomingFile } from './types';
 import { CodeEditor } from './CodeEditor';
 import { SSHTerminal, SshConnectionInfo } from './SSHTerminal';
@@ -239,7 +239,6 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
     }, []);
 
     // Theme-aware classes based on appTheme
-    const isLightTheme = appTheme === 'light';
     const theme = useMemo(() => {
         switch (appTheme) {
             // 'ice' is a light (frost) theme with no `.dark` class, so it must use
