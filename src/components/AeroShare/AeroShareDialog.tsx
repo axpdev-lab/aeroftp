@@ -11,12 +11,14 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
-import { X, Share2 } from 'lucide-react';
+import { X, Share2, Inbox } from 'lucide-react';
 import { useTranslation } from '../../i18n';
 import { useDraggableModal } from '../../hooks/useDraggableModal';
 import { useGuardedClose, type GuardKind } from '../../hooks/useGuardedClose';
+import { useAeroShareEnabled } from '../../hooks/useAeroShareEnabled';
 import { GuardedCloseConfirm } from '../GuardedCloseConfirm';
 import type { ServerProfile } from '../../types';
+import { openAeroShareInbox } from '../../utils/aeroShare';
 import {
   AeroShareHandshakeBody,
   type AeroShareMode,
@@ -53,6 +55,7 @@ export function AeroShareDialog({
   onClose,
 }: AeroShareDialogProps) {
   const t = useTranslation();
+  const aeroShareEnabled = useAeroShareEnabled();
   const modalDrag = useDraggableModal();
   // A handshake in flight goes on after a close, a pasted link or a typed
   // recipient would be lost, and a share link still has to reach the
@@ -92,9 +95,22 @@ export function AeroShareDialog({
               {t('aeroShare.experimentalTag')}
             </span>
           </div>
-          <button onClick={guarded.requestClose} className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-400">
-            <X size={14} />
-          </button>
+          <div className="flex items-center gap-1">
+            {aeroShareEnabled && (
+              <button
+                type="button"
+                onClick={openAeroShareInbox}
+                className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-400"
+                title={t('aeroShare.inbox.title')}
+                aria-label={t('aeroShare.inbox.title')}
+              >
+                <Inbox size={14} />
+              </button>
+            )}
+            <button onClick={guarded.requestClose} className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-400">
+              <X size={14} />
+            </button>
+          </div>
         </div>
 
         <AeroShareHandshakeBody
