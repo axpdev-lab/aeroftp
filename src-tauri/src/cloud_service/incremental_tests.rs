@@ -1229,6 +1229,8 @@ fn update_row(
         sync_reason: String::new(),
         previously_synced: synced_before,
         baseline_key: None,
+        recovery_fence_keys: Vec::new(),
+        recovery_fence_tokens: Vec::new(),
         name_match_blocked: false,
     }
 }
@@ -3328,7 +3330,7 @@ fn an_aerocloud_save_after_a_gui_sync_retires_a_path_is_refused() {
                         gui_index.files.remove("retired.txt");
                         crate::sync::save_sync_index_with_intents(&gui_index, &tokens).unwrap();
 
-                        let clean = super::super::SyncOperationResult {
+                        let mut clean = super::super::SyncOperationResult {
                             uploaded: 0,
                             downloaded: 0,
                             deleted: 0,
@@ -3339,7 +3341,7 @@ fn an_aerocloud_save_after_a_gui_sync_retires_a_path_is_refused() {
                             duration_secs: 0,
                             file_details: Vec::new(),
                         };
-                        svc.save_post_sync_index(&plan, &clean, &config);
+                        svc.save_post_sync_index(&plan, &mut clean, &config);
                     } else {
                         std::fs::write(root.path().join("kept.txt"), b"v2").unwrap();
                         set_mtime(&root.path().join("kept.txt"), SYNCED_AT + 10);

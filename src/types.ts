@@ -1033,6 +1033,10 @@ export interface FileInfo {
 export interface FileComparison {
   /** Exact baseline key selected by the classifier, never all NFC twins. */
   baseline_key?: string | null;
+  /** Exact active recovery fence keys matched to this pair by the classifier. */
+  recovery_fence_keys?: string[];
+  /** Observed active intent tokens for `recovery_fence_keys` at compare time. */
+  recovery_fence_tokens?: string[];
   local_relative_path?: string | null;
   remote_relative_path?: string | null;
   name_match_blocked?: boolean;
@@ -1512,6 +1516,7 @@ export type SyncEcStatus =
 
 export interface SyncJournalEntry {
   intent_token?: string | null;
+  recovery_fence_tokens?: string[];
   baseline_key?: string | null;
   source_path?: string | null;
   relative_path: string;

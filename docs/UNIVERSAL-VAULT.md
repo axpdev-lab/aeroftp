@@ -491,6 +491,7 @@ Import flow:
 ### Master Mode Threat Model
 
 - **Brute force**: Argon2id increases the cost of each guess; the actual time depends on the attacker's hardware. Protection still depends on a strong, unique master password.
+- **Wrong-password throttle**: after five wrong master passwords, every check of that vault in the same AeroFTP process (lock screen, Settings, CLI, MCP server) waits 30 seconds, doubling up to 15 minutes; the right password ends the count. The count is kept in memory and ends with the process. It slows guesses made through AeroFTP; it does not protect a copied `vault.key`, which can be attacked offline without AeroFTP.
 - **Memory dump**: Vault key is in memory while app is unlocked. Auto-lock timeout limits exposure window.
 - **vault.key exfiltration**: Without the user password, the encrypted passphrase cannot be recovered.
 

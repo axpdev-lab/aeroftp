@@ -398,7 +398,14 @@
                 "refused": "A mód nem változott",
                 "copyKeptTitle": "A kezdőmappa megmaradt",
                 "copyKept": "A(z) {path} kezdőmappának nincs megfelelője {mode} módban, ezért változatlanul megmaradt."
-            }
+            },
+            "fieldPatternInvalid": "Ez az érték nem tűnik helyesnek ehhez a mezőhöz",
+            "puterUsernameIsEmail": "Ez egy e-mail-cím: a Puter az Ön Puter-felhasználónevét kéri (Settings > Account > Username)",
+            "resetEndpointToDefault": "Alapértelmezett visszaállítása",
+            "fieldExpectsEmail": "Ez a mező a fiókja e-mail-címét várja",
+            "fieldNotEmail": "Itt a felhasználónevét adja meg, ne az e-mail-címét",
+            "fieldAwsAccessKeyId": "Az AWS access key ID AKIA vagy ASIA prefixszel kezdődik és 20 karakter hosszú",
+            "fieldR2AccountId": "A Cloudflare fiókazonosító 32 hexadecimális karakter"
         },
         "connectUrl": {
             "title": "Csatlakozás URL-hez",
@@ -2454,7 +2461,7 @@
             "trustPasvAddressHelp": "Ki: az adatkapcsolatok arra a gazdagépre mennek, amelyhez csatlakozott, ahogy a curl is teszi. Csak olyan szervernél kapcsolja be, amely más címről küldi az adatokat.",
             "discoverFastly": "Fastly Object Storage: S3-kompatibilis tárhely 12 régióban (5 GB ingyenes, kártya szükséges)",
             "discoverNeon": "Neon Object Storage: S3-kompatibilis tárhely projekti áganként (5 GB ingyen projektenként)",
-            "discoverPuter": "Puter felhőalapú tároló WebDAV-on keresztül (25 MB ingyenes, kártya nélkül)",
+            "discoverPuter": "Puter felhőalapú tároló WebDAV-on keresztül (200 MB ingyenes, kártya nélkül)",
             "discoverLifetimeCloud": "LifetimeCloud tárhely WebDAV-on keresztül (1 GB ingyen, kártya nélkül)",
             "discoverCoritan": "Coritan Object Storage: S3-kompatibilis tárhely 6 régióban (10 GB ingyenes, kártya nélkül)"
         },
@@ -4229,7 +4236,8 @@
             "invalid2FACode": "Érvénytelen 2FA kód. Kérjük, próbálja újra.",
             "lockFailed": "A zárolás sikertelen. Lehet, hogy a fiókja vagy a széfje már zárolva van. Újrapróbálkozás előtt ellenőrizze az állapotukat.",
             "lockNotConfigured": "Nincs zárolható feloldott fiók vagy mesterjelszóval védett széf.",
-            "lockContextChanged": "A kérés során megváltozott a fiók vagy a zárolási beállítások. Újrapróbálkozás előtt ellenőrizze az aktuális állapotot."
+            "lockContextChanged": "A kérés során megváltozott a fiók vagy a zárolási beállítások. Újrapróbálkozás előtt ellenőrizze az aktuális állapotot.",
+            "throttled": "Túl sok hibás jelszó. Próbálja újra {seconds} mp múlva."
         },
         "folderOverwrite": {
             "title": "A mappa már létezik",

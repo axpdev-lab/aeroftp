@@ -198,6 +198,90 @@ pub enum CredentialError {
     TotpRequired,
     #[error("Invalid TOTP code")]
     TotpInvalid,
+    #[error("Too many wrong master passwords; try again in {0}s")]
+    Throttled(u64),
+}
+
+// ============ Master password throttle (M69) ============
+
+/// Wrong master passwords one vault accepts before the next check must wait.
+const THROTTLE_THRESHOLD: u32 = 5;
+/// Wait after the threshold is reached, doubled by each further wrong password.
+const THROTTLE_BASE_DELAY_SECS: u64 = 30;
+/// Longest wait (15 minutes).
+const THROTTLE_MAX_DELAY_SECS: u64 = 900;
+
+/// Wrong master passwords counted against one vault in this process.
+struct MasterFailures {
+    count: u32,
+    until: Option<std::time::Instant>,
+}
+
+/// Every check of a master password goes through `decrypt_passphrase`, so the
+/// GUI lock screen, disabling and changing the password in Settings, the CLI and
+/// the MCP server share this one count. It is keyed by the salt of `vault.key`,
+/// which is random per vault, so two vaults in one process never throttle each
+/// other.
+///
+/// The count lives in memory and ends with the process. It slows guesses made
+/// through AeroFTP; it is not a defence against someone who copied `vault.key`,
+/// who can guess offline without AeroFTP. Against that, Argon2id and the
+/// strength of the password are the barrier.
+static MASTER_FAILURES: Mutex<Option<HashMap<[u8; 32], MasterFailures>>> = Mutex::new(None);
+
+fn master_failures() -> std::sync::MutexGuard<'static, Option<HashMap<[u8; 32], MasterFailures>>> {
+    MASTER_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `Err(Throttled)` while the vault with this salt must wait.
+fn check_master_throttle(salt: &[u8; 32]) -> Result<(), CredentialError> {
+    let now = std::time::Instant::now();
+    let remaining = master_failures()
+        .as_ref()
+        .and_then(|map| map.get(salt))
+        .and_then(|failures| failures.until)
+        .and_then(|until| until.checked_duration_since(now))
+        .filter(|left| !left.is_zero());
+    match remaining {
+        Some(left) => Err(CredentialError::Throttled(
+            left.as_millis().div_ceil(1000) as u64
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Count one wrong master password; from the threshold on, set the wait.
+fn record_master_failure(salt: &[u8; 32]) {
+    let mut guard = master_failures();
+    let failures = guard
+        .get_or_insert_with(HashMap::new)
+        .entry(*salt)
+        .or_insert(MasterFailures {
+            count: 0,
+            until: None,
+        });
+    failures.count = failures.count.saturating_add(1);
+    if failures.count >= THROTTLE_THRESHOLD {
+        let excess = failures.count - THROTTLE_THRESHOLD;
+        let delay_secs = THROTTLE_BASE_DELAY_SECS
+            .saturating_mul(1u64 << excess.min(10))
+            .min(THROTTLE_MAX_DELAY_SECS);
+        failures.until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(delay_secs));
+        warn!(
+            "Master password throttled: {} wrong attempts, next check in {}s",
+            failures.count, delay_secs
+        );
+    }
+}
+
+/// A right master password ends the count for its vault.
+fn clear_master_failures(salt: &[u8; 32]) {
+    if let Some(map) = master_failures().as_mut() {
+        map.remove(salt);
+    }
 }
 
 // ============ Vault File Format (vault.db) ============
@@ -444,13 +528,18 @@ impl VaultKeyFile {
                 nonce,
                 encrypted_passphrase,
             } => {
+                check_master_throttle(salt)?;
                 let key = Zeroizing::new(
                     crate::crypto::derive_key_strong(password, salt)
                         .map_err(CredentialError::Encryption)?,
                 );
-                let mut plaintext =
+                let Ok(mut plaintext) =
                     crate::crypto::decrypt_aes_gcm(&key, nonce, encrypted_passphrase)
-                        .map_err(|_| CredentialError::InvalidMasterPassword)?;
+                else {
+                    record_master_failure(salt);
+                    return Err(CredentialError::InvalidMasterPassword);
+                };
+                clear_master_failures(salt);
                 if plaintext.len() != PASSPHRASE_LEN {
                     plaintext.zeroize();
                     return Err(CredentialError::InvalidKeyFile);
@@ -1979,6 +2068,57 @@ impl CredentialStore {
         check()?;
         Self::write_vault(path, &vault, guard).map_err(|_| "action_failed")?;
         Ok(updated)
+    }
+
+    /// Generation-checked vault write for callers that waited across an async
+    /// step (such as mount teardown in 7AWzYH). Acquires the cross-process
+    /// `VaultWriteGuard` first, then `VAULT_CACHE`, confirms the vault is still
+    /// unlocked at `expected_generation` and matches the guarded path, and
+    /// writes the entry atomically. Returns the previous plaintext value (if
+    /// any) so callers can roll back on a secondary-file error.
+    pub(crate) fn store_cached_for_generation(
+        expected_generation: u64,
+        account: &str,
+        secret: &str,
+    ) -> Result<Option<String>, String> {
+        Self::reject_reserved_account(account).map_err(|e| e.to_string())?;
+        let dir = {
+            let cache = lock_vault_cache().map_err(|_| "Vault is locked".to_string())?;
+            let (path, _) = cache
+                .as_ref()
+                .ok_or_else(|| "Vault is locked".to_string())?;
+            Self::lock_dir(path)
+                .map(Path::to_path_buf)
+                .map_err(|e| e.to_string())?
+        };
+        let guard = VaultWriteGuard::acquire(&dir).map_err(|e| e.to_string())?;
+        let cache = lock_vault_cache().map_err(|_| "Vault is locked".to_string())?;
+        let (path, key) = cache
+            .as_ref()
+            .ok_or_else(|| "Vault is locked".to_string())?;
+        if Self::cache_generation() != expected_generation || guard.covers(path).is_err() {
+            return Err("Vault lock state changed; retry operation".to_string());
+        }
+        let mut vault = Self::read_vault(path).map_err(|e| e.to_string())?;
+        Self::ensure_vault_opens_with(&vault, key).map_err(|e| e.to_string())?;
+        let previous = match vault.entries.get(account) {
+            Some(entry) => {
+                let plaintext = Zeroizing::new(
+                    crate::crypto::decrypt_aes_gcm(key, &entry.nonce, &entry.data)
+                        .map_err(|e| e.to_string())?,
+                );
+                Some(String::from_utf8(plaintext.to_vec()).map_err(|e| e.to_string())?)
+            }
+            None => None,
+        };
+        let nonce = crate::crypto::random_bytes(12);
+        let data = crate::crypto::encrypt_aes_gcm(key, &nonce, secret.as_bytes())
+            .map_err(|e| e.to_string())?;
+        vault
+            .entries
+            .insert(account.to_owned(), VaultEntry { nonce, data });
+        Self::write_vault(path, &vault, &guard).map_err(|e| e.to_string())?;
+        Ok(previous)
     }
 
     pub(crate) fn from_verified_key(vault_path: &Path, vault_key: &[u8; 32]) -> Self {
@@ -3947,6 +4087,84 @@ mod vault_lock_tests {
         };
         file.write(&VaultWriteGuard::acquire(dir).unwrap()).unwrap();
         file.to_bytes()
+    }
+
+    /// A master-mode vault.key with a salt of its own, so the wrong-password
+    /// count of one test never reaches another (it is keyed by the salt).
+    fn write_master_key_with_own_salt(dir: &Path) {
+        let salt: [u8; 32] = crate::crypto::random_bytes(32).try_into().unwrap();
+        let nonce = [6u8; 12];
+        let key = crate::crypto::derive_key_strong(PASSWORD, &salt).unwrap();
+        let encrypted_passphrase =
+            crate::crypto::encrypt_aes_gcm(&key, &nonce, &[9u8; PASSPHRASE_LEN]).unwrap();
+        VaultKeyFile {
+            mode: VaultKeyMode::Master {
+                salt,
+                nonce,
+                encrypted_passphrase,
+            },
+        }
+        .write(&VaultWriteGuard::acquire(dir).unwrap())
+        .unwrap();
+    }
+
+    fn check_password(dir: &Path, password: &str) -> Result<(), CredentialError> {
+        VaultKeyFile::read_in(dir)?
+            .decrypt_passphrase(password)
+            .map(|_| ())
+    }
+
+    /// The CLI and the MCP server checked the master password with no
+    /// throttle, which lived only in the GUI process. After
+    /// five wrong passwords the next check waits, even with the right password,
+    /// and disabling the password is held by the same count.
+    #[test]
+    fn five_wrong_master_passwords_hold_every_check_of_that_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        write_master_key_with_own_salt(dir.path());
+        for attempt in 1..=5 {
+            assert!(
+                matches!(
+                    check_password(dir.path(), "wrong-password"),
+                    Err(CredentialError::InvalidMasterPassword)
+                ),
+                "attempt {attempt} is checked"
+            );
+        }
+        assert!(matches!(
+            check_password(dir.path(), PASSWORD),
+            Err(CredentialError::Throttled(secs)) if secs > 0 && secs <= THROTTLE_BASE_DELAY_SECS
+        ));
+        let keyring = FakeKeyring::default();
+        assert!(matches!(
+            CredentialStore::disable_master_password_in(&keyring, ACCOUNT, dir.path(), PASSWORD),
+            Err(CredentialError::Throttled(_))
+        ));
+        assert!(matches!(
+            VaultKeyFile::read_in(dir.path()).unwrap().mode,
+            VaultKeyMode::Master { .. }
+        ));
+
+        let other = tempfile::tempdir().unwrap();
+        write_master_key_with_own_salt(other.path());
+        assert!(
+            check_password(other.path(), PASSWORD).is_ok(),
+            "another vault keeps its own count"
+        );
+    }
+
+    /// The right password ends the count, so wrong passwords spread between
+    /// successful unlocks never add up to a wait.
+    #[test]
+    fn the_right_master_password_ends_the_count() {
+        let dir = tempfile::tempdir().unwrap();
+        write_master_key_with_own_salt(dir.path());
+        for _ in 0..3 {
+            for _ in 1..THROTTLE_THRESHOLD {
+                assert!(check_password(dir.path(), "wrong-password").is_err());
+            }
+            assert!(check_password(dir.path(), PASSWORD).is_ok());
+        }
     }
 
     /// First run, vault.key cannot be written: nothing names the claimed

@@ -398,7 +398,14 @@
                 "refused": "Ekki var skipt um ham",
                 "copyKeptTitle": "Upphafsmöppu haldið",
                 "copyKept": "Upphafsmappan {path} á sér enga samsvörun í {mode}-ham og var haldið óbreyttri."
-            }
+            },
+            "fieldPatternInvalid": "Þetta gildi virðist ekki rétt fyrir þennan reit",
+            "puterUsernameIsEmail": "Þetta er netfang: Puter þarf Puter notandanafnið þitt (Settings > Account > Username)",
+            "resetEndpointToDefault": "Endurstilla á sjálfgefið gildi",
+            "fieldExpectsEmail": "Þessi reitur væntir netfangsins á reikningnum þínum",
+            "fieldNotEmail": "Notaðu notandanafnið þitt hér, ekki netfang",
+            "fieldAwsAccessKeyId": "AWS access key ID byrjar á AKIA eða ASIA og er 20 stafir",
+            "fieldR2AccountId": "Cloudflare reikningsauðkennið er 32 sextándastafir"
         },
         "connectUrl": {
             "title": "Tengjast URL",
@@ -2454,7 +2461,7 @@
             "trustPasvAddressHelp": "Slökkt: gagnatengingar fara á gestgjafann sem þú tengdist, eins og curl gerir. Kveiktu aðeins fyrir þjón sem sendir gögn frá öðru vistfangi.",
             "discoverFastly": "Fastly Object Storage: S3-samhæfð geymsla á 12 svæðum (5 GB ókeypis, greiðslukort nauðsynlegt)",
             "discoverNeon": "Neon Object Storage: S3-samhæft geymslupláss fyrir hverja verkgrein (5 GB ókeypis á verk)",
-            "discoverPuter": "Puter skýgeymsla í gegnum WebDAV (25 MB ókeypis, engin kort)",
+            "discoverPuter": "Skýjageymsla Puter um WebDAV (200 MB ókeypis, ekkert kort)",
             "discoverLifetimeCloud": "LifetimeCloud geymsla í gegnum WebDAV (1 GB ókeypis, ekkert kort)",
             "discoverCoritan": "Coritan Object Storage: S3-samhæfð geymsla á 6 svæðum (10 GB ókeypis, ekkert greiðslukort nauðsynlegt)"
         },
@@ -4229,7 +4236,8 @@
             "invalid2FACode": "Ógildur 2FA kóði. Vinsamlegast reyndu aftur.",
             "lockFailed": "Læsing mistókst. Reikningurinn þinn eða hvelfingin gæti þegar verið læst. Athugaðu stöðuna áður en þú reynir aftur.",
             "lockNotConfigured": "Enginn ólæstur reikningur eða hvelfing með aðallykilorði er tiltæk til að læsa.",
-            "lockContextChanged": "Reikningurinn eða læsingarstillingarnar breyttust meðan á beiðninni stóð. Athugaðu núverandi stöðu áður en þú reynir aftur."
+            "lockContextChanged": "Reikningurinn eða læsingarstillingarnar breyttust meðan á beiðninni stóð. Athugaðu núverandi stöðu áður en þú reynir aftur.",
+            "throttled": "Of mörg röng lykilorð. Reyndu aftur eftir {seconds} sek."
         },
         "folderOverwrite": {
             "title": "Mappa er til",

@@ -398,7 +398,14 @@
                 "refused": "Tilaa ei vaihdettu",
                 "copyKeptTitle": "Aloituskansio säilytettiin",
                 "copyKept": "Aloituskansiolla {path} ei ole vastinetta {mode}-tilassa, ja se säilytettiin sellaisenaan."
-            }
+            },
+            "fieldPatternInvalid": "Tämä arvo ei näytä oikealta tälle kentälle",
+            "puterUsernameIsEmail": "Tämä on sähköpostiosoite: Puter tarvitsee Puter-käyttäjänimesi (Settings > Account > Username)",
+            "resetEndpointToDefault": "Palauta oletus",
+            "fieldExpectsEmail": "Tämä kenttä odottaa tilisi sähköpostiosoitetta",
+            "fieldNotEmail": "Käytä tässä käyttäjänimeäsi, älä sähköpostia",
+            "fieldAwsAccessKeyId": "AWS access key ID alkaa AKIA:lla tai ASIA:lla ja on 20 merkkiä pitkä",
+            "fieldR2AccountId": "Cloudflare-tilin ID on 32 heksadesimaalimerkkiä"
         },
         "connectUrl": {
             "title": "Yhdistä URL-osoitteeseen",
@@ -2454,7 +2461,7 @@
             "trustPasvAddressHelp": "Pois: tietoyhteydet menevät isäntään, johon yhdistit, kuten curl tekee. Ota käyttöön vain palvelimelle, joka lähettää dataa toisesta osoitteesta.",
             "discoverFastly": "Fastly Object Storage: S3-yhteensopiva tallennustila 12 alueella (5 GB ilmaiseksi, kortti vaaditaan)",
             "discoverNeon": "Neon Object Storage: S3-yhteensopiva tallennus projektin haaroittain (5 GB ilmaiseksi projektia kohti)",
-            "discoverPuter": "Puter pilvitallennus WebDAVin kautta (25 Mtä maksutonta, ei korttia)",
+            "discoverPuter": "Puter-pilvitallennus WebDAVin kautta (200 MB ilmaiseksi, ei korttia)",
             "discoverLifetimeCloud": "LifetimeCloud-tallennustila WebDAVin kautta (1 GB ilmaiseksi, ei korttia)",
             "discoverCoritan": "Coritan Object Storage: S3-yhteensopiva tallennustila 6 alueella (10 GB ilmaiseksi, ei korttia)"
         },
@@ -4229,7 +4236,8 @@
             "invalid2FACode": "Virheellinen 2FA-koodi. Yritä uudelleen.",
             "lockFailed": "Lukitseminen epäonnistui. Tilisi tai holvisi saattaa jo olla lukittu. Tarkista niiden tila ennen uutta yritystä.",
             "lockNotConfigured": "Lukittavaksi ei ole saatavilla avattua tiliä tai pääsalasanalla suojattua holvia.",
-            "lockContextChanged": "Tili tai lukitusasetukset muuttuivat pyynnön aikana. Tarkista nykyinen tila ennen uutta yritystä."
+            "lockContextChanged": "Tili tai lukitusasetukset muuttuivat pyynnön aikana. Tarkista nykyinen tila ennen uutta yritystä.",
+            "throttled": "Liian monta väärää salasanaa. Yritä uudelleen {seconds} s kuluttua."
         },
         "folderOverwrite": {
             "title": "Kansio on jo olemassa",

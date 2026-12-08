@@ -398,7 +398,14 @@
                 "refused": "Läget byttes inte",
                 "copyKeptTitle": "Startmappen behölls",
                 "copyKept": "Startmappen {path} har ingen motsvarighet i {mode}-läge och behölls som den är."
-            }
+            },
+            "fieldPatternInvalid": "Detta värde ser inte rätt ut för det här fältet",
+            "puterUsernameIsEmail": "Detta är en e-postadress: Puter behöver ditt Puter-användarnamn (Settings > Account > Username)",
+            "resetEndpointToDefault": "Återställ till standard",
+            "fieldExpectsEmail": "Det här fältet förväntar sig e-postadressen till ditt konto",
+            "fieldNotEmail": "Använd ditt användarnamn här, inte din e-post",
+            "fieldAwsAccessKeyId": "Ett AWS access key ID börjar med AKIA eller ASIA och har 20 tecken",
+            "fieldR2AccountId": "Cloudflare-konto-ID:t har 32 hexadecimala tecken"
         },
         "connectUrl": {
             "title": "Anslut till URL",
@@ -2454,7 +2461,7 @@
             "trustPasvAddressHelp": "Av: dataanslutningar går till värden du anslöt till, som curl gör. Slå bara på för en server som skickar data från en annan adress.",
             "discoverFastly": "Fastly Object Storage: S3-kompatibel lagring i 12 regioner (5 GB gratis, kort krävs)",
             "discoverNeon": "Neon Object Storage: S3-kompatibel lagring per projektgren (5 GB gratis per projekt)",
-            "discoverPuter": "Puter-molnlagring via WebDAV (25 MB gratis, inget kort)",
+            "discoverPuter": "Puter-molnlagring via WebDAV (200 MB gratis, inget kort)",
             "discoverLifetimeCloud": "LifetimeCloud-lagring via WebDAV (1 GB gratis, inget kort)",
             "discoverCoritan": "Coritan Object Storage: S3-kompatibel lagring i 6 regioner (10 GB gratis, inget kort krävs)"
         },
@@ -4229,7 +4236,8 @@
             "invalid2FACode": "Ogiltig 2FA-kod. Försök igen.",
             "lockFailed": "Låsningen misslyckades. Ditt konto eller valv kan redan vara låst. Kontrollera statusen innan du försöker igen.",
             "lockNotConfigured": "Det finns inget upplåst konto eller valv med huvudlösenord att låsa.",
-            "lockContextChanged": "Kontot eller låsinställningarna ändrades under begäran. Kontrollera aktuellt tillstånd innan du försöker igen."
+            "lockContextChanged": "Kontot eller låsinställningarna ändrades under begäran. Kontrollera aktuellt tillstånd innan du försöker igen.",
+            "throttled": "För många felaktiga lösenord. Försök igen om {seconds} s."
         },
         "folderOverwrite": {
             "title": "Mappen finns redan",
