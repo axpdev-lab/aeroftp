@@ -15,6 +15,7 @@ import {
     addItems as addItemsHelper,
     applyItemProgress,
     clearRestoredFlags as clearRestoredFlagsHelper,
+    isInterruptibleTransfer,
     listRestoredPendingIds,
     removeItem as removeItemHelper,
     removeRestoredPending as removeRestoredPendingHelper,
@@ -1004,7 +1005,7 @@ export const useTransferQueue = () => {
     const retryItem = (id: string) => {
         setItems(prev => prev.map(item =>
             item.id === id
-                ? { ...item, status: 'pending' as TransferStatus, error: undefined, cancelled: undefined, progress: undefined, startTime: Date.now(), endTime: undefined }
+                ? { ...item, status: 'pending' as TransferStatus, restored: false, error: undefined, cancelled: undefined, progress: undefined, startTime: Date.now(), endTime: undefined }
                 : item
         ));
     };
@@ -1055,10 +1056,13 @@ export const useTransferQueue = () => {
 
     // Check if there's any active transfer. STAGED entries are intentionally
     // excluded: they do not consume executor slots (UX spec section 1).
+    // Synchronous quit/completion checks also exclude idle journal-restored
+    // rows that the user has not retried or resumed yet.
     const hasActiveTransfers = items.some(i => i.status === 'transferring' || i.status === 'pending');
-    const hasActiveTransfersNow = useCallback(() => itemsRef.current.some(
-        item => item.status === 'transferring' || item.status === 'pending',
-    ), []);
+    const hasActiveTransfersNow = useCallback(
+        () => itemsRef.current.some(isInterruptibleTransfer),
+        [],
+    );
 
     // TQ-3: number of staged entries waiting on an explicit Start. Surfaced
     // separately so the panel header can show "{N} staged" without

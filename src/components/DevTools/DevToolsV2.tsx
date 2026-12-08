@@ -60,6 +60,12 @@ interface DevToolsV2Props {
     onFileMutation?: (target: 'remote' | 'local' | 'both') => void;
     /** SEC-P1-06: TOFU host key check before SSH shell open */
     onCheckHostKey?: (host: string, port: number) => Promise<boolean>;
+    /** Report unsaved CodeEditor buffer state to the File > Quit guard (7AWzYY). */
+    onDirtyChange?: (dirty: boolean) => void;
+    /** Lock CodeEditor mutations while File > Quit is committing (review 6213152952). */
+    editingLocked?: boolean;
+    /** Live synchronous lock check paired with `editingLocked`. */
+    isEditingLocked?: () => boolean;
 }
 
 export const DevToolsV2: React.FC<DevToolsV2Props> = ({
@@ -87,6 +93,9 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
     aiSettingsOpenRequest,
     onFileMutation,
     onCheckHostKey,
+    onDirtyChange,
+    editingLocked = false,
+    isEditingLocked,
 }) => {
     const t = useTranslation();
     const containerRef = useRef<HTMLDivElement>(null);
@@ -750,6 +759,9 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
                                         }}
                                         className="h-full"
                                         theme={editorTheme}
+                                        onDirtyChange={onDirtyChange}
+                                        editingLocked={editingLocked}
+                                        isEditingLocked={isEditingLocked}
                                         onAskAgent={(code, fileName) => {
                                             setPanels(prev => ({ ...prev, chat: true }));
                                             window.dispatchEvent(new CustomEvent('aeroagent-ask', { detail: { code, fileName } }));

@@ -398,7 +398,14 @@
                 "refused": "Chế độ chưa được chuyển",
                 "copyKeptTitle": "Đã giữ thư mục ban đầu",
                 "copyKept": "Thư mục ban đầu {path} không có tương đương trong chế độ {mode} và được giữ nguyên."
-            }
+            },
+            "fieldPatternInvalid": "Giá trị này không có vẻ đúng với trường này",
+            "puterUsernameIsEmail": "Đây là một địa chỉ email: Puter cần tên người dùng Puter của bạn (Settings > Account > Username)",
+            "resetEndpointToDefault": "Đặt lại về mặc định",
+            "fieldExpectsEmail": "Trường này yêu cầu địa chỉ email của tài khoản của bạn",
+            "fieldNotEmail": "Nhập tên người dùng của bạn ở đây, không phải email",
+            "fieldAwsAccessKeyId": "AWS access key ID bắt đầu bằng AKIA hoặc ASIA và dài 20 ký tự",
+            "fieldR2AccountId": "ID tài khoản Cloudflare gồm 32 ký tự thập lục phân"
         },
         "connectUrl": {
             "title": "Kết nối tới URL",
@@ -2454,7 +2461,7 @@
             "trustPasvAddressHelp": "Tắt: kết nối dữ liệu đi tới máy chủ bạn đã kết nối, như curl. Chỉ bật cho máy chủ gửi dữ liệu từ một địa chỉ khác.",
             "discoverFastly": "Fastly Object Storage: lưu trữ tương thích S3 tại 12 khu vực (miễn phí 5 GB, cần thẻ)",
             "discoverNeon": "Neon Object Storage: bộ lưu trữ tương thích S3 theo từng nhánh dự án (5 GB miễn phí cho mỗi dự án)",
-            "discoverPuter": "Lưu trữ đám mây Puter qua WebDAV (25 MB miễn phí, không cần thẻ)",
+            "discoverPuter": "Lưu trữ đám mây Puter qua WebDAV (200 MB miễn phí, không cần thẻ)",
             "discoverLifetimeCloud": "Lưu trữ LifetimeCloud qua WebDAV (1 GB miễn phí, không cần thẻ)",
             "discoverCoritan": "Coritan Object Storage: lưu trữ tương thích S3 tại 6 khu vực (miễn phí 10 GB, không cần thẻ)"
         },
@@ -4229,7 +4236,8 @@
             "invalid2FACode": "Mã 2FA không hợp lệ. Vui lòng thử lại.",
             "lockFailed": "Khóa thất bại. Tài khoản hoặc kho lưu trữ của bạn có thể đã được khóa. Kiểm tra trạng thái trước khi thử lại.",
             "lockNotConfigured": "Không có tài khoản đã mở khóa hoặc kho lưu trữ có mật khẩu chính để khóa.",
-            "lockContextChanged": "Tài khoản hoặc cài đặt khóa đã thay đổi trong khi xử lý yêu cầu. Kiểm tra trạng thái hiện tại trước khi thử lại."
+            "lockContextChanged": "Tài khoản hoặc cài đặt khóa đã thay đổi trong khi xử lý yêu cầu. Kiểm tra trạng thái hiện tại trước khi thử lại.",
+            "throttled": "Nhập sai mật khẩu quá nhiều lần. Vui lòng thử lại sau {seconds} giây."
         },
         "folderOverwrite": {
             "title": "Thư mục đã tồn tại",

@@ -398,7 +398,14 @@
                 "refused": "Le mode n'a pas été changé",
                 "copyKeptTitle": "Dossier initial conservé",
                 "copyKept": "Le dossier initial {path} n'a pas d'équivalent en mode {mode} et a été conservé tel quel."
-            }
+            },
+            "fieldPatternInvalid": "Cette valeur ne semble pas correcte pour ce champ",
+            "puterUsernameIsEmail": "Ceci est une adresse e-mail : Puter a besoin de votre nom d'utilisateur Puter (Settings > Account > Username)",
+            "resetEndpointToDefault": "Réinitialiser par défaut",
+            "fieldExpectsEmail": "Ce champ attend l'adresse e-mail de votre compte",
+            "fieldNotEmail": "Mettez votre nom d'utilisateur ici, pas votre e-mail",
+            "fieldAwsAccessKeyId": "Un access key ID AWS commence par AKIA ou ASIA et fait 20 caractères",
+            "fieldR2AccountId": "L'ID de compte Cloudflare fait 32 caractères hexadécimaux"
         },
         "connectUrl": {
             "title": "Se connecter à une URL",
@@ -2454,7 +2461,7 @@
             "trustPasvAddressHelp": "Désactivé : les connexions de données vont vers l'hôte auquel vous vous êtes connecté, comme le fait curl. N'activez que pour un serveur qui envoie les données depuis une autre adresse.",
             "discoverFastly": "Fastly Object Storage : stockage compatible S3 dans 12 régions (5 GB gratuits, carte requise)",
             "discoverNeon": "Neon Object Storage : stockage compatible avec S3 par branche de projet (5 GB gratuits par projet)",
-            "discoverPuter": "Stockage cloud Puter via WebDAV (25 Mo gratuits, sans carte)",
+            "discoverPuter": "Stockage cloud Puter via WebDAV (200 Mo gratuits, sans carte)",
             "discoverLifetimeCloud": "Stockage LifetimeCloud via WebDAV (1 GB gratuit, sans carte)",
             "discoverCoritan": "Coritan Object Storage : stockage compatible S3 dans 6 régions (10 GB gratuits, sans carte)"
         },
@@ -4229,7 +4236,8 @@
             "invalid2FACode": "Code 2FA invalide. Veuillez réessayer.",
             "lockFailed": "Le verrouillage a échoué. Votre compte ou votre coffre sont peut-être déjà verrouillés. Vérifiez leur état avant de réessayer.",
             "lockNotConfigured": "Aucun compte déverrouillé ni coffre avec mot de passe principal n’est disponible pour le verrouillage.",
-            "lockContextChanged": "Le compte ou les paramètres de verrouillage ont changé pendant la demande. Vérifiez l’état actuel avant de réessayer."
+            "lockContextChanged": "Le compte ou les paramètres de verrouillage ont changé pendant la demande. Vérifiez l’état actuel avant de réessayer.",
+            "throttled": "Trop de mots de passe incorrects. Réessayez dans {seconds} s."
         },
         "folderOverwrite": {
             "title": "Le dossier existe déjà",
