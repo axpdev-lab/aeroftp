@@ -78,7 +78,10 @@ describe('overlay data calls hold the session', () => {
         const app = appSource;
         for (const command of ['aerovault_overlay_extract_entry', 'aerovault_overlay_add_file', 'aerovault_overlay_copy_entry']) {
             const calls = app.split(`'${command}'`).length - 1;
-            const wrapped = app.split(`withOverlayBusyLock(overlaySessionId, () => invoke<string>('${command}'`).length - 1;
+            // The call sits inside the lock's callback, after the checks that
+            // must run once the hold is acquired.
+            const inLock = new RegExp(`withOverlayBusyLock\\(overlaySessionId, (?:async )?\\(\\) => \\{[^]{0,400}?invoke<string>\\('${command}'`, 'g');
+            const wrapped = (app.match(inLock) ?? []).length;
             expect(calls, command).toBeGreaterThan(0);
             expect(wrapped, command).toBe(calls);
         }

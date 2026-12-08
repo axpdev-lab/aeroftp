@@ -24,6 +24,7 @@ import { ToastContainer, useToast } from '../Toast';
 import { useActivityLog } from '../../hooks/useActivityLog';
 import { useNotificationCenter } from '../../hooks/useNotificationCenter';
 import { useGuardedClose } from '../../hooks/useGuardedClose';
+import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
 import { loadSavedServerProfiles } from '../../utils/serverProfileStore';
 import { useAeroShareReceiveSettings } from '../../hooks/useAeroShareReceiveSettings';
 import {
@@ -60,7 +61,7 @@ interface IncomingPrompt {
   alias?: string;
 }
 
-interface InboxItem {
+export interface InboxItem {
   name: string;
   senderAfid: string;
   senderAlias?: string;
@@ -832,7 +833,8 @@ function SendFileDialog({
 // Session Inbox modal (lightweight list of files received this session)
 // ---------------------------------------------------------------------------
 
-function InboxModal({
+/** Exported for its focus and labelling tests (AeroShareHub.inbox.test.tsx). */
+export function InboxModal({
   items,
   receiving,
   onClose,
@@ -845,6 +847,10 @@ function InboxModal({
   // ESC through the shared stack: opened over the AeroShare dialog, the Inbox
   // takes the key and closes alone.
   useGuardedClose({ guard: null, onClose, escape: true });
+  // Opened over the AeroShare dialog: focus moves into the Inbox, Tab stays
+  // there, and closing gives it back to the button that opened it.
+  const panelRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(panelRef);
 
   // Open the on-disk inbox root (~/AeroShare Inbox) in the OS file manager.
   const openInboxFolder = useCallback(() => {
@@ -869,13 +875,15 @@ function InboxModal({
       <div
         className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[480px] max-h-[80vh] flex flex-col animate-scale-in"
         onClick={(e) => e.stopPropagation()}
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
+        aria-labelledby="aeroshare-inbox-title"
       >
         <div className="flex items-center justify-between px-4 py-3 border-b border-gray-100 dark:border-gray-700">
           <div className="flex items-center gap-2">
             <Inbox size={18} className="text-violet-500" />
-            <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">
+            <h2 id="aeroshare-inbox-title" className="text-sm font-semibold text-gray-900 dark:text-gray-100">
               {t('aeroShare.inbox.title')}
             </h2>
           </div>

@@ -197,6 +197,10 @@ export function fixture(options: Options = {}) {
     if (['provider_delete_file', 'delete_remote_file', 'delete_local_file', 'provider_rename', 'rename_remote_file', 'provider_server_copy'].includes(command)) return undefined;
     if (command === 'aerovault_overlay_delete_entries') return args!.entryPaths.length;
     if (command === 'aerovault_overlay_extract_entry') return undefined;
+    // The busy hold that brackets every vault file call, and the vault's own copy.
+    if (command === 'aerovault_overlay_busy_acquire') return 1;
+    if (command === 'aerovault_overlay_busy_release') return 0;
+    if (command === 'aerovault_overlay_copy_entry') return undefined;
     // The vault's listing reads the session's current folder: the panel's.
     if (command === 'aerovault_overlay_list') return { files: listingOf(REMOTE), current_path: REMOTE };
     if (command === 'aerovault_overlay_add_file') return `${args!.remoteDir ?? ''}/${args!.remotePlainName}`;
@@ -328,7 +332,7 @@ export function fixture(options: Options = {}) {
     getActiveLocalState: (id: 'local' | 'local2' = 'local') => panels[id],
     focusedLocalPanelId: 'local',
     sessions: [{ id: 'A', connectionParams: liveConnectionParams }], activeSessionId: 'A', connectionParams: { protocol },
-    liveConnectionParams, aeroVaultOverlaySession: vaultSession, aeroVaultSessionRef: { current: vaultSession }, withOverlayBusyLock: <T,>(_sessionId: string, run: () => Promise<T>) => run(), isConnected: true, isSameConnection, isTargetChangedRefusal, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount, oauthLoginKey,
+    liveConnectionParams, aeroVaultOverlaySession: vaultSession, aeroVaultSessionRef: { current: vaultSession }, withOverlayBusyLock: async <T,>(sessionId: string, run: () => Promise<T>) => { await invoke('aerovault_overlay_busy_acquire', { sessionId }); try { return await run(); } finally { await invoke('aerovault_overlay_busy_release', { sessionId }); } }, isConnected: true, isSameConnection, isTargetChangedRefusal, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount, oauthLoginKey,
     currentRemotePath: REMOTE, currentLocalPath: LOCAL, localFiles, localFiles2, sortedLocalFiles: localFiles, sortedLocalFiles2: localFiles2, remoteFiles,
     selectedRemoteFiles: new Set<string>(), setSelectedRemoteFiles: vi.fn(),
     humanLog, pendingFileLogIds: { current: new Map() }, pendingFileTargetPaths: { current: new Map() }, batchCancelledRef, stopCountRef, deleteGesturesRef, isDeletionCancelled, cancelLevelRef,

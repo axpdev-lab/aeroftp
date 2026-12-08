@@ -12176,11 +12176,15 @@ const App: React.FC = () => {
             // Hold the overlay session for the whole call: a file that takes longer
             // than the idle timeout must not lose its session to the sweeper.
             const overlaySessionId = aeroVaultSessionRef.current?.sessionId ?? '';
-            await withOverlayBusyLock(overlaySessionId, () => invoke<string>('aerovault_overlay_extract_entry', {
-              sessionId: overlaySessionId,
-              entryPath: remoteFilePath,
-              outputPath: localFilePath,
-            }));
+            await withOverlayBusyLock(overlaySessionId, () => {
+              // The target may have changed while the hold was acquired.
+              assertOwnership();
+              return invoke<string>('aerovault_overlay_extract_entry', {
+                sessionId: overlaySessionId,
+                entryPath: remoteFilePath,
+                outputPath: localFilePath,
+              });
+            });
           } else if (isProvider) {
             // Use provider command for file download
             await invoke('provider_download_file', {
@@ -12459,12 +12463,16 @@ const App: React.FC = () => {
           // Hold the overlay session for the whole call: a file that takes longer
           // than the idle timeout must not lose its session to the sweeper.
           const overlaySessionId = aeroVaultSessionRef.current?.sessionId ?? '';
-          await withOverlayBusyLock(overlaySessionId, () => invoke<string>('aerovault_overlay_add_file', {
-            sessionId: overlaySessionId,
-            localPlaintextPath: localFilePath,
-            remotePlainName: targetName,
-            remoteDir: remoteBase,
-          }));
+          await withOverlayBusyLock(overlaySessionId, () => {
+            // The target may have changed while the hold was acquired.
+            assertOwnership();
+            return invoke<string>('aerovault_overlay_add_file', {
+              sessionId: overlaySessionId,
+              localPlaintextPath: localFilePath,
+              remotePlainName: targetName,
+              remoteDir: remoteBase,
+            });
+          });
         } else if (isProvider) {
           const uploadOutcome = await invoke<string>('provider_upload_file', { expectedGuiTarget, ...(ownership ? { expectedGeneration: ownership.generation, expectedProfileId: ownership.profileId, expectedCryptScope: ownership.cryptScope, requireCryptOverlay: ownership.requireOverlay || undefined } : {}), localPath: localFilePath, remotePath, commitMessage: commitMessage || null, resume: wantResume || null, noClobber: protocol === 'imagekit' && fileExistsAction === 'skip' || null });
           if (uploadOutcome?.startsWith('Skipped:')) return false;
@@ -15307,11 +15315,21 @@ const App: React.FC = () => {
                 // Hold the overlay session for the whole call: a file that takes longer
                 // than the idle timeout must not lose its session to the sweeper.
                 const overlaySessionId = aeroVaultSessionRef.current?.sessionId ?? '';
-                await withOverlayBusyLock(overlaySessionId, () => invoke<string>('aerovault_overlay_copy_entry', {
-                  sessionId: overlaySessionId,
-                  fromPath: from,
-                  toPath: finalDest,
-                }));
+                const copied = await withOverlayBusyLock(overlaySessionId, async () => {
+                  // A Stop or a retarget that came while the hold was acquired
+                  // starts no copy; the hold is still released.
+                  if (pasteStopped() || pasteRetargeted()) return false;
+                  await invoke<string>('aerovault_overlay_copy_entry', {
+                    sessionId: overlaySessionId,
+                    fromPath: from,
+                    toPath: finalDest,
+                  });
+                  return true;
+                });
+                if (!copied) {
+                  anyFailed = true;
+                  break;
+                }
               } else {
                 await invoke('provider_server_copy', {
                   from: serverCopySource(from, !!file.is_dir, liveConnectionParams.protocol, isCryptOverlayActive()),

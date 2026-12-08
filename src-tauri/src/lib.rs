@@ -1295,17 +1295,36 @@ async fn aerovault_overlay_busy_acquire(
     session_id: String,
 ) -> Result<u32, String> {
     let mut sessions = overlay_state.sessions.lock().await;
+    acquire_overlay_busy_hold(&mut sessions, &session_id, Instant::now())
+}
+
+/// The bookkeeping of [`aerovault_overlay_busy_acquire`]. A session that
+/// has already expired (idle past its timeout, but not yet swept) is removed
+/// and refused, as every other overlay command refuses it: a hold must not
+/// revive a session the auto-lock already gave up, or a call that arrives
+/// between expiry and the next sweep would reach the vault without a new
+/// unlock. A session already held is not expired, so nested holds still
+/// pass.
+fn acquire_overlay_busy_hold(
+    sessions: &mut HashMap<String, AeroVaultOverlaySessionRuntime>,
+    session_id: &str,
+    now: Instant,
+) -> Result<u32, String> {
     let runtime = sessions
-        .get_mut(&session_id)
+        .get_mut(session_id)
         .ok_or_else(|| format!("overlay session '{}' not found", session_id))?;
+    if runtime.is_expired(now) {
+        sessions.remove(session_id);
+        return Err("Overlay session expired due to inactivity".to_string());
+    }
     if runtime.busy_holds == 0 {
-        runtime.busy_since = Some(Instant::now());
+        runtime.busy_since = Some(now);
     }
     runtime.busy_holds = runtime.busy_holds.saturating_add(1);
     // Refresh activity so the sweeper sees a fresh timer when the lock
     // is finally released, instead of immediately evicting on the next
     // sweep after a long transfer.
-    runtime.last_activity = Instant::now();
+    runtime.last_activity = now;
     Ok(runtime.busy_holds)
 }
 
@@ -36260,6 +36279,37 @@ mod overlay_helpers_tests {
         let mut sessions: HashMap<String, AeroVaultOverlaySessionRuntime> = HashMap::new();
         sessions.insert("lost".to_string(), session);
         assert_eq!(drain_expired_overlay_sessions(&mut sessions, now).len(), 1);
+    }
+
+    #[test]
+    fn a_hold_cannot_revive_a_session_that_expired_before_the_sweep() {
+        // CodeRabbit on #1698: a first hold acquired after the idle timeout,
+        // before the sweeper ran, used to refresh the session and let the
+        // file call reach the vault without a new unlock.
+        let now = Instant::now();
+        let mut sessions: HashMap<String, AeroVaultOverlaySessionRuntime> = HashMap::new();
+        sessions.insert(
+            "idle".to_string(),
+            make_session(30, now - Duration::from_secs(40), "local"),
+        );
+        assert!(acquire_overlay_busy_hold(&mut sessions, "idle", now).is_err());
+        assert!(
+            !sessions.contains_key("idle"),
+            "the expired session is dropped"
+        );
+
+        // A live session takes nested holds, and a held one stays admitted
+        // past its idle timeout.
+        sessions.insert(
+            "live".to_string(),
+            make_session(30, now - Duration::from_secs(10), "local"),
+        );
+        assert_eq!(acquire_overlay_busy_hold(&mut sessions, "live", now), Ok(1));
+        let later = now + Duration::from_secs(300);
+        assert_eq!(
+            acquire_overlay_busy_hold(&mut sessions, "live", later),
+            Ok(2)
+        );
     }
 
     #[test]
