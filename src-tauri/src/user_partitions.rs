@@ -4011,11 +4011,6 @@ pub fn set_active_user_setting(
     set_user_setting_for(conn, root_key, user_id, scope, value)
 }
 
-pub fn delete_active_user_setting(conn: &Connection, scope: &str) -> Result<(), String> {
-    let user_id = active_user_id(conn)?.ok_or_else(|| "NO_ACTIVE_USER".to_string())?;
-    delete_user_setting_for(conn, user_id, scope)
-}
-
 // --- MUV-1: per-user credentials (raw secrets under the user DEK) -----------
 //
 // Companion of `user_settings`, but for raw secrets (server passwords, OAuth
@@ -13042,19 +13037,6 @@ pub async fn user_partitions_set_active_setting(
     result
 }
 
-#[tauri::command]
-pub async fn user_partitions_delete_active_setting(
-    app: AppHandle,
-    scope: String,
-) -> Result<(), String> {
-    if is_reserved_public_setting_scope(&scope) {
-        return Err("USER_SETTING_RESERVED_SCOPE".to_string());
-    }
-    init_or_migrate(&app)?;
-    let conn = open_or_init(&app)?;
-    delete_active_user_setting(&conn, &scope)
-}
-
 // MCP catalogs carry backend-issued permissions and must only use their guarded API.
 fn is_reserved_public_setting_scope(scope: &str) -> bool {
     scope.starts_with("__") || scope.starts_with("aeroagent_mcp_")
@@ -21959,7 +21941,8 @@ mod tests {
         let conn = migrated_conn(0);
         let root = test_root();
         set_active_user_setting(&conn, &root, "aerosync_schedule", &json!(42)).expect("set");
-        delete_active_user_setting(&conn, "aerosync_schedule").expect("delete");
+        let active = active_user_id(&conn).expect("active").expect("default");
+        delete_user_setting_for(&conn, active, "aerosync_schedule").expect("delete");
         let read =
             get_active_user_setting(&conn, &root, "aerosync_schedule").expect("get after delete");
         assert!(read.is_none());

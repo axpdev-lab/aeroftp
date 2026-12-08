@@ -40,6 +40,9 @@ export const UniversalPreview: React.FC<UniversalPreviewProps> = ({
     onPrevious,
     hasNext,
     hasPrevious,
+    onDirtyChange,
+    editingLocked,
+    isEditingLocked,
 }) => {
     const { t } = useI18n();
     const modalDrag = useDraggableModal();
@@ -50,8 +53,13 @@ export const UniversalPreview: React.FC<UniversalPreviewProps> = ({
     // notes file) be read as if it were a .txt, on the user's explicit
     // request, without auto-rendering binary blobs (#270 comment 17105085).
     const [forceText, setForceText] = useState(false);
-    // True while AeroImage has unsaved edits: guards an accidental close.
-    const [previewDirty, setPreviewDirty] = useState(false);
+    // True while AeroImage has unsaved edits: guards an accidental close and
+    // is reported to the app so File > Quit can refuse to discard it.
+    const [previewDirty, setPreviewDirtyState] = useState(false);
+    const setPreviewDirty = useCallback((dirty: boolean) => {
+        setPreviewDirtyState(dirty);
+        onDirtyChange?.(dirty);
+    }, [onDirtyChange]);
     // ESC goes through the shared stack like every other modal: only the
     // modal opened last answers, so the image save dialog over the preview
     // takes the key first, and a modal left open beneath the preview does
@@ -122,6 +130,7 @@ export const UniversalPreview: React.FC<UniversalPreviewProps> = ({
         switch (category) {
             case 'image':
                 return <ImageViewer file={file} onError={handleViewerError} onDirtyChange={setPreviewDirty} onImageSaved={onImageSaved}
+                    editingLocked={editingLocked} isEditingLocked={isEditingLocked}
                     onNext={onNext} onPrevious={onPrevious} hasNext={hasNext} hasPrevious={hasPrevious} />;
 
             case 'audio':

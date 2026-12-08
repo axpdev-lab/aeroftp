@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "01461e3781f61394beafa679a4e7abfeee339e35b1f5d3f29978096779df7f66",
+    "enHash": "098d4338a28ce6ff8fa8928e5c4b2e74c9faa6304caa609cdab709983cd9eb26",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -73,9 +73,6 @@
         ],
         "aerocryptNative.keyslotsF6Honesty": [
             "Removing a factor stops it opening the vault from now on. It does NOT re-encrypt your data: anyone who already kept a copy of the old vault header AND the removed credential can still open the data they had access to. To fully revoke access, re-encrypt the vault (rotate the Volume Key)."
-        ],
-        "aerocryptNative.markerMissingRestoredBody": [
-            "The remote marker (.aerocrypt.tsv) was missing and was rebuilt from the local keystore. Do not delete it again unless you switch to headerless — deleting it twice and losing the keystore locks you out."
         ],
         "aerocryptNative.noOverlayFound": [
             "No AeroCrypt overlay found in the current remote folder. Switch to \"Create new\" to make one."
@@ -155,47 +152,14 @@
         "aerosync.versionedBackupHint": [
             "Capture the destination copy under this directory before each overwrite or delete."
         ],
-        "ai.apiKeyNotConfigured": [
-            "API key not configured for {{provider}}. Open AI Settings to add one."
-        ],
         "ai.batch.pendingApprovalCount": [
             "{count} tool call(s) pending approval"
-        ],
-        "ai.codeContext": [
-            "Regarding this code from `{{file}}`:"
-        ],
-        "ai.executeApproval": [
-            "I want to execute **{{tool}}**. Approve or cancel:"
-        ],
-        "ai.executionComplete": [
-            "Completed {{count}} steps"
         ],
         "ai.extremeMode.description": [
             "Auto-approve ALL tool calls without confirmation dialogs. Increases multi-step limit from 10 to 50. Available in Cyberpunk theme only."
         ],
-        "ai.maxStepsReached": [
-            "Maximum steps reached ({{max}})"
-        ],
         "ai.mcpClient.networkAccess": [
             "Allow network access (all hosts)"
-        ],
-        "ai.multiDiff.applyFiles": [
-            "Apply {{count}} files"
-        ],
-        "ai.multiDiff.filesChanged": [
-            "{{count}} files changed"
-        ],
-        "ai.multiDiff.selected": [
-            "{{selected}} of {{total}} selected"
-        ],
-        "ai.providerNotConfigured": [
-            "Provider not configured for {{provider}}"
-        ],
-        "ai.rag.indexed": [
-            "{{count}} files indexed"
-        ],
-        "ai.rateLimitReached": [
-            "Rate limit reached for {{provider}}. Try again in {{seconds}}s."
         ],
         "ai.settings.autoRoutingTip": [
             "Tip: Leave as \"Auto (Default)\" to use the model selected in the chat header. Configure specific models only when you want different models for different tasks."
@@ -215,9 +179,6 @@
         "ai.settings.modelsCountLabel": [
             "{{count}} models"
         ],
-        "ai.settings.modelsDetected": [
-            "{{count}} model(s) detected"
-        ],
         "ai.settings.pluginBy": [
             "by {{author}}"
         ],
@@ -230,20 +191,8 @@
         "ai.settings.providersEnabled": [
             "{{count}} provider(s) enabled"
         ],
-        "ai.step": [
-            "Step {{current}}/{{max}}"
-        ],
         "ai.thinkingBlock.thoughtFor": [
             "Thought for {{seconds}}s"
-        ],
-        "ai.toolApproval.errorPrefix": [
-            "Error: {{error}}"
-        ],
-        "ai.toolApproval.preview": [
-            "Preview: {{preview}}"
-        ],
-        "ai.toolFailed": [
-            "Tool failed: {{error}}"
         ],
         "archive.filesSummary": [
             "{count} file(s), {size}"
@@ -256,9 +205,6 @@
         ],
         "browser.itemCount": [
             "{count} item(s)"
-        ],
-        "browser.syncPathMismatch": [
-            "Paths are out of sync — navigate to matching folders or disable sync navigation"
         ],
         "cloud.conflictsCount": [
             "{count} conflict(s) need attention"
@@ -288,9 +234,6 @@
         "connection.aerocloudDesc": [
             "Turn any FTP server into your personal cloud with automatic sync"
         ],
-        "connection.connectionNamePlaceholder": [
-            "Connection Name (e.g. My Filen Cloud)"
-        ],
         "connection.convertToMode": [
             "Convert to {{mode}}"
         ],
@@ -302,9 +245,6 @@
         ],
         "connection.jottacloudTokenHelp": [
             "Generate at jottacloud.com → Settings → Security. Token is single-use and expires quickly — paste it immediately after copying"
-        ],
-        "connection.kdriveTokenHelp": [
-            "Generate a token at manager.infomaniak.com → Developer → API Tokens"
         ],
         "connection.manualTotalStorageHint": [
             "Optional. Plan/account cap for backends with no quota API (FTP, S3, WebDAV) or that report only used space (Backblaze B2). The provider's own total always takes precedence."
@@ -331,9 +271,6 @@
         "connection.oauth.redirectUriNoteGoogle": [
             "Google accepts any loopback port. Copy this as the Authorized Redirect URI in your Google Cloud Console.",
             "Recommended: create a \"Desktop app\" OAuth Client ID in Google Cloud Console (no redirect URI needed). If using \"Web application\" type, set the redirect URI to http://127.0.0.1."
-        ],
-        "connection.securityEncryption": [
-            "AES-256-GCM encryption with Argon2id key derivation for local storage"
         ],
         "connection.securityKeyring": [
             "AES-256-GCM encrypted vault — stored locally on your device",
@@ -440,9 +377,6 @@
         ],
         "github.pemVaultReady": [
             "PEM key found in vault — ready to connect"
-        ],
-        "introHub.breakdown.noData": [
-            "No protocol data yet — connect at least one server."
         ],
         "introHub.group.chipHint": [
             "Click to filter; right-click to rename or delete"
@@ -700,19 +634,6 @@
         "savedServers.relocateMovedCleanupFailed": [
             "Moved \"{name}\" to {user}, but its Proton Drive session could not be removed from this account."
         ],
-        "savedServers.s3Provider": [
-            "{bucket} — {provider}",
-            "{{bucket}} — {{provider}}"
-        ],
-        "savedServers.standardDisplay": [
-            "{{username}}@{{host}}:{{port}}"
-        ],
-        "savedServers.webdavDisplay": [
-            "{{username}}@{{host}}"
-        ],
-        "settings.aerocloudDesc": [
-            "Personal FTP-based cloud sync"
-        ],
         "settings.aerocloudInfo": [
             "Turn any FTP/FTPS server into your personal cloud. Configure sync folders, intervals, and conflict resolution.",
             "Turn any server into your personal cloud. Supports all 20 protocols. Configure sync folders, intervals, and conflict resolution."
@@ -886,9 +807,6 @@
         ],
         "transfer.crossProfile.subtitle": [
             "Floating panel: queue, log and progress stay visible while it runs."
-        ],
-        "transfer.crossProfile.transferHint": [
-            "Keep an eye on Queue, Activity Log and Progress below. This panel stays lightweight on purpose."
         ],
         "transfer.modeUnavailable": [
             "Transfer mode presets are currently available for FTP/FTPS only"

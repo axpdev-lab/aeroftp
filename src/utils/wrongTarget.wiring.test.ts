@@ -658,6 +658,7 @@ describe('a planned local-local copy or move whose panels moved before Execute',
         const { code: stageCode } = await transformWithOxc(stageSource, 'stage-local.ts');
         const staging = {
             useLatestCallback: <T,>(fn: T) => fn, useCallback: <T,>(fn: T) => fn,
+            withTransferGeneration: <T,>(fn: T) => fn,
             snapshotQueuedTarget: () => ({}), queuedTargetGuard: () => () => undefined, prepareGuiTarget: () => Promise.resolve({ epoch: 1 }),
             setPendingUnifiedTransferPlan: (value: Record<string, unknown>) => { pending = value; },
             activeLocalPanelId: 'local',
@@ -682,6 +683,7 @@ describe('a planned local-local copy or move whose panels moved before Execute',
         const { code: runCode } = await transformWithOxc(runSource, 'run-local.ts');
         const running = {
             useLatestCallback: <T,>(fn: T) => fn, useCallback: <T,>(fn: T) => fn,
+            withTransferGeneration: <T,>(fn: T) => fn,
             stopCountRef, queuedTargetGuard: () => () => undefined, queuedTargetProblem: () => null,
             pendingUnifiedTransferPlan: pending, setUnifiedTransferExecuting: vi.fn(), setPendingUnifiedTransferPlan: vi.fn(),
             activeLocalPanelId: 'local', currentLocalPath: '/c', currentLocalPath2: '/d',

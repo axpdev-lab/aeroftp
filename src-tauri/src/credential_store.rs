@@ -2070,6 +2070,57 @@ impl CredentialStore {
         Ok(updated)
     }
 
+    /// Generation-checked vault write for callers that waited across an async
+    /// step (such as mount teardown in 7AWzYH). Acquires the cross-process
+    /// `VaultWriteGuard` first, then `VAULT_CACHE`, confirms the vault is still
+    /// unlocked at `expected_generation` and matches the guarded path, and
+    /// writes the entry atomically. Returns the previous plaintext value (if
+    /// any) so callers can roll back on a secondary-file error.
+    pub(crate) fn store_cached_for_generation(
+        expected_generation: u64,
+        account: &str,
+        secret: &str,
+    ) -> Result<Option<String>, String> {
+        Self::reject_reserved_account(account).map_err(|e| e.to_string())?;
+        let dir = {
+            let cache = lock_vault_cache().map_err(|_| "Vault is locked".to_string())?;
+            let (path, _) = cache
+                .as_ref()
+                .ok_or_else(|| "Vault is locked".to_string())?;
+            Self::lock_dir(path)
+                .map(Path::to_path_buf)
+                .map_err(|e| e.to_string())?
+        };
+        let guard = VaultWriteGuard::acquire(&dir).map_err(|e| e.to_string())?;
+        let cache = lock_vault_cache().map_err(|_| "Vault is locked".to_string())?;
+        let (path, key) = cache
+            .as_ref()
+            .ok_or_else(|| "Vault is locked".to_string())?;
+        if Self::cache_generation() != expected_generation || guard.covers(path).is_err() {
+            return Err("Vault lock state changed; retry operation".to_string());
+        }
+        let mut vault = Self::read_vault(path).map_err(|e| e.to_string())?;
+        Self::ensure_vault_opens_with(&vault, key).map_err(|e| e.to_string())?;
+        let previous = match vault.entries.get(account) {
+            Some(entry) => {
+                let plaintext = Zeroizing::new(
+                    crate::crypto::decrypt_aes_gcm(key, &entry.nonce, &entry.data)
+                        .map_err(|e| e.to_string())?,
+                );
+                Some(String::from_utf8(plaintext.to_vec()).map_err(|e| e.to_string())?)
+            }
+            None => None,
+        };
+        let nonce = crate::crypto::random_bytes(12);
+        let data = crate::crypto::encrypt_aes_gcm(key, &nonce, secret.as_bytes())
+            .map_err(|e| e.to_string())?;
+        vault
+            .entries
+            .insert(account.to_owned(), VaultEntry { nonce, data });
+        Self::write_vault(path, &vault, &guard).map_err(|e| e.to_string())?;
+        Ok(previous)
+    }
+
     pub(crate) fn from_verified_key(vault_path: &Path, vault_key: &[u8; 32]) -> Self {
         Self {
             vault_path: vault_path.to_path_buf(),
