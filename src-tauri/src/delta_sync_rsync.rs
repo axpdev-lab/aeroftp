@@ -82,8 +82,13 @@ static USER_PATH_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     ]
 });
 
+/// Every message this module surfaces can carry what the peer printed (a
+/// refused login, a server's words), so credentials are scrubbed first, then
+/// user paths, then the length is capped. The scrub runs before the cut: a
+/// token the cut shortened below what the scrub recognises would otherwise
+/// leave its first characters behind.
 fn sanitize_rsync_message(raw: &str) -> String {
-    let mut s = raw.to_string();
+    let mut s = crate::ai::sanitize_error_message(raw);
     for re in USER_PATH_PATTERNS.iter() {
         s = re.replace_all(&s, "<redacted>").to_string();
     }
@@ -451,13 +456,12 @@ impl ClassicFallbackStage {
             Err(RsyncError::Cancelled) => return cancelled(),
             Err(e) => {
                 // The error can carry what the peer printed: the same
-                // redaction as every other message this module surfaces,
-                // plus the credential scrub.
+                // redaction as every other message this module surfaces.
                 let loss = format!(
                     "could not keep the remote {} of {}: {}",
                     self.owed.kept(),
                     self.target.display(),
-                    crate::ai::sanitize_error_message(&sanitize_rsync_message(&e.to_string()))
+                    sanitize_rsync_message(&e.to_string())
                 );
                 if self.owed.fail_on_metadata_loss() {
                     return Err(format!("{loss}; the loss is refused"));
@@ -1941,12 +1945,6 @@ mod tests {
         clear_probe_cache().await;
     }
 
-    /// Codex L2 3536, with the real record: a record whose native session
-    /// cannot bind (nothing listens on the endpoint) loses the metadata. The
-    /// adapter maps the session's failure into the commit: strict keeps the
-    /// old target and removes the stage, permissive publishes the classic
-    /// file with the failure in its warning. The policy-only record of the
-    /// same transport never tries a session.
     /// CodeRabbit CLI on #1666: `sync --delta` with error correction keeps
     /// its downloads off the delta batch. What the CLI asks for those
     /// downloads must be able to bind the metadata the transport keeps, so
@@ -1979,6 +1977,12 @@ mod tests {
         assert!(download_binding_policy(&mut provider).is_none());
     }
 
+    /// Codex L2 3536, with the real record: a record whose native session
+    /// cannot bind (nothing listens on the endpoint) loses the metadata. The
+    /// adapter maps the session's failure into the commit: strict keeps the
+    /// old target and removes the stage, permissive publishes the classic
+    /// file with the failure in its warning. The policy-only record of the
+    /// same transport never tries a session.
     #[cfg(feature = "aerorsync")]
     #[tokio::test]
     async fn a_real_record_that_cannot_bind_loses_the_metadata_as_the_policy_says() {
@@ -3614,5 +3618,48 @@ mod tests {
             "{warning}"
         );
         assert!(!warning.contains("alice"), "{warning}");
+    }
+
+    /// CodeRabbit CLI on #1666, second pass: a hard rejection of the bind
+    /// returns the peer's text as the commit's error, and that error reaches
+    /// the transfer error event, so it is scrubbed of credentials as well as
+    /// user paths.
+    #[tokio::test]
+    async fn a_hard_bind_rejection_is_redacted_before_it_is_returned() {
+        fn refused() -> RsyncError {
+            RsyncError::HardRejection(
+                "login refused: Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789 \
+                 for /home/alice/secret.bin"
+                    .into(),
+            )
+        }
+        let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(Owed {
+            refuse: Some(refused),
+            ..owed_record(true, false)
+        });
+        let (_dir, target, stage) = staged_over_old(&owed, b"classic").await;
+        let error = stage
+            .commit("/remote/file.bin")
+            .await
+            .expect_err("a hard rejection publishes nothing");
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert!(error.contains("login refused"), "{error}");
+        assert!(
+            !error.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{error}"
+        );
+        assert!(!error.contains("alice"), "{error}");
+    }
+
+    /// The credential scrub runs before the length cap: a token that
+    /// straddles the cap is redacted whole, not cut to a prefix the scrub no
+    /// longer recognises.
+    #[test]
+    fn a_token_across_the_length_cap_is_redacted_whole() {
+        let token = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let prefix = "x".repeat(MAX_REASON_LEN - "Bearer ".len() - 8);
+        let cut = sanitize_rsync_message(&format!("{prefix}Bearer {token} trailing"));
+        assert!(!cut.contains(&token[..8]), "{cut}");
+        assert!(cut.contains("[REDACTED]"), "{cut}");
     }
 }
