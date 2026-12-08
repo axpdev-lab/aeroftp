@@ -38,6 +38,10 @@ interface ImageViewerProps extends ViewerBaseProps {
     /** Reports unsaved AeroImage edits so the host can guard accidental close. */
     onDirtyChange?: (dirty: boolean) => void;
     onImageSaved?: (result: ImageResult) => void;
+    /** Locks editing while app quit is committing (7AUFng). */
+    editingLocked?: boolean;
+    /** Synchronous lock check paired with `editingLocked` (7AUFng). */
+    isEditingLocked?: () => boolean;
     /** Gallery paging (#128): toolbar prev/next buttons that mirror the modal's
      *  hover arrows and the ← → keys. Disabled when there is nothing to page. */
     onNext?: () => void;
@@ -118,6 +122,8 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
     className = '',
     onDirtyChange,
     onImageSaved,
+    editingLocked = false,
+    isEditingLocked,
     onNext,
     onPrevious,
     hasNext,
@@ -182,9 +188,14 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
     // The preview of the edited geometry (crop, turn, mirror).
     const [shapedSrc, setShapedSrc] = useState<string | null>(null);
 
+    const isEditLocked = useCallback(
+        () => Boolean(editingLocked || isEditingLocked?.()),
+        [editingLocked, isEditingLocked],
+    );
     const setEditState = useCallback((next: EditState) => {
+        if (isEditLocked()) return;
         setHistory((h) => commit(h, next, Date.now()));
-    }, []);
+    }, [isEditLocked]);
     const resetEdits = useCallback(() => {
         setHistory(createHistory(INITIAL_EDIT_STATE));
         setSavedEdit(INITIAL_EDIT_STATE);
@@ -294,11 +305,12 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
         if (editMode) {
             exitGuard.requestClose();
         } else {
+            if (isEditLocked()) return;
             setEditMode(true);
             setColorPickMode(false);
             setPickedColor(null);
         }
-    }, [editMode, exitGuard]);
+    }, [editMode, exitGuard, isEditLocked]);
 
     // Handle image load
     const outgoingTimer = useRef<number | undefined>(undefined);
@@ -567,12 +579,13 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
 
     // The selection becomes part of the edit: the preview shows it cropped.
     const applyCropDraft = useCallback(() => {
+        if (isEditLocked()) return;
         if (cropDraft && original.width > 0) {
             setHistory((h) => commit(h, applyCrop(h.present, cropDraft, original), Date.now()));
         }
         setCropDraft(null);
         setCropMode(false);
-    }, [cropDraft, original]);
+    }, [cropDraft, original, isEditLocked]);
 
     const cancelCrop = useCallback(() => {
         setCropDraft(null);
@@ -580,6 +593,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
     }, []);
 
     const handleCropModeToggle = useCallback((active: boolean) => {
+        if (isEditLocked()) return;
         if (!active) {
             // Leaving crop mode with the button keeps the selection.
             applyCropDraft();
@@ -590,32 +604,36 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
         setZoom(1);
         setPosition({ x: 0, y: 0 });
         setIsFitToScreen(true);
-    }, [applyCropDraft]);
+    }, [applyCropDraft, isEditLocked]);
 
     const handleCropChange = useCallback((natural: CropRect) => {
+        if (isEditLocked()) return;
         // The selection starts as the whole picture: that is no crop at all.
         const whole = !!shownSize && cropCoversWholeImage(natural, shownSize.width, shownSize.height);
         setCropDraft(whole ? null : natural);
-    }, [shownSize]);
+    }, [shownSize, isEditLocked]);
 
     const canUndo = history.past.length > 0;
     const canRedo = history.future.length > 0;
     const handleUndo = useCallback(() => {
+        if (isEditLocked()) return;
         setCropDraft(null);
         setCropMode(false);
         setHistory(undo);
-    }, []);
+    }, [isEditLocked]);
     const handleRedo = useCallback(() => {
+        if (isEditLocked()) return;
         setCropDraft(null);
         setCropMode(false);
         setHistory(redo);
-    }, []);
+    }, [isEditLocked]);
 
     // Save: a selection still open is applied first, as it is on screen.
     const requestSave = useCallback(() => {
+        if (isEditLocked()) return;
         if (cropMode) applyCropDraft();
         setSaveDialogOpen(true);
-    }, [cropMode, applyCropDraft]);
+    }, [cropMode, applyCropDraft, isEditLocked]);
 
     const handleSaveResult = useCallback(async (result: ImageResult) => {
         setSaveDialogOpen(false);
@@ -843,7 +861,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                             <div className="w-px h-6 bg-[var(--color-border)] mx-2" />
                             <button
                                 onClick={handleUndo}
-                                disabled={!canUndo}
+                                disabled={editingLocked || !canUndo}
                                 data-image-undo
                                 className="p-2 hover:bg-[var(--color-bg-tertiary)] rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                                 title={`${t('preview.image.edit.undo')} (Ctrl+Z)`}
@@ -852,7 +870,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                             </button>
                             <button
                                 onClick={handleRedo}
-                                disabled={!canRedo}
+                                disabled={editingLocked || !canRedo}
                                 data-image-redo
                                 className="p-2 hover:bg-[var(--color-bg-tertiary)] rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                                 title={`${t('preview.image.edit.redo')} (Ctrl+Y)`}
@@ -861,8 +879,9 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                             </button>
                             <button
                                 onClick={requestSave}
+                                disabled={editingLocked}
                                 data-image-save
-                                className={`ml-1 px-3 py-1.5 rounded-lg transition-colors flex items-center gap-1.5 text-xs font-medium ${dirty ? 'bg-green-600 hover:bg-green-500 text-white' : 'bg-[var(--color-bg-tertiary)] hover:bg-[var(--color-surface-hover)] text-[var(--color-text-secondary)]'}`}
+                                className={`ml-1 px-3 py-1.5 rounded-lg transition-colors flex items-center gap-1.5 text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed ${dirty ? 'bg-green-600 hover:bg-green-500 text-white' : 'bg-[var(--color-bg-tertiary)] hover:bg-[var(--color-surface-hover)] text-[var(--color-text-secondary)]'}`}
                                 title={`${t('preview.image.edit.saveTitle')} (Ctrl+S)`}
                             >
                                 <Save size={16} />
@@ -877,7 +896,9 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                             <div className="w-px h-6 bg-[var(--color-border)] mx-2" />
                             <button
                                 onClick={toggleEditMode}
-                                className={`p-2 rounded-lg transition-colors flex items-center gap-1.5 ${editMode ? 'bg-blue-500/20 text-blue-400' : 'hover:bg-[var(--color-bg-tertiary)] text-[var(--color-text-secondary)]'}`}
+                                disabled={editingLocked && !editMode}
+                                data-image-edit-toggle
+                                className={`p-2 rounded-lg transition-colors flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed ${editMode ? 'bg-blue-500/20 text-blue-400' : 'hover:bg-[var(--color-bg-tertiary)] text-[var(--color-text-secondary)]'}`}
                                 title={t('preview.image.edit.editImage') || 'Edit Image'}
                             >
                                 {editMode ? <X size={18} /> : <Pencil size={18} />}
@@ -999,7 +1020,8 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                     )}
                 </div>
 
-                {/* Editor sidebar */}
+                {/* Editor sidebar: direct flex child of the row so its own
+                    `overflow-y-auto` stays height-constrained on short windows (7AYXfD). */}
                 {editMode && editorMetadata && (
                     <ImageEditor
                         file={file}
@@ -1015,6 +1037,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
                         cropMode={cropMode}
                         dirty={dirty}
                         onSaveRequest={requestSave}
+                        editingLocked={editingLocked}
                     />
                 )}
             </div>

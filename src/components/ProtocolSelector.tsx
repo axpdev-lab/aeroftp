@@ -33,7 +33,10 @@ import { scpFallbackAllowed, withScpFallback } from '../utils/scpFallback';
 import { useTranslation } from '../i18n';
 import { getProviderById, resolveS3Endpoint, jurisdictionSegment, s3TemplateParams, endpointNeedsCleartextConsent, presetNeedsUserEndpoint } from '../providers';
 import { resolvePresetText } from '../providers/presetText';
+import { fieldPatternIssue } from '../providers/fieldValidation';
 import { CopyLinkButton } from './common/CopyLinkButton';
+import { ResetEndpointLink } from './common/ResetEndpointLink';
+import { s3ConnectionPort, s3ShownEndpoint } from '../providers/presetEndpoint';
 import { Bucket } from './connectionMethodIcons';
 import { DiscoverableTargetField, type ConnectionTarget } from './common/DiscoverableTargetField';
 import { GoogleDriveLogo, GooglePhotosLogo, DropboxLogo, OneDriveLogo, BoxLogo, PCloudLogo, AzureLogo, FilenLogo, FourSharedLogo, ZohoWorkDriveLogo, InternxtLogo, ProtonDriveLogo, KDriveLogo, JottacloudLogo, DrimeCloudLogo, FileLuLogo, KoofrLogo, OpenDriveLogo, YandexDiskLogo, GitHubLogo, GitLabLogo, BlompLogo, FeliCloudLogo, TabDigitalLogo, ImmichLogo, TwakeLogo, ImageKitLogo, UploadcareLogo, CloudinaryLogo } from './ProviderLogos';
@@ -740,6 +743,12 @@ interface ProtocolFieldsProps {
     discoverS3Targets?: () => Promise<ConnectionTarget[]>;
     canDiscoverS3Targets?: boolean;
     s3DiscoveryResetKey?: string;
+    /** The connection's server: an imported S3 profile can carry its endpoint there. */
+    server?: string;
+    /** The connection's port, which an S3 endpoint without its own port connects with. */
+    port?: number;
+    /** Restores the S3 preset endpoint and the parent-owned port in one update. */
+    onEndpointReset: (options: ProtocolFieldsProps['options'], port: number) => void;
 }
 
 export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
@@ -755,6 +764,9 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
     discoverS3Targets,
     canDiscoverS3Targets = false,
     s3DiscoveryResetKey,
+    server,
+    port,
+    onEndpointReset,
 }) => {
     const t = useTranslation();
     const providerConfig = selectedProviderId ? getProviderById(selectedProviderId) : null;
@@ -891,6 +903,9 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
         const regionField = providerConfig?.fields?.find(f => f.key === 'region');
         const endpointField = providerConfig?.fields?.find(f => f.key === 'endpoint');
         const accountIdField = providerConfig?.fields?.find(f => f.key === 'accountId');
+        // Live shape warning for fields with a pattern (e.g. the R2 account ID),
+        // the same helper and look ConnectionScreen uses for username/password.
+        const accountIdPatternIssue = fieldPatternIssue(accountIdField, options.accountId ? String(options.accountId) : undefined);
         const jurisdictionField = providerConfig?.fields?.find(f => f.key === 'jurisdiction');
         const hasRegionSelect = regionField?.type === 'select' && regionField?.options;
         // A preset's own text names a control of this form by reference.
@@ -971,6 +986,16 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
         // (`endpointInAdvanced` false) Path-Style URLs stays editable without
         // the unlock.
         const advancedLocked = endpointInAdvanced && endpointDisabled && !s3AdvancedUnlocked;
+        // What a blank Advanced endpoint connects to, by the connect path's
+        // rule with the same server: an imported profile's explicit host, else
+        // the preset's static endpoint or the one its template builds for the
+        // region. The field shows it while blank (after trimming, as the
+        // resolver reads it), so a cleared field never reads empty or names
+        // another destination, and the reset link compares that same value
+        // (blankShowsDefault below).
+        const s3EndpointShown = s3ShownEndpoint(providerConfig, options, server);
+        // The port that endpoint connects with, which the reset compares and restores too.
+        const s3EndpointPort = s3ConnectionPort(s3EndpointShown, port);
 
         // Path-Style URLs belongs inside the Advanced menu on every preset,
         // not just the fixed-endpoint ones: on presets whose endpoint the user
@@ -1216,9 +1241,10 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                     value={options.accountId || ''}
                                     onChange={(e) => handleAccountIdChange(e.target.value)}
                                     disabled={disabled}
-                                    className={`px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 ${endpointFixedPart ? 'rounded-l-lg border-r-0 flex-1 min-w-0' : 'rounded-lg w-full'}`}
+                                    className={`px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border ${accountIdPatternIssue ? 'border-amber-500' : 'border-gray-300 dark:border-gray-600'} ${endpointFixedPart ? 'rounded-l-lg border-r-0 flex-1 min-w-0' : 'rounded-lg w-full'}`}
                                     placeholder={(accountIdField.placeholder && presetText(accountIdField.placeholder)) || t('protocol.accountId')}
                                     required={accountIdField.required}
+                                    aria-invalid={!!accountIdPatternIssue}
                                 />
                                 {endpointFixedPart && (
                                     jurisdictionField?.options?.length ? (
@@ -1248,7 +1274,9 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                 )}
                             </div>
                         )}
-                        {!isEditing && accountIdField.helpText && !presetUnlocked['endpointSuffix'] && (
+                        {accountIdPatternIssue ? (
+                            <p className="mt-1.5 text-xs text-amber-600 dark:text-amber-400" role="alert">{t(accountIdPatternIssue)}</p>
+                        ) : !isEditing && accountIdField.helpText && !presetUnlocked['endpointSuffix'] && (
                             <p className="text-xs text-gray-500 mt-1">{presetText(accountIdField.helpText)}</p>
                         )}
                         {!isEditing && jurisdictionField?.helpText && !presetUnlocked['endpointSuffix'] && (
@@ -1399,7 +1427,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                     </label>
                                     <input
                                         type="text"
-                                        value={options.endpoint || providerConfig?.defaults?.endpoint || ''}
+                                        value={s3EndpointShown}
                                         onChange={(e) => onChange({ ...options, endpoint: e.target.value })}
                                         disabled={disabled || advancedLocked}
                                         className={`w-full px-3 py-2 border rounded-lg text-sm ${advancedLocked ? 'bg-gray-100 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-400 dark:text-gray-500 cursor-not-allowed' : 'bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600'}`}
@@ -1408,6 +1436,14 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                     {!isEditing && endpointField?.helpText && (
                                         <p className="text-xs text-gray-500 mt-1">{presetText(endpointField.helpText)}</p>
                                     )}
+                                    <ResetEndpointLink
+                                        provider={providerConfig}
+                                        params={{ port: s3EndpointPort, options: { ...options, endpoint: s3EndpointShown } }}
+                                        fallbackPort={443}
+                                        // The input above shows the fallback endpoint while blank.
+                                        blankShowsDefault
+                                        onReset={(def) => onEndpointReset({ ...options, endpoint: def.server }, def.port ?? 443)}
+                                    />
                                 </div>
                                 )}
                                 <Checkbox
