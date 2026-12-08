@@ -398,7 +398,14 @@
                 "refused": "Ni newidiwyd y modd",
                 "copyKeptTitle": "Cadwyd y ffolder cychwynnol",
                 "copyKept": "Nid oes gan y ffolder cychwynnol {path} gyfwerth yn y modd {mode}, a chafodd ei gadw fel y mae."
-            }
+            },
+            "fieldPatternInvalid": "Nid yw'r gwerth hwn yn edrych yn iawn ar gyfer y maes hwn",
+            "puterUsernameIsEmail": "Cyfeiriad e-bost yw hwn: mae Puter angen eich enw defnyddiwr Puter (Settings > Account > Username)",
+            "resetEndpointToDefault": "Ailosod i'r rhagosodiad",
+            "fieldExpectsEmail": "Mae'r maes hwn yn disgwyl cyfeiriad e-bost eich cyfrif",
+            "fieldNotEmail": "Defnyddiwch eich enw defnyddiwr yma, nid cyfeiriad e-bost",
+            "fieldAwsAccessKeyId": "Mae AWS access key ID yn dechrau gyda AKIA neu ASIA ac mae ganddo 20 nod",
+            "fieldR2AccountId": "Mae ID cyfrif Cloudflare yn 32 nod hecsadegol"
         },
         "connectUrl": {
             "title": "Cysylltu ag URL",
@@ -2454,7 +2461,7 @@
             "trustPasvAddressHelp": "I ffwrdd: mae cysylltiadau data yn mynd i'r gwesteiwr y gwnaethoch gysylltu ag ef, fel y mae curl yn ei wneud. Trowch ymlaen ar gyfer gweinydd sy'n anfon data o gyfeiriad arall yn unig.",
             "discoverFastly": "Fastly Object Storage: storfa sy'n gydnaws ag S3 mewn 12 rhanbarth (5 GB am ddim, mae angen cerdyn)",
             "discoverNeon": "Neon Object Storage: storio'n gytûn â S3 ar gyfer pob cangen prosiect (5 GB am ddim fesul prosiect)",
-            "discoverPuter": "Storio cymywl Puter ar gyfer WebDAV (25 MB am ddim, dim cerdyn)",
+            "discoverPuter": "Storfa gwmwl Puter drwy WebDAV (200 MB am ddim, dim cerdyn)",
             "discoverLifetimeCloud": "Storio LifetimeCloud drwy WebDAV (1 GB am ddim, dim cerdyn)",
             "discoverCoritan": "Coritan Object Storage: storfa sy'n gydnaws ag S3 mewn 6 rhanbarth (10 GB am ddim, dim angen cerdyn)"
         },
@@ -4229,7 +4236,8 @@
             "invalid2FACode": "Cod 2FA annilys. Rhowch gynnig arall arni.",
             "lockFailed": "Methodd y cloi. Efallai bod eich cyfrif neu’ch cromgell eisoes wedi’u cloi. Gwiriwch eu statws cyn rhoi cynnig arall arni.",
             "lockNotConfigured": "Nid oes cyfrif wedi’i ddatgloi na chromgell â phrif gyfrinair ar gael i’w chloi.",
-            "lockContextChanged": "Newidiodd y cyfrif neu’r gosodiadau cloi yn ystod y cais. Gwiriwch y cyflwr presennol cyn rhoi cynnig arall arni."
+            "lockContextChanged": "Newidiodd y cyfrif neu’r gosodiadau cloi yn ystod y cais. Gwiriwch y cyflwr presennol cyn rhoi cynnig arall arni.",
+            "throttled": "Gormod o gyfrineiriau anghywir. Rhowch gynnig arni eto ymhen {seconds} eiliad."
         },
         "folderOverwrite": {
             "title": "Mae'r Ffolder Eisoes yn Bodoli",

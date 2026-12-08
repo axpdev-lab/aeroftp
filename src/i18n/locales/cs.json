@@ -398,7 +398,14 @@
                 "refused": "Režim nebyl přepnut",
                 "copyKeptTitle": "Počáteční složka zachována",
                 "copyKept": "Počáteční složka {path} nemá v režimu {mode} žádný ekvivalent a zůstala beze změny."
-            }
+            },
+            "fieldPatternInvalid": "Tato hodnota nevypadá pro toto pole správně",
+            "puterUsernameIsEmail": "Toto je e-mailová adresa: Puter vyžaduje vaše uživatelské jméno Puter (Settings > Account > Username)",
+            "resetEndpointToDefault": "Obnovit výchozí hodnotu",
+            "fieldExpectsEmail": "Toto pole očekává e-mailovou adresu vašeho účtu",
+            "fieldNotEmail": "Sem zadejte uživatelské jméno, ne e-mail",
+            "fieldAwsAccessKeyId": "AWS access key ID začíná AKIA nebo ASIA a má 20 znaků",
+            "fieldR2AccountId": "ID účtu Cloudflare má 32 hexadecimálních znaků"
         },
         "connectUrl": {
             "title": "Připojit k URL",
@@ -2454,7 +2461,7 @@
             "trustPasvAddressHelp": "Vypnuto: datová spojení směřují na hostitele, ke kterému jste se připojili, stejně jako u curl. Zapněte jen pro server, který posílá data z jiné adresy.",
             "discoverFastly": "Fastly Object Storage: úložiště kompatibilní s S3 ve 12 regionech (5 GB zdarma, vyžaduje kartu)",
             "discoverNeon": "Neon Object Storage: úložiště kompatibilní se S3 pro každou větev projektu (5 GB zdarma pro projekt)",
-            "discoverPuter": "Cloudové úložiště Puter přes WebDAV (25 MB zdarma, bez karty)",
+            "discoverPuter": "Cloudové úložiště Puter přes WebDAV (200 MB zdarma, bez karty)",
             "discoverLifetimeCloud": "Úložiště LifetimeCloud přes WebDAV (1 GB zdarma, bez karty)",
             "discoverCoritan": "Coritan Object Storage: úložiště kompatibilní s S3 v 6 regionech (10 GB zdarma, bez karty)"
         },
@@ -4229,7 +4236,8 @@
             "invalid2FACode": "Neplatný kód 2FA. Zkuste to prosím znovu.",
             "lockFailed": "Zamčení se nezdařilo. Váš účet nebo trezor už mohou být zamčené. Před dalším pokusem zkontrolujte jejich stav.",
             "lockNotConfigured": "Není k dispozici žádný odemčený účet ani trezor s hlavním heslem, který by bylo možné zamknout.",
-            "lockContextChanged": "Během požadavku se změnil účet nebo nastavení zamykání. Před dalším pokusem zkontrolujte aktuální stav."
+            "lockContextChanged": "Během požadavku se změnil účet nebo nastavení zamykání. Před dalším pokusem zkontrolujte aktuální stav.",
+            "throttled": "Příliš mnoho nesprávných hesel. Zkuste to znovu za {seconds} s."
         },
         "folderOverwrite": {
             "title": "Složka již existuje",

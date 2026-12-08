@@ -128,7 +128,7 @@ export const PINNED_FALLBACK_ATTRIBUTIONS: Record<string, FallbackAttribution> =
   },
   'dispatch2@0.3.1': {
     author: 'Mads Marquart <mads@marquart.dk>, Mary <mary@mary.zone>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/crates/dispatch2/Cargo.toml (Cargo.toml authors; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/crates/dispatch2/Cargo.toml (Cargo.toml authors; no copyright notice in the published dispatch2 package)',
   },
   'whisper-rs-sys@0.15.0': {
     author: 'the whisper-rs project (codeberg.org/tazz4843/whisper-rs)',
@@ -136,91 +136,91 @@ export const PINNED_FALLBACK_ATTRIBUTIONS: Record<string, FallbackAttribution> =
   },
   'jni-macros@0.22.4': {
     author: 'jni team',
-    source: 'https://github.com/jni-rs/jni-rs/blob/master/Cargo.toml (Cargo.toml authors in parent jni crate; no copyright notice in repo)',
+    source: 'https://github.com/jni-rs/jni-rs/blob/master/Cargo.toml (Cargo.toml authors in parent jni crate; no copyright notice in the published jni-macros package)',
   },
   'libappindicator-sys@0.9.0': {
     author: 'Mikkel Hougesen',
-    source: 'https://github.com/Hougesen/libappindicator-rs (crate maintainer and repository owner; no copyright notice in repo)',
+    source: 'https://github.com/Hougesen/libappindicator-rs (crate maintainer and repository owner; no copyright notice in the published libappindicator-sys package)',
   },
   'objc2-app-kit@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-app-kit package)',
   },
   'objc2-cloud-kit@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-cloud-kit package)',
   },
   'objc2-core-data@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-core-data package)',
   },
   'objc2-core-foundation@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-core-foundation package)',
   },
   'objc2-core-graphics@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-core-graphics package)',
   },
   'objc2-core-image@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-core-image package)',
   },
   'objc2-core-location@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-core-location package)',
   },
   'objc2-core-services@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-core-services package)',
   },
   'objc2-core-text@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-core-text package)',
   },
   'objc2-core-wlan@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-core-wlan package)',
   },
   'objc2-encode@4.1.0': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-encode package)',
   },
   'objc2-exception-helper@0.1.1': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-exception-helper package)',
   },
   'objc2-foundation@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-foundation package)',
   },
   'objc2-quartz-core@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-quartz-core package)',
   },
   'objc2-security@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-security package)',
   },
   'objc2-security-foundation@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-security-foundation package)',
   },
   'objc2-system-configuration@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-system-configuration package)',
   },
   'objc2-ui-kit@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-ui-kit package)',
   },
   'objc2-user-notifications@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-user-notifications package)',
   },
   'objc2-web-kit@0.3.2': {
     author: 'Mads Marquart <mads@marquart.dk>',
-    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in repo)',
+    source: 'https://github.com/madsmtm/objc2/blob/master/Cargo.toml (workspace maintainer and author in parent objc2 Cargo.toml; no copyright notice in the published objc2-web-kit package)',
   },
   'r-efi@5.3.0': {
     author: 'David Rheinsberg, Red Hat, Inc., Microsoft Corporation',
@@ -235,24 +235,36 @@ export const PINNED_FALLBACK_ATTRIBUTIONS: Record<string, FallbackAttribution> =
     source: 'https://github.com/r-efi/r-efi/blob/master/AUTHORS (AUTHORS file COPYRIGHT section: Copyright (C) 2017-2023 Red Hat, Inc., 2019-2023 Microsoft Corporation, 2022-2023 David Rheinsberg)',
   },
   'russh-util@0.52.0': {
-    author: 'Pierre-Étienne Meunier <pe@pijul.org>, Eugeny Pankov <e@ajenti.org>',
-    source: 'https://github.com/warp-tech/russh/blob/main/Cargo.toml (Cargo.toml authors in parent russh crate; no copyright notice in repo)',
+    author: 'Pierre-Étienne Meunier <pe@pijul.org>',
+    source: 'https://github.com/warp-tech/russh/blob/v0.52.0/russh/Cargo.toml (russh-util 0.52.0 has no authors field; the russh manifest on tag v0.52.0 lists this one author; no copyright notice in the published russh-util package)',
+  },
+  'ml-dsa@0.1.2': {
+    author: 'RustCrypto Developers',
+    source: 'https://github.com/RustCrypto/signatures/tree/master/ml-dsa (README titles the crate RustCrypto ML-DSA; the published manifest has no authors field and no copyright notice)',
+  },
+  'russh-util@0.66.0': {
+    author: 'Pierre-Étienne Meunier <pe@pijul.org>',
+    source: 'https://github.com/warp-tech/russh/blob/v0.66.1/russh/Cargo.toml (russh-util 0.66.0 has no authors field; the russh manifest on tag v0.66.1 lists this one author; no copyright notice in the published russh-util package)',
   },
   'rustls-platform-verifier-android@0.1.1': {
     author: 'The Rustls Project Developers',
-    source: 'https://github.com/rustls/rustls-platform-verifier (parent repository README and rustls organization project contributors; no copyright notice in repo)',
+    source: 'https://github.com/rustls/rustls-platform-verifier (parent repository README and rustls organization project contributors; no copyright notice in the published rustls-platform-verifier-android package)',
+  },
+  'rustls-platform-verifier-android@0.2.0': {
+    author: 'The Rustls Project Developers',
+    source: 'https://github.com/rustls/rustls-platform-verifier (parent repository README and rustls organization project contributors; no copyright notice in the published rustls-platform-verifier-android package)',
   },
   'webview2-com@0.38.2': {
     author: 'Peter Atashian, wravery contributors',
-    source: 'https://github.com/wravery/webview2-rs (repository author Peter Atashian and project contributors; no copyright notice in repo)',
+    source: 'https://github.com/wravery/webview2-rs (repository author Peter Atashian and project contributors; no copyright notice in the published webview2-com package)',
   },
   'webview2-com-macros@0.8.1': {
     author: 'Peter Atashian, wravery contributors',
-    source: 'https://github.com/wravery/webview2-rs (repository author Peter Atashian and project contributors; no copyright notice in repo)',
+    source: 'https://github.com/wravery/webview2-rs (repository author Peter Atashian and project contributors; no copyright notice in the published webview2-com-macros package)',
   },
   'webview2-com-sys@0.38.2': {
     author: 'Peter Atashian, wravery contributors',
-    source: 'https://github.com/wravery/webview2-rs (repository author Peter Atashian and project contributors; no copyright notice in repo)',
+    source: 'https://github.com/wravery/webview2-rs (repository author Peter Atashian and project contributors; no copyright notice in the published webview2-com-sys package)',
   },
 };
 
@@ -3518,8 +3530,7 @@ export function renderNotices(
             attributionLines.push(`Notice file shipped: ${comp.noticeFiles.map((f) => f.filename).join(', ')} (${comp.name})`);
           } else {
             const srcStr = pinned?.source ? ` per ${pinned.source}` : '';
-            const noNotice = vendoredFolders(comp).length > 0 ? noOwnNoticeLine(comp) : 'No copyright notice is shipped upstream';
-            attributionLines.push(`${noNotice}; authors${srcStr}: ${author} (${comp.name})`);
+            attributionLines.push(`${noOwnNoticeLine(comp)}; authors${srcStr}: ${author} (${comp.name})`);
           }
         }
         // A callback, so a holder is inserted literally: a string replacement

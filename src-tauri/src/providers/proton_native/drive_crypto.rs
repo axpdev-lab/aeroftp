@@ -487,4 +487,84 @@ mod tests {
         assert_eq!(raw.len(), 32);
         assert_eq!(encoded, "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=");
     }
+
+    fn pgp() -> impl PGPProviderSync {
+        proton_crypto_account::proton_crypto::new_pgp_provider()
+    }
+
+    fn rsa_key<P: PGPProviderSync>(provider: &P) -> P::PrivateKey {
+        provider
+            .new_key_generator()
+            .with_user_id(NODE_KEY_USER_NAME, NODE_KEY_USER_EMAIL)
+            .with_algorithm(KeyGeneratorAlgorithm::RSA)
+            .generate()
+            .expect("RSA key")
+    }
+
+    /// Content key encrypted to an RSA node key, then read back. This is
+    /// `decrypt_content_key`: `decrypt_session_key` on the RSA private key.
+    #[test]
+    fn rsa_content_key_round_trips() {
+        let started = std::time::Instant::now();
+        let provider = pgp();
+        let node = rsa_key(&provider);
+        let public = provider
+            .private_key_to_public_key(&node)
+            .expect("public half");
+        let (session, packet, signature) =
+            generate_content_key(&provider, &public, &node).expect("content key");
+        let (back, verified) =
+            decrypt_content_key(&provider, &packet, Some(&signature), &node, &[&public])
+                .expect("decrypt content key");
+        assert_eq!(session.export().as_ref(), back.export().as_ref());
+        assert_eq!(verified, Some(Verified::Valid));
+        eprintln!(
+            "rsa_content_key_round_trips: {:.3}s",
+            started.elapsed().as_secs_f64()
+        );
+    }
+
+    /// Share or node passphrase encrypted to an RSA address key, then
+    /// `decrypt_key`, the call `open_with` makes. The node key itself stays
+    /// ECC, as `generate_node_key` builds it. The RSA operation is the
+    /// passphrase session key.
+    #[test]
+    fn rsa_address_key_unlocks_a_node_key() {
+        let started = std::time::Instant::now();
+        let provider = pgp();
+        let address = rsa_key(&provider);
+        let address_public = provider
+            .private_key_to_public_key(&address)
+            .expect("address public");
+        let node = generate_node_key(&provider, &address_public, &address).expect("node key");
+        let (unlocked, verified) = decrypt_key(
+            &provider,
+            &node.armored_key,
+            &node.armored_passphrase,
+            Some(&node.armored_passphrase_signature),
+            &[&address],
+            &[&address_public],
+        )
+        .expect("decrypt_key");
+        assert!(verified.is_valid());
+        let node_public = provider
+            .private_key_to_public_key(&node.key)
+            .expect("node public");
+        let message = provider
+            .new_encryptor()
+            .with_encryption_key(&node_public)
+            .with_signing_key(&node.key)
+            .encrypt(b"node-pass")
+            .expect("encrypt");
+        let armored_message = armored(&message).expect("armor");
+        let (plain, message_verified) =
+            decrypt_inline(&provider, &armored_message, &unlocked, &[&node_public])
+                .expect("decrypt with unlocked key");
+        assert_eq!(plain, b"node-pass");
+        assert!(message_verified.is_valid());
+        eprintln!(
+            "rsa_address_key_unlocks_a_node_key: {:.3}s",
+            started.elapsed().as_secs_f64()
+        );
+    }
 }

@@ -217,6 +217,7 @@ impl CloudService {
             crate::sync::ensure_remote_dir(provider, &parent).await;
         }
         // One bound for the group, as for the sends of one file.
+        let upload_root_before = super::LocalRootIdentity::read(&config.local_folder);
         let quiet_deadline = tokio::time::Instant::now() + self.send_quiet_bound;
         let mut uploads = Vec::with_capacity(members.len());
         for &(index, entry) in members {
@@ -333,6 +334,7 @@ impl CloudService {
                             remote_modified: None,
                             size: None,
                             modified: crate::sync::UNSETTLED_BASELINE,
+                            root_identity: None,
                         },
                     );
                     if let Ok(mut unsettled) = self.unsettled.lock() {
@@ -369,6 +371,8 @@ impl CloudService {
             self.settle_upload(
                 &comparison.relative_path,
                 &upload.local_path,
+                &config.local_folder,
+                upload_root_before,
                 sent,
                 if stat_receipt {
                     fresh.as_ref()
@@ -481,7 +485,11 @@ impl CloudService {
                     if let Some(mtime) = comparison.remote_info.as_ref().and_then(|r| r.modified) {
                         crate::preserve_remote_mtime_dt(Path::new(&entry.local_path), Some(mtime));
                     }
-                    self.note_landed(config, &comparison.relative_path);
+                    let local_rel = comparison
+                        .local_relative_path
+                        .as_deref()
+                        .unwrap_or(&comparison.relative_path);
+                    self.note_landed_at(config, &comparison.relative_path, local_rel);
                     Ok(SyncAction::Download)
                 }
                 Err(message) => Err(format!("Download failed: {message}")),
