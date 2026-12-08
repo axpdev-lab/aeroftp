@@ -5566,6 +5566,7 @@ pub(crate) mod tests {
     pub(crate) struct NextcloudStandIn {
         pub(crate) origin: String,
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        bodies: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -5595,6 +5596,7 @@ pub(crate) mod tests {
                 String,
                 Vec<u8>,
             >::new()));
+            let stored = bodies.clone();
             let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
             let log = seen.clone();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5668,8 +5670,14 @@ pub(crate) mod tests {
             Self {
                 origin,
                 seen,
+                bodies: stored,
                 server,
             }
+        }
+
+        /// The bytes the server holds at `path`, as the last `PUT` wrote them.
+        fn body(&self, path: &str) -> Option<Vec<u8>> {
+            self.bodies.lock().unwrap().get(path).cloned()
         }
 
         /// A connected WebDAV provider for a `nextcloud` profile on `url`.
@@ -5906,7 +5914,7 @@ pub(crate) mod tests {
         // A relative path is requested under the start folder: same spelling.
         assert_eq!(webdav.canonical_path("docs/x"), "/docs/x");
         assert_eq!(webdav.canonical_path("x"), "/docs/x");
-        let mut overlay = CryptOverlayProvider::new(Box::new(webdav), keys, "docs");
+        let mut overlay = CryptOverlayProvider::new(Box::new(webdav), keys.clone(), "docs");
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("report.txt");
         std::fs::write(&local, b"quarterly figures").unwrap();
@@ -5934,6 +5942,129 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(&back).unwrap(), b"quarterly figures");
+
+        // The file is now an encrypted file already on the server: a new
+        // connection of the same profile lists it by name and reads it back
+        // in every spelling, and nothing is requested under `/docs/docs`.
+        let config = crate::providers::WebDavConfig {
+            url: server.origin.clone(),
+            username: "user".to_string(),
+            password: secrecy::SecretString::from("pass".to_string()),
+            initial_path: Some("docs".to_string()),
+            provider_id: None,
+            verify_cert: true,
+            anonymous: false,
+        };
+        let mut webdav = crate::providers::webdav::WebDavProvider::new(config).unwrap();
+        webdav.connect().await.unwrap();
+        let mut overlay = CryptOverlayProvider::new(Box::new(webdav), keys, "docs");
+        server.seen.lock().unwrap().clear();
+        let names: Vec<String> = overlay
+            .list("docs")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, vec!["report.txt".to_string()]);
+        for path in ["docs/report.txt", "/docs/report.txt", "/report.txt"] {
+            let again = dir.path().join("again.txt");
+            overlay
+                .download(path, again.to_str().unwrap(), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read(&again).unwrap(),
+                b"quarterly figures",
+                "{path}"
+            );
+        }
+        assert!(
+            server
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|line| !line.contains("/docs/docs")),
+            "{:?}",
+            server.seen.lock().unwrap()
+        );
+    }
+
+    /// A Jianguoyun profile that opens `/dav/` with an rclone-crypt binding
+    /// keeps `/dav/` as the folder it writes to: the binding is anchored at
+    /// `/dav/`, an upload there is one `PUT` under `/dav/` with an encoded
+    /// name and an encrypted body, and it reads back. The same profile with
+    /// no binding writes the file as it is, under `/dav/` too.
+    #[tokio::test]
+    async fn a_jianguoyun_dav_profile_with_a_binding_writes_encrypted_under_dav() {
+        let keys = rclone_keys(FilenameEncryption::Standard, true, "");
+        let encoded = keys.encode_name("report.txt", false).unwrap();
+        let server = NextcloudStandIn::start_plain(&[("dav", true)]).await;
+        let profile = serde_json::json!({
+            "protocol": "webdav",
+            "providerId": "jianguoyun",
+            "username": "a@b.c",
+            "host": server.origin,
+            "initialPath": "/dav/",
+            "aeroCryptOverlay": { "enabled": true, "kind": "rclone-crypt" },
+        });
+        let scope = profile_overlay_scope(&profile);
+        assert_eq!(scope, "/dav/");
+        let connect = || async {
+            let config = crate::providers::WebDavConfig {
+                url: server.origin.clone(),
+                username: "a@b.c".to_string(),
+                password: secrecy::SecretString::from("pass".to_string()),
+                initial_path: Some("/dav/".to_string()),
+                provider_id: Some("jianguoyun".to_string()),
+                verify_cert: true,
+                anonymous: false,
+            };
+            let mut webdav = crate::providers::webdav::WebDavProvider::new(config).unwrap();
+            webdav.connect().await.unwrap();
+            webdav
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("report.txt");
+        std::fs::write(&local, b"quarterly figures").unwrap();
+
+        let mut overlay = CryptOverlayProvider::new(Box::new(connect().await), keys, &scope);
+        for target in ["/dav/report.txt", "report.txt"] {
+            server.seen.lock().unwrap().clear();
+            overlay
+                .upload(local.to_str().unwrap(), target, None)
+                .await
+                .unwrap();
+            assert_eq!(server.puts(), vec![format!("/dav/{encoded}")], "{target}");
+            let stored = server.body(&format!("/dav/{encoded}")).unwrap();
+            assert!(
+                stored.starts_with(b"RCLONE\x00\x00"),
+                "{target}: not encrypted"
+            );
+            assert!(
+                !stored
+                    .windows(b"quarterly figures".len())
+                    .any(|w| w == b"quarterly figures"),
+                "{target}: the content is readable on the server"
+            );
+        }
+        let back = dir.path().join("back.txt");
+        overlay
+            .download("/dav/report.txt", back.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&back).unwrap(), b"quarterly figures");
+
+        // No binding: the file goes to `/dav/` as it is.
+        let mut plain = connect().await;
+        server.seen.lock().unwrap().clear();
+        plain
+            .upload(local.to_str().unwrap(), "/dav/plain.txt", None)
+            .await
+            .unwrap();
+        assert_eq!(server.puts(), vec!["/dav/plain.txt".to_string()]);
+        assert_eq!(server.body("/dav/plain.txt").unwrap(), b"quarterly figures");
     }
 
     /// A full-root path written with a `.` step or a doubled slash names the

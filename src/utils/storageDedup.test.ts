@@ -505,6 +505,31 @@ describe('storageDedup', () => {
         expect(getStorageDedupKey(imported)).toBe(getStorageDedupKey(preset));
     });
 
+    it('case 4c10: an existing Nextcloud profile on murena.io and its Murena import count once', () => {
+        // The same account as rclone_import's
+        // an_existing_nextcloud_profile_and_its_murena_import_count_once: the
+        // import names it murena and stores the bare host.
+        for (const legacyHost of ['https://murena.io', 'https://murena.io/remote.php/dav/files/alice/', 'murena.io:443']) {
+            const profiles = [
+                make({
+                    id: 'existing', protocol: 'webdav', providerId: 'nextcloud',
+                    host: legacyHost, port: 443, username: 'alice',
+                    used: 3_000_000_000, total: 1_000_000_000_000,
+                }),
+                make({
+                    id: 'imported', protocol: 'webdav', providerId: 'murena',
+                    host: 'murena.io', port: 443, username: 'alice',
+                    used: 3_000_000_000, total: 1_000_000_000_000,
+                }),
+            ];
+            const summary = aggregateByDedupKey(profiles);
+            expect(summary.profiles, legacyHost).toBe(2);
+            expect(summary.uniqueCount, legacyHost).toBe(1);
+            expect(summary.totalUsed, legacyHost).toBe(3_000_000_000);
+            expect(summary.totalTotal, legacyHost).toBe(1_000_000_000_000);
+        }
+    });
+
     it('case 4d: IBM COS same access key in two regions counts one drive', () => {
         // The frontend S3 mirror missed 'ibm-cos', so same-key profiles in
         // different regions keyed by host (two drives) while Rust keyed by

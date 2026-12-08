@@ -12,6 +12,8 @@
     { "case": "a generic Nextcloud profile on Felicloud", "providerId": "nextcloud", "host": "https://cloud.felicloud.com", "port": 443, "username": "alice", "key": "webdav:felicloud:alice" },
     { "case": "the same Felicloud account with the default port written", "providerId": "nextcloud", "host": "https://cloud.felicloud.com:443", "port": 443, "username": "alice", "key": "webdav:felicloud:alice" },
     { "case": "the same Felicloud account with no port field", "providerId": "nextcloud", "host": "cloud.felicloud.com", "port": 0, "username": "alice", "key": "webdav:felicloud:alice" },
+    { "case": "the Felicloud preset on another port is the same account: a hosted preset is keyed by account, never by port", "providerId": "felicloud", "host": "https://cloud.felicloud.com:8443", "port": 8443, "username": "alice", "key": "webdav:felicloud:alice" },
+    { "case": "a generic Nextcloud profile on Felicloud on another port keys like the preset", "providerId": "nextcloud", "host": "https://cloud.felicloud.com:8443", "port": 8443, "username": "alice", "key": "webdav:felicloud:alice" },
     { "case": "the tab.digital preset", "providerId": "tabdigital", "host": "https://tab.digital", "port": 443, "username": "alice", "key": "webdav:tabdigital:alice" },
     { "case": "a generic Nextcloud profile on tab.digital", "providerId": "nextcloud", "host": "https://tab.digital:443/", "port": 443, "username": "alice", "key": "webdav:tabdigital:alice" },
     { "case": "an older tab.digital profile (tabdigital-webdav) is the same account", "providerId": "tabdigital-webdav", "host": "https://fie.nl.tab.digital/remote.php/dav/files/alice/", "port": 443, "username": "alice", "key": "webdav:tabdigital:alice" },

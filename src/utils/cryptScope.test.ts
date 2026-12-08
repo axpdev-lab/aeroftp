@@ -340,8 +340,14 @@ describe('one folder in two spellings (src/shared/placed-path-cases.json)', () =
     const root = placedPathCases.root.replace(/\/$/, '');
     const plainOnly: PlacePath = async (path) => (path === root || path.startsWith(`${root}/`) ? path : `${root}${path}`);
     const folder = `${root}/Vault`;
+    const normal = normCryptScope(await placeRemotePath(folder, plainOnly));
+    expect(normal).toBe(folder);
     for (const written of ['/remote.php//dav/files/alice/Vault', '/./remote.php/dav/files/alice/Vault', `${root}//Vault/`, '//Vault']) {
-      expect(normCryptScope(await placeRemotePath(written, plainOnly)), written).toBe(folder);
+      const placed = normCryptScope(await placeRemotePath(written, plainOnly));
+      // The imported spelling is the folder of the normal spelling, with the
+      // files root once.
+      expect(placed, written).toBe(normal);
+      expect(placed.split('/remote.php/').length - 1, written).toBe(1);
     }
     // The start folder in one spelling, the folder in the other: one folder.
     expect(connectLandsOutsideOverlay(await placeRemotePath(folder, plainOnly), await placeRemotePath('/remote.php//dav/files/alice/Vault', plainOnly))).toBe(false);

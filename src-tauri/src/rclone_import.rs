@@ -13823,6 +13823,65 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
         }
     }
 
+    /// A generic Nextcloud profile saved on murena.io before the Murena
+    /// preset existed and the same account imported from rclone now (which
+    /// names it `murena`) are one drive: the storage summary counts one
+    /// account and its quota once.
+    #[test]
+    fn an_existing_nextcloud_profile_and_its_murena_import_count_once() {
+        use crate::storage_dedup::{aggregate, ProfileView};
+        let imported = map_remote(
+            "murena",
+            &RcloneRemote::from([
+                ("type".to_string(), "webdav".to_string()),
+                (
+                    "url".to_string(),
+                    "https://murena.io/remote.php/dav/files/alice/".to_string(),
+                ),
+                ("vendor".to_string(), "nextcloud".to_string()),
+                ("user".to_string(), "alice".to_string()),
+            ]),
+            None,
+            ImportSourceKind::Template,
+        )
+        .unwrap();
+        assert_eq!(imported.provider_id.as_deref(), Some("murena"));
+        for legacy_host in [
+            "https://murena.io",
+            "https://murena.io/remote.php/dav/files/alice/",
+            "murena.io:443",
+        ] {
+            let profiles = [
+                ProfileView {
+                    id: "existing",
+                    protocol: "webdav",
+                    provider_id: Some("nextcloud"),
+                    host: legacy_host,
+                    port: 443,
+                    username: "alice",
+                    used: Some(3_000_000_000),
+                    total: Some(1_000_000_000_000),
+                },
+                ProfileView {
+                    id: "imported",
+                    protocol: "webdav",
+                    provider_id: imported.provider_id.as_deref(),
+                    host: &imported.host,
+                    port: imported.port as u64,
+                    username: &imported.username,
+                    used: Some(3_000_000_000),
+                    total: Some(1_000_000_000_000),
+                },
+            ];
+            let summary = aggregate(&profiles);
+            assert_eq!(summary.profiles, 2, "{legacy_host}");
+            assert_eq!(summary.unique_count, 1, "{legacy_host}: one drive");
+            assert_eq!(summary.total_used, 3_000_000_000, "{legacy_host}");
+            assert_eq!(summary.total_total, 1_000_000_000_000, "{legacy_host}");
+            assert_eq!(summary.deduped_quota_count, 1, "{legacy_host}");
+        }
+    }
+
     /// An rclone remote pointing below the account root of a hosted Nextcloud
     /// preset keeps its subcollection: the preset's server template fills only
     /// an empty host (`apply_webdav_profile_defaults`), and the imported path

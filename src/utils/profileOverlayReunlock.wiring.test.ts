@@ -111,8 +111,9 @@ it('publishes a re-armed overlay only once its folder is placed', async () => {
     });
     const published: string[] = [];
     const note = (name: string) => vi.fn(() => { published.push(name); });
+    const bind = note('bind');
     const deps = { invoke, savedId: 'S', placeRemotePath, cryptOverlaySentinel: (kind: string, owner: string) => `provider-overlay:${kind}:${owner}`,
-        setAeroCryptVaultId: note('aero'), setRcloneCryptVaultId: note('rclone'), setCryptOverlayOwner: note('owner'), bindSessionCryptOverlay: note('bind'),
+        setAeroCryptVaultId: note('aero'), setRcloneCryptVaultId: note('rclone'), setCryptOverlayOwner: note('owner'), bindSessionCryptOverlay: bind,
         humanLog: { logRaw: vi.fn() }, loadRemoteFiles: vi.fn(async () => undefined) };
     const running = new Function(...Object.keys(deps), `${placeRemoteCode}; return (async () => { ${rearmCode} })();`)(...Object.values(deps));
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -121,6 +122,9 @@ it('publishes a re-armed overlay only once its folder is placed', async () => {
     answer(`${nextcloudRoot}/Vault`);
     await running;
     expect(published).toEqual(['aero', 'rclone', 'owner', 'bind']);
+    // The binding gets the folder as the placement resolved it, not the
+    // short spelling the re-arm answered.
+    expect(bind).toHaveBeenCalledWith({ savedServerId: 'S' }, expect.any(String), 'rclone-crypt', `${nextcloudRoot}/Vault`);
 });
 
 // A lock from the badge menu (offered while the badge is still dark), a
