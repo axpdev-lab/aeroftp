@@ -6006,18 +6006,27 @@ pub(crate) mod tests {
             .await;
         let mut overlay =
             CryptOverlayProvider::new(Box::new(webdav), keys.clone(), &format!("{NC_ROOT}Docs"));
-        for target in [
-            format!("{NC_ROOT}Docs/Sub"),
-            "/Docs/Sub".to_string(),
-            format!("{NC_ROOT}Docs"),
-            "/Docs".to_string(),
+        let docs_sub = format!("/Docs/{sub}");
+        for (target, entered) in [
+            (format!("{NC_ROOT}Docs/Sub"), docs_sub.as_str()),
+            ("/Docs/Sub".to_string(), docs_sub.as_str()),
+            (format!("{NC_ROOT}Docs"), "/Docs"),
+            ("/Docs".to_string(), "/Docs"),
         ] {
             overlay
                 .cd(&target)
                 .await
                 .unwrap_or_else(|e| panic!("{target}: {e}"));
+            let wire = overlay.inner.pwd().await.unwrap();
+            assert_eq!(
+                overlay.inner.canonical_path(&wire).trim_end_matches('/'),
+                entered,
+                "{target}: {wire}"
+            );
         }
-        for above in [NC_ROOT, "/Other"] {
+        // Above the start folder, and a relative path under an absolute
+        // start folder, are refused as before.
+        for above in [NC_ROOT, "/Other", "Docs/Sub"] {
             assert!(overlay.inner.cd(above).await.is_err(), "{above}");
         }
 
@@ -6035,13 +6044,101 @@ pub(crate) mod tests {
         let mut webdav = crate::providers::webdav::WebDavProvider::new(config).unwrap();
         webdav.connect().await.unwrap();
         let mut overlay = CryptOverlayProvider::new(Box::new(webdav), keys, "docs");
-        for target in ["docs/Sub", "/docs/Sub", "/Sub", "docs", "/docs"] {
+        let docs_sub = format!("/docs/{sub}");
+        for (target, entered) in [
+            ("docs/Sub", docs_sub.as_str()),
+            ("/docs/Sub", docs_sub.as_str()),
+            ("/Sub", docs_sub.as_str()),
+            ("docs", "/docs"),
+            ("/docs", "/docs"),
+        ] {
             overlay
                 .cd(target)
                 .await
                 .unwrap_or_else(|e| panic!("{target}: {e}"));
+            let wire = overlay.inner.pwd().await.unwrap();
+            assert_eq!(
+                overlay.inner.canonical_path(&wire).trim_end_matches('/'),
+                entered,
+                "{target}: {wire}"
+            );
         }
         assert!(overlay.inner.cd("/other").await.is_err());
+    }
+
+    /// Up from a folder below the start folder goes one level up in the
+    /// spelling the folder was entered in, and stops at the start folder:
+    /// under a URL that carries the files root with the start folder saved
+    /// in the full form, and under a start folder written relative.
+    #[tokio::test]
+    async fn up_from_below_the_start_folder_goes_one_level_in_every_spelling() {
+        let server =
+            NextcloudStandIn::start(&[("Docs", true), ("Docs/a", true), ("Docs/a/b", true)]).await;
+        let mut webdav = server
+            .provider_at(
+                &format!("{}{NC_ROOT}", server.origin),
+                Some(&format!("{NC_ROOT}Docs")),
+            )
+            .await;
+        for (below, steps) in [
+            (
+                "/Docs/a/b".to_string(),
+                ["/Docs/a".to_string(), "/Docs".to_string()],
+            ),
+            (
+                format!("{NC_ROOT}Docs/a/b"),
+                [format!("{NC_ROOT}Docs/a"), format!("{NC_ROOT}Docs")],
+            ),
+        ] {
+            webdav
+                .cd(&below)
+                .await
+                .unwrap_or_else(|e| panic!("{below}: {e}"));
+            for step in &steps {
+                webdav.cd_up().await.unwrap();
+                assert_eq!(webdav.pwd().await.unwrap(), *step, "{below}");
+            }
+            webdav.cd_up().await.unwrap();
+            assert_eq!(
+                webdav.pwd().await.unwrap(),
+                steps[1],
+                "{below}: at the start folder"
+            );
+        }
+
+        let server =
+            NextcloudStandIn::start_plain(&[("docs", true), ("docs/a", true), ("docs/a/b", true)])
+                .await;
+        let config = crate::providers::WebDavConfig {
+            url: server.origin.clone(),
+            username: "user".to_string(),
+            password: secrecy::SecretString::from("pass".to_string()),
+            initial_path: Some("docs".to_string()),
+            provider_id: None,
+            verify_cert: true,
+            anonymous: false,
+        };
+        let mut webdav = crate::providers::webdav::WebDavProvider::new(config).unwrap();
+        webdav.connect().await.unwrap();
+        for (below, steps) in [
+            ("/docs/a/b", ["/docs/a", "/docs"]),
+            ("docs/a/b", ["docs/a", "docs"]),
+        ] {
+            webdav
+                .cd(below)
+                .await
+                .unwrap_or_else(|e| panic!("{below}: {e}"));
+            for step in steps {
+                webdav.cd_up().await.unwrap();
+                assert_eq!(webdav.pwd().await.unwrap(), step, "{below}");
+            }
+            webdav.cd_up().await.unwrap();
+            assert_eq!(
+                webdav.pwd().await.unwrap(),
+                steps[1],
+                "{below}: at the start folder"
+            );
+        }
     }
 
     /// A whole-account overlay on a root found at connect anchors at that

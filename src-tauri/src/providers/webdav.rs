@@ -2003,11 +2003,13 @@ impl WebDavProvider {
     }
 
     /// `path` in the spelling the `cd` boundary compares: a files root the URL
-    /// carries is read from the URL, and a relative folder (`docs`) is the
-    /// absolute folder (`/docs`) a request names.
-    fn boundary_form(&self, path: &str) -> String {
+    /// carries is read from the URL and, under a start folder written
+    /// relative (`relative_root`), a relative folder (`docs`) is the absolute
+    /// folder (`/docs`) a request names. Under an absolute start folder a
+    /// relative path stays relative, so the boundary refuses it as before.
+    fn boundary_form(&self, path: &str, relative_root: bool) -> String {
         let path = self.without_url_files_root(path);
-        if path.is_empty() || path.starts_with('/') {
+        if !relative_root || path.is_empty() || path.starts_with('/') {
             path
         } else {
             format!("/{path}")
@@ -6121,8 +6123,9 @@ impl StorageProvider for WebDavProvider {
         // that carries the files root, and `/docs` for a start folder written
         // `docs`), so a folder inside the start folder is inside it however
         // either is written.
-        let bounded = boundary.map(|b| self.boundary_form(b));
-        if path_violates_root(&self.boundary_form(path), bounded.as_deref()) {
+        let relative_root = boundary.is_some_and(|b| !b.is_empty() && !b.starts_with('/'));
+        let bounded = boundary.map(|b| self.boundary_form(b, relative_root));
+        if path_violates_root(&self.boundary_form(path, relative_root), bounded.as_deref()) {
             return Err(ProviderError::InvalidPath(format!(
                 "Cannot navigate above WebDAV root: {}",
                 boundary.unwrap_or("/")
@@ -6239,11 +6242,18 @@ impl StorageProvider for WebDavProvider {
             .or(self.config.initial_path.as_deref())
             .filter(|p| !p.is_empty())
             .unwrap_or("/");
+        // The folder, its parent and the root are compared in the spelling
+        // `cd` compares them: under a URL that carries the files root the
+        // short form `/Docs/a` lies inside a start folder saved in the full
+        // form, and under a start folder written `docs` the folder `/docs/a`
+        // lies inside it, so either goes up one level, not to the root.
+        let relative_root = !root.starts_with('/') && !root.trim_matches('/').is_empty();
+        let bounded = self.boundary_form(root, relative_root);
 
         // Already at root: cannot go higher
-        let current_trimmed = self.current_path.trim_end_matches('/');
-        let root_trimmed = root.trim_end_matches('/');
-        if current_trimmed == root_trimmed || current_trimmed.is_empty() {
+        let current = self.boundary_form(&self.current_path, relative_root);
+        let current_trimmed = current.trim_end_matches('/');
+        if current_trimmed == bounded.trim_end_matches('/') || current_trimmed.is_empty() {
             return Ok(());
         }
 
@@ -6258,8 +6268,10 @@ impl StorageProvider for WebDavProvider {
         };
 
         // Clamp: if parent would go above root, stay at root
-        let parent_trimmed = parent.trim_end_matches('/');
-        if !parent_trimmed.starts_with(root_trimmed) {
+        if path_violates_root(
+            &self.boundary_form(&parent, relative_root),
+            Some(bounded.as_str()),
+        ) {
             self.current_path = root.to_string();
         } else {
             self.current_path = parent;
