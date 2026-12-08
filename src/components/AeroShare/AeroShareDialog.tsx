@@ -10,7 +10,7 @@
  * the ConnectionScreen peer-ADD path so there is ONE form body, no duplication.
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { X, Share2, Inbox } from 'lucide-react';
 import { useTranslation } from '../../i18n';
 import { useDraggableModal } from '../../hooks/useDraggableModal';
@@ -67,13 +67,10 @@ export function AeroShareDialog({
     guard: bodyGuard.guard,
     onClose,
     backdrop: bodyGuard.keepResult ? 'never' : 'idle',
+    // ESC through the shared stack, so a modal opened over this one (the
+    // Inbox) takes the key first and closes alone.
+    escape: true,
   });
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') guarded.requestClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [guarded.requestClose]);
 
   return (
     <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50" onClick={guarded.onBackdropClick}>

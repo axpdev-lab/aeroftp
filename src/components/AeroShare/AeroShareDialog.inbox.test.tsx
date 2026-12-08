@@ -16,6 +16,7 @@ vi.mock('../../hooks/useAeroShareEnabled', () => ({ useAeroShareEnabled: () => m
 vi.mock('./AeroShareHandshakeBody', () => ({ AeroShareHandshakeBody: () => null }));
 
 import { AeroShareDialog } from './AeroShareDialog';
+import { useGuardedClose } from '../../hooks/useGuardedClose';
 import { AERO_SHARE_INBOX_EVENT } from '../../utils/aeroShare';
 
 let host: HTMLDivElement;
@@ -53,4 +54,23 @@ it('hides the Inbox button while AeroShare is off, when no hub listens', async (
     mocks.enabled = false;
     await act(async () => root.render(<AeroShareDialog onClose={vi.fn()} />));
     expect(inboxButton()).toBeNull();
+});
+
+// Stands in for the Inbox modal: it registers on the shared ESC stack the same way.
+function TopModal({ onClose }: { onClose: () => void }) {
+    useGuardedClose({ guard: null, onClose, escape: true });
+    return <div role="dialog" />;
+}
+
+it('Escape over the dialog closes only the modal on top', async () => {
+    const onDialogClose = vi.fn();
+    const onTopClose = vi.fn();
+    await act(async () => root.render(<AeroShareDialog onClose={onDialogClose} />));
+    await act(async () => root.render(<><AeroShareDialog onClose={onDialogClose} /><TopModal onClose={onTopClose} /></>));
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    expect(onTopClose).toHaveBeenCalledTimes(1);
+    expect(onDialogClose).not.toHaveBeenCalled();
+    await act(async () => root.render(<AeroShareDialog onClose={onDialogClose} />));
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    expect(onDialogClose).toHaveBeenCalledTimes(1);
 });

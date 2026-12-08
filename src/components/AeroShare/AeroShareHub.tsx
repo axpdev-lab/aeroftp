@@ -23,6 +23,7 @@ import { useTranslation } from '../../i18n';
 import { ToastContainer, useToast } from '../Toast';
 import { useActivityLog } from '../../hooks/useActivityLog';
 import { useNotificationCenter } from '../../hooks/useNotificationCenter';
+import { useGuardedClose } from '../../hooks/useGuardedClose';
 import { loadSavedServerProfiles } from '../../utils/serverProfileStore';
 import { useAeroShareReceiveSettings } from '../../hooks/useAeroShareReceiveSettings';
 import {
@@ -841,14 +842,9 @@ function InboxModal({
   onClose: () => void;
 }) {
   const t = useTranslation();
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  // ESC through the shared stack: opened over the AeroShare dialog, the Inbox
+  // takes the key and closes alone.
+  useGuardedClose({ guard: null, onClose, escape: true });
 
   // Open the on-disk inbox root (~/AeroShare Inbox) in the OS file manager.
   const openInboxFolder = useCallback(() => {
