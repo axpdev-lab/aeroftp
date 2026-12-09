@@ -50,6 +50,8 @@ mod tests {
             names,
             [
                 "mlkem768x25519-sha256",
+                "sntrup761x25519-sha512",
+                "sntrup761x25519-sha512@openssh.com",
                 "curve25519-sha256",
                 "curve25519-sha256@libssh.org",
                 "ecdh-sha2-nistp256",
@@ -71,7 +73,8 @@ mod tests {
 
     /// russh 0.66 makes 3DES, DSA and sntrup opt-in. The shared client must
     /// keep advertising the same cipher list as 0.65, and must not grow a
-    /// legacy algorithm just because the crate bumped.
+    /// legacy algorithm just because the crate bumped. sntrup is enabled on
+    /// purpose (post-quantum hybrid, see `russh_offers_every_post_quantum_hybrid_before_classical_kex`).
     #[test]
     fn shared_policy_keeps_legacy_algorithms_opt_in() {
         let configured = preferred();
@@ -86,8 +89,6 @@ mod tests {
                 "aes128-ctr",
             ]
         );
-        let kex: Vec<&str> = configured.kex.iter().map(|name| name.as_ref()).collect();
-        assert!(kex.iter().all(|name| !name.contains("sntrup")));
         let keys: Vec<&str> = configured.key.iter().map(|algo| algo.as_str()).collect();
         assert!(keys.iter().all(|name| *name != "ssh-dss"));
         assert!(keys.starts_with(&[
@@ -99,6 +100,44 @@ mod tests {
             "rsa-sha2-256",
             "ssh-rsa",
         ]));
+    }
+
+    /// Post-quantum hybrids come first, so a server that supports one never
+    /// settles for a classical exchange: ML-KEM for OpenSSH 9.9 and later,
+    /// sntrup761 for OpenSSH 9.0 to 9.8. The hybrid host and user keys of
+    /// russh 0.66 stay advertised, after every classical key type, so a
+    /// server keeps presenting the host key it presented before.
+    #[test]
+    fn russh_offers_every_post_quantum_hybrid_before_classical_kex() {
+        let configured = preferred();
+        let kex: Vec<&str> = configured.kex.iter().map(|name| name.as_ref()).collect();
+        let first_classical = kex
+            .iter()
+            .position(|name| name.starts_with("curve25519"))
+            .expect("curve25519 stays as fallback");
+        for pq in [
+            "mlkem768x25519-sha256",
+            "sntrup761x25519-sha512",
+            "sntrup761x25519-sha512@openssh.com",
+        ] {
+            let at = kex.iter().position(|name| *name == pq);
+            assert!(
+                matches!(at, Some(i) if i < first_classical),
+                "{pq} missing or after classical kex: {kex:?}"
+            );
+        }
+        let keys: Vec<&str> = configured.key.iter().map(|algo| algo.as_str()).collect();
+        let last_classical = keys
+            .iter()
+            .rposition(|name| !name.contains("mldsa"))
+            .expect("classical host keys");
+        for hybrid in ["ssh-mldsa44-ed25519", "ssh-mldsa87-p384"] {
+            let at = keys.iter().position(|name| *name == hybrid);
+            assert!(
+                matches!(at, Some(i) if i > last_classical),
+                "{hybrid} missing or ahead of a classical key: {keys:?}"
+            );
+        }
     }
 
     #[test]
