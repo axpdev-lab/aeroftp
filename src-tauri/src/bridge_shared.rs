@@ -652,7 +652,11 @@ fn rename_staged_by_handle(
     // for the full name (the struct's own FileName: [u16; 1] is the first
     // element).
     let size = std::mem::size_of::<FILE_RENAME_INFO>() + (wide.len() - 1) * 2;
-    let mut buf = vec![0u8; size];
+    // u64-backed so the FILE_RENAME_INFO cast below is 8-byte aligned (a u8
+    // buffer is only 1-aligned, and the field writes would be unaligned).
+    let mut buf = vec![0u64; size.div_ceil(8)];
+    // SAFETY: buf is 8-aligned and holds at least size bytes, the struct plus its trailing FileName array;
+    // wide is NUL-terminated and copied in full; file is the caller's open staged File, borrowed only for the call.
     unsafe {
         let info = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
         (*info).Anonymous.ReplaceIfExists = BOOLEAN(if replace { 1 } else { 0 });

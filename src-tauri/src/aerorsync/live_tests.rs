@@ -25,6 +25,13 @@ use crate::aerorsync::remote_command::RemoteCommandSpec;
 use crate::aerorsync::ssh_transport::{SshHostKeyPolicy, SshTransportConfig};
 use crate::aerorsync::transport::RemoteExecRequest;
 
+/// `AEROFTP_RSYNC_CSUM_ALGOS` is process-wide: the checksum twins below set it
+/// to different values, and `PreambleProfile::for_host` reads it on every
+/// transfer. Every transfer test in this module takes this lock first, so no
+/// two of them override or read it at the same time, whatever `--test-threads`
+/// says.
+static CSUM_ALGOS_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn env_path(name: &str) -> PathBuf {
     PathBuf::from(env::var(name).unwrap_or_else(|_| panic!("missing env var {name}")))
 }
@@ -316,6 +323,7 @@ async fn live_real_rsync_native_delta_download_verifies_whole_file() {
     if !real_lane_active() {
         return;
     }
+    let _csum_env = CSUM_ALGOS_ENV.lock().await;
 
     let (transport, remote, local, expected) =
         real_rsync_delta_download_inputs("RSNP_TEST_REAL_LOCAL_DOWNLOAD_FILE");
@@ -365,11 +373,11 @@ async fn live_real_rsync_native_delta_download_md5_peer() {
     if !real_lane_active() {
         return;
     }
+    let _csum_env = CSUM_ALGOS_ENV.lock().await;
 
     // Force md5 as the only advertised client algo so negotiation cannot
     // prefer xxh128. PreambleProfile::for_host reads this via with_env_overrides.
-    // SAFETY: live test process; no other concurrent reader of this var in
-    // the md5 peer path. Cleared before return.
+    // SAFETY: this test holds CSUM_ALGOS_ENV, which every transfer test in this module takes first, and the live lane runs only this module, so nothing else sets or reads the variable meanwhile.
     unsafe {
         env::set_var("AEROFTP_RSYNC_CSUM_ALGOS", "md5");
     }
@@ -378,6 +386,7 @@ async fn live_real_rsync_native_delta_download_md5_peer() {
         real_rsync_delta_download_inputs("RSNP_TEST_REAL_LOCAL_DOWNLOAD_FILE_MD5");
 
     let result = transport.download_inner(&remote, &local, None).await;
+    // SAFETY: still under CSUM_ALGOS_ENV, as for the set_var above.
     unsafe {
         env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
     }
@@ -417,9 +426,9 @@ async fn live_real_rsync_native_delta_download_md4_peer() {
     if !real_lane_active() {
         return;
     }
+    let _csum_env = CSUM_ALGOS_ENV.lock().await;
 
-    // SAFETY: live test process; no other concurrent reader of this var
-    // in the md4 peer path. Cleared before return.
+    // SAFETY: this test holds CSUM_ALGOS_ENV, which every transfer test in this module takes first, and the live lane runs only this module, so nothing else sets or reads the variable meanwhile.
     unsafe {
         env::set_var("AEROFTP_RSYNC_CSUM_ALGOS", "md4");
     }
@@ -428,6 +437,7 @@ async fn live_real_rsync_native_delta_download_md4_peer() {
         real_rsync_delta_download_inputs("RSNP_TEST_REAL_LOCAL_DOWNLOAD_FILE_MD4");
 
     let result = transport.download_inner(&remote, &local, None).await;
+    // SAFETY: still under CSUM_ALGOS_ENV, as for the set_var above.
     unsafe {
         env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
     }
@@ -461,9 +471,9 @@ async fn live_real_rsync_native_delta_download_sha1_peer() {
     if !real_lane_active() {
         return;
     }
+    let _csum_env = CSUM_ALGOS_ENV.lock().await;
 
-    // SAFETY: live test process; no other concurrent reader of this var
-    // in the sha1 peer path. Cleared before return.
+    // SAFETY: this test holds CSUM_ALGOS_ENV, which every transfer test in this module takes first, and the live lane runs only this module, so nothing else sets or reads the variable meanwhile.
     unsafe {
         env::set_var("AEROFTP_RSYNC_CSUM_ALGOS", "sha1");
     }
@@ -472,6 +482,7 @@ async fn live_real_rsync_native_delta_download_sha1_peer() {
         real_rsync_delta_download_inputs("RSNP_TEST_REAL_LOCAL_DOWNLOAD_FILE_SHA1");
 
     let result = transport.download_inner(&remote, &local, None).await;
+    // SAFETY: still under CSUM_ALGOS_ENV, as for the set_var above.
     unsafe {
         env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
     }
@@ -506,6 +517,7 @@ async fn live_real_rsync_native_download_completes_for_xxh64_and_xxh3_peers() {
     if !real_lane_active() {
         return;
     }
+    let _csum_env = CSUM_ALGOS_ENV.lock().await;
 
     let workspace = real_workspace();
     let remote_bind = workspace.join("download/target.bin");
@@ -531,12 +543,12 @@ async fn live_real_rsync_native_download_completes_for_xxh64_and_xxh3_peers() {
         // so both algorithms exercise the transfer path independently.
         fs::write(&local, &baseline).expect("reseed local baseline");
 
-        // SAFETY: ignored live test, documented and invoked with one test
-        // thread. Clear the override before asserting on the result.
+        // SAFETY: this test holds CSUM_ALGOS_ENV, which every transfer test in this module takes first, and the live lane runs only this module, so nothing else sets or reads the variable meanwhile.
         unsafe {
             env::set_var("AEROFTP_RSYNC_CSUM_ALGOS", algorithm);
         }
         let result = transport.download_inner(&remote, &local, None).await;
+        // SAFETY: still under CSUM_ALGOS_ENV, as for the set_var above.
         unsafe {
             env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
         }
@@ -576,6 +588,7 @@ async fn live_real_rsync_native_upload_completes_for_xxh64_and_xxh3_peers() {
     if !real_lane_active() {
         return;
     }
+    let _csum_env = CSUM_ALGOS_ENV.lock().await;
 
     let algorithms = env::var("RSNP_TEST_ONLY_CSUM_ALGO")
         .map(|value| vec![value])
@@ -590,12 +603,12 @@ async fn live_real_rsync_native_upload_completes_for_xxh64_and_xxh3_peers() {
         write_bytes(&remote_bind, &baseline);
         write_bytes(&local, &expected);
 
-        // SAFETY: ignored live test, documented and invoked with one test
-        // thread. Clear the override before asserting on the result.
+        // SAFETY: this test holds CSUM_ALGOS_ENV, which every transfer test in this module takes first, and the live lane runs only this module, so nothing else sets or reads the variable meanwhile.
         unsafe {
             env::set_var("AEROFTP_RSYNC_CSUM_ALGOS", &algorithm);
         }
         let result = transport.upload_inner(&local, &remote, None).await;
+        // SAFETY: still under CSUM_ALGOS_ENV, as for the set_var above.
         unsafe {
             env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
         }
@@ -637,6 +650,7 @@ async fn live_real_rsync_native_upload_verifies_whole_file() {
     if !real_lane_active() {
         return;
     }
+    let _csum_env = CSUM_ALGOS_ENV.lock().await;
     let (transport, remote, local, remote_bind) = real_rsync_delta_upload_inputs();
     let baseline = make_incompressible_payload(1024 * 1024, 0xC0FF_EE11_2233_4455);
     let mut expected = baseline.clone();
@@ -686,6 +700,7 @@ async fn live_real_rsync_native_upload_completes_for_md4_and_sha1_peers() {
     if !real_lane_active() {
         return;
     }
+    let _csum_env = CSUM_ALGOS_ENV.lock().await;
 
     let algorithms = env::var("RSNP_TEST_ONLY_CSUM_ALGO")
         .map(|value| vec![value])
@@ -700,12 +715,12 @@ async fn live_real_rsync_native_upload_completes_for_md4_and_sha1_peers() {
         write_bytes(&remote_bind, &baseline);
         write_bytes(&local, &expected);
 
-        // SAFETY: ignored live test, documented and invoked with one test
-        // thread. Clear the override before asserting on the result.
+        // SAFETY: this test holds CSUM_ALGOS_ENV, which every transfer test in this module takes first, and the live lane runs only this module, so nothing else sets or reads the variable meanwhile.
         unsafe {
             env::set_var("AEROFTP_RSYNC_CSUM_ALGOS", &algorithm);
         }
         let result = transport.upload_inner(&local, &remote, None).await;
+        // SAFETY: still under CSUM_ALGOS_ENV, as for the set_var above.
         unsafe {
             env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
         }

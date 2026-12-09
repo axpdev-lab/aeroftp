@@ -38,9 +38,10 @@ impl ScopedEnv {
 
 impl Drop for ScopedEnv {
     fn drop(&mut self) {
-        // Safety: as in `set`.
         match self.previous.take() {
+            // SAFETY: as in `set`: test process only; tests sharing a binary that change `name` hold one lock while a guard lives.
             Some(value) => unsafe { std::env::set_var(self.name, value) },
+            // SAFETY: as in `set`: test process only; tests sharing a binary that change `name` hold one lock while a guard lives.
             None => unsafe { std::env::remove_var(self.name) },
         }
     }

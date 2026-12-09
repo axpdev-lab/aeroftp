@@ -1086,13 +1086,19 @@ impl PreambleProfile {
     /// wrapper accepts can be found against a live endpoint without a
     /// rebuild per attempt. No-op when unset (the common path), so
     /// production behaviour and the byte-pinned default are unchanged.
-    pub fn with_env_overrides(mut self) -> Self {
-        if let Ok(v) = std::env::var("AEROFTP_RSYNC_CSUM_ALGOS") {
+    pub fn with_env_overrides(self) -> Self {
+        self.with_overrides_from(|name| std::env::var(name).ok())
+    }
+
+    /// [`Self::with_env_overrides`] reading the two knobs through `lookup`,
+    /// so tests can drive it without touching the process environment.
+    fn with_overrides_from(mut self, lookup: impl Fn(&str) -> Option<String>) -> Self {
+        if let Some(v) = lookup("AEROFTP_RSYNC_CSUM_ALGOS") {
             if !v.trim().is_empty() {
                 self.checksum_algos = v.trim().to_string();
             }
         }
-        if let Ok(v) = std::env::var("AEROFTP_RSYNC_COMPRESS_ALGOS") {
+        if let Some(v) = lookup("AEROFTP_RSYNC_COMPRESS_ALGOS") {
             if !v.trim().is_empty() {
                 self.compression_algos = v.trim().to_string();
             }
@@ -6199,15 +6205,29 @@ mod tests {
     #[test]
     fn preamble_profile_env_overrides_are_noop_when_unset() {
         // The common path (no env knobs) must leave the resolved profile
-        // exactly equal to the byte-pinned default. The override branch
-        // itself is exercised live, not in a parallel unit test (process
-        // env is global and would race other tests).
-        std::env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
-        std::env::remove_var("AEROFTP_RSYNC_COMPRESS_ALGOS");
+        // exactly equal to the byte-pinned default. The knobs are read
+        // through a lookup, so this never edits the process environment,
+        // which other tests in the same parallel run read.
         assert_eq!(
-            PreambleProfile::default().with_env_overrides(),
+            PreambleProfile::default().with_overrides_from(|_| None),
             PreambleProfile::default()
         );
+        assert_eq!(
+            PreambleProfile::default().with_overrides_from(|_| Some("  ".into())),
+            PreambleProfile::default(),
+            "a blank knob is ignored"
+        );
+    }
+
+    #[test]
+    fn preamble_profile_env_overrides_replace_the_advertised_algorithms() {
+        let profile = PreambleProfile::default().with_overrides_from(|name| match name {
+            "AEROFTP_RSYNC_CSUM_ALGOS" => Some(" md5 ".into()),
+            "AEROFTP_RSYNC_COMPRESS_ALGOS" => Some("zstd".into()),
+            _ => None,
+        });
+        assert_eq!(profile.checksum_algos, "md5");
+        assert_eq!(profile.compression_algos, "zstd");
     }
 
     #[tokio::test]

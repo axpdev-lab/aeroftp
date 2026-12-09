@@ -1269,6 +1269,7 @@ mod tests {
             .iter()
             .map(|name| (*name, std::env::var_os(name)))
             .collect();
+        // SAFETY: callers hold test_env::lock() per this helper's contract, serializing environment changes across the parallel test threads onto this one.
         unsafe {
             for name in names {
                 std::env::remove_var(name);
@@ -1278,6 +1279,7 @@ mod tests {
             }
         }
         let result = run();
+        // SAFETY: the same held test_env::lock() covers this restore; inherited is the snapshot taken before the run and is put back on this thread.
         unsafe {
             for (name, value) in inherited {
                 match value {
@@ -1627,6 +1629,7 @@ mod tests {
             .iter()
             .map(|name| (*name, std::env::var_os(name)))
             .collect();
+        // SAFETY: the _guard taken at the top of this test holds test_env::lock(), so these literal AWS values cannot race another test's environment change.
         unsafe {
             std::env::set_var("AWS_ACCESS_KEY_ID", "SHELLKEY");
             std::env::set_var("AWS_SECRET_ACCESS_KEY", "shellsecret");
@@ -1645,6 +1648,7 @@ mod tests {
             std::env::var("AWS_ACCESS_KEY_ID").as_deref(),
             Ok("SHELLKEY")
         );
+        // SAFETY: _guard still holds test_env::lock(); inherited is the snapshot taken at the top of this test and is restored here on the same thread.
         unsafe {
             for (name, value) in inherited {
                 match value {
