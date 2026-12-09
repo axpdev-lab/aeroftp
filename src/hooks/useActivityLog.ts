@@ -231,20 +231,6 @@ export function getOperationIcon(operation: OperationType): string {
 }
 
 /**
- * Get the CSS color class for an operation status
- */
-export function getStatusColorClass(status: OperationStatus): string {
-    const colors: Record<OperationStatus, string> = {
-        pending: 'text-gray-400',
-        cancelled: 'text-gray-400',
-        running: 'text-blue-400',
-        success: 'text-green-400',
-        error: 'text-red-400',
-    };
-    return colors[status];
-}
-
-/**
  * Format timestamp for display
  */
 export function formatTimestamp(date: Date): string {

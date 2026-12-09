@@ -27,7 +27,6 @@
 
 import * as React from 'react';
 import { useState, useEffect, useCallback } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { pickFile } from '../../utils/pickPath';
 import { safePickerStartDir } from '../../utils/safePickerDir';

@@ -6,7 +6,7 @@ import { pickSave } from '../../utils/pickPath';
 import { writeTextFile } from '@tauri-apps/plugin-fs';
 import { AIProviderType } from '../../types/ai';
 import {
-    Conversation, ConversationMessage, ConversationBranch,
+    Conversation, ConversationMessage,
     loadHistory, loadSession, createSession, saveMessage,
     updateSessionTitle, deleteSession as deleteSessionApi,
     createBranch as createBranchApi, switchBranch as switchBranchApi,

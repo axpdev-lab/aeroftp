@@ -34673,7 +34673,6 @@ pub fn run() {
             user_partitions::user_partitions_storage_stats,
             user_partitions::user_partitions_get_active_setting,
             user_partitions::user_partitions_set_active_setting,
-            user_partitions::user_partitions_delete_active_setting,
             mcp_client_commands::mcp_client_list_servers,
             mcp_client_commands::mcp_client_upsert_server,
             mcp_client_commands::mcp_client_remove_server,

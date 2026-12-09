@@ -2,8 +2,6 @@ import { ServerProfile } from '../types';
 
 export const SPEEDTEST_SUPPORTED_PROTOCOLS = ['ftp', 'ftps', 'sftp', 'scp', 's3', 'webdav'] as const;
 
-export type SpeedTestSupportedProtocol = typeof SPEEDTEST_SUPPORTED_PROTOCOLS[number];
-
 export type SpeedTestPhase =
     | 'idle'
     | 'connecting'
@@ -90,31 +88,11 @@ export interface SpeedTestRunOutcome {
     error: string | null;
 }
 
-export interface SpeedTestCompareRequest {
-    tests: SpeedTestRunRequest[];
-    max_parallel?: number;
-}
-
 export interface SpeedTestCompareResult {
     size_bytes: number;
     started_at_ms: number;
     finished_at_ms: number;
     results: SpeedTestRunOutcome[];
-}
-
-// History persistence
-export interface SpeedTestHistoryRecordRequest {
-    server_id: string | null;
-    server_name: string | null;
-    host_hash: string | null;
-    protocol: string;
-    size_bytes: number;
-    upload_bytes_per_sec: number;
-    download_bytes_per_sec: number;
-    upload_duration_ms: number;
-    download_duration_ms: number;
-    integrity_verified: boolean;
-    cleanup_ok: boolean;
 }
 
 export interface SpeedTestHistoryEntry {

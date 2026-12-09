@@ -166,14 +166,6 @@ impl MemoryPool {
         }
     }
 
-    pub fn budget_bytes(&self) -> u64 {
-        self.budget_bytes
-    }
-
-    pub fn capacity_quanta(&self) -> u32 {
-        self.capacity_quanta
-    }
-
     /// Buffer quanta available process-wide right now (test / diagnostics).
     pub fn available_quanta(&self) -> usize {
         self.quanta.available_permits()
