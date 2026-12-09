@@ -2167,15 +2167,20 @@ impl ProviderConnectionParams {
                 let mut saved = self.clone();
                 saved.username = username;
                 saved.password = secret;
-                return saved.build_provider_config(user_id);
+                return saved.build_provider_config(user_id, read_saved);
             }
         }
-        self.build_provider_config(user_id)
+        self.build_provider_config(user_id, read_saved)
     }
 
     /// The config of these params as they are: the username and the password
-    /// are the ones to log in with.
-    fn build_provider_config(&self, user_id: Option<i64>) -> Result<ProviderConfig, String> {
+    /// are the ones to log in with. `read_saved` reads the other saved secrets
+    /// of the profile (the Filen API key).
+    fn build_provider_config(
+        &self,
+        user_id: Option<i64>,
+        read_saved: &dyn Fn(&str) -> Result<Option<String>, String>,
+    ) -> Result<ProviderConfig, String> {
         let provider_type = match self.protocol.to_lowercase().as_str() {
             "ftp" => ProviderType::Ftp,
             "ftps" => ProviderType::Ftps,
@@ -2708,6 +2713,19 @@ impl ProviderConnectionParams {
                 }
             }
         }
+        // The Filen API key of the same saved profile, under the same ask: a
+        // key the page sent is already in the extras and wins.
+        if config.provider_type == ProviderType::Filen
+            && !config.extra.contains_key("filen_api_key")
+        {
+            if let Some(api_key) = crate::profile_loader::saved_filen_api_key(
+                self.use_saved_credential,
+                self.profile_id.as_deref(),
+                |key| read_saved(key),
+            )? {
+                config.extra.insert("filen_api_key".to_string(), api_key);
+            }
+        }
         // AWS-11: imported S3 session tokens live in the encrypted vault under
         // `aws_session_token_<profile_id>` so they never cross into the webview.
         // Owner-aware lookup ensures another user with the same profile id never
@@ -2952,6 +2970,9 @@ pub struct OpenDriveTrashActionItem {
 pub struct ProviderConnected {
     pub message: String,
     pub warnings: Vec<String>,
+    /// [`crate::profile_loader::account_stamp`] of the secrets this connect
+    /// logged in with; empty when the connect was not the command's own.
+    pub account_stamp: String,
 }
 
 /// Run a connect in a warning scope of its own
@@ -2965,6 +2986,7 @@ async fn connected_with_warnings(
     Ok(ProviderConnected {
         message,
         warnings: warnings.take(),
+        account_stamp: String::new(),
     })
 }
 
@@ -2983,12 +3005,14 @@ pub async fn provider_connect(
     params: ProviderConnectionParams,
 ) -> Result<ProviderConnected, String> {
     let scp_app = app.clone();
-    crate::panic_safe::catch(
+    let account_stamp = std::sync::Arc::new(std::sync::OnceLock::new());
+    let mut connected = crate::panic_safe::catch(
         "provider_connect",
         connected_with_warnings(provider_connect_inner(
             &state,
             &cancel_registry,
             params,
+            account_stamp.clone(),
             |config: ProviderConfig| async move {
                 // AeroShare: a peer drive browses a LOCAL replica that the
                 // PeerRuntime keeps converging in the background. Ensure its
@@ -3004,16 +3028,20 @@ pub async fn provider_connect(
             move |server| emit_session_event(&scp_app, SessionEventKind::ScpMode, server),
         )),
     )
-    .await
+    .await?;
+    connected.account_stamp = account_stamp.get().cloned().unwrap_or_default();
+    Ok(connected)
 }
 
 /// Body of [`provider_connect`]. `prepare` runs the work the connect needs
 /// before its provider is built (the AeroShare replica), `went_on_over_scp`
-/// reports an SFTP profile that went on over SCP.
+/// reports an SFTP profile that went on over SCP. `account_stamp` receives
+/// the stamp of the secrets the connect logs in with.
 async fn provider_connect_inner<P, PFut, E>(
     state: &ProviderState,
     cancel_registry: &ConnectionCancelRegistry,
     params: ProviderConnectionParams,
+    account_stamp: std::sync::Arc<std::sync::OnceLock<String>>,
     prepare: P,
     went_on_over_scp: E,
 ) -> Result<String, String>
@@ -3039,6 +3067,10 @@ where
 
     let mut config = params.to_provider_config_for_user(owner.user())?;
     owner.validate()?;
+    let _ = account_stamp.set(crate::profile_loader::account_stamp(
+        config.password.as_deref(),
+        config.extra.get("filen_api_key").map(String::as_str),
+    ));
     // The preparation reads the config's extras, never its secret: it gets a
     // copy with the password zeroized (A3-05).
     let mut prepare_config = config.clone();
@@ -20592,6 +20624,42 @@ mod tests {
         );
     }
 
+    /// A Filen connect that asks for its profile's saved secrets gets the
+    /// profile's API key from the vault; a key the page sent wins, and a
+    /// connect that does not ask reads nothing.
+    #[test]
+    fn a_filen_connect_reads_the_saved_api_key_only_when_it_asks() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let vault = |key: &str| {
+            asked.borrow_mut().push(key.to_string());
+            Ok(Some("saved-key".to_string()))
+        };
+        let mut params = s3_params(None);
+        params.protocol = "filen".to_string();
+        params.password = "typed".to_string();
+        params.profile_id = Some("srv_filen".to_string());
+
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.extra.get("filen_api_key"), None);
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+
+        params.use_saved_credential = Some(true);
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(
+            config.extra.get("filen_api_key").map(String::as_str),
+            Some("saved-key")
+        );
+        assert_eq!(*asked.borrow(), vec!["filen_api_key_srv_filen".to_string()]);
+
+        params.filen_api_key = Some("typed-key".to_string());
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(
+            config.extra.get("filen_api_key").map(String::as_str),
+            Some("typed-key")
+        );
+        assert_eq!(asked.borrow().len(), 1);
+    }
+
     fn s3_params(path_style: Option<bool>) -> ProviderConnectionParams {
         ProviderConnectionParams {
             protocol: "s3".to_string(),
@@ -30505,6 +30573,7 @@ mod connect_install_cancel_tests {
             &state,
             &registry,
             params,
+            Default::default(),
             move |_config: ProviderConfig| async move {
                 let _ = reached_tx.send(());
                 let _ = release_rx.await;
@@ -30561,6 +30630,7 @@ mod connect_install_cancel_tests {
             &state,
             &registry,
             params,
+            Default::default(),
             |_config: ProviderConfig| async {
                 prepared.store(true, Ordering::SeqCst);
                 Ok(())
@@ -30606,6 +30676,7 @@ mod connect_install_cancel_tests {
             &state,
             &registry,
             params,
+            Default::default(),
             move |_config: ProviderConfig| async move {
                 let _ = reached_tx.send(());
                 // A preparation that never ends on its own.
@@ -30722,6 +30793,7 @@ mod connect_install_cancel_tests {
             &state,
             &registry,
             params,
+            Default::default(),
             move |_config: ProviderConfig| async move {
                 crate::providers::report_warning("the overtaken connect's".to_string());
                 let _ = reached_tx.send(());

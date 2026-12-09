@@ -8,6 +8,7 @@ import { scpFallbackConnectParam } from './scpFallback';
 import { connectTlsMode, loadedCertificateCheck, loadedOption, loadedOptionOn, makeSafe, webdavConnectBasePath } from './profileSecurity';
 import { CONNECT_CANCELLED_MARKER, isConnectCancelledError } from './connectCancel';
 import { isSshProtocol } from '../types';
+import { savedPasswordStaysInRust } from './savedCredentialConnect';
 import { AEROCLOUD_OPEN_SUPERSEDED } from './liveConnection';
 import locationCases from '../shared/path-location-cases.json';
 import { LOCAL, REMOTE, fixture } from '../components/appTransfers.testkit';
@@ -40,7 +41,7 @@ it('forwards the saved S3 SSE policy through the real AeroCloud connection build
     resolveProfileS3Location: () => ({ endpoint: 'https://s3.example.test', signingRegion: 'eu-west-1' }),
     cloudConfig: { remote_folder: '/backups' },
     cloudPassword: 'dummy-password',
-    cloudFilenApiKey: null,
+    cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
     runConnect,
     scpFallbackConnectParam,
     connectTlsMode,
@@ -75,7 +76,7 @@ it('keeps an "SFTP only" profile on SFTP through the AeroCloud connection builde
       resolveProfileS3Location: () => ({ endpoint: null, signingRegion: 'us-east-1' }),
       cloudConfig: { remote_folder: '/' },
       cloudPassword: 'dummy-password',
-      cloudFilenApiKey: null,
+      cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
       runConnect,
       scpFallbackConnectParam,
       connectTlsMode,
@@ -113,7 +114,7 @@ it('asks for the host key of an SCP or SFTP profile before it connects', async (
       resolveProfileS3Location: () => ({ endpoint: null, signingRegion: 'us-east-1' }),
       cloudConfig: { remote_folder: '/' },
       cloudPassword: 'dummy-password',
-      cloudFilenApiKey: null,
+      cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
       runConnect,
       scpFallbackConnectParam,
       connectTlsMode,
@@ -157,7 +158,7 @@ it('forwards the effective scheme, S3 consent and preset id', async () => {
       isProvider: true, protocol,
       cloudServer: { id: 'profile', providerId, host: 'dav.example.test', port: 80, username: 'user', options },
       resolveProfileS3Location: () => ({ endpoint: options.endpoint ?? null, signingRegion: 'us-east-1' }),
-      cloudConfig: { remote_folder: '/' }, cloudPassword: 'secret', cloudFilenApiKey: null,
+      cloudConfig: { remote_folder: '/' }, cloudPassword: 'secret', cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
       runConnect, scpFallbackConnectParam, connectTlsMode, webdavConnectBasePath, loadedCertificateCheck, loadedOption, loadedOptionOn,
       isSshProtocol, checkSftpHostKey: vi.fn(async () => true), CONNECT_CANCELLED_MARKER,
       AEROCLOUD_OPEN_SUPERSEDED, ownsPhase: () => true, supersedeOlderConnects: () => undefined,
@@ -389,7 +390,7 @@ async function cloudTabApp(overrides: Record<string, unknown> = {}) {
     invoke: vi.fn(async () => null),
     loadSavedServerProfiles: vi.fn(async () => [{ id: 'srv_a', name: 'nas', host: 'dav.example.test', port: 443, username: 'u', protocol: 'webdav', options: {} }]),
     selectAeroCloudProfile, openAeroCloudFolder, AEROCLOUD_OPEN_SUPERSEDED, isListingCancelled,
-    CONNECT_CANCELLED_MARKER, isConnectCancelledError, isSshProtocol, scpFallbackConnectParam,
+    CONNECT_CANCELLED_MARKER, isConnectCancelledError, isSshProtocol, scpFallbackConnectParam, savedPasswordStaysInRust,
     loadedCertificateCheck, loadedOption, loadedOptionOn,
     usesProviderApi: () => true,
     connectionViaLabel: () => 'WebDAV',
@@ -465,7 +466,10 @@ it.each(['get_cloud_config', 'loadSavedServerProfiles', 'get_credential'])('open
     if (command === 'get_local_files') return [];
     return '';
   });
-  const profiles = [{ id: 'srv_a', name: 'nas', host: 'dav.example.test', port: 443, username: 'u', protocol: 'webdav', options: {} }];
+  // The credential read this case pends on only happens for a profile whose
+  // saved password the page still reads (`savedPasswordStaysInRust` false:
+  // InfiniCloud's discovery sends the password itself).
+  const profiles = [{ id: 'srv_a', name: 'nas', host: 'dav.example.test', port: 443, username: 'u', protocol: 'webdav', providerId: awaited === 'get_credential' ? 'infinicloud' : undefined, options: {} }];
   const loadSavedServerProfiles = vi.fn(async () => { if (awaited === 'loadSavedServerProfiles') switchToB(); return profiles; });
   const { handleCloudTabClick, given, spy } = await cloudTabApp({ invoke, loadSavedServerProfiles, ...refs });
   await handleCloudTabClick();
@@ -621,6 +625,24 @@ it('keeps a fresh AeroCloud connect disconnected until its folder has listed', a
   expect(spy('setIsConnected')).toHaveBeenLastCalledWith(true);
   expect(spy('setRemoteFiles')).toHaveBeenLastCalledWith(listing.files);
   expect(Math.max(...spy('setIsConnected').mock.invocationCallOrder)).toBeGreaterThan(Math.max(...spy('setRemoteFiles').mock.invocationCallOrder));
+});
+
+it('connects the AeroCloud profile with its saved credential staying in Rust', async () => {
+  // WebDAV is a provider protocol: `provider_connect` reads `server_srv_a`
+  // from the vault itself, so the page reads nothing and sends no password.
+  const invoke = vi.fn(async (command: string) => {
+    if (command === 'get_cloud_config') return CLOUD_CONFIG;
+    if (command === 'provider_change_dir' || command === 'provider_list_files') return { files: [], current_path: '/cloud' };
+    if (command === 'get_local_files') return [];
+    return '';
+  });
+  const runConnect = vi.fn(async () => undefined);
+  const { handleCloudTabClick } = await cloudTabApp({ invoke, runConnect, isConnected: false, activeSessionId: null });
+  await handleCloudTabClick();
+  expect(invoke.mock.calls.map(([command]) => command)).not.toContain('get_credential');
+  expect(runConnect).toHaveBeenCalledWith('provider_connect', expect.objectContaining({
+    profile_id: 'srv_a', password: '', use_saved_credential: true,
+  }));
 });
 
 it('opens docs under the login folder from a kept session standing in /home/u/other', async () => {

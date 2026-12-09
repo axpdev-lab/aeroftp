@@ -3,6 +3,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { countedOAuthLogin, oauthLoginKey } from '../../utils/oauthLogins';
+import { savedPasswordStaysInRust } from '../../utils/savedCredentialConnect';
 import { Plus, Server as ServerIcon, Play, Edit2, Copy, Trash2, Activity, Star, PencilLine, ArrowUpRight, ArrowDownLeft, Globe, Cloud, Camera, Code, Gauge, HardDrive, LogOut, Scissors, Folder, FolderPlus, Check, UserPlus, FileKey, Download } from 'lucide-react';
 import { Bucket } from '../connectionMethodIcons';
 import { AeroCryptRecoveryKitModal } from '../AeroCryptRecoveryKitModal';
@@ -1308,12 +1309,6 @@ export function MyServersPanel({
                 lastConnected: connectedAt,
             }), true));
 
-            // Load password from credential vault with retry
-            let password = '';
-            try {
-                password = await connectScope.step(() => getCredentialWithRetry(`server_${server.id}`, 3, connectScope));
-            } catch { connectScope.assert(); /* not found */ }
-
             // Build connection params - for provider protocols, use host only (no port append)
             // Legacy-profile migration: when the registry preset for
             // this providerId reports a protocol different from what the
@@ -1329,6 +1324,17 @@ export function MyServersPanel({
                     proto = presetProto;
                 }
             }
+
+            // Load password from credential vault with retry, unless the
+            // connect asks provider_connect for the profile's saved password
+            // (`use_saved_credential`): then the page holds none.
+            const passwordStaysInRust = savedPasswordStaysInRust(proto, server.providerId);
+            let password = '';
+            if (!passwordStaysInRust) {
+                try {
+                    password = await connectScope.step(() => getCredentialWithRetry(`server_${server.id}`, 3, connectScope));
+                } catch { connectScope.assert(); /* not found */ }
+            }
             const serverString = server.host;
 
             const outcome = await connectScope.step(() => onConnect({
@@ -1341,6 +1347,7 @@ export function MyServersPanel({
                 options: server.options,
                 providerId: server.providerId,
                 savedServerId: server.id,
+                useSavedCredential: passwordStaysInRust,
             }, server.initialPath, server.localInitialPath, undefined, connectScope));
 
             // Best-effort Filen auth-version badge enrichment, detached on purpose.
