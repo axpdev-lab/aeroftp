@@ -2681,6 +2681,7 @@ impl B2Provider {
     /// helper to enumerate abandoned upload sessions.
     async fn list_unfinished_large_files_page(
         &self,
+        name_prefix: Option<&str>,
         start_file_id: Option<&str>,
         max_count: u32,
     ) -> Result<ListUnfinishedLargeFilesResponse, ProviderError> {
@@ -2689,6 +2690,9 @@ impl B2Provider {
             "bucketId": self.bucket_id,
             "maxFileCount": max_count,
         });
+        if let Some(p) = name_prefix {
+            body["namePrefix"] = serde_json::Value::String(p.to_string());
+        }
         if let Some(s) = start_file_id {
             body["startFileId"] = serde_json::Value::String(s.to_string());
         }
@@ -2774,7 +2778,10 @@ impl B2Provider {
     /// Enumerate every unfinished large-file upload in the current bucket.
     /// Walks `b2_list_unfinished_large_files` to exhaustion, with single-shot
     /// reauth on the master token.
-    async fn list_unfinished_uploads(&mut self) -> Result<Vec<B2UnfinishedUpload>, ProviderError> {
+    async fn list_unfinished_uploads(
+        &mut self,
+        name_prefix: Option<&str>,
+    ) -> Result<Vec<B2UnfinishedUpload>, ProviderError> {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -2784,14 +2791,18 @@ impl B2Provider {
         let mut cursors_seen = std::collections::HashSet::new();
         loop {
             let page = match self
-                .list_unfinished_large_files_page(start.as_deref(), DEFAULT_LIST_PAGE)
+                .list_unfinished_large_files_page(name_prefix, start.as_deref(), DEFAULT_LIST_PAGE)
                 .await
             {
                 Ok(r) => r,
                 Err(e) if first_call && is_b2_token_failure(&e) => {
                     if self.maybe_reauth(&e).await {
-                        self.list_unfinished_large_files_page(start.as_deref(), DEFAULT_LIST_PAGE)
-                            .await?
+                        self.list_unfinished_large_files_page(
+                            name_prefix,
+                            start.as_deref(),
+                            DEFAULT_LIST_PAGE,
+                        )
+                        .await?
                     } else {
                         return Err(e);
                     }
@@ -4509,7 +4520,12 @@ impl StorageProvider for B2Provider {
         path: &str,
     ) -> Result<Option<Vec<AbandonedUpload>>, ProviderError> {
         let folder_key = self.b2_key(&self.resolved_path(path));
-        let uploads = self.list_unfinished_uploads().await?;
+        // Ask the server for the folder only: a key restricted to a name
+        // prefix is refused (401) a bucket-wide listing. The local filter
+        // below still drops what is not strictly inside the folder.
+        let prefix = folder_key.trim_end_matches('/');
+        let name_prefix = (!prefix.is_empty()).then(|| format!("{prefix}/"));
+        let uploads = self.list_unfinished_uploads(name_prefix.as_deref()).await?;
         Ok(Some(
             uploads
                 .iter()
@@ -8973,7 +8989,7 @@ mod tests {
     /// instead of paging for ever.
     #[tokio::test]
     async fn unfinished_uploads_keep_the_folder_and_stop_on_a_repeated_cursor() {
-        let (mut provider, _) = b2_version_reader_double(NextCursor::End).await;
+        let (mut provider, seen) = b2_version_reader_double(NextCursor::End).await;
         let uploads = provider
             .list_abandoned_uploads("/dir")
             .await
@@ -8986,6 +9002,24 @@ mod tests {
                 path: "/dir/a.bin".into(),
                 started_at_millis: Some(1_794_841_500_000),
             }]
+        );
+        // The listing asks for the folder only, so a key restricted to a
+        // name prefix is not refused; the bucket root asks for everything.
+        let asked = std::mem::take(&mut *seen.lock().unwrap());
+        assert!(
+            asked
+                .iter()
+                .any(|c| c.contains("b2_list_unfinished_large_files")
+                    && c.contains(r#""namePrefix":"dir/""#)),
+            "{asked:?}"
+        );
+        provider.list_abandoned_uploads("/").await.unwrap();
+        let asked = std::mem::take(&mut *seen.lock().unwrap());
+        assert!(
+            asked
+                .iter()
+                .any(|c| c.contains("b2_list_unfinished_large_files") && !c.contains("namePrefix")),
+            "{asked:?}"
         );
 
         let (mut provider, seen) = b2_version_reader_double(NextCursor::Repeat).await;

@@ -3645,6 +3645,7 @@ async fn cleanup(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
     // reports. `None` means the provider has no such concept and adds no
     // keys at all.
     let now_millis = chrono::Utc::now().timestamp_millis();
+    let mut abandoned_error: Option<String> = None;
     let abandoned: Option<Vec<(AbandonedUpload, bool)>> =
         match backend.list_abandoned_uploads(&root).await {
             Ok(None) => None,
@@ -3663,6 +3664,9 @@ async fn cleanup(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
             Err(e) => {
                 scan_errors += 1;
                 tracing::debug!("cleanup: failed to list abandoned uploads: {}", e);
+                // Shown in the report: a refused listing (a key limited to
+                // another prefix) is otherwise one scan error with no reason.
+                abandoned_error = Some(e.to_string());
                 None
             }
         };
@@ -3691,6 +3695,9 @@ async fn cleanup(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
             out.as_object_mut()
                 .expect("cleanup report is an object")
                 .extend(extra.as_object().expect("fragment is an object").clone());
+        }
+        if let Some(e) = &abandoned_error {
+            out["abandoned_error"] = json!(e);
         }
         return Ok(out);
     }
@@ -3750,6 +3757,9 @@ async fn cleanup(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
         out.as_object_mut()
             .expect("cleanup report is an object")
             .extend(extra.as_object().expect("fragment is an object").clone());
+    }
+    if let Some(e) = &abandoned_error {
+        out["abandoned_error"] = json!(e);
     }
     Ok(out)
 }
@@ -5068,6 +5078,8 @@ mod tests {
         abandoned_cancel_errors: std::collections::HashMap<String, String>,
         /// Every id `cancel_abandoned_upload` accepted, in call order.
         abandoned_cancelled: Mutex<Vec<String>>,
+        /// Every folder `list_abandoned_uploads` was asked for, in call order.
+        abandoned_asked: Mutex<Vec<String>>,
     }
 
     impl FakeBackend {
@@ -5133,6 +5145,7 @@ mod tests {
                 abandoned: None,
                 abandoned_cancel_errors: std::collections::HashMap::new(),
                 abandoned_cancelled: Mutex::new(Vec::new()),
+                abandoned_asked: Mutex::new(Vec::new()),
             }
         }
 
@@ -5391,8 +5404,9 @@ mod tests {
         }
         async fn list_abandoned_uploads(
             &self,
-            _path: &str,
+            path: &str,
         ) -> Result<Option<Vec<AbandonedUpload>>, String> {
+            self.abandoned_asked.lock().unwrap().push(path.to_string());
             match &self.abandoned {
                 None => Ok(None),
                 Some(Err(e)) => Err(e.clone()),
@@ -8328,6 +8342,8 @@ mod tests {
             *backend.abandoned_cancelled.lock().unwrap(),
             ["up-old", "up-older"]
         );
+        // The folder the user asked for is the one listed, not the root.
+        assert_eq!(*backend.abandoned_asked.lock().unwrap(), ["/root"]);
         assert_eq!(report["abandoned_uploads"], 4, "{report}");
         assert_eq!(report["abandoned_stale"], 2, "{report}");
         assert_eq!(report["abandoned_cancelled"], 2, "{report}");
@@ -8367,6 +8383,10 @@ mod tests {
         let report = cleanup(&ctx, &args).await.expect("cleanup runs");
         assert_eq!(report["scan_errors"], 1, "{report}");
         assert!(report.get("abandoned_uploads").is_none(), "{report}");
+        assert_eq!(
+            report["abandoned_error"], "list unfinished failed",
+            "{report}"
+        );
     }
 
     /// A listing that names a folder twice: the walk lists it once, and

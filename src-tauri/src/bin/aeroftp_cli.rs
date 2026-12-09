@@ -9484,6 +9484,14 @@ fn invalid_global_filter(cli: &Cli) -> Option<String> {
             Ok(lines) => lines,
             Err(e) => return Some(format!("invalid {flag}: {e}")),
         };
+        // An include list with no pattern builds no include set, and no set
+        // means "everything passes": `rm -r --include-from empty.txt` would
+        // delete the whole tree. An empty exclude list excludes nothing.
+        if flag == "--include-from" && lines.is_empty() && cli.include.is_empty() {
+            return Some(format!(
+                "invalid {flag}: '{path}' holds no pattern, so it would select every file"
+            ));
+        }
         for value in &lines {
             if let Err(e) = globset::Glob::new(value) {
                 return Some(format!("invalid {flag} pattern '{value}' in '{path}': {e}"));
@@ -55303,6 +55311,20 @@ fn abandoned_uploads_json(
     out
 }
 
+/// Whether a global selection flag `cleanup` cannot apply is set. The global
+/// `--min-age` is left out: clap fills it from cleanup's own `--min-age`
+/// (the orphan staleness threshold), which cleanup does apply.
+fn cleanup_selection_flags(cli: &Cli) -> bool {
+    !cli.include.is_empty()
+        || !cli.exclude_global.is_empty()
+        || cli.include_from.is_some()
+        || cli.exclude_from.is_some()
+        || cli.min_size.is_some()
+        || cli.max_size.is_some()
+        || cli.max_age.is_some()
+        || files_from_source(cli).is_some()
+}
+
 async fn cmd_cleanup(
     url: &str,
     path: &str,
@@ -55340,6 +55362,17 @@ async fn cmd_cleanup(
                 return 5;
             }
         };
+    // Cleanup never applied the global selection flags: it cleaned the whole
+    // path, so `--exclude` meant to protect a folder protected nothing.
+    // Refuse them instead of ignoring them.
+    if cleanup_selection_flags(cli) {
+        print_error(
+            format,
+            "cleanup does not take --include, --exclude, --include-from, --exclude-from, --files-from, --min-size, --max-size or --max-age: narrow the path instead (its own --min-age and --unfinished-min-age set the staleness)",
+            5,
+        );
+        return 5;
+    }
 
     let (mut provider, initial_path) = match create_and_connect(url, cli, format).await {
         Ok(v) => v,
@@ -55665,8 +55698,8 @@ async fn cmd_cleanup(
             }
             if had_partial_errors {
                 eprintln!(
-                    "Completed with {} scan error(s) and {} delete error(s).",
-                    scan_errors, delete_errors
+                    "Completed with {} scan error(s), {} delete error(s) and {} cancel error(s).",
+                    scan_errors, delete_errors, abandoned_cancel_errors
                 );
             }
         }
@@ -96329,6 +96362,8 @@ mod tests {
         abandoned_cancel_refused: std::collections::HashSet<String>,
         /// Every upload id `cancel_abandoned_upload` was called with.
         abandoned_cancel_attempts: Arc<Mutex<Vec<String>>>,
+        /// Every folder `list_abandoned_uploads` was asked for.
+        abandoned_listed: Arc<Mutex<Vec<String>>>,
     }
 
     impl MemTreeProvider {
@@ -96377,9 +96412,10 @@ mod tests {
         }
         async fn list_abandoned_uploads(
             &mut self,
-            _path: &str,
+            path: &str,
         ) -> Result<Option<Vec<ftp_client_gui_lib::providers::AbandonedUpload>>, ProviderError>
         {
+            self.abandoned_listed.lock().unwrap().push(path.to_string());
             match &self.abandoned {
                 None => Ok(None),
                 Some(Ok(list)) => Ok(Some(list.clone())),
@@ -104028,6 +104064,83 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         remote
     }
 
+    /// `cleanup --min-age` is cleanup's own orphan threshold; clap copies it
+    /// into the global age filter too, so the refusal of global selection
+    /// flags must not fire on it.
+    #[test]
+    fn cleanup_min_age_is_its_own_flag_not_the_global_filter() {
+        // Clap builds the whole command tree: run it on a large stack, like
+        // the other parse tests.
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let cli = Cli::try_parse_from([
+                    "aeroftp",
+                    "cleanup",
+                    "--profile",
+                    "P",
+                    "/x",
+                    "--min-age",
+                    "2h",
+                ])
+                .expect("parses");
+                // Clap fills the global `--min-age` with the same value, so
+                // the refusal below must not count it.
+                assert_eq!(cli.min_age.as_deref(), Some("2h"));
+                assert!(!cleanup_selection_flags(&cli));
+                match &cli.command {
+                    Commands::Cleanup { min_age, .. } => assert_eq!(min_age, "2h"),
+                    _ => panic!("cleanup did not parse as Cleanup"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// `cleanup` refuses the global selection flags it never applied, before
+    /// it lists or cancels anything: an `--exclude` meant to protect a folder
+    /// protected nothing.
+    #[test]
+    fn cleanup_refuses_global_filters_and_cancels_nothing() {
+        let refused = [
+            Cli {
+                exclude_global: vec!["keep*".to_string()],
+                ..quiet_cli()
+            },
+            Cli {
+                include: vec!["*.bin".to_string()],
+                ..quiet_cli()
+            },
+            Cli {
+                max_size: Some("1G".to_string()),
+                ..quiet_cli()
+            },
+            Cli {
+                files_from: Some("/nonexistent/list.txt".to_string()),
+                ..quiet_cli()
+            },
+        ];
+        for cli in refused {
+            let remote = remote_with_abandoned_uploads();
+            let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+            let code = run_against_remote(remote, || async move {
+                cmd_cleanup(
+                    "memory://",
+                    "/root",
+                    true,
+                    "1h",
+                    "24h",
+                    &cli,
+                    OutputFormat::Json,
+                )
+                .await
+            });
+            assert_eq!(code, 5);
+            assert!(cancels.lock().unwrap().is_empty());
+        }
+    }
+
     fn run_cleanup(remote: MemTreeProvider, force: bool, unfinished_min_age: &str) -> i32 {
         let unfinished_min_age = unfinished_min_age.to_string();
         run_against_remote(remote, || async move {
@@ -104061,8 +104174,11 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
     fn cleanup_force_cancels_only_the_stale_unfinished_upload() {
         let remote = remote_with_abandoned_uploads();
         let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        let listed = Arc::clone(&remote.abandoned_listed);
         assert_eq!(run_cleanup(remote, true, "24h"), 0);
         assert_eq!(*cancels.lock().unwrap(), ["old"]);
+        // The folder the user named is the one listed, not the root.
+        assert_eq!(*listed.lock().unwrap(), ["/root"]);
     }
 
     /// A refused cancel makes the run partial, and the other eligible uploads
@@ -104161,6 +104277,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         };
         let good = file("good.txt", "# keep\n*.log\n\nbackup/**\n");
         let bad = file("bad.txt", "*.log\nbackup[\n");
+        let empty = file("empty.txt", "# nothing here\n\n");
         let missing = dir.path().join("missing.txt").to_str().unwrap().to_string();
         let with_files = |include_from: Option<&str>, exclude_from: Option<&str>| Cli {
             include_from: include_from.map(str::to_string),
@@ -104171,11 +104288,14 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             invalid_global_filter(&with_files(Some(&good), Some(&good))),
             None
         );
+        // An empty exclude list excludes nothing, which is safe.
+        assert_eq!(invalid_global_filter(&with_files(None, Some(&empty))), None);
         for cli in [
             with_files(None, Some(&bad)),
             with_files(Some(&bad), None),
             with_files(None, Some(&missing)),
             with_files(Some(&missing), None),
+            with_files(Some(&empty), None),
         ] {
             assert!(
                 invalid_global_filter(&cli).is_some(),
