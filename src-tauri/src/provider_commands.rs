@@ -2029,6 +2029,38 @@ impl ProviderConnectionParams {
         user_id: Option<i64>,
         read_saved: &dyn Fn(&str) -> Result<Option<String>, String>,
     ) -> Result<ProviderConfig, String> {
+        // A saved profile whose password the webview does not hold: read here,
+        // for the account this connect was captured for, before anything is
+        // built from the username or the password (a provider's public key, a
+        // required-field check). A typed password and a launch handle win,
+        // and a connect that does not ask reads nothing.
+        if let Some(profile_id) = crate::profile_loader::saved_credential_profile(
+            &self.password,
+            self.launch_secret.as_deref(),
+            self.use_saved_credential,
+            self.profile_id.as_deref(),
+        ) {
+            if let Some((username, secret)) = crate::profile_loader::saved_profile_credential(
+                profile_id,
+                &self.username,
+                |key| read_saved(key),
+            )? {
+                let mut saved = self.clone();
+                saved.username = username;
+                saved.password = secret;
+                return saved.build_provider_config(user_id, read_saved);
+            }
+        }
+        self.build_provider_config(user_id, read_saved)
+    }
+
+    /// The config of these params as they are: the username and the password
+    /// are the ones to log in with.
+    fn build_provider_config(
+        &self,
+        user_id: Option<i64>,
+        read_saved: &dyn Fn(&str) -> Result<Option<String>, String>,
+    ) -> Result<ProviderConfig, String> {
         let provider_type = match self.protocol.to_lowercase().as_str() {
             "ftp" => ProviderType::Ftp,
             "ftps" => ProviderType::Ftps,
@@ -2559,24 +2591,6 @@ impl ProviderConnectionParams {
                         .entry("session_token".to_string())
                         .or_insert(token);
                 }
-            }
-        }
-        // A saved profile whose password the webview does not hold: read here,
-        // for the account this connect was captured for. A typed password and
-        // a launch handle win, and a connect that does not ask reads nothing.
-        if let Some(profile_id) = crate::profile_loader::saved_credential_profile(
-            &self.password,
-            self.launch_secret.as_deref(),
-            self.use_saved_credential,
-            self.profile_id.as_deref(),
-        ) {
-            if let Some((username, secret)) = crate::profile_loader::saved_profile_credential(
-                profile_id,
-                &self.username,
-                |key| read_saved(key),
-            )? {
-                config.username = Some(username);
-                config.password = Some(secret);
             }
         }
         // AWS-11: imported S3 session tokens live in the encrypted vault under
@@ -20392,6 +20406,40 @@ mod tests {
             .to_provider_config_reading(None, &locked)
             .unwrap_err();
         assert!(err.contains("the vault is locked"), "{err}");
+    }
+
+    /// The saved username is the one every username-based option is built
+    /// from: an Uploadcare public key saved with the secret is the key the
+    /// connect uses, not the one the page sent.
+    #[test]
+    fn a_saved_username_reaches_the_options_built_from_it() {
+        let vault = |_: &str| {
+            Ok(Some(
+                r#"{"username":"saved-public","password":"saved-secret"}"#.to_string(),
+            ))
+        };
+        let mut params = s3_params(None);
+        params.protocol = "uploadcare".to_string();
+        params.username = "sent-public".to_string();
+        params.password = String::new();
+        params.profile_id = Some("srv_uc".to_string());
+        params.use_saved_credential = Some(true);
+
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.username.as_deref(), Some("saved-public"));
+        assert_eq!(config.password.as_deref(), Some("saved-secret"));
+        assert_eq!(
+            config.extra.get("public_key").map(String::as_str),
+            Some("saved-public")
+        );
+
+        // With no username sent, the saved one also passes the required check.
+        params.username = String::new();
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(
+            config.extra.get("public_key").map(String::as_str),
+            Some("saved-public")
+        );
     }
 
     fn s3_params(path_style: Option<bool>) -> ProviderConnectionParams {
