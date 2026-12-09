@@ -249,6 +249,11 @@ pub struct ServerProfileExport {
     /// `profile.persistModeCredentials` before loading `server_modes_<id>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persist_mode_credentials: Option<bool>,
+    /// The derived answer of whether the Jianguoyun account has a real
+    /// top-level `dav` folder (`jianguoyun_dav_folder::FIELD`). It is a fact
+    /// about the server account, so it travels with the profile unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jianguoyun_dav_folder: Option<String>,
 }
 
 /// Whether an endpoint would need the profile's explicit cleartext consent to
@@ -537,7 +542,23 @@ mod tests {
             has_stored_aero_crypt_salt: None,
             has_stored_aero_crypt_keyfile_path: None,
             persist_mode_credentials: None,
+            jianguoyun_dav_folder: None,
         }
+    }
+
+    /// The Jianguoyun `dav` probe answer is stored under
+    /// `jianguoyunDavFolder` on the profile; the export file keeps it under
+    /// the same key so a moved vault does not lose the answer.
+    #[test]
+    fn export_keeps_the_jianguoyun_dav_folder_answer() {
+        let mut server = sample_server("srv_dav", "webdav");
+        server.jianguoyun_dav_folder = Some("present".to_string());
+        let file = serde_json::to_value(std::slice::from_ref(&server)).unwrap();
+        assert_eq!(file[0]["jianguoyunDavFolder"], "present");
+
+        let parsed: ServerProfileExport =
+            serde_json::from_value(file[0].clone()).expect("export field round-trips");
+        assert_eq!(parsed.jianguoyun_dav_folder.as_deref(), Some("present"));
     }
 
     /// Issue #214: an export bundle carries `provider_secrets` keyed by

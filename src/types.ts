@@ -750,6 +750,7 @@ export interface ServerProfile {
   options?: ProviderOptions; // Provider-specific options (S3 bucket, etc.)
   persistModeCredentials?: boolean; // #215: remember each protocol mode's credentials across restarts (server_modes_<id>)
   aeroCryptOverlay?: AeroCryptOverlayBinding; // P3: encrypted-overlay binding (transparent dual-panel). Spec: master plan §3.3
+  jianguoyunDavFolder?: 'present' | 'absent'; // Derived answer of the Jianguoyun `/dav` probe: the account has a real top-level `dav` folder ("present") or not ("absent"); absent key = unknown
   hasStoredAeroCryptPassword?: boolean; // true if the overlay password is stored in the vault under aerocrypt_overlay_pw_<id>
   hasStoredAeroCryptSalt?: boolean; // rclone-crypt only (P3.3b): true if the overlay salt/password2 is stored in the vault under aerocrypt_overlay_salt_<id>
   hasStoredAeroCryptKeyfilePath?: boolean; // AeroCrypt Tier 1: true if a keyfile path is stored in the vault under aerocrypt_overlay_keyfile_path_<id> (the path is a pointer, not a secret)

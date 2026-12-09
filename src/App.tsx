@@ -585,7 +585,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { profileScanRoot, profileStartAndScope, startAndScope } from './utils/legacyStartFolder';
+import { profileKeepsWrittenStart, profileScanRoot, profileStartAndScope, startAndScope } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 
 // W3.1 (#270.5): marker the backend connect commands return when the user
@@ -4365,7 +4365,7 @@ const App: React.FC = () => {
             // The start folder the connection opens, `/` for a stripped root:
             // falling back to the legacy path scanned the root a second time
             // below itself (`/remote.php/dav/files/<user>/` twice).
-            profileRoot: profileScanRoot(resolved ?? prof.initialPath, prof.providerId, cp.username, prof.host, !!prof.aeroCryptOverlay?.enabled),
+            profileRoot: profileScanRoot(resolved ?? prof.initialPath, prof.providerId, cp.username, prof.host, profileKeepsWrittenStart(prof)),
           });
         }
         const m = prof.options?.manualTotalBytes;
@@ -7127,15 +7127,17 @@ const App: React.FC = () => {
   // activation gate of maybeAutoUnlockProfileOverlay (enabled + a stored
   // password), so we only suppress when the unlock will actually be attempted.
   // Returns the overlay kind + anchored remote folder, or null.
-  // Whether the saved profile behind a connect has an encrypted folder bound:
-  // an old-preset Jianguoyun `/dav` start folder is then kept as written
-  // (startAndScope). Profiles that cannot be read count as bound, which keeps
-  // the start folder as the profile wrote it.
-  const savedOverlayBound = async (savedServerId?: string): Promise<boolean> => {
+  // Whether the saved profile behind a connect keeps its written start
+  // folder: an encrypted folder is bound, or the server said the account
+  // has a real top-level `dav` folder (startAndScope). Profiles that cannot
+  // be read count as keeping it, which keeps the start folder as the
+  // profile wrote it.
+  const savedKeepsWrittenStart = async (savedServerId?: string): Promise<boolean> => {
     if (!savedServerId) return false;
     const profiles = await loadSavedServerProfiles().catch(() => null);
     if (!profiles) return true;
-    return !!profiles.find((p) => p.id === savedServerId)?.aeroCryptOverlay?.enabled;
+    const profile = profiles.find((p) => p.id === savedServerId);
+    return profile ? profileKeepsWrittenStart(profile) : false;
   };
 
   const getProfileOverlayHint = async (
@@ -9488,7 +9490,13 @@ const App: React.FC = () => {
         // start folder as the root, by the rule the overlay folder is read
         // with (see startAndScope).
         const qcTemplateResolved = providerStartFolder;
-        const qcBound = await savedOverlayBound(effectiveParams.savedServerId);
+        // Ask the server once whether the account has a real top-level `dav`
+        // folder, so the saved answer below keeps a real one as written. An
+        // error means nothing was written and today's rule applies.
+        if (effectiveParams.savedServerId) {
+          await invoke('settle_saved_jianguoyun_dav_folder', { savedServerId: effectiveParams.savedServerId }).catch(() => null);
+        }
+        const qcBound = await savedKeepsWrittenStart(effectiveParams.savedServerId);
         const resolvedRemoteDir = startAndScope(
           qcTemplateResolved,
           null,
@@ -22307,7 +22315,12 @@ const App: React.FC = () => {
                     // start folder as the root, by the rule the overlay
                     // folder is read with (see startAndScope).
                     const templateResolved = savedProviderStartFolder;
-                    const savedBound = await connectScope.step(() => savedOverlayBound(normalizedParams.savedServerId));
+                    // Same one-time server probe as the other connect path:
+                    // the answer lands in the profile before it is read.
+                    if (normalizedParams.savedServerId) {
+                      await connectScope.step(() => invoke('settle_saved_jianguoyun_dav_folder', { savedServerId: normalizedParams.savedServerId }).catch(() => null));
+                    }
+                    const savedBound = await connectScope.step(() => savedKeepsWrittenStart(normalizedParams.savedServerId));
                     const resolvedSavedInitialPath = startAndScope(
                         templateResolved,
                         null,

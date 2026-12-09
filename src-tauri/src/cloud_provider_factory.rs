@@ -761,7 +761,7 @@ pub(crate) fn profile_root(profile: &serde_json::Value) -> Result<String, String
         text("providerId"),
         text("username"),
         text("host"),
-        crate::profile_loader::profile_overlay_bound(profile),
+        crate::jianguoyun_dav_folder::keeps_written_start(profile),
     )
     .start;
     Ok(placed_root(&start, profile))
@@ -4143,6 +4143,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The saved answer that the account has a real top-level `dav` folder
+    /// keeps `/dav` as the AeroCloud root too, the same reading the connect
+    /// gets; "absent" and a missing answer read the old-preset root.
+    #[test]
+    fn a_real_dav_folder_is_the_aerocloud_root() {
+        let profile = |field: Option<&str>| {
+            let mut profile = serde_json::json!({
+                "protocol": "webdav",
+                "providerId": "jianguoyun",
+                "host": "https://dav.jianguoyun.com/dav",
+                "initialPath": "/dav/",
+            });
+            if let Some(field) = field {
+                profile["jianguoyunDavFolder"] = serde_json::json!(field);
+            }
+            profile
+        };
+        assert_eq!(profile_root(&profile(None)).unwrap(), "/");
+        assert_eq!(profile_root(&profile(Some("absent"))).unwrap(), "/");
+        assert_eq!(profile_root(&profile(Some("present"))).unwrap(), "/dav/");
     }
 
     /// AeroCloud reads its root from the shared case table like every other

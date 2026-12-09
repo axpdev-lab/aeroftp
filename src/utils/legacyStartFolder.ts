@@ -44,17 +44,19 @@ const serverUrlPath = (host: string | null | undefined): string => {
  * A Jianguoyun start folder `/dav` under a server URL that already ends in
  * `/dav`: the old preset carried `/dav/` both as the server path and as the
  * start folder, so such a profile asks for `/dav/dav/`, a folder the account
- * does not have. It is the root. A profile with an encrypted folder bound
- * keeps it as written, so it goes on writing where it wrote before;
- * `/dav/projects`, or `/dav` under a server URL without that path, is a folder
- * of its own. Mirrors `is_legacy_jianguoyun_dav` in profile_loader.rs.
+ * does not have. It is the root. A profile that keeps its written start
+ * folder (`keepWritten`: an encrypted folder is bound, or the server said
+ * the account has a real `dav` folder) keeps it as written, so it goes on
+ * writing where it wrote before; `/dav/projects`, or `/dav` under a server
+ * URL without that path, is a folder of its own. Mirrors
+ * `is_legacy_jianguoyun_dav` in profile_loader.rs.
  */
 const isLegacyJianguoyunDav = (
     path: string,
     providerId: string | null | undefined,
     host: string | null | undefined,
-    bound: boolean,
-): boolean => !bound
+    keepWritten: boolean,
+): boolean => !keepWritten
     && providerId === 'jianguoyun'
     && path.replace(/\/+$/, '') === '/dav'
     && serverUrlPath(host).replace(/\/+$/, '').endsWith('/dav');
@@ -84,8 +86,9 @@ export interface StartAndScope {
  * Mirrors `start_and_scope` in `src-tauri/src/profile_loader.rs`, which the
  * CLI, MCP and AeroCloud use; both run `src/shared/start-and-scope-cases.json`.
  * A Jianguoyun `/dav` that the server URL already names is the root too,
- * unless an encrypted folder is bound (`bound`, isLegacyJianguoyunDav); any
- * other folder is kept as written. `host` is the profile's server URL.
+ * unless the profile keeps its written start folder (`keepWritten`,
+ * isLegacyJianguoyunDav); any other folder is kept as written. `host` is the
+ * profile's server URL.
  */
 export const startAndScope = (
     initialPath: string | null | undefined,
@@ -93,10 +96,10 @@ export const startAndScope = (
     providerId: string | null | undefined,
     username: string | null | undefined,
     host: string | null | undefined,
-    bound: boolean,
+    keepWritten: boolean,
 ): StartAndScope => {
     const isRoot = (path: string) => isLegacyNextcloudRoot(path, providerId, username)
-        || isLegacyJianguoyunDav(path, providerId, host, bound);
+        || isLegacyJianguoyunDav(path, providerId, host, keepWritten);
     const startIsRoot = !!initialPath && isRoot(initialPath);
     const start = startIsRoot ? null : initialPath ?? null;
     const scope = remoteScope
@@ -106,12 +109,22 @@ export const startAndScope = (
 };
 
 /**
+ * Whether a saved profile keeps its written start folder: an encrypted
+ * folder is bound, or the server said the account has a real `dav` folder
+ * (`jianguoyunDavFolder === 'present'`). Mirrors
+ * `jianguoyun_dav_folder::keeps_written_start`.
+ */
+export const profileKeepsWrittenStart = (
+    profile: Pick<ServerProfile, 'aeroCryptOverlay'> & Partial<Pick<ServerProfile, 'jianguoyunDavFolder'>>,
+): boolean => !!profile.aeroCryptOverlay?.enabled || profile.jianguoyunDavFolder === 'present';
+
+/**
  * [`startAndScope`] of a saved profile: its `initialPath` and its binding's
  * `remoteScope`, each with the `{username}` template filled with the user
  * name as stored (left as written when the name cannot fill it).
  */
 export const profileStartAndScope = (
-    profile: Pick<ServerProfile, 'aeroCryptOverlay' | 'initialPath' | 'username' | 'providerId'> & Partial<Pick<ServerProfile, 'host'>>,
+    profile: Pick<ServerProfile, 'aeroCryptOverlay' | 'initialPath' | 'username' | 'providerId'> & Partial<Pick<ServerProfile, 'host' | 'jianguoyunDavFolder'>>,
 ): StartAndScope => {
     // As `resolveUsernameTemplate` fills it (imported from there, this
     // module would import cryptScope.ts, which imports this one).
@@ -122,7 +135,7 @@ export const profileStartAndScope = (
         profile.providerId,
         profile.username,
         profile.host,
-        !!profile.aeroCryptOverlay?.enabled,
+        profileKeepsWrittenStart(profile),
     );
 };
 
@@ -135,5 +148,5 @@ export const profileScanRoot = (
     providerId: string | null | undefined,
     username: string | null | undefined,
     host: string | null | undefined,
-    bound: boolean,
-): string => startAndScope(resolvedInitialPath, null, providerId, username, host, bound).start || '/';
+    keepWritten: boolean,
+): string => startAndScope(resolvedInitialPath, null, providerId, username, host, keepWritten).start || '/';

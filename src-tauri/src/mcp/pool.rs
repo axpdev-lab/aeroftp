@@ -132,7 +132,7 @@ impl ConnectionPool {
 
         // Create new connection, by the id resolved above and only while the
         // profile still connects where it did then.
-        let (provider, name, protocol, auth_deadline) =
+        let (provider, name, protocol, auth_deadline, mut saved_profile, saved_user) =
             create_provider_from_vault(&profile_id, identity.as_deref()).await?;
         let mut connected = provider;
         connected.connect().await.map_err(|e| {
@@ -140,6 +140,29 @@ impl ConnectionPool {
             let safe_msg = crate::providers::sanitize_api_error(&e.to_string());
             format!("Connection to '{}' failed: {}", server_query, safe_msg)
         })?;
+
+        // Jianguoyun `dav` probe: a saved profile that matches the
+        // old-preset rule asks the server once whether the account has a
+        // real top-level `dav` folder, before the start folder is used. A
+        // certain answer is recorded in the profile and this connect lands
+        // in it; any error leaves the stored value as it was.
+        if let Some(store) = CredentialStore::from_cache() {
+            if let Some(present) = crate::jianguoyun_dav_folder::settle(
+                connected.as_mut(),
+                &store,
+                saved_user,
+                &mut saved_profile,
+            )
+            .await
+            {
+                if present {
+                    connected.cd("/dav").await.map_err(|e| {
+                        let safe_msg = crate::providers::sanitize_api_error(&e.to_string());
+                        format!("Connection to '{}' failed: {}", server_query, safe_msg)
+                    })?;
+                }
+            }
+        }
 
         // Crypt-overlay chokepoint (Phase 2 T2.2): wrap the connected provider
         // fail-closed when the saved profile carries an enabled binding, so the
@@ -652,12 +675,24 @@ fn credential_after_strict_check<T>(
 /// Create a StorageProvider from vault credentials. Supports all non-OAuth2 protocols
 /// plus OAuth2 providers when valid tokens exist in the vault.
 ///
-/// Returns the provider, the profile name and the profile's protocol label
-/// (upper-case) so the pool can surface it via `aeroftp://connections`.
-async fn create_provider_from_vault(
+/// Returns the provider, the profile name, the profile's protocol label
+/// (upper-case), the auth deadline, the matched profile and the captured user
+/// id, so the pool can run the Jianguoyun `dav` probe
+/// (`jianguoyun_dav_folder::settle`) on the connected provider.
+pub(crate) async fn create_provider_from_vault(
     server_query: &str,
     identity: Option<&str>,
-) -> Result<(Box<dyn StorageProvider>, String, String, Option<i64>), String> {
+) -> Result<
+    (
+        Box<dyn StorageProvider>,
+        String,
+        String,
+        Option<i64>,
+        serde_json::Value,
+        Option<i64>,
+    ),
+    String,
+> {
     create_provider_from_vault_with_reader(
         server_query,
         identity,
@@ -695,7 +730,17 @@ async fn create_provider_from_vault_with_reader(
     read_profiles: impl FnOnce(&CredentialStore, Option<i64>) -> Result<Vec<serde_json::Value>, String>,
     strict: bool,
     read_credential: impl FnOnce(&CredentialStore, Option<i64>, &str) -> Result<String, String>,
-) -> Result<(Box<dyn StorageProvider>, String, String, Option<i64>), String> {
+) -> Result<
+    (
+        Box<dyn StorageProvider>,
+        String,
+        String,
+        Option<i64>,
+        serde_json::Value,
+        Option<i64>,
+    ),
+    String,
+> {
     let store = CredentialStore::from_cache()
         .ok_or_else(|| "Vault not open. Cannot connect to server.".to_string())?;
     // MUV-5: capture the active user id ONCE before reading anything, so the
@@ -788,6 +833,8 @@ async fn create_provider_from_vault_with_reader(
             profile_name.to_string(),
             protocol.to_uppercase(),
             deadline,
+            matched.clone(),
+            user_id,
         ));
     }
 
@@ -854,6 +901,8 @@ async fn create_provider_from_vault_with_reader(
         profile_name.to_string(),
         protocol.to_uppercase(),
         None,
+        matched.clone(),
+        user_id,
     ))
 }
 
@@ -996,7 +1045,7 @@ mod tests {
             },
         )
         .await;
-        let (_provider, name, proto, _deadline) = result.expect("the pool connect must build");
+        let (_provider, name, proto, _deadline, ..) = result.expect("the pool connect must build");
         assert_eq!(name, "lab");
         assert_eq!(proto, "SFTP");
         assert_eq!(

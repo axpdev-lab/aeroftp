@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import appSource from '../App.tsx?raw';
 import cases from '../shared/start-and-scope-cases.json';
 import type { ServerProfile } from '../types';
-import { profileScanRoot, profileStartAndScope, startAndScope } from './legacyStartFolder';
+import { profileKeepsWrittenStart, profileScanRoot, profileStartAndScope, startAndScope } from './legacyStartFolder';
 import { profileOverlayScope } from './cryptScope';
 import { aeroCloudBase, profileRoot } from '../components/CloudSetupWizard';
 
@@ -14,6 +14,7 @@ type Case = {
     remoteScope?: string;
     host?: string;
     bound?: boolean;
+    davFolder?: string;
     template?: boolean;
     start: string;
     scope: string;
@@ -27,11 +28,13 @@ const profileOf = (c: Case, providerId: string): ServerProfile => ({
     ...(c.remoteScope !== undefined
         ? { aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: c.remoteScope } }
         : c.bound ? { aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt' } } : {}),
+    ...(c.davFolder !== undefined ? { jianguoyunDavFolder: c.davFolder as 'present' | 'absent' } : {}),
 } as ServerProfile);
 
 // A binding that names a folder is enabled, as the profile form saves it;
-// `bound` binds one with no folder of its own.
-const boundOf = (c: Case): boolean => c.remoteScope !== undefined || !!c.bound;
+// `bound` binds one with no folder of its own; `davFolder: 'present'` is the
+// server's answer that a real `dav` folder exists: both keep the folder.
+const boundOf = (c: Case): boolean => c.remoteScope !== undefined || !!c.bound || c.davFolder === 'present';
 
 describe('startAndScope (src/shared/start-and-scope-cases.json, run by the Rust twin too)', () => {
     const table = cases.cases as Case[];
@@ -70,6 +73,27 @@ describe('startAndScope (src/shared/start-and-scope-cases.json, run by the Rust 
                 if (c.remoteScope === undefined) expect(aeroCloudBase(profile), label).toBe(profileRoot(profile));
             }
         }
+    });
+});
+
+describe('profileKeepsWrittenStart', () => {
+    const base = { initialPath: '/dav/', providerId: 'jianguoyun', host: 'https://dav.jianguoyun.com/dav', username: 'a@b.c' } as ServerProfile;
+
+    it('keeps the written start folder on an enabled binding or a "present" answer only', () => {
+        expect(profileKeepsWrittenStart(base)).toBe(false);
+        expect(profileKeepsWrittenStart({ ...base, jianguoyunDavFolder: 'absent' })).toBe(false);
+        expect(profileKeepsWrittenStart({ ...base, jianguoyunDavFolder: 'present' })).toBe(true);
+        expect(profileKeepsWrittenStart({
+            ...base,
+            aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt' },
+            jianguoyunDavFolder: 'absent',
+        })).toBe(true);
+    });
+
+    it('keeps /dav as written through profileStartAndScope on "present", reads root otherwise', () => {
+        expect(profileStartAndScope({ ...base, jianguoyunDavFolder: 'present' }).start).toBe('/dav/');
+        expect(profileStartAndScope(base).start).toBeNull();
+        expect(profileStartAndScope({ ...base, jianguoyunDavFolder: 'absent' }).start).toBeNull();
     });
 });
 
@@ -113,8 +137,8 @@ describe('the GUI connects', () => {
         expect(block).toMatch(new RegExp(
             `const ${start} = startAndScope\\(\\s*${template},\\s*null,\\s*${params}\\.providerId,\\s*${params}\\.username,\\s*${params}\\.server,\\s*${bound},\\s*\\)\\.start;`,
         ));
-        // The binding is read from the saved profile behind the connect.
-        expect(block).toMatch(new RegExp(`const ${bound} = await .*savedOverlayBound\\(${params}\\.savedServerId\\)`));
+        // The keep-written answer is read from the saved profile behind the connect.
+        expect(block).toMatch(new RegExp(`const ${bound} = await .*savedKeepsWrittenStart\\(${params}\\.savedServerId\\)`));
         expect(block).toContain(`buildProviderParams(${params}, ${start}`);
     });
 

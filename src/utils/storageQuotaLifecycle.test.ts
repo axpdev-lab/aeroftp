@@ -6,7 +6,7 @@ import app from '../App.tsx?raw';
 import { describe, expect, it, vi } from 'vitest';
 import { shouldPersistUsedScan } from './usedScanPersist';
 import { usedScanRoot } from './protonPaths';
-import { profileScanRoot } from './legacyStartFolder';
+import { profileKeepsWrittenStart, profileScanRoot } from './legacyStartFolder';
 
 // Execute the actual App closures without mounting Monaco/Tauri. Only their
 // surrounding component is omitted; no lifecycle implementation is copied here.
@@ -120,7 +120,7 @@ function fixture(mode: Mode, options: {
     isMegaCmdQuotaProfile: () => false, setStorageQuota: display,
     scanInFlightRef: { current: false }, usedScanStatus: null, storageQuota: null,
     currentRemotePath: '/A', resolveUsernameTemplate: (path: string) => path,
-    profileScanRoot, setUsedScanStatus: vi.fn(),
+    profileKeepsWrittenStart, profileScanRoot, setUsedScanStatus: vi.fn(),
     notify, activityLog,
     t: (key: string) => key, formatBytes: String, shouldPersistUsedScan, usedScanRoot,
     usedScanBoundKey: () => null, listen: vi.fn(options.listen ?? (async () => vi.fn())),

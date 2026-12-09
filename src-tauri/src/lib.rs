@@ -848,6 +848,7 @@ pub(crate) mod test_env {
     }
 }
 pub mod connection_manifest;
+pub mod jianguoyun_dav_folder;
 pub mod launch_url;
 pub mod portal_chooser;
 pub mod profile_auth;
@@ -31589,6 +31590,9 @@ pub(crate) fn redact_imported_server(
         // only reads `server_modes_<id>` when this is true, and finds the
         // creds restored above (or prompts normally if the export omitted them).
         "persistModeCredentials": s.persist_mode_credentials,
+        // The Jianguoyun `dav` probe answer is a fact about the server
+        // account: it round-trips verbatim like the overlay binding.
+        "jianguoyunDavFolder": s.jianguoyun_dav_folder,
     })
 }
 
@@ -32471,6 +32475,44 @@ mod per_profile_vault_keys_tests {
             );
             assert!(deleted.contains(&key), "transient auth must be purged");
         }
+    }
+
+    /// The Jianguoyun `dav` probe answer is a fact about the server account:
+    /// an imported profile carries it into the stored list unchanged.
+    #[test]
+    fn import_keeps_the_jianguoyun_dav_folder_answer() {
+        let server = crate::profile_export::ServerProfileExport {
+            id: "srv_dav".to_string(),
+            name: "Dav".to_string(),
+            host: "https://dav.jianguoyun.com/dav".to_string(),
+            port: 443,
+            username: "a@b.c".to_string(),
+            protocol: Some("webdav".to_string()),
+            jianguoyun_dav_folder: Some("present".to_string()),
+            ..Default::default()
+        };
+        let restored = super::restored_import_secrets(
+            std::slice::from_ref(&server),
+            &std::collections::HashMap::new(),
+        );
+        let profile = super::redact_imported_server(&server, &restored);
+        assert_eq!(profile["jianguoyunDavFolder"], "present");
+        let mut list = vec![serde_json::json!({"id": "other"})];
+        crate::profile_import_plan::lay_import_over(&mut list, std::slice::from_ref(&profile));
+        assert_eq!(list[1]["jianguoyunDavFolder"], "present");
+        // An overwrite of a profile that already has the answer keeps the
+        // file's value, like every other top-level field.
+        let mut existing = vec![serde_json::json!({
+            "id": "srv_dav",
+            "jianguoyunDavFolder": "absent",
+        })];
+        let mut overwritten = profile.clone();
+        overwritten["importOutcome"] = serde_json::json!("overwritten");
+        crate::profile_import_plan::lay_import_over(
+            &mut existing,
+            std::slice::from_ref(&overwritten),
+        );
+        assert_eq!(existing[0]["jianguoyunDavFolder"], "present");
     }
 
     #[test]
@@ -34597,6 +34639,7 @@ pub fn run() {
             user_partitions::user_partitions_store_legacy_server_profiles,
             user_partitions::user_partitions_read_legacy_server_profiles,
             user_partitions::user_partitions_relocate_server_profile,
+            user_partitions::settle_saved_jianguoyun_dav_folder,
             user_partitions::user_partitions_add_user,
             user_partitions::user_partitions_copy_user,
             user_partitions::user_partitions_unlock_user,

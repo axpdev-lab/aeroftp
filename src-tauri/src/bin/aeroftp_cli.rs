@@ -19358,6 +19358,35 @@ mod pwd_root_tests {
         }
     }
 
+    /// The saved answer that the account has a real top-level `dav` folder
+    /// keeps `/dav` as the connect's start folder, as an encrypted binding
+    /// does; "absent" and a missing answer read the old-preset root.
+    #[test]
+    fn a_real_dav_folder_is_the_connect_start_folder() {
+        let profile = |field: Option<&str>| {
+            let mut profile = json!({
+                "protocol": "webdav",
+                "providerId": "jianguoyun",
+                "username": "a@b.c",
+                "host": "https://dav.jianguoyun.com/dav",
+                "initialPath": "/dav/",
+            });
+            if let Some(field) = field {
+                profile["jianguoyunDavFolder"] = json!(field);
+            }
+            profile
+        };
+        assert_eq!(super::profile_connect_start(&profile(None)).unwrap(), "/");
+        assert_eq!(
+            super::profile_connect_start(&profile(Some("absent"))).unwrap(),
+            "/"
+        );
+        assert_eq!(
+            super::profile_connect_start(&profile(Some("present"))).unwrap(),
+            "/dav/"
+        );
+    }
+
     /// One profile, one start folder: the connect, `pwd`, the agent connect
     /// (`profile_start_folder`, which MCP uses too) and the shared rule give
     /// the same base, crypt-bound or not, and a relative path lands inside the
@@ -32280,7 +32309,7 @@ fn profile_connect_start(profile: &serde_json::Value) -> Result<String, (i32, St
         text("providerId").unwrap_or(""),
         username,
         text("host").unwrap_or(""),
-        ftp_client_gui_lib::profile_loader::profile_overlay_bound(profile),
+        ftp_client_gui_lib::jianguoyun_dav_folder::keeps_written_start(profile),
     )
     .start)
 }
@@ -32974,6 +33003,11 @@ async fn connect_with_base_path(
     ),
     i32,
 > {
+    // The saved profile this connect resolved, kept for the Jianguoyun
+    // `dav` probe after connect (`settle` below). A synthesized profile is
+    // not a saved one and never records an answer.
+    let mut saved_profile_for_settle: Option<serde_json::Value> = None;
+
     // Check if the selected profile points to an OAuth provider - handle separately
     // Uses the same strict matching as profile_to_provider_config (exact → ID → disambiguated substring)
     if let Some(profile_name) = profile_override {
@@ -33021,6 +33055,9 @@ async fn connect_with_base_path(
                         }
                     };
                     if let Some(profile) = matched {
+                        if synth_profile.is_none() {
+                            saved_profile_for_settle = Some(profile.clone());
+                        }
                         let metadata = ConnectMetadata::from_profile(&profile);
                         let protocol = profile
                             .get("protocol")
@@ -33103,7 +33140,7 @@ async fn connect_with_base_path(
         }
     }
 
-    let (config, path) = match synth_profile {
+    let (config, mut path) = match synth_profile {
         // Synthesized (in-memory) profile: same translation as a saved one, so
         // the fan-out cannot drift from the normal connect path. The credential
         // is still read from the vault under the value's own `id`.
@@ -33175,6 +33212,36 @@ async fn connect_with_base_path(
         print_error(format, &connect_failure_message(&e), code);
         return Err(code);
     }
+
+    // Jianguoyun `dav` probe: a saved profile that matches the old-preset
+    // rule asks the server once whether the account has a real top-level
+    // `dav` folder. A certain answer is recorded in the profile and this
+    // connect lands in it; any error leaves the stored value as it was.
+    if let Some(mut profile) = saved_profile_for_settle {
+        if let Ok(store) = open_vault(cli) {
+            let user_id = scoped_credential_user_id(cli, &store);
+            if let Some(present) = ftp_client_gui_lib::jianguoyun_dav_folder::settle(
+                provider.as_mut(),
+                &store,
+                user_id,
+                &mut profile,
+            )
+            .await
+            {
+                if present {
+                    let start =
+                        profile_connect_start(&profile).unwrap_or_else(|_| "/dav".to_string());
+                    if let Err(e) = provider.cd(&start).await {
+                        let code = provider_error_to_exit_code(&e);
+                        print_error(format, &connect_failure_message(&e), code);
+                        return Err(code);
+                    }
+                    path = start;
+                }
+            }
+        }
+    }
+
     // A server with no SFTP went on over SCP: said once per server, on
     // stderr, where it mixes with no listing and no JSON.
     if !cli.quiet

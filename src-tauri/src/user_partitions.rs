@@ -11649,6 +11649,43 @@ pub(crate) fn read_legacy_server_profiles_blob(
     serde_json::from_str(&raw).map_err(|e| format!("Failed to parse profiles: {e}"))
 }
 
+/// Ask the server once whether the Jianguoyun account behind
+/// `saved_server_id` has a real top-level `dav` folder and record the answer
+/// in the profile (`jianguoyun_dav_folder`), so the start-folder readers keep
+/// a real one as written. The GUI calls it before reading the start folder
+/// of a saved connect. `Ok(None)` when the profile does not match the probe
+/// rule, so no connection is opened for it.
+#[tauri::command]
+pub async fn settle_saved_jianguoyun_dav_folder(
+    saved_server_id: String,
+) -> Result<Option<bool>, String> {
+    let store = CredentialStore::from_cache().ok_or_else(|| "STORE_NOT_READY".to_string())?;
+    let user_id = cli_get_active_user(&store)?.map(|user| user.id);
+    let profiles = mcp_list_server_profiles(&store, user_id)?;
+    let profile = profiles
+        .iter()
+        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(saved_server_id.as_str()))
+        .cloned()
+        .ok_or_else(|| format!("Profile '{saved_server_id}' not found"))?;
+    if !crate::jianguoyun_dav_folder::needs_probe(&profile) {
+        return Ok(None);
+    }
+    // The same provider the MCP pool builds for this profile, credentials
+    // included; it connects at the root the rule gives today.
+    let (mut provider, ..) =
+        crate::mcp::pool::create_provider_from_vault(&saved_server_id, None).await?;
+    provider
+        .connect()
+        .await
+        .map_err(|e| format!("Probe connect failed: {e}"))?;
+    let mut profile = profile;
+    let answer =
+        crate::jianguoyun_dav_folder::settle(provider.as_mut(), &store, user_id, &mut profile)
+            .await;
+    let _ = provider.disconnect().await;
+    Ok(answer)
+}
+
 /// CLI bridge: read a credential preferring the per-user store and falling back
 /// to the legacy vault (MUV-2 rollout net). MUV-3 points the CLI's credential
 /// resolution at this.
