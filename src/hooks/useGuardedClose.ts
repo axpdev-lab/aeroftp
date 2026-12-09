@@ -85,6 +85,12 @@ const escapeStack: symbol[] = [];
  *  something underneath (the app-wide ESC shortcut, the Settings panel) must
  *  leave the key alone then: it would otherwise take or swallow the ESC meant
  *  for that modal. */
+/** Whether focus sits in a modal that holds it for itself (the lock screen,
+ *  marked `data-focus-lock`): modals below it leave Escape and focus alone. */
+export function isFocusLocked(): boolean {
+  return !!document.activeElement?.closest('[data-focus-lock="true"]');
+}
+
 export function isEscapeClaimed(): boolean {
   return escapeStack.length > 0;
 }
@@ -135,6 +141,10 @@ export function useGuardedClose({ guard, onClose, onAbort, backdrop = 'idle', es
     if (!escape || escapeSuspended || confirmKind) return;
     const handler = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
+      // While the lock screen holds focus, a modal it covers must not take
+      // the key: it would close the Inbox or decline an offer the user
+      // cannot see.
+      if (isFocusLocked()) return;
       if (escapeStack[escapeStack.length - 1] !== tokenRef.current) return;
       e.preventDefault();
       requestClose();

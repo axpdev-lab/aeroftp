@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { useEffect, type RefObject } from 'react';
+import { isFocusLocked } from './useGuardedClose';
 
 const FOCUSABLE_SELECTOR = [
     'a[href]',
@@ -65,7 +66,9 @@ export function useModalFocusTrap(
             }
         };
         document.addEventListener('keydown', onKey, true);
-        (initialFocusRef?.current ?? focusable()[0])?.focus();
+        // A modal mounted under the lock screen (an offer arriving while the
+        // app is locked) waits: focus stays on the unlock form.
+        if (!isFocusLocked()) (initialFocusRef?.current ?? focusable()[0])?.focus();
         return () => {
             document.removeEventListener('keydown', onKey, true);
             // A modal opened above this one (the lock screen) keeps focus when

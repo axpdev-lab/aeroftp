@@ -239,6 +239,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
             role="dialog"
             aria-modal="true"
             aria-label={t('lockScreen.locked')}
+            data-focus-lock="true"
         >
             {lockFeedback}
             {/* Background pattern overlay */}

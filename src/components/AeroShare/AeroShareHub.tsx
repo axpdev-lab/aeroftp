@@ -487,12 +487,17 @@ export function IncomingOfferModal({
   // is drawn above it, so ESC declines the offer the user is looking at and
   // nothing behind it.
   useGuardedClose({ guard: null, onClose: onDecline, escape: true });
+  // Focus moves to the prompt and Tab stays on Accept / Decline: the Inbox
+  // trap below yields while focus is in this modal.
+  const panelRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(panelRef);
 
   // Portaled to <body> after the Inbox portal, at the same tier: drawn above
   // it, where the Inbox would otherwise cover the prompt.
   return createPortal(
     <div className={`fixed inset-0 ${MODAL_Z.elevatedConfirm} flex items-center justify-center bg-black/50`}>
       <div
+        ref={panelRef}
         className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[420px] animate-scale-in"
         role="dialog"
         aria-modal="true"

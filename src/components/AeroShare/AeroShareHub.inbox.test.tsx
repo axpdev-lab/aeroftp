@@ -4,6 +4,8 @@
 // The Inbox opens over the AeroShare dialog. A keyboard user must land in it,
 // stay in it while it is open, and get back to the button that opened it, and
 // a screen reader must announce it by its title (CodeRabbit on #1698).
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -83,6 +85,7 @@ it('lets the lock screen keep Tab while it holds focus', async () => {
     const lock = document.createElement('div');
     lock.setAttribute('role', 'dialog');
     lock.setAttribute('aria-modal', 'true');
+    lock.setAttribute('data-focus-lock', 'true');
     const password = document.createElement('input');
     lock.append(password, document.createElement('button'));
     document.body.append(lock);
@@ -140,6 +143,7 @@ it('leaves focus on the lock screen when the Inbox closes underneath it', async 
     const lock = document.createElement('div');
     lock.setAttribute('role', 'dialog');
     lock.setAttribute('aria-modal', 'true');
+    lock.setAttribute('data-focus-lock', 'true');
     const password = document.createElement('input');
     lock.append(password);
     document.body.append(lock);
@@ -150,4 +154,63 @@ it('leaves focus on the lock screen when the Inbox closes underneath it', async 
     } finally {
         lock.remove();
     }
+});
+
+const offerPrompt = { offer: { transfer_id: 't1', sender_afid: 'afid-2', name: 'b.bin', size: 5, at_ms: 2 } };
+const offerDialog = () => [...document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')]
+    .find(d => d.textContent?.includes('aeroShare.receive.offerTitle'))!;
+
+it('an offer over the Inbox takes focus and keeps Tab on its own buttons', async () => {
+    // Before, focus stayed in the covered Inbox and Tab wrapped there, so a
+    // keyboard user could not reach Accept or Decline (Greptile on #1698).
+    await act(async () => root.render(<InboxModal items={items} receiving={false} onClose={vi.fn()} />));
+    await act(async () => root.render(
+        <>
+            <InboxModal items={items} receiving={false} onClose={vi.fn()} />
+            <IncomingOfferModal prompt={offerPrompt} onAccept={vi.fn()} onDecline={vi.fn()} />
+        </>,
+    ));
+    const offer = offerDialog();
+    expect(offer.contains(document.activeElement)).toBe(true);
+    const buttons = [...offer.querySelectorAll<HTMLElement>('button')];
+    expect(buttons.length).toBe(2);
+    buttons[1].focus();
+    await tab();
+    expect(document.activeElement).toBe(buttons[0]);
+    await tab(true);
+    expect(document.activeElement).toBe(buttons[1]);
+});
+
+it('an offer arriving under the lock screen takes neither focus nor Escape', async () => {
+    const closeInbox = vi.fn();
+    const decline = vi.fn();
+    await act(async () => root.render(<InboxModal items={items} receiving={false} onClose={closeInbox} />));
+    const lock = document.createElement('div');
+    lock.setAttribute('role', 'dialog');
+    lock.setAttribute('aria-modal', 'true');
+    lock.setAttribute('data-focus-lock', 'true');
+    const password = document.createElement('input');
+    lock.append(password);
+    document.body.append(lock);
+    try {
+        password.focus();
+        await act(async () => root.render(
+            <>
+                <InboxModal items={items} receiving={false} onClose={closeInbox} />
+                <IncomingOfferModal prompt={offerPrompt} onAccept={vi.fn()} onDecline={decline} />
+            </>,
+        ));
+        expect(document.activeElement).toBe(password);
+        await escape();
+        expect(decline).not.toHaveBeenCalled();
+        expect(closeInbox).not.toHaveBeenCalled();
+        expect(document.activeElement).toBe(password);
+    } finally {
+        lock.remove();
+    }
+});
+
+it('the real lock screen carries the focus-lock marker the modals below honour', () => {
+    const lockScreen = readFileSync(resolve(__dirname, '../LockScreen.tsx'), 'utf8');
+    expect(lockScreen).toMatch(/aria-modal="true"[^>]*data-focus-lock="true"/);
 });
