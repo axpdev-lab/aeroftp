@@ -182,19 +182,6 @@ pub async fn list_pages_builds(
     Ok(result)
 }
 
-/// Get the latest Pages build.
-pub async fn get_latest_build(
-    client: &mut GitHubHttpClient,
-    owner: &str,
-    repo: &str,
-) -> Result<PagesBuild, GitHubError> {
-    let url = format!(
-        "https://api.github.com/repos/{}/{}/pages/builds/latest",
-        owner, repo
-    );
-    client.get_json(&url).await
-}
-
 /// Request a Pages build (only works for legacy build_type, not GitHub Actions).
 pub async fn request_build(
     client: &mut GitHubHttpClient,
@@ -264,35 +251,4 @@ pub async fn get_health_check(
         owner, repo
     );
     client.get_json(&url).await
-}
-
-/// Enable GitHub Pages on a repository.
-pub async fn create_pages_site(
-    client: &mut GitHubHttpClient,
-    owner: &str,
-    repo: &str,
-    source_branch: &str,
-    source_path: &str,
-    build_type: &str,
-) -> Result<PagesSite, GitHubError> {
-    let url = format!("https://api.github.com/repos/{}/{}/pages", owner, repo);
-    let body = serde_json::json!({
-        "source": {
-            "branch": source_branch,
-            "path": source_path,
-        },
-        "build_type": build_type,
-    });
-    client.post_json(&url, &body).await
-}
-
-/// Disable GitHub Pages on a repository.
-pub async fn delete_pages_site(
-    client: &mut GitHubHttpClient,
-    owner: &str,
-    repo: &str,
-) -> Result<(), GitHubError> {
-    let url = format!("https://api.github.com/repos/{}/{}/pages", owner, repo);
-    client.delete(&url).await?;
-    Ok(())
 }

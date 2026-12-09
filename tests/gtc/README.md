@@ -94,7 +94,7 @@ single-line summary it emits on stderr, and produces one parity cell.
 Test binary requirements (same as the cargo integration suite):
 - axpbuntu lab credentials in the vault (admin SFTP + FTP + S3/MinIO).
 - ~64 MiB free at `$TMPDIR` for the round-trip files.
-- WAN reachability to `49.13.171.110` (no firewall blocking SSH/FTP/S3).
+- WAN reachability to the axpbuntu lab host (no firewall blocking SSH/FTP/S3).
 
 | cell key            | engine                            | protocol  | floor | ceiling | rationale                                       |
 |---------------------|-----------------------------------|-----------|-------|---------|-------------------------------------------------|

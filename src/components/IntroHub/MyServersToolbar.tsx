@@ -1,4 +1,3 @@
-import * as React from 'react';
 import { LayoutGrid, List, Eye, EyeOff, Activity, ArrowRightLeft, Gauge, AtSign, Rows3, Rows2, HardDrive, UserPlus } from 'lucide-react';
 import { ImportExportIcon } from '../icons/ImportExportIcon';
 import { useTranslation } from '../../i18n';

@@ -8775,6 +8775,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_chacha"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e6af7f3e25ded52c41df4e0b1af2d047e45896c2f3281792ed68a1c243daedb"
+dependencies = [
+ "ppv-lite86",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9330,6 +9340,7 @@ dependencies = [
  "sha2 0.11.3",
  "sha3 0.12.0",
  "signature 3.0.0",
+ "sntrup-kem",
  "spki 0.8.1",
  "ssh-encoding",
  "ssh-key",
@@ -10589,6 +10600,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "sntrup-kem"
+version = "0.1.0-rc.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86b48594a12d974c3918201c617b839e60a0a493fbc19a137047972b3fca5ff0"
+dependencies = [
+ "ctutils",
+ "hex",
+ "rand 0.10.4",
+ "rand_chacha 0.10.0",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]

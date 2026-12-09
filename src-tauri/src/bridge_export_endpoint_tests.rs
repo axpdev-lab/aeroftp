@@ -212,6 +212,7 @@ fn mc_alias_url_is_one_scheme_and_the_real_endpoint() {
 
 #[test]
 fn aws_config_has_the_minio_endpoint_and_path_addressing() {
+    let _env = crate::test_env::lock();
     let profiles = [minio()];
     let dir = tmp("aws");
     std::fs::create_dir_all(&dir).unwrap();

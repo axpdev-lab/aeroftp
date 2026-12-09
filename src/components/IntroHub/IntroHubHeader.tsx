@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { createPortal } from 'react-dom';
-import { Server, PlusCircle, Cloud, FolderOpen, Search, X } from 'lucide-react';
+import { Server, PlusCircle, Cloud, FolderOpen, X } from 'lucide-react';
 import { ProtocolIcon } from '../ProtocolSelector';
 import { PROVIDER_LOGOS } from '../ProviderLogos';
 import { useTranslation } from '../../i18n';

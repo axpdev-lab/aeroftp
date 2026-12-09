@@ -23,7 +23,7 @@ export type ArchiveLock = { encrypted: boolean; weak: boolean } | null;
 
 const IMAGE_EXTENSIONS = /\.(jpg|jpeg|png|gif|svg|webp|bmp|ico)$/i;
 
-/** Soglia minima per attivare la virtualizzazione (coerente con VirtualFileList) */
+/** Minimum item count before enabling virtualization. */
 const VIRTUALIZE_THRESHOLD = 100;
 
 interface LargeIconsGridProps {

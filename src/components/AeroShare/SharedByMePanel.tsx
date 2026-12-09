@@ -18,7 +18,6 @@
  * events and an on-demand re-pull after each action.
  */
 
-import * as React from 'react';
 import { useCallback, useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { FolderUp, Share2, Square, Play, Trash2, Users } from 'lucide-react';

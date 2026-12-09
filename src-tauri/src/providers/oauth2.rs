@@ -2816,12 +2816,6 @@ pub async fn bind_callback_listener_on_port(
     Ok((listener, actual_port))
 }
 
-/// Bind the OAuth2 callback listener on an ephemeral port.
-/// Returns the listener and the actual port assigned by the OS.
-pub async fn bind_callback_listener() -> Result<(tokio::net::TcpListener, u16), ProviderError> {
-    bind_callback_listener_on_port(0).await
-}
-
 /// Read only the `state` parameter out of a callback request, without failing on
 /// anything else in it.
 ///
