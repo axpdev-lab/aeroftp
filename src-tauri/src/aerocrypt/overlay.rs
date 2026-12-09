@@ -41,8 +41,7 @@ use super::keyslots::{
     MIN_ARGON2_TIME, VERSION_V4,
 };
 use super::recovery::{
-    generate_recovery_code, looks_like_recovery_code, parse_recovery_code, vault_prefix_from_id,
-    RecoveryCode,
+    generate_recovery_code, looks_like_recovery_code, parse_recovery_code, RecoveryCode,
 };
 use super::{
     decrypt_with_aad, derive_base_kek, encrypt_with_aad, hkdf_expand, random_array, unwrap_key,
@@ -1801,11 +1800,6 @@ pub fn ensure_recovery_slot_if_needed(
     let (material, code) = build_recovery_slot_material(vault_id, new_id, None)?;
     let marker = add_slot(cfg, vk, epoch_key, material)?;
     Ok(Some((marker, code)))
-}
-
-/// Public vault_prefix helper re-exported for CLI/GUI binding display.
-pub fn recovery_vault_prefix(vault_id: &[u8; VAULT_ID_SIZE]) -> String {
-    vault_prefix_from_id(vault_id)
 }
 
 #[allow(dead_code)]

@@ -5,7 +5,7 @@
  * Utils index - re-exports all utility functions
  */
 
-export { formatBytes, formatSize, formatSpeed, formatETA, formatDate, formatDateCompact, parseHumanSize } from './formatters';
-export { getFileIcon, getFileIconColor } from './fileIcons';
+export { formatBytes, formatSize, formatSpeed, formatETA, formatDate, parseHumanSize } from './formatters';
+export { getFileIcon } from './fileIcons';
 export { logger } from './logger';
 export { isWindowsDriveRoot, parentLocalPath } from './parentLocalPath';

@@ -199,46 +199,6 @@ export interface ProviderConfig {
 // Connection Parameters (runtime)
 // ============================================================================
 
-export interface ProviderConnectionParams {
-    /** Provider ID (or 'custom-webdav', 'custom-s3') */
-    providerId: string;
-
-    /** Base protocol */
-    protocol: BaseProtocol;
-
-    /** Server hostname */
-    server: string;
-
-    /** Port number */
-    port?: number;
-
-    /** Username or Access Key */
-    username: string;
-
-    /** Password or Secret Key */
-    password: string;
-
-    /** Display name for this connection */
-    displayName?: string;
-
-    /** S3-specific options */
-    s3Options?: {
-        bucket: string;
-        region: string;
-        endpoint?: string;
-        pathStyle?: boolean;
-    };
-
-    /** WebDAV-specific options */
-    webdavOptions?: {
-        basePath?: string;
-        useHttps?: boolean;
-    };
-
-    /** Initial path to navigate to */
-    initialPath?: string;
-}
-
 // ============================================================================
 // Provider Registry Interface
 // ============================================================================

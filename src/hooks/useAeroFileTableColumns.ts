@@ -13,8 +13,6 @@ export type AeroFileLocalColId = 'name' | 'size' | 'type' | 'encryption' | 'comp
 export type AeroFileRemoteColId = 'name' | 'size' | 'type' | 'encryption' | 'permissions' | 'modified';
 export type AeroFileSortableColId = 'name' | 'size' | 'type' | 'modified';
 
-export type AeroFileSort = TableSort<AeroFileSortableColId>;
-
 const LOCAL_COLUMNS: TableColumnDef<AeroFileLocalColId>[] = [
     { id: 'name', labelKey: 'browser.name', sortable: true, defaultVisible: true, defaultWidth: 320, minWidth: 140, pinnedStart: true },
     { id: 'size', labelKey: 'browser.size', sortable: true, defaultVisible: true, defaultWidth: 96, minWidth: 70 },
@@ -35,9 +33,6 @@ const REMOTE_COLUMNS: TableColumnDef<AeroFileRemoteColId>[] = [
 
 const SORTABLE_LOCAL: AeroFileSortableColId[] = ['name', 'size', 'type', 'modified'];
 const SORTABLE_REMOTE: AeroFileSortableColId[] = ['name', 'size', 'type', 'modified'];
-
-export const AERO_FILE_LOCAL_COLUMNS = LOCAL_COLUMNS;
-export const AERO_FILE_REMOTE_COLUMNS = REMOTE_COLUMNS;
 
 export type AeroFileLocalTableColumns = UseTableColumnsResult<AeroFileLocalColId>;
 export type AeroFileRemoteTableColumns = UseTableColumnsResult<AeroFileRemoteColId>;
