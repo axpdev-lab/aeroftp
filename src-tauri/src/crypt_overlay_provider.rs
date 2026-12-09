@@ -6091,6 +6091,56 @@ pub(crate) mod tests {
         assert_eq!(server.body("/dav/plain.txt").unwrap(), b"quarterly figures");
     }
 
+    /// A full-root path written with a `.` step or a doubled slash names the
+    /// same folder as the plain spelling: the overlay encodes it under the
+    /// folder, never under the root a second time. A path beside the folder
+    /// stays as written.
+    #[tokio::test]
+    async fn a_dotted_or_doubled_full_root_path_is_the_folder() {
+        let keys = rclone_keys(FilenameEncryption::Standard, true, "");
+        let encoded = keys.encode_name("report.txt", false).unwrap();
+        let server = NextcloudStandIn::start(&[("Vault", true), ("Public", true)]).await;
+        let webdav = server.provider(&server.origin).await;
+        let mut overlay =
+            CryptOverlayProvider::new(Box::new(webdav), keys, &format!("{NC_ROOT}Vault"));
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("report.txt");
+        std::fs::write(&local, b"quarterly figures").unwrap();
+        for target in [
+            format!("/.{NC_ROOT}Vault/report.txt"),
+            "/remote.php//dav/files/user/Vault/report.txt".to_string(),
+            format!("{NC_ROOT}./Vault//report.txt"),
+            "/Vault/report.txt".to_string(),
+            format!("{NC_ROOT}Vault/report.txt"),
+        ] {
+            server.seen.lock().unwrap().clear();
+            overlay
+                .upload(local.to_str().unwrap(), &target, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                server.puts(),
+                vec![format!("{NC_ROOT}Vault/{encoded}")],
+                "{target}"
+            );
+        }
+        for target in [
+            format!("/.{NC_ROOT}Public/report.txt"),
+            "/Public/report.txt".to_string(),
+        ] {
+            server.seen.lock().unwrap().clear();
+            overlay
+                .upload(local.to_str().unwrap(), &target, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                server.puts(),
+                vec![format!("{NC_ROOT}Public/report.txt")],
+                "{target}"
+            );
+        }
+    }
+
     /// A folder inside the start folder can be entered in every spelling the
     /// overlay hands the session: under a URL that already ends in the files
     /// root with the start folder saved in the full form, and under a start

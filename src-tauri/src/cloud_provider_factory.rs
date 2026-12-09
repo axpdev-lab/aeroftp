@@ -4106,6 +4106,45 @@ mod tests {
         }
     }
 
+    /// The old Jianguoyun preset saved `/dav/` under a server URL already
+    /// ending in `/dav`: AeroCloud opens a plain profile at the root, as the
+    /// CLI and the GUI do, and keeps `/dav/` for a profile with an encrypted
+    /// folder bound, where its overlay is anchored. Under a server URL without
+    /// that path, `/dav` is a folder of its own.
+    #[test]
+    fn an_old_preset_jianguoyun_aerocloud_root_follows_the_binding() {
+        for (host, bound, root) in [
+            ("https://dav.jianguoyun.com/dav", false, "/"),
+            ("https://dav.jianguoyun.com/dav", true, "/dav/"),
+            ("https://dav.jianguoyun.com", false, "/dav/"),
+            ("https://dav.jianguoyun.com", true, "/dav/"),
+        ] {
+            let mut profile = serde_json::json!({
+                "protocol": "webdav",
+                "providerId": "jianguoyun",
+                "host": host,
+                "initialPath": "/dav/",
+            });
+            if bound {
+                profile["aeroCryptOverlay"] =
+                    serde_json::json!({ "enabled": true, "kind": "rclone-crypt" });
+            }
+            assert_eq!(profile_root(&profile).unwrap(), root, "{host} {bound}");
+            assert_eq!(
+                crate::profile_loader::profile_start_folder(&profile),
+                root,
+                "{host} {bound}"
+            );
+            if bound {
+                assert_eq!(
+                    crate::crypt_overlay_provider::profile_overlay_scope(&profile),
+                    root,
+                    "{host}"
+                );
+            }
+        }
+    }
+
     /// AeroCloud reads its root from the shared case table like every other
     /// reader: the user name as stored, or the template when it is refused.
     #[test]

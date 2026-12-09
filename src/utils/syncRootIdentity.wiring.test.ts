@@ -51,7 +51,7 @@ async function runnerPairs(localRoot: string, remoteRoot: string, isLocalLocal: 
     return { intent: pair('sync_intent_snapshot_cmd'), begin: pair('sync_intent_begin_cmd'), index: pair('load_sync_index_cmd'), journal: [journal.local_path, journal.remote_path] };
 }
 
-function openAeroSync(roots: { local: string; right: string; localLocal: boolean }) {
+function openAeroSync(roots: { local: string; right: string; localLocal: boolean }, overrides: Record<string, unknown> = {}) {
     const invoke = vi.fn(async (cmd: string, _args?: Record<string, unknown>) =>
         cmd.startsWith('compare_') || cmd === 'provider_compare_directories' ? { differences: [], summary: {}, modify_window: 0 } : null);
     const context = {
@@ -72,6 +72,7 @@ function openAeroSync(roots: { local: string; right: string; localLocal: boolean
         profileStartAndScope, liveConnectionParams: { username: 'u' },
         // The saved profiles, for the server URL and the binding the CLI reads.
         endpointSelectorProfiles: [],
+        ...overrides,
     };
     const open = new Function(...Object.keys(context), `${openCode}; return openAeroSync;`)(...Object.values(context));
     open('compare', [], '.versions', true);
@@ -146,5 +147,29 @@ describe('one pair identity for Compare and the runner', () => {
         const [cmd, args] = invoke.mock.calls[0];
         expect(cmd).toBe('delete_sync_journal_cmd');
         expect([args!.localPath, args!.remotePath]).toEqual(runner.journal);
+    });
+});
+
+describe('the start folder the Plan offers to the CLI', () => {
+    // An old-preset Jianguoyun profile saved `/dav/` under a server URL already
+    // ending in `/dav`: the CLI opens a plain one at the root and keeps `/dav/`
+    // for one with an encrypted folder bound, so the Plan offers the folder the
+    // CLI reaches. The server URL and the binding come from the saved profile;
+    // the live server stands in when the saved profile is not in the list. The
+    // root is no folder of its own: the Plan gets none, as for any root.
+    const jianguoyun = { id: 'A', name: 'A', protocol: 'webdav', providerId: 'jianguoyun', initialPath: '/dav/', savedProfileId: 'A' };
+    it.each([
+        ['a plain profile', [{ id: 'A', host: 'https://dav.jianguoyun.com/dav' }], 'https://elsewhere.example', undefined],
+        ['a bound profile', [{ id: 'A', host: 'https://dav.jianguoyun.com/dav', aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt' } }], 'https://elsewhere.example', '/dav/'],
+        ['a profile on a server URL without /dav', [{ id: 'A', host: 'https://dav.jianguoyun.com' }], 'https://dav.jianguoyun.com/dav', '/dav/'],
+        ['a profile missing from the list, on the live server', [], 'https://dav.jianguoyun.com/dav', undefined],
+    ] as const)('offers %s the folder the CLI opens', (_label, profiles, server, expected) => {
+        const setAeroSync = vi.fn();
+        openAeroSync({ local: '/home/u/work', right: '/', localLocal: false }, {
+            activeUnifiedRemoteProfile: jianguoyun, endpointSelectorProfiles: profiles,
+            liveConnectionParams: { username: 'u', server }, setAeroSync,
+        });
+        const opened = setAeroSync.mock.calls[0][0] as { context: { activeProfileInitialPath?: string } };
+        expect(opened.context.activeProfileInitialPath).toBe(expected);
     });
 });

@@ -54,9 +54,10 @@ function fixture(mode: Mode, options: {
   storageInfoFails?: boolean;
   /** The figure the saved profile already holds from an earlier scan. */
   lastQuota?: { used: number; total: number; usedSource: string };
-  /** The saved profile's preset, account name and crypt binding. */
+  /** The saved profile's preset, account name, server URL and crypt binding. */
   providerId?: string;
   username?: string;
+  host?: string;
   cryptBound?: boolean;
 } = {}) {
   const holdFirstProfileRead = options.holdFirstProfileRead ?? true;
@@ -66,7 +67,7 @@ function fixture(mode: Mode, options: {
   const profilesPending = new Promise<unknown[]>(resolve => { release = resolve; });
   const protocol = options.protocol ?? 'webdav';
   const profile = { id: 'A', protocol, initialPath: options.initialPath ?? '/A',
-    providerId: options.providerId, username: options.username,
+    providerId: options.providerId, username: options.username, host: options.host,
     aeroCryptOverlay: options.cryptBound ? { enabled: true, kind: 'rclone-crypt' } : undefined,
     options: { autoScanUsedOnConnect: true }, lastQuota: options.lastQuota };
   const params = { protocol, savedServerId: 'A', username: options.username,
@@ -418,6 +419,26 @@ describe('App used-storage scan root', () => {
   ] as const)('a Murena profile saved at %s (crypt %s) scans from %s', async (initialPath, cryptBound, root) => {
     const f = fixture('no quota API', { holdFirstProfileRead: false, initialPath,
       providerId: 'murena', username: 'alice', cryptBound });
+    await (f.runtime.scan as (options: { automatic: boolean }) => Promise<void>)({ automatic: false });
+    const roots = f.invoke.mock.calls
+      .filter(([command]) => command === 'provider_scan_used')
+      .map(([, args]) => (args as { path: string }).path);
+    expect(roots).toEqual([root]);
+  });
+
+  // The old Jianguoyun preset saved `/dav/` under a server URL already ending
+  // in `/dav`: a plain profile opens the root, so the scan starts there; a
+  // profile with an encrypted folder bound keeps `/dav/`, as its connection
+  // does. Under a server URL without that path, `/dav` is a folder of its own.
+  it.each([
+    ['https://dav.jianguoyun.com/dav', '/dav/', false, '/'],
+    ['https://dav.jianguoyun.com/dav/', '/dav', false, '/'],
+    ['https://dav.jianguoyun.com/dav', '/dav/', true, '/dav/'],
+    ['https://dav.jianguoyun.com/dav', '/dav/projects', false, '/dav/projects'],
+    ['https://dav.jianguoyun.com', '/dav/', false, '/dav/'],
+  ] as const)('a Jianguoyun profile on %s saved at %s (crypt %s) scans from %s', async (host, initialPath, cryptBound, root) => {
+    const f = fixture('no quota API', { holdFirstProfileRead: false, initialPath,
+      providerId: 'jianguoyun', host, cryptBound });
     await (f.runtime.scan as (options: { automatic: boolean }) => Promise<void>)({ automatic: false });
     const roots = f.invoke.mock.calls
       .filter(([command]) => command === 'provider_scan_used')
