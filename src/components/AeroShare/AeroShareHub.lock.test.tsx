@@ -58,6 +58,26 @@ const showLock = () => {
     return { lock, password };
 };
 
+it('Escape on the unlock form leaves the Inbox open and focus on the password', async () => {
+    // Open the Inbox from the keyboard, lock, press Escape on the password
+    // input: the covered Inbox must not close and hand focus back to its
+    // opener behind the lock screen (CodeRabbit on #1698). Then the Inbox
+    // unmounting under the lock must not move focus either.
+    const opener = document.createElement('button');
+    document.body.append(opener);
+    opener.focus();
+    const closeInbox = vi.fn();
+    await act(async () => root.render(<InboxModal items={items} receiving={false} onClose={closeInbox} />));
+    const { password } = showLock();
+    password.focus();
+    await key('Escape');
+    expect(closeInbox).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(password);
+    await act(async () => root.render(<></>));
+    expect(document.activeElement).toBe(password);
+    opener.remove();
+});
+
 it('a click on the lock backdrop (focus on body) does not let Escape or Tab reach the Inbox', async () => {
     const closeInbox = vi.fn();
     await act(async () => root.render(<InboxModal items={items} receiving={false} onClose={closeInbox} />));
