@@ -522,11 +522,12 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 
 # Every `unsafe` block states, in a `// SAFETY:` comment directly above it, why
 # the callee's preconditions hold at that site. CI runs Clippy with
-# `-D warnings` on this crate with default features on Linux, and with default
-# and no default features on Windows, so a new undocumented block in those
-# builds fails CI. Code compiled only on macOS, only on Linux without the
-# default features, or only when build.rs finds the system libmtp (cfg
-# `mtp_libmtp`, absent on the CI runners) is not linted by CI.
+# `-D warnings` on this crate with default features on Linux, where the
+# linux-validate job installs libmtp-dev so build.rs sets cfg `mtp_libmtp` and
+# the libmtp backend is linted too, and with default and no default features
+# on Windows, so a new undocumented block in those builds fails CI. Code
+# compiled only on macOS or only on Linux without the default features is not
+# linted by CI.
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"
 
