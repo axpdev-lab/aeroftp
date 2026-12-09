@@ -3068,6 +3068,7 @@ where
     let mut config = params.to_provider_config_for_user(owner.user())?;
     owner.validate()?;
     let _ = account_stamp.set(crate::profile_loader::account_stamp(
+        config.username.as_deref(),
         config.password.as_deref(),
         config.extra.get("filen_api_key").map(String::as_str),
     ));
@@ -17391,6 +17392,7 @@ mod tests {
             serde_json::json!({
                 "message": "Connected to x via github",
                 "warnings": ["this connection's"],
+                "account_stamp": "",
             })
         );
         assert_eq!(
@@ -20588,6 +20590,31 @@ mod tests {
             .to_provider_config_reading(None, &locked)
             .unwrap_err();
         assert!(err.contains("the vault is locked"), "{err}");
+    }
+
+    /// The form stores a password raw, so a saved password that happens to
+    /// parse as JSON reconnects byte for byte: a numeric password keeps its
+    /// digits and an object with no credential field is not emptied.
+    #[test]
+    fn a_saved_connect_preserves_a_raw_password_that_parses_as_json() {
+        let mut params = s3_params(None);
+        params.username = "alice".to_string();
+        params.password = String::new();
+        params.profile_id = Some("srv_raw".to_string());
+        params.use_saved_credential = Some(true);
+        for raw in ["12345", r#"{"notasecret":1}"#] {
+            let vault = |key: &str| {
+                assert_eq!(key, "server_srv_raw");
+                Ok(Some(raw.to_string()))
+            };
+            let config = params.to_provider_config_reading(None, &vault).unwrap();
+            assert_eq!(
+                config.password.as_deref(),
+                Some(raw),
+                "the stored raw password {raw} must reach the reconnect unchanged"
+            );
+            assert_eq!(config.username.as_deref(), Some("alice"));
+        }
     }
 
     /// The saved username is the one every username-based option is built

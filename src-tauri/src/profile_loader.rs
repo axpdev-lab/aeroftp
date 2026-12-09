@@ -679,8 +679,27 @@ pub fn apply_cloudinary_profile_defaults(
 /// profile's. Shared by the MCP pool and AeroCloud, which both connect a
 /// profile without a form.
 pub fn parse_server_credential(raw: &str, profile_username: &str) -> (String, String) {
-    match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(serde_json::Value::Object(obj)) => {
+    // A structured record is an object that carries a credential field: one
+    // of the keys the writers of this entry use. Anything else is the bare
+    // password itself, even when it parses as JSON: a password the user
+    // typed as `{"notasecret":1}` or `12345` is stored raw by the form and
+    // must reach the server exactly as entered, not dropped to an empty
+    // password.
+    let parsed = serde_json::from_str::<serde_json::Value>(raw).ok();
+    // A JSON string is the stored form of some writers and is decoded, so an
+    // escaped quote stays a quote.
+    if let Some(serde_json::Value::String(secret)) = &parsed {
+        return (profile_username.to_string(), secret.clone());
+    }
+    let structured = parsed
+        .and_then(|value| value.as_object().cloned())
+        .filter(|obj| {
+            ["username", "password", "access_token", "api_key"]
+                .iter()
+                .any(|key| obj.get(*key).and_then(|v| v.as_str()).is_some())
+        });
+    match structured {
+        Some(obj) => {
             let username = obj
                 .get("username")
                 .and_then(|v| v.as_str())
@@ -696,11 +715,7 @@ pub fn parse_server_credential(raw: &str, profile_username: &str) -> (String, St
                 .to_string();
             (username, secret)
         }
-        // A JSON string is decoded, so an escaped quote stays a quote.
-        Ok(serde_json::Value::String(secret)) => (profile_username.to_string(), secret),
-        // Any other JSON scalar (a numeric password parses as a number) and
-        // anything that is not JSON is the bare secret itself.
-        Ok(_) | Err(_) => (profile_username.to_string(), raw.to_string()),
+        None => (profile_username.to_string(), raw.to_string()),
     }
 }
 
@@ -769,13 +784,19 @@ where
         .filter(|key| !key.is_empty()))
 }
 
-/// A stamp of the secrets a connect logged in with, for the page to tell two
-/// logins of one saved profile apart without holding them: the same password
-/// and Filen API key give the same stamp for as long as the app runs, any
-/// other pair another one. It is an HMAC-SHA256 under a key drawn at first
-/// use and kept in this process only, so the stamp does not carry the
-/// secrets and means nothing in another run.
-pub fn account_stamp(password: Option<&str>, filen_api_key: Option<&str>) -> String {
+/// A stamp of the account a connect logged in with, for the page to tell two
+/// logins of one saved profile apart without holding them: the same resolved
+/// username, password and Filen API key give the same stamp for as long as
+/// the app runs, any other account another one. The username is part of it
+/// because a saved credential can override the profile's username: the same
+/// password under another resolved username is another account. It is an
+/// HMAC-SHA256 under a key drawn at first use and kept in this process only,
+/// so the stamp does not carry the secrets and means nothing in another run.
+pub fn account_stamp(
+    username: Option<&str>,
+    password: Option<&str>,
+    filen_api_key: Option<&str>,
+) -> String {
     use hmac::{Hmac, Mac};
     use rand::RngCore;
     static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
@@ -787,7 +808,11 @@ pub fn account_stamp(password: Option<&str>, filen_api_key: Option<&str>) -> Str
     let mut mac =
         <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
     // Each field goes in with its length, so a key is not a longer password.
-    for field in [password.unwrap_or(""), filen_api_key.unwrap_or("")] {
+    for field in [
+        username.unwrap_or(""),
+        password.unwrap_or(""),
+        filen_api_key.unwrap_or(""),
+    ] {
         mac.update(&(field.len() as u64).to_le_bytes());
         mac.update(field.as_bytes());
     }
@@ -1291,22 +1316,66 @@ mod tests {
         assert!(err.contains("partition locked"), "{err}");
     }
 
-    /// The account stamp is the same for the same secrets and another for
-    /// any other, and it does not carry them.
+    /// The account stamp is the same for the same account and another for
+    /// any other, and it does not carry the secrets. The resolved username
+    /// is part of the account: a saved credential that overrides it changes
+    /// the stamp even when the password is unchanged.
     #[test]
-    fn an_account_stamp_follows_the_secrets_without_carrying_them() {
-        let stamp = account_stamp(Some("hunter2-secret"), None);
-        assert_eq!(stamp, account_stamp(Some("hunter2-secret"), None));
+    fn an_account_stamp_follows_the_account_without_carrying_its_secrets() {
+        let stamp = account_stamp(Some("alice"), Some("hunter2-secret"), None);
+        assert_eq!(
+            stamp,
+            account_stamp(Some("alice"), Some("hunter2-secret"), None)
+        );
         assert_eq!(stamp.len(), 32);
         assert!(!stamp.contains("hunter2"), "{stamp}");
-        assert_ne!(stamp, account_stamp(Some("hunter3-secret"), None));
-        assert_ne!(stamp, account_stamp(Some("hunter2-secret"), Some("key")));
-        // The two fields are told apart: a key is not a longer password.
+        assert!(!stamp.contains("alice"), "{stamp}");
         assert_ne!(
-            account_stamp(Some("ab"), Some("c")),
-            account_stamp(Some("a"), Some("bc"))
+            stamp,
+            account_stamp(Some("alice"), Some("hunter3-secret"), None)
         );
-        assert_eq!(account_stamp(None, None), account_stamp(Some(""), Some("")));
+        assert_ne!(
+            stamp,
+            account_stamp(Some("alice"), Some("hunter2-secret"), Some("key"))
+        );
+        // Another resolved username under the same password is another account.
+        assert_ne!(
+            stamp,
+            account_stamp(Some("bob"), Some("hunter2-secret"), None)
+        );
+        // The fields are told apart: a key is not a longer password, and a
+        // username is not the start of one.
+        assert_ne!(
+            account_stamp(Some("alice"), Some("ab"), Some("c")),
+            account_stamp(Some("alice"), Some("a"), Some("bc"))
+        );
+        assert_ne!(
+            account_stamp(Some("ab"), Some("c"), None),
+            account_stamp(Some("a"), Some("bc"), None)
+        );
+        assert_eq!(
+            account_stamp(None, None, None),
+            account_stamp(Some(""), Some(""), Some(""))
+        );
+    }
+
+    /// A password the form stored raw reaches a saved reconnect unchanged,
+    /// even when the raw text parses as JSON: a number stays its digits and
+    /// an object with no credential field is not a structured record.
+    #[test]
+    fn a_raw_password_that_parses_as_json_is_the_password_itself() {
+        for raw in ["12345", r#"{"notasecret":1}"#] {
+            let saved = saved_profile_credential("srv_1", "alice", |key| {
+                assert_eq!(key, "server_srv_1");
+                Ok(Some(raw.to_string()))
+            })
+            .unwrap();
+            assert_eq!(
+                saved,
+                Some(("alice".to_string(), raw.to_string())),
+                "the stored raw password {raw} must reconnect unchanged"
+            );
+        }
     }
     use serde_json::json;
 

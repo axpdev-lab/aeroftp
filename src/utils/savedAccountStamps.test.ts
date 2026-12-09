@@ -29,6 +29,16 @@ describe('savedAccountStamp', () => {
     expect(savedAccountStamp('srv-stamp-3')).toBe('');
   });
 
+  it('a typed-password login does not inherit the stamp a saved login recorded', () => {
+    // Typed A, then a saved login of the same profile records its stamp,
+    // then typed A again: the typed connection holds its password itself,
+    // so its stamp stays empty in both modes of the lookup.
+    expect(savedAccountStamp('srv-stamp-5', false)).toBe('');
+    noteSavedAccountStamp({ use_saved_credential: true, profile_id: 'srv-stamp-5' }, { account_stamp: 'stamp-a' });
+    expect(savedAccountStamp('srv-stamp-5', true)).toBe('stamp-a');
+    expect(savedAccountStamp('srv-stamp-5', false)).toBe('');
+  });
+
   it('a later login replaces the stamp', () => {
     noteSavedAccountStamp({ use_saved_credential: true, profile_id: 'srv-stamp-4' }, { account_stamp: 'first' });
     noteSavedAccountStamp({ use_saved_credential: true, profile_id: 'srv-stamp-4' }, { account_stamp: 'second' });

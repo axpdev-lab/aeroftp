@@ -645,6 +645,42 @@ it('connects the AeroCloud profile with its saved credential staying in Rust', a
   }));
 });
 
+it('keeps the live typed identity when an AeroCloud open reuses that connection', async () => {
+  // The connection on screen is a typed login B of the AeroCloud profile:
+  // the open reuses it (no new connect), so the params it installs must
+  // name password B and a page-held credential, not the saved profile's
+  // empty saved password. A saved-credential login (the control) installs
+  // the cloud params as built.
+  const invoke = vi.fn(async (command: string) => {
+    if (command === 'get_cloud_config') return CLOUD_CONFIG;
+    if (command === 'provider_change_dir' || command === 'provider_list_files') return { files: [], current_path: '/cloud' };
+    if (command === 'get_local_files') return [];
+    return 0;
+  });
+  const reuseWith = async (liveConnectionParams: Record<string, unknown>) => {
+    const runConnect = vi.fn(async () => undefined);
+    const opened = await cloudTabApp({
+      invoke, runConnect, backendServesTabOnScreen: () => true, liveConnectionParams,
+    });
+    await opened.handleCloudTabClick();
+    expect(runConnect).not.toHaveBeenCalled();
+    return opened.spy('setConnectionParams').mock.calls.map(([params]) => params as Record<string, unknown>);
+  };
+
+  const typed = await reuseWith({
+    server: 'dav.example.test', protocol: 'webdav', port: 443, username: 'u',
+    password: 'key-b', savedServerId: 'srv_a', useSavedCredential: false,
+  });
+  expect(typed.some(params => params.password === 'key-b' && params.useSavedCredential === false && params.savedServerId === 'srv_a')).toBe(true);
+  expect(typed.some(params => params.password === '' && params.useSavedCredential === true)).toBe(false);
+
+  const saved = await reuseWith({
+    server: 'dav.example.test', protocol: 'webdav', port: 443, username: 'u',
+    password: '', savedServerId: 'srv_a', useSavedCredential: true,
+  });
+  expect(saved.some(params => params.password === '' && params.useSavedCredential === true && params.savedServerId === 'srv_a')).toBe(true);
+});
+
 it('opens docs under the login folder from a kept session standing in /home/u/other', async () => {
   // App's own placement and reuse rule, run as the control runs them.
   const { mayReuseForAeroCloud } = await import('./liveConnection');

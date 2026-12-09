@@ -299,6 +299,24 @@ describe('a queued transfer', () => {
         expect(fns.queuedTargetProblem(fns.snapshotQueuedTarget())).toBeNull();
     });
 
+    // A typed-password connection of a saved profile holds its password in
+    // the page, so a saved login of that profile in between records a stamp
+    // the typed connection never had: the transfer queued on the typed
+    // login still runs on the same typed login after it.
+    it('a typed-password target is not refused by a saved login of the same profile in between', async () => {
+        const { fns } = await targetChecks(queued);
+        const target = fns.snapshotQueuedTarget();
+        expect(target.accountStamp).toBe('');
+        expect(fns.queuedTargetProblem(target)).toBeNull();
+        // Saved login of the same profile (same password A in the vault):
+        // it records a stamp the typed connection does not carry.
+        noteSavedAccountStamp({ use_saved_credential: true, profile_id: 'profile-1' }, { account_stamp: 'stamp-a' });
+        expect(fns.queuedTargetProblem(target)).toBeNull();
+        // Another saved login, another stamp: still not this target's account.
+        noteSavedAccountStamp({ use_saved_credential: true, profile_id: 'profile-1' }, { account_stamp: 'stamp-b' });
+        expect(fns.queuedTargetProblem(target)).toBeNull();
+    });
+
     // Filen logs in with an API key the target comparison leaves out as a
     // credential: another key is another account.
     it.each(['filen_api_key', 'accessKey', 'apiKey', 'clientSecret', 'sasToken'])('refuses another %s, which picks the account', async (key) => {

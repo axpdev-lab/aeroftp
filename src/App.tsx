@@ -11089,8 +11089,16 @@ const App: React.FC = () => {
             // The AeroCloud tab has no session of its own, so
             // with the tab deselected the form state is what names its
             // connection (resolveLiveConnectionParams): give it the cloud's
-            // params, as the reconnect below does.
-            setConnectionParams(connParams);
+            // params, as the reconnect below does. The live login's own
+            // credential identity stays, though: the cloud params describe
+            // the saved profile, and installing their empty saved password
+            // over a typed login would let a queued write bound to the
+            // saved account run on the typed one, whose backend connection
+            // this reuse keeps. A saved-credential login is the login the
+            // cloud params name, so they stand as built.
+            setConnectionParams(liveConnectionParams.useSavedCredential === true
+              ? connParams
+              : { ...connParams, password: liveConnectionParams.password || '', useSavedCredential: liveConnectionParams.useSavedCredential });
           } else {
             logger.debug('The live backend changed while its older connects were cancelled, reconnecting to cloud server...');
           }
@@ -12768,7 +12776,7 @@ const App: React.FC = () => {
     sessionId: activeSessionId,
     connection: connectionNumberOf(liveConnectionParams),
     oauthLogins: oauthLoginCount(oauthLoginKey(liveConnectionParams.protocol, liveProfileId())),
-    accountStamp: savedAccountStamp(liveProfileId()),
+    accountStamp: savedAccountStamp(liveProfileId(), liveConnectionParams.useSavedCredential === true),
     overlay: liveOverlay(),
     aeroVault: aeroVaultSessionRef.current?.sessionId ?? null,
   }));
@@ -12844,7 +12852,7 @@ const App: React.FC = () => {
     // and the account stamp is what tells a changed saved password (a new
     // login since the batch was queued) apart from the same account.
     if ((liveConnectionParams.password || '') !== (queuedFor.params.password || '')
-      || savedAccountStamp(liveProfileId()) !== queuedFor.accountStamp
+      || savedAccountStamp(liveProfileId(), liveConnectionParams.useSavedCredential === true) !== queuedFor.accountStamp
       || accountKeysDiffer(liveConnectionParams, queuedFor.params)
       || (profileMustMatch && liveProfileId() !== queuedFor.profileId)) {
       return 'transfer.queuedForAnotherServer';

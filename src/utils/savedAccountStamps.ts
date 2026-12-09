@@ -12,8 +12,12 @@
  */
 const stamps = new Map<string, string>();
 
-/** The stamp of `profileId`'s last login, `''` with no profile or none yet. */
-export function savedAccountStamp(profileId: string | null | undefined): string {
+/** The stamp of `profileId`'s last login, `''` with no profile or none yet.
+ *  A connection whose password the page holds (`credentialStaysInRust`
+ *  false) gets `''`: its password is compared directly, and a saved login
+ *  of the same profile in between must not lend it a stamp it never had. */
+export function savedAccountStamp(profileId: string | null | undefined, credentialStaysInRust?: boolean): string {
+  if (credentialStaysInRust === false) return '';
   return profileId ? stamps.get(profileId) ?? '' : '';
 }
 
