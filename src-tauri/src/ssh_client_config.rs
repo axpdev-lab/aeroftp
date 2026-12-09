@@ -169,6 +169,84 @@ mod tests {
         }
     }
 
+    struct AnyServer;
+
+    impl russh::server::Handler for AnyServer {
+        type Error = russh::Error;
+    }
+
+    struct AcceptAnyHostKey;
+
+    impl russh::client::Handler for AcceptAnyHostKey {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    /// Connects with the shared policy to an in-process server whose only key
+    /// exchange is `kex`; returns the handshake outcome.
+    async fn handshake_with_a_server_offering_only(kex: kex::Name) -> Result<(), russh::Error> {
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
+                .expect("host key");
+        let config = std::sync::Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            preferred: Preferred {
+                kex: Cow::Owned(vec![
+                    kex,
+                    kex::EXTENSION_SUPPORT_AS_SERVER,
+                    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+                ]),
+                ..Preferred::default()
+            },
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = russh::server::run_stream(config, stream, AnyServer).await;
+            }
+        });
+        let client = std::sync::Arc::new(russh::client::Config {
+            preferred: preferred(),
+            ..Default::default()
+        });
+        russh::client::connect(client, addr, AcceptAnyHostKey)
+            .await
+            .map(drop)
+    }
+
+    /// A real sntrup761x25519 exchange under both names, against a server
+    /// that offers nothing else, the way an OpenSSH 9.0 to 9.8 server is
+    /// reached after ML-KEM. The list order alone would stay green if the
+    /// exchange itself broke in a russh or sntrup-kem bump; this runs it
+    /// (the portable scalar path, the only one russh compiles in).
+    #[tokio::test]
+    async fn a_server_offering_only_sntrup761_is_reached() {
+        for name in [
+            kex::SNTRUP761X25519_SHA512,
+            kex::SNTRUP761X25519_SHA512_OPENSSH,
+        ] {
+            handshake_with_a_server_offering_only(name)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", name.as_ref()));
+        }
+        // Control: a server whose only exchange is one the shared policy does
+        // not offer is not reached, so the handshake above did negotiate the
+        // server's single exchange.
+        let refused = handshake_with_a_server_offering_only(kex::MLKEM768NISTP256_SHA256).await;
+        assert!(
+            refused.is_err(),
+            "a kex outside the shared policy was negotiated"
+        );
+    }
+
     #[test]
     fn without_gex_nist_ecdh_still_precedes_the_extension_markers() {
         let configured = with_nist_ecdh(Preferred {

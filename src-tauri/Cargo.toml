@@ -249,9 +249,18 @@ mime_guess = "2"
 # OpenSSH 9.0 to 9.8 offer by default (ML-KEM only arrived in 9.9), so without
 # it those servers negotiate classical curve25519. russh places it right after
 # `mlkem768x25519-sha256` in the default order. It pulls `sntrup-kem`
-# `=0.1.0-rc.0` (RustCrypto/KEMs, pinned exactly by russh); being a hybrid
-# with X25519, a defect in the lattice half cannot drop the exchange below
-# the classical security we had without it.
+# `=0.1.0-rc.0` (RustCrypto/KEMs, pinned exactly by russh), a release
+# candidate with no published audit. What the hybrid covers: the session key
+# mixes the X25519 secret, so a weakness in the lattice half cannot make the
+# key weaker than the classical exchange alone. What it does not cover: an
+# implementation defect (a panic or a wrong result) while decapsulating the
+# server's bytes, which happens before the host key is verified; on a
+# failed handshake the connection fails, with no fallback inside it. russh
+# enables `sntrup-kem/force-scalar`, so the AVX2 and NEON `unsafe` paths are
+# compiled out on every target and only the portable scalar path runs, the
+# one RustCrypto's CI tests (x86_64 and big-endian powerpc). The in-process
+# round trip `a_server_offering_only_sntrup761_is_reached` exercises it in
+# our unit suite.
 russh = { version = "0.66.1", features = ["ring", "kex-sntrup"] }
 russh-sftp = "4.0"
 ssh2 = { version = "0.9.5", features = ["vendored-openssl", "openssl-on-win32"] }
