@@ -4,7 +4,6 @@
 import { useMemo } from 'react';
 import {
     type TableColumnDef,
-    type TableSort,
     type UseTableColumnsResult,
     useTableColumns,
 } from './useTableColumns';
