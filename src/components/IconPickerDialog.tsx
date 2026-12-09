@@ -4,6 +4,7 @@ import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { pickFile } from '../utils/pickPath';
 import { useTakeFocus } from '../hooks/useTakeFocus';
+import { useEscapeClose } from '../hooks/useEscapeClose';
 import { readFile } from '@tauri-apps/plugin-fs';
 import { Image as ImageIcon, Upload, Trash2, X, Search, PencilLine } from 'lucide-react';
 import { PROVIDER_LOGOS } from './ProviderLogos';
@@ -482,13 +483,8 @@ export function IconPickerDialog({ onSelect, onClose, currentIcon, detectedFavic
     const dialogRef = useRef<HTMLDivElement>(null);
     useTakeFocus(dialogRef);
 
-    // Esc closes the picker, from its own element (it holds focus), and stops
-    // there: the dialog it opened over does not close too.
-    const onDialogKeyDown = (e: React.KeyboardEvent) => {
-        if (e.key !== 'Escape') return;
-        e.stopPropagation();
-        onClose();
-    };
+    // Esc closes the picker, not the dialog it opened over (see useEscapeClose).
+    const onDialogKeyDown = useEscapeClose(dialogRef, onClose);
 
     return (
         <div

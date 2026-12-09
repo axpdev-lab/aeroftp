@@ -59,6 +59,7 @@ import { useTranslation } from '../i18n';
 import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { useTakeFocus } from '../hooks/useTakeFocus';
+import { useEscapeClose } from '../hooks/useEscapeClose';
 import { useInFlight } from '../hooks/useInFlight';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 
@@ -252,20 +253,13 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
     useTakeFocus(panelRef, isOpen);
     useTakeFocus(avatarEditorRef, isOpen && avatarEditingUser !== null);
 
-    // Escape is handled on the panel's own element, which holds focus while
-    // it is open, and stops there: a dialog behind the panel (or behind the
-    // account lock screen it can open on) never sees it. A dialog opened over
-    // the panel takes Escape first and stops it the same way.
-    const onPanelKeyDown = (event: React.KeyboardEvent) => {
-        if (event.key !== 'Escape') return;
-        event.stopPropagation();
-        guarded.requestClose();
-    };
-    const onAvatarEditorKeyDown = (event: React.KeyboardEvent) => {
-        if (event.key !== 'Escape') return;
-        event.stopPropagation();
+    // Escape closes the panel, and the avatar editor over it, from their own
+    // elements, so nothing behind them (or behind the account lock screen the
+    // panel can open on) sees it; see useEscapeClose.
+    const onPanelKeyDown = useEscapeClose(panelRef, guarded.requestClose, isOpen);
+    const onAvatarEditorKeyDown = useEscapeClose(avatarEditorRef, () => {
         if (!avatarSaving) setAvatarEditingUser(null);
-    };
+    }, isOpen && avatarEditingUser !== null);
 
     // Closing drops what was typed (the user discarded it, or nothing was
     // typed): the panel stays mounted, so a reopen must start clean. Work in

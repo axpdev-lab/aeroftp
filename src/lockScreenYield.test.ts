@@ -39,3 +39,8 @@ it('the image editor keys are ignored while a lock screen is shown', () => {
     expect(guard).toBeGreaterThanOrEqual(0);
     expect(guard).toBeLessThan(body.indexOf("e.key === 'ArrowLeft'"));
 });
+
+it('the prompt template selector leaves every key to a lock screen', () => {
+    expect(source('./components/DevTools/PromptTemplateSelector.tsx'))
+        .toMatch(/if \(!visible \|\| flatList\.length === 0 \|\| isLockScreenShown\(\)\) return;/);
+});

@@ -173,3 +173,27 @@ it('gives Tab to each dialog the account manager opens over itself: avatar edito
     const reset = document.querySelector<HTMLElement>('[aria-labelledby="destructive-reset-title"]')!;
     await expectTabStaysIn(reset, 'reset dialog');
 });
+
+it('Escape on the password form goes back to the account list and never reaches the app behind', async () => {
+    const behind = vi.fn();
+    const onBehind = (e: KeyboardEvent) => { if (e.key === 'Escape') behind(); };
+    window.addEventListener('keydown', onBehind);
+    try {
+        await act(async () => root.render(<AccountLockScreen onContinue={vi.fn()} />));
+        await flush();
+        const bob = screen().querySelector<HTMLElement>('[aria-label="bob"]')!;
+        await act(async () => bob.click());
+        await flush();
+        const password = screen().querySelector<HTMLInputElement>('input[type="password"]');
+        expect(password).not.toBeNull();
+        password!.focus();
+        await act(async () => {
+            password!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        });
+        await flush();
+        expect(screen().querySelector('input[type="password"]')).toBeNull();
+        expect(behind).not.toHaveBeenCalled();
+    } finally {
+        window.removeEventListener('keydown', onBehind);
+    }
+});
