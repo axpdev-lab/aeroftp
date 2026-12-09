@@ -534,6 +534,34 @@ describe('storageDedup', () => {
         }
     });
 
+    it('case 4c11: one username on two tab.digital regional servers is two drives', () => {
+        // Mirrors storage_dedup's one_username_on_two_tabdigital_servers_is_two_drives:
+        // each tab.digital account lives on one regional server, so the same
+        // username on fie.nl and fie.de is two accounts whose quotas add up,
+        // while a generic Nextcloud profile on fie.nl stays fie.nl's drive.
+        const nl = make({
+            id: 'nl', protocol: 'webdav', providerId: 'tabdigital',
+            host: 'https://fie.nl.tab.digital/remote.php/dav/files/alice/', port: 443,
+            username: 'alice', used: 400, total: 1_000,
+        });
+        const de = make({
+            id: 'de', protocol: 'webdav', providerId: 'tabdigital',
+            host: 'https://fie.de.tab.digital/remote.php/dav/files/alice/', port: 443,
+            username: 'alice', used: 300, total: 1_000,
+        });
+        const nlGeneric = make({
+            id: 'nl-generic', protocol: 'webdav', providerId: 'nextcloud',
+            host: 'https://fie.nl.tab.digital', port: 443,
+            username: 'alice', used: 400, total: 1_000,
+        });
+        expect(getStorageDedupKey(nl)).not.toBe(getStorageDedupKey(de));
+        expect(getStorageDedupKey(nlGeneric)).toBe(getStorageDedupKey(nl));
+        const summary = aggregateByDedupKey([nl, de, nlGeneric]);
+        expect(summary.uniqueCount).toBe(2);
+        expect(summary.totalUsed).toBe(700);
+        expect(summary.totalTotal).toBe(2_000);
+    });
+
     it('case 4d: IBM COS same access key in two regions counts one drive', () => {
         // The frontend S3 mirror missed 'ibm-cos', so same-key profiles in
         // different regions keyed by host (two drives) while Rust keyed by

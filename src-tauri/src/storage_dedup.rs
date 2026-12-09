@@ -413,6 +413,15 @@ fn effective_webdav_endpoint(profile: &ProfileView<'_>) -> (String, u64) {
     (host, port)
 }
 
+/// A hosted Nextcloud preset whose accounts live on separate regional
+/// servers (tab.digital: `fie.nl.tab.digital` and its siblings). The same
+/// username on two of them is two accounts, so its storage key keeps the
+/// server. Held equal to `hostedPresetHasRegionalServers` in
+/// `src/utils/storageDedup.ts`.
+fn hosted_preset_has_regional_servers(provider_id: &str) -> bool {
+    provider_id == "tabdigital"
+}
+
 pub fn dedup_key(profile: &ProfileView<'_>) -> String {
     // A stored alias (`fastly-object-storage`) keys like its preset, or one
     // account would count twice, once per spelling.
@@ -499,16 +508,23 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
         // host. A port other than the default names another endpoint, so it
         // stays in the key: the port the connection reaches
         // (`effective_webdav_endpoint`), 443 being one drive with no port at
-        // all, another port another.
+        // all, another port another. A preset whose accounts live on
+        // separate regional servers (`hosted_preset_has_regional_servers`)
+        // keeps the server too: one username on two of them is two accounts.
         if let Some(pid) = profile
             .provider_id
             .filter(|id| crate::bridge_shared::is_hosted_nextcloud_preset(id))
         {
-            let (_, port) = effective_webdav_endpoint(profile);
-            return if port == 443 {
-                format!("webdav:{}:{}", pid, user_or_id())
+            let (host, port) = effective_webdav_endpoint(profile);
+            let server = if hosted_preset_has_regional_servers(pid) {
+                format!("{host}:")
             } else {
-                format!("webdav:{}:{}:{}", pid, port, user_or_id())
+                String::new()
+            };
+            return if port == 443 {
+                format!("webdav:{}:{}{}", pid, server, user_or_id())
+            } else {
+                format!("webdav:{}:{}{}:{}", pid, server, port, user_or_id())
             };
         }
         if is_webdav_preset(profile.provider_id) {
@@ -1456,6 +1472,44 @@ mod tests {
             dedup_key(&view("m", "murena", "https://murena.io"))
         );
         assert!(dedup_key(&lookalike).starts_with("webdav:nextcloud:"));
+    }
+
+    /// tab.digital keeps each account on one regional server: the same
+    /// username on `fie.nl.tab.digital` and `fie.de.tab.digital` is two
+    /// accounts, two drives whose quotas add up, while a generic Nextcloud
+    /// profile on one of those servers stays that server's drive.
+    #[test]
+    fn one_username_on_two_tabdigital_servers_is_two_drives() {
+        let view =
+            |id: &'static str, provider: &'static str, host: &'static str, used: u64| ProfileView {
+                id,
+                protocol: "webdav",
+                provider_id: Some(provider),
+                host,
+                port: 443,
+                username: "alice",
+                used: Some(used),
+                total: Some(1_000),
+            };
+        let nl = view(
+            "nl",
+            "tabdigital",
+            "https://fie.nl.tab.digital/remote.php/dav/files/alice/",
+            400,
+        );
+        let de = view(
+            "de",
+            "tabdigital",
+            "https://fie.de.tab.digital/remote.php/dav/files/alice/",
+            300,
+        );
+        let nl_generic = view("nl-generic", "nextcloud", "https://fie.nl.tab.digital", 400);
+        assert_ne!(dedup_key(&nl), dedup_key(&de));
+        assert_eq!(dedup_key(&nl), dedup_key(&nl_generic));
+        let summary = aggregate(&[nl, de, nl_generic]);
+        assert_eq!(summary.unique_count, 2);
+        assert_eq!(summary.total_used, 700);
+        assert_eq!(summary.total_total, 2_000);
     }
 
     #[test]

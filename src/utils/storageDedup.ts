@@ -312,6 +312,14 @@ const defaultPort = (proto: ProviderType): number => {
 };
 
 /**
+ * A hosted Nextcloud preset whose accounts live on separate regional servers
+ * (tab.digital: `fie.nl.tab.digital` and its siblings). The same username on
+ * two of them is two accounts, so its storage key keeps the server. Held
+ * equal to `hosted_preset_has_regional_servers` in `src-tauri/src/storage_dedup.rs`.
+ */
+const hostedPresetHasRegionalServers = (providerId: string): boolean => providerId === 'tabdigital';
+
+/**
  * Hosted Nextcloud presets by the domain they live on. Held equal to the table
  * in `nextcloud_preset_for_host` (src-tauri/src/bridge_shared.rs), which names
  * an imported rclone remote after its host.
@@ -404,11 +412,16 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
         // A hosted Nextcloud preset is keyed by its account, not by its host.
         // A port other than the default names another endpoint, so it stays in
         // the key: the port the connection reaches (`effectiveWebDavEndpoint`),
-        // 443 being one drive with no port at all, another port another.
-        // Mirrors the Rust `dedup_key`.
+        // 443 being one drive with no port at all, another port another. A
+        // preset whose accounts live on separate regional servers
+        // (`hostedPresetHasRegionalServers`) keeps the server too: one username
+        // on two of them is two accounts. Mirrors the Rust `dedup_key`.
         if (providerId && HOSTED_NEXTCLOUD_PRESET_DOMAINS.some(([, id]) => id === providerId)) {
-            const { port } = effectiveWebDavEndpoint(server);
-            return port === 443 ? `webdav:${providerId}:${userOrId}` : `webdav:${providerId}:${port}:${userOrId}`;
+            const { host, port } = effectiveWebDavEndpoint(server);
+            const serverPart = hostedPresetHasRegionalServers(providerId) ? `${host}:` : '';
+            return port === 443
+                ? `webdav:${providerId}:${serverPart}${userOrId}`
+                : `webdav:${providerId}:${serverPart}${port}:${userOrId}`;
         }
         if (isWebDavPreset(providerId)) {
             return `webdav:${providerId}:${userOrId}`;
