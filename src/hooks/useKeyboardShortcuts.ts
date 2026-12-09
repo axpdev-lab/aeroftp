@@ -13,14 +13,16 @@ interface ShortcutConfig {
 // A container marked `data-keyboard-island` keeps its keys the way an input
 // does, buttons included: Security Tools in AeroTools sits next to the file
 // panels, and a Tab or Delete on one of its buttons must not switch or delete
-// files behind it.
+// files behind it. A modal (`aria-modal`) does the same wherever focus is in
+// it, on a control or on the dialog itself: Enter, Space, Delete or Ctrl+A
+// there must not open, preview, delete or select files it covers.
 const isTextEditingTarget = (element: HTMLElement | null): boolean => {
     if (!element) return false;
     const tag = element.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || element.isContentEditable) {
         return true;
     }
-    return !!element.closest('.monaco-editor, .xterm, [role="textbox"], [contenteditable="true"], [data-keyboard-island]');
+    return !!element.closest('.monaco-editor, .xterm, [role="textbox"], [contenteditable="true"], [data-keyboard-island], [aria-modal="true"]');
 };
 
 // An ordinary text field, not a field inside an embedded terminal, editor or

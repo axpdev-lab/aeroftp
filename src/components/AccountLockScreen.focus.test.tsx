@@ -23,7 +23,9 @@ const { users, translate } = vi.hoisted(() => ({
 vi.mock('../utils/userPartitions', () => ({
     addUser: vi.fn(), changeUserPassphrase: vi.fn(), copyUser: vi.fn(), deleteUser: vi.fn(),
     defaultUserIdFromList: vi.fn(() => 1),
-    getUnlockStatus: vi.fn(async () => ({ isUnlocked: false, unlockedUserId: null, activeUserId: 1 })),
+    // Shown to switch accounts while alice (an admin) is unlocked: the manager
+    // then offers the avatar editor and the password reset.
+    getUnlockStatus: vi.fn(async () => ({ isUnlocked: true, unlockedUserId: 1, activeUserId: 1 })),
     getUserStorageStats: vi.fn(async () => []),
     initUserPartitions: vi.fn(async () => ({})),
     legacyDefaultToMigrate: vi.fn(() => false),
@@ -111,4 +113,63 @@ it('gives Tab to the account manager while it is open, and focus back when it cl
     await act(async () => close.click());
     await flush();
     expect(document.activeElement).toBe(open);
+});
+
+it('gives Tab to each dialog the account manager opens over itself: avatar editor, icon picker, reset', async () => {
+    await act(async () => root.render(<AccountLockScreen onContinue={vi.fn()} />));
+    await flush();
+    const open = [...screen().querySelectorAll<HTMLButtonElement>('button')]
+        .find(b => b.getAttribute('aria-label') === 'accountLock.newUser')!;
+    await act(async () => open.click());
+    await flush();
+    const manager = document.querySelector<HTMLElement>('[aria-labelledby="users-manage-title"]')!;
+    const expectTabStaysIn = async (dialog: HTMLElement, name: string) => {
+        expect(dialog.getAttribute('aria-modal'), name).toBe('true');
+        expect(document.activeElement, name).toBe(dialog);
+        const items = focusables(dialog);
+        expect(items.length, name).toBeGreaterThan(0);
+        await tab();
+        expect(document.activeElement, name).toBe(items[0]);
+        items[items.length - 1].focus();
+        await tab();
+        expect(document.activeElement, name).toBe(items[0]);
+        await tab(true);
+        expect(document.activeElement, name).toBe(items[items.length - 1]);
+    };
+
+    const avatarTrigger = [...manager.querySelectorAll<HTMLButtonElement>('button')]
+        .find(b => b.getAttribute('aria-label') === 'manageUsers.editAvatar')!;
+    avatarTrigger.focus();
+    await act(async () => avatarTrigger.click());
+    await flush();
+    const avatar = document.querySelector<HTMLElement>('[aria-labelledby="users-avatar-editor-title"]')!;
+    await expectTabStaysIn(avatar, 'avatar editor');
+    // Focus left on a control the editor covers (a click on the manager
+    // behind it) still Tabs into the editor, the topmost dialog.
+    avatarTrigger.focus();
+    await tab();
+    expect(document.activeElement).toBe(focusables(avatar)[0]);
+
+    const pickerTrigger = [...avatar.querySelectorAll<HTMLButtonElement>('button')]
+        .find(b => b.textContent?.includes('manageUsers.iconLibrary'))!;
+    pickerTrigger.focus();
+    await act(async () => pickerTrigger.click());
+    await flush();
+    const picker = document.querySelector<HTMLElement>('[aria-label="iconPicker.title"]')!;
+    await expectTabStaysIn(picker, 'icon picker');
+    await act(async () => { picker.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    await flush();
+    expect(document.activeElement).toBe(pickerTrigger);
+    const closeAvatar = [...avatar.querySelectorAll<HTMLButtonElement>('button')]
+        .find(b => b.getAttribute('aria-label') === 'manageUsers.close')!;
+    await act(async () => closeAvatar.click());
+    await flush();
+    expect(document.activeElement).toBe(avatarTrigger);
+
+    const resetTrigger = [...manager.querySelectorAll<HTMLButtonElement>('button')]
+        .find(b => b.getAttribute('title') === 'manageUsers.resetPassword')!;
+    await act(async () => resetTrigger.click());
+    await flush();
+    const reset = document.querySelector<HTMLElement>('[aria-labelledby="destructive-reset-title"]')!;
+    await expectTabStaysIn(reset, 'reset dialog');
 });

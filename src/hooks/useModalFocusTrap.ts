@@ -39,29 +39,19 @@ export function useModalFocusTrap(
         const panelAtMount = panelRef.current;
         const focusable = () => Array.from(panelRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? []);
         const onKey = (event: KeyboardEvent) => {
-            // Focus on the panel itself (a prompt that opens on its own) is on
-            // no control, so Enter and Space would fall through to the window
-            // shortcuts of the file manager behind: open the selected folder,
-            // preview a file. They stop here; the shortcuts skip only buttons.
-            if ((event.key === 'Enter' || event.key === ' ') && document.activeElement === panelRef.current) {
-                if (keyBelongsElsewhere(panelRef.current)) return;
-                event.preventDefault();
-                event.stopPropagation();
-                return;
-            }
             if (event.key !== 'Tab') return;
             // Another modal opened above this one (the lock screen, a confirm
             // portaled elsewhere) owns the keyboard: Tab must move between its
             // controls, not be pulled back into a panel the user cannot see.
             if (keyBelongsElsewhere(panelRef.current)) return;
             event.stopPropagation();
-            // A dialog open inside this panel (the account manager on the
-            // account lock screen) owns Tab while focus is in it: it wraps
-            // there, not across the screen behind it.
-            const nested = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>('[aria-modal="true"]');
-            const scope = nested && nested !== panelRef.current && panelRef.current?.contains(nested)
-                ? nested
-                : panelRef.current;
+            // The topmost dialog open inside this panel (the account manager on
+            // the account lock screen, its avatar editor, a confirm over it)
+            // owns Tab, wherever focus was left: it wraps there, not across
+            // what the dialog covers. Nested dialogs render after what they
+            // cover, so the topmost is the last one in document order.
+            const nested = panelRef.current?.querySelectorAll<HTMLElement>('[aria-modal="true"]');
+            const scope = nested && nested.length > 0 ? nested[nested.length - 1] : panelRef.current;
             const items = Array.from(scope?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? []);
             if (items.length === 0) {
                 event.preventDefault();

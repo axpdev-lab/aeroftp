@@ -58,6 +58,7 @@ import { MODAL_Z } from '../utils/modalLayers';
 import { useTranslation } from '../i18n';
 import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
+import { useTakeFocus } from '../hooks/useTakeFocus';
 import { useInFlight } from '../hooks/useInFlight';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 
@@ -243,19 +244,13 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
         onClose,
     });
 
-    // Opened from the account lock screen (or Settings), the panel takes
-    // focus, owns Tab while focus is in it (the lock screen's trap wraps
-    // inside a dialog nested in it), and gives focus back on close.
+    // The panel and the avatar editor over it are modals: each takes focus
+    // when it opens and gives it back when it closes (the lock screen's trap
+    // wraps Tab in the topmost one).
     const panelRef = React.useRef<HTMLDivElement>(null);
-    React.useEffect(() => {
-        if (!isOpen) return;
-        const returnTo = document.activeElement as HTMLElement | null;
-        // A control inside that took focus on its own (autoFocus) keeps it.
-        if (!panelRef.current?.contains(returnTo)) panelRef.current?.focus();
-        return () => {
-            if (returnTo?.isConnected) returnTo.focus();
-        };
-    }, [isOpen]);
+    const avatarEditorRef = React.useRef<HTMLDivElement>(null);
+    useTakeFocus(panelRef, isOpen);
+    useTakeFocus(avatarEditorRef, isOpen && avatarEditingUser !== null);
 
     React.useEffect(() => {
         if (!isOpen) return;
@@ -1038,11 +1033,18 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
                         className="absolute inset-0 bg-black/55 backdrop-blur-sm"
                         onClick={avatarSaving ? undefined : () => setAvatarEditingUser(null)}
                     />
-                    <div className="relative w-full max-w-md overflow-hidden rounded-lg border border-gray-200 bg-white shadow-2xl dark:border-gray-700 dark:bg-gray-800">
+                    <div
+                        ref={avatarEditorRef}
+                        tabIndex={-1}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="users-avatar-editor-title"
+                        className="relative w-full max-w-md overflow-hidden rounded-lg border border-gray-200 bg-white shadow-2xl focus:outline-none dark:border-gray-700 dark:bg-gray-800"
+                    >
                         <div className="flex items-center justify-between border-b border-gray-200 px-4 py-3 dark:border-gray-700">
                             <div className="flex min-w-0 items-center gap-2">
                                 <Palette size={18} className="text-blue-500" />
-                                <h3 className="truncate text-sm font-semibold text-gray-900 dark:text-gray-100">{t('manageUsers.editAvatar')}</h3>
+                                <h3 id="users-avatar-editor-title" className="truncate text-sm font-semibold text-gray-900 dark:text-gray-100">{t('manageUsers.editAvatar')}</h3>
                             </div>
                             <button
                                 type="button"
