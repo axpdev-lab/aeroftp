@@ -85,10 +85,10 @@ pub fn load_native_rsync_mode() -> NativeRsyncMode {
 }
 
 /// The loader proper, on an explicit file. Split from the resolver so the
-/// tests can point it at a scratch file: the data root comes from
-/// `dirs::config_dir()`, which follows `XDG_CONFIG_HOME` on Linux only, so
-/// redirecting that variable left the tests reading and writing the real
-/// `%APPDATA%` / `~/Library/Application Support` settings on Windows and macOS.
+/// tests can point it at a scratch file instead of going through the data
+/// root. Release builds resolve that root with `dirs::config_dir()`, which
+/// follows `XDG_CONFIG_HOME` on Linux only; test builds honor an absolute
+/// `XDG_CONFIG_HOME` on every OS (see `portable::test_config_base`).
 #[cfg(feature = "aerorsync")]
 fn load_native_rsync_mode_from(path: &Path) -> NativeRsyncMode {
     if !path.exists() {
