@@ -64448,6 +64448,19 @@ mod daemon_pid_tests {
         assert_eq!(parse_daemon_pid("-5"), None);
         assert_eq!(parse_daemon_pid("abc"), None);
     }
+
+    #[test]
+    fn a_pid_file_gone_at_stop_time_sends_no_signal() {
+        use super::signal_daemon_stop;
+        let mut sent = Vec::new();
+        assert_eq!(signal_daemon_stop(|| None, |pid| sent.push(pid)), None);
+        assert!(sent.is_empty(), "no pid means no kill, not kill(0)");
+        assert_eq!(
+            signal_daemon_stop(|| Some(4242), |pid| sent.push(pid)),
+            Some(4242)
+        );
+        assert_eq!(sent, [4242]);
+    }
 }
 
 fn clear_daemon_runtime_files() {
@@ -64832,6 +64845,33 @@ async fn cmd_daemon_start(
     }
 }
 
+/// Reads the daemon pid once and signals it: `None`, with no signal sent, when
+/// the pid file is gone or does not name one process.
+fn signal_daemon_stop(
+    read_pid: impl FnOnce() -> Option<u32>,
+    send: impl FnOnce(u32),
+) -> Option<u32> {
+    let pid = read_pid()?;
+    send(pid);
+    Some(pid)
+}
+
+/// SIGTERM to one process; a pid `kill` would read as a process group
+/// (0, or anything past `i32::MAX`) is never sent.
+fn send_sigterm(pid: u32) {
+    let Ok(pid) = i32::try_from(pid) else {
+        return;
+    };
+    if pid <= 0 {
+        return;
+    }
+    #[cfg(unix)]
+    // SAFETY: pid is in 1..=i32::MAX (checked above), so SIGTERM targets that one process, never a process group; kill takes no pointers.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+}
+
 async fn cmd_daemon_stop(format: OutputFormat) -> i32 {
     if !daemon_is_running() {
         if matches!(format, OutputFormat::Json) {
@@ -64845,7 +64885,7 @@ async fn cmd_daemon_stop(format: OutputFormat) -> i32 {
     // The pid file can vanish between the running check and this read when the
     // daemon exits on its own: never fall back to pid 0, which `kill` reads as
     // this whole process group.
-    let Some(pid) = daemon_read_pid() else {
+    let Some(pid) = signal_daemon_stop(daemon_read_pid, send_sigterm) else {
         if matches!(format, OutputFormat::Json) {
             print_json(&serde_json::json!({"status": "not_running"}));
         } else {
@@ -64853,12 +64893,6 @@ async fn cmd_daemon_stop(format: OutputFormat) -> i32 {
         }
         return 0;
     };
-
-    #[cfg(unix)]
-    // SAFETY: parse_daemon_pid keeps pid in 1..=i32::MAX, so SIGTERM goes to that one process, never to a process group; kill takes no pointers.
-    unsafe {
-        libc::kill(pid as i32, libc::SIGTERM);
-    }
 
     // Wait briefly for process to exit
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;

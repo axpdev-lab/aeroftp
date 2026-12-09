@@ -1069,6 +1069,70 @@ impl Default for PreambleProfile {
     }
 }
 
+/// Test stand-in for `AEROFTP_RSYNC_CSUM_ALGOS`, scoped to the calling thread.
+/// The live checksum tests force an algorithm through it rather than through
+/// the process environment, so no other test can see their value and no test
+/// edits the environment while others read it.
+#[cfg(test)]
+pub(crate) mod test_checksum_override {
+    use std::cell::RefCell;
+
+    /// The forced algorithms and whether a profile has been built from them.
+    struct Forced {
+        algos: String,
+        consumed: bool,
+    }
+
+    thread_local! {
+        static FORCED: RefCell<Option<Forced>> = const { RefCell::new(None) };
+    }
+
+    /// The forced algorithms, recording that a profile used them.
+    pub(crate) fn current() -> Option<String> {
+        FORCED.with(|slot| {
+            slot.borrow_mut().as_mut().map(|forced| {
+                forced.consumed = true;
+                forced.algos.clone()
+            })
+        })
+    }
+
+    /// Forces the checksum advertisement on this thread until dropped.
+    pub(crate) struct ChecksumAlgosOverride(());
+
+    impl ChecksumAlgosOverride {
+        pub(crate) fn set(algos: impl Into<String>) -> Self {
+            let algos = algos.into();
+            FORCED.with(|slot| {
+                *slot.borrow_mut() = Some(Forced {
+                    algos,
+                    consumed: false,
+                })
+            });
+            Self(())
+        }
+
+        /// Clears the override and fails the test unless a profile on this
+        /// thread was built from it: a transfer that resolved its profile on
+        /// another thread would otherwise run the default algorithm while the
+        /// test still passes.
+        pub(crate) fn expect_consumed(self) {
+            let consumed = FORCED.with(|slot| slot.borrow().as_ref().is_some_and(|f| f.consumed));
+            drop(self);
+            assert!(
+                consumed,
+                "the forced checksum algorithms never reached PreambleProfile::for_host on this thread"
+            );
+        }
+    }
+
+    impl Drop for ChecksumAlgosOverride {
+        fn drop(&mut self) {
+            FORCED.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+}
+
 impl PreambleProfile {
     /// Select a profile from the endpoint host. Every host (rsync.net,
     /// Hetzner, stock SFTP+rsync, the dev fixtures) currently keeps the
@@ -1077,6 +1141,12 @@ impl PreambleProfile {
     /// advertisement here without disturbing the byte-pinned path; the
     /// `with_env_overrides` knobs cover live tuning in the meantime.
     pub fn for_host(_host: &str) -> Self {
+        #[cfg(test)]
+        if let Some(algos) = test_checksum_override::current() {
+            return Self::default().with_overrides_from(|name| {
+                (name == "AEROFTP_RSYNC_CSUM_ALGOS").then(|| algos.clone())
+            });
+        }
         Self::default().with_env_overrides()
     }
 
@@ -6217,6 +6287,31 @@ mod tests {
             PreambleProfile::default(),
             "a blank knob is ignored"
         );
+    }
+
+    #[test]
+    fn the_checksum_override_is_seen_only_by_the_thread_that_set_it() {
+        use super::test_checksum_override::ChecksumAlgosOverride;
+        let unset = || PreambleProfile::default().with_env_overrides();
+        let forced = ChecksumAlgosOverride::set("md5");
+        assert_eq!(PreambleProfile::for_host("h").checksum_algos, "md5");
+        let (other, other_unset) =
+            std::thread::spawn(move || (PreambleProfile::for_host("h"), unset()))
+                .join()
+                .expect("reader thread");
+        assert_eq!(other, other_unset, "another thread keeps its own profile");
+        forced.expect_consumed();
+        assert_eq!(
+            PreambleProfile::for_host("h"),
+            unset(),
+            "dropping the guard clears it"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "never reached PreambleProfile::for_host")]
+    fn an_override_no_profile_used_fails_the_test() {
+        super::test_checksum_override::ChecksumAlgosOverride::set("md5").expect_consumed();
     }
 
     #[test]

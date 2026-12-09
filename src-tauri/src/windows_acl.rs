@@ -553,7 +553,8 @@ mod win {
         let admins = WellKnownSid::new(WinBuiltinAdministratorsSid)?;
         let expected = [user.psid(), system.psid(), admins.psid()];
         // SAFETY: handle is a live open File handle; psd and the scalar out-params
-        // are live locals, and dacl plus each ACE pointer are checked before use.
+        // are live locals; dacl is checked before use, and each ACE is read only
+        // after GetAce succeeded for an index below the DACL's AceCount.
         unsafe {
             let mut psd = PSECURITY_DESCRIPTOR(core::ptr::null_mut());
             check(

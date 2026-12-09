@@ -690,7 +690,10 @@ fn rename_info_buffer(wide: &[u16], replace: bool) -> (Vec<u64>, usize) {
         (*info).Anonymous.ReplaceIfExists = BOOLEAN(if replace { 1 } else { 0 });
         (*info).RootDirectory = HANDLE(core::ptr::null_mut());
         (*info).FileNameLength = ((wide.len() - 1) * 2) as u32;
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), (*info).FileName.as_mut_ptr(), wide.len());
+        // Through the raw place, not a reference to the one-element array, so
+        // the pointer may cover the whole trailing name.
+        let name = std::ptr::addr_of_mut!((*info).FileName).cast::<u16>();
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), name, wide.len());
     }
     (buf, size)
 }
@@ -721,7 +724,10 @@ mod rename_info_tests {
         unsafe {
             assert_eq!((*info).FileNameLength as usize, (wide.len() - 1) * 2);
             assert_eq!((*info).Anonymous.ReplaceIfExists.0, 1);
-            let name = std::slice::from_raw_parts((*info).FileName.as_ptr(), wide.len());
+            let name = std::slice::from_raw_parts(
+                std::ptr::addr_of!((*info).FileName).cast::<u16>(),
+                wide.len(),
+            );
             assert_eq!(name, &wide[..]);
         }
         let (keep_buf, _) = rename_info_buffer(&wide, false);

@@ -507,7 +507,8 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 
 # Every `unsafe` block states, in a `// SAFETY:` comment directly above it, why
 # the callee's preconditions hold at that site. CI runs Clippy with
-# `-D warnings`, so a new undocumented block fails the build on every platform.
+# `-D warnings` on this crate for Linux and Windows, so a new undocumented
+# block there fails the build; code compiled only on macOS is not linted here.
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"
 

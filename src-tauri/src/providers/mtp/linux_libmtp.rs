@@ -1454,33 +1454,7 @@ impl MtpBackend for LinuxLibmtpBackend {
             ensure_init();
             let _g = LIBMTP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-            // SAFETY: LIBMTP_new_file_t takes no arguments and has no pointer preconditions; the result is null-checked immediately below before any use.
-            let file = unsafe { LIBMTP_new_file_t() };
-            if file.is_null() {
-                return Err(ProviderError::TransferFailed(
-                    "LIBMTP_new_file_t returned null".into(),
-                ));
-            }
-            // destroy_file_t releases filename with C free(), so it must come
-            // from the C allocator, not from Rust's (CString::into_raw).
-            // SAFETY: name_c is a live NUL-terminated CString; strdup only reads it.
-            let filename = unsafe { libc::strdup(name_c.as_ptr()) };
-            if filename.is_null() {
-                // SAFETY: file is the non-null LIBMTP_new_file_t pointer checked above, not yet handed to libmtp, and its filename is still null, so destroy_file_t frees only the struct.
-                unsafe { LIBMTP_destroy_file_t(file) };
-                return Err(ProviderError::TransferFailed(
-                    "out of memory copying the MTP file name".into(),
-                ));
-            }
-            // SAFETY: file was checked non-null just above and is exclusively owned here under LIBMTP_LOCK; only its plain fields are written before handoff to libmtp.
-            unsafe {
-                (*file).filename = filename;
-                (*file).filesize = filesize;
-                (*file).filetype = LIBMTP_FILETYPE_UNKNOWN;
-                (*file).parent_id = parent_id;
-                (*file).storage_id = storage;
-                (*file).next = ptr::null_mut();
-            }
+            let file = new_upload_file(&name_c, filesize, parent_id, storage)?;
 
             // SAFETY: guard.device is checked non-null under LIBMTP_LOCK, src_c is a live NUL-terminated CString, and file is the checked non-null initialized LIBMTP_new_file_t.
             let rc = run_with_progress(on_progress, |cb, data| unsafe {
@@ -1574,19 +1548,10 @@ impl MtpBackend for LinuxLibmtpBackend {
             }
             ensure_init();
             let _g = LIBMTP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // Create_Folder takes a non-const char* and, on devices limited to
-            // 7-bit names, rewrites it in place (strip_7bit_from_utf8), so it
-            // gets a buffer we own mutably, not a pointer into the CString.
-            let mut name_buf = name_c.into_bytes_with_nul();
-            // SAFETY: guard.device is checked non-null under LIBMTP_LOCK; name_buf is a live, NUL-terminated, exclusively borrowed buffer, so libmtp may write into it for the whole call.
-            let id = unsafe {
-                LIBMTP_Create_Folder(
-                    guard.device,
-                    name_buf.as_mut_ptr() as *mut c_char,
-                    parent_id,
-                    storage,
-                )
-            };
+            let id = with_mutable_c_name(name_c, |name| {
+                // SAFETY: guard.device is checked non-null under LIBMTP_LOCK; name is the live, NUL-terminated, exclusively owned buffer with_mutable_c_name lends for this call, so libmtp may rewrite it in place.
+                unsafe { LIBMTP_Create_Folder(guard.device, name, parent_id, storage) }
+            });
             if id == 0 {
                 let msg = device_error_message(guard.device);
                 return Err(ProviderError::TransferFailed(format!(
@@ -1603,9 +1568,104 @@ impl MtpBackend for LinuxLibmtpBackend {
     }
 }
 
+/// A `LIBMTP_file_t` describing an upload of `name`. `LIBMTP_destroy_file_t`
+/// releases `filename` with C `free()`, so the name is copied onto the C heap
+/// with `strdup`, never handed over from Rust's allocator (`CString::into_raw`).
+/// The caller owns the result and releases it with `LIBMTP_destroy_file_t`.
+fn new_upload_file(
+    name: &CStr,
+    filesize: u64,
+    parent_id: u32,
+    storage: u32,
+) -> Result<*mut LibmtpFile, ProviderError> {
+    // SAFETY: LIBMTP_new_file_t takes no arguments and has no pointer preconditions; the result is null-checked immediately below before any use.
+    let file = unsafe { LIBMTP_new_file_t() };
+    if file.is_null() {
+        return Err(ProviderError::TransferFailed(
+            "LIBMTP_new_file_t returned null".into(),
+        ));
+    }
+    // SAFETY: name is a live NUL-terminated C string; strdup only reads it.
+    let filename = unsafe { libc::strdup(name.as_ptr()) };
+    if filename.is_null() {
+        // SAFETY: file is the non-null LIBMTP_new_file_t pointer checked above, not yet handed to libmtp, and its filename is still null, so destroy_file_t frees only the struct.
+        unsafe { LIBMTP_destroy_file_t(file) };
+        return Err(ProviderError::TransferFailed(
+            "out of memory copying the MTP file name".into(),
+        ));
+    }
+    // SAFETY: file was checked non-null above and is exclusively owned here; only its plain fields are written.
+    unsafe {
+        (*file).filename = filename;
+        (*file).filesize = filesize;
+        (*file).filetype = LIBMTP_FILETYPE_UNKNOWN;
+        (*file).parent_id = parent_id;
+        (*file).storage_id = storage;
+        (*file).next = ptr::null_mut();
+    }
+    Ok(file)
+}
+
+/// Lends `call` the name as an owned, mutable, NUL-terminated buffer:
+/// `LIBMTP_Create_Folder` takes a non-const `char *` and, on devices limited to
+/// 7-bit names, rewrites it in place, so it must never point into a `CString`.
+fn with_mutable_c_name<R>(name: CString, call: impl FnOnce(*mut c_char) -> R) -> R {
+    let mut buf = name.into_bytes_with_nul();
+    call(buf.as_mut_ptr().cast::<c_char>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upload_file_owns_a_c_heap_copy_of_its_name() {
+        let name = CString::new("photo.jpg").unwrap();
+        let file = new_upload_file(&name, 12, 7, 0x0001_0001).expect("file_t");
+        // SAFETY: file is the live LIBMTP_file_t new_upload_file returned; it is destroyed exactly once, at the end.
+        unsafe {
+            assert_ne!(
+                (*file).filename.cast_const(),
+                name.as_ptr(),
+                "a copy, not the CString"
+            );
+            assert_eq!(CStr::from_ptr((*file).filename), name.as_c_str());
+            assert_eq!((*file).filesize, 12);
+            assert_eq!((*file).parent_id, 7);
+            assert_eq!((*file).storage_id, 0x0001_0001);
+            // libmtp releases filename with free(): this is the call the
+            // strdup allocation has to satisfy.
+            LIBMTP_destroy_file_t(file);
+        }
+    }
+
+    #[test]
+    fn a_folder_name_buffer_can_be_rewritten_in_place() {
+        // Mimics libmtp's 7-bit rewrite: replace every non-ASCII byte through
+        // the lent pointer and shorten the name, all inside the buffer.
+        let rewritten = with_mutable_c_name(CString::new("caf\u{e9}").unwrap(), |name| {
+            // SAFETY: name is the live NUL-terminated buffer with_mutable_c_name lends; every write stays inside it, before its NUL.
+            unsafe {
+                let len = libc::strlen(name);
+                let mut out = 0;
+                for i in 0..len {
+                    let byte = *name.add(i) as u8;
+                    if byte.is_ascii() {
+                        *name.add(out) = byte as c_char;
+                        out += 1;
+                    }
+                }
+                *name.add(out) = 0;
+                CStr::from_ptr(name).to_owned()
+            }
+        });
+        assert_eq!(rewritten.as_bytes(), b"caf");
+        let unchanged = with_mutable_c_name(CString::new("Photos").unwrap(), |name| {
+            // SAFETY: as above, read only.
+            unsafe { CStr::from_ptr(name).to_owned() }
+        });
+        assert_eq!(unchanged.as_bytes(), b"Photos");
+    }
 
     #[test]
     fn parse_device_id_roundtrip() {
