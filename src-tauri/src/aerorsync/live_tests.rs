@@ -26,6 +26,13 @@ use crate::aerorsync::remote_command::RemoteCommandSpec;
 use crate::aerorsync::ssh_transport::{SshHostKeyPolicy, SshTransportConfig};
 use crate::aerorsync::transport::RemoteExecRequest;
 
+/// The transfer tests below share fixture files in the harness workspace
+/// (`upload/target.bin`, `download/target.bin` and their local twins), so each
+/// takes this lock first and they run one at a time whatever
+/// `--test-threads` says. The forced checksum algorithms need no lock: they are
+/// scoped to the test's own thread by `ChecksumAlgosOverride`.
+static FIXTURE_FILES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn env_path(name: &str) -> PathBuf {
     PathBuf::from(env::var(name).unwrap_or_else(|_| panic!("missing env var {name}")))
 }
@@ -317,6 +324,7 @@ async fn live_real_rsync_native_delta_download_verifies_whole_file() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
     let (transport, remote, local, expected) =
         real_rsync_delta_download_inputs("RSNP_TEST_REAL_LOCAL_DOWNLOAD_FILE");
@@ -366,6 +374,7 @@ async fn live_real_rsync_native_delta_download_md5_peer() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
     // Force md5 as the only advertised client algo so negotiation cannot
     // prefer xxh128. ChecksumAlgosOverride scopes it to this test's thread.
@@ -412,6 +421,7 @@ async fn live_real_rsync_native_delta_download_md4_peer() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
     let csum_override = ChecksumAlgosOverride::set("md4");
 
@@ -450,6 +460,7 @@ async fn live_real_rsync_native_delta_download_sha1_peer() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
     let csum_override = ChecksumAlgosOverride::set("sha1");
 
@@ -482,13 +493,15 @@ async fn live_real_rsync_native_delta_download_sha1_peer() {
 /// waiting for a second frame that the server would never send.
 ///
 /// The checksum advertisement is forced through `ChecksumAlgosOverride`,
-/// which is scoped to this test's thread, so it runs alongside other tests.
+/// scoped to this test's thread; `FIXTURE_FILES` orders it with the other
+/// transfer tests that share the workspace files.
 #[tokio::test]
 #[ignore = "requires the Docker real-rsync SSH fixture + xxh64/xxh3 overrides"]
 async fn live_real_rsync_native_download_completes_for_xxh64_and_xxh3_peers() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
     let workspace = real_workspace();
     let remote_bind = workspace.join("download/target.bin");
@@ -553,6 +566,7 @@ async fn live_real_rsync_native_upload_completes_for_xxh64_and_xxh3_peers() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
     let algorithms = env::var("RSNP_TEST_ONLY_CSUM_ALGO")
         .map(|value| vec![value])
@@ -608,6 +622,7 @@ async fn live_real_rsync_native_upload_verifies_whole_file() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
     let (transport, remote, local, remote_bind) = real_rsync_delta_upload_inputs();
     let baseline = make_incompressible_payload(1024 * 1024, 0xC0FF_EE11_2233_4455);
     let mut expected = baseline.clone();
@@ -650,13 +665,15 @@ async fn live_real_rsync_native_upload_verifies_whole_file() {
 /// seeded trailer would fail the transfer outright.
 ///
 /// The checksum advertisement is forced through `ChecksumAlgosOverride`,
-/// which is scoped to this test's thread, so it runs alongside other tests.
+/// scoped to this test's thread; `FIXTURE_FILES` orders it with the other
+/// transfer tests that share the workspace files.
 #[tokio::test]
 #[ignore = "requires the Docker real-rsync SSH fixture + md4/sha1 overrides"]
 async fn live_real_rsync_native_upload_completes_for_md4_and_sha1_peers() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
     let algorithms = env::var("RSNP_TEST_ONLY_CSUM_ALGO")
         .map(|value| vec![value])
