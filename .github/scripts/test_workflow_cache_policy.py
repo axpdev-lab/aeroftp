@@ -276,6 +276,23 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             f"build.yml step '{apt_steps[1]['name']}' missing libwebkit2gtk-4.1-dev",
         )
 
+    def test_appimage_verified_sources_cache_is_saved_only_on_main(self):
+        """The verified AppImage source versions are trusted without Launchpad,
+        so only main may write them; each save needs its own key."""
+        steps = parse_steps((WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8"))
+        named = [s for s in steps if "verified AppImage source versions" in s["name"]]
+        restores = [s for s in named if s["uses"].startswith("actions/cache/restore@")]
+        saves = [s for s in named if s["uses"].startswith("actions/cache/save@")]
+        self.assertEqual(len(restores), 1, "build.yml must restore the verified AppImage source versions once")
+        self.assertEqual(len(saves), 1, "build.yml must save the verified AppImage source versions once")
+        self.assertIn("github.ref == 'refs/heads/main'", saves[0]["if"], "only main may save the verified AppImage source versions")
+        self.assertEqual(saves[0]["with"].get("key"), restores[0]["with"].get("key"))
+        self.assertIn("github.run_id", saves[0]["with"].get("key", ""), "a cache key is immutable: each save needs the run's own")
+        self.assertTrue(
+            saves[0]["with"].get("key", "").startswith(restores[0]["with"].get("restore-keys", "?")),
+            "restore-keys must be the prefix of the saved key",
+        )
+
     def test_build_workflow_rejects_altered_apt_install_condition(self):
         """Regression test: verify that changing the build-and-release condition fails the gate."""
         altered_yaml = """

@@ -33,14 +33,22 @@
 # Run on the system the libraries were bundled from, after the AppDir is
 # final (patch-appimage-lib-fallback.sh moves them to usr/lib/fallback).
 # Every source version listed must be one of the Ubuntu archive, which the
-# written offer names: the .dsc of that exact version is fetched from
-# Launchpad's primary archive and its Source and Version must be the ones
+# written offer names. Launchpad's API (getPublishedSources on the primary
+# archive) must list that exact source and version as published at some
+# time; when the API does not answer, the .dsc of that version is fetched
+# from Launchpad, then from the archive's own pool
+# (https://archive.ubuntu.com/ubuntu/pool, each component in turn, which
+# keeps current versions only), and its Source and Version must be the ones
 # dpkg gives. A library from a PPA or another repository, or a version the
-# archive does not have, fails the build and is named. When Launchpad does
-# not answer (four tries of at most 30 s each), the same .dsc is fetched from
-# the archive's own pool (https://archive.ubuntu.com/ubuntu/pool, each
-# component in turn) and checked the same way. When neither answers with it,
-# the build fails too, never a silent pass.
+# archive does not have, fails the build and is named. A source version none
+# of them answers for fails the build too, never a silent pass, unless an
+# earlier run verified it live (AEROFTP_DSC_CACHE, below). The log says for
+# each source version whether it was verified live or taken from the cache,
+# then the counts.
+#
+# AEROFTP_DSC_CACHE, optional: a file of source versions verified live in
+# earlier runs, read and appended to (see dsc_problem). The build workflow
+# keeps it in an Actions cache that only runs on main save.
 #
 # AEROFTP_DPKG_ADMINDIR, AEROFTP_LDCONFIG_P (a file with the output of
 # ldconfig -p) and AEROFTP_DOC_ROOT replace /var/lib/dpkg, ldconfig and
@@ -186,13 +194,13 @@ version_of() {
         awk -F'\t' 'NR == 1 && $1 != "" && $2 != "" && $3 != "" { print $1 " " $2 " " $3 " https://launchpad.net/ubuntu/+source/" $2 "/" $3 }' || true
 }
 
-# The .dsc at the URL $1, into the file $2. Returns 0 when it is there, 1
-# when the server has no such file, 2 when it did not answer after four
-# tries. A try gives up after 30 s: from GitHub's runners Launchpad either
-# answers in a few seconds or hangs until curl's timeout (curl 28), and a
-# hung request is better tried again than waited on.
+# The body at the URL $1, into the file $2, in at most $3 tries (4 when
+# omitted). Returns 0 when it is there, 1 when the server has no such file,
+# 2 when no try got an answer. A try gives up after 30 s: from GitHub's
+# runners Launchpad either answers in a few seconds or hangs until curl's
+# timeout (curl 28), and a hung request is better tried again than waited on.
 fetch_dsc() {
-    local url="$1" out="$2" code tries=0
+    local url="$1" out="$2" max="${3:-4}" code tries=0
     while :; do
         tries=$((tries + 1))
         if [ -n "${AEROFTP_DSC_FETCH:-}" ]; then
@@ -204,13 +212,45 @@ fetch_dsc() {
             200) return 0 ;;
             404 | 410) return 1 ;;
         esac
-        [ "$tries" -ge 4 ] && return 2
+        [ "$tries" -ge "$max" ] && return 2
         sleep $((tries * ${AEROFTP_DSC_BACKOFF:-5}))
     done
 }
 
+# Launchpad's API says whether a source version was ever published in the
+# primary archive. It answers from Launchpad's application servers, which
+# often still answer when the librarian that serves the .dsc hangs
+# (2026-12-09: launchpadlibrarian.net timed out on every try while the API
+# answered about one query in three, in under 2 s).
+DSC_API="https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true"
+
+# Exit status 0 when the API answer in the file $1 lists source $2 at
+# version $3 as published in the primary archive at some time (Published,
+# Pending, Superseded or Obsolete; never only Deleted), 1 when it does not,
+# 2 when the file is no API answer.
+api_lists() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding='utf-8') as f:
+        entries = json.load(f)['entries']
+    listed = any(
+        e.get('source_package_name') == sys.argv[2]
+        and e.get('source_package_version') == sys.argv[3]
+        and e.get('status') in ('Published', 'Pending', 'Superseded', 'Obsolete')
+        for e in entries
+    )
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    sys.exit(2)
+sys.exit(0 if listed else 1)
+PY
+}
+
 # The Ubuntu archive's pool, which keeps the .dsc of every source version the
-# archive publishes under pool/<component>/<folder>/<source>/.
+# archive publishes now (not the superseded ones) under
+# pool/<component>/<folder>/<source>/.
 DSC_POOL="https://archive.ubuntu.com/ubuntu/pool"
 
 # The pool folder of a source package: lib and its next letter for a name
@@ -223,8 +263,30 @@ pool_prefix() {
     esac
 }
 
+# The verified cache (AEROFTP_DSC_CACHE, optional): one line per source
+# version this script verified live in an earlier run, "<source> <version>
+# <api|dsc|pool> <UTC time>". A source version published once in the primary
+# archive stays so, so a listed pair is accepted without the network, and
+# the log says it came from the cache. Only a pair verified live in this run
+# is appended, with how and when; a pair read from the cache is never
+# written again. A line in another form is ignored.
+DSC_CACHE="${AEROFTP_DSC_CACHE:-}"
+declare -A DSC_CACHED=()
+if [ -n "$DSC_CACHE" ] && [ -f "$DSC_CACHE" ]; then
+    while read -r c_src c_ver c_via c_when c_rest; do
+        case "$c_via" in api | dsc | pool) ;; *) continue ;; esac
+        [ -n "$c_when" ] && [ -z "$c_rest" ] && DSC_CACHED["$c_src $c_ver"]="$c_via $c_when"
+    done < "$DSC_CACHE"
+fi
+DSC_LIVE=0
+DSC_FROM_CACHE=0
+# Set once Launchpad (API and .dsc) answered no try for one source version:
+# the next ones skip it and go to the pool, so an outage costs minutes, not
+# hours.
+DSC_LAUNCHPAD_DOWN=0
+
 # Sets DSC_PROBLEM: empty when the source version is the Ubuntu archive's,
-# else why not. Each source version is fetched once (in this shell, not a
+# else why not. Each source version is checked once (in this shell, not a
 # subshell, so the cache holds).
 declare -A DSC_CHECKED=()
 DSC_PROBLEM=""
@@ -234,43 +296,84 @@ dsc_problem() {
         DSC_PROBLEM="${DSC_CHECKED[$key]}"
         return
     fi
+    if [ -n "${DSC_CACHED[$key]+x}" ]; then
+        local cached="${DSC_CACHED[$key]}"
+        echo "source $src $srcver: from the verified cache (verified by ${cached%% *} at ${cached#* })"
+        DSC_FROM_CACHE=$((DSC_FROM_CACHE + 1))
+        DSC_CHECKED[$key]=""
+        DSC_PROBLEM=""
+        return
+    fi
     local file="${src}_${srcver#*:}.dsc"
     local url="https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/$src/$srcver/$file"
-    local body problem="" status=0 where="Launchpad's $url"
+    local api_url="$DSC_API&source_name=${src//+/%2B}&version=${srcver//+/%2B}"
+    local body problem="" status=2 via="" where="Launchpad's $url" api=0 listed=0
     body="$(mktemp)"
-    fetch_dsc "$url" "$body" || status=$?
-    if [ "$status" -eq 2 ]; then
-        # Launchpad did not answer: the first component of the archive's
-        # pool that has the .dsc settles the check. A 404 in every component
-        # is no proof that the archive lacks it, only that it cannot be
-        # checked, so the status stays 2.
-        local comp pool_url pool_status
-        for comp in main universe restricted multiverse; do
-            pool_url="$DSC_POOL/$comp/$(pool_prefix "$src")/$src/$file"
-            pool_status=0
-            fetch_dsc "$pool_url" "$body" || pool_status=$?
-            if [ "$pool_status" -eq 0 ]; then
+    if [ "$DSC_LAUNCHPAD_DOWN" -eq 0 ]; then
+        fetch_dsc "$api_url" "$body" 6 || api=$?
+        if [ "$api" -eq 0 ]; then
+            api_lists "$body" "$src" "$srcver" || listed=$?
+            if [ "$listed" -eq 0 ]; then
                 status=0
-                where="the Ubuntu archive's $pool_url"
-                break
+                via=api
+            elif [ "$listed" -eq 1 ]; then
+                status=1
+                problem="source $src $srcver is not in the Ubuntu archive (Launchpad lists no publication of it in the primary archive: $api_url): a PPA, another repository, or a version the archive does not have"
             fi
-        done
+        fi
     fi
-    if [ "$status" -eq 1 ]; then
-        problem="source $src $srcver is not in the Ubuntu archive (Launchpad has no $url): a PPA, another repository, or a version the archive does not have"
-    elif [ "$status" -ne 0 ]; then
-        problem="Launchpad did not answer for $url after four tries, and no component of the Ubuntu archive's pool $DSC_POOL answered with $file; the source of $src $srcver cannot be checked, so the build stops"
-    else
-        local got_src got_ver
-        # The field value is all after the first colon: a version keeps its
-        # epoch ("2:1.7-0ubuntu1").
-        got_src="$(awk 'tolower($0) ~ /^source:/ { sub(/^[^:]*:[ \t]*/, ""); print; exit }' "$body" | tr -d '\r')"
-        got_ver="$(awk 'tolower($0) ~ /^version:/ { sub(/^[^:]*:[ \t]*/, ""); print; exit }' "$body" | tr -d '\r')"
-        if [ "$got_src" != "$src" ] || [ "$got_ver" != "$srcver" ]; then
-            problem="$where is source ${got_src:-?} ${got_ver:-?}, not $src $srcver"
+    if [ "$status" -eq 2 ]; then
+        # The API did not answer: the .dsc from Launchpad, then from the
+        # first component of the archive's pool that has it. A 404 in every
+        # component is no proof that the archive lacks it, only that it
+        # cannot be checked, so the status stays 2.
+        if [ "$DSC_LAUNCHPAD_DOWN" -eq 0 ]; then
+            status=0
+            fetch_dsc "$url" "$body" || status=$?
+            if [ "$status" -eq 0 ]; then
+                via=dsc
+            elif [ "$status" -eq 1 ]; then
+                problem="source $src $srcver is not in the Ubuntu archive (Launchpad has no $url): a PPA, another repository, or a version the archive does not have"
+            else
+                DSC_LAUNCHPAD_DOWN=1
+            fi
+        fi
+        if [ "$status" -eq 2 ]; then
+            local comp pool_url pool_status
+            for comp in main universe restricted multiverse; do
+                pool_url="$DSC_POOL/$comp/$(pool_prefix "$src")/$src/$file"
+                pool_status=0
+                fetch_dsc "$pool_url" "$body" 2 || pool_status=$?
+                if [ "$pool_status" -eq 0 ]; then
+                    status=0
+                    via=pool
+                    where="the Ubuntu archive's $pool_url"
+                    break
+                fi
+            done
+        fi
+        if [ "$status" -eq 0 ]; then
+            local got_src got_ver
+            # The field value is all after the first colon: a version keeps
+            # its epoch ("2:1.7-0ubuntu1").
+            got_src="$(awk 'tolower($0) ~ /^source:/ { sub(/^[^:]*:[ \t]*/, ""); print; exit }' "$body" | tr -d '\r')"
+            got_ver="$(awk 'tolower($0) ~ /^version:/ { sub(/^[^:]*:[ \t]*/, ""); print; exit }' "$body" | tr -d '\r')"
+            if [ "$got_src" != "$src" ] || [ "$got_ver" != "$srcver" ]; then
+                problem="$where is source ${got_src:-?} ${got_ver:-?}, not $src $srcver"
+            fi
+        elif [ "$status" -eq 2 ]; then
+            problem="source $src $srcver is a new pair (not in the verified cache) and Launchpad did not answer (its API $api_url, then $url), and no component of the Ubuntu archive's pool $DSC_POOL answered with $file: the source cannot be checked, so the build stops; run it again when Launchpad answers"
         fi
     fi
     rm -f -- "$body"
+    if [ -z "$problem" ]; then
+        echo "source $src $srcver: verified live ($via)"
+        DSC_LIVE=$((DSC_LIVE + 1))
+        if [ -n "$DSC_CACHE" ]; then
+            mkdir -p -- "$(dirname -- "$DSC_CACHE")"
+            printf '%s %s %s %s\n' "$src" "$srcver" "$via" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$DSC_CACHE"
+        fi
+    fi
     DSC_CHECKED[$key]="$problem"
     DSC_PROBLEM="$problem"
 }
@@ -320,6 +423,7 @@ for rel in "${LIBS[@]}"; do
     chmod 644 "$OUT_DOC/$pkg/copyright"
     lines["usr/lib/$rel"]="$pkg $version"
 done
+echo "Source versions: $DSC_LIVE verified live, $DSC_FROM_CACHE from the verified cache"
 
 if [ "${#missing[@]}" -gt 0 ]; then
     echo "ERROR: the AppImage would bundle libraries without their copyright file, or whose source is not one of the Ubuntu archive:" >&2
