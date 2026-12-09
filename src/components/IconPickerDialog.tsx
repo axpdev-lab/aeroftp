@@ -482,17 +482,19 @@ export function IconPickerDialog({ onSelect, onClose, currentIcon, detectedFavic
     const dialogRef = useRef<HTMLDivElement>(null);
     useTakeFocus(dialogRef);
 
-    // Esc closes
-    useEffect(() => {
-        const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-        window.addEventListener('keydown', onKey);
-        return () => window.removeEventListener('keydown', onKey);
-    }, [onClose]);
+    // Esc closes the picker, from its own element (it holds focus), and stops
+    // there: the dialog it opened over does not close too.
+    const onDialogKeyDown = (e: React.KeyboardEvent) => {
+        if (e.key !== 'Escape') return;
+        e.stopPropagation();
+        onClose();
+    };
 
     return (
         <div
             ref={dialogRef}
             tabIndex={-1}
+            onKeyDown={onDialogKeyDown}
             className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 focus:outline-none"
             role="dialog"
             aria-modal="true"

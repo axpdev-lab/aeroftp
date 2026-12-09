@@ -204,7 +204,8 @@ it('does not send a typed rename when ESC opens the close confirm and the draft 
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'robert');
         input.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+    // A real key goes to the focused element: the panel handles Escape there.
+    await act(async () => { (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
     await flush();
     expect(host.querySelector('[role=alertdialog]')).not.toBeNull();
     expect(renameUser).not.toHaveBeenCalled();

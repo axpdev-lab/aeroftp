@@ -252,14 +252,20 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
     useTakeFocus(panelRef, isOpen);
     useTakeFocus(avatarEditorRef, isOpen && avatarEditingUser !== null);
 
-    React.useEffect(() => {
-        if (!isOpen) return;
-        const handleKey = (event: KeyboardEvent) => {
-            if (event.key === 'Escape') guarded.requestClose();
-        };
-        window.addEventListener('keydown', handleKey);
-        return () => window.removeEventListener('keydown', handleKey);
-    }, [isOpen, guarded.requestClose]);
+    // Escape is handled on the panel's own element, which holds focus while
+    // it is open, and stops there: a dialog behind the panel (or behind the
+    // account lock screen it can open on) never sees it. A dialog opened over
+    // the panel takes Escape first and stops it the same way.
+    const onPanelKeyDown = (event: React.KeyboardEvent) => {
+        if (event.key !== 'Escape') return;
+        event.stopPropagation();
+        guarded.requestClose();
+    };
+    const onAvatarEditorKeyDown = (event: React.KeyboardEvent) => {
+        if (event.key !== 'Escape') return;
+        event.stopPropagation();
+        if (!avatarSaving) setAvatarEditingUser(null);
+    };
 
     // Closing drops what was typed (the user discarded it, or nothing was
     // typed): the panel stays mounted, so a reopen must start clean. Work in
@@ -526,7 +532,7 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
     };
 
     return (
-        <div className="fixed inset-0 z-[80] flex items-start justify-center pt-[7vh]">
+        <div className="fixed inset-0 z-[80] flex items-start justify-center pt-[7vh]" onKeyDown={onPanelKeyDown}>
             <button
                 type="button"
                 aria-label={t('manageUsers.closePanel')}
@@ -1026,7 +1032,7 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
                 />
             )}
             {avatarEditingUser && (
-                <div className="fixed inset-0 z-[90] flex items-start justify-center pt-[10vh]">
+                <div className="fixed inset-0 z-[90] flex items-start justify-center pt-[10vh]" onKeyDown={onAvatarEditorKeyDown}>
                     <button
                         type="button"
                         aria-label={t('manageUsers.closeAvatarEditor')}

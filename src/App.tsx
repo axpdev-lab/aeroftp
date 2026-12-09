@@ -587,6 +587,7 @@ import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
 import { profileScanRoot, profileStartAndScope, startAndScope } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
+import { isLockScreenShown } from './hooks/useGuardedClose';
 
 // W3.1 (#270.5): marker the backend connect commands return when the user
 // aborts an in-progress connection (Esc / "still connecting" Cancel). The
@@ -3040,7 +3041,8 @@ const App: React.FC = () => {
   // when nothing is connecting.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && activeConnectTokenRef.current) {
+      // Escape on a lock screen's unlock form is not a cancel of the connect behind it.
+      if (e.key === 'Escape' && activeConnectTokenRef.current && !isLockScreenShown()) {
         e.preventDefault();
         e.stopPropagation();
         void cancelActiveConnect();
