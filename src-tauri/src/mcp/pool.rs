@@ -1337,18 +1337,29 @@ mod tests {
         let plain = serde_json::json!({ "providerId": "custom-webdav", "initialPath": "/remote.php/dav/files/alice/", "username": "alice" });
         assert_eq!(profile_initial_path(&plain), "/remote.php/dav/files/alice/");
         assert_eq!(profile_initial_path(&serde_json::json!({})), "/");
-        let jianguoyun = |initial: &str| {
+        let jianguoyun = |host: &str, initial: &str| {
             serde_json::json!({
                 "providerId": "jianguoyun",
-                "host": "https://dav.jianguoyun.com/dav",
+                "host": host,
                 "initialPath": initial,
             })
         };
-        // A Jianguoyun `/dav` is the account's own `dav` folder.
-        assert_eq!(profile_initial_path(&jianguoyun("/dav/")), "/dav/");
+        // The old Jianguoyun preset saved `/dav/` under a server URL already
+        // ending in `/dav`: a plain profile opens at the root, as the CLI and
+        // the GUI open it; a profile with an encrypted folder bound keeps it.
+        let old_host = "https://dav.jianguoyun.com/dav";
+        assert_eq!(profile_initial_path(&jianguoyun(old_host, "/dav/")), "/");
+        let mut bound_old = jianguoyun(old_host, "/dav/");
+        bound_old["aeroCryptOverlay"] = serde_json::json!({ "enabled": true });
+        assert_eq!(profile_initial_path(&bound_old), "/dav/");
         assert_eq!(
-            profile_initial_path(&jianguoyun("/dav/projects")),
+            profile_initial_path(&jianguoyun(old_host, "/dav/projects")),
             "/dav/projects"
+        );
+        // Under a server URL without that path, `/dav` is a folder of its own.
+        assert_eq!(
+            profile_initial_path(&jianguoyun("https://dav.jianguoyun.com", "/dav/")),
+            "/dav/"
         );
         // A crypt-bound profile opens where a plain one does: its overlay
         // folder is read by the same rule, so both are the root.
