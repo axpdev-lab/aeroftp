@@ -5,13 +5,6 @@
 
 import { isLocalBridgeProvider } from '../components/providerCatalog';
 
-export interface ServiceCatalogCategory {
-    id: CatalogCategoryId;
-    labelKey: string;
-    icon: string; // Lucide icon name
-    sortOrder: number;
-}
-
 export type CatalogCategoryId =
     | 'protocols'
     | 'object-storage'
@@ -22,7 +15,6 @@ export type CatalogCategoryId =
     | 'devices';
 
 export type MyServersViewMode = 'grid' | 'list';
-export type MyServersSortBy = 'lastConnected' | 'name' | 'protocol';
 export type MyServersFilterBy =
     | 'all'
     | 'ftp'

@@ -73,41 +73,6 @@ interface AnimatedBytesProps {
     isAnimated: boolean;
 }
 
-export const AnimatedBytes: React.FC<AnimatedBytesProps> = ({ bytes, isAnimated }) => {
-    const [displayText, setDisplayText] = useState(formatBytes(bytes));
-
-    useEffect(() => {
-        if (!isAnimated) {
-            setDisplayText(formatBytes(bytes));
-            return;
-        }
-
-        const chars = '0123456789ABCDEF';
-        let frame = 0;
-        const targetText = formatBytes(bytes);
-
-        const interval = setInterval(() => {
-            frame++;
-            const glitched = targetText.split('').map((char) => {
-                if (char === ' ' || char === '.' || char === '/') return char;
-                if (frame < 3 || (Math.random() > 0.7 && frame < 8)) {
-                    return chars[Math.floor(Math.random() * chars.length)];
-                }
-                return char;
-            }).join('');
-            setDisplayText(glitched);
-
-            if (frame > 10) {
-                setDisplayText(targetText);
-            }
-        }, 80);
-
-        return () => clearInterval(interval);
-    }, [bytes, isAnimated]);
-
-    return <span className={isAnimated ? 'font-mono text-green-400' : ''}>{displayText}</span>;
-};
-
 // AeroProgress: the rich bar carries a dedicated gradient for each of the app's
 // 8 effective themes; map the resolved theme onto a BarTheme, defaulting unknown
 // values to the dark gradient.

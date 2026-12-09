@@ -3,20 +3,20 @@
 
 import { describe, it, expect } from 'vitest';
 import protocolSelectorRaw from '../components/ProtocolSelector.tsx?raw';
-import { getNativeE2eBits, nativeE2eBadge, NATIVE_E2E_BY_PROTOCOL } from './nativeE2e';
+import { getE2EBits, type ProviderType } from '../types';
 
-describe('getNativeE2eBits', () => {
+describe('getE2EBits', () => {
     it('answers for the providers that encrypt on the client', () => {
-        expect(getNativeE2eBits('mega')).toBe(128);
-        expect(getNativeE2eBits('filen')).toBe(256);
-        expect(getNativeE2eBits('internxt')).toBe(256);
-        expect(getNativeE2eBits('proton')).toBe(256);
+        expect(getE2EBits('mega')).toBe(128);
+        expect(getE2EBits('filen')).toBe(256);
+        expect(getE2EBits('internxt')).toBe(256);
+        expect(getE2EBits('proton')).toBe(256);
     });
 
     it('says no for a transport that is merely encrypted in flight', () => {
-        expect(getNativeE2eBits('sftp')).toBeNull();
-        expect(getNativeE2eBits('ftps')).toBeNull();
-        expect(getNativeE2eBits('webdav')).toBeNull();
+        expect(getE2EBits('sftp')).toBeNull();
+        expect(getE2EBits('ftps')).toBeNull();
+        expect(getE2EBits('webdav')).toBeNull();
     });
 
     it('says no for MEGA S4, which is the same company over S3', () => {
@@ -24,19 +24,17 @@ describe('getNativeE2eBits', () => {
         // paid S3-compatible object storage: a profile pointed at it has
         // protocol 's3' and the server holds the keys, so the badge would be a
         // false claim. This is the case the badge exists to distinguish.
-        expect(getNativeE2eBits('s3')).toBeNull();
+        expect(getE2EBits('s3')).toBeNull();
     });
 
-    it('is defensive about missing input', () => {
-        expect(getNativeE2eBits(undefined)).toBeNull();
-        expect(getNativeE2eBits(null)).toBeNull();
-        expect(getNativeE2eBits('')).toBeNull();
-        expect(getNativeE2eBits('constructor')).toBeNull();
+    it('says no for a protocol string read from a stored profile that names nothing', () => {
+        expect(getE2EBits('' as ProviderType)).toBeNull();
+        expect(getE2EBits('constructor' as ProviderType)).toBeNull();
     });
 });
 
 // Add Service reads its chip from a hand-written catalogue in ProtocolSelector,
-// My Servers reads this list. They said the same thing by coincidence until now;
+// My Servers reads `getE2EBits` (src/types.ts). They said the same thing by coincidence until now;
 // this holds them to it. Read as source text rather than imported, because the
 // catalogue is a .tsx module full of SVG logo components (?raw, the same way
 // providerCatalog.test.ts reads README.md).
@@ -111,7 +109,7 @@ describe('catalogueE2eBadges (the matcher itself)', () => {
     });
 });
 
-describe('the Add Service catalogue agrees with this list', () => {
+describe('the Add Service catalogue agrees with getE2EBits', () => {
     const catalogued = catalogueE2eBadges(protocolSelectorRaw);
 
     it('finds the E2E entries at all (the pattern still matches the file)', () => {
@@ -119,9 +117,12 @@ describe('the Add Service catalogue agrees with this list', () => {
     });
 
     it('badges exactly the protocols on this list, at the same strength', () => {
-        const expected = new Map(
-            Object.entries(NATIVE_E2E_BY_PROTOCOL).map(([p, bits]) => [p, nativeE2eBadge(bits)]),
-        );
+        const types = new Set([...protocolSelectorRaw.matchAll(/\btype:\s*'([a-z0-9-]+)'/g)].map((m) => m[1]));
+        const expected = new Map<string, string>();
+        for (const type of types) {
+            const bits = getE2EBits(type as ProviderType);
+            if (bits !== null) expected.set(type, `E2E ${bits}-bit`);
+        }
         expect(Object.fromEntries([...catalogued].sort()))
             .toEqual(Object.fromEntries([...expected].sort()));
     });

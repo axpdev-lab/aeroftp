@@ -9,7 +9,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   Globe, X, RefreshCw, Loader2, ExternalLink, CheckCircle,
-  XCircle, Clock, AlertTriangle, Shield, GitBranch, FolderOpen,
+  XCircle, AlertTriangle, Shield, GitBranch, FolderOpen,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { open as shellOpen } from '@tauri-apps/plugin-shell';

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import * as React from 'react';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Trash2, RotateCcw, X, RefreshCw, Loader2, File, CheckSquare, Square, Clock } from 'lucide-react';
+import { Trash2, RotateCcw, X, RefreshCw, Loader2, CheckSquare, Square } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
@@ -55,14 +54,6 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
   }, []);
 
   useEffect(() => { loadTrash(); }, [loadTrash]);
-
-  const toggleSelect = (code: string) => {
-    setSelected(prev => {
-      const next = new Set(prev);
-      next.has(code) ? next.delete(code) : next.add(code);
-      return next;
-    });
-  };
 
   const toggleAll = () => {
     const all = items.map(i => i.file_code).filter(Boolean) as string[];

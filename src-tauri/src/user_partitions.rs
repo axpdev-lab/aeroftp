@@ -4011,11 +4011,6 @@ pub fn set_active_user_setting(
     set_user_setting_for(conn, root_key, user_id, scope, value)
 }
 
-pub fn delete_active_user_setting(conn: &Connection, scope: &str) -> Result<(), String> {
-    let user_id = active_user_id(conn)?.ok_or_else(|| "NO_ACTIVE_USER".to_string())?;
-    delete_user_setting_for(conn, user_id, scope)
-}
-
 // --- MUV-1: per-user credentials (raw secrets under the user DEK) -----------
 //
 // Companion of `user_settings`, but for raw secrets (server passwords, OAuth
@@ -5589,12 +5584,6 @@ pub fn set_active_user_credential(
         credential_type,
         secret,
     )
-}
-
-/// Active-user wrapper for [`delete_user_credential_for`].
-pub fn delete_active_user_credential(conn: &Connection, credential_id: &str) -> Result<(), String> {
-    let user_id = active_user_id(conn)?.ok_or_else(|| "NO_ACTIVE_USER".to_string())?;
-    delete_user_credential_for(conn, user_id, credential_id)
 }
 
 // --- MUV-2: copy-only migration of legacy vault secrets into user_credentials -
@@ -9733,35 +9722,6 @@ pub(crate) fn delete_credential_checked_with(
 // `resolve_active_credential` (partition first, vault fallback). The vault stays
 // source of truth + fallback during the rollout; no entry is removed (MUV-6).
 
-/// Mirror of an explicitly-typed secret into the active user's partition. For
-/// call-sites with bespoke vault-write logic (OAuth runtime, Jottacloud persist)
-/// that have already written the vault and only need the partition mirror. No
-/// active user -> no-op. A failed mirror is an error ([`mirror_into_partition`]).
-pub fn mirror_active_credential(
-    store: &CredentialStore,
-    credential_id: &str,
-    credential_type: &str,
-    secret: &str,
-) -> Result<(), String> {
-    match active_user_id_for_write()? {
-        Some(user_id) => {
-            mirror_credential_for_user_typed(store, user_id, credential_id, credential_type, secret)
-        }
-        None => Ok(()),
-    }
-}
-
-/// Removal of one secret from the active user's partition. The partition
-/// half of an explicit token delete (OAuth/Jottacloud logout), so a failure,
-/// and an account that cannot be read, are returned: the row left behind is
-/// the one every reader takes first.
-pub fn unmirror_active_credential(credential_id: &str) -> Result<(), String> {
-    match active_user_id_for_write()? {
-        Some(user_id) => unmirror_deleted_credential(user_id, credential_id),
-        None => Ok(()),
-    }
-}
-
 /// Token types that belong to one user only: OAuth tokens, Jottacloud
 /// refresh chains, native Proton Drive sessions, and AWS STS session tokens.
 const PRIVATE_TOKEN_TYPES: [&str; 4] = [
@@ -13040,19 +13000,6 @@ pub async fn user_partitions_set_active_setting(
     let result = set_active_user_setting(&conn, &root_key, &scope, &value);
     root_key.zeroize();
     result
-}
-
-#[tauri::command]
-pub async fn user_partitions_delete_active_setting(
-    app: AppHandle,
-    scope: String,
-) -> Result<(), String> {
-    if is_reserved_public_setting_scope(&scope) {
-        return Err("USER_SETTING_RESERVED_SCOPE".to_string());
-    }
-    init_or_migrate(&app)?;
-    let conn = open_or_init(&app)?;
-    delete_active_user_setting(&conn, &scope)
 }
 
 // MCP catalogs carry backend-issued permissions and must only use their guarded API.
@@ -21959,7 +21906,8 @@ mod tests {
         let conn = migrated_conn(0);
         let root = test_root();
         set_active_user_setting(&conn, &root, "aerosync_schedule", &json!(42)).expect("set");
-        delete_active_user_setting(&conn, "aerosync_schedule").expect("delete");
+        let active = active_user_id(&conn).expect("active").expect("default");
+        delete_user_setting_for(&conn, active, "aerosync_schedule").expect("delete");
         let read =
             get_active_user_setting(&conn, &root, "aerosync_schedule").expect("get after delete");
         assert!(read.is_none());

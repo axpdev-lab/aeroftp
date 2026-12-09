@@ -9812,8 +9812,7 @@ mod tests {
     /// delete raw and are outside it too.
     #[test]
     fn every_file_that_mirrors_a_credential_also_unmirrors_it() {
-        const ENTRY_POINTS: [&str; 3] = [
-            "mirror_active_credential(",
+        const ENTRY_POINTS: [&str; 2] = [
             "mirror_credential_for_user_typed(",
             "replace_owner_aware_if_unchanged(",
         ];
