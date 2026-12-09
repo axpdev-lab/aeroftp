@@ -10699,6 +10699,7 @@ mod tests {
             )
             .await
             .expect("capped range");
+            out.flush().await.expect("flush range");
             drop(out);
             let written = std::fs::read(&temp).expect("range written");
             let range = start as usize..(start + expected) as usize;

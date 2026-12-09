@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { buildDiscoverCategories, DISCOVER_DESC_KEYS, getTotalServiceCount } from './discoverData';
+import enLocale from '../../i18n/locales/en.json';
 
 describe('Add Service grid: generic OpenStack Swift tile', () => {
     it('appears in the object-storage category, searchable and launchable to the plain Swift form', () => {
@@ -40,5 +41,34 @@ describe('Add Service grid: generic OpenStack Swift tile', () => {
         expect(tile.description).toContain('Keystone v2');
         // The description follows the UI language instead of staying English.
         expect(DISCOVER_DESC_KEYS['swift-generic']).toBe('protocol.discoverSwiftGeneric');
+    });
+});
+
+describe('Add Service grid: localized card descriptions', () => {
+    const en = (enLocale as { translations: Record<string, unknown> }).translations;
+    const hasKey = (key: string): boolean => {
+        let node: unknown = en;
+        for (const part of key.split('.')) {
+            if (typeof node !== 'object' || node === null || !(part in node)) return false;
+            node = (node as Record<string, unknown>)[part];
+        }
+        return typeof node === 'string';
+    };
+
+    it('maps every card to a description key, so no card shows English text in another language', () => {
+        // DiscoverPanel falls back to the literal English description when a
+        // card id has no DISCOVER_DESC_KEYS entry.
+        const unmapped = buildDiscoverCategories()
+            .flatMap(c => c.items)
+            .filter(item => item.description && !DISCOVER_DESC_KEYS[item.id])
+            .map(item => item.id);
+        expect(unmapped).toEqual([]);
+    });
+
+    it('points every mapping at a key that exists in the English reference locale', () => {
+        const missing = Object.entries(DISCOVER_DESC_KEYS)
+            .filter(([, key]) => !hasKey(key))
+            .map(([id, key]) => `${id} -> ${key}`);
+        expect(missing).toEqual([]);
     });
 });

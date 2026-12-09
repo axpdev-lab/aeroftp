@@ -1557,11 +1557,6 @@ impl MtpBackend for LinuxLibmtpBackend {
     }
 }
 
-/// Whether this build linked libmtp.
-pub fn libmtp_linked() -> bool {
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -220,14 +220,6 @@ pub fn port_rule(scheme: &LaunchScheme) -> Option<PortRule> {
     })
 }
 
-/// Whether a secret from the environment travels in the request the webview
-/// reads, as it did before launch URLs reached every provider (FTP, SFTP,
-/// WebDAV; Requested 224 in the 4.2.8 tracker). For every other scheme it
-/// stays in Rust behind a [`launch_secret`] handle.
-pub fn env_secret_in_request(token: &str) -> bool {
-    matches!(token, "ftp" | "ftps" | "sftp" | "scp" | "webdav")
-}
-
 /// Whether `var` is a secret variable of the scheme `token` connects as: one
 /// of its own list, or the generic `AEROFTP_PASSWORD`.
 pub fn secret_env_allowed(token: &str, var: &str) -> bool {

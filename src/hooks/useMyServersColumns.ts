@@ -27,7 +27,6 @@ export type MyServersTableColId =
     | 'favorite';
 
 export type MyServersSortableColId = 'index' | 'name' | 'badges' | 'used' | 'total' | 'pct' | 'time' | 'favorite';
-export type MyServersSortDir = 'asc' | 'desc';
 export type MyServersSort = TableSort<MyServersSortableColId>;
 export type MyServersColumnVisibility = Record<MyServersTableColId, boolean>;
 
@@ -83,8 +82,6 @@ const TABLE_COLUMN_DEFS: TableColumnDef<MyServersTableColId>[] = [
     { id: 'actions', labelKey: 'introHub.table.columns.actions', sortable: false, defaultVisible: true, defaultWidth: 112, minWidth: 96, pinnedEnd: true, defaultAlign: 'right' },
     { id: 'favorite', labelKey: 'introHub.table.columns.favorite', sortable: true, defaultVisible: true, defaultWidth: 56, minWidth: 48, pinnedEnd: true, defaultAlign: 'center' },
 ];
-
-export const MY_SERVERS_TABLE_DEFS = TABLE_COLUMN_DEFS;
 
 export type MyServersTableColumnsResult = UseTableColumnsResult<MyServersTableColId> & {
     /** Convenience accessors kept for back-compat with existing consumers. */

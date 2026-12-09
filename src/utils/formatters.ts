@@ -201,7 +201,3 @@ export const formatDate = (dateStr: string | Date | null): string => {
     }).format(date);
 };
 
-/**
- * @deprecated Use formatDate() instead - now uses Intl.DateTimeFormat for all locales
- */
-export const formatDateCompact = formatDate;

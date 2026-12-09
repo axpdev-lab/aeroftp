@@ -152,20 +152,8 @@ impl MultipartFileState {
         self.node_to_part.get(&node_id).copied()
     }
 
-    pub fn has_part_mapping(&self, node_id: usize) -> bool {
-        self.node_to_part.contains_key(&node_id)
-    }
-
     pub fn is_begun(&self) -> bool {
         self.begun.load(Ordering::Acquire)
-    }
-
-    pub fn is_completed(&self) -> bool {
-        self.completed.load(Ordering::Acquire)
-    }
-
-    pub fn is_aborted(&self) -> bool {
-        self.aborted.load(Ordering::Acquire)
     }
 
     pub async fn has_failure(&self) -> bool {
@@ -184,10 +172,6 @@ impl MultipartFileState {
         self.first_failure.lock().await.take()
     }
 
-    pub async fn peek_first_failure(&self) -> Option<TransferFailure> {
-        self.first_failure.lock().await.clone()
-    }
-
     /// Claim once-per-file start event. Returns true if this caller should emit.
     pub fn claim_start_event(&self) -> bool {
         !self.start_emitted.swap(true, Ordering::SeqCst)
@@ -196,10 +180,6 @@ impl MultipartFileState {
     /// Claim once-per-file batch accounting. Returns true if this caller owns it.
     pub fn claim_account(&self) -> bool {
         !self.accounted.swap(true, Ordering::SeqCst)
-    }
-
-    pub fn was_accounted(&self) -> bool {
-        self.accounted.load(Ordering::Acquire)
     }
 
     /// Store a successful receipt for the requested part.
