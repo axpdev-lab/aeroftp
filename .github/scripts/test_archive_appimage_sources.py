@@ -431,6 +431,8 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi'}, dsc_version='2:1.8-1')
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
         self.refused(self.run_script(), r'the \.dsc of libxi 2:1\.8-1build1 is source libxi 2:1\.8-1')
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi'}, dsc_source='libxi-other')
+        self.refused(self.run_script(), r'the \.dsc of libxi 2:1\.8-1build1 is source libxi-other 2:1\.8-1build1')
 
     def test_a_version_launchpad_does_not_have_stops_the_job(self):
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
@@ -496,6 +498,57 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.assertTrue(any('libxi' in u for u in fetched[:first_pool]))
         self.assertTrue(any(u.endswith('/libxi_1.8.orig.tar.gz') for u in fetched[first_pool:]))
 
+    def test_a_file_launchpad_does_not_serve_comes_from_the_pool_checked_against_launchpads_dsc(self):
+        self.two_sources()
+        # Launchpad serves the .dsc of gtk+3.0 and hangs on its orig tarball:
+        # that file and the ones after it come from the pool, checked against
+        # the .dsc Launchpad gave.
+        self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', {
+            'gtk+3.0_3.24.33.orig.tar.xz': b'gtk orig',
+            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
+        }, component='main')
+        self.publish_pool('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'}, component='main', signed=True)
+        (self.launchpad / 'hang').write_text('+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33.orig.tar.xz\n')
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn('archived gtk+3.0 3.24.33-1ubuntu2 from Launchpad and the Ubuntu archive pool', result.stdout)
+        fetched = self.fetched()
+        self.assertIn('https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33-1ubuntu2.dsc', fetched)
+        self.assertIn('https://archive.ubuntu.com/ubuntu/pool/main/g/gtk+3.0/gtk+3.0_3.24.33.orig.tar.xz', fetched)
+
+    def test_a_pool_file_that_does_not_match_launchpads_dsc_stops_the_job(self):
+        self.two_sources()
+        self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', {
+            'gtk+3.0_3.24.33.orig.tar.xz': b'tampered',
+            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
+        }, component='main')
+        (self.launchpad / 'hang').write_text('+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33.orig.tar.xz\n')
+        self.refused(self.run_script(), r'gtk\+3\.0_3\.24\.33\.orig\.tar\.xz of gtk\+3\.0 3\.24\.33-1ubuntu2 is 8 bytes')
+        self.assertEqual(self.record(), [])
+
+    def test_a_file_the_pool_lacks_gets_one_more_try_on_launchpad(self):
+        self.two_sources()
+        # gtk+3.0 makes Launchpad look down; libxi is only on Launchpad, which
+        # answers again: it is archived from there, with one try per file.
+        self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', {
+            'gtk+3.0_3.24.33.orig.tar.xz': b'gtk orig',
+            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
+        }, component='main')
+        (self.launchpad / 'hang').write_text('+sourcefiles/gtk+3.0/\n')
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn('archived gtk+3.0 3.24.33-1ubuntu2 from the Ubuntu archive pool', result.stdout)
+        self.assertIn('archived libxi 2:1.8-1build1 from Launchpad', result.stdout)
+        dsc = 'https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/libxi/2:1.8-1build1/libxi_1.8-1build1.dsc'
+        self.assertEqual(self.fetched().count(dsc), 1)
+
+    def test_launchpads_error_status_is_named_when_the_job_stops(self):
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        (self.launchpad / 'down').write_text('1000')
+        result = self.run_script()
+        self.refused(result, r'Launchpad did not serve \S+libxi_1\.8-1build1\.dsc after 4 tries \(last HTTP 502\)')
+        self.assertRegex(result.stderr, r'main: the Ubuntu archive pool has no https://archive\.ubuntu\.com/ubuntu/pool/main/libx/libxi/libxi_1\.8-1build1\.dsc \(HTTP 404\)')
+
     def test_a_pool_file_that_does_not_match_its_dsc_stops_the_job(self):
         self.two_sources()
         self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', {
@@ -520,7 +573,7 @@ class ArchiveAppImageSources(unittest.TestCase):
         result = self.run_script()
         self.refused(result, r'cannot fetch gtk\+3\.0_3\.24\.33-1ubuntu2\.dsc of gtk\+3\.0 3\.24\.33-1ubuntu2')
         self.assertRegex(result.stderr, r'launchpad\.net/ubuntu/\+archive/primary/\+sourcefiles/gtk\+3\.0/3\.24\.33-1ubuntu2/gtk\+3\.0_3\.24\.33-1ubuntu2\.dsc')
-        self.assertRegex(result.stderr, r'archive\.ubuntu\.com/ubuntu/pool/<component>/g/gtk\+3\.0')
+        self.assertRegex(result.stderr, r'main: the Ubuntu archive pool did not serve https://archive\.ubuntu\.com/ubuntu/pool/main/g/gtk\+3\.0/gtk\+3\.0_3\.24\.33-1ubuntu2\.dsc after 2 tries \(no answer\)')
         self.assertIn('run the publish again when Launchpad answers', result.stderr)
 
     def test_a_kept_pair_is_not_fetched_again(self):

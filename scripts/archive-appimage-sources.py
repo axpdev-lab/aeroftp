@@ -30,11 +30,13 @@ nothing that names it: it is deleted. So a version stays downloadable for at
 least three years after the last release that ships it, which is what the
 offer promises.
 
-Launchpad is not the only place these files are published: when it gives no
-answer, each file is fetched instead from the Ubuntu archive pool
+Launchpad is not the only place these files are published: when it does not
+serve a file (no answer, or an error status other than a 404), the file is
+fetched instead from the Ubuntu archive pool
 (archive.ubuntu.com/ubuntu/pool), which serves the same `.dsc` and the same
 files for current versions, and once it has, the rest of the run goes
-straight to the pool. The bytes are checked the same way whichever host they
+straight to the pool (a file the pool lacks gets one more Launchpad try).
+The bytes are checked the same way whichever host they
 came from: the `.dsc`'s Source and Version, and every listed file's SHA-256
 and size. A Launchpad 404 still refuses at once: the version is not in the
 archive.
@@ -92,8 +94,8 @@ LIST_IN_APPIMAGE = 'usr/share/doc/BUNDLED-LIBRARIES.txt'
 SOURCEFILES = 'https://launchpad.net/ubuntu/+archive/primary/+sourcefiles'
 POOL = 'https://archive.ubuntu.com/ubuntu/pool'
 POOL_COMPONENTS = ('main', 'universe', 'restricted', 'multiverse')
-# Set for the rest of the run once Launchpad gives no answer: every later
-# file goes straight to the Ubuntu archive pool.
+# Set for the rest of the run once Launchpad does not serve a file: every
+# later file goes straight to the Ubuntu archive pool.
 LAUNCHPAD_DOWN = False
 # Three years, and 30 days of margin, after the last release that bundles it.
 KEEP_AFTER_LAST_RELEASE = dt.timedelta(days=3 * 365 + 1 + 30)
@@ -117,8 +119,9 @@ class Refused(Exception):
     pass
 
 
-class NoAnswer(Refused):
-    """The host gave no answer at all, after every try: not a 404."""
+class Unavailable(Refused):
+    """The host did not serve the file after every try: no answer, or an error
+    status other than 404/410."""
 
 
 def gh(*args: str) -> subprocess.CompletedProcess:
@@ -165,8 +168,8 @@ def pool_folder(source: str) -> str:
 
 
 def fetch(url: str, out: Path, what: str = 'Launchpad', tries: int = 4) -> None:
-    """The body of url into out, `tries` tries; a 404/410 refuses, no answer
-    is NoAnswer. The socket timeout is per operation, so a large file still
+    """The body of url into out, `tries` tries; a 404/410 refuses, any other failure
+    is Unavailable. The socket timeout is per operation, so a large file still
     downloads."""
     backoff = float(os.environ.get('AEROFTP_SRC_BACKOFF', '5'))
     command = os.environ.get('AEROFTP_SRC_FETCH')
@@ -189,35 +192,53 @@ def fetch(url: str, out: Path, what: str = 'Launchpad', tries: int = 4) -> None:
             raise Refused(f'{what} has no {url} (HTTP {code})')
         if attempt < tries:
             time.sleep(attempt * backoff)
-    raise NoAnswer(f'{what} did not answer for {url} after {tries} tries')
+    raise Unavailable(f'{what} did not serve {url} after {tries} tries ({"no answer" if code == "000" else "last HTTP " + code})')
 
 
 def fetch_file(source: str, version: str, name: str, out: Path, origins: set[str]) -> None:
-    """One file of a source version into out: Launchpad, or the Ubuntu archive
-    pool when Launchpad gives no answer. `origins` collects where the files of
-    the version came from."""
+    """One file of a source version into out: from Launchpad, or from the
+    Ubuntu archive pool when Launchpad does not serve it (no answer, or an
+    error status other than 404/410). A file from the pool passes the same
+    checks as one from Launchpad, so any such failure may fall back; a 404 or
+    410 means the version is not in the archive, and refuses. `origins`
+    collects where the files of the version came from."""
     global LAUNCHPAD_DOWN
-    base = f'{SOURCEFILES}/{source}/{version}'
+    url = f'{SOURCEFILES}/{source}/{version}/{name}'
+    launchpad = 'Launchpad was skipped after it failed earlier in this run'
     if not LAUNCHPAD_DOWN:
         try:
-            fetch(f'{base}/{name}', out)
-        except NoAnswer:
+            fetch(url, out)
+        except Unavailable as e:
             LAUNCHPAD_DOWN = True
+            launchpad = str(e)
         else:
             origins.add('launchpad')
             return
     folder = pool_folder(source)
+    tried = []
     for component in POOL_COMPONENTS:
         try:
             fetch(f'{folder.format(component=component)}/{name}', out, what='the Ubuntu archive pool', tries=2)
-        except Refused:
+        except Refused as e:
+            tried.append(f'{component}: {e}')
             continue
         origins.add('pool')
         return
+    if LAUNCHPAD_DOWN and launchpad.startswith('Launchpad was skipped'):
+        # The pool lacks it and Launchpad was only presumed down: one more try
+        # there before the job stops, so a passing failure on another file
+        # does not refuse a version only Launchpad still serves.
+        try:
+            fetch(url, out, tries=1)
+        except Unavailable as e:
+            launchpad = f'Launchpad was skipped after it failed earlier in this run, then {e}'
+        else:
+            origins.add('launchpad')
+            return
     raise Refused(
-        f'cannot fetch {name} of {source} {version}: Launchpad gave no answer for '
-        f'{base}/{name} and the Ubuntu archive pool did not serve it under {folder.format(component="<component>")} '
-        f'(components {", ".join(POOL_COMPONENTS)}); run the publish again when Launchpad answers'
+        f'cannot fetch {name} of {source} {version}: {launchpad}; '
+        f'the Ubuntu archive pool did not serve it ({"; ".join(tried)}); '
+        'run the publish again when Launchpad answers'
     )
 
 
