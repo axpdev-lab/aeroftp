@@ -2278,6 +2278,7 @@
             "discoverPuter": "Cloudové úložisko Puter cez WebDAV (200 MB zadarmo, bez karty)",
             "discoverLifetimeCloud": "Úložisko LifetimeCloud cez WebDAV (1 GB zadarmo, bez karty)",
             "discoverCoritan": "Coritan Object Storage: úložisko kompatibilné s S3 v 6 regiónoch (10 GB zdarma, bez karty)",
+            "discoverMurena": "Murena Workspace (1 GB zadarmo, založené na Nextcloud, EU)",
             "discover4sharedWebdav": "Cloudové úložisko 4shared cez WebDAV",
             "discoverFilenDesktopS3": "Lokálny most kompatibilný s S3 k prihlásenej inštancii Filen Desktop. Predvolený port 1800, beží na 127.0.0.1 cez local.s3.filen.io. Adresovanie v štýle cesty; každý priečinok najvyššej úrovne na vašom disku Filen je bucket.",
             "discoverFilenDesktopWebdav": "Lokálny WebDAV most k prihlásenej inštancii Filen Desktop. Predvolený port 1900, beží na 127.0.0.1 cez local.webdav.filen.io.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Zvoľte „Vložené z rclone.conf“ iba vtedy, ak ste túto hodnotu skopírovali zo súboru rclone.conf, kde ju rclone uchováva zamaskovanú.",
             "formNotRecorded": "Nezaznamenané: táto hodnota bola uložená skôr, než sa AeroFTP začal pýtať. Zvoľte, ako bola zadaná; hodnota, ktorú AeroFTP importoval z rclone.conf, bola uložená ako „Zadané ručne“.",
             "secretFormTyped": "Zadané ručne",
-            "secretFormChangeConfirm": "Tým sa zmení spôsob čítania uloženej hodnoty, a teda aj kľúč, ktorým sa súbory otvárajú: otvorí ich iba správna voľba. Zmeniť túto voľbu?"
+            "secretFormChangeConfirm": "Tým sa zmení spôsob čítania uloženej hodnoty, a teda aj kľúč, ktorým sa súbory otvárajú: otvorí ich iba správna voľba. Zmeniť túto voľbu?",
+            "undecryptedTitle": "Niektoré položky sa nedešifrujú",
+            "undecryptedBody": "{count} z {total} položiek v šifrovanom priečinku sa nedešifruje: sú to súbory, ktoré neboli zašifrované, alebo súbory zašifrované iným heslom. Zostávajú skryté, kým je zapnuté šifrované zobrazenie.",
+            "undecryptedRcloneHint": "Ak sa majú dešifrovať všetky, skontrolujte, či boli heslo a soľ napísané ručne, alebo vložené z rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Prebieha operácia",

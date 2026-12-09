@@ -54,7 +54,7 @@ import { assertOverlayActivationCurrent, profileOverlayApplyParams } from './uti
 import { cryptUnlockTargetKey, overlayAnchor, type CryptUnlockTarget } from './utils/cryptUnlockTarget';
 import type { OverlayActivationOwnership, ProviderCryptOverlayApply, ProviderCryptOverlayKind } from './utils/profileOverlayUnlock';
 import { bannerAnchorFolder, bannerOverlayParams } from './utils/rcloneCryptBanner';
-import { overlayWarningTitleKey } from './utils/overlayWarningTitle';
+import { overlayWarningTitleKey, undecryptedEntriesNotice, type UndecryptedEntries } from './utils/overlayWarningTitle';
 import { refusalFor, type OverlayRefusal } from './utils/overlayRefusal';
 import { canonicalSyncSuffixEqual, isWithinSyncFolder, relativeSyncSegments } from './utils/syncNavigationPath';
 import { cryptSyncBoundaryActive, planProviderSyncMirror, syncMirrorConflictText } from './utils/syncNavigationMirror';
@@ -202,6 +202,7 @@ interface ProviderApplyCryptOverlayResult {
   markerRestored?: boolean;
   markerPath?: string | null;
   warning?: string | null;
+  undecrypted?: UndecryptedEntries | null;
   hasLegacyMarker?: boolean;
   hasCurrentMarker?: boolean;
 }
@@ -302,7 +303,7 @@ import { UpdateVerificationPanel } from './components/UpdateVerificationPanel';
 import { safePickerStartDir } from './utils/safePickerDir';
 import { loginRelativeForm, normalizeOverlayAnchor } from './utils/overlayScope';
 import { connectStartFolder } from './utils/usernameTemplate';
-import { isLoginRelativeScope, knownCryptScope, placeUnderLoginFolder, profileOverlayScope, normCryptScope, normLandingPath, restoredTransferCryptScope, restoredTransferRequiresOverlay, connectLandsOutsideOverlay, isWithinCryptScope, resolveBoundCryptScope, resolveUsernameTemplate, shouldAutoUnlockOverlayOnConnect } from './utils/cryptScope';
+import { isLoginRelativeScope, knownCryptScope, placeRemotePath, placeUnderLoginFolder, profileOverlayScope, normCryptScope, normLandingPath, restoredTransferCryptScope, restoredTransferRequiresOverlay, connectLandsOutsideOverlay, isWithinCryptScope, resolveBoundCryptScope, resolveUsernameTemplate, shouldAutoUnlockOverlayOnConnect } from './utils/cryptScope';
 import { migrateFilenApiKeysToVault } from './utils/filenApiKeyMigration';
 import { CustomTitlebar } from './components/CustomTitlebar';
 import { ExportImportDialog } from './components/ExportImportDialog';
@@ -435,44 +436,6 @@ import {
   Lock, LockOpen, Unlock, Server, XCircle, History, Users, FolderSync, Replace, PanelLeft, Rows3, Zap,
   MoreHorizontal, Tag, Layers, Snowflake, Bot, Terminal, Star, MessageSquare, FileSpreadsheet, Presentation, LinkIcon, ArrowRight, ArrowRightLeft, Columns2, FileKey, KeyRound
 } from 'lucide-react';
-
-/**
- * Strip a legacy initialPath that points exactly at a Nextcloud WebDAV root
- * for a provider that no longer needs it. TAB.DIGITAL saved profiles created
- * before commit efb5a27f shipped with `initialPath = "/remote.php/dav/files/<user>/"`
- * (template resolved at save time). With basePath dropped from the preset,
- * the WebDAV auto-detect in connect() finds the same path on its own and
- * lists it under Depth: 0, while passing the literal path here forces a
- * Depth: 1 PROPFIND that the Cloudflare edge has been observed to 404 on
- * fie.nl.tab.digital. Returning null lets the auto-detect drive instead,
- * matching the behaviour of a freshly-saved profile.
- *
- * Only strips when the profile is identifiably Nextcloud-based and the path
- * is the exact wk_path the auto-detect would have found anyway. Sub-folders
- * (e.g. /remote.php/dav/files/<user>/Documents/) survive unchanged.
- */
-const stripLegacyNextcloudWebdavRoot = (
-  initialPath: string | null | undefined,
-  providerId: string | undefined,
-  username: string | null | undefined,
-): string | null => {
-  if (!initialPath) return initialPath ?? null;
-  const pid = providerId || '';
-  const isNextcloudBased =
-    pid === 'tabdigital' ||
-    pid === 'tabdigital-webdav' ||
-    pid === 'felicloud' ||
-    pid === 'felicloud-webdav' ||
-    pid === 'nextcloud';
-  if (!isNextcloudBased) return initialPath;
-  const u = (username || '').trim();
-  if (!u) return initialPath;
-  // Exact wk_path with optional trailing slash.
-  const wkExact = `/remote.php/dav/files/${u}`;
-  const trimmed = initialPath.replace(/\/+$/, '');
-  if (trimmed === wkExact) return null;
-  return initialPath;
-};
 
 const isMegaCmdQuotaProfile = (
   params?: Pick<ConnectionParams, 'protocol' | 'providerId' | 'options'> | null,
@@ -621,6 +584,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
+import { profileScanRoot, profileStartAndScope, startAndScope } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 
 // W3.1 (#270.5): marker the backend connect commands return when the user
@@ -4397,7 +4361,10 @@ const App: React.FC = () => {
           const resolved = resolveUsernameTemplate(prof.initialPath, cp.username);
           scanRoot = usedScanRoot({
             ...scanRootArgs,
-            profileRoot: stripLegacyNextcloudWebdavRoot(resolved, prof.providerId, cp.username) || resolved || prof.initialPath,
+            // The start folder the connection opens, `/` for a stripped root:
+            // falling back to the legacy path scanned the root a second time
+            // below itself (`/remote.php/dav/files/<user>/` twice).
+            profileRoot: profileScanRoot(resolved ?? prof.initialPath, prof.providerId, cp.username, prof.host, !!prof.aeroCryptOverlay?.enabled),
           });
         }
         const m = prof.options?.manualTotalBytes;
@@ -5020,10 +4987,25 @@ const App: React.FC = () => {
     if (sess?.savedServerId) {
       const savedId = sess.savedServerId;
       void (async () => {
+        // The GUI target epoch moves on every lock, clear, re-arm and
+        // connection change. Read when the attempt starts, it tells whether
+        // anything else decided the overlay while this attempt was waiting.
+        let startEpoch: number | null = null;
         try {
-          const rearm = await invoke<{ scope: string; kind: 'rclone-crypt' | 'aerocrypt' }>(
+          startEpoch = await invoke<number>('provider_gui_target_epoch');
+          const rearm = await invoke<{ scope: string; kind: 'rclone-crypt' | 'aerocrypt'; guiTargetEpoch: number }>(
             'provider_rearm_cached_crypt_overlay',
           );
+          // The folder as the panel lists it: the cache keeps the one applied.
+          // Placed before any state is published, so a lock taken from the lit
+          // badge cannot land between the state and the binding.
+          const placedScope = await placeRemotePath(rearm.scope, placeRemote) ?? undefined;
+          // A lock (the badge menu offers it while the badge is still dark),
+          // a disconnect, a tab switch or another re-arm while the folder was
+          // being placed moved the target past this re-arm: that one decided
+          // the overlay, so this attempt publishes nothing. No await follows
+          // the check, so nothing can land between it and the state below.
+          if (await invoke<number>('provider_gui_target_epoch') !== rearm.guiTargetEpoch) return;
           const vaultId = cryptOverlaySentinel(rearm.kind, savedId);
           if (rearm.kind === 'rclone-crypt') {
             setAeroCryptVaultId(null);
@@ -5033,10 +5015,14 @@ const App: React.FC = () => {
             setAeroCryptVaultId(vaultId);
           }
           setCryptOverlayOwner({ savedServerId: savedId, sessionId: null });
-          bindSessionCryptOverlay({ savedServerId: savedId }, vaultId, rearm.kind, rearm.scope);
+          bindSessionCryptOverlay({ savedServerId: savedId }, vaultId, rearm.kind, placedScope);
           humanLog.logRaw('activity.overlay_unlocked', 'CONNECT', {}, 'success');
           await loadRemoteFiles(undefined, true);
         } catch {
+          // A lock, a connection change or another re-arm since this attempt
+          // started decided the overlay: no re-derive behind it.
+          const liveEpoch = await invoke<number>('provider_gui_target_epoch').catch(() => null);
+          if (startEpoch === null || liveEpoch !== startEpoch) return;
           // Cache miss (different connection, disconnect, or hard lock). The
           // profile's binding re-derives only the vault it describes: an overlay
           // this tab opened from the dialog in another folder goes back to the
@@ -6958,16 +6944,24 @@ const App: React.FC = () => {
     // tolerate a plain string for forward/back compat during hot reload.
     assertOverlayActivationCurrent(ownership);
     const appliedScope = typeof result === 'string' ? result : result.scope;
-    // The backend's one-time notices (the AeroCrypt marker notices, or an
-    // rclone-crypt key under which no name decrypts), titled by what they are
-    // about rather than all as a restored marker.
+    // The backend's one-time notices (the AeroCrypt marker notices), titled
+    // by what they are about rather than all as a restored marker.
     if (typeof result !== 'string' && result.warning) {
       notify.warning(
         t(overlayWarningTitleKey(params.kind, result.markerRestored)),
         result.warning,
       );
     }
-    return normCryptScope(appliedScope);
+    // Entries in the folder whose names do not decrypt: said once, never a refusal.
+    if (typeof result !== 'string' && result.undecrypted) {
+      const notice = undecryptedEntriesNotice(params.kind, result.undecrypted);
+      // Two whole translated sentences; the count is a placeholder inside the first.
+      const sentences = [t(notice.bodyKey, notice.params)];
+      if (notice.hintKey) sentences.push(t(notice.hintKey));
+      notify.warning(t(notice.titleKey), sentences.join(' '));
+    }
+    // The folder as the panel lists it: the backend answers the one it was given.
+    return normCryptScope(await placeRemotePath(appliedScope, placeRemote));
   };
 
   const positionWrappedProviderAtScope = async (scope: string | null | undefined, ownership?: OverlayActivationOwnership): Promise<void> => {
@@ -7083,12 +7077,18 @@ const App: React.FC = () => {
       : path ?? null
   );
 
-  // A binding scope under the login folder, placed where the live session
-  // reports it; '' from knownCryptScope (every path inside) when it cannot.
-  const placeLoginRelativeScope = async (scope: string | null | undefined): Promise<string | null> => (
+  // A path as the live session spells it: on WebDAV with a files root found
+  // at connect the panel lists `<root>Vault` for a `/Vault` the profile names.
+  const placeRemote = (path: string) => invoke<string>('provider_place_path', { path });
+
+  // A binding scope as the panel lists it: under the login folder where the
+  // live session reports it ('' from knownCryptScope, every path inside, when
+  // it cannot), then spelled as the session spells it.
+  const placeOverlayScope = async (scope: string | null | undefined): Promise<string | null> => placeRemotePath(
     isLoginRelativeScope(scope)
       ? placeUnderLoginFolder(scope, await invoke<string>('provider_login_folder').catch(() => ''))
-      : scope ?? null
+      : scope ?? null,
+    placeRemote,
   );
 
   // The login folder of the live session, asked only for a profile whose
@@ -7112,7 +7112,7 @@ const App: React.FC = () => {
       // A scope under the login folder is placed through the live session, as
       // on activation. Unplaced it stays `~/...`, which only SFTP and SCP
       // write and resolve themselves; dropped, the prompt opened at the root.
-      const scope = await placeLoginRelativeScope(profileOverlayScope(profile));
+      const scope = await placeOverlayScope(profileOverlayScope(profile));
       if (!scope || scope === '/') return { kind: binding.kind, anchor: null };
       return { kind: binding.kind, anchor: isLoginRelativeScope(scope) ? normalizeOverlayAnchor(scope) : scope };
     } catch {
@@ -7126,6 +7126,17 @@ const App: React.FC = () => {
   // activation gate of maybeAutoUnlockProfileOverlay (enabled + a stored
   // password), so we only suppress when the unlock will actually be attempted.
   // Returns the overlay kind + anchored remote folder, or null.
+  // Whether the saved profile behind a connect has an encrypted folder bound:
+  // an old-preset Jianguoyun `/dav` start folder is then kept as written
+  // (startAndScope). Profiles that cannot be read count as bound, which keeps
+  // the start folder as the profile wrote it.
+  const savedOverlayBound = async (savedServerId?: string): Promise<boolean> => {
+    if (!savedServerId) return false;
+    const profiles = await loadSavedServerProfiles().catch(() => null);
+    if (!profiles) return true;
+    return !!profiles.find((p) => p.id === savedServerId)?.aeroCryptOverlay?.enabled;
+  };
+
   const getProfileOverlayHint = async (
     savedServerId?: string,
     landingPath?: string | null,
@@ -7140,7 +7151,9 @@ const App: React.FC = () => {
       const hasUnlockFactor = profile?.hasStoredAeroCryptPassword
         || (binding?.kind === 'aerocrypt' && profile?.hasStoredAeroCryptKeyfilePath);
       if (!binding?.enabled || !hasUnlockFactor) return null;
-      const profileInitialPath = resolveUsernameTemplate(profile.initialPath, profile.username);
+      // The start folder as the connect opens it, by the rule the scope below
+      // is read with: a hosted Nextcloud root is the root on both sides.
+      const profileInitialPath = profileStartAndScope(profile).start;
       // On SFTP, SCP, FTP and FTPS a relative Remote Path opens under the login folder,
       // as the scope below reads it.
       const configuredLanding = loginRelativeForm(landingPath === undefined
@@ -7153,8 +7166,9 @@ const App: React.FC = () => {
       const loginFolder = isLoginRelativeScope(configuredScope) || isLoginRelativeScope(configuredLanding)
         ? await invoke<string>('provider_login_folder').catch(() => '') || null
         : null;
-      const scope = placeUnderLoginFolder(configuredScope, loginFolder) || '';
-      const initialPath = placeUnderLoginFolder(configuredLanding, loginFolder);
+      // Both spelled as the session spells them, as the panel lists its paths.
+      const scope = await placeRemotePath(placeUnderLoginFolder(configuredScope, loginFolder), placeRemote) || '';
+      const initialPath = await placeRemotePath(placeUnderLoginFolder(configuredLanding, loginFolder), placeRemote);
       return {
         kind: binding.kind,
         // A scope still under the login folder (the session did not report
@@ -7293,7 +7307,7 @@ const App: React.FC = () => {
       // connect flash the scramble/reveal on a plain server's real filenames,
       // because pendingOverlayUnlock fires for every saved profile, not just
       // overlay ones.
-      const badgeScope = knownCryptScope(await placeLoginRelativeScope(profileOverlayScope(profile)));
+      const badgeScope = knownCryptScope(await placeOverlayScope(profileOverlayScope(profile)));
       assertOverlayActivationCurrent(ownership);
       setCryptOverlayOwner({ savedServerId, sessionId: null });
       // Show the path-bar badge immediately (grey) for the whole decrypt window.
@@ -7421,7 +7435,7 @@ const App: React.FC = () => {
               kind: binding.kind,
               reason: refusalFor(overlayRefusalRef.current, savedId),
             };
-            markSessionOverlayKind({ savedServerId: savedId }, binding.kind, knownCryptScope(await placeLoginRelativeScope(profileOverlayScope(profile))));
+            markSessionOverlayKind({ savedServerId: savedId }, binding.kind, knownCryptScope(await placeOverlayScope(profileOverlayScope(profile))));
           }
         } catch {
           // best-effort: fall through as plain if the profile re-read fails
@@ -9420,6 +9434,8 @@ const App: React.FC = () => {
                     : serverHost(effectiveParams.server))
                   : effectiveParams.providerId === 'felicloud'
                     ? `Felicloud ${effectiveParams.username}`
+                    : effectiveParams.providerId === 'murena'
+                      ? `Murena ${effectiveParams.username}`
                     : effectiveParams.providerId === 'infinicloud'
                       ? `InfiniCLOUD ${effectiveParams.username}`
                       : protocol === 'immich'
@@ -9467,15 +9483,19 @@ const App: React.FC = () => {
 
         // Resolve any `{username}` placeholder against the actual username
         // before the path enters the connect flow. See resolveUsernameTemplate
-        // doc comment. Then strip the literal Nextcloud WebDAV root for
-        // legacy TAB.DIGITAL / Felicloud / Nextcloud profiles saved before
-        // basePath was dropped from the preset.
+        // doc comment. Then read a hosted Nextcloud WebDAV root saved as the
+        // start folder as the root, by the rule the overlay folder is read
+        // with (see startAndScope).
         const qcTemplateResolved = providerStartFolder;
-        const resolvedRemoteDir = stripLegacyNextcloudWebdavRoot(
+        const qcBound = await savedOverlayBound(effectiveParams.savedServerId);
+        const resolvedRemoteDir = startAndScope(
           qcTemplateResolved,
+          null,
           effectiveParams.providerId,
           effectiveParams.username,
-        );
+          effectiveParams.server,
+          qcBound,
+        ).start;
         const providerPayload = await buildProviderParams(effectiveParams, resolvedRemoteDir);
         effectiveParams = providerPayload.effectiveParams;
         setConnectionParams(effectiveParams);
@@ -12553,9 +12573,11 @@ const App: React.FC = () => {
           throw new Error('CONNECTION_CHANGED: the restored transfer profile is not ready');
         }
         // The backend compares the active overlay's absolute anchor, so a
-        // scope under the login folder is placed through the live session.
+        // scope under the login folder is placed through the live session, and
+        // the scope and the path are spelled as the session spells them.
         const loginFolder = await restoredTransferLoginFolder(profile);
-        const requireOverlay = restoredTransferRequiresOverlay(profile, entry.remote_path, loginFolder);
+        const cryptScope = await restoredTransferCryptScope(profile, loginFolder, placeRemote);
+        const requireOverlay = await restoredTransferRequiresOverlay(profile, entry.remote_path, cryptScope, placeRemote);
         if (!isLiveOnProfile(entry.profile_id, requireOverlay)) {
           throw new Error('CONNECTION_CHANGED: the restored transfer profile is not ready');
         }
@@ -12563,7 +12585,7 @@ const App: React.FC = () => {
         if (!isLiveOnProfile(entry.profile_id, requireOverlay)) {
           throw new Error('CONNECTION_CHANGED: the restored transfer profile changed');
         }
-        ownership = { profileId: entry.profile_id, generation, requireOverlay, cryptScope: restoredTransferCryptScope(profile, loginFolder) };
+        ownership = { profileId: entry.profile_id, generation, requireOverlay, cryptScope };
       }
       if (direction === 'download') {
         enteredTransfer = true;
@@ -13178,10 +13200,11 @@ const App: React.FC = () => {
       // folder is placed through it, as on a retry (`retryRestoredEntry`).
       const resumeOwnedEntries = async () => {
         const loginFolder = await restoredTransferLoginFolder(profile);
+        const cryptScope = await restoredTransferCryptScope(profile, loginFolder, placeRemote);
         await Promise.all(groupIds.map(async id => {
           const entry = journalDescriptorsRef.current.get(id);
           if (!entry) return;
-          const requireOverlay = restoredTransferRequiresOverlay(profile, entry.remote_path, loginFolder);
+          const requireOverlay = await restoredTransferRequiresOverlay(profile, entry.remote_path, cryptScope, placeRemote);
           if (!await waitForLiveProfile(profileId, requireOverlay)) return;
           transferQueue.clearRestoredFlags([id]);
           logResume(1, profile.name);
@@ -14119,7 +14142,22 @@ const App: React.FC = () => {
           compareExcludes: userExcludes,
           compareBackupDir: backupDir,
           protocol: activeUnifiedRemoteProfile?.protocol,
-          activeProfileInitialPath: activeUnifiedRemoteProfile?.initialPath,
+          // The start folder the CLI opens for this profile (`{username}`
+          // filled, a hosted Nextcloud root read as the root), so the Plan
+          // offers a CLI command only where the CLI reaches the same folder.
+          activeProfileInitialPath: activeUnifiedRemoteProfile
+            ? profileStartAndScope({
+              initialPath: activeUnifiedRemoteProfile.initialPath,
+              username: liveConnectionParams.username || '',
+              providerId: activeUnifiedRemoteProfile.providerId,
+              // The server URL and the binding of the saved profile, which
+              // the CLI reads: an old-preset Jianguoyun `/dav` opens the
+              // root unless an encrypted folder is bound.
+              host: endpointSelectorProfiles.find(p => p.id === activeUnifiedRemoteProfile.savedProfileId)?.host
+                ?? liveConnectionParams.server,
+              aeroCryptOverlay: endpointSelectorProfiles.find(p => p.id === activeUnifiedRemoteProfile.savedProfileId)?.aeroCryptOverlay,
+            }).start ?? undefined
+            : undefined,
           activeProfileSaved: activeUnifiedRemoteProfile?.saved,
         },
       });
@@ -22237,15 +22275,19 @@ const App: React.FC = () => {
 
                     // Resolve {username} placeholder before any path enters
                     // the connect flow. See resolveUsernameTemplate doc.
-                    // Then strip the literal Nextcloud WebDAV root for
-                    // legacy TAB.DIGITAL / Felicloud / Nextcloud profiles
-                    // saved before basePath was dropped from the preset.
+                    // Then read a hosted Nextcloud WebDAV root saved as the
+                    // start folder as the root, by the rule the overlay
+                    // folder is read with (see startAndScope).
                     const templateResolved = savedProviderStartFolder;
-                    const resolvedSavedInitialPath = stripLegacyNextcloudWebdavRoot(
+                    const savedBound = await connectScope.step(() => savedOverlayBound(normalizedParams.savedServerId));
+                    const resolvedSavedInitialPath = startAndScope(
                         templateResolved,
+                        null,
                         normalizedParams.providerId,
                         normalizedParams.username,
-                    );
+                        normalizedParams.server,
+                        savedBound,
+                    ).start;
                     const providerPayload = await connectScope.step(() => buildProviderParams(normalizedParams, resolvedSavedInitialPath, connectScope));
                     const connectedParams = providerPayload.effectiveParams;
                     const providerParams = providerPayload.providerParams;

@@ -1,0 +1,139 @@
+import type { ServerProfile } from '../types';
+import { expandUsernameInPath } from './usernameTemplate';
+
+/** Hosted Nextcloud presets whose WebDAV root profiles saved as start folder. */
+const NEXTCLOUD_ROOT_PRESETS: ReadonlySet<string> = new Set([
+    'tabdigital',
+    'tabdigital-webdav',
+    'felicloud',
+    'felicloud-webdav',
+    'murena',
+    'nextcloud',
+]);
+
+/**
+ * Whether `path` repeats the Nextcloud WebDAV root of a hosted Nextcloud
+ * preset (`/remote.php/dav/files/<user>`), which is the root: profiles saved
+ * while the Felicloud, TAB.DIGITAL (and briefly Murena) presets still carried
+ * a `basePath` kept it both in the host URL and in the start folder, and the
+ * provider joined them into a doubled URL.
+ */
+const isLegacyNextcloudRoot = (
+    path: string,
+    providerId: string | null | undefined,
+    username: string | null | undefined,
+): boolean => {
+    if (!NEXTCLOUD_ROOT_PRESETS.has(providerId || '')) return false;
+    // Blank is read trimmed; the path is compared with the username as stored.
+    const user = username || '';
+    return !!user.trim() && path.replace(/\/+$/, '') === `/remote.php/dav/files/${user}`;
+};
+
+/** The path of a server URL (`https://dav.jianguoyun.com/dav` gives `/dav`), '' when it has none. */
+const serverUrlPath = (host: string | null | undefined): string => {
+    const raw = (host || '').trim();
+    const scheme = raw.indexOf('://');
+    const afterScheme = scheme !== -1 && !/[/?#]/.test(raw.slice(0, scheme)) ? raw.slice(scheme + 3) : raw;
+    const start = afterScheme.indexOf('/');
+    const path = start === -1 ? '' : afterScheme.slice(start);
+    const end = path.search(/[?#]/);
+    return end === -1 ? path : path.slice(0, end);
+};
+
+/**
+ * A Jianguoyun start folder `/dav` under a server URL that already ends in
+ * `/dav`: the old preset carried `/dav/` both as the server path and as the
+ * start folder, so such a profile asks for `/dav/dav/`, a folder the account
+ * does not have. It is the root. A profile with an encrypted folder bound
+ * keeps it as written, so it goes on writing where it wrote before;
+ * `/dav/projects`, or `/dav` under a server URL without that path, is a folder
+ * of its own. Mirrors `is_legacy_jianguoyun_dav` in profile_loader.rs.
+ */
+const isLegacyJianguoyunDav = (
+    path: string,
+    providerId: string | null | undefined,
+    host: string | null | undefined,
+    bound: boolean,
+): boolean => !bound
+    && providerId === 'jianguoyun'
+    && path.replace(/\/+$/, '') === '/dav'
+    && serverUrlPath(host).replace(/\/+$/, '').endsWith('/dav');
+
+/** Where a saved profile opens and where its crypt overlay is bound. */
+export interface StartAndScope {
+    /**
+     * The folder the connection opens. `null` when the start folder is a
+     * legacy root read as the root, so the WebDAV auto-detect drives as it
+     * does for a freshly saved profile; an unset start folder comes back as
+     * it came.
+     */
+    start: string | null;
+    /** The folder the crypt overlay is bound to: '' when the profile names neither. */
+    scope: string;
+}
+
+/**
+ * The start folder of a profile and the folder its crypt overlay is bound to,
+ * from one rule, so the two never name one folder in two spellings. Both
+ * folders come with `{username}` already filled. The hosted Nextcloud WebDAV
+ * root is read as the root whichever field names it: the profile form pins
+ * the overlay folder to the start folder when it saves (#369), so the same
+ * root also arrives as `remoteScope`. The scope is `remoteScope` when the
+ * binding names one, else the start folder.
+ *
+ * Mirrors `start_and_scope` in `src-tauri/src/profile_loader.rs`, which the
+ * CLI, MCP and AeroCloud use; both run `src/shared/start-and-scope-cases.json`.
+ * A Jianguoyun `/dav` that the server URL already names is the root too,
+ * unless an encrypted folder is bound (`bound`, isLegacyJianguoyunDav); any
+ * other folder is kept as written. `host` is the profile's server URL.
+ */
+export const startAndScope = (
+    initialPath: string | null | undefined,
+    remoteScope: string | null | undefined,
+    providerId: string | null | undefined,
+    username: string | null | undefined,
+    host: string | null | undefined,
+    bound: boolean,
+): StartAndScope => {
+    const isRoot = (path: string) => isLegacyNextcloudRoot(path, providerId, username)
+        || isLegacyJianguoyunDav(path, providerId, host, bound);
+    const startIsRoot = !!initialPath && isRoot(initialPath);
+    const start = startIsRoot ? null : initialPath ?? null;
+    const scope = remoteScope
+        ? (isRoot(remoteScope) ? '/' : remoteScope)
+        : (startIsRoot ? '/' : initialPath || '');
+    return { start, scope };
+};
+
+/**
+ * [`startAndScope`] of a saved profile: its `initialPath` and its binding's
+ * `remoteScope`, each with the `{username}` template filled with the user
+ * name as stored (left as written when the name cannot fill it).
+ */
+export const profileStartAndScope = (
+    profile: Pick<ServerProfile, 'aeroCryptOverlay' | 'initialPath' | 'username' | 'providerId'> & Partial<Pick<ServerProfile, 'host'>>,
+): StartAndScope => {
+    // As `resolveUsernameTemplate` fills it (imported from there, this
+    // module would import cryptScope.ts, which imports this one).
+    const filled = (path: string | null | undefined) => (path ? expandUsernameInPath(path, profile.username) : path);
+    return startAndScope(
+        filled(profile.initialPath),
+        filled(profile.aeroCryptOverlay?.remoteScope),
+        profile.providerId,
+        profile.username,
+        profile.host,
+        !!profile.aeroCryptOverlay?.enabled,
+    );
+};
+
+/**
+ * The folder a used-storage scan of a saved profile starts at: the start
+ * folder the connection opens, `/` when that is the root.
+ */
+export const profileScanRoot = (
+    resolvedInitialPath: string,
+    providerId: string | null | undefined,
+    username: string | null | undefined,
+    host: string | null | undefined,
+    bound: boolean,
+): string => startAndScope(resolvedInitialPath, null, providerId, username, host, bound).start || '/';

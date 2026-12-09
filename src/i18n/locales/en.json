@@ -3422,6 +3422,7 @@
             "discoverDriveHQ": "Enterprise cloud storage and file sharing",
             "discoverFelicloud": "Felicloud (10 GB free, Nextcloud-based, EU/GDPR)",
             "discoverTabDigital": "TAB.DIGITAL (8 GB free, Nextcloud-based, EU/GDPR, regional subdomains)",
+            "discoverMurena": "Murena Workspace (1 GB free, Nextcloud-based, EU)",
             "discoverJianguoyun": "Popular Chinese cloud storage with WebDAV (3 GB free)",
             "discoverInfiniCloud": "Japanese cloud storage with WebDAV (25 GB free)",
             "discoverSeafile": "Open-source self-hosted cloud storage with WebDAV",
@@ -6353,7 +6354,10 @@
             "pastedObscuredHint": "Choose \"Pasted from rclone.conf\" only if you copied this value from an rclone.conf file, where rclone keeps it obscured.",
             "formNotRecorded": "Not recorded: this value was saved before AeroFTP asked. Choose how it was entered; a value AeroFTP imported from rclone.conf was stored as typed.",
             "secretFormTyped": "Typed",
-            "secretFormChangeConfirm": "This changes how the stored value is read, and so the key the files open with: only the right choice opens them. Change this choice?"
+            "secretFormChangeConfirm": "This changes how the stored value is read, and so the key the files open with: only the right choice opens them. Change this choice?",
+            "undecryptedTitle": "Some entries do not decrypt",
+            "undecryptedBody": "{count} of {total} entries in the encrypted folder do not decrypt: they are files that were not encrypted, or files encrypted with a different password. They stay hidden while the encrypted view is on.",
+            "undecryptedRcloneHint": "If they should all decrypt, check whether the password and salt were typed or pasted from rclone.conf."
         },
         "modalView": {
             "listView": "List view",
