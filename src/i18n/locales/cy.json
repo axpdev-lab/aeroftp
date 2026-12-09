@@ -2278,7 +2278,7 @@
             "discoverPuter": "Storfa gwmwl Puter drwy WebDAV (200 MB am ddim, dim cerdyn)",
             "discoverLifetimeCloud": "Storio LifetimeCloud drwy WebDAV (1 GB am ddim, dim cerdyn)",
             "discoverCoritan": "Coritan Object Storage: storfa sy'n gydnaws ag S3 mewn 6 rhanbarth (10 GB am ddim, dim angen cerdyn)",
-            "discoverMurena": "Murena Workspace (1 GB am ddim, seiliedig ar Nextcloud, EU)",
+            "discoverMurena": "Murena Workspace (1 GB am ddim, seiliedig ar Nextcloud, UE)",
             "discover4sharedWebdav": "Storfa cwmwl 4shared drwy WebDAV",
             "discoverFilenDesktopS3": "Pont lleol sy'n gydnaws ag S3 i enghraifft o Filen Desktop sydd wedi mewngofnodi. Porth rhagosodedig 1800, yn rhedeg ar 127.0.0.1 drwy local.s3.filen.io. Cyfeirio ar ffurf llwybr; mae pob ffolder lefel uchaf yn eich gyriant Filen yn fwced.",
             "discoverFilenDesktopWebdav": "Pont WebDAV leol i enghraifft o Filen Desktop sydd wedi mewngofnodi. Porth rhagosodedig 1900, yn rhedeg ar 127.0.0.1 drwy local.webdav.filen.io.",

@@ -2278,7 +2278,7 @@
             "discoverPuter": "„Puter“ debesų saugykla per WebDAV (200 MB nemokamai, be kortelės)",
             "discoverLifetimeCloud": "LifetimeCloud saugykla per WebDAV (1 GB nemokamai, be kortelės)",
             "discoverCoritan": "Coritan Object Storage: su S3 suderinama saugykla 6 regionuose (10 GB nemokamai, kortelė nereikalinga)",
-            "discoverMurena": "Murena Workspace (1 GB nemokamai, Nextcloud pagrindu, EU)",
+            "discoverMurena": "Murena Workspace (1 GB nemokamai, Nextcloud pagrindu, ES)",
             "discover4sharedWebdav": "4shared debesų saugykla per WebDAV",
             "discoverFilenDesktopS3": "Vietinis su S3 suderinamas tiltas į prisijungusį Filen Desktop egzempliorių. Numatytasis prievadas 1800, veikia 127.0.0.1 per local.s3.filen.io. Kelio stiliaus adresavimas; kiekvienas aukščiausio lygio jūsų Filen disko aplankas yra bucket.",
             "discoverFilenDesktopWebdav": "Vietinis WebDAV tiltas į prisijungusį Filen Desktop egzempliorių. Numatytasis prievadas 1900, veikia 127.0.0.1 per local.webdav.filen.io.",
