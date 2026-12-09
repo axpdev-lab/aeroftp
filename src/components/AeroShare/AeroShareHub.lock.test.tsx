@@ -136,3 +136,30 @@ it('an offer over an open confirm takes Escape and keeps Tab', async () => {
     expect(decline).toHaveBeenCalledTimes(1);
     expect(cancelConfirm).not.toHaveBeenCalled();
 });
+
+it('a knock arriving over the Inbox is drawn above it, takes focus and answers Escape alone', async () => {
+    // Before, the knock rendered inside the isolated app root, under the
+    // portaled Inbox, while it held the top of the Escape stack (Greptile on
+    // #1698): Escape dismissed the hidden knock instead of the visible Inbox.
+    const closeInbox = vi.fn();
+    const closeKnock = vi.fn();
+    await act(async () => root.render(<InboxModal items={items} receiving={false} onClose={closeInbox} />));
+    await act(async () => root.render(<>
+        <InboxModal items={items} receiving={false} onClose={closeInbox} />
+        <KnockPrompt senderLabel="p" code="hello" replies={[]} onReply={vi.fn()} onMute={vi.fn()} onClose={closeKnock} />
+    </>));
+    const dialogs = [...document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')];
+    const knock = dialogs.find(d => d.textContent?.includes('aeroShare.knock.dismiss'))!;
+    const inbox = dialogs.find(d => d.getAttribute('aria-labelledby') === 'aeroshare-inbox-title')!;
+    const knockOverlay = knock.parentElement!;
+    // On <body>, after the Inbox overlay at the same tier: drawn above it.
+    expect(knockOverlay.parentElement).toBe(document.body);
+    expect(knockOverlay.className).toContain('z-[10000]');
+    expect(inbox.parentElement!.compareDocumentPosition(knockOverlay) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(knock.contains(document.activeElement)).toBe(true);
+    await key('Tab');
+    expect(knock.contains(document.activeElement)).toBe(true);
+    await key('Escape');
+    expect(closeKnock).toHaveBeenCalledTimes(1);
+    expect(closeInbox).not.toHaveBeenCalled();
+});

@@ -569,9 +569,18 @@ export function KnockPrompt({
   // under a lock screen does.
   useGuardedClose({ guard: null, onClose, escape: true });
 
-  return (
-    <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/50">
+  // Focus moves to the prompt and Tab stays on its buttons: the Inbox or
+  // offer trap below yields while focus is in this modal.
+  const panelRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(panelRef);
+
+  // Portaled to <body> like the Inbox and the offer prompt: a knock arrives
+  // while either may be open, and inside the isolated app root it would be
+  // drawn under them while it holds the top of the Escape stack.
+  return createPortal(
+    <div className={`fixed inset-0 ${MODAL_Z.elevatedConfirm} flex items-center justify-center bg-black/50`}>
       <div
+        ref={panelRef}
         className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[400px] animate-scale-in"
         role="dialog"
         aria-modal="true"
@@ -610,7 +619,8 @@ export function KnockPrompt({
           ))}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
