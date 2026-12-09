@@ -95,19 +95,21 @@ it('keys pressed in a modal, on the dialog itself or on a control, never reach t
     // behind the dialog and Space a preview (Greptile on #1698). Every modal
     // keeps its keys the way a keyboard island does; F-keys and Escape pass.
     const onKey = vi.fn();
-    const keys = ['Enter', 'Space', 'Delete', 'Backspace', 'Ctrl+A', 'Ctrl+C', 'Tab', 'F5', 'Ctrl+L'];
+    const keys = ['Enter', 'Space', 'Delete', 'Backspace', 'Ctrl+A', 'Ctrl+C', 'Tab', 'F1', 'F2', 'F4', 'F5', 'F6', 'F7', 'Ctrl+L', 'Shift+F'];
     function ModalHarness() {
         useKeyboardShortcuts(Object.fromEntries(keys.map(k => [k, () => onKey(k)])));
         return h('div', {},
             h('div', { id: 'modal', role: 'dialog', 'aria-modal': 'true', tabIndex: -1 },
                 h('button', { id: 'modal-button' }, 'OK'),
                 h('input', { id: 'modal-input', type: 'text' })),
-            h('div', { id: 'outside', tabIndex: 0 }));
+            h('div', { id: 'outside', tabIndex: 0 }),
+            h('input', { id: 'plain-outside', type: 'text' }));
     }
     await act(async () => root.render(h(ModalHarness)));
     const events: KeyboardEventInit[] = [
         { key: 'Enter' }, { key: ' ' }, { key: 'Delete' }, { key: 'Backspace' },
         { key: 'a', ctrlKey: true }, { key: 'c', ctrlKey: true }, { key: 'Tab' },
+        { key: 'F2' }, { key: 'F4' }, { key: 'F5' }, { key: 'F6' }, { key: 'F7' },
     ];
     for (const id of ['#modal', '#modal-button']) {
         const el = host.querySelector(id) as HTMLElement;
@@ -115,8 +117,9 @@ it('keys pressed in a modal, on the dialog itself or on a control, never reach t
         for (const init of events) press(el, init);
     }
     expect(onKey).not.toHaveBeenCalled();
-    press(host.querySelector('#modal') as HTMLElement, { key: 'F5' });
-    expect(onKey).toHaveBeenCalledWith('F5');
+    // F1 (the shortcuts help) still opens from a modal.
+    press(host.querySelector('#modal') as HTMLElement, { key: 'F1' });
+    expect(onKey).toHaveBeenCalledWith('F1');
     // Ctrl+L still runs from an ordinary field inside a modal.
     const input = host.querySelector('#modal-input') as HTMLInputElement;
     input.focus();
@@ -129,4 +132,12 @@ it('keys pressed in a modal, on the dialog itself or on a control, never reach t
     press(outside, { key: 'Enter' });
     press(outside, { key: 'Delete' });
     expect(onKey.mock.calls.map(c => c[0])).toEqual(['Enter', 'Delete']);
+    // F2 from a text field outside any modal still renames; Shift+F typed
+    // there is a letter, not a function key.
+    onKey.mockReset();
+    const plain = host.querySelector('#plain-outside') as HTMLInputElement;
+    plain.focus();
+    press(plain, { key: 'F2' });
+    press(plain, { key: 'F', shiftKey: true });
+    expect(onKey.mock.calls.map(c => c[0])).toEqual(['F2']);
 });
