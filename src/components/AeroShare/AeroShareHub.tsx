@@ -548,7 +548,8 @@ export function IncomingOfferModal({
 // (bounded Q/A; no free text). Plain "X: <message>" + a button per reply code.
 // ---------------------------------------------------------------------------
 
-function KnockPrompt({
+/** Exported for its Escape and lock tests (AeroShareHub.lock.test.tsx). */
+export function KnockPrompt({
   senderLabel,
   code,
   replies,
@@ -564,14 +565,9 @@ function KnockPrompt({
   onClose: () => void;
 }) {
   const t = useTranslation();
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  // ESC through the shared stack: only the top modal answers it, and nothing
+  // under a lock screen does.
+  useGuardedClose({ guard: null, onClose, escape: true });
 
   return (
     <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/50">
@@ -622,7 +618,8 @@ function KnockPrompt({
 // Send-file dialog (friend picker)
 // ---------------------------------------------------------------------------
 
-function SendFileDialog({
+/** Exported for its Escape and lock tests (AeroShareHub.lock.test.tsx). */
+export function SendFileDialog({
   filePath,
   onSent,
   onError,
@@ -699,13 +696,8 @@ function SendFileDialog({
     };
   }, []);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !sending) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, sending]);
+  // ESC through the shared stack, held while a send is in flight.
+  useGuardedClose({ guard: null, onClose, escape: true, escapeSuspended: sending });
 
   const send = useCallback(
     async (recipientAfid: string, friendLabel: string) => {

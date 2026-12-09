@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { useEffect, type RefObject } from 'react';
-import { isFocusLocked } from './useGuardedClose';
+import { isLockScreenShown, keyBelongsElsewhere } from './useGuardedClose';
 
 const FOCUSABLE_SELECTOR = [
     'a[href]',
@@ -41,12 +41,9 @@ export function useModalFocusTrap(
         const onKey = (event: KeyboardEvent) => {
             if (event.key !== 'Tab') return;
             // Another modal opened above this one (the lock screen, a confirm
-            // portaled elsewhere) owns the keyboard while focus is in it: Tab
-            // must move between its controls, not be pulled back into a panel
-            // the user cannot see.
-            const owner = document.activeElement?.closest('[aria-modal="true"]');
-            const panel = panelRef.current;
-            if (owner && panel && !panel.contains(owner) && !owner.contains(panel)) return;
+            // portaled elsewhere) owns the keyboard: Tab must move between its
+            // controls, not be pulled back into a panel the user cannot see.
+            if (keyBelongsElsewhere(panelRef.current)) return;
             event.stopPropagation();
             const items = focusable();
             if (items.length === 0) {
@@ -66,15 +63,29 @@ export function useModalFocusTrap(
             }
         };
         document.addEventListener('keydown', onKey, true);
-        // A modal mounted under the lock screen (an offer arriving while the
-        // app is locked) waits: focus stays on the unlock form.
-        if (!isFocusLocked()) (initialFocusRef?.current ?? focusable()[0])?.focus();
+        const focusInitial = () => (initialFocusRef?.current ?? focusable()[0])?.focus();
+        // A modal mounted under a lock screen (an offer arriving while the app
+        // is locked) waits: focus stays on the unlock form, and moves here
+        // once the lock screen is gone, unless something else took it.
+        let unlockWatch: MutationObserver | null = null;
+        if (!isLockScreenShown()) {
+            focusInitial();
+        } else {
+            unlockWatch = new MutationObserver(() => {
+                if (isLockScreenShown()) return;
+                unlockWatch?.disconnect();
+                unlockWatch = null;
+                const active = document.activeElement;
+                if (!active || active === document.body) focusInitial();
+            });
+            unlockWatch.observe(document.body, { childList: true, subtree: true });
+        }
         return () => {
             document.removeEventListener('keydown', onKey, true);
-            // A modal opened above this one (the lock screen) keeps focus when
-            // this one closes underneath it: the opener sits behind it.
-            const owner = document.activeElement?.closest('[aria-modal="true"]');
-            if (owner && owner !== panelAtMount && !panelAtMount?.contains(owner) && !owner.contains(panelAtMount)) return;
+            unlockWatch?.disconnect();
+            // A modal above this one (the lock screen) keeps focus when this
+            // one closes underneath it: the opener sits behind it.
+            if (keyBelongsElsewhere(panelAtMount)) return;
             returnTo?.focus?.();
         };
     }, [panelRef, initialFocusRef]);

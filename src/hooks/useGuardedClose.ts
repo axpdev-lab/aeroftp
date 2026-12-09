@@ -85,10 +85,20 @@ const escapeStack: symbol[] = [];
  *  something underneath (the app-wide ESC shortcut, the Settings panel) must
  *  leave the key alone then: it would otherwise take or swallow the ESC meant
  *  for that modal. */
-/** Whether focus sits in a modal that holds it for itself (the lock screen,
- *  marked `data-focus-lock`): modals below it leave Escape and focus alone. */
-export function isFocusLocked(): boolean {
-  return !!document.activeElement?.closest('[data-focus-lock="true"]');
+/** Whether a lock screen (marked `data-focus-lock`) is shown: every modal
+ *  below it leaves Escape and focus alone, wherever focus happens to be (a
+ *  click on the lock backdrop puts it on <body>). */
+export function isLockScreenShown(): boolean {
+  return !!document.querySelector('[data-focus-lock="true"]');
+}
+
+/** Whether a key pressed now belongs to a modal other than `panel`: a lock
+ *  screen is shown and `panel` is not part of it, or focus sits in another
+ *  `aria-modal` that neither contains `panel` nor is contained by it. */
+export function keyBelongsElsewhere(panel: Element | null): boolean {
+  if (isLockScreenShown() && !panel?.closest('[data-focus-lock="true"]')) return true;
+  const owner = document.activeElement?.closest('[aria-modal="true"]');
+  return !!owner && !!panel && owner !== panel && !panel.contains(owner) && !owner.contains(panel);
 }
 
 export function isEscapeClaimed(): boolean {
@@ -141,10 +151,9 @@ export function useGuardedClose({ guard, onClose, onAbort, backdrop = 'idle', es
     if (!escape || escapeSuspended || confirmKind) return;
     const handler = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
-      // While the lock screen holds focus, a modal it covers must not take
-      // the key: it would close the Inbox or decline an offer the user
-      // cannot see.
-      if (isFocusLocked()) return;
+      // While a lock screen is shown, a modal it covers must not take the
+      // key: it would close the Inbox or decline an offer the user cannot see.
+      if (isLockScreenShown()) return;
       if (escapeStack[escapeStack.length - 1] !== tokenRef.current) return;
       e.preventDefault();
       requestClose();

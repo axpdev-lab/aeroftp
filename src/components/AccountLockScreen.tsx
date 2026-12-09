@@ -244,6 +244,10 @@ export const AccountLockScreen: React.FC<AccountLockScreenProps> = ({ onContinue
             // Same layer as the master-password lock screen: this one also
             // renders over a fully mounted app tree (see MODAL_Z.lock).
             className={`fixed inset-0 ${MODAL_Z.lock} flex flex-col items-center justify-center overflow-auto bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900 text-gray-100`}
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('accountLock.title')}
+            data-focus-lock="true"
         >
             {lockFeedback}
             {/* Background pattern overlay. This screen reuses the lock screen's
