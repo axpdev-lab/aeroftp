@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { syncBuiltinESMExports } from 'node:module';
 import { createHash } from 'node:crypto';
 import YAML from 'yaml';
 import {
@@ -3540,9 +3540,8 @@ test('CLI mode: exactly one of --check and --write, and both together are refuse
   const before = fs.readFileSync(noticesFile);
   const mtime = fs.statSync(noticesFile).mtimeMs;
   assert.throws(
-    // The pinned tsx CLI run by this Node, as `npm run` does: an npx shim is
-    // not an executable execFileSync can start on Windows.
-    () => execFileSync(process.execPath, [createRequire(path.join(ROOT, 'package.json')).resolve('tsx/cli'), 'scripts/gen-third-party-notices.ts', '--check', '--write'], { cwd: ROOT, encoding: 'utf8', stdio: 'pipe' }),
+    // This Node running the script directly, as `npm run check:licenses` does.
+    () => execFileSync(process.execPath, ['scripts/gen-third-party-notices.ts', '--check', '--write'], { cwd: ROOT, encoding: 'utf8', stdio: 'pipe' }),
     (err) => err.status === 1 && /exactly one of them/.test(String(err.stderr))
   );
   assert.ok(fs.readFileSync(noticesFile).equals(before));
@@ -3624,9 +3623,8 @@ test('check:licenses drift reporting: nonzero with a line location, never notice
     assert.ok(!r.output.includes(dummyCredential), 'drift diagnostics must not reproduce notice contents');
     // Through Node, as --check runs it: a failed check is a nonzero exit, and
     // stderr carries the line, not the text.
-    const tsxCli = createRequire(path.join(ROOT, 'package.json')).resolve('tsx/cli');
     const script = `import { checkNoticesFiles } from './scripts/gen-third-party-notices.ts'; if (!checkNoticesFiles(${JSON.stringify(generated)}, ${JSON.stringify(documents)}, ${JSON.stringify(tmpDir)})) process.exit(1);`;
-    const child = spawnSync(process.execPath, [tsxCli, '-e', script], { cwd: ROOT, encoding: 'utf8', stdio: 'pipe' });
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: ROOT, encoding: 'utf8', stdio: 'pipe' });
     const childOutput = `${child.stdout}${child.stderr}`;
     assert.strictEqual(child.status, 1, childOutput);
     assert.match(childOutput, /First difference at line 3\./);
@@ -5524,9 +5522,8 @@ test('GPL audit: rejected license values containing credentials never reach stde
   assert.doesNotMatch(joined, /private\.example\.com/);
 
   // Verify nonzero exit code and secret-free stderr through Node execution.
-  const tsxCli = createRequire(path.join(ROOT, 'package.json')).resolve('tsx/cli');
   const script = `import { auditGplCompatibility } from './scripts/gen-third-party-notices.ts'; if (!auditGplCompatibility([${JSON.stringify(badDep)}])) process.exit(1);`;
-  const run = spawnSync(process.execPath, [tsxCli, '-e', script], { cwd: ROOT, encoding: 'utf8' });
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: ROOT, encoding: 'utf8' });
   assert.strictEqual(run.status, 1);
   assert.match(run.stderr, /cred-license-pkg@1\.0\.0/);
   assert.doesNotMatch(run.stderr, new RegExp(secret));
