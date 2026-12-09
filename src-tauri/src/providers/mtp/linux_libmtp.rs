@@ -135,7 +135,6 @@ extern "C" {
     ) -> u32;
     fn LIBMTP_new_file_t() -> *mut LibmtpFile;
     fn LIBMTP_destroy_file_t(file: *mut LibmtpFile);
-    fn LIBMTP_FreeMemory(ptr: *mut c_void);
     fn LIBMTP_Clear_Errorstack(device: *mut LibmtpMtpDevice);
     fn LIBMTP_Get_Errorstack(device: *mut LibmtpMtpDevice) -> *mut LibmtpError;
 }
@@ -172,10 +171,15 @@ fn cstr_opt(p: *const c_char) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Frees a string a `LIBMTP_Get_*` function returned. libmtp allocates it
+/// with malloc and documents that the caller frees it. `LIBMTP_FreeMemory`
+/// is only a wrapper around `free`, and it exists only from libmtp 1.1.21:
+/// calling it fails to link against 1.1.19 (Ubuntu 22.04) and 1.1.20
+/// (Debian 12).
 fn free_c_string(p: *mut c_char) {
     if !p.is_null() {
-        // SAFETY: p is checked non-null and, by this helper's callers, points to libmtp-owned memory returned by a LIBMTP_Get_* string function.
-        unsafe { LIBMTP_FreeMemory(p as *mut c_void) };
+        // SAFETY: p is checked non-null and, by this helper's callers, is a string a LIBMTP_Get_* function allocated with malloc and handed over to be freed once; on Linux libmtp and this process share the system C allocator, so free is the matching deallocator.
+        unsafe { libc::free(p as *mut c_void) };
     }
 }
 
