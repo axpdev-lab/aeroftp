@@ -1839,6 +1839,12 @@ pub struct ProviderConnectionParams {
     /// bound to that link's connection, never saved. Not a secret.
     #[serde(default, alias = "launchSecret")]
     pub launch_secret: Option<String>,
+    /// The password is the one saved for `profile_id`: the webview does not
+    /// hold it and sends none, and it is read from the vault in Rust for the
+    /// account the connect was captured for. Ignored when a password or a
+    /// launch handle is given, and without a profile id.
+    #[serde(default, alias = "useSavedCredential")]
+    pub use_saved_credential: Option<bool>,
     /// Initial remote path to navigate to
     pub initial_path: Option<String>,
     /// S3 bucket name
@@ -2005,6 +2011,23 @@ impl ProviderConnectionParams {
     pub fn to_provider_config_for_user(
         &self,
         user_id: Option<i64>,
+    ) -> Result<ProviderConfig, String> {
+        self.to_provider_config_reading(user_id, &|key| {
+            let store = crate::credential_store::CredentialStore::from_cache().ok_or_else(|| {
+                "The credential vault is locked, so this profile's saved password cannot be read"
+                    .to_string()
+            })?;
+            crate::profile_loader::resolve_saved_secret_owner_aware(&store, user_id, key)
+        })
+    }
+
+    /// [`Self::to_provider_config_for_user`] with the reader of a saved
+    /// profile secret given by the caller: the vault in the app, a table in
+    /// a test.
+    fn to_provider_config_reading(
+        &self,
+        user_id: Option<i64>,
+        read_saved: &dyn Fn(&str) -> Result<Option<String>, String>,
     ) -> Result<ProviderConfig, String> {
         let provider_type = match self.protocol.to_lowercase().as_str() {
             "ftp" => ProviderType::Ftp,
@@ -2536,6 +2559,24 @@ impl ProviderConnectionParams {
                         .entry("session_token".to_string())
                         .or_insert(token);
                 }
+            }
+        }
+        // A saved profile whose password the webview does not hold: read here,
+        // for the account this connect was captured for. A typed password and
+        // a launch handle win, and a connect that does not ask reads nothing.
+        if let Some(profile_id) = crate::profile_loader::saved_credential_profile(
+            &self.password,
+            self.launch_secret.as_deref(),
+            self.use_saved_credential,
+            self.profile_id.as_deref(),
+        ) {
+            if let Some((username, secret)) = crate::profile_loader::saved_profile_credential(
+                profile_id,
+                &self.username,
+                |key| read_saved(key),
+            )? {
+                config.username = Some(username);
+                config.password = Some(secret);
             }
         }
         // AWS-11: imported S3 session tokens live in the encrypted vault under
@@ -20314,6 +20355,45 @@ mod tests {
         }
     }
 
+    /// A connect reads the saved password of its profile in Rust only when
+    /// it asks for it: a typed password wins, and a connect that does not
+    /// ask keeps its empty password and reads nothing.
+    #[test]
+    fn a_connect_reads_the_saved_password_only_when_it_asks() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let vault = |key: &str| {
+            asked.borrow_mut().push(key.to_string());
+            Ok(Some(
+                r#"{"username":"saved-key","password":"saved-secret"}"#.to_string(),
+            ))
+        };
+        let mut params = s3_params(None);
+        params.password = String::new();
+        params.profile_id = Some("srv_saved".to_string());
+
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.password.as_deref(), Some(""));
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+
+        params.use_saved_credential = Some(true);
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.password.as_deref(), Some("saved-secret"));
+        assert_eq!(config.username.as_deref(), Some("saved-key"));
+        assert_eq!(*asked.borrow(), vec!["server_srv_saved".to_string()]);
+
+        params.password = "typed".to_string();
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.password.as_deref(), Some("typed"));
+        assert_eq!(asked.borrow().len(), 1);
+
+        params.password = String::new();
+        let locked = |_: &str| Err("the vault is locked".to_string());
+        let err = params
+            .to_provider_config_reading(None, &locked)
+            .unwrap_err();
+        assert!(err.contains("the vault is locked"), "{err}");
+    }
+
     fn s3_params(path_style: Option<bool>) -> ProviderConnectionParams {
         ProviderConnectionParams {
             protocol: "s3".to_string(),
@@ -20334,6 +20414,7 @@ mod tests {
             sse_kms_key_id: None,
             session_token: None,
             launch_secret: None,
+            use_saved_credential: None,
             role_arn: None,
             role_external_id: None,
             role_session_name: None,

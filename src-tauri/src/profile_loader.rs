@@ -542,6 +542,64 @@ pub fn parse_server_credential(raw: &str, profile_username: &str) -> (String, St
     }
 }
 
+/// Which saved profile a connect asks the vault for (`use_saved_credential`):
+/// the webview holds no password for it and sends none. A password the
+/// caller typed and a launch handle both win, and a connect that does not
+/// ask reads nothing: a profile that sends an empty password on purpose (key
+/// auth, a token held in Rust) must not be handed a stored secret.
+pub fn saved_credential_profile<'a>(
+    password: &str,
+    launch_secret: Option<&str>,
+    requested: Option<bool>,
+    profile_id: Option<&'a str>,
+) -> Option<&'a str> {
+    if requested != Some(true) || !password.is_empty() {
+        return None;
+    }
+    if launch_secret.is_some_and(|handle| !handle.is_empty()) {
+        return None;
+    }
+    profile_id.filter(|id| !id.is_empty())
+}
+
+/// The username and secret of a saved profile's `server_{id}` credential,
+/// read through `read` and parsed as every other reader of that entry does
+/// ([`parse_server_credential`]). `Ok(None)` when the profile has none saved
+/// (key auth, anonymous). A read that fails is an error: the caller declared
+/// the password to be the saved one, so going on without it would only fail
+/// later with a wrong reason.
+pub fn saved_profile_credential<F>(
+    profile_id: &str,
+    profile_username: &str,
+    read: F,
+) -> Result<Option<(String, String)>, String>
+where
+    F: FnOnce(&str) -> Result<Option<String>, String>,
+{
+    let raw = read(&format!("server_{profile_id}"))?;
+    Ok(raw
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| parse_server_credential(&raw, profile_username)))
+}
+
+/// A saved secret of the account a connect was captured for: `Some(uid)`
+/// reads that account's partition (the shared vault only for the legacy
+/// owner), `None` the active account's under the same rule, so two accounts
+/// that share a profile id never read each other's.
+pub fn resolve_saved_secret_owner_aware(
+    store: &crate::credential_store::CredentialStore,
+    user_id: Option<i64>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let resolved = match user_id {
+        Some(uid) => {
+            crate::user_partitions::resolve_credential_for_user_owner_aware(store, uid, key)
+        }
+        None => crate::user_partitions::resolve_active_credential_owner_aware(store, key),
+    }?;
+    Ok(resolved.map(|secret| secret.to_string()))
+}
+
 /// Filen Desktop local bridges (filen-desktop-webdav / filen-desktop-s3)
 /// authenticate to a loopback server whose credentials default to admin/admin
 /// unless the user changed them in Filen Desktop > Network Drive. The GUI applies
@@ -906,6 +964,78 @@ pub fn apply_s3_profile_defaults(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vault is asked for a saved password only when the connect asks
+    /// for it and holds nothing itself.
+    #[test]
+    fn a_saved_credential_is_read_only_when_the_connect_asks_and_holds_none() {
+        assert_eq!(
+            saved_credential_profile("", None, Some(true), Some("srv_1")),
+            Some("srv_1")
+        );
+        assert_eq!(
+            saved_credential_profile("", Some(""), Some(true), Some("srv_1")),
+            Some("srv_1")
+        );
+        // A typed password wins.
+        assert_eq!(
+            saved_credential_profile("typed", None, Some(true), Some("srv_1")),
+            None
+        );
+        // A launch handle wins.
+        assert_eq!(
+            saved_credential_profile("", Some("handle"), Some(true), Some("srv_1")),
+            None
+        );
+        // Not asked: an empty password sent on purpose stays empty.
+        assert_eq!(
+            saved_credential_profile("", None, None, Some("srv_1")),
+            None
+        );
+        assert_eq!(
+            saved_credential_profile("", None, Some(false), Some("srv_1")),
+            None
+        );
+        // No saved profile to read for.
+        assert_eq!(saved_credential_profile("", None, Some(true), None), None);
+        assert_eq!(
+            saved_credential_profile("", None, Some(true), Some("")),
+            None
+        );
+    }
+
+    /// The saved credential is read under the profile's own key and parsed
+    /// as the other readers parse it; a failed read is an error.
+    #[test]
+    fn a_saved_credential_is_parsed_like_every_reader_and_fails_closed() {
+        let mut asked = Vec::new();
+        let plain = saved_profile_credential("srv_1", "alice", |key| {
+            asked.push(key.to_string());
+            Ok(Some("s3cret".to_string()))
+        })
+        .unwrap();
+        assert_eq!(asked, vec!["server_srv_1".to_string()]);
+        assert_eq!(plain, Some(("alice".to_string(), "s3cret".to_string())));
+
+        let object = saved_profile_credential("srv_1", "alice", |_| {
+            Ok(Some(r#"{"username":"bob","password":"pw"}"#.to_string()))
+        })
+        .unwrap();
+        assert_eq!(object, Some(("bob".to_string(), "pw".to_string())));
+
+        assert_eq!(
+            saved_profile_credential("srv_1", "alice", |_| Ok(None)).unwrap(),
+            None
+        );
+        assert_eq!(
+            saved_profile_credential("srv_1", "alice", |_| Ok(Some(String::new()))).unwrap(),
+            None
+        );
+        let err =
+            saved_profile_credential("srv_1", "alice", |_| Err("partition locked".to_string()))
+                .unwrap_err();
+        assert!(err.contains("partition locked"), "{err}");
+    }
     use serde_json::json;
 
     #[test]
