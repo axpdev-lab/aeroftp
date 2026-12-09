@@ -2048,19 +2048,15 @@ impl ProviderConnectionParams {
                 let mut saved = self.clone();
                 saved.username = username;
                 saved.password = secret;
-                return saved.build_provider_config(user_id, read_saved);
+                return saved.build_provider_config(user_id);
             }
         }
-        self.build_provider_config(user_id, read_saved)
+        self.build_provider_config(user_id)
     }
 
     /// The config of these params as they are: the username and the password
     /// are the ones to log in with.
-    fn build_provider_config(
-        &self,
-        user_id: Option<i64>,
-        read_saved: &dyn Fn(&str) -> Result<Option<String>, String>,
-    ) -> Result<ProviderConfig, String> {
+    fn build_provider_config(&self, user_id: Option<i64>) -> Result<ProviderConfig, String> {
         let provider_type = match self.protocol.to_lowercase().as_str() {
             "ftp" => ProviderType::Ftp,
             "ftps" => ProviderType::Ftps,
