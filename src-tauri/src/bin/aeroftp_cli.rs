@@ -455,28 +455,20 @@ struct Cli {
         long,
         global = true,
         hide_short_help = true,
-        help_heading = "Filter options"
+        help_heading = "Filter options",
+        value_parser = parse_pattern_file
     )]
-    include_from: Option<String>,
+    include_from: Option<PatternFile>,
 
     /// Read exclude patterns from file (one per line, # comments)
     #[arg(
         long,
         global = true,
         hide_short_help = true,
-        help_heading = "Filter options"
+        help_heading = "Filter options",
+        value_parser = parse_pattern_file
     )]
-    exclude_from: Option<String>,
-
-    /// The lines of `--include-from` / `--exclude-from`, read once by `main`
-    /// before anything runs. Every reader takes these instead of opening the
-    /// file again: a pipe (`--include-from /proc/self/fd/0`) yields its
-    /// patterns only to the first read, and an include list read empty the
-    /// second time selects every file.
-    #[arg(skip)]
-    include_from_patterns: Option<Vec<String>>,
-    #[arg(skip)]
-    exclude_from_patterns: Option<Vec<String>>,
+    exclude_from: Option<PatternFile>,
 
     /// Read file list from file (one path per line). Only listed files are transferred.
     #[arg(
@@ -8551,8 +8543,8 @@ fn sync_effective_exclude_patterns(
 ) -> Result<Vec<String>, i32> {
     let mut patterns = exclude.to_vec();
     patterns.extend(cli.exclude_global.iter().cloned());
-    if let Some(read) = pattern_file_lines(&cli.exclude_from, &cli.exclude_from_patterns) {
-        match read {
+    if let Some(file) = &cli.exclude_from {
+        match file.lines.clone() {
             Ok(from_file) => patterns.extend(from_file),
             Err(e) => {
                 print_error(format, &e, 5);
@@ -9444,33 +9436,29 @@ fn load_patterns_from_file(path: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// The patterns of one global pattern file: the copy `main` read, or the
-/// file itself when nothing was read yet (a `Cli` built in a test).
-fn pattern_file_lines(
-    path: &Option<String>,
-    loaded: &Option<Vec<String>>,
-) -> Option<Result<Vec<String>, String>> {
-    match (loaded, path) {
-        (Some(lines), _) => Some(Ok(lines.clone())),
-        (None, Some(path)) => Some(load_patterns_from_file(path)),
-        (None, None) => None,
+/// A `--include-from` / `--exclude-from` file, read when the command line
+/// is parsed, and only then. Every reader (the filter check, `build_filter`,
+/// the sync excludes) takes these lines: reading the file again drained a
+/// pipe (`--include-from /proc/self/fd/0`) on the first read, so the include
+/// list came back empty and `rm -r` selected every file. A file that cannot
+/// be read keeps its error, which the filter check reports with exit 5.
+#[derive(Clone, Debug, PartialEq)]
+struct PatternFile {
+    path: String,
+    lines: Result<Vec<String>, String>,
+}
+
+impl PatternFile {
+    fn read(path: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            lines: load_patterns_from_file(path),
+        }
     }
 }
 
-/// Reads `--include-from` and `--exclude-from` once, before any check or
-/// command reads them, and keeps the lines on `cli`.
-fn load_global_pattern_files(cli: &mut Cli) -> Result<(), String> {
-    if let Some(path) = &cli.include_from {
-        let lines =
-            load_patterns_from_file(path).map_err(|e| format!("invalid --include-from: {e}"))?;
-        cli.include_from_patterns = Some(lines);
-    }
-    if let Some(path) = &cli.exclude_from {
-        let lines =
-            load_patterns_from_file(path).map_err(|e| format!("invalid --exclude-from: {e}"))?;
-        cli.exclude_from_patterns = Some(lines);
-    }
-    Ok(())
+fn parse_pattern_file(path: &str) -> Result<PatternFile, String> {
+    Ok(PatternFile::read(path))
 }
 
 /// Build a filter function from CLI global flags.
@@ -9514,23 +9502,14 @@ fn invalid_global_filter(cli: &Cli) -> Option<String> {
     // that cannot be read, or a line that is not a glob, would otherwise be
     // dropped and widen an `rm -r` / `purge` scope the file meant to narrow.
     let files = [
-        (
-            "--include-from",
-            &cli.include_from,
-            &cli.include_from_patterns,
-        ),
-        (
-            "--exclude-from",
-            &cli.exclude_from,
-            &cli.exclude_from_patterns,
-        ),
+        ("--include-from", &cli.include_from),
+        ("--exclude-from", &cli.exclude_from),
     ];
-    for (flag, path, loaded) in files {
-        let Some(read) = pattern_file_lines(path, loaded) else {
+    for (flag, file) in files {
+        let Some(PatternFile { path, lines }) = file else {
             continue;
         };
-        let path = path.as_deref().unwrap_or_default();
-        let lines = match read {
+        let lines = match lines {
             Ok(lines) => lines,
             Err(e) => return Some(format!("invalid {flag}: {e}")),
         };
@@ -9542,7 +9521,7 @@ fn invalid_global_filter(cli: &Cli) -> Option<String> {
                 "invalid {flag}: '{path}' holds no pattern, so it would select every file"
             ));
         }
-        for value in &lines {
+        for value in lines {
             if let Err(e) = globset::Glob::new(value) {
                 return Some(format!("invalid {flag} pattern '{value}' in '{path}': {e}"));
             }
@@ -9556,14 +9535,22 @@ fn build_filter(cli: &Cli) -> FilterFn {
 
     // Collect include patterns
     let mut include_patterns = cli.include.clone();
-    if let Some(Ok(patterns)) = pattern_file_lines(&cli.include_from, &cli.include_from_patterns) {
-        include_patterns.extend(patterns);
+    if let Some(PatternFile {
+        lines: Ok(patterns),
+        ..
+    }) = &cli.include_from
+    {
+        include_patterns.extend(patterns.iter().cloned());
     }
 
     // Collect exclude patterns (merge global + per-command)
     let mut exclude_patterns = cli.exclude_global.clone();
-    if let Some(Ok(patterns)) = pattern_file_lines(&cli.exclude_from, &cli.exclude_from_patterns) {
-        exclude_patterns.extend(patterns);
+    if let Some(PatternFile {
+        lines: Ok(patterns),
+        ..
+    }) = &cli.exclude_from
+    {
+        exclude_patterns.extend(patterns.iter().cloned());
     }
 
     // Build glob sets
@@ -81410,10 +81397,6 @@ async fn main() {
         print_error(format, &error.message(), 2);
         std::process::exit(2);
     }
-    if let Err(error) = load_global_pattern_files(&mut cli) {
-        print_error(format, &error, 5);
-        std::process::exit(5);
-    }
     if let Some(error) = invalid_global_filter(&cli) {
         print_error(format, &error, 5);
         std::process::exit(5);
@@ -88670,8 +88653,6 @@ mod tests {
             exclude_global: Vec::new(),
             include_from: None,
             exclude_from: None,
-            include_from_patterns: None,
-            exclude_from_patterns: None,
             min_size: None,
             max_size: None,
             min_age: None,
@@ -104157,24 +104138,42 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             .unwrap();
     }
 
-    /// `--include-from` / `--exclude-from` are read once, by `main`: the
-    /// check and every reader use that copy. Reading the file again drained
-    /// a pipe on the first read, so the include list came back empty and
-    /// `rm -r --include-from /proc/self/fd/0` selected every file.
+    /// `--include-from` / `--exclude-from` are read once, when the command
+    /// line is parsed, and the check and every reader use those lines. A
+    /// second read drained a pipe on the first, so the include list came back
+    /// empty and `rm -r --include-from /proc/self/fd/0` selected every file.
+    /// The files are deleted right after parsing, as a pipe is drained.
     #[test]
-    fn a_pattern_file_is_read_once_and_kept() {
+    fn a_pattern_file_is_read_once_when_the_command_line_is_parsed() {
         let dir = tempfile::tempdir().unwrap();
         let include = dir.path().join("include.txt");
         let exclude = dir.path().join("exclude.txt");
         std::fs::write(&include, "*.log\n").unwrap();
         std::fs::write(&exclude, "skip.log\n").unwrap();
-        let mut cli = Cli {
-            include_from: Some(include.to_string_lossy().into_owned()),
-            exclude_from: Some(exclude.to_string_lossy().into_owned()),
-            ..quiet_cli()
-        };
-        load_global_pattern_files(&mut cli).unwrap();
-        // Gone after the one read, like a drained pipe.
+        let (include, exclude) = (
+            include.to_string_lossy().into_owned(),
+            exclude.to_string_lossy().into_owned(),
+        );
+        let cli = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn({
+                let (include, exclude) = (include.clone(), exclude.clone());
+                move || {
+                    Cli::try_parse_from([
+                        "aeroftp",
+                        "ls",
+                        "/x",
+                        "--include-from",
+                        &include,
+                        "--exclude-from",
+                        &exclude,
+                    ])
+                    .expect("parses")
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
         std::fs::remove_file(&include).unwrap();
         std::fs::remove_file(&exclude).unwrap();
 
@@ -104187,12 +104186,58 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             sync_effective_exclude_patterns(&cli, &[], false, OutputFormat::Text).unwrap();
         assert_eq!(excludes, vec!["skip.log".to_string()]);
 
-        let mut unreadable = Cli {
-            include_from: Some(include.to_string_lossy().into_owned()),
+        // Read now that the file is gone: the error is kept for the check.
+        let unreadable = Cli {
+            include_from: Some(PatternFile::read(&include)),
             ..quiet_cli()
         };
-        let error = load_global_pattern_files(&mut unreadable).unwrap_err();
+        let error = invalid_global_filter(&unreadable).expect("refused");
         assert!(error.starts_with("invalid --include-from: "), "{error}");
+    }
+
+    /// The case the second read broke: `--include-from` naming a pipe. The
+    /// writer writes once; a second read of the FIFO finds no writer and
+    /// blocks, which the bounded wait below turns into a failure.
+    #[cfg(unix)]
+    #[test]
+    fn an_include_list_from_a_pipe_keeps_its_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("patterns");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || std::fs::write(fifo, "*.log\n").unwrap())
+        };
+        let path = fifo.to_string_lossy().into_owned();
+        let cli = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                Cli::try_parse_from(["aeroftp", "ls", "/x", "--include-from", &path])
+                    .expect("parses")
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        writer.join().unwrap();
+
+        // A reader that opens the FIFO again blocks: give it a bounded wait
+        // and a clear failure instead of a hung test.
+        let (done, verdict) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let filter = build_filter(&cli);
+            let _ = done.send((
+                invalid_global_filter(&cli),
+                filter("a.log", 1, None),
+                filter("a.txt", 1, None),
+            ));
+        });
+        let (check, log_passes, txt_passes) = verdict
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a reader opened the pipe a second time and blocked");
+        assert_eq!(check, None);
+        assert!(log_passes);
+        assert!(!txt_passes);
     }
 
     /// `cleanup --min-age` is cleanup's own orphan threshold; clap copies it
@@ -104415,8 +104460,8 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let empty = file("empty.txt", "# nothing here\n\n");
         let missing = dir.path().join("missing.txt").to_str().unwrap().to_string();
         let with_files = |include_from: Option<&str>, exclude_from: Option<&str>| Cli {
-            include_from: include_from.map(str::to_string),
-            exclude_from: exclude_from.map(str::to_string),
+            include_from: include_from.map(PatternFile::read),
+            exclude_from: exclude_from.map(PatternFile::read),
             ..test_cli()
         };
         assert_eq!(
