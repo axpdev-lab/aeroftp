@@ -24,13 +24,6 @@
       "twin": "descàrrega",
       "reason": "Explicit and Implicit are FTP mode names, and Descarrega is the imperative verb rather than the accented noun."
     },
-    "cy\u001fsettings.githubOauthInfo\u001fGitHub uses Device Flow OAuth with the built-in AeroFTP App. No client credentials required.": {
-      "locale": "cy",
-      "key": "settings.githubOauthInfo",
-      "folded": "client",
-      "twin": "clïent",
-      "reason": "Untranslated English rather than a stripped Welsh string, which is a different defect tracked separately."
-    },
     "da\u001fconnection.discovery.refresh\u001fOpdater": {
       "locale": "da",
       "key": "connection.discovery.refresh",
@@ -41,13 +34,6 @@
     "da\u001fsettings.migrationCleanup\u001fFjern ukrypterede kopier": {
       "locale": "da",
       "key": "settings.migrationCleanup",
-      "folded": "kopier",
-      "twin": "kopiér",
-      "reason": "Danish writes the acute on an imperative only optionally, and kopier here is the plural noun copies, not the imperative."
-    },
-    "da\u001fduplicates.copies\u001fkopier": {
-      "locale": "da",
-      "key": "duplicates.copies",
       "folded": "kopier",
       "twin": "kopiér",
       "reason": "Danish writes the acute on an imperative only optionally, and kopier here is the plural noun copies, not the imperative."
@@ -227,13 +213,6 @@
       "twin": "verifică",
       "reason": "Romanian infinitives and the standalone pronoun Aceasta are correct here; the twins are third-person or adjectival forms."
     },
-    "ro\u001faccountLock.skipNextTime\u001fOmite acest ecran data viitoare": {
-      "locale": "ro",
-      "key": "accountLock.skipNextTime",
-      "folded": "data",
-      "twin": "dată",
-      "reason": "Romanian infinitives and the standalone pronoun Aceasta are correct here; the twins are third-person or adjectival forms."
-    },
     "sv\u001flockScreen.patternCross\u001fKors": {
       "locale": "sv",
       "key": "lockScreen.patternCross",
@@ -270,13 +249,6 @@
       "folded": "echipa",
       "twin": "echipă",
       "reason": "\"Echipa\" is the definite form (\"the team\") required in a title; \"echipă\" is the indefinite \"a team\"."
-    },
-    "fr\u001fprotocol.protonDesc\u001fSe connecte via le CLI Proton Drive": {
-      "locale": "fr",
-      "key": "protocol.protonDesc",
-      "folded": "connecte",
-      "twin": "connecté",
-      "reason": "Correct as written. 'Se connecte' is the third person singular present of the reflexive verb 'se connecter' (it connects), which takes no accent. The form the detector prefers, the past participle with an acute accent (connected), is the commoner word in this file because status labels use it, but with the reflexive pronoun and no auxiliary it is not a French sentence."
     },
     "da\u001fsettings.bridgeSecretLimited\u001fKun en del af loginoplysningerne kan gendannes; du skal muligvis indtaste nogle hemmeligheder igen.": {
       "locale": "da",
@@ -655,6 +627,13 @@
       "folded": "malfiler",
       "twin": "målfiler",
       "reason": "Malfiler means template files in Norwegian (mal = template), whereas mål = target/goal."
+    },
+    "lt\u001fsettings.themeDarkDesc\u001fPatogi akims su tamsiai pilka palete": {
+      "locale": "lt",
+      "key": "settings.themeDarkDesc",
+      "folded": "palete",
+      "twin": "paletė",
+      "reason": "Palete is the instrumental singular of paletė, required after su; paletė is the nominative."
     }
   }
 }
