@@ -17,6 +17,7 @@ vi.mock('../../i18n', () => ({ useTranslation: () => (key: string) => key }));
 
 import { ConfirmOverlay } from '../common/ConfirmOverlay';
 import { IncomingOfferModal, InboxModal, KnockPrompt, SendFileDialog, type InboxItem } from './AeroShareHub';
+import { useKeyboardShortcuts } from '../../hooks/useKeyboardShortcuts';
 
 let host: HTMLDivElement;
 let root: Root;
@@ -213,4 +214,35 @@ it('an offer or a knock arriving unasked takes focus on the prompt, not on an ac
         await act(async () => root.render(<></>));
     }
     typing.remove();
+});
+
+it('Enter and Space on an unasked prompt do not reach the file-manager shortcuts behind it', async () => {
+    // Focus on the prompt panel is on no control, and the window shortcuts
+    // skip only focused buttons: Enter opened the folder selected behind the
+    // prompt and Space a preview (Greptile on #1698).
+    const enter = vi.fn();
+    const space = vi.fn();
+    const FileManager = () => {
+        useKeyboardShortcuts({ Enter: enter, Space: space });
+        return null;
+    };
+    const prompts: Array<[string, () => JSX.Element]> = [
+        ['offer', () => <IncomingOfferModal prompt={prompt} onAccept={vi.fn()} onDecline={vi.fn()} />],
+        ['knock', () => <KnockPrompt senderLabel="p" code="hello" replies={[]} onReply={vi.fn()} onMute={vi.fn()} onClose={vi.fn()} />],
+    ];
+    for (const [name, render] of prompts) {
+        await act(async () => root.render(<><FileManager />{render()}</>));
+        const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]')!;
+        expect(document.activeElement, name).toBe(dialog);
+        await key('Enter');
+        await key(' ');
+        expect(enter, name).not.toHaveBeenCalled();
+        expect(space, name).not.toHaveBeenCalled();
+        await act(async () => root.render(<></>));
+    }
+    // The same keys still reach the shortcuts with no prompt open.
+    await act(async () => root.render(<FileManager />));
+    (document.activeElement as HTMLElement | null)?.blur();
+    await key('Enter');
+    expect(enter).toHaveBeenCalledTimes(1);
 });

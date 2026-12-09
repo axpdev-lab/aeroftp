@@ -92,11 +92,17 @@ export function isLockScreenShown(): boolean {
   return !!document.querySelector('[data-focus-lock="true"]');
 }
 
+/** Whether a lock screen covers `panel`: one is shown and `panel` is not
+ *  part of it (a lock screen, or a dialog inside one, is not covered). */
+export function isCoveredByLockScreen(panel: Element | null): boolean {
+  return isLockScreenShown() && !panel?.closest('[data-focus-lock="true"]');
+}
+
 /** Whether a key pressed now belongs to a modal other than `panel`: a lock
- *  screen is shown and `panel` is not part of it, or focus sits in another
- *  `aria-modal` that neither contains `panel` nor is contained by it. */
+ *  screen covers `panel`, or focus sits in another `aria-modal` that neither
+ *  contains `panel` nor is contained by it. */
 export function keyBelongsElsewhere(panel: Element | null): boolean {
-  if (isLockScreenShown() && !panel?.closest('[data-focus-lock="true"]')) return true;
+  if (isCoveredByLockScreen(panel)) return true;
   const owner = document.activeElement?.closest('[aria-modal="true"]');
   return !!owner && !!panel && owner !== panel && !panel.contains(owner) && !owner.contains(panel);
 }

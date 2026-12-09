@@ -243,6 +243,20 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
         onClose,
     });
 
+    // Opened from the account lock screen (or Settings), the panel takes
+    // focus, owns Tab while focus is in it (the lock screen's trap wraps
+    // inside a dialog nested in it), and gives focus back on close.
+    const panelRef = React.useRef<HTMLDivElement>(null);
+    React.useEffect(() => {
+        if (!isOpen) return;
+        const returnTo = document.activeElement as HTMLElement | null;
+        // A control inside that took focus on its own (autoFocus) keeps it.
+        if (!panelRef.current?.contains(returnTo)) panelRef.current?.focus();
+        return () => {
+            if (returnTo?.isConnected) returnTo.focus();
+        };
+    }, [isOpen]);
+
     React.useEffect(() => {
         if (!isOpen) return;
         const handleKey = (event: KeyboardEvent) => {
@@ -526,7 +540,12 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
             />
             <div
                 {...modalDrag.panelProps}
-                className="relative w-full max-w-3xl max-h-[84vh] overflow-hidden rounded-lg border border-gray-200 bg-white shadow-2xl dark:border-gray-700 dark:bg-gray-800"
+                ref={panelRef}
+                tabIndex={-1}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="users-manage-title"
+                className="relative w-full max-w-3xl max-h-[84vh] overflow-hidden rounded-lg border border-gray-200 bg-white shadow-2xl focus:outline-none dark:border-gray-700 dark:bg-gray-800"
             >
                 <div
                     {...modalDrag.dragHandleProps}
@@ -534,7 +553,7 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
                 >
                     <div className="flex items-center gap-2">
                         <Shield size={18} className="text-blue-500" />
-                        <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">{t('manageUsers.title')}</h2>
+                        <h2 id="users-manage-title" className="text-sm font-semibold text-gray-900 dark:text-gray-100">{t('manageUsers.title')}</h2>
                     </div>
                     <button
                         type="button"
