@@ -64858,18 +64858,19 @@ fn signal_daemon_stop(
 
 /// SIGTERM to one process; a pid `kill` would read as a process group
 /// (0, or anything past `i32::MAX`) is never sent.
+/// Windows has no SIGTERM: there the pid is validated and nothing is sent,
+/// as before.
 fn send_sigterm(pid: u32) {
-    let Ok(pid) = i32::try_from(pid) else {
+    let Some(pid) = i32::try_from(pid).ok().filter(|&pid| pid > 0) else {
         return;
     };
-    if pid <= 0 {
-        return;
-    }
     #[cfg(unix)]
     // SAFETY: pid is in 1..=i32::MAX (checked above), so SIGTERM targets that one process, never a process group; kill takes no pointers.
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 async fn cmd_daemon_stop(format: OutputFormat) -> i32 {
