@@ -356,7 +356,11 @@ describe('storageDedup', () => {
         { "host": "webdavs://nas.example", "port": 0, "key": "webdav:nextcloud:nas.example:alice" },
         { "host": "nas.example", "port": 0, "key": "webdav:nextcloud:nas.example:alice" },
         { "host": "https://nas.example:80", "port": 0, "key": "webdav:nextcloud:nas.example:80:alice" },
-        { "host": "https://nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:8443:alice" }
+        { "host": "https://nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:alice" },
+        { "host": "http://nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:80:alice" },
+        { "host": "nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:8443:alice" },
+        { "host": "dav://nas.example", "port": 0, "key": "webdav:nextcloud:nas.example:80:alice" },
+        { "host": "davs://nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:alice" }
     ];
     /* dedup-port-cases:end */
 

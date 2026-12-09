@@ -106,7 +106,7 @@ const S3_PRESET_IDS = new Set<string>([
 export const normalizeHost = (raw: string | undefined): string => {
     if (!raw) return '';
     let s = raw.trim().toLowerCase();
-    for (const scheme of ['https://', 'http://', 'webdavs://', 'webdav://']) {
+    for (const scheme of ['https://', 'http://', 'webdavs://', 'webdav://', 'davs://', 'dav://']) {
         if (s.startsWith(scheme)) {
             s = s.slice(scheme.length);
             break;
@@ -240,16 +240,29 @@ const isWebDavPreset = (providerId: string | undefined): boolean =>
     !!providerId && WEBDAV_PRESET_IDS.has(providerId);
 
 /**
- * The port a WebDAV host with no port of its own connects to: 80 for a clear
- * scheme (`http://`, and `webdav://`, which `normalizeHost` reads the same
- * way), 443 for `https://`, `webdavs://` and a host with no scheme. Read from
- * the host as written, before `normalizeHost` drops the scheme. Mirrors the
- * Rust `default_webdav_port`.
+ * The port the scheme written in a WebDAV host names, read as
+ * `WebDavConfig::from_provider_config` reads it: 80 for `http://`,
+ * `webdav://` and `dav://`, 443 for `https://`, `webdavs://` and `davs://`,
+ * nothing for a host without a scheme it knows. Mirrors the Rust
+ * `webdav_scheme_port`.
  */
-const defaultWebDavPort = (rawHost: string | undefined): number => {
-    const s = (rawHost || '').trim().toLowerCase();
-    return s.startsWith('http://') || s.startsWith('webdav://') ? 80 : 443;
+const webDavSchemePort = (rawHost: string | undefined): number | undefined => {
+    const trimmed = (rawHost || '').trim();
+    const sep = trimmed.indexOf('://');
+    if (sep < 0) return undefined;
+    const scheme = trimmed.slice(0, sep).toLowerCase();
+    if (scheme === 'http' || scheme === 'webdav' || scheme === 'dav') return 80;
+    if (scheme === 'https' || scheme === 'webdavs' || scheme === 'davs') return 443;
+    return undefined;
 };
+
+/**
+ * The port a WebDAV host with no port of its own connects to: its scheme's
+ * (`webDavSchemePort`), 443 for a host with no scheme. Read from the host as
+ * written, before `normalizeHost` drops the scheme. Mirrors the Rust
+ * `default_webdav_port`.
+ */
+const defaultWebDavPort = (rawHost: string | undefined): number => webDavSchemePort(rawHost) ?? 443;
 
 /**
  * First path segment of the server URL: for `https://dav.puter.com/alice`
@@ -261,7 +274,7 @@ const defaultWebDavPort = (rawHost: string | undefined): number => {
 const puterAccount = (rawHost: string | undefined): string => {
     if (!rawHost) return '';
     let s = rawHost.trim().toLowerCase();
-    for (const scheme of ['https://', 'http://', 'webdavs://', 'webdav://']) {
+    for (const scheme of ['https://', 'http://', 'webdavs://', 'webdav://', 'davs://', 'dav://']) {
         if (s.startsWith(scheme)) {
             s = s.slice(scheme.length);
             break;
@@ -318,16 +331,21 @@ export const hostedNextcloudPresetForHost = (host: string | undefined): string |
 };
 
 /**
- * The host (without its port) and the effective port of a WebDAV profile. An
- * embedded `:port` in the host and the port field name the same endpoint: the
- * embedded one is effective, and it is kept out of the host so both spellings
- * key alike. No port at all is the scheme's default.
+ * The host (without its port) and the port a WebDAV profile connects to, read
+ * as `WebDavConfig::from_provider_config` builds the URL: a port written in
+ * the host wins; a host with a scheme is the URL as it is, so its port is the
+ * scheme's and the port field is not used; a host without a scheme takes the
+ * port field, else 443. The port is kept out of the host so `:8443` in the
+ * host and in the port field key alike. Mirrors the Rust
+ * `effective_webdav_endpoint`.
  */
 const effectiveWebDavEndpoint = (server: ServerProfile): { host: string; port: number } => {
     const normalized = normalizeHost(server.host);
     const embedded = /:(\d+)$/.exec(normalized);
     const host = embedded ? normalized.slice(0, embedded.index) : normalized;
-    const port = embedded ? Number(embedded[1]) : server.port || defaultWebDavPort(server.host);
+    const port = embedded
+        ? Number(embedded[1])
+        : webDavSchemePort(server.host) ?? (server.port || defaultWebDavPort(server.host));
     return { host, port };
 };
 
@@ -385,8 +403,9 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
         }
         // A hosted Nextcloud preset is keyed by its account, not by its host.
         // A port other than the default names another endpoint, so it stays in
-        // the key: `:443`, the port field alone and no port at all are one
-        // drive, another port is another. Mirrors the Rust `dedup_key`.
+        // the key: the port the connection reaches (`effectiveWebDavEndpoint`),
+        // 443 being one drive with no port at all, another port another.
+        // Mirrors the Rust `dedup_key`.
         if (providerId && HOSTED_NEXTCLOUD_PRESET_DOMAINS.some(([, id]) => id === providerId)) {
             const { port } = effectiveWebDavEndpoint(server);
             return port === 443 ? `webdav:${providerId}:${userOrId}` : `webdav:${providerId}:${port}:${userOrId}`;

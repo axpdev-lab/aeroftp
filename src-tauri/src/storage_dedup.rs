@@ -91,7 +91,14 @@ pub fn classify(protocol: &str) -> ProtocolClass {
 /// Mirrors the TS `normalizeHost` helper.
 pub fn normalize_host(raw: &str) -> String {
     let mut s = raw.trim().to_ascii_lowercase();
-    for scheme in ["https://", "http://", "webdavs://", "webdav://"] {
+    for scheme in [
+        "https://",
+        "http://",
+        "webdavs://",
+        "webdav://",
+        "davs://",
+        "dav://",
+    ] {
         if s.starts_with(scheme) {
             s = s[scheme.len()..].to_string();
             break;
@@ -116,18 +123,26 @@ pub fn normalize_host(raw: &str) -> String {
     s
 }
 
-/// The port a WebDAV host with no port of its own connects to: 80 for a clear
-/// scheme (`http://`, and `webdav://`, which `normalize_host` reads the same
-/// way), 443 for `https://`, `webdavs://` and a host with no scheme (the
-/// connect opens those over https). Read from the host as written, before
-/// `normalize_host` drops the scheme. Mirrors the TS `defaultWebDavPort`.
-pub fn default_webdav_port(raw_host: &str) -> u64 {
-    let s = raw_host.trim().to_ascii_lowercase();
-    if s.starts_with("http://") || s.starts_with("webdav://") {
-        80
-    } else {
-        443
+/// The port the scheme written in a WebDAV host names, read as
+/// `WebDavConfig::from_provider_config` reads it: 80 for `http://`,
+/// `webdav://` and `dav://`, 443 for `https://`, `webdavs://` and `davs://`,
+/// nothing for a host without a scheme it knows. Mirrors the TS
+/// `webDavSchemePort`.
+fn webdav_scheme_port(raw_host: &str) -> Option<u64> {
+    let (scheme, _) = raw_host.trim().split_once("://")?;
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "webdav" | "dav" => Some(80),
+        "https" | "webdavs" | "davs" => Some(443),
+        _ => None,
     }
+}
+
+/// The port a WebDAV host with no port of its own connects to: its scheme's
+/// ([`webdav_scheme_port`]), 443 for a host with no scheme (the connect opens
+/// those over https). Read from the host as written, before `normalize_host`
+/// drops the scheme. Mirrors the TS `defaultWebDavPort`.
+pub fn default_webdav_port(raw_host: &str) -> u64 {
+    webdav_scheme_port(raw_host).unwrap_or(443)
 }
 
 /// First path segment of the server URL: for `https://dav.puter.com/alice`
@@ -136,7 +151,14 @@ pub fn default_webdav_port(raw_host: &str) -> u64 {
 /// dedup key cannot tell two Puter drives apart. Mirrors the TS `puterAccount`.
 pub fn puter_account(raw_host: &str) -> String {
     let mut s = raw_host.trim().to_ascii_lowercase();
-    for scheme in ["https://", "http://", "webdavs://", "webdav://"] {
+    for scheme in [
+        "https://",
+        "http://",
+        "webdavs://",
+        "webdav://",
+        "davs://",
+        "dav://",
+    ] {
         if let Some(rest) = s.strip_prefix(scheme) {
             s = rest.to_string();
             break;
@@ -366,10 +388,13 @@ const LEGACY_HOSTED_NEXTCLOUD_IDS: &[(&str, &str)] = &[
     ("felicloud-webdav", "felicloud"),
 ];
 
-/// The host (without its port) and the effective port of a WebDAV profile.
-/// An embedded `:port` in the host and the port field name the same
-/// endpoint: the embedded one is effective, and it is kept out of the host so
-/// both spellings key alike. No port at all is the scheme's default.
+/// The host (without its port) and the port a WebDAV profile connects to,
+/// read as `WebDavConfig::from_provider_config` builds the URL: a port written
+/// in the host wins; a host with a scheme is the URL as it is, so its port is
+/// the scheme's and the port field is not used; a host without a scheme takes
+/// the port field, else 443. The port is kept out of the host so `:8443` in
+/// the host and in the port field key alike. Mirrors the TS
+/// `effectiveWebDavEndpoint`.
 fn effective_webdav_endpoint(profile: &ProfileView<'_>) -> (String, u64) {
     let normalized = normalize_host(profile.host);
     let (host, embedded_port) = match normalized.rsplit_once(':') {
@@ -378,11 +403,13 @@ fn effective_webdav_endpoint(profile: &ProfileView<'_>) -> (String, u64) {
         }
         _ => (normalized, None),
     };
-    let port = embedded_port.unwrap_or(if profile.port == 0 {
-        default_webdav_port(profile.host)
-    } else {
-        profile.port
-    });
+    let port = embedded_port
+        .or_else(|| webdav_scheme_port(profile.host))
+        .unwrap_or(if profile.port == 0 {
+            default_webdav_port(profile.host)
+        } else {
+            profile.port
+        });
     (host, port)
 }
 
@@ -470,8 +497,9 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
         }
         // A hosted Nextcloud preset is keyed by its account, not by its
         // host. A port other than the default names another endpoint, so it
-        // stays in the key: `:443`, the port field alone and no port at all
-        // are one drive, another port is another.
+        // stays in the key: the port the connection reaches
+        // (`effective_webdav_endpoint`), 443 being one drive with no port at
+        // all, another port another.
         if let Some(pid) = profile
             .provider_id
             .filter(|id| crate::bridge_shared::is_hosted_nextcloud_preset(id))
@@ -1805,6 +1833,67 @@ mod tests {
             let key_host = key_host.split(':').next().unwrap();
             assert_eq!(key_host, expected.trim_start_matches("www."), "{raw}");
         }
+    }
+
+    /// The port in the key is the port the connection reaches: for every
+    /// row of the two shared tables, the port `effective_webdav_endpoint`
+    /// reads equals the port of the URL `WebDavConfig::from_provider_config`
+    /// builds from the same host and port field. A host with a scheme is that
+    /// URL, so its port field is not used.
+    #[test]
+    fn the_key_port_is_the_port_the_connection_reaches() {
+        let ts = include_str!("../../src/utils/storageDedup.test.ts");
+        let block = &ts[ts.find("/* dedup-port-cases:begin */").unwrap()
+            ..ts.find("/* dedup-port-cases:end */").unwrap()];
+        let port_cases: Vec<serde_json::Value> = serde_json::from_str(
+            &block[block.find("= [").unwrap() + 2..=block.rfind(']').unwrap()],
+        )
+        .unwrap();
+        let hosted: serde_json::Value = serde_json::from_str(include_str!(
+            "../../src/shared/hosted-nextcloud-dedup-cases.json"
+        ))
+        .unwrap();
+        let rows = port_cases
+            .iter()
+            .chain(hosted["cases"].as_array().unwrap())
+            .map(|c| (c["host"].as_str().unwrap(), c["port"].as_u64().unwrap()));
+        let mut checked = 0;
+        for (host, port) in rows {
+            let config = crate::providers::ProviderConfig {
+                name: "n".to_string(),
+                provider_type: crate::providers::ProviderType::WebDav,
+                host: host.to_string(),
+                port: (port != 0).then(|| u16::try_from(port).unwrap()),
+                username: Some("alice".to_string()),
+                password: Some("p".to_string()),
+                initial_path: None,
+                extra: std::collections::HashMap::new(),
+            };
+            let url = crate::providers::WebDavConfig::from_provider_config(&config)
+                .unwrap()
+                .url;
+            let reached = url::Url::parse(&url)
+                .unwrap()
+                .port_or_known_default()
+                .unwrap();
+            let view = p(
+                "n",
+                "webdav",
+                Some("nextcloud"),
+                host,
+                port,
+                "alice",
+                None,
+                None,
+            );
+            assert_eq!(
+                effective_webdav_endpoint(&view).1,
+                u64::from(reached),
+                "{host} port {port} -> {url}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 30, "{checked}");
     }
 
     #[test]
