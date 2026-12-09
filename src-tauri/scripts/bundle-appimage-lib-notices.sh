@@ -36,8 +36,11 @@
 # written offer names: the .dsc of that exact version is fetched from
 # Launchpad's primary archive and its Source and Version must be the ones
 # dpkg gives. A library from a PPA or another repository, or a version the
-# archive does not have, fails the build and is named. Launchpad not
-# answering (three tries) fails it too, never a silent pass.
+# archive does not have, fails the build and is named. When Launchpad does
+# not answer (four tries of at most 30 s each), the same .dsc is fetched from
+# the archive's own pool (https://archive.ubuntu.com/ubuntu/pool, each
+# component in turn) and checked the same way. When neither answers with it,
+# the build fails too, never a silent pass.
 #
 # AEROFTP_DPKG_ADMINDIR, AEROFTP_LDCONFIG_P (a file with the output of
 # ldconfig -p) and AEROFTP_DOC_ROOT replace /var/lib/dpkg, ldconfig and
@@ -183,9 +186,11 @@ version_of() {
         awk -F'\t' 'NR == 1 && $1 != "" && $2 != "" && $3 != "" { print $1 " " $2 " " $3 " https://launchpad.net/ubuntu/+source/" $2 "/" $3 }' || true
 }
 
-# The .dsc of a source version at Launchpad, into the file $3. Returns 0
-# when it is there, 1 when Launchpad has no such file, 2 when Launchpad did
-# not answer three times.
+# The .dsc at the URL $1, into the file $2. Returns 0 when it is there, 1
+# when the server has no such file, 2 when it did not answer after four
+# tries. A try gives up after 30 s: from GitHub's runners Launchpad either
+# answers in a few seconds or hangs until curl's timeout (curl 28), and a
+# hung request is better tried again than waited on.
 fetch_dsc() {
     local url="$1" out="$2" code tries=0
     while :; do
@@ -193,15 +198,29 @@ fetch_dsc() {
         if [ -n "${AEROFTP_DSC_FETCH:-}" ]; then
             code="$("$AEROFTP_DSC_FETCH" "$url" "$out")" || code=000
         else
-            code="$(curl -sSL --max-time 60 -o "$out" -w '%{http_code}' "$url")" || code=000
+            code="$(curl -sSL --connect-timeout 15 --max-time 30 -o "$out" -w '%{http_code}' "$url")" || code=000
         fi
         case "$code" in
             200) return 0 ;;
             404 | 410) return 1 ;;
         esac
-        [ "$tries" -ge 3 ] && return 2
+        [ "$tries" -ge 4 ] && return 2
         sleep $((tries * ${AEROFTP_DSC_BACKOFF:-5}))
     done
+}
+
+# The Ubuntu archive's pool, which keeps the .dsc of every source version the
+# archive publishes under pool/<component>/<folder>/<source>/.
+DSC_POOL="https://archive.ubuntu.com/ubuntu/pool"
+
+# The pool folder of a source package: lib and its next letter for a name
+# that starts with lib, else its first letter (libsoup3 is in libs, glib2.0
+# in g).
+pool_prefix() {
+    case "$1" in
+        lib?*) echo "${1:0:4}" ;;
+        *) echo "${1:0:1}" ;;
+    esac
 }
 
 # Sets DSC_PROBLEM: empty when the source version is the Ubuntu archive's,
@@ -215,14 +234,32 @@ dsc_problem() {
         DSC_PROBLEM="${DSC_CHECKED[$key]}"
         return
     fi
-    local url="https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/$src/$srcver/${src}_${srcver#*:}.dsc"
-    local body problem="" status=0
+    local file="${src}_${srcver#*:}.dsc"
+    local url="https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/$src/$srcver/$file"
+    local body problem="" status=0 where="Launchpad's $url"
     body="$(mktemp)"
     fetch_dsc "$url" "$body" || status=$?
+    if [ "$status" -eq 2 ]; then
+        # Launchpad did not answer: the first component of the archive's
+        # pool that has the .dsc settles the check. A 404 in every component
+        # is no proof that the archive lacks it, only that it cannot be
+        # checked, so the status stays 2.
+        local comp pool_url pool_status
+        for comp in main universe restricted multiverse; do
+            pool_url="$DSC_POOL/$comp/$(pool_prefix "$src")/$src/$file"
+            pool_status=0
+            fetch_dsc "$pool_url" "$body" || pool_status=$?
+            if [ "$pool_status" -eq 0 ]; then
+                status=0
+                where="the Ubuntu archive's $pool_url"
+                break
+            fi
+        done
+    fi
     if [ "$status" -eq 1 ]; then
         problem="source $src $srcver is not in the Ubuntu archive (Launchpad has no $url): a PPA, another repository, or a version the archive does not have"
     elif [ "$status" -ne 0 ]; then
-        problem="Launchpad did not answer for $url after three tries; the source of $src $srcver cannot be checked, so the build stops"
+        problem="Launchpad did not answer for $url after four tries, and no component of the Ubuntu archive's pool $DSC_POOL answered with $file; the source of $src $srcver cannot be checked, so the build stops"
     else
         local got_src got_ver
         # The field value is all after the first colon: a version keeps its
@@ -230,7 +267,7 @@ dsc_problem() {
         got_src="$(awk 'tolower($0) ~ /^source:/ { sub(/^[^:]*:[ \t]*/, ""); print; exit }' "$body" | tr -d '\r')"
         got_ver="$(awk 'tolower($0) ~ /^version:/ { sub(/^[^:]*:[ \t]*/, ""); print; exit }' "$body" | tr -d '\r')"
         if [ "$got_src" != "$src" ] || [ "$got_ver" != "$srcver" ]; then
-            problem="Launchpad's $url is source ${got_src:-?} ${got_ver:-?}, not $src $srcver"
+            problem="$where is source ${got_src:-?} ${got_ver:-?}, not $src $srcver"
         fi
     fi
     rm -f -- "$body"

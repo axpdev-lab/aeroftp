@@ -2410,12 +2410,16 @@ test('AppImage: every bundled library ships the copyright file of the package th
     ldcache(['libwebkit2gtk-4.1.so.0', 'libgtk-3.so.0', 'libfoo.so.1']);
     // Launchpad, without the network: the .dsc of a source version names that
     // source and version, unless the fixture says otherwise (dsc/<file> its
-    // body, dsc/missing-<file> a 404, dsc/down the number of 502s first).
+    // body, dsc/missing-<file> a 404, dsc/down the number of 502s first,
+    // dsc/launchpad-down Launchpad hanging with no HTTP status). The archive
+    // pool serves dsc/pool/<path under pool/>, else a 404.
     write('fetch-dsc.sh', [
       '#!/bin/bash',
       'url="$1"; out="$2"; base="${url##*/}"; dir="$(dirname "$0")/dsc"',
       'echo "$url" >> "$dir/../fetched"',
       'if [ -f "$dir/down" ] && [ "$(cat "$dir/down")" -gt 0 ]; then echo $(( $(cat "$dir/down") - 1 )) > "$dir/down"; echo 502; exit 0; fi',
+      'case "$url" in https://archive.ubuntu.com/ubuntu/pool/*) rel="${url#https://archive.ubuntu.com/ubuntu/pool/}"; if [ -f "$dir/pool/$rel" ]; then cp "$dir/pool/$rel" "$out"; echo 200; else echo 404; fi; exit 0 ;; esac',
+      'if [ -f "$dir/launchpad-down" ]; then echo 000; exit 0; fi',
       'if [ -f "$dir/missing-$base" ]; then echo 404; exit 0; fi',
       'if [ -f "$dir/$base" ]; then cp "$dir/$base" "$out"; echo 200; exit 0; fi',
       'rest="${url#*+sourcefiles/}"; src="${rest%%/*}"; rest="${rest#*/}"; ver="${rest%%/*}"',
@@ -2524,13 +2528,36 @@ test('AppImage: every bundled library ships the copyright file of the package th
     write('dsc/foo_1.7-0ubuntu1.dsc', 'Format: 3.0 (quilt)\nSource: foo\nVersion: 2:1.7-0ubuntu1~ppa1\n');
     fails(/package libfoo1: Launchpad's \S+foo_1\.7-0ubuntu1\.dsc is source foo 2:1\.7-0ubuntu1~ppa1, not foo 2:1\.7-0ubuntu1/);
     fs.rmSync(path.join(tmpDir, 'dsc/foo_1.7-0ubuntu1.dsc'));
-    // Launchpad down: two 502s are retried, three fail the build, never a
-    // silent pass.
-    write('dsc/down', '2');
+    // Launchpad down: three 502s are retried, four fail the build when the
+    // archive pool does not answer either, never a silent pass.
+    write('dsc/down', '3');
     run();
     write('dsc/down', '1000');
-    fails(/Launchpad did not answer for \S+ after three tries/);
+    fails(/Launchpad did not answer for \S+ after four tries, and no component of the Ubuntu archive's pool \S+ answered with/);
     fs.rmSync(path.join(tmpDir, 'dsc/down'));
+    run();
+    // Launchpad hanging on every try: each .dsc is fetched from the Ubuntu
+    // archive's pool instead, from the first component that has it, and
+    // checked the same way. A .dsc in no component fails the build.
+    write('dsc/launchpad-down', '');
+    fails(/package libfoo1: Launchpad did not answer for \S+ after four tries, and no component of the Ubuntu archive's pool https:\/\/archive\.ubuntu\.com\/ubuntu\/pool answered with foo_1\.7-0ubuntu1\.dsc; the source of foo 2:1\.7-0ubuntu1 cannot be checked/);
+    for (const u of fetched) {
+      const [, src, ver, file] = u.match(/\+sourcefiles\/([^/]+)\/([^/]+)\/([^/]+)$/);
+      const folder = src.startsWith('lib') && src.length > 3 ? src.slice(0, 4) : src[0];
+      write(`dsc/pool/${src === 'foo' ? 'universe' : 'main'}/${folder}/${src}/${file}`, `Format: 3.0 (quilt)\nSource: ${src}\nVersion: ${ver}\n`);
+    }
+    fs.rmSync(path.join(tmpDir, 'fetched'), { force: true });
+    run();
+    const fromPool = fs.readFileSync(path.join(tmpDir, 'fetched'), 'utf8').trim().split('\n');
+    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/main/libw/libwebkit2gtk-4.1-0/libwebkit2gtk-4.1-0_1.19-0ubuntu1.dsc'), fromPool.join('\n'));
+    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/main/g/gtk+3.0/gtk+3.0_3.24.33-1ubuntu2.dsc'));
+    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/main/f/foo/foo_1.7-0ubuntu1.dsc'));
+    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'));
+    // A pool .dsc of another version fails like Launchpad's.
+    write('dsc/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc', 'Format: 3.0 (quilt)\nSource: foo\nVersion: 2:1.7-0ubuntu1~ppa1\n');
+    fails(/package libfoo1: the Ubuntu archive's https:\/\/archive\.ubuntu\.com\/ubuntu\/pool\/universe\/f\/foo\/foo_1\.7-0ubuntu1\.dsc is source foo 2:1\.7-0ubuntu1~ppa1, not foo 2:1\.7-0ubuntu1/);
+    fs.rmSync(path.join(tmpDir, 'dsc/launchpad-down'));
+    fs.rmSync(path.join(tmpDir, 'dsc/pool'), { recursive: true });
     run();
     // A folder find cannot read fails the build instead of shipping the
     // libraries it did list (as root every folder is readable).
