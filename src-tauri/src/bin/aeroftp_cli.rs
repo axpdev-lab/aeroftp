@@ -104204,8 +104204,14 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
     fn an_include_list_from_a_pipe_keeps_its_patterns() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("patterns");
-        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        // The mkfifo tool, not libc::mkfifo: no unsafe block in a test.
+        let made = std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed: {made}");
         let writer = {
             let fifo = fifo.clone();
             std::thread::spawn(move || std::fs::write(fifo, "*.log\n").unwrap())
