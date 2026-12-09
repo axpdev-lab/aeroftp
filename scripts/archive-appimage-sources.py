@@ -30,6 +30,15 @@ nothing that names it: it is deleted. So a version stays downloadable for at
 least three years after the last release that ships it, which is what the
 offer promises.
 
+Launchpad is not the only place these files are published: when it gives no
+answer, each file is fetched instead from the Ubuntu archive pool
+(archive.ubuntu.com/ubuntu/pool), which serves the same `.dsc` and the same
+files for current versions, and once it has, the rest of the run goes
+straight to the pool. The bytes are checked the same way whichever host they
+came from: the `.dsc`'s Source and Version, and every listed file's SHA-256
+and size. A Launchpad 404 still refuses at once: the version is not in the
+archive.
+
 Usage: archive-appimage-sources.py <folder with this release's AppImage> <AeroFTP version>
 Reads GITHUB_REPOSITORY, GITHUB_REF_NAME and GITHUB_SHA; gh reads GH_TOKEN.
 
@@ -81,6 +90,11 @@ TAG = 'appimage-sources'
 MANIFEST = 'SOURCES.json'
 LIST_IN_APPIMAGE = 'usr/share/doc/BUNDLED-LIBRARIES.txt'
 SOURCEFILES = 'https://launchpad.net/ubuntu/+archive/primary/+sourcefiles'
+POOL = 'https://archive.ubuntu.com/ubuntu/pool'
+POOL_COMPONENTS = ('main', 'universe', 'restricted', 'multiverse')
+# Set for the rest of the run once Launchpad gives no answer: every later
+# file goes straight to the Ubuntu archive pool.
+LAUNCHPAD_DOWN = False
 # Three years, and 30 days of margin, after the last release that bundles it.
 KEEP_AFTER_LAST_RELEASE = dt.timedelta(days=3 * 365 + 1 + 30)
 STATE_OPEN = '<!-- appimage-sources-state'
@@ -101,6 +115,10 @@ NOTES = (
 
 class Refused(Exception):
     pass
+
+
+class NoAnswer(Refused):
+    """The host gave no answer at all, after every try: not a 404."""
 
 
 def gh(*args: str) -> subprocess.CompletedProcess:
@@ -138,17 +156,27 @@ def asset_name(source: str, version: str) -> str:
     return re.sub(r'[^A-Za-z0-9._-]', '_', base) + '.tar'
 
 
-def fetch(url: str, out: Path) -> None:
-    """The body of url into out, three tries; a 404/410 or no answer refuses."""
+def pool_folder(source: str) -> str:
+    """Where the Ubuntu archive pool keeps a source package, its component
+    still open: the first four characters of a `lib...` name, else its first
+    character (the Debian pool layout)."""
+    prefix = source[:4] if source.startswith('lib') and len(source) > 3 else source[0]
+    return f'{POOL}/{{component}}/{prefix}/{source}'
+
+
+def fetch(url: str, out: Path, what: str = 'Launchpad', tries: int = 4) -> None:
+    """The body of url into out, `tries` tries; a 404/410 refuses, no answer
+    is NoAnswer. The socket timeout is per operation, so a large file still
+    downloads."""
     backoff = float(os.environ.get('AEROFTP_SRC_BACKOFF', '5'))
     command = os.environ.get('AEROFTP_SRC_FETCH')
-    for attempt in range(1, 4):
+    for attempt in range(1, tries + 1):
         if command:
             done = subprocess.run([command, url, str(out)], capture_output=True, text=True)
             code = done.stdout.strip() if done.returncode == 0 else '000'
         else:
             try:
-                with urllib.request.urlopen(url, timeout=120) as response, open(out, 'wb') as f:
+                with urllib.request.urlopen(url, timeout=30) as response, open(out, 'wb') as f:
                     shutil.copyfileobj(response, f)
                 code = str(response.status)
             except urllib.error.HTTPError as e:
@@ -158,10 +186,39 @@ def fetch(url: str, out: Path) -> None:
         if code == '200':
             return
         if code in ('404', '410'):
-            raise Refused(f'Launchpad has no {url} (HTTP {code})')
-        if attempt < 3:
+            raise Refused(f'{what} has no {url} (HTTP {code})')
+        if attempt < tries:
             time.sleep(attempt * backoff)
-    raise Refused(f'Launchpad did not answer for {url} after three tries')
+    raise NoAnswer(f'{what} did not answer for {url} after {tries} tries')
+
+
+def fetch_file(source: str, version: str, name: str, out: Path, origins: set[str]) -> None:
+    """One file of a source version into out: Launchpad, or the Ubuntu archive
+    pool when Launchpad gives no answer. `origins` collects where the files of
+    the version came from."""
+    global LAUNCHPAD_DOWN
+    base = f'{SOURCEFILES}/{source}/{version}'
+    if not LAUNCHPAD_DOWN:
+        try:
+            fetch(f'{base}/{name}', out)
+        except NoAnswer:
+            LAUNCHPAD_DOWN = True
+        else:
+            origins.add('launchpad')
+            return
+    folder = pool_folder(source)
+    for component in POOL_COMPONENTS:
+        try:
+            fetch(f'{folder.format(component=component)}/{name}', out, what='the Ubuntu archive pool', tries=2)
+        except Refused:
+            continue
+        origins.add('pool')
+        return
+    raise Refused(
+        f'cannot fetch {name} of {source} {version}: Launchpad gave no answer for '
+        f'{base}/{name} and the Ubuntu archive pool did not serve it under {folder.format(component="<component>")} '
+        f'(components {", ".join(POOL_COMPONENTS)}); run the publish again when Launchpad answers'
+    )
 
 
 def sha256(path: Path) -> str:
@@ -209,13 +266,13 @@ def archive(source: str, version: str, work: Path) -> Path:
     name = asset_name(source, version)
     folder = work / name[: -len('.tar')]
     folder.mkdir()
-    base = f'{SOURCEFILES}/{source}/{version}'
     dsc_name = f'{source}_{version.split(":", 1)[-1]}.dsc'
-    fetch(f'{base}/{dsc_name}', folder / dsc_name)
+    origins = set()
+    fetch_file(source, version, dsc_name, folder / dsc_name, origins)
     listed = dsc_files((folder / dsc_name).read_text(encoding='utf-8', errors='replace'), source, version)
     names = [dsc_name]
     for file_name, want_sha, want_size in listed:
-        fetch(f'{base}/{file_name}', folder / file_name)
+        fetch_file(source, version, file_name, folder / file_name, origins)
         got_sha, got_size = sha256(folder / file_name), (folder / file_name).stat().st_size
         if (got_sha, got_size) != (want_sha, want_size):
             raise Refused(
@@ -237,6 +294,8 @@ def archive(source: str, version: str, work: Path) -> Path:
         for file_name in sorted(names):
             tar.add(folder / file_name, arcname=f'{folder.name}/{file_name}', filter=plain)
     shutil.rmtree(folder)
+    places = [p for p, mark in (('Launchpad', 'launchpad' in origins), ('the Ubuntu archive pool', 'pool' in origins)) if mark]
+    print(f'archived {source} {version} from {" and ".join(places)}')
     return tar_path
 
 
