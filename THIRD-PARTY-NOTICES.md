@@ -833,14 +833,14 @@ source version and its SHA-256.
 | self_cell | 1.3.0 | Apache-2.0 OR GPL-2.0-only | [Link](https://github.com/Voultapher/self_cell) |
 | semver | 1.0.28 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/semver) |
 | send_wrapper | 0.6.0 | MIT/Apache-2.0 | [Link](https://github.com/thk1/send_wrapper) |
-| serde | 1.0.229 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
+| serde | 1.0.230 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
 | serde-error | 0.1.3 | MIT | [Link](https://github.com/Ekleog/serde-error) |
 | serde-untagged | 0.1.9 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/serde-untagged) |
 | serde-value | 0.7.0 | MIT | [Link](https://github.com/arcnmx/serde-value) |
 | serde_bencode | 0.2.4 | MIT | [Link](https://github.com/toby/serde-bencode) |
 | serde_bytes | 0.11.19 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/bytes) |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
+| serde_derive | 1.0.230 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
 | serde_derive_internals | 0.29.1 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/json) |
 | serde_json_canonicalizer | 0.4.1 | MIT | [Link](https://github.com/evik42/serde-json-canonicalizer) |
@@ -3139,15 +3139,15 @@ limitations under the License.
   - No copyright notice is shipped in the package
 - `send_wrapper@0.6.0` (cargo, file: `LICENSE-MIT.txt`)
   - Copyright 2017 Thomas Keh. (src/lib.rs)
-- `serde@1.0.229` (cargo, file: `LICENSE-MIT`)
+- `serde@1.0.230` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
 - `serde-untagged@0.1.9` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
 - `serde_bytes@0.11.19` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
-- `serde_core@1.0.229` (cargo, file: `LICENSE-MIT`)
+- `serde_core@1.0.230` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
-- `serde_derive@1.0.229` (cargo, file: `LICENSE-MIT`)
+- `serde_derive@1.0.230` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
 - `serde_derive_internals@0.29.1` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
@@ -5336,15 +5336,15 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
   - Copyright 2018 Ulf Adams (src/common.rs)
 - `semver@1.0.28` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
-- `serde@1.0.229` (cargo, file: `LICENSE-APACHE`)
+- `serde@1.0.230` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
 - `serde-untagged@0.1.9` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
 - `serde_bytes@0.11.19` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
-- `serde_core@1.0.229` (cargo, file: `LICENSE-APACHE`)
+- `serde_core@1.0.230` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
-- `serde_derive@1.0.229` (cargo, file: `LICENSE-APACHE`)
+- `serde_derive@1.0.230` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
 - `serde_derive_internals@0.29.1` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
