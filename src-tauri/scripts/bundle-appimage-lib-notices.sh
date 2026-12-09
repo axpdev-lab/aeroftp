@@ -282,8 +282,11 @@ DSC_LIVE=0
 DSC_FROM_CACHE=0
 # Set once Launchpad (API and .dsc) answered no try for one source version:
 # the next ones skip it and go to the pool, so an outage costs minutes, not
-# hours.
+# hours. A version the pool lacks still gets one more .dsc try.
 DSC_LAUNCHPAD_DOWN=0
+# Set once the API alone answered no try: the next source versions go to
+# the .dsc directly instead of waiting on the API again.
+DSC_API_DOWN=0
 
 # Sets DSC_PROBLEM: empty when the source version is the Ubuntu archive's,
 # else why not. Each source version is checked once (in this shell, not a
@@ -307,9 +310,9 @@ dsc_problem() {
     local file="${src}_${srcver#*:}.dsc"
     local url="https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/$src/$srcver/$file"
     local api_url="$DSC_API&source_name=${src//+/%2B}&version=${srcver//+/%2B}"
-    local body problem="" status=2 via="" where="Launchpad's $url" api=0 listed=0
+    local body problem="" status=2 via="" where="Launchpad's $url" api=0 listed=0 dsc_tried=0
     body="$(mktemp)"
-    if [ "$DSC_LAUNCHPAD_DOWN" -eq 0 ]; then
+    if [ "$DSC_LAUNCHPAD_DOWN" -eq 0 ] && [ "$DSC_API_DOWN" -eq 0 ]; then
         fetch_dsc "$api_url" "$body" 6 || api=$?
         if [ "$api" -eq 0 ]; then
             api_lists "$body" "$src" "$srcver" || listed=$?
@@ -320,6 +323,8 @@ dsc_problem() {
                 status=1
                 problem="source $src $srcver is not in the Ubuntu archive (Launchpad lists no publication of it in the primary archive: $api_url): a PPA, another repository, or a version the archive does not have"
             fi
+        else
+            DSC_API_DOWN=1
         fi
     fi
     if [ "$status" -eq 2 ]; then
@@ -328,6 +333,7 @@ dsc_problem() {
         # component is no proof that the archive lacks it, only that it
         # cannot be checked, so the status stays 2.
         if [ "$DSC_LAUNCHPAD_DOWN" -eq 0 ]; then
+            dsc_tried=1
             status=0
             fetch_dsc "$url" "$body" || status=$?
             if [ "$status" -eq 0 ]; then
@@ -351,6 +357,20 @@ dsc_problem() {
                     break
                 fi
             done
+        fi
+        if [ "$status" -eq 2 ] && [ "$dsc_tried" -eq 0 ]; then
+            # The pool lacks it and Launchpad was only presumed down, from
+            # another source version: one more try there before the build
+            # stops, so a passing failure does not refuse a version only
+            # Launchpad still has.
+            status=0
+            fetch_dsc "$url" "$body" 1 || status=$?
+            if [ "$status" -eq 0 ]; then
+                via=dsc
+                where="Launchpad's $url"
+            elif [ "$status" -eq 1 ]; then
+                problem="source $src $srcver is not in the Ubuntu archive (Launchpad has no $url): a PPA, another repository, or a version the archive does not have"
+            fi
         fi
         if [ "$status" -eq 0 ]; then
             local got_src got_ver

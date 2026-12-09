@@ -567,7 +567,7 @@ jobs:
       # its run's own; bump v1 in both keys to start from an empty cache.
       - name: Restore verified AppImage source versions
         if: matrix.target == 'linux'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: chainguard-actions/actions-cache/restore@46c2783c2418d3de33490be27a0d86c6268bc4fd # v6.1.0
         with:
           path: .appimage-sources-cache
           key: appimage-sources-verified-v1-${{ github.run_id }}-${{ github.run_attempt }}
@@ -743,7 +743,7 @@ jobs:
 
       - name: Save verified AppImage source versions
         if: always() && matrix.target == 'linux' && github.ref == 'refs/heads/main' && hashFiles('.appimage-sources-cache/verified.txt') != ''
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: chainguard-actions/actions-cache/save@46c2783c2418d3de33490be27a0d86c6268bc4fd # v6.1.0
         with:
           path: .appimage-sources-cache
           key: appimage-sources-verified-v1-${{ github.run_id }}-${{ github.run_attempt }}

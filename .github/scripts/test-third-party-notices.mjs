@@ -2413,7 +2413,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
     // version, unless the fixture says otherwise: dsc/missing-<file> (the API
     // lists nothing, the .dsc is a 404), dsc/api-<file> the API's body,
     // dsc/<file> the .dsc's body, dsc/down the number of 502s first,
-    // dsc/api-down the API hanging, dsc/launchpad-down the .dsc hanging. The
+    // dsc/api-down the API hanging, dsc/launchpad-down the .dsc hanging, dsc/lp-hang the number of .dsc tries that hang first. The
     // archive pool serves dsc/pool/<path under pool/>, else a 404.
     write('fetch-dsc.sh', [
       '#!/bin/bash',
@@ -2429,6 +2429,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
       '  else printf \'{"total_size": 1, "entries": [{"source_package_name": "%s", "source_package_version": "%s", "status": "Superseded"}]}\' "$src" "$ver" > "$out"; fi',
       '  echo 200; exit 0 ;;',
       'esac',
+      'if [ -f "$dir/lp-hang" ] && [ "$(cat "$dir/lp-hang")" -gt 0 ]; then echo $(( $(cat "$dir/lp-hang") - 1 )) > "$dir/lp-hang"; echo 000; exit 0; fi',
       'if [ -f "$dir/launchpad-down" ]; then echo 000; exit 0; fi',
       'if [ -f "$dir/missing-$base" ]; then echo 404; exit 0; fi',
       'if [ -f "$dir/$base" ]; then cp "$dir/$base" "$out"; echo 200; exit 0; fi',
@@ -2561,6 +2562,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
     resetFetched();
     assert.match(run(), /^source foo 2:1\.7-0ubuntu1: verified live \(dsc\)$/m);
     assert.ok(fetchedNow().includes('https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33-1ubuntu2.dsc'));
+    assert.strictEqual(fetchedNow().filter((u) => u.startsWith(API)).length, 6, 'the API is tried for the first source version only once it does not answer');
     write('dsc/missing-foo_1.7-0ubuntu1.dsc', '');
     fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad has no https:\/\/launchpad\.net\/ubuntu\/\+archive\/primary\/\+sourcefiles\/foo\/2:1\.7-0ubuntu1\/foo_1\.7-0ubuntu1\.dsc\)/);
     fs.rmSync(path.join(tmpDir, 'dsc/missing-foo_1.7-0ubuntu1.dsc'));
@@ -2568,6 +2570,25 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fails(/package libfoo1: Launchpad's \S+foo_1\.7-0ubuntu1\.dsc is source foo 2:1\.7-0ubuntu1~ppa1, not foo 2:1\.7-0ubuntu1/);
     fs.rmSync(path.join(tmpDir, 'dsc/foo_1.7-0ubuntu1.dsc'));
     fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
+    // Launchpad hanging for the first source version only: that one comes
+    // from the pool, and every later one, which the pool lacks, gets one
+    // more .dsc try on Launchpad and passes.
+    write('dsc/api-down', '');
+    write('dsc/lp-hang', '4');
+    {
+      const [src, ver] = pairs[0];
+      const folder = src.startsWith('lib') && src.length > 3 ? src.slice(0, 4) : src[0];
+      write(`dsc/pool/main/${folder}/${src}/${src}_${ver.split(':').pop()}.dsc`, `Format: 3.0 (quilt)\nSource: ${src}\nVersion: ${ver}\n`);
+    }
+    resetFetched();
+    const retried = run();
+    assert.match(retried, new RegExp(`^source ${pairs[0][0].replace(/[+.]/g, '\\$&')} \\S+: verified live \\(pool\\)$`, 'm'));
+    assert.match(retried, new RegExp(`^Source versions: ${pairs.length} verified live, 0 from the verified cache$`, 'm'));
+    const lpDsc = fetchedNow().filter((u) => u.startsWith('https://launchpad.net/'));
+    assert.strictEqual(lpDsc.length, 4 + pairs.length - 1, lpDsc.join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-hang'));
+    fs.rmSync(path.join(tmpDir, 'dsc/pool'), { recursive: true });
     // Launchpad down: five 502s are retried by the API. With every try
     // failing (six for the API, four for the .dsc) and the archive pool not
     // answering either, the build fails, never a silent pass, and says to run

@@ -281,8 +281,8 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         so only main may write them; each save needs its own key."""
         steps = parse_steps((WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8"))
         named = [s for s in steps if "verified AppImage source versions" in s["name"]]
-        restores = [s for s in named if s["uses"].startswith("actions/cache/restore@")]
-        saves = [s for s in named if s["uses"].startswith("actions/cache/save@")]
+        restores = [s for s in named if "actions-cache/restore@" in s["uses"] or s["uses"].startswith("actions/cache/restore@")]
+        saves = [s for s in named if "actions-cache/save@" in s["uses"] or s["uses"].startswith("actions/cache/save@")]
         self.assertEqual(len(restores), 1, "build.yml must restore the verified AppImage source versions once")
         self.assertEqual(len(saves), 1, "build.yml must save the verified AppImage source versions once")
         self.assertIn("github.ref == 'refs/heads/main'", saves[0]["if"], "only main may save the verified AppImage source versions")
