@@ -7238,6 +7238,17 @@ fn read_credential_with_fallback_inner(
     if vault_copy_is_another_accounts(conn, user_id, credential_id)? {
         return Ok(None);
     }
+    // A key the generic save writes to the vault and to the saving account's
+    // row at once (`muv3_credential_type`): when another account holds a row
+    // of it, the shared copy may be that account's, so it is nobody's
+    // fallback. A key no account holds a row of is still the legacy owner's,
+    // and so is the shared copy of any other key (an OAuth token another
+    // account holds a copy of is still the owner's own).
+    if muv3_credential_type(credential_id).is_some()
+        && another_account_holds_row(conn, user_id, credential_id)?
+    {
+        return Ok(None);
+    }
     // A vault value a failed import sweep could not remove is recorded in
     // the partition: while the record exists the key reads as absent,
     // whatever the value became. A value already gone lifts the record.
@@ -17581,6 +17592,62 @@ mod tests {
         assert_eq!(row("oauth_dropbox_profile-2"), None);
         assert_eq!(row("jottacloud_refresh_profile-0"), None);
         assert_eq!(row("jottacloud_refresh_profile-1"), Some(rows[4].1.clone()));
+    }
+
+    /// A legacy owner with no row of its own never falls back to the shared
+    /// vault copy of a `server_*` key another account saved: that save wrote
+    /// both the vault and the other account's row, so the vault value may be
+    /// the other account's password. The other account still reads its own
+    /// row, the owner reads its own row once it has one, and a key no
+    /// account holds a row of still reads the orphan vault copy.
+    #[test]
+    fn a_rowless_legacy_owner_never_reads_a_server_password_another_account_saved() {
+        let _guard = test_lock();
+        let mut conn = migrated_conn(0);
+        let root = test_root();
+        let owner = nonprofile_secret_owner(&conn).unwrap().unwrap();
+        let other = create_passphrase_less_user(&mut conn, &root, "Other", None, None)
+            .unwrap()
+            .id;
+        clear_user_session();
+
+        let key = "server_p";
+        // The other account's save wrote its row; the shared vault holds the
+        // same value under the bare key. The owner has no row.
+        set_user_credential_for(&conn, &root, other, key, "server", "b-password").unwrap();
+        let (_, read) = fake_vault(&[(key, "b-password")]);
+        let reads = |user: i64| {
+            read_credential_owner_aware_inner(&conn, &root, user, key, &read)
+                .unwrap()
+                .map(|value| value.to_string())
+        };
+
+        assert_eq!(
+            reads(owner),
+            None,
+            "rowless legacy owner must not fall back to the other account's vault copy"
+        );
+        assert_eq!(
+            reads(other),
+            Some("b-password".to_string()),
+            "the other account reads its own row"
+        );
+
+        set_user_credential_for(&conn, &root, owner, key, "server", "a-password").unwrap();
+        assert_eq!(
+            reads(owner),
+            Some("a-password".to_string()),
+            "the owner's own row wins"
+        );
+
+        let (_, orphan_read) = fake_vault(&[("server_orphan", "orphan-secret")]);
+        assert_eq!(
+            read_credential_owner_aware_inner(&conn, &root, owner, "server_orphan", &orphan_read)
+                .unwrap()
+                .map(|value| value.to_string()),
+            Some("orphan-secret".to_string()),
+            "a key no account holds a row of is still the legacy owner's"
+        );
     }
 
     /// The alignment marker of `user` reset, as a restore that wrote private
