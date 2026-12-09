@@ -33,6 +33,55 @@ use crate::aerorsync::transport::RemoteExecRequest;
 /// scoped to the test's own thread by `ChecksumAlgosOverride`.
 static FIXTURE_FILES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Puts fixture files back as they were when dropped, also when the test
+/// fails. A test that reseeds a fixture other tests read (the shared download
+/// target, its expected twin, the local basis) must not leave its own payload
+/// for whichever test takes `FIXTURE_FILES` next. Declare it after the lock
+/// guard so it is dropped, and the files restored, while the lock is held.
+struct RestoreFixtures(Vec<(PathBuf, Option<Vec<u8>>)>);
+
+impl RestoreFixtures {
+    fn capture(paths: &[&Path]) -> Self {
+        Self(
+            paths
+                .iter()
+                .map(|path| (path.to_path_buf(), fs::read(path).ok()))
+                .collect(),
+        )
+    }
+}
+
+impl Drop for RestoreFixtures {
+    fn drop(&mut self) {
+        for (path, saved) in &self.0 {
+            let _ = match saved {
+                Some(bytes) => fs::write(path, bytes),
+                None => fs::remove_file(path),
+            };
+        }
+    }
+}
+
+#[test]
+fn restore_fixtures_puts_files_back_even_when_the_test_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shared = dir.path().join("target.bin");
+    let created = dir.path().join("created.bin");
+    fs::write(&shared, b"fixture").unwrap();
+    let outcome = std::panic::catch_unwind(|| {
+        let _restore = RestoreFixtures::capture(&[&shared, &created]);
+        fs::write(&shared, b"payload of a failing test").unwrap();
+        fs::write(&created, b"left behind").unwrap();
+        panic!("the transfer failed");
+    });
+    assert!(outcome.is_err());
+    assert_eq!(fs::read(&shared).unwrap(), b"fixture");
+    assert!(
+        !created.exists(),
+        "a file that did not exist is removed again"
+    );
+}
+
 fn env_path(name: &str) -> PathBuf {
     PathBuf::from(env::var(name).unwrap_or_else(|_| panic!("missing env var {name}")))
 }
@@ -506,6 +555,13 @@ async fn live_real_rsync_native_download_completes_for_xxh64_and_xxh3_peers() {
     let workspace = real_workspace();
     let remote_bind = workspace.join("download/target.bin");
     let expected_path = env_path("RSNP_TEST_REAL_EXPECT_DOWNLOAD_FILE");
+    // This test swaps in a 1 MiB payload; the delta download tests read the
+    // same three files, so they are put back when it ends, pass or fail.
+    let _restore = RestoreFixtures::capture(&[
+        &remote_bind,
+        &expected_path,
+        &env_path("RSNP_TEST_REAL_LOCAL_DOWNLOAD_FILE"),
+    ]);
     let baseline = make_incompressible_payload(1024 * 1024, 0xA11C_E55A_55E5_1A11);
     let mut expected_bytes = baseline.clone();
     for byte in &mut expected_bytes[512 * 1024..512 * 1024 + 4096] {

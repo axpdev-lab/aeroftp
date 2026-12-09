@@ -1141,13 +1141,21 @@ impl PreambleProfile {
     /// advertisement here without disturbing the byte-pinned path; the
     /// `with_env_overrides` knobs cover live tuning in the meantime.
     pub fn for_host(_host: &str) -> Self {
+        Self::resolve(|name| std::env::var(name).ok())
+    }
+
+    /// [`Self::for_host`] reading the environment through `env`. In tests a
+    /// forced checksum advertisement replaces only the checksum knob, so the
+    /// compression override still applies.
+    fn resolve(env: impl Fn(&str) -> Option<String>) -> Self {
+        let profile = Self::default().with_overrides_from(&env);
         #[cfg(test)]
         if let Some(algos) = test_checksum_override::current() {
-            return Self::default().with_overrides_from(|name| {
+            return profile.with_overrides_from(|name| {
                 (name == "AEROFTP_RSYNC_CSUM_ALGOS").then(|| algos.clone())
             });
         }
-        Self::default().with_env_overrides()
+        profile
     }
 
     /// Live-tuning escape hatch: `AEROFTP_RSYNC_CSUM_ALGOS` and
@@ -6305,6 +6313,23 @@ mod tests {
             PreambleProfile::for_host("h"),
             unset(),
             "dropping the guard clears it"
+        );
+    }
+
+    #[test]
+    fn a_forced_checksum_keeps_the_compression_override() {
+        use super::test_checksum_override::ChecksumAlgosOverride;
+        let forced = ChecksumAlgosOverride::set("md5");
+        let profile = PreambleProfile::resolve(|name| match name {
+            "AEROFTP_RSYNC_CSUM_ALGOS" => Some("xxh128".into()),
+            "AEROFTP_RSYNC_COMPRESS_ALGOS" => Some("zlibx".into()),
+            _ => None,
+        });
+        forced.expect_consumed();
+        assert_eq!(profile.checksum_algos, "md5", "the forced checksum wins");
+        assert_eq!(
+            profile.compression_algos, "zlibx",
+            "the compression override stays"
         );
     }
 
