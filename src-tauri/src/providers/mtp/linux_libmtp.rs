@@ -1463,9 +1463,7 @@ impl MtpBackend for LinuxLibmtpBackend {
 
             let result = if rc != 0 {
                 let msg = device_error_message(guard.device);
-                if msg.to_ascii_lowercase().contains("full")
-                    || rc as i32 == LIBMTP_ERROR_STORAGE_FULL
-                {
+                if msg.to_ascii_lowercase().contains("full") || rc == LIBMTP_ERROR_STORAGE_FULL {
                     Err(ProviderError::TransferFailed(format!(
                         "MTP upload failed (storage full?): {msg}"
                     )))
