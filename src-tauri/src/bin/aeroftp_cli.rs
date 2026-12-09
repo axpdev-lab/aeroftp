@@ -55322,6 +55322,7 @@ fn cleanup_selection_flags(cli: &Cli) -> bool {
         || cli.min_size.is_some()
         || cli.max_size.is_some()
         || cli.max_age.is_some()
+        || cli.max_depth.is_some()
         || files_from_source(cli).is_some()
 }
 
@@ -55368,7 +55369,7 @@ async fn cmd_cleanup(
     if cleanup_selection_flags(cli) {
         print_error(
             format,
-            "cleanup does not take --include, --exclude, --include-from, --exclude-from, --files-from, --min-size, --max-size or --max-age: narrow the path instead (its own --min-age and --unfinished-min-age set the staleness)",
+            "cleanup does not take --include, --exclude, --include-from, --exclude-from, --files-from, --min-size, --max-size, --max-age or --max-depth: narrow the path instead (its own --min-age and --unfinished-min-age set the staleness)",
             5,
         );
         return 5;
@@ -104118,6 +104119,10 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             },
             Cli {
                 files_from: Some("/nonexistent/list.txt".to_string()),
+                ..quiet_cli()
+            },
+            Cli {
+                max_depth: Some(1),
                 ..quiet_cli()
             },
         ];
