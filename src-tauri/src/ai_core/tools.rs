@@ -1736,7 +1736,7 @@ pub static TOOL_DEFINITIONS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
         entry(|| {
             ToolDef {
             name: "aeroftp_cleanup",
-            description: "Find and optionally remove orphan `.aerotmp` files left by interrupted uploads (proftpd / sftp atomic-write pattern). With `dry_run=true` (default) returns the list of orphan paths and total bytes; with `dry_run=false` deletes them and reports `cleaned`/`bytes_freed`. Hard cap: 100k entries scanned. On Backblaze B2 it also lists, and with dry_run false cancels, unfinished large-file uploads older than min_age_hours. Mirrors `aeroftp cleanup` from the CLI.",
+            description: "Find and optionally remove orphan `.aerotmp` files left by interrupted uploads (proftpd / sftp atomic-write pattern). With `dry_run=true` (default) returns the list of orphan paths and total bytes; with `dry_run=false` deletes them and reports `cleaned`/`bytes_freed`. Hard cap: 100k entries scanned. On Backblaze B2 it also lists, and with dry_run false cancels, unfinished large-file uploads at least min_age_hours old. Mirrors `aeroftp cleanup` from the CLI.",
             input_schema: json!({
                 "type": "object",
                 "properties": {

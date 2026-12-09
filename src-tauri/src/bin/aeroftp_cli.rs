@@ -2680,7 +2680,7 @@ enum Commands {
         /// Files without a known modification time are never deleted. Default: 1h.
         #[arg(long, default_value = "1h")]
         min_age: String,
-        /// Only cancel unfinished large-file uploads older than this age
+        /// Only cancel unfinished large-file uploads at least this old
         /// (e.g. 30m, 2h, 1d). On Backblaze B2 an upload started with
         /// b2_start_large_file and never finished keeps billing its parts
         /// until cancelled; one still running on another machine looks the
@@ -55286,7 +55286,7 @@ fn print_abandoned_uploads(
     min_age_label: &str,
 ) {
     eprintln!(
-        "\nUnfinished large-file uploads still billing storage ({} found, {} eligible when older than {}):",
+        "\nUnfinished large-file uploads still billing storage ({} found, {} eligible when at least {} old):",
         entries.len(),
         entries.iter().filter(|(_, eligible)| *eligible).count(),
         min_age_label
@@ -104383,8 +104383,8 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         assert!(cancels.lock().unwrap().is_empty());
     }
 
-    /// With `--force` and no `.aerotmp` orphan, only the upload proven older
-    /// than `--unfinished-min-age` is cancelled: the recent one and the one
+    /// With `--force` and no `.aerotmp` orphan, only the upload proven at least
+    /// `--unfinished-min-age` old is cancelled: the recent one and the one
     /// with no start time may be transfers still running elsewhere.
     #[test]
     fn cleanup_force_cancels_only_the_stale_unfinished_upload() {
