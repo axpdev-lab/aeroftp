@@ -8342,7 +8342,8 @@ pub(crate) mod tests {
     /// Abandoned uploads go through the overlay like a listing: the folder
     /// is asked for by its wire name, the uploads below the anchor come back
     /// as plaintext paths, one outside it as the provider wrote it, and a
-    /// cancel reaches the provider by the provider's own upload id.
+    /// cancel reaches the provider by the provider's own upload id, and a
+    /// plaintext folder outside the anchor is asked for as written.
     #[tokio::test]
     async fn abandoned_uploads_are_listed_and_cancelled_through_the_overlay() {
         for (label, keys) in both_kinds() {
@@ -8374,9 +8375,12 @@ pub(crate) mod tests {
             assert_eq!(paths, ["/Vault/docs/big.bin", "/public/x.bin"], "{label}");
             assert_eq!(uploads[0].started_at_millis, Some(1), "{label}");
             p.cancel_abandoned_upload("up-in").await.unwrap();
+            // A plaintext folder outside the anchor reaches the provider as
+            // written, so cleanup there is not skipped by the overlay.
+            p.list_abandoned_uploads("/public").await.unwrap();
             let log = p.inner.as_any_mut().downcast_mut::<WireLog>().unwrap();
             let seen = std::mem::take(&mut *log.seen.lock().unwrap());
-            assert_eq!(seen, [wire_dir.as_str(), "up-in"], "{label}");
+            assert_eq!(seen, [wire_dir.as_str(), "up-in", "/public"], "{label}");
         }
     }
 
