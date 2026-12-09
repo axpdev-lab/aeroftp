@@ -40,6 +40,12 @@ const HIDDEN_SCAN_PAGE_SIZE: u32 = 1_000;
 const COPY_PART_MAX_SIZE: u64 = 5 * 1024 * 1024 * 1024; // 5 GB per b2_copy_part call
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024 * 1024 * 1024; // 10 TB practical ceiling
 const DEFAULT_LIST_PAGE: u32 = 1000;
+
+/// The most pages `b2_list_unfinished_large_files` is asked for in one
+/// listing (up to 1000 uploads each). A server that answers a new cursor on
+/// every page never repeats one, so the repeated-cursor guard alone would
+/// page for ever: the listing ends here with an error instead.
+const UNFINISHED_LISTING_MAX_PAGES: usize = 200;
 /// B2 caps `fileName` + `fileInfo` at 7 000 bytes, but only 2 048 on a bucket
 /// with server-side encryption or Object Lock. From 2026-09-14 Backblaze turns
 /// SSE-B2 on by default for new buckets and rolls it out to existing ones, so
@@ -2824,6 +2830,13 @@ impl B2Provider {
                     if !cursors_seen.insert(next.clone()) {
                         return Err(ProviderError::ServerError(format!(
                             "b2_list_unfinished_large_files answered the cursor {next} twice"
+                        )));
+                    }
+                    // A new cursor on every page never repeats: the page
+                    // count ends it.
+                    if cursors_seen.len() >= UNFINISHED_LISTING_MAX_PAGES {
+                        return Err(ProviderError::ServerError(format!(
+                            "b2_list_unfinished_large_files did not end within {UNFINISHED_LISTING_MAX_PAGES} pages: narrow the path to a folder with fewer unfinished uploads"
                         )));
                     }
                     start = Some(next);
@@ -8504,6 +8517,14 @@ mod tests {
                     if uri.path().ends_with("b2_list_unfinished_large_files") {
                         let next_id = match next {
                             NextCursor::Repeat => serde_json::json!("big-cursor"),
+                            // Fresh cursors stop well past the limit, so a
+                            // listing without one ends (and fails its count)
+                            // instead of hanging the test.
+                            NextCursor::Fresh
+                                if asked < 2 * super::UNFINISHED_LISTING_MAX_PAGES =>
+                            {
+                                serde_json::json!(format!("big-page-{asked}"))
+                            }
                             _ => serde_json::Value::Null,
                         };
                         return serde_json::json!({
@@ -9035,6 +9056,26 @@ mod tests {
             .filter(|c| c.contains("b2_list_unfinished_large_files"))
             .count();
         assert_eq!(pages, 2, "{:?}", seen.lock().unwrap());
+    }
+
+    /// A new cursor on every page never repeats, so the repeated-cursor guard
+    /// does not stop it: the listing ends at the page limit with an error,
+    /// and no page past the limit is asked.
+    #[tokio::test]
+    async fn unfinished_uploads_with_a_new_cursor_on_every_page_end_at_the_page_limit() {
+        let (mut provider, seen) = b2_version_reader_double(NextCursor::Fresh).await;
+        let listed = provider.list_abandoned_uploads("/dir").await;
+        assert!(
+            matches!(&listed, Err(ProviderError::ServerError(m)) if m.contains("did not end within")),
+            "{listed:?}"
+        );
+        let pages = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("b2_list_unfinished_large_files"))
+            .count();
+        assert_eq!(pages, super::UNFINISHED_LISTING_MAX_PAGES);
     }
 
     /// A listing that answers the same cursor again ends with an error

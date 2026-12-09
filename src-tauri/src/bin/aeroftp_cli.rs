@@ -104197,7 +104197,8 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
 
     /// The case the second read broke: `--include-from` naming a pipe. The
     /// writer writes once; a second read of the FIFO finds no writer and
-    /// blocks, which the bounded wait below turns into a failure.
+    /// blocks, which the bounded wait below turns into a failure. The piped
+    /// list is followed down to the `rm -r` plan: what it deletes.
     #[cfg(unix)]
     #[test]
     fn an_include_list_from_a_pipe_keeps_its_patterns() {
@@ -104226,18 +104227,47 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let (done, verdict) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let filter = build_filter(&cli);
+            // The plan `rm -r --include-from <pipe>` deletes from: the files
+            // the piped list names, and nothing it leaves out.
+            let remote = MemTreeProvider {
+                stat_listed: true,
+                mutable: true,
+                ..MemTreeProvider::tree(&[("a.log", 1), ("a.txt", 1), ("sub/b.log", 1)])
+            };
+            let deletes = Arc::clone(&remote.delete_attempts);
+            let mut provider: Box<dyn StorageProvider> = Box::new(remote);
+            let rm_filter = RmFilter::new(&cli, "/root");
+            let code = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_filtered_rm(
+                    &mut provider,
+                    "/root",
+                    true,
+                    false,
+                    &rm_filter,
+                    &cli,
+                    OutputFormat::Json,
+                ));
+            let mut deleted = deletes.lock().unwrap().clone();
+            deleted.sort();
             let _ = done.send((
                 invalid_global_filter(&cli),
                 filter("a.log", 1, None),
                 filter("a.txt", 1, None),
+                code,
+                deleted,
             ));
         });
-        let (check, log_passes, txt_passes) = verdict
+        let (check, log_passes, txt_passes, code, deleted) = verdict
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("a reader opened the pipe a second time and blocked");
         assert_eq!(check, None);
         assert!(log_passes);
         assert!(!txt_passes);
+        assert_eq!(deleted, vec!["/root/a.log", "/root/sub/b.log"]);
+        assert_eq!(code, 0, "{deleted:?}");
     }
 
     /// `cleanup --min-age` is cleanup's own orphan threshold; clap copies it
