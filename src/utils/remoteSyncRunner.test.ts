@@ -3255,7 +3255,7 @@ describe('a connect shows what its provider reported', () => {
     const LEGACY = 'GitHub: a working branch named aeroftp/alice-smith/main, as earlier AeroFTP versions named it, has commits the protected branch does not.';
     const station = async (answers: unknown[]) => {
         const a = APP.indexOf('  // What a provider reported while it connected');
-        const b = APP.indexOf('  // Esc aborts an in-progress connection.', a);
+        const b = APP.indexOf('  // Esc aborts an in-progress connection (see useEscapeCancelsConnect).', a);
         if (a < 0 || b < 0) throw new Error('Missing block: runConnect');
         const { code } = await transformWithOxc(APP.slice(a, b), 'run-connect.ts');
         const queue = [...answers];

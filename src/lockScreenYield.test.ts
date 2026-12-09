@@ -2,8 +2,9 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 // Key handlers registered in the capture phase on the window run before a lock
 // screen's own capture listener when they were registered first, so each one
-// must yield to a shown lock screen itself: Escape on the unlock form must not
-// cancel the connection behind it, leave crop mode, or undo an image edit.
+// must yield to a shown lock screen itself: keys typed on the unlock form must
+// not leave crop mode or undo an image edit. (The connection cancel has its own
+// test: useEscapeCancelsConnect.test.tsx.)
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 
@@ -20,11 +21,6 @@ const handlerAfter = (text: string, marker: string, name: string): string => {
     expect(end, `${name} registration`).toBeGreaterThan(start);
     return text.slice(start, end);
 };
-
-it('Escape cancels a connection in progress only when no lock screen is shown', () => {
-    const body = handlerAfter(source('./App.tsx'), 'Esc aborts an in-progress connection', 'onKeyDown');
-    expect(body).toMatch(/e\.key === 'Escape' && activeConnectTokenRef\.current && !isLockScreenShown\(\)/);
-});
 
 it('the crop overlay ignores keys while a lock screen is shown', () => {
     const body = handlerAfter(source('./components/Preview/viewers/CropOverlay.tsx'), 'Escape leaves crop mode', 'onKey');

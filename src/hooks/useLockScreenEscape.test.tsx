@@ -7,6 +7,7 @@ import { act, useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useLockScreenEscape } from './useLockScreenEscape';
+import { useEscapeClose } from './useEscapeClose';
 
 vi.mock('../i18n', () => ({ useTranslation: () => (key: string) => key }));
 import { GuardedCloseConfirm } from '../components/GuardedCloseConfirm';
@@ -95,4 +96,33 @@ it('a close confirmation left open behind the lock keeps its keys off the unlock
     expect(onKeep).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(password);
     await act(async () => confirmRoot.unmount());
+});
+
+function LockWithManager({ onEscape, onManager }: { onEscape: () => void; onManager: () => void }) {
+    const ref = useRef<HTMLDivElement>(null);
+    const managerRef = useRef<HTMLDivElement>(null);
+    useLockScreenEscape(ref, onEscape);
+    const onManagerKey = useEscapeClose(managerRef, onManager);
+    return (
+        <div ref={ref} role="dialog" aria-modal="true" data-focus-lock="true">
+            <div onKeyDown={onManagerKey}>
+                <button id="manager-backdrop">backdrop</button>
+                <div ref={managerRef} role="dialog" aria-modal="true">
+                    <button id="manager-button">manage</button>
+                </div>
+            </div>
+        </div>
+    );
+}
+
+it('a dialog open in the lock keeps Escape when focus moved to its backdrop', async () => {
+    const onEscape = vi.fn();
+    const onManager = vi.fn();
+    await act(async () => root.render(<LockWithManager onEscape={onEscape} onManager={onManager} />));
+    const backdrop = document.getElementById('manager-backdrop')!;
+    backdrop.focus();
+    await escape(backdrop);
+    expect(onManager).toHaveBeenCalledTimes(1);
+    expect(onEscape).not.toHaveBeenCalled();
+    expect(behind).not.toHaveBeenCalled();
 });

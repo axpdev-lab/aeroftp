@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { useEffect, useRef, type RefObject } from 'react';
+import { closeTopDialogWithin } from './useEscapeClose';
 
 /** While a lock screen is shown, Escape belongs to it. Many dialogs listen for
  *  Escape on the window directly, and every one of them that the lock covers
@@ -25,6 +26,9 @@ export function useLockScreenEscape(rootRef: RefObject<HTMLElement | null>, onEs
             const dialog = active?.closest('[aria-modal="true"]');
             if (dialog && dialog !== root && root.contains(dialog)) return;
             event.stopPropagation();
+            // A dialog open in the lock keeps Escape while focus is elsewhere
+            // in the lock (its backdrop, after a click).
+            if (closeTopDialogWithin(root)) return;
             onEscapeRef.current?.();
         };
         window.addEventListener('keydown', onKey, true);
