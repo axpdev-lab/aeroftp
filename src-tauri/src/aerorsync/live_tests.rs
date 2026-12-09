@@ -41,13 +41,21 @@ static FIXTURE_FILES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 struct RestoreFixtures(Vec<(PathBuf, Option<Vec<u8>>)>);
 
 impl RestoreFixtures {
-    fn capture(paths: &[&Path]) -> Self {
-        Self(
-            paths
-                .iter()
-                .map(|path| (path.to_path_buf(), fs::read(path).ok()))
-                .collect(),
-        )
+    /// Reads every fixture before the test touches any. Only a file that does
+    /// not exist is recorded as absent (and removed again on drop); any other
+    /// read error fails the capture, so an existing fixture that cannot be
+    /// read is never mistaken for a missing one and deleted.
+    fn capture(paths: &[&Path]) -> std::io::Result<Self> {
+        let mut saved = Vec::with_capacity(paths.len());
+        for path in paths {
+            let bytes = match fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            saved.push((path.to_path_buf(), bytes));
+        }
+        Ok(Self(saved))
     }
 }
 
@@ -69,7 +77,7 @@ fn restore_fixtures_puts_files_back_even_when_the_test_fails() {
     let created = dir.path().join("created.bin");
     fs::write(&shared, b"fixture").unwrap();
     let outcome = std::panic::catch_unwind(|| {
-        let _restore = RestoreFixtures::capture(&[&shared, &created]);
+        let _restore = RestoreFixtures::capture(&[&shared, &created]).expect("capture");
         fs::write(&shared, b"payload of a failing test").unwrap();
         fs::write(&created, b"left behind").unwrap();
         panic!("the transfer failed");
@@ -79,6 +87,27 @@ fn restore_fixtures_puts_files_back_even_when_the_test_fails() {
     assert!(
         !created.exists(),
         "a file that did not exist is removed again"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_fixture_fails_the_capture_and_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let locked = dir.path().join("target.bin");
+    fs::write(&locked, b"fixture").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&locked).is_ok() {
+        // Running as root: permissions do not stop the read, nothing to pin.
+        return;
+    }
+    assert!(RestoreFixtures::capture(&[&locked]).is_err());
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        fs::read(&locked).unwrap(),
+        b"fixture",
+        "the fixture is still there"
     );
 }
 
@@ -561,7 +590,8 @@ async fn live_real_rsync_native_download_completes_for_xxh64_and_xxh3_peers() {
         &remote_bind,
         &expected_path,
         &env_path("RSNP_TEST_REAL_LOCAL_DOWNLOAD_FILE"),
-    ]);
+    ])
+    .expect("read the shared download fixtures before replacing them");
     let baseline = make_incompressible_payload(1024 * 1024, 0xA11C_E55A_55E5_1A11);
     let mut expected_bytes = baseline.clone();
     for byte in &mut expected_bytes[512 * 1024..512 * 1024 + 4096] {
