@@ -62844,7 +62844,9 @@ mod fuse_mount {
                 .enable_all()
                 .build()
                 .expect("Failed to create FUSE tokio runtime");
+            // SAFETY: libc::getuid() takes no arguments and has no preconditions; it only returns the real user id stored in the mount root attributes.
             let cur_uid = unsafe { libc::getuid() };
+            // SAFETY: libc::getgid() takes no arguments and has no preconditions; it only returns the real group id stored in the mount root attributes.
             let cur_gid = unsafe { libc::getgid() };
 
             let mut inode_path = HashMap::new();
@@ -64570,11 +64572,15 @@ fn _daemon_log_path() -> PathBuf {
 }
 
 fn daemon_read_pid() -> Option<u32> {
-    std::fs::read_to_string(daemon_pid_path())
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    parse_daemon_pid(&std::fs::read_to_string(daemon_pid_path()).ok()?)
+}
+
+/// The pid in a daemon pid file, only when it names one real process: `kill`
+/// reads 0 as "my process group" and a negative value as "that process group",
+/// so an empty, zero or out-of-range file must never reach it as a pid.
+fn parse_daemon_pid(contents: &str) -> Option<u32> {
+    let pid: u32 = contents.trim().parse().ok()?;
+    (pid > 0 && i32::try_from(pid).is_ok()).then_some(pid)
 }
 
 fn daemon_is_running() -> bool {
@@ -64582,6 +64588,7 @@ fn daemon_is_running() -> bool {
         // Check if process exists
         #[cfg(unix)]
         {
+            // SAFETY: signal 0 only probes existence; parse_daemon_pid keeps pid in 1..=i32::MAX, so this targets one process, never a group; kill takes no pointers.
             let result = unsafe { libc::kill(pid as i32, 0) };
             result == 0
         }
@@ -64646,6 +64653,45 @@ fn write_daemon_auth_token(token: &str) -> Result<(), String> {
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod daemon_pid_tests {
+    use super::parse_daemon_pid;
+
+    #[test]
+    fn a_real_pid_is_accepted() {
+        assert_eq!(parse_daemon_pid("4242\n"), Some(4242));
+        assert_eq!(
+            parse_daemon_pid(&i32::MAX.to_string()),
+            Some(i32::MAX as u32)
+        );
+    }
+
+    #[test]
+    fn values_kill_would_read_as_a_process_group_are_refused() {
+        // 0 is "my process group"; anything past i32::MAX wraps negative,
+        // which is "that process group".
+        assert_eq!(parse_daemon_pid("0"), None);
+        assert_eq!(parse_daemon_pid(&(i32::MAX as u32 + 1).to_string()), None);
+        assert_eq!(parse_daemon_pid(&u32::MAX.to_string()), None);
+        assert_eq!(parse_daemon_pid(""), None);
+        assert_eq!(parse_daemon_pid("-5"), None);
+        assert_eq!(parse_daemon_pid("abc"), None);
+    }
+
+    #[test]
+    fn a_pid_file_gone_at_stop_time_sends_no_signal() {
+        use super::signal_daemon_stop;
+        let mut sent = Vec::new();
+        assert_eq!(signal_daemon_stop(|| None, |pid| sent.push(pid)), None);
+        assert!(sent.is_empty(), "no pid means no kill, not kill(0)");
+        assert_eq!(
+            signal_daemon_stop(|| Some(4242), |pid| sent.push(pid)),
+            Some(4242)
+        );
+        assert_eq!(sent, [4242]);
+    }
 }
 
 fn clear_daemon_runtime_files() {
@@ -65030,6 +65076,34 @@ async fn cmd_daemon_start(
     }
 }
 
+/// Reads the daemon pid once and signals it: `None`, with no signal sent, when
+/// the pid file is gone or does not name one process.
+fn signal_daemon_stop(
+    read_pid: impl FnOnce() -> Option<u32>,
+    send: impl FnOnce(u32),
+) -> Option<u32> {
+    let pid = read_pid()?;
+    send(pid);
+    Some(pid)
+}
+
+/// SIGTERM to one process; a pid `kill` would read as a process group
+/// (0, or anything past `i32::MAX`) is never sent.
+/// Windows has no SIGTERM: there the pid is validated and nothing is sent,
+/// as before.
+fn send_sigterm(pid: u32) {
+    let Some(pid) = i32::try_from(pid).ok().filter(|&pid| pid > 0) else {
+        return;
+    };
+    #[cfg(unix)]
+    // SAFETY: pid is in 1..=i32::MAX (checked above), so SIGTERM targets that one process, never a process group; kill takes no pointers.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 async fn cmd_daemon_stop(format: OutputFormat) -> i32 {
     if !daemon_is_running() {
         if matches!(format, OutputFormat::Json) {
@@ -65040,12 +65114,17 @@ async fn cmd_daemon_stop(format: OutputFormat) -> i32 {
         return 0;
     }
 
-    let pid = daemon_read_pid().unwrap_or(0);
-
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(pid as i32, libc::SIGTERM);
-    }
+    // The pid file can vanish between the running check and this read when the
+    // daemon exits on its own: never fall back to pid 0, which `kill` reads as
+    // this whole process group.
+    let Some(pid) = signal_daemon_stop(daemon_read_pid, send_sigterm) else {
+        if matches!(format, OutputFormat::Json) {
+            print_json(&serde_json::json!({"status": "not_running"}));
+        } else {
+            eprintln!("Daemon is not running.");
+        }
+        return 0;
+    };
 
     // Wait briefly for process to exit
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -81102,6 +81181,7 @@ fn end_like_sigpipe_when_output_is_closed() {
                 .or_else(|| info.payload().downcast_ref::<&str>().copied())
                 .unwrap_or("");
             if is_closed_output_panic(message) {
+                // SAFETY: SIG_DFL and SIGPIPE are valid constants and signal/raise take no pointers; this runs only on the closed-output panic path.
                 unsafe {
                     libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                     libc::raise(libc::SIGPIPE);
@@ -92856,6 +92936,7 @@ mod tests {
     #[test]
     fn an_unreadable_update_cache_dir_is_an_error_not_a_default() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: libc::geteuid() has no arguments or preconditions; as root chmod cannot block the read, so the test skips itself here.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("running as root: chmod cannot block the read, skipping");
             return;
@@ -92912,6 +92993,7 @@ mod tests {
     #[test]
     fn an_unreadable_update_cache_file_is_never_rewritten_by_the_check() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: libc::geteuid() has no arguments or preconditions; as root chmod cannot block the read, so the test skips itself here.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("running as root: chmod cannot block the read, skipping");
             return;

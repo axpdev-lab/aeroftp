@@ -113,6 +113,7 @@ fn feature_state(product: &str, feature: &str) -> Result<bool, String> {
     let feature = wide(feature);
     // INSTALLSTATE_LOCAL=3, INSTALLSTATE_ABSENT=2. Reject unknown states: an
     // older MSI or an unpublished level-0 feature cannot safely be maintained.
+    // SAFETY: wide() builds NUL-terminated Vec<u16> values, and product and feature stay alive until MsiQueryFeatureStateW returns.
     match unsafe {MsiQueryFeatureStateW(product.as_ptr(),feature.as_ptr())} {
         3=>Ok(true),2=>Ok(false),state=>Err(format!("This MSI does not expose selectable file associations (state {state}). Install the current MSI first.")),
     }
@@ -572,6 +573,7 @@ fn notify() {
             item2: *const core::ffi::c_void,
         );
     }
+    // SAFETY: with flags 0, SHCNE_ASSOCCHANGED reads no item pointer, so null item1/item2 are accepted for this notification.
     unsafe {
         SHChangeNotify(0x08000000, 0, core::ptr::null(), core::ptr::null());
     }

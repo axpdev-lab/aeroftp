@@ -263,6 +263,8 @@ fn read_user_xattrs_unix(path: &Path) -> Option<Vec<XattrPair>> {
 
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     // Size probe first (listxattr with size 0 returns needed length).
+    // SAFETY: c_path is a live NUL-terminated CString, and a null buffer with
+    // size zero queries the needed length without writing anything.
     let needed = unsafe { sys::llistxattr(c_path.as_ptr(), std::ptr::null_mut(), 0) };
     if needed < 0 {
         return None;
@@ -271,6 +273,8 @@ fn read_user_xattrs_unix(path: &Path) -> Option<Vec<XattrPair>> {
         return Some(Vec::new());
     }
     let mut buf = vec![0u8; needed as usize];
+    // SAFETY: buf was sized by the probe above, so its mut pointer and
+    // buf.len() describe writable storage of exactly the passed size.
     let written = unsafe {
         sys::llistxattr(
             c_path.as_ptr(),
@@ -295,11 +299,15 @@ fn read_user_xattrs_unix(path: &Path) -> Option<Vec<XattrPair>> {
             continue;
         };
         let vlen =
+            // SAFETY: c_path and c_name are live NUL-terminated CStrings, and
+            // a null buffer with size zero is the size-query form.
             unsafe { sys::lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
         if vlen < 0 {
             continue;
         }
         let mut value = vec![0u8; vlen as usize];
+        // SAFETY: c_path and c_name are live CStrings, and value was sized by
+        // the probe above so its pointer and length match exactly.
         let got = unsafe {
             sys::lgetxattr(
                 c_path.as_ptr(),
@@ -404,6 +412,8 @@ fn apply_xattrs_unix(
                 message: format!("xattr apply: name contains interior NUL: {name:?}"),
             };
         };
+        // SAFETY: c_path and c_name are live NUL-terminated CStrings in this
+        // scope, and value is the live slice passed with its exact length.
         let rc = unsafe {
             sys::setxattr(
                 c_path.as_ptr(),
@@ -533,6 +543,8 @@ fn probe_xattr_support(dir: &Path) -> bool {
     let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
         return true;
     };
+    // SAFETY: c_path is a live NUL-terminated CString, and a null buffer with
+    // size zero queries the needed size without writing anything.
     let rc = unsafe { sys::listxattr_following(c_path.as_ptr(), std::ptr::null_mut(), 0) };
     if rc >= 0 {
         // Includes rc == 0: the directory carries no attributes today, but the
@@ -641,6 +653,8 @@ mod tests {
             let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
             let c_name = CString::new("user.aeroftp.test").unwrap();
             let val = b"hello-xattr";
+            // SAFETY: c_path and c_name are live NUL-terminated CStrings and
+            // val is a live byte slice passed with its exact length.
             let rc = unsafe {
                 sys::setxattr(
                     c_path.as_ptr(),
@@ -737,11 +751,15 @@ mod tests {
         let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
             return Vec::new();
         };
+        // SAFETY: c_path is a live NUL-terminated CString, and a null buffer
+        // with size zero is the size-query form that writes nothing.
         let needed = unsafe { sys::listxattr_following(c_path.as_ptr(), std::ptr::null_mut(), 0) };
         if needed <= 0 {
             return Vec::new();
         }
         let mut buf = vec![0i8; needed as usize];
+        // SAFETY: c_path is a live NUL-terminated CString and buf was sized by
+        // the probe above, so its pointer and length match exactly.
         let got = unsafe { sys::listxattr_following(c_path.as_ptr(), buf.as_mut_ptr(), buf.len()) };
         if got <= 0 {
             return Vec::new();
@@ -774,6 +792,8 @@ mod tests {
         let c_target = CString::new(target.as_os_str().as_bytes()).unwrap();
         let c_name = CString::new("user.aeroftp.symlink_probe").unwrap();
         let val = b"TARGET_ATTR";
+        // SAFETY: c_target and c_name are live NUL-terminated CStrings and
+        // val is a live byte slice passed with its exact length.
         let rc = unsafe {
             sys::setxattr(
                 c_target.as_ptr(),

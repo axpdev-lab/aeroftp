@@ -4363,6 +4363,7 @@ fn spawn_detached_relaunch(exe_path: &str) {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // SAFETY: the pre_exec closure captures nothing and calls only setsid() and signal(SIG_IGN), both usable in the forked child before exec.
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
@@ -10209,6 +10210,7 @@ fn open_regular_file(
         // SAFETY: `file` owns the descriptor for both calls.
         let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
         if flags < 0
+            // SAFETY: same owned descriptor; F_SETFL takes an int flag argument, no pointer.
             || unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) }
                 < 0
         {
@@ -10438,8 +10440,8 @@ mod macos_acl {
         let skipped = ACL_NOT_SET.with(std::cell::Cell::get);
         #[cfg(not(test))]
         let skipped = false;
-        // SAFETY: `target` owns the descriptor; `merged` is a live ACL.
         if !skipped
+            // SAFETY: `target` owns the descriptor; `merged` is a live ACL.
             && unsafe { acl_set_fd_np(target.as_raw_fd(), merged.0, ACL_TYPE_EXTENDED) } != 0
         {
             return Err(std::io::Error::last_os_error());

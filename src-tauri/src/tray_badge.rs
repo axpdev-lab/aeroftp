@@ -574,6 +574,7 @@ pub fn install_linux_tray_menu_icons() {
     use std::sync::Once;
 
     static ONCE: Once = Once::new();
+    // SAFETY: the insert name is a NUL-terminated string literal and gtk_menu_shell_get_type() identifies the type whose signal is looked up; the signal_id check inside guards the hook install and Once runs this once.
     ONCE.call_once(|| unsafe {
         let signal_id = gtk::glib::gobject_ffi::g_signal_lookup(
             c"insert".as_ptr(),
@@ -626,6 +627,7 @@ fn promote_inserted_tray_item(
     use gtk::glib::translate::FromGlibPtrNone;
     use gtk::prelude::*;
 
+    // SAFETY: GLib calls this hook with at least the 3 insert GValues, checked above with n_values and a non-null values; the two object pointers are null-checked before use.
     unsafe {
         let shell_ptr = gtk::glib::gobject_ffi::g_value_get_object(values);
         let child_ptr = gtk::glib::gobject_ffi::g_value_get_object(values.add(1));

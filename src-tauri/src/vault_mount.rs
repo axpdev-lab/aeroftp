@@ -674,6 +674,7 @@ pub async fn stop_all() -> Result<(), Vec<String>> {
 /// Returns `true` only when the child has actually exited.
 async fn terminate(entry: &mut ActiveVaultMount) -> bool {
     #[cfg(unix)]
+    // SAFETY: entry.pid is checked > 0, SIGTERM is a valid signal number, and kill takes no pointers.
     unsafe {
         if entry.pid > 0 {
             libc::kill(entry.pid as i32, libc::SIGTERM);
