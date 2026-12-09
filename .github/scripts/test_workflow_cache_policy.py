@@ -239,8 +239,8 @@ class TestWorkflowCachePolicy(unittest.TestCase):
 
         self.assertEqual(
             len(apt_steps),
-            2,
-            f"Expected exactly 2 apt-install steps in build.yml, found {len(apt_steps)}",
+            3,
+            f"Expected exactly 3 apt-install steps in build.yml, found {len(apt_steps)}",
         )
 
         # First apt-install belongs to linux-validate and is unconditional
@@ -300,6 +300,56 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             saves[0]["with"].get("key", "").startswith(restores[0]["with"].get("restore-keys", "?")),
             "restore-keys must be the prefix of the saved key",
         )
+
+    def test_build_release_upgrades_appimage_dependency_closure_after_dependency_install(self):
+        content = (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8")
+        steps = parse_steps(content)
+        build_apt = next(
+            s for s in steps
+            if "./.github/actions/apt-install" in s["uses"] and "patchelf" in s["with"].get("packages", "")
+        )
+        resolvers = [s for s in steps if s["name"] == "Select AppImage dependency upgrades"]
+        upgrades = [s for s in steps if s["name"] == "Upgrade AppImage dependency closure"]
+        self.assertEqual(len(resolvers), 1)
+        self.assertEqual(len(upgrades), 1)
+        resolver, upgrade = resolvers[0], upgrades[0]
+        resolver_raw = "\n".join(resolver["raw_lines"])
+        upgrade_raw = "\n".join(upgrade["raw_lines"])
+
+        self.assertEqual(resolver["if"], "matrix.target == 'linux'")
+        self.assertEqual(resolver["uses"], "", "the resolver must be an uncached run step")
+        self.assertNotIn("actions/cache", resolver_raw)
+        self.assertEqual(
+            upgrade["if"],
+            "matrix.target == 'linux' && steps.appimage-upgrades.outputs.packages != ''",
+        )
+        self.assertEqual(upgrade["uses"], "./.github/actions/apt-install")
+        self.assertEqual(upgrade["with"].get("cache-prefix"), "apt-tauri-dev")
+        self.assertEqual(upgrade["with"].get("only-upgrade"), "true")
+        self.assertIn("timeout-minutes: 13", upgrade_raw)
+        for raw in (resolver_raw, upgrade_raw):
+            self.assertNotIn("continue-on-error: true", raw, "an apt failure must fail the build")
+
+        self.assertGreater(steps.index(resolver), steps.index(build_apt))
+        self.assertGreater(steps.index(upgrade), steps.index(resolver))
+        build_idx = next(
+            i for i, s in enumerate(steps) if s["name"] == "Build Tauri app (Linux with verified packaging helpers)"
+        )
+        self.assertLess(steps.index(upgrade), build_idx, "the upgrade must finish before Tauri bundles the AppImage")
+
+        run = resolver["run"]
+        self.assertIn("export LC_ALL=C", run)
+        self.assertIn('if ! dependency_list="$(apt-cache depends --recurse', run)
+        self.assertIn("${db:Status-Abbrev}", run)
+        self.assertIn("apt-cache policy", run)
+        self.assertIn('dpkg --compare-versions "$installed_version" lt "$candidate"', run)
+        self.assertNotRegex(
+            run,
+            r"\bapt(?:-get)?\s+(?:-[A-Za-z-]+\s+)*(?:upgrade|dist-upgrade|full-upgrade)\b",
+            "a full runner upgrade is forbidden",
+        )
+        for package in ("libwebkit2gtk-4.1-dev", "libappindicator3-dev", "librsvg2-dev", "librsvg2-common"):
+            self.assertIn(package, run, f"the dependency roots must include {package}")
 
     def test_build_workflow_rejects_altered_apt_install_condition(self):
         """Regression test: verify that changing the build-and-release condition fails the gate."""

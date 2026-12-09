@@ -54,6 +54,14 @@ def start_step():
     return match.group(1)
 
 
+def install_step():
+    """The `Install apt packages` step of action.yml, as text."""
+    text = (ACTION_DIR / "action.yml").read_text()
+    match = re.search(r"\n\s+- name: Install apt packages\n(.*?)(?=\n\s*\n|\Z)", text, re.S)
+    assert match, "action.yml has no Install apt packages step"
+    return match.group(1)
+
+
 class CachePrefixInput(unittest.TestCase):
     """`inputs.cache-prefix` reaches the shell as data, never as script text."""
 
@@ -93,6 +101,24 @@ class CachePrefixInput(unittest.TestCase):
                 code, output, _ = self.run_start(prefix)
                 self.assertNotEqual(code, 0)
                 self.assertEqual(output, "")
+
+
+class OnlyUpgradeInput(unittest.TestCase):
+    def test_default_preserves_existing_callers(self):
+        text = (ACTION_DIR / "action.yml").read_text()
+        self.assertRegex(text, r"  only-upgrade:\n[\s\S]*?    default: 'false'")
+
+    def test_opt_in_adds_only_upgrade_and_no_remove(self):
+        step = install_step()
+        self.assertIn("APT_ONLY_UPGRADE: ${{ inputs.only-upgrade }}", step)
+        self.assertIn('if [ "$APT_ONLY_UPGRADE" = \'true\' ]; then', step)
+        self.assertIn('install --no-remove --only-upgrade "${pkgs[@]}"', step)
+        self.assertIn('install "${pkgs[@]}"', step)
+
+    def test_input_stays_out_of_the_script_body(self):
+        step = install_step()
+        run = re.search(r"^\s*run: \|\n(.*)$", step, re.M | re.S).group(1)
+        self.assertNotIn("${{", run)
 
 
 if __name__ == "__main__":

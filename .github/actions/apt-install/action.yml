@@ -19,6 +19,12 @@ inputs:
       Cache key prefix. Lanes that install overlapping sets should share one,
       so a lane that is green warms the cache for a lane whose apt is not.
     default: apt-tauri-dev
+  only-upgrade:
+    description: >-
+      Upgrade only listed installed packages to newer candidates selected by
+      the caller, and refuse dependency resolution that would remove packages.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -69,9 +75,14 @@ runs:
       env:
         APT_BUDGET_SECONDS: ${{ inputs.budget-seconds }}
         APT_PACKAGES: ${{ inputs.packages }}
+        APT_ONLY_UPGRADE: ${{ inputs.only-upgrade }}
       run: |
         read -r -d '' -a pkgs <<< "$APT_PACKAGES" || true
-        "$GITHUB_ACTION_PATH/apt-install.sh" install "${pkgs[@]}"
+        if [ "$APT_ONLY_UPGRADE" = 'true' ]; then
+          "$GITHUB_ACTION_PATH/apt-install.sh" install --no-remove --only-upgrade "${pkgs[@]}"
+        else
+          "$GITHUB_ACTION_PATH/apt-install.sh" install "${pkgs[@]}"
+        fi
 
     # Runs after a failed install too: that is the point. The old combined
     # actions/cache saved from a `post-if: success()` post step, so any red
