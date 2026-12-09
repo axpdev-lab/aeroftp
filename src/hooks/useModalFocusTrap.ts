@@ -53,7 +53,10 @@ export function useModalFocusTrap(
             const first = items[0];
             const last = items[items.length - 1];
             const active = document.activeElement;
-            const inside = !!panelRef.current?.contains(active);
+            // Focus on the panel itself (a prompt that opens on its own and
+            // takes no action on a stray key) is not on a control yet: Tab
+            // goes to the first, Shift+Tab to the last.
+            const inside = active !== panelRef.current && !!panelRef.current?.contains(active);
             if (event.shiftKey && (active === first || !inside)) {
                 event.preventDefault();
                 last.focus();

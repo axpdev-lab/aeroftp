@@ -16,7 +16,7 @@
  * utils/aeroShare.ts; all state flows over the `peer://incoming-*` events.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { Send, Download, X, Check, Inbox, Users, Loader2, FolderOpen, Hand } from 'lucide-react';
@@ -487,10 +487,13 @@ export function IncomingOfferModal({
   // is drawn above it, so ESC declines the offer the user is looking at and
   // nothing behind it.
   useGuardedClose({ guard: null, onClose: onDecline, escape: true });
-  // Focus moves to the prompt and Tab stays on Accept / Decline: the Inbox
-  // trap below yields while focus is in this modal.
+  // Focus moves to the prompt itself, not to Decline: the offer arrives
+  // unasked, and an Enter or Space the user was already typing must not
+  // answer it. Tab then reaches Accept / Decline and stays on them; the
+  // Inbox trap below yields while focus is in this modal.
   const panelRef = useRef<HTMLDivElement>(null);
-  useModalFocusTrap(panelRef);
+  const titleId = useId();
+  useModalFocusTrap(panelRef, panelRef);
 
   // Portaled to <body> after the Inbox portal, at the same tier: drawn above
   // it, where the Inbox would otherwise cover the prompt.
@@ -498,13 +501,15 @@ export function IncomingOfferModal({
     <div className={`fixed inset-0 ${MODAL_Z.elevatedConfirm} flex items-center justify-center bg-black/50`}>
       <div
         ref={panelRef}
-        className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[420px] animate-scale-in"
+        tabIndex={-1}
+        className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[420px] animate-scale-in focus:outline-none"
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
       >
         <div className="flex items-center gap-2 px-4 py-3 border-b border-gray-100 dark:border-gray-700">
           <Download size={18} className="text-violet-500" />
-          <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">
+          <h2 id={titleId} className="text-sm font-semibold text-gray-900 dark:text-gray-100">
             {t('aeroShare.receive.offerTitle')}
           </h2>
         </div>
@@ -569,10 +574,14 @@ export function KnockPrompt({
   // under a lock screen does.
   useGuardedClose({ guard: null, onClose, escape: true });
 
-  // Focus moves to the prompt and Tab stays on its buttons: the Inbox or
-  // offer trap below yields while focus is in this modal.
+  // Focus moves to the prompt itself, not to its first button (Mute, which
+  // drops every later knock from this sender): a knock arrives unasked, and
+  // an Enter or Space the user was already typing must not answer it. Tab
+  // then walks its buttons; the Inbox or offer trap below yields while
+  // focus is in this modal.
   const panelRef = useRef<HTMLDivElement>(null);
-  useModalFocusTrap(panelRef);
+  const titleId = useId();
+  useModalFocusTrap(panelRef, panelRef);
 
   // Portaled to <body> like the Inbox and the offer prompt: a knock arrives
   // while either may be open, and inside the isolated app root it would be
@@ -581,13 +590,15 @@ export function KnockPrompt({
     <div className={`fixed inset-0 ${MODAL_Z.elevatedConfirm} flex items-center justify-center bg-black/50`}>
       <div
         ref={panelRef}
-        className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[400px] animate-scale-in"
+        tabIndex={-1}
+        className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[400px] animate-scale-in focus:outline-none"
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
       >
         <div className="flex items-center gap-2 px-4 py-3 border-b border-gray-100 dark:border-gray-700">
           <Hand size={18} className="text-amber-500" />
-          <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">{senderLabel}</h2>
+          <h2 id={titleId} className="text-sm font-semibold text-gray-900 dark:text-gray-100">{senderLabel}</h2>
         </div>
         <div className="px-4 py-4 text-sm text-gray-700 dark:text-gray-300">
           {t(knockLabelKey(code))}

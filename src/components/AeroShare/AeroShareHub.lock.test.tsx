@@ -135,7 +135,8 @@ it('an offer mounted under the lock takes focus once the lock is gone', async ()
     await act(async () => root.render(<IncomingOfferModal prompt={prompt} onAccept={vi.fn()} onDecline={vi.fn()} />));
     expect(document.activeElement).toBe(password);
     await act(async () => { lock.remove(); await Promise.resolve(); });
-    expect(document.activeElement?.textContent).toBe('aeroShare.receive.decline');
+    const offer = document.querySelector('[role="dialog"][aria-modal="true"]');
+    expect(document.activeElement).toBe(offer);
 });
 
 it('an offer over an open confirm takes Escape and keeps Tab', async () => {
@@ -182,4 +183,34 @@ it('a knock arriving over the Inbox is drawn above it, takes focus and answers E
     await key('Escape');
     expect(closeKnock).toHaveBeenCalledTimes(1);
     expect(closeInbox).not.toHaveBeenCalled();
+});
+
+it('an offer or a knock arriving unasked takes focus on the prompt, not on an action button', async () => {
+    // Both arrive while the user may be typing. Focus used to land on their
+    // first button (Decline; for a knock, Mute, which drops every later knock
+    // from that sender), so an Enter or Space already under the finger acted
+    // on a prompt nobody had read. Focus now goes to the named dialog itself,
+    // and Tab / Shift+Tab reach its first / last button.
+    const typing = document.createElement('input');
+    document.body.append(typing);
+    const prompts: Array<[string, () => JSX.Element]> = [
+        ['offer', () => <IncomingOfferModal prompt={prompt} onAccept={vi.fn()} onDecline={vi.fn()} />],
+        ['knock', () => <KnockPrompt senderLabel="p" code="hello" replies={[]} onReply={vi.fn()} onMute={vi.fn()} onClose={vi.fn()} />],
+    ];
+    for (const [name, render] of prompts) {
+        typing.focus();
+        await act(async () => root.render(render()));
+        const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]')!;
+        expect(document.activeElement, name).toBe(dialog);
+        const title = document.getElementById(dialog.getAttribute('aria-labelledby') ?? '');
+        expect(title?.tagName, name).toBe('H2');
+        const buttons = [...dialog.querySelectorAll<HTMLElement>('button')];
+        await key('Tab');
+        expect(document.activeElement, name).toBe(buttons[0]);
+        dialog.focus();
+        await key('Tab', true);
+        expect(document.activeElement, name).toBe(buttons[buttons.length - 1]);
+        await act(async () => root.render(<></>));
+    }
+    typing.remove();
 });
