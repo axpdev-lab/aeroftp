@@ -17,7 +17,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use russh::client::{self, AuthResult, Config, Handle, Handler, Msg};
 use russh::keys::{
-    self, Algorithm, EcdsaCurve, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
+    self, Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
 };
 use russh::Preferred;
 use russh::{Channel, ChannelMsg};
@@ -91,8 +91,8 @@ impl Handler for RusshHandler {
         // is a decision instead of an accident.
         //
         // Every client takes `host_key_certificates` from the default through
-        // `ssh_client_config.rs`. AeroRsync's only `key` override lists
-        // Ed25519, three ECDSA curves and two RSA hashes, every one a plain-key
+        // `ssh_client_config.rs`. AeroRsync's `key` list is the shared one
+        // without `ssh-rsa` (`aerorsync_preferred`), every entry a plain-key
         // algorithm. The arm goes live if the shared policy fills that list,
         // or if a `key` list gains a `*-cert-v01@openssh.com` algorithm.
         //
@@ -1003,54 +1003,45 @@ fn connect_error(addr: &str, error: russh::Error) -> AerorsyncError {
 }
 
 /// Algorithm preference of the AeroRsync russh leg: the shared client policy
-/// with the host-key order pinned (see the comment inside).
+/// without the legacy `ssh-rsa` host-key algorithm.
+///
+/// The delta login pins the host key the SFTP session accepted, and the SFTP
+/// session negotiates with `ssh_client_config::preferred()`, where `ssh-rsa`
+/// is last. Dropping only that last entry leaves this list a prefix of the
+/// SFTP one: on any server this leg picks the same host-key algorithm as the
+/// session did, so the pin matches, or, when the session fell back to
+/// `ssh-rsa`, finds no common algorithm and the sync takes the classic path.
+/// It can never negotiate a different key and fail the pin. The classical
+/// part keeps the libssh2 leg's order (`AERORSYNC_HOST_KEY_ALGS`, Z.1.4); the
+/// post-quantum ML-DSA hybrids follow, which the libssh2 leg cannot offer.
 fn aerorsync_preferred() -> Preferred {
-    // Z.1.4: align host-key algorithm preference with the libssh2 leg
-    // (`AERORSYNC_HOST_KEY_ALGS` in `ssh_transport.rs`). Same order on
-    // both legs makes server-side host-key selection deterministic, so
-    // SHA-256 fingerprint pinning works across reconnects regardless of
-    // which library opens the channel first.
+    let shared = crate::ssh_client_config::preferred();
+    let key: Vec<Algorithm> = shared
+        .key
+        .iter()
+        .filter(|algorithm| **algorithm != crate::ssh_client_config::LEGACY_SSH_RSA)
+        .cloned()
+        .collect();
     Preferred {
-        key: Cow::Borrowed(&[
-            Algorithm::Ed25519,
-            Algorithm::Ecdsa {
-                curve: EcdsaCurve::NistP256,
-            },
-            Algorithm::Ecdsa {
-                curve: EcdsaCurve::NistP384,
-            },
-            Algorithm::Ecdsa {
-                curve: EcdsaCurve::NistP521,
-            },
-            Algorithm::Rsa {
-                hash: Some(HashAlg::Sha512),
-            },
-            Algorithm::Rsa {
-                hash: Some(HashAlg::Sha256),
-            },
-            // Post-quantum hybrid host keys (russh 0.66), last: a server
-            // with any key above still presents the same one, so the
-            // pinned fingerprint does not move. They are here so a server
-            // whose only host key is ML-DSA, which the SFTP session
-            // accepts through the shared policy, does not fail the delta
-            // login. The libssh2 leg cannot negotiate them.
-            Algorithm::MlDsa44Ed25519,
-            Algorithm::MlDsa87P384,
-        ]),
-        ..crate::ssh_client_config::preferred()
+        key: Cow::Owned(key),
+        ..shared
     }
 }
 
 #[cfg(test)]
 mod tests {
 
-    /// The classical prefix of the russh leg is the libssh2 leg's list, in
-    /// the same order, so both legs pick the same host key; the post-quantum
-    /// hybrids follow, after every classical key.
+    /// The delta leg's host-key list is the shared SFTP list minus its last
+    /// entry, `ssh-rsa`, so it is a prefix of it; its classical part is the
+    /// libssh2 leg's list in the same order, then the ML-DSA hybrids.
     #[test]
-    fn aerorsync_host_keys_keep_the_libssh2_order_and_end_with_pq_hybrids() {
+    fn aerorsync_host_keys_are_the_shared_list_without_its_trailing_ssh_rsa() {
         let preferred = super::aerorsync_preferred();
         let keys: Vec<&str> = preferred.key.iter().map(|a| a.as_str()).collect();
+        let shared = crate::ssh_client_config::preferred();
+        let shared_keys: Vec<&str> = shared.key.iter().map(|a| a.as_str()).collect();
+        assert_eq!(shared_keys.last(), Some(&"ssh-rsa"), "{shared_keys:?}");
+        assert_eq!(keys.as_slice(), &shared_keys[..shared_keys.len() - 1]);
         let libssh2: Vec<&str> = crate::aerorsync::ssh_transport::AERORSYNC_HOST_KEY_ALGS
             .split(',')
             .collect();
@@ -1060,7 +1051,7 @@ mod tests {
             ["ssh-mldsa44-ed25519", "ssh-mldsa87-p384"],
             "{keys:?}"
         );
-        assert_eq!(preferred.kex, crate::ssh_client_config::preferred().kex);
+        assert_eq!(preferred.kex, shared.kex);
     }
     use super::*;
 
@@ -1524,13 +1515,28 @@ mod tests {
         password: Option<&'static str>,
         host_key: russh::keys::Algorithm,
     ) -> (u16, Arc<AtomicU32>, Arc<AtomicU32>) {
+        let key = russh::keys::PrivateKey::random(&mut rand_010::rng(), host_key.clone())
+            .expect("host key");
+        start_none_server_with_keys(accept_none, password, vec![key], vec![host_key]).await
+    }
+
+    /// [`start_none_server`] holding `keys` and offering exactly the host-key
+    /// algorithms `offered`, in that order.
+    async fn start_none_server_with_keys(
+        accept_none: bool,
+        password: Option<&'static str>,
+        keys: Vec<russh::keys::PrivateKey>,
+        offered: Vec<russh::keys::Algorithm>,
+    ) -> (u16, Arc<AtomicU32>, Arc<AtomicU32>) {
         let nones = Arc::new(AtomicU32::new(0));
         let passwords = Arc::new(AtomicU32::new(0));
-        let key =
-            russh::keys::PrivateKey::random(&mut rand_010::rng(), host_key).expect("host key");
         let config = Arc::new(russh::server::Config {
             auth_rejection_time_initial: Some(Duration::ZERO),
-            keys: vec![key],
+            keys,
+            preferred: Preferred {
+                key: Cow::Owned(offered),
+                ..Preferred::default()
+            },
             ..Default::default()
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1579,6 +1585,114 @@ mod tests {
                 algorithm.as_str()
             );
         }
+    }
+
+    /// Records the fingerprint of the host key a server presents, the way the
+    /// SFTP session records the key the delta login will pin.
+    struct SessionPinRecorder(Arc<std::sync::Mutex<Option<String>>>);
+
+    impl Handler for SessionPinRecorder {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            server_public_key: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            if let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key {
+                *self.0.lock().unwrap() = RusshHandler::fingerprint_sha256_hex(key);
+            }
+            Ok(true)
+        }
+    }
+
+    /// The host key fingerprint a login with the shared SFTP policy accepts
+    /// on this server: what the SFTP session pins for the delta login.
+    async fn session_pin(port: u16) -> String {
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let config = Arc::new(Config {
+            preferred: crate::ssh_client_config::preferred(),
+            ..Default::default()
+        });
+        let handle = client::connect(
+            config,
+            format!("127.0.0.1:{port}"),
+            SessionPinRecorder(slot.clone()),
+        )
+        .await
+        .expect("the shared policy reaches the server");
+        drop(handle);
+        let pin = slot.lock().unwrap().clone();
+        pin.expect("host key fingerprint recorded")
+    }
+
+    /// A server offering legacy `ssh-rsa` and an ML-DSA hybrid host key: the
+    /// SFTP session and the delta login pick the same key, so the delta login
+    /// passes the pin instead of failing it (a host-key rejection is a hard
+    /// error with no classic fallback). With `ssh-rsa` ahead of the hybrids
+    /// in the shared policy, the session pinned the RSA key and the delta
+    /// login, which never offers `ssh-rsa`, negotiated ML-DSA and was refused.
+    #[tokio::test]
+    async fn the_delta_login_negotiates_the_host_key_the_session_pinned() {
+        use russh::keys::{Algorithm as A, PrivateKey};
+        let rng = &mut rand_010::rng();
+        let rsa = PrivateKey::random(rng, A::Rsa { hash: None }).expect("rsa key");
+        let mldsa = PrivateKey::random(rng, A::MlDsa44Ed25519).expect("ml-dsa key");
+        let mldsa_fingerprint =
+            RusshHandler::fingerprint_sha256_hex(mldsa.public_key()).expect("fingerprint");
+        let (port, _, passwords) = start_none_server_with_keys(
+            false,
+            Some("testpass"),
+            vec![rsa, mldsa],
+            vec![A::Rsa { hash: None }, A::MlDsa44Ed25519],
+        )
+        .await;
+        let pin = session_pin(port).await;
+        assert_eq!(
+            pin, mldsa_fingerprint,
+            "the session takes the hybrid, not ssh-rsa"
+        );
+        RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            host_key_policy: SshHostKeyPolicy::PinnedFingerprintSha256 { sha256_hex: pin },
+            auth_password: Some(SecretString::from("testpass".to_string())),
+            ..dummy_config()
+        })
+        .await
+        .expect("the delta login passes the session's pin");
+        assert_eq!(passwords.load(Ordering::SeqCst), 1);
+    }
+
+    /// A server whose only host-key algorithm is legacy `ssh-rsa`: the
+    /// session pins its RSA key, the delta login offers no common algorithm,
+    /// and that is a transport failure (the sync takes the classic path), not
+    /// a host-key rejection (which would fail the file).
+    #[tokio::test]
+    async fn an_ssh_rsa_only_server_leaves_the_delta_login_a_transport_failure() {
+        use crate::aerorsync::types::AerorsyncErrorKind as K;
+        use russh::keys::{Algorithm as A, PrivateKey};
+        let rsa = PrivateKey::random(&mut rand_010::rng(), A::Rsa { hash: None }).expect("rsa key");
+        let (port, nones, passwords) = start_none_server_with_keys(
+            true,
+            Some("testpass"),
+            vec![rsa],
+            vec![A::Rsa { hash: None }],
+        )
+        .await;
+        let pin = session_pin(port).await;
+        let error = match RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            host_key_policy: SshHostKeyPolicy::PinnedFingerprintSha256 { sha256_hex: pin },
+            auth_password: Some(SecretString::from("testpass".to_string())),
+            ..dummy_config()
+        })
+        .await
+        {
+            Ok(_) => panic!("the delta leg offered ssh-rsa"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, K::TransportFailure, "{error}");
+        assert_eq!(nones.load(Ordering::SeqCst), 0);
+        assert_eq!(passwords.load(Ordering::SeqCst), 0);
     }
 
     /// A real handshake against a server whose host key is not the pinned

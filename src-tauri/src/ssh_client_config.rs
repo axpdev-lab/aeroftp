@@ -7,8 +7,31 @@ use russh::{kex, Preferred};
 
 /// Shared SSH client policy. NIST ECDH gives standards-compliant servers an
 /// efficient SHA-2 alternative to finite-field GEX without lowering its floor.
+/// Legacy `ssh-rsa` (SHA-1 signatures) is the last host-key algorithm.
 pub(crate) fn preferred() -> Preferred {
-    with_nist_ecdh(Preferred::default())
+    with_ssh_rsa_last(with_nist_ecdh(Preferred::default()))
+}
+
+/// The legacy `ssh-rsa` host-key algorithm (RSA with SHA-1 signatures).
+pub(crate) const LEGACY_SSH_RSA: russh::keys::Algorithm =
+    russh::keys::Algorithm::Rsa { hash: None };
+
+/// Moves `ssh-rsa` behind every other host-key algorithm, the ML-DSA hybrids
+/// of russh 0.66 included. A server picks the first algorithm of this list it
+/// supports, so `ssh-rsa` is chosen only when the server offers nothing else.
+/// The AeroRsync delta leg offers this same list without `ssh-rsa`, so its
+/// list is a prefix of this one: on any server it negotiates the host key this
+/// policy negotiated, or no key at all (classic fallback), never another key
+/// that would fail its fingerprint pin.
+fn with_ssh_rsa_last(mut preferred: Preferred) -> Preferred {
+    let mut keys = preferred.key.to_vec();
+    let before = keys.len();
+    keys.retain(|algorithm| *algorithm != LEGACY_SSH_RSA);
+    if keys.len() != before {
+        keys.push(LEGACY_SSH_RSA);
+    }
+    preferred.key = Cow::Owned(keys);
+    preferred
 }
 
 fn with_nist_ecdh(mut preferred: Preferred) -> Preferred {
@@ -91,22 +114,27 @@ mod tests {
         );
         let keys: Vec<&str> = configured.key.iter().map(|algo| algo.as_str()).collect();
         assert!(keys.iter().all(|name| *name != "ssh-dss"));
-        assert!(keys.starts_with(&[
-            "ssh-ed25519",
-            "ecdsa-sha2-nistp256",
-            "ecdsa-sha2-nistp384",
-            "ecdsa-sha2-nistp521",
-            "rsa-sha2-512",
-            "rsa-sha2-256",
-            "ssh-rsa",
-        ]));
+        assert_eq!(
+            keys,
+            [
+                "ssh-ed25519",
+                "ecdsa-sha2-nistp256",
+                "ecdsa-sha2-nistp384",
+                "ecdsa-sha2-nistp521",
+                "rsa-sha2-512",
+                "rsa-sha2-256",
+                "ssh-mldsa44-ed25519",
+                "ssh-mldsa87-p384",
+                "ssh-rsa",
+            ]
+        );
     }
 
     /// Post-quantum hybrids come first, so a server that supports one never
     /// settles for a classical exchange: ML-KEM for OpenSSH 9.9 and later,
     /// sntrup761 for OpenSSH 9.0 to 9.8. The hybrid host and user keys of
-    /// russh 0.66 stay advertised, after every classical key type, so a
-    /// server keeps presenting the host key it presented before.
+    /// russh 0.66 stay advertised after every classical key type except the
+    /// legacy `ssh-rsa`, which is last (see `with_ssh_rsa_last`).
     #[test]
     fn russh_offers_every_post_quantum_hybrid_before_classical_kex() {
         let configured = preferred();
@@ -127,15 +155,16 @@ mod tests {
             );
         }
         let keys: Vec<&str> = configured.key.iter().map(|algo| algo.as_str()).collect();
-        let last_classical = keys
+        assert_eq!(keys.last(), Some(&"ssh-rsa"), "{keys:?}");
+        let last_modern_classical = keys
             .iter()
-            .rposition(|name| !name.contains("mldsa"))
+            .rposition(|name| !name.contains("mldsa") && *name != "ssh-rsa")
             .expect("classical host keys");
         for hybrid in ["ssh-mldsa44-ed25519", "ssh-mldsa87-p384"] {
             let at = keys.iter().position(|name| *name == hybrid);
             assert!(
-                matches!(at, Some(i) if i > last_classical),
-                "{hybrid} missing or ahead of a classical key: {keys:?}"
+                matches!(at, Some(i) if i > last_modern_classical && i < keys.len() - 1),
+                "{hybrid} missing, ahead of a classical key or after ssh-rsa: {keys:?}"
             );
         }
     }
