@@ -2278,6 +2278,7 @@
             "discoverPuter": "Chmura Puter przez WebDAV (200 MB za darmo, bez karty)",
             "discoverLifetimeCloud": "Pamięć LifetimeCloud przez WebDAV (1 GB bezpłatnie, bez karty)",
             "discoverCoritan": "Coritan Object Storage: pamięć masowa zgodna z S3 w 6 regionach (10 GB za darmo, bez karty)",
+            "discoverMurena": "Murena Workspace (1 GB za darmo, oparte na Nextcloud, EU)",
             "discover4sharedWebdav": "Pamięć w chmurze 4shared przez WebDAV",
             "discoverFilenDesktopS3": "Lokalny most zgodny z S3 do zalogowanej instancji Filen Desktop. Domyślny port 1800, działa na 127.0.0.1 przez local.s3.filen.io. Adresowanie w stylu ścieżki; każdy folder najwyższego poziomu na dysku Filen jest bucketem.",
             "discoverFilenDesktopWebdav": "Lokalny most WebDAV do zalogowanej instancji Filen Desktop. Domyślny port 1900, działa na 127.0.0.1 przez local.webdav.filen.io.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Wybierz „Wklejono z rclone.conf” tylko wtedy, gdy ta wartość została skopiowana z pliku rclone.conf, w którym rclone przechowuje ją w postaci zaciemnionej.",
             "formNotRecorded": "Nie odnotowano: ta wartość została zapisana, zanim AeroFTP zaczął o to pytać. Wybierz, jak została wprowadzona; wartość zaimportowana przez AeroFTP z rclone.conf została zapisana jako „Wpisane”.",
             "secretFormTyped": "Wpisane",
-            "secretFormChangeConfirm": "To zmienia sposób odczytu zapisanej wartości, a więc i klucz, którym otwierają się pliki: otworzy je tylko właściwy wybór. Zmienić ten wybór?"
+            "secretFormChangeConfirm": "To zmienia sposób odczytu zapisanej wartości, a więc i klucz, którym otwierają się pliki: otworzy je tylko właściwy wybór. Zmienić ten wybór?",
+            "undecryptedTitle": "Niektórych wpisów nie można odszyfrować",
+            "undecryptedBody": "{count} z {total} wpisów w zaszyfrowanym folderze nie daje się odszyfrować: to pliki, które nie zostały zaszyfrowane, lub pliki zaszyfrowane innym hasłem. Pozostają ukryte, gdy widok szyfrowany jest włączony.",
+            "undecryptedRcloneHint": "Jeśli wszystkie powinny się odszyfrować, sprawdź, czy hasło i sól zostały wpisane ręcznie, czy wklejone z rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operacja w toku",

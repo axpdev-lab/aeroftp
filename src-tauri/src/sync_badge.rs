@@ -733,6 +733,7 @@ fn get_socket_path() -> Result<PathBuf, String> {
         Ok(socket_dir.join("socket"))
     } else {
         // Fallback: use real UID (audit fix GB-004: was using PID)
+        // SAFETY: libc::getuid() takes no arguments and has no preconditions; it only returns the real user id used in the fallback socket path.
         let uid = unsafe { libc::getuid() };
         let socket_dir = PathBuf::from(format!("/tmp/aerocloud-{}", uid));
         Ok(socket_dir.join("socket"))
@@ -1078,6 +1079,7 @@ pub async fn restart_file_manager_cmd() -> Result<String, String> {
     use windows::Win32::UI::Shell::SHCNE_ASSOCCHANGED;
     use windows::Win32::UI::Shell::SHCNF_IDLIST;
 
+    // SAFETY: SHCNE_ASSOCCHANGED accepts null item pointers with SHCNF_IDLIST; None/None refreshes associations without reading any item.
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }

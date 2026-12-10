@@ -2278,6 +2278,7 @@
             "discoverPuter": "Emmagatzematge al núvol Puter via WebDAV (200 MB gratis, sense targeta)",
             "discoverLifetimeCloud": "Emmagatzematge LifetimeCloud mitjançant WebDAV (1 GB gratuït, sense targeta)",
             "discoverCoritan": "Coritan Object Storage: emmagatzematge compatible amb S3 en 6 regions (10 GB gratis, sense targeta)",
+            "discoverMurena": "Murena Workspace (1 GB gratuït, basat en Nextcloud, EU)",
             "discover4sharedWebdav": "Emmagatzematge al núvol 4shared via WebDAV",
             "discoverFilenDesktopS3": "Pont local compatible amb S3 cap a una instància de Filen Desktop amb sessió iniciada. Port predeterminat 1800, s'executa a 127.0.0.1 via local.s3.filen.io. Adreçament d'estil ruta; cada carpeta de nivell superior del teu disc Filen és un bucket.",
             "discoverFilenDesktopWebdav": "Pont WebDAV local cap a una instància de Filen Desktop amb sessió iniciada. Port predeterminat 1900, s'executa a 127.0.0.1 via local.webdav.filen.io.",
@@ -6323,7 +6324,10 @@
             "pastedObscuredHint": "Triï \"Enganxat des de rclone.conf\" només si ha copiat aquest valor d'un fitxer rclone.conf, on rclone el desa ofuscat.",
             "formNotRecorded": "No registrat: aquest valor es va desar abans que AeroFTP ho preguntés. Triï com es va introduir; un valor que AeroFTP va importar des de rclone.conf es va desar com a escrit.",
             "secretFormTyped": "Escrit",
-            "secretFormChangeConfirm": "Això canvia com es llegeix el valor desat i, per tant, la clau amb què s'obren els fitxers: només l'opció correcta els obre. Vol canviar aquesta opció?"
+            "secretFormChangeConfirm": "Això canvia com es llegeix el valor desat i, per tant, la clau amb què s'obren els fitxers: només l'opció correcta els obre. Vol canviar aquesta opció?",
+            "undecryptedTitle": "Algunes entrades no es desxifren",
+            "undecryptedBody": "{count} de {total} entrades de la carpeta xifrada no es desxifren: són fitxers que no s'han xifrat o fitxers xifrats amb una contrasenya diferent. Romanen ocults mentre la vista xifrada està activada.",
+            "undecryptedRcloneHint": "Si haurien de desxifrar-se totes, comproveu si la contrasenya i la sal s'han escrit a mà o enganxat des de rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operació en curs",

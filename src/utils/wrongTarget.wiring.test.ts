@@ -1637,6 +1637,36 @@ describe('a Stop during a paste ends the paste, not only the command in flight',
         expect(f.fileClipboardRef.current).toMatchObject({ operation: 'cut', files: names.map(n => ({ name: n })) });
     });
 
+    it('starts no vault copy when a Stop came while the busy hold was acquired', async () => {
+        // CodeRabbit on #1698: the Stop check ran before the hold was awaited,
+        // so a Stop landing during the acquire still sent the copy.
+        const f = fixture({ folders: { [REMOTE]: names.map(n => remote(n)) }, vaultOverlay: true });
+        stopOnFirst(f, 'aerovault_overlay_busy_acquire', () => 1);
+        f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);
+        // A copy inside the vault: the server-side branch, one call per file.
+        await f.clipboardPaste(true, REMOTE);
+        expect(sent(f, 'aerovault_overlay_copy_entry')).toEqual([]);
+        expect(sent(f, 'aerovault_overlay_busy_release')).toHaveLength(1);
+    });
+
+    it('extracts no vault file when a Stop came while the busy hold was acquired', async () => {
+        const f = fixture({ folders: { [REMOTE]: names.map(n => remote(n)), [SUB]: [] }, vaultOverlay: true });
+        stopOnFirst(f, 'aerovault_overlay_busy_acquire', () => 1);
+        f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);
+        await f.clipboardPaste(false, SUB);
+        expect(sent(f, 'aerovault_overlay_extract_entry')).toEqual([]);
+        expect(sent(f, 'aerovault_overlay_busy_release')).toHaveLength(1);
+    });
+
+    it('adds no vault file when a Stop came while the busy hold was acquired', async () => {
+        const f = fixture({ folders: { [LOCAL]: names.map(n => local(n)), [REMOTE]: [] }, vaultOverlay: true });
+        stopOnFirst(f, 'aerovault_overlay_busy_acquire', () => 1);
+        f.clipboardCopy(names.map(n => ({ name: n, path: `${LOCAL}/${n}`, is_dir: false })), false, LOCAL);
+        await f.clipboardPaste(true, REMOTE);
+        expect(sent(f, 'aerovault_overlay_add_file')).toEqual([]);
+        expect(sent(f, 'aerovault_overlay_busy_release')).toHaveLength(1);
+    });
+
     it('deletes no vault source of a cut after a Stop during its download (H5)', async () => {
         const f = fixture({ folders: { [REMOTE]: names.map(n => remote(n)), [SUB]: [] }, vaultOverlay: true });
         const original = f.invoke.getMockImplementation()!;

@@ -2278,6 +2278,7 @@
             "discoverPuter": "通过WebDAV使用Puter云存储（200 MB免费，无需银行卡）",
             "discoverLifetimeCloud": "通过 WebDAV 的 LifetimeCloud 存储 (1 GB 免费，无需银行卡)",
             "discoverCoritan": "Coritan Object Storage：覆盖 6 个区域的 S3 兼容存储（免费 10 GB，无需银行卡）",
+            "discoverMurena": "Murena Workspace（1 GB 免费，基于 Nextcloud，EU）",
             "discover4sharedWebdav": "通过 WebDAV 访问 4shared 云存储",
             "discoverFilenDesktopS3": "连接到已登录 Filen Desktop 实例的本地 S3 兼容桥接。默认端口 1800，通过 local.s3.filen.io 在 127.0.0.1 上运行。路径式寻址；Filen 云盘中的每个顶层文件夹都是一个存储桶。",
             "discoverFilenDesktopWebdav": "连接到已登录 Filen Desktop 实例的本地 WebDAV 桥接。默认端口 1900，通过 local.webdav.filen.io 在 127.0.0.1 上运行。",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "仅当您从 rclone.conf 文件复制了此值时，才选择“从 rclone.conf 粘贴”；rclone 在该文件中以混淆形式保存它。",
             "formNotRecorded": "未记录：此值是在 AeroFTP 询问之前保存的。请选择它的输入方式；AeroFTP 从 rclone.conf 导入的值是按“手动输入”保存的。",
             "secretFormTyped": "手动输入",
-            "secretFormChangeConfirm": "这会改变读取已存储值的方式，从而改变打开文件所用的密钥：只有正确的选择才能打开它们。要更改此选择吗？"
+            "secretFormChangeConfirm": "这会改变读取已存储值的方式，从而改变打开文件所用的密钥：只有正确的选择才能打开它们。要更改此选择吗？",
+            "undecryptedTitle": "部分条目无法解密",
+            "undecryptedBody": "加密文件夹中 {total} 个条目里有 {count} 个无法解密：它们是未加密的文件，或是用其他密码加密的文件。加密视图开启期间，这些条目会保持隐藏。",
+            "undecryptedRcloneHint": "如果所有条目都应能解密，请检查密码和盐值是手动输入的，还是从 rclone.conf 粘贴的。"
         },
         "modalGuard": {
             "busyTitle": "操作进行中",

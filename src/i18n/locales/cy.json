@@ -2278,6 +2278,7 @@
             "discoverPuter": "Storfa gwmwl Puter drwy WebDAV (200 MB am ddim, dim cerdyn)",
             "discoverLifetimeCloud": "Storio LifetimeCloud drwy WebDAV (1 GB am ddim, dim cerdyn)",
             "discoverCoritan": "Coritan Object Storage: storfa sy'n gydnaws ag S3 mewn 6 rhanbarth (10 GB am ddim, dim angen cerdyn)",
+            "discoverMurena": "Murena Workspace (1 GB am ddim, seiliedig ar Nextcloud, EU)",
             "discover4sharedWebdav": "Storfa cwmwl 4shared drwy WebDAV",
             "discoverFilenDesktopS3": "Pont lleol sy'n gydnaws ag S3 i enghraifft o Filen Desktop sydd wedi mewngofnodi. Porth rhagosodedig 1800, yn rhedeg ar 127.0.0.1 drwy local.s3.filen.io. Cyfeirio ar ffurf llwybr; mae pob ffolder lefel uchaf yn eich gyriant Filen yn fwced.",
             "discoverFilenDesktopWebdav": "Pont WebDAV leol i enghraifft o Filen Desktop sydd wedi mewngofnodi. Porth rhagosodedig 1900, yn rhedeg ar 127.0.0.1 drwy local.webdav.filen.io.",
@@ -6323,7 +6324,10 @@
             "pastedObscuredHint": "Dewiswch \"Wedi'i ludo o rclone.conf\" dim ond os gwnaethoch gopïo'r gwerth hwn o ffeil rclone.conf, lle mae rclone yn ei gadw wedi'i guddio.",
             "formNotRecorded": "Heb ei gofnodi: cafodd y gwerth hwn ei gadw cyn i AeroFTP ofyn. Dewiswch sut y cafodd ei roi; cafodd gwerth a fewnforiodd AeroFTP o rclone.conf ei gadw fel un wedi'i deipio.",
             "secretFormTyped": "Wedi'i deipio",
-            "secretFormChangeConfirm": "Mae hyn yn newid sut mae'r gwerth sydd wedi'i gadw yn cael ei ddarllen, ac felly'r allwedd sy'n agor y ffeiliau: dim ond y dewis cywir sy'n eu hagor. Newid y dewis hwn?"
+            "secretFormChangeConfirm": "Mae hyn yn newid sut mae'r gwerth sydd wedi'i gadw yn cael ei ddarllen, ac felly'r allwedd sy'n agor y ffeiliau: dim ond y dewis cywir sy'n eu hagor. Newid y dewis hwn?",
+            "undecryptedTitle": "Nid yw rhai cofnodion yn dadgryptio",
+            "undecryptedBody": "Nid yw {count} o {total} cofnod yn y ffolder wedi'i hamgryptio yn dadgryptio: ffeiliau nas amgryptiwyd ydyn nhw, neu ffeiliau wedi'u hamgryptio â chyfrinair gwahanol. Maen nhw'n aros yn guddiedig tra bo'r olwg amgryptiedig ymlaen.",
+            "undecryptedRcloneHint": "Os dylai pob un ddadgryptio, gwiriwch a gafodd y cyfrinair a'r halen eu teipio neu eu gludo o rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Gweithrediad ar y gweill",
