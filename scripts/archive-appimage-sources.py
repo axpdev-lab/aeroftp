@@ -53,8 +53,12 @@ another error status or no answer after the bounded fetch retries),
 Launchpad's `getPublishedSources` supplies only the publication
 metadata (series, pocket and publication window) of the exact pair in
 the primary archive: its `next_collection_link` pages are followed, up
-to a bounded number of pages and until a page carries a usable
-publication, with the exact filtering applied across every page read.
+to a bounded number of pages, and every page read within that bound is
+collected before any snapshot is tried, with the exact filtering
+applied across every page read. A usable publication window is not
+proof that its snapshots contain the source, so a recoverable missing
+or transient snapshot failure on one page must not stop a later page
+with a complete signed snapshot from being tried.
 The same signed chain is repeated against the
 Ubuntu snapshot archive at a timestamp inside that window, trying later
 timestamps in the window when a snapshot does not answer or does not
@@ -738,17 +742,23 @@ def launchpad_entries(source: str, version: str, series: str) -> list:
     publication metadata only. It is never proof, and no source byte or
     hash is ever taken from it. The answer is paged by
     `next_collection_link`: pages are followed verbatim, at most
-    LAUNCHPAD_PAGE_LIMIT of them, and following stops once a page
-    carries a usable entry for this series, since later pages cannot
-    be needed before it is tried. A page that cannot be read, has no
+    LAUNCHPAD_PAGE_LIMIT of them, and every page within that bound is
+    collected before resolution starts. A usable publication window on
+    an early page is not proof that its snapshots contain the source,
+    so stopping at the first usable page would lose a later page whose
+    snapshot is complete after a recoverable missing or transient
+    snapshot failure. A page that cannot be read, has no
     list of entries, or carries a malformed or repeated
     `next_collection_link` refuses as before; needing more than the
-    page limit refuses too rather than truncating in silence."""
+    page limit refuses too rather than truncating in silence, unless a
+    usable entry was already collected within the limit, which keeps
+    that early success available without following further pages."""
     url = (
         f'{LAUNCHPAD_API}&source_name={urllib.parse.quote(source, safe="")}'
         f'&version={urllib.parse.quote(version, safe="")}'
     )
     entries: list = []
+    usable_seen = False
     seen_urls: set[str] = set()
     for page in range(1, LAUNCHPAD_PAGE_LIMIT + 1):
         if url in seen_urls:
@@ -766,23 +776,30 @@ def launchpad_entries(source: str, version: str, series: str) -> list:
         if not isinstance(page_entries, list):
             raise Refused(f'the Launchpad getPublishedSources answer at {url} has no list of entries')
         entries.extend(page_entries)
-        if any(launchpad_entry_usable(entry, source, version, series) for entry in page_entries):
-            break
+        usable_seen = usable_seen or any(
+            launchpad_entry_usable(entry, source, version, series) for entry in page_entries
+        )
         if next_link is None:
             break
         if not isinstance(next_link, str) or not next_link.strip():
             raise Refused(
                 f'the Launchpad getPublishedSources answer at {url} has a malformed '
-                f'next_collection_link: {next_link!r}'
+                f'next_collection_link: {next_link!r} (page {page} for {source} {version})'
             )
         next_url = next_link.strip()
-        parsed = urllib.parse.urlsplit(next_url)
-        if parsed.scheme != 'https' or parsed.netloc != 'api.launchpad.net':
+        try:
+            parsed = urllib.parse.urlsplit(next_url)
+            malformed = parsed.scheme != 'https' or parsed.netloc != 'api.launchpad.net'
+        except ValueError:
+            malformed = True
+        if malformed:
             raise Refused(
                 f'the Launchpad getPublishedSources answer at {url} has a malformed '
-                f'next_collection_link: {next_link!r}'
+                f'next_collection_link: {next_link!r} (page {page} for {source} {version})'
             )
         if page == LAUNCHPAD_PAGE_LIMIT:
+            if usable_seen:
+                break
             raise Refused(
                 f'the Launchpad getPublishedSources answer at {url} needs more than '
                 f'{LAUNCHPAD_PAGE_LIMIT} pages to supply a usable publication of {source} {version}'

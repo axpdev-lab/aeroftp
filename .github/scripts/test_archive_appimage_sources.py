@@ -219,6 +219,12 @@ elif url.startswith('https://api.launchpad.net/'):
         answer['next_collection_link'] = urllib.parse.urlunsplit(
             (split.scheme, split.netloc, split.path, urllib.parse.urlencode(query), split.fragment)
         )
+    # STUB_LAUNCHPAD_MALFORMED_NEXT_LINK replaces the first page's
+    # next_collection_link with the given value, so a malformed link
+    # fixture needs no page size and no entries.
+    malformed_link = os.environ.get('STUB_LAUNCHPAD_MALFORMED_NEXT_LINK', '')
+    if malformed_link and start == 0:
+        answer['next_collection_link'] = malformed_link
     parent = os.path.dirname(out)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -1470,6 +1476,54 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.assertEqual(len(launchpad_urls), 2)
         self.assertNotIn('ws.start=', launchpad_urls[0])
         self.assertIn('ws.start=1', launchpad_urls[1])
+
+    def test_a_usable_but_incomplete_first_launchpad_page_falls_through_to_a_complete_second_page(self):
+        # Page one carries a usable jammy publication whose January to
+        # February window has no snapshot listing the pair (a recoverable
+        # miss), and page two carries a March publication whose middle
+        # timestamp, 20240316T120000Z, lists it completely. The usable
+        # first window is not proof that its snapshots contain the source,
+        # so pagination must continue to the second page.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240316T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1', series='jammy')
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1', series='jammy',
+            date_published='2024-03-01T00:00:00+00:00',
+            date_superseded='2024-04-01T00:00:00+00:00',
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script(STUB_LAUNCHPAD_PAGE_SIZE='1')
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature '
+            '(jammy-updates, snapshot 20240316T120000Z)',
+            result.stdout,
+        )
+        self.assertEqual([(e['source'], e['version']) for e in self.record()], [('libxi', '2:1.8-1build1')])
+        fetched = self.fetched()
+        launchpad_urls = [u for u in fetched if u.startswith('https://api.launchpad.net/')]
+        self.assertEqual(len(launchpad_urls), 2)
+        # The first page's window was really tried before the second
+        # page's complete snapshot succeeded.
+        self.assertIn('https://snapshot.ubuntu.com/ubuntu/20240101T000100Z/dists/jammy-updates/InRelease', fetched)
+
+    def test_a_malformed_next_collection_link_is_refused_with_the_page_named(self):
+        # The stub serves `https://[` as the first page's
+        # next_collection_link: urlsplit raises ValueError for it, which
+        # must become the Refused diagnostic naming the source and page,
+        # not a traceback.
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script(STUB_LAUNCHPAD_MALFORMED_NEXT_LINK='https://[')
+        self.refused(
+            result,
+            r"the Launchpad getPublishedSources answer at \S+ has a malformed "
+            r"next_collection_link: 'https://\[' \(page 1 for libxi 2:1\.8-1build1\)",
+        )
+        self.assertIn('cannot prove libxi 2:1.8-1build1 from the signed Ubuntu archive chain', result.stderr)
+        self.assertEqual(self.record(), [])
 
     def test_an_explicit_source_series_overrides_the_runner_os_release(self):
         # The host os-release says noble, but the explicit production

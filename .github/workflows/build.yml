@@ -313,6 +313,7 @@ jobs:
         run: |
           set -euo pipefail
           export LC_ALL=C
+          source "$GITHUB_WORKSPACE/src-tauri/scripts/appimage-apt-candidate.sh"
           roots=(
             libwebkit2gtk-4.1-dev
             libappindicator3-dev
@@ -359,7 +360,7 @@ jobs:
           upgrades=()
           for package in "${installed[@]}"; do
             installed_version="$(dpkg-query -W -f='${Version}' "$package")"
-            candidate="$(apt-cache policy "$package" | awk '/^[[:space:]]+Candidate:/ { print $2; exit }')"
+            candidate="$(candidate_of "$package")"
             if [ -n "$candidate" ] && [ "$candidate" != '(none)' ] && dpkg --compare-versions "$installed_version" lt "$candidate"; then
               upgrades+=("$package")
             fi

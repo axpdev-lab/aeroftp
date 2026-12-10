@@ -2590,6 +2590,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
       'if [ -f "$dir/phased-out-installed-candidate-$pkg" ]; then header_candidate="$installed (phased 10%)"; fi',
       'if [ -f "$dir/phased-row-candidate-$pkg" ]; then header_candidate="$candidate (phased 10%)"; fi',
       'if [ -f "$dir/numeric-equal-candidate-$pkg" ] || [ -f "$dir/exact-official-candidate-$pkg" ]; then header_candidate="1.10"; fi',
+      'if [ -f "$dir/mirror-list-candidate-$pkg" ]; then header_candidate="1.10"; fi',
       'if [ -f "$dir/status-only-phased-candidate-$pkg" ]; then header_candidate="$installed (phased 10%)"; fi',
       'if [ -f "$dir/status-only-third-party-candidate-$pkg" ]; then header_candidate="99.0-1"; fi',
       'printf "%s:\\n  Installed: %s\\n  Candidate: %s\\n  Version table:\\n" "$pkg" "$installed" "$header_candidate"',
@@ -2607,6 +2608,11 @@ test('AppImage: every bundled library ships the copyright file of the package th
       // version, so it is used as the effective Candidate even though a
       // higher official row sits at a negative priority.
       '  printf "     1.10 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n     99.0-1 -10\\n        -10 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/mirror-list-candidate-$pkg" ]; then',
+      // The effective Candidate 1.10 is backed only by the supported
+      // runner mirror list row, so that row is official Ubuntu backing
+      // and 1.10 is used over the higher official fallback row.
+      '  printf "     1.10 500\\n        500 mirror+file:/etc/apt/apt-mirrors.txt jammy/main amd64 Packages\\n     99.0-1 -10\\n        -10 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
       'elif [ -f "$dir/status-only-phased-candidate-$pkg" ]; then',
       // The effective Candidate is the installed version, backed only by
       // dpkg status, while a newer phased official row exists: APT holds
@@ -2628,8 +2634,10 @@ test('AppImage: every bundled library ships the copyright file of the package th
       'elif [ -f "$dir/phased-row-candidate-$pkg" ]; then',
       // The phased row is not the installed one (no "***"): the higher
       // phased version is the effective Candidate with official backing,
-      // so the installed package is older than it and must fail.
-      '  printf "     %s (phased 10%%) 500\\n        500 http://security.ubuntu.com/ubuntu jammy-security/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$candidate" "$installed"',
+      // so the installed package is older than it and must fail. Jammy
+      // writes a non-installed phased row priority-first: "<version>
+      // 500 (phased 10%)".
+      '  printf "     %s 500 (phased 10%%)\\n        500 http://security.ubuntu.com/ubuntu jammy-security/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$candidate" "$installed"',
       'elif [ -f "$dir/phased-candidate-$pkg" ]; then',
       '  printf " *** %s (phased 10%%) 500\\n        500 http://security.ubuntu.com/ubuntu jammy-security/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n" "$candidate"',
       'elif [ "$candidate" = "$installed" ]; then',
@@ -2754,6 +2762,15 @@ test('AppImage: every bundled library ships the copyright file of the package th
     write('exact-official-candidate-libfoo1', '');
     fails(/fallback\/libfoo\.so\.1: package libfoo1 is installed at 1\.7-0ubuntu1, older than the Ubuntu archive candidate 1\.10; upgrade it before bundling/);
     fs.rmSync(path.join(tmpDir, 'exact-official-candidate-libfoo1'));
+    run();
+    // Mirror-list control: the supported runner official
+    // mirror+file:/etc/apt/apt-mirrors.txt Packages row backs the
+    // effective Candidate 1.10, so it is official Ubuntu backing and
+    // is used over the higher official fallback row, and libfoo1 at
+    // 1.7 is older than it.
+    write('mirror-list-candidate-libfoo1', '');
+    fails(/fallback\/libfoo\.so\.1: package libfoo1 is installed at 1\.7-0ubuntu1, older than the Ubuntu archive candidate 1\.10; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'mirror-list-candidate-libfoo1'));
     run();
     // The effective Candidate equals the installed version and is backed
     // only by dpkg status, with a newer phased official archive version
@@ -3179,6 +3196,36 @@ test('AppImage: every bundled library ships the copyright file of the package th
     assert.ok(!fetchedNow().some((u) => u.includes('/20240116T115959Z/')), fetchedNow().join('\n'));
     fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
     fs.rmSync(path.join(tmpDir, `dsc/snapshot/${MIDPOINT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // A bounded window that crosses snapshot coverage clamps its start
+    // to 1 March 2023 before the midpoint, like the Python archiver:
+    // 1 February to 1 April 2023 midpoints from the clamped start to
+    // 20230316T120000Z, not to the unclamped 20230302T120000Z. Only
+    // that clamped midpoint snapshot is served, so foo verifies by
+    // that midpoint alone.
+    rebuildCurrent({ exclude: ['foo'] });
+    const CLAMPED_MIDPOINT_TS = '20230316T120000Z';
+    buildRepo(`dsc/snapshot/${CLAMPED_MIDPOINT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{
+        source_package_name: 'foo',
+        source_package_version: '2:1.7-0ubuntu1',
+        status: 'Superseded',
+        archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+        distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+        pocket: 'Security',
+        component_name: 'universe',
+        date_published: '2023-02-01T00:00:00+00:00',
+        date_superseded: '2023-04-01T00:00:00+00:00',
+      }],
+    }));
+    resetFetched();
+    const fromClampedMidpoint = run();
+    assert.match(fromClampedMidpoint, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${CLAMPED_MIDPOINT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${CLAMPED_MIDPOINT_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes('/20230302T120000Z/')), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${CLAMPED_MIDPOINT_TS}`), { recursive: true });
     rebuildCurrent();
     // The verified cache: a run appends each pair it verified live through
     // the signed chain, as "<series> <source> <version> archive <UTC>" for

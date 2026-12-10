@@ -27,6 +27,7 @@ import tempfile
 import unittest
 
 WORKFLOWS_DIR = Path(__file__).resolve().parents[1] / "workflows"
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def unquote(s):
@@ -445,7 +446,21 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertIn("export LC_ALL=C", run)
         self.assertIn('if ! dependency_list="$(apt-cache depends --recurse', run)
         self.assertIn("${db:Status-Abbrev}", run)
-        self.assertIn("apt-cache policy", run)
+        self.assertIn(
+            "src-tauri/scripts/appimage-apt-candidate.sh",
+            run,
+            "the resolver must source the shared apt candidate parser",
+        )
+        self.assertRegex(
+            run,
+            r'candidate_of\s+"\$package"',
+            "the resolver must ask the shared candidate_of for each package candidate",
+        )
+        self.assertNotIn(
+            "apt-cache policy",
+            run,
+            "the resolver must not keep its inline apt-cache policy Candidate parsing",
+        )
         self.assertIn('dpkg --compare-versions "$installed_version" lt "$candidate"', run)
         self.assertNotRegex(
             run,
@@ -917,7 +932,16 @@ class TestAppImageDependencyResolver(unittest.TestCase):
     def resolver_run(self):
         steps = parse_steps((WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8"))
         run = next(s for s in steps if s["name"] == "Select AppImage dependency upgrades")["run"]
-        return run.split("\n", 1)[1]
+        # GitHub expands ${{ github.workspace }} before bash sees the script;
+        # mirror that expansion so the sourced shared parser resolves here.
+        run = re.sub(r"\$\{\{\s*github\.workspace\s*\}\}", str(REPO_ROOT), run)
+        first_line, _, rest = run.partition("\n")
+        if first_line.strip() == "|":
+            run = rest
+            first_line, _, rest = run.partition("\n")
+        if first_line.strip() == "set -euo pipefail":
+            return rest
+        return run
 
     def fixture(self, root):
         bin_dir = root / "bin"
@@ -929,11 +953,48 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "if os.environ.get('FIXTURE_FAIL') == '1' and sys.argv[1] == 'depends':\n"
             "    sys.exit(100)\n"
             "if sys.argv[1] == 'depends':\n"
-            "    print('libolder\\nlibequal\\nlibnewer\\nlibuninstalled')\n"
+            "    print('libolder\\nlibequal\\nlibnewer\\nlibthirdparty\\nlibuninstalled')\n"
             "elif sys.argv[1] == 'policy':\n"
-            "    candidates = {'libolder': '1.1', 'libequal': '1.0', 'libnewer': '1.0', 'libuninstalled': '1.1'}\n"
             "    pkg = sys.argv[-1]\n"
-            "    print(f'{pkg}:\\n  Installed: 0\\n  Candidate: {candidates[pkg]}')\n",
+            "    data = {\n"
+            "        'libolder': ('1.0', '1.1', [\n"
+            "            '     1.1 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
+            "            ' *** 1.0 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libequal': ('1.0', '1.0', [\n"
+            "            ' *** 1.0 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libnewer': ('1.1', '1.0', [\n"
+            "            ' *** 1.1 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "            '     1.0 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "        ]),\n"
+            "        'libthirdparty': ('1.0', '1.1', [\n"
+            "            '     1.1 500',\n"
+            "            '        500 https://ppa.launchpadcontent.net/aeroftp-fixture/ubuntu jammy/main amd64 Packages',\n"
+            "            ' *** 1.0 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libuninstalled': ('(none)', '1.1', [\n"
+            "            '     1.1 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
+            "        ]),\n"
+            "    }\n"
+            "    installed, candidate, table = data[pkg]\n"
+            "    print(f'{pkg}:')\n"
+            "    print(f'  Installed: {installed}')\n"
+            "    print(f'  Candidate: {candidate}')\n"
+            "    print('  Version table:')\n"
+            "    for row in table:\n"
+            "        print(row)\n",
             encoding="utf-8",
         )
         dpkg_query = bin_dir / "dpkg-query"
@@ -943,7 +1004,7 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "if os.environ.get('FIXTURE_DPKG_EXIT_2') == '1':\n"
             "    sys.exit(2)\n"
             "pkg = sys.argv[-1]\n"
-            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1'}\n"
+            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1', 'libthirdparty': '1.0'}\n"
             "if pkg not in versions:\n"
             "    sys.exit(1)\n"
             "if any('${db:Status-Abbrev}' in arg for arg in sys.argv):\n"
@@ -955,22 +1016,25 @@ class TestAppImageDependencyResolver(unittest.TestCase):
         apt_cache.chmod(0o755)
         dpkg_query.chmod(0o755)
         output = root / "output"
-        env = dict(os.environ, GITHUB_OUTPUT=str(output), PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
+        env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_WORKSPACE=str(REPO_ROOT), PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
         return output, env
 
-    def test_exact_output_for_older_equal_newer_and_uninstalled_packages(self):
+    def test_exact_output_for_older_equal_newer_third_party_and_uninstalled_packages(self):
         with tempfile.TemporaryDirectory() as tmp:
             output, env = self.fixture(Path(tmp))
-            done = subprocess.run(["bash", "-c", self.resolver_run()], env=env, capture_output=True, text=True)
+            done = subprocess.run(["bash", "-c", self.resolver_run()], env=env, cwd=str(REPO_ROOT), capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
+            # libthirdparty has installed 1.0 and an effective Candidate of
+            # 1.1 backed only by a PPA row; the shared parser falls back to
+            # the official 1.0 row, so it must not be selected for upgrade.
             self.assertEqual(output.read_text(encoding="utf-8"), "packages=libolder\n")
-            self.assertIn("AppImage dependency upgrades: 1 of 3 installed packages", done.stdout)
+            self.assertIn("AppImage dependency upgrades: 1 of 4 installed packages", done.stdout)
 
     def test_dependency_resolution_failure_is_not_hidden(self):
         with tempfile.TemporaryDirectory() as tmp:
             output, env = self.fixture(Path(tmp))
             env["FIXTURE_FAIL"] = "1"
-            done = subprocess.run(["bash", "-c", self.resolver_run()], env=env, capture_output=True, text=True)
+            done = subprocess.run(["bash", "-c", self.resolver_run()], env=env, cwd=str(REPO_ROOT), capture_output=True, text=True)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("Could not resolve the AppImage dependency closure", done.stdout)
             self.assertFalse(output.exists() and output.read_text(encoding="utf-8").strip())
@@ -979,7 +1043,7 @@ class TestAppImageDependencyResolver(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output, env = self.fixture(Path(tmp))
             env["FIXTURE_DPKG_EXIT_2"] = "1"
-            done = subprocess.run(["bash", "-c", self.resolver_run()], env=env, capture_output=True, text=True)
+            done = subprocess.run(["bash", "-c", self.resolver_run()], env=env, cwd=str(REPO_ROOT), capture_output=True, text=True)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("Could not query installed status of AppImage dependency", done.stdout)
             self.assertIn("dpkg-query exited 2", done.stdout)

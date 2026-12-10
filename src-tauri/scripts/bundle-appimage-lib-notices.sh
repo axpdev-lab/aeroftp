@@ -45,12 +45,18 @@
 # getPublishedSources only for its primary archive publication window; the
 # same signed chain is then repeated against an in-window
 # snapshot.ubuntu.com timestamp. Launchpad metadata alone, an unsigned
-# text, or a pool file with no signed chain never verifies a pair. A bad
-# signature, a hash or size mismatch, or a missing file fails the build
-# naming the broken chain link, never a silent pass, unless an earlier run
-# verified the pair live (AEROFTP_DSC_CACHE, below). The log says for each
-# source version whether it was verified live or taken from the cache,
-# then the counts.
+# text, or a pool file with no signed chain never verifies a pair. A
+# signed chain whose current .dsc is named by the signed Sources but is
+# not served there (404 or 410) is soft only: the pair stays eligible
+# for the Launchpad window and a complete signed snapshot, and a
+# snapshot missing the .dsc likewise leaves the next snapshot candidate
+# to try. A bad signature, a Suite or Codename mismatch, malformed
+# signed data, or a SHA-256 or size mismatch is fatal at once and never
+# falls through to a later snapshot. Unless an earlier run verified the
+# pair live (AEROFTP_DSC_CACHE, below), such a failure stops the build
+# naming the broken chain link, never a silent pass. The log says for
+# each source version whether it was verified live or taken from the
+# cache, then the counts.
 #
 # AEROFTP_DSC_CACHE, optional: a file of source versions verified live
 # through the signed chain in earlier runs, read and appended to (see
@@ -69,8 +75,12 @@
 # run as `<command> <url> <file>` that writes the body to <file> and prints
 # the HTTP status) and AEROFTP_DSC_BACKOFF (seconds, 5 by default) for the
 # fetch. AEROFTP_APT_CACHE replaces apt-cache in the tests. Every bundled
-# binary package must not be older than the highest official Ubuntu
-# archive-backed version in the current apt indexes.
+# binary package must not be older than the effective official Ubuntu
+# candidate from apt-cache policy (see appimage-apt-candidate.sh, sourced
+# below): an installed effective official version wins even over a higher
+# official version at a negative priority, and the highest official
+# archive-backed version is only the fallback when the effective
+# Candidate is a different third-party version or otherwise unusable.
 
 set -euo pipefail
 
@@ -210,94 +220,10 @@ version_of() {
         awk -F'\t' 'NR == 1 && $1 != "" && $2 != "" && $3 != "" { print $1 " " $2 " " $3 " https://launchpad.net/ubuntu/+source/" $2 "/" $3 }' || true
 }
 
-# The official Ubuntu archive-backed version of binary package $1 to be
-# current against, or nothing when apt-cache cannot provide one. This
-# mirrors APT phasing and the build workflow resolver, which reads the
-# effective "Candidate:" header: when that effective candidate has
-# official Ubuntu backing, it is used even when it is the installed
-# version or is phased (phased rows carry a "(phased N%)" suffix, which
-# is not part of the version, on the header and on installed and
-# non-installed table rows alike). When the effective candidate is the
-# installed version it is used even when backed only by dpkg status,
-# because APT intentionally holds the package there. Only when the
-# effective candidate is a different third-party version or otherwise
-# unusable does the search fall back to the highest official Ubuntu
-# version in the Version table. A version counts as official only when
-# its exact Version table block has a Packages entry from an official
-# archive.ubuntu.com or security.ubuntu.com repository; every
-# third-party repository entry is excluded, and dpkg status backs only
-# the installed version itself. The effective candidate is matched to a
-# table block by string, never by number, so official 1.1 and
-# third-party 1.10 are not the same version. Official versions found for
-# the fallback are compared with dpkg semantics and the highest is
-# printed.
-# LC_ALL=C keeps the field name stable.
-candidate_of() {
-    local versions="" version="" best="" effective_official=""
-    versions="$(
-        LC_ALL=C "${AEROFTP_APT_CACHE:-apt-cache}" policy "$1" 2>/dev/null |
-            awk '
-                function flush_block() {
-                    if (block != "" && block != "(none)" && official) {
-                        print block
-                    }
-                    if (block != "" && block != "(none)" && effective != "" && effective != "(none)" && ("v" block) == ("v" effective) && (official || saw_status || (installed != "" && installed != "(none)" && ("v" block) == ("v" installed)))) {
-                        effective_official = 1
-                    }
-                    saw_status = 0
-                }
-                /^[ \t]*Installed:/ { installed = $2; next }
-                /^[ \t]*Candidate:/ { effective = $2; next }
-                /^[ \t]*Version table:/ { in_table = 1; next }
-                !in_table { next }
-                {
-                    if ($1 == "***") {
-                        flush_block()
-                        block = $2; official = 0; next
-                    }
-                    if (NF >= 2 && $1 ~ /^-?[0-9]+$/ && ($2 ~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\// || $2 ~ /\.(archive|security)\.ubuntu\.com(\/|$)/ || $2 == "/var/lib/dpkg/status")) {
-                        if (block != "" && $2 == "/var/lib/dpkg/status") saw_status = 1
-                        if (block != "" && $2 != "/var/lib/dpkg/status") {
-                            for (i = 1; i <= NF; i++) {
-                                host = $i
-                                sub(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//, "", host)
-                                sub(/\/.*/, "", host)
-                                sub(/:.*/, "", host)
-                                if (host == "archive.ubuntu.com" || host == "security.ubuntu.com" || host ~ /\.(archive|security)\.ubuntu\.com$/) official = 1
-                            }
-                        }
-                        next
-                    }
-                    if (NF == 2 && $2 ~ /^-?[0-9]+$/) {
-                        flush_block()
-                        block = $1; official = 0; next
-                    }
-                    if (NF == 4 && $2 == "(phased" && $3 ~ /^[0-9]+%\)$/ && $4 ~ /^-?[0-9]+$/) {
-                        flush_block()
-                        block = $1; official = 0; next
-                    }
-                }
-                END {
-                    flush_block()
-                    if (effective_official && effective != "" && effective != "(none)") print "__effective__ " effective
-                }
-            '
-    )" || versions=""
-    while IFS= read -r version || [ -n "$version" ]; do
-        [ -n "$version" ] || continue
-        case "$version" in
-            "__effective__ "*) effective_official="${version#__effective__ }"; continue ;;
-        esac
-        if [ -z "$best" ] || dpkg --compare-versions "$version" gt "$best"; then
-            best="$version"
-        fi
-    done <<< "$versions"
-    if [ -n "$effective_official" ]; then
-        printf '%s\n' "$effective_official"
-    elif [ -n "$best" ]; then
-        printf '%s\n' "$best"
-    fi
-}
+# candidate_of is shared with the build workflow resolver, so the
+# notices and the resolver apply identical official and phasing rules
+# (see appimage-apt-candidate.sh for the effective-candidate rule).
+source "$(dirname -- "${BASH_SOURCE[0]}")/appimage-apt-candidate.sh"
 
 # The body at the URL $1, into the file $2, in at most $3 tries (4 when
 # omitted). Returns 0 when it is there, 1 when the server has no such file,
@@ -722,18 +648,31 @@ for entry in entries:
                 matching_unusable = True
                 continue
             window_end = last_whole + timedelta(seconds=1)
-        candidates = [first_whole + timedelta(seconds=60)]
+        # Clamp the start to snapshot coverage before every offset, as
+        # the Python archiver does: a bounded window that opens before
+        # 1 March 2023 but ends inside coverage computes its midpoint
+        # (and its +60s and +1s probes) from the first covered second,
+        # not from the pre-coverage publication instant. The exact
+        # coverage boundary stays the first probe when the window
+        # straddles coverage, and the ordering within coverage is
+        # otherwise unchanged.
+        effective_start = first_whole
+        if effective_start < snapshot_coverage_start:
+            effective_start = snapshot_coverage_start
+        candidates = []
+        if first_whole < snapshot_coverage_start and (last_whole is None or snapshot_coverage_start <= last_whole):
+            candidates.append(snapshot_coverage_start)
+        candidates.append(effective_start + timedelta(seconds=60))
         if window_end is not None:
             # Midpoint of the exclusive window, as the Python archiver
-            # computes it (window_end minus first_whole, halved): for
-            # 1 January to 1 February that is 16 January 12:00:00Z, not
-            # 11:59:59Z from halving the inclusive last second.
-            candidates.append(first_whole + timedelta(seconds=int((window_end - first_whole).total_seconds()) // 2))
+            # computes it (window_end minus effective_start, halved):
+            # for 1 January to 1 February that is 16 January
+            # 12:00:00Z, not 11:59:59Z from halving the inclusive last
+            # second.
+            candidates.append(effective_start + timedelta(seconds=int((window_end - effective_start).total_seconds()) // 2))
             candidates.append(last_whole - timedelta(seconds=60))
-        candidates.append(first_whole + timedelta(seconds=1))
-        candidates.append(first_whole)
-        if first_whole < snapshot_coverage_start and (last_whole is None or snapshot_coverage_start <= last_whole):
-            candidates.insert(0, snapshot_coverage_start)
+        candidates.append(effective_start + timedelta(seconds=1))
+        candidates.append(effective_start)
     except OverflowError:
         matching_unusable = True
         continue
