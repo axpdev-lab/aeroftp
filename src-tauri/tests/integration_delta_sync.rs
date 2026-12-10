@@ -825,8 +825,8 @@ fn hard_rejection_string_contract_is_pinned_offline() {
         "sync.rs must preserve the hard rejection error prefix"
     );
     assert!(
-        delta_source.contains("hard_error: Some(reason.into())"),
-        "delta_sync_rsync.rs must keep hard_error as the dedicated channel"
+        delta_source.contains("hard_error: Some(sanitize_rsync_message(reason.as_ref()))"),
+        "delta_sync_rsync.rs must keep hard_error as the dedicated, redacted channel"
     );
     assert!(
         delta_source.contains("fallback_reason: None"),

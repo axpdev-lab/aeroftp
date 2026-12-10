@@ -2754,6 +2754,11 @@ pub(crate) async fn perform_download(
     }
 
     authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
+    // A delta download that fell back may owe the classic download the remote
+    // xattrs and ACL. The single-shot attempt's record replaces the batch's
+    // unless it cannot bind them and the batch's can (both carry the same
+    // policy).
+    let mut owed_metadata = None;
     // P3-T01 W4.2: same batch-first routing as perform_upload, direction=Download.
     if matches!(transfer.requested_policy, DeltaPolicy::Delta) {
         if let Some(batch) = delta_batch.as_deref_mut() {
@@ -2794,6 +2799,7 @@ pub(crate) async fn perform_download(
                     error: format!("delta batch hard rejection: {msg}"),
                 };
             }
+            owed_metadata = result.fallback_metadata.clone();
             if let Some(reason) = result.fallback_reason {
                 tracing::info!(
                     "sync.delta: batch fallback to single-shot/classic (direction=Download, remote={remote_path}, reason={reason})",
@@ -2844,6 +2850,15 @@ pub(crate) async fn perform_download(
                 };
             }
             Some(result) => {
+                if let Some(owed) = result.fallback_metadata.clone() {
+                    let binds_less = !owed.can_bind()
+                        && owed_metadata
+                            .as_ref()
+                            .is_some_and(|earlier| earlier.can_bind());
+                    if !binds_less {
+                        owed_metadata = Some(owed);
+                    }
+                }
                 if let Some(reason) = result.fallback_reason {
                     tracing::info!(
                         "sync.delta: fallback to classic (direction=Download, remote={}, reason={})",
@@ -2851,10 +2866,15 @@ pub(crate) async fn perform_download(
                         reason
                     );
                     authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
+                    let stage = match open_sync_stage(owed_metadata.as_ref(), &local_path).await {
+                        Ok(stage) => stage,
+                        Err(error) => return FileOutcome::Failed { error },
+                    };
+                    let write_path = stage_write_path(stage.as_ref(), &local_path);
                     return match sync_download_transfer(
                         provider.as_mut(),
                         &remote_path,
-                        &local_path,
+                        &write_path,
                         transfer.total,
                         download_segments,
                         transfer.local_access,
@@ -2864,6 +2884,12 @@ pub(crate) async fn perform_download(
                     .await
                     {
                         Ok(()) => {
+                            authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
+                            if let Some(stage) = stage {
+                                if let Err(error) = commit_sync_stage(stage, &remote_path).await {
+                                    return FileOutcome::Failed { error };
+                                }
+                            }
                             let ec_status = verify_repair_sync_ec_after_download(
                                 provider.as_mut(),
                                 transfer.rel,
@@ -2891,10 +2917,15 @@ pub(crate) async fn perform_download(
         }
     }
 
+    let stage = match open_sync_stage(owed_metadata.as_ref(), &local_path).await {
+        Ok(stage) => stage,
+        Err(error) => return FileOutcome::Failed { error },
+    };
+    let write_path = stage_write_path(stage.as_ref(), &local_path);
     match sync_download_transfer(
         provider.as_mut(),
         &remote_path,
-        &local_path,
+        &write_path,
         transfer.total,
         download_segments,
         transfer.local_access,
@@ -2904,6 +2935,12 @@ pub(crate) async fn perform_download(
     .await
     {
         Ok(()) => {
+            authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
+            if let Some(stage) = stage {
+                if let Err(error) = commit_sync_stage(stage, &remote_path).await {
+                    return FileOutcome::Failed { error };
+                }
+            }
             let ec_status = verify_repair_sync_ec_after_download(
                 provider.as_mut(),
                 transfer.rel,
@@ -2925,6 +2962,48 @@ pub(crate) async fn perform_download(
             error: operation_failure("download", &e),
         },
     }
+}
+
+/// The stage a classic sync download writes when a fallen-back delta
+/// download owes the file its remote metadata
+/// ([`crate::delta_sync_rsync::ClassicFallbackStage`]); `Ok(None)` when
+/// nothing is owed and the download writes `local_path` directly.
+async fn open_sync_stage(
+    owed: Option<&std::sync::Arc<dyn crate::delta_transport::ClassicFallbackMetadata>>,
+    local_path: &str,
+) -> Result<Option<crate::delta_sync_rsync::ClassicFallbackStage>, String> {
+    crate::delta_sync_rsync::ClassicFallbackStage::open(owed, Path::new(local_path))
+        .await
+        .map_err(|e| operation_failure("download", &e))
+}
+
+/// Where the classic download writes: the stage, or the target itself.
+fn stage_write_path(
+    stage: Option<&crate::delta_sync_rsync::ClassicFallbackStage>,
+    local_path: &str,
+) -> String {
+    stage.map_or_else(
+        || local_path.to_string(),
+        |stage| stage.path().to_string_lossy().into_owned(),
+    )
+}
+
+/// Bind the owed metadata to the staged download in a fresh native session,
+/// then publish it over the local file. A soft loss is logged; a refusal
+/// fails the file and keeps the old local file, as the native commit would
+/// have.
+async fn commit_sync_stage(
+    stage: crate::delta_sync_rsync::ClassicFallbackStage,
+    remote_path: &str,
+) -> Result<(), String> {
+    let warnings = stage
+        .commit(remote_path)
+        .await
+        .map_err(|e| operation_failure("download", &e))?;
+    for warning in warnings {
+        tracing::warn!("sync.delta: {warning} (remote={remote_path})");
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

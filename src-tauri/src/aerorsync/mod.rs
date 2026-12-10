@@ -54,3 +54,20 @@ pub mod types;
 pub mod xattr_fs;
 
 pub const CURRENT_PROTOCOL_VERSION: u32 = 31;
+
+/// A lane-3 live test that cannot run (harness down, capture key missing)
+/// returns early, and libtest counts it as passed: it has no skipped state.
+/// With `AERORSYNC_LANE3_REQUIRED=1`, which the lane-3 CI step sets, the
+/// skip is a panic instead, so that step cannot go green without running
+/// the tests it names.
+#[cfg(all(test, ci_lane3))]
+pub(crate) fn lane3_skip(message: std::fmt::Arguments<'_>) {
+    let required = std::env::var("AERORSYNC_LANE3_REQUIRED")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    assert!(
+        !required,
+        "AERORSYNC_LANE3_REQUIRED is set and a lane-3 test could not run: {message}"
+    );
+    eprintln!("{message}");
+}

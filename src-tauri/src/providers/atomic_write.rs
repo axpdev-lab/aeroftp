@@ -46,15 +46,26 @@ fn record_of_part(temp: &Path) -> Option<PathBuf> {
 }
 
 /// True for a private folder a download fills before it publishes its files
-/// (Proton CLI: one per bulk and one per single file). It sits in the
-/// destination folder for the length of the transfer, and a crash can leave
-/// it behind: scans and watchers must never take it for content. Destination
-/// filename probes use the same protection for their owned private folder.
+/// (Proton CLI: one per bulk and one per single file; a classic download
+/// that owes a failed delta download its remote metadata,
+/// `delta_sync_rsync::ClassicFallbackStage`). It sits in the destination
+/// folder for the length of the transfer, and a crash can leave it behind:
+/// scans and watchers must never take it for content. Destination filename
+/// probes use the same protection for their owned private folder.
 pub fn is_download_staging_dir_name(name: &str) -> bool {
     name.starts_with(".aeroftp-proton-bulk-")
         || name.starts_with(".aeroftp-mega-bulk-")
         || name.starts_with(".aeroftp-proton-dl-")
         || name.starts_with(".aeroftp-name-probe-")
+        || name.starts_with(".aeroftp-fallback-dl-")
+}
+
+/// [`is_download_staging_dir_name`] for an entry name as a directory listing
+/// gives it. The prefixes are ASCII, so the lossy form of a name that is not
+/// UTF-8 decides the same way. Every walk that plans transfers or compares
+/// local trees skips such an entry below its root, with what it holds.
+pub fn is_download_staging_name(name: &std::ffi::OsStr) -> bool {
+    is_download_staging_dir_name(&name.to_string_lossy())
 }
 
 /// True for local download sidecars that filesystem watchers must hide.
@@ -209,6 +220,40 @@ mod part_settlement {
         Ok(parent.join(path.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "download path has no filename")
         })?))
+    }
+
+    /// [`key`] for a caller that cannot await (a `Drop`).
+    pub(super) fn key_now(path: &Path) -> io::Result<PathBuf> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent = std::fs::canonicalize(parent)?;
+        Ok(parent.join(path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "download path has no filename")
+        })?))
+    }
+
+    /// Whether an abandoned attempt on `key` has not settled yet.
+    pub(super) fn is_settling(key: &Path) -> bool {
+        pending()
+            .lock()
+            .expect("part settlement mutex poisoned")
+            .get(key)
+            .is_some_and(|work| !work.is_empty())
+    }
+
+    /// Register `operation` as a settlement of `key`: the next measurement,
+    /// open or hand-over of that part waits until it has run.
+    pub(super) fn defer(
+        key: PathBuf,
+        operation: impl std::future::Future<Output = io::Result<()>> + Send + 'static,
+    ) {
+        let completion = operation
+            .map(|result| result.map_err(Arc::new))
+            .boxed()
+            .shared();
+        register_completion(key, completion, None);
     }
 
     pub(super) async fn wait(key: &Path) -> io::Result<()> {
@@ -485,6 +530,114 @@ pub async fn resumable_part_len(final_path: &Path) -> u64 {
         tracing::debug!("a part with no record was kept: {e}");
     }
     0
+}
+
+/// Hand the resumable part of a download into `from` (its `.aerotmp` and the
+/// record of the version it was started from) over to a download into `to`,
+/// so that one goes on from it. A classic download that owes a failed delta
+/// download its remote metadata writes into a private stage
+/// (`delta_sync_rsync::ClassicFallbackStage`) whose name is new at every
+/// attempt: the part is handed into the stage when it opens and back to the
+/// target when it closes unpublished, so a retry still resumes. Whether the
+/// part may be resumed is decided later, as for any part
+/// ([`resumable_part_len`] and the provider's version check).
+///
+/// `Ok(false)`, with nothing moved, when there is no part with a record, or
+/// when `to` already has a part or a record. A part another writer holds is
+/// refused by its claim.
+pub async fn hand_over_resumable_part(from: &Path, to: &Path) -> std::io::Result<bool> {
+    // The attempt that left the part may have been abandoned a moment ago and
+    // still hold its claim while it flushes (`part_settlement`): the part is
+    // taken once that has settled. A part whose abandoned write failed is
+    // not resumable, and it stays where it is.
+    match part_settlement::key(&AtomicFile::temp_path_for(from)).await {
+        Ok(key) => {
+            if part_settlement::wait(&key).await.is_err() {
+                return Ok(false);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let (from, to) = (from.to_path_buf(), to.to_path_buf());
+    tokio::task::spawn_blocking(move || hand_over_resumable_part_now(&from, &to))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// [`hand_over_resumable_part`] for an owner that closes in a `Drop` and
+/// cannot await; `keep` (the folder `from` lives in) is dropped after it.
+/// It runs here, unless the attempt that left the part was abandoned and has
+/// not settled yet: then it is registered as a settlement of the part of
+/// `to`, so the next measurement, open or hand-over of `to` waits until it
+/// has run, and `keep` lives until then. A failure is logged: the part is
+/// then lost with its folder, as it was before parts followed a stage.
+pub fn hand_over_resumable_part_on_close<K: Send + 'static>(from: PathBuf, to: PathBuf, keep: K) {
+    let warn = |to: &Path, e: &std::io::Error| {
+        tracing::warn!(
+            "the partial download of {} could not be kept for a resume: {e}",
+            to.display()
+        );
+    };
+    let settling = part_settlement::key_now(&AtomicFile::temp_path_for(&from))
+        .is_ok_and(|key| part_settlement::is_settling(&key));
+    let key = part_settlement::key_now(&AtomicFile::temp_path_for(&to));
+    match (settling, tokio::runtime::Handle::try_current(), key) {
+        (true, Ok(_), Ok(key)) => part_settlement::defer(key, async move {
+            if let Err(e) = hand_over_resumable_part(&from, &to).await {
+                warn(&to, &e);
+            }
+            drop(keep);
+            Ok(())
+        }),
+        _ => {
+            if let Err(e) = hand_over_resumable_part_now(&from, &to) {
+                warn(&to, &e);
+            }
+            drop(keep);
+        }
+    }
+}
+
+fn hand_over_resumable_part_now(from: &Path, to: &Path) -> std::io::Result<bool> {
+    let is_file = |path: &Path| -> std::io::Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let is_there = |path: &Path| -> std::io::Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let (temp_from, temp_to) = (
+        AtomicFile::temp_path_for(from),
+        AtomicFile::temp_path_for(to),
+    );
+    let (record_from, record_to) = (part_record_path_for(from), part_record_path_for(to));
+    if !is_file(&temp_from)? || !is_file(&record_from)? {
+        return Ok(false);
+    }
+    if is_there(&temp_to)? || is_there(&record_to)? {
+        return Ok(false);
+    }
+    let claim = temp_claim::open_to_append(&temp_from)?;
+    // Only Unix claims take a lock, which follows the file when it is
+    // renamed; elsewhere an open file may not be renamed.
+    #[cfg(not(unix))]
+    drop(claim);
+    std::fs::rename(&record_from, &record_to)?;
+    if let Err(e) = std::fs::rename(&temp_from, &temp_to) {
+        let _ = std::fs::rename(&record_to, &record_from);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    drop(claim);
+    Ok(true)
 }
 
 /// How a download claims its temporary.
@@ -2224,6 +2377,37 @@ impl Drop for ResumableFile {
 mod tests {
     use super::*;
 
+    /// Every stage prefix is known from a directory listing's name, a name
+    /// that is not UTF-8 included; a name that only resembles one is not.
+    #[test]
+    fn a_stage_folder_name_is_known_from_any_listing() {
+        use std::ffi::OsStr;
+        for name in [
+            ".aeroftp-fallback-dl-Ab12",
+            ".aeroftp-proton-bulk-Ab12",
+            ".aeroftp-mega-bulk-Ab12",
+            ".aeroftp-proton-dl-Ab12",
+            ".aeroftp-name-probe-Ab12",
+        ] {
+            assert!(is_download_staging_name(OsStr::new(name)), "{name}");
+        }
+        for name in [
+            "file.bin",
+            "aeroftp-fallback-dl-Ab12",
+            ".aeroftp-fallback",
+            "a.aeroftp-fallback-dl-",
+        ] {
+            assert!(!is_download_staging_name(OsStr::new(name)), "{name}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(is_download_staging_name(OsStr::from_bytes(
+                b".aeroftp-fallback-dl-\xff"
+            )));
+        }
+    }
+
     #[test]
     fn resume_source_is_stable_across_auth_refresh_and_separates_namespaces() {
         assert_eq!(
@@ -2787,6 +2971,60 @@ mod tests {
         assert!(!part_record_path_for(Path::new(path)).exists());
         let part = ResumableFile::open_for(path, &sized_only).await.unwrap();
         assert_eq!(part.offset(), 0);
+    }
+
+    /// CodeRabbit CLI on #1666: a recorded part handed to another final
+    /// path is measured there and gone from where it was; one with no
+    /// record, or a destination that already has a part, moves nothing.
+    #[tokio::test]
+    async fn a_recorded_part_can_be_handed_to_another_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("f.bin");
+        let stage = dir.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let to = stage.join("f.bin");
+        let v1 = version(100, Some("\"v1\""), None);
+        leave_part(from.to_str().unwrap(), &v1, &[b'a'; 40]).await;
+        assert!(hand_over_resumable_part(&from, &to).await.unwrap());
+        assert_eq!(resumable_part_len(&to).await, 40);
+        assert_eq!(resumable_part_len(&from).await, 0);
+        assert!(hand_over_resumable_part(&to, &from).await.unwrap());
+        assert_eq!(resumable_part_len(&from).await, 40);
+
+        std::fs::write(stage.join("f.bin.aerotmp"), b"other").unwrap();
+        assert!(!hand_over_resumable_part(&from, &to).await.unwrap());
+        assert_eq!(resumable_part_len(&from).await, 40);
+
+        let bare = dir.path().join("g.bin");
+        std::fs::write(dir.path().join("g.bin.aerotmp"), [b'b'; 8]).unwrap();
+        assert!(!hand_over_resumable_part(&bare, &stage.join("g.bin"))
+            .await
+            .unwrap());
+        assert!(dir.path().join("g.bin.aerotmp").exists());
+    }
+
+    /// CodeRabbit CLI on #1666: a stage that closes right after its download
+    /// was abandoned finds the part still claimed while that attempt
+    /// settles. The part is handed back once it has settled, the next
+    /// measurement of the target waits for it, and the folder goes after.
+    #[tokio::test]
+    async fn a_part_still_settling_is_handed_back_once_it_settles() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let from = stage.join("f.bin");
+        let to = dir.path().join("f.bin");
+        let v1 = version(100, Some("\"v1\""), None);
+        leave_part(from.to_str().unwrap(), &v1, &[b'a'; 40]).await;
+        hand_over_resumable_part_on_close(from, to.clone(), RemoveOnDrop(stage.clone()));
+        assert_eq!(resumable_part_len(&to).await, 40);
+        assert!(!stage.exists());
     }
 
     /// The callers that measure a part before asking a provider to go on

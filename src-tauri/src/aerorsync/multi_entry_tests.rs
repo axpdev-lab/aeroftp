@@ -3028,6 +3028,13 @@ mod b3_2_reactive {
             tree_delta_grammar(&LiteralCompression::Deflate),
             TreeDeltaGrammar::Compressed
         );
+        // A compressor this client cannot decode still makes the stock
+        // sender use the compressed grammar (`token.c` `send_token`):
+        // parsing it as raw int32 tokens would misread every record.
+        assert_eq!(
+            tree_delta_grammar(&LiteralCompression::Unsupported("lz4".to_string())),
+            TreeDeltaGrammar::Compressed
+        );
     }
     /// Stall timeout of the reactive mock: when the generator waits for an
     /// event the capture cannot release, the read fails with this error

@@ -3401,6 +3401,36 @@ impl StorageProvider for SftpProvider {
         Ok(self.current_dir.clone())
     }
 
+    /// A relative name is joined to this session's working directory, as
+    /// every SFTP read does, and its folder goes through the server's
+    /// `realpath`; the last component is kept as named, so a link stays the
+    /// link the user asked for.
+    async fn server_absolute_path(&mut self, path: &str) -> Result<String, ProviderError> {
+        if path.starts_with('/') {
+            return Ok(path.to_string());
+        }
+        // The name must be a file's own: `.`, `..` or a trailing slash name a
+        // folder, which the lexical join below would turn into its parent's
+        // entry.
+        if matches!(path.rsplit('/').next(), None | Some("" | "." | "..")) {
+            return Err(ProviderError::InvalidPath(path.to_string()));
+        }
+        let lexical = self.normalize_path(path);
+        let Some(sftp) = &self.sftp else {
+            return Err(ProviderError::NotConnected);
+        };
+        let (folder, name) = match lexical.rsplit_once('/') {
+            Some((folder, name)) if !name.is_empty() && name != "." && name != ".." => {
+                (if folder.is_empty() { "/" } else { folder }, name)
+            }
+            _ => return Err(ProviderError::InvalidPath(lexical)),
+        };
+        let real_folder = until_sftp_ends(&sftp.ended, sftp.canonicalize(folder))
+            .await
+            .map_err(|e| ProviderError::InvalidPath(format!("realpath {folder}: {e}")))?;
+        Ok(format!("{}/{}", real_folder.trim_end_matches('/'), name))
+    }
+
     async fn cd(&mut self, path: &str) -> Result<(), ProviderError> {
         in_scp_mode!(self.cd(path).await);
         let sftp = self.get_sftp()?;
@@ -11658,6 +11688,38 @@ mod tests {
             wrong.is_empty(),
             "a lost connection at once, not a timeout 10 s later: {wrong:#?}"
         );
+    }
+
+    /// CodeRabbit CLI on #1666: the native delta channel resolves a relative
+    /// name against the login folder, this session against its working
+    /// directory. The path handed to both is the one this session reads: the
+    /// working directory, never the home, with the folder as the server's
+    /// realpath names it.
+    #[tokio::test]
+    async fn a_relative_remote_path_resolves_against_the_session_folder() {
+        let mut provider =
+            provider_on_a_server_that_goes_away(GoAwayAt::OpenUnanswered, Vec::new()).await;
+        provider.current_dir = "/work".to_string();
+        provider.home_dir = "/home/u".to_string();
+        assert_eq!(
+            provider.server_absolute_path("report.bin").await.unwrap(),
+            "/work/report.bin"
+        );
+        assert_eq!(
+            provider
+                .server_absolute_path("sub/report.bin")
+                .await
+                .unwrap(),
+            "/work/sub/report.bin"
+        );
+        assert_eq!(
+            provider
+                .server_absolute_path("/abs/report.bin")
+                .await
+                .unwrap(),
+            "/abs/report.bin"
+        );
+        assert!(provider.server_absolute_path(".").await.is_err());
     }
 
     /// Only a cancellation counts as one: a real error whose text merely

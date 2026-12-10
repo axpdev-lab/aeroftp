@@ -3370,6 +3370,22 @@ pub trait StorageProvider: Send + Sync {
     /// Get current working directory
     async fn pwd(&mut self) -> Result<String, ProviderError>;
 
+    /// The absolute path this session opens for `path`, as the server
+    /// resolves it. A second channel to the same server (the native rsync
+    /// exec of a delta transfer) resolves a relative name against its own
+    /// login folder, not this session's working directory, so it must be
+    /// handed this path to read the same file. An absolute `path` comes back
+    /// as is; a provider that cannot resolve a relative one says so.
+    async fn server_absolute_path(&mut self, path: &str) -> Result<String, ProviderError> {
+        if path.starts_with('/') {
+            Ok(path.to_string())
+        } else {
+            Err(ProviderError::NotSupported(format!(
+                "resolve the relative remote path {path}"
+            )))
+        }
+    }
+
     /// The login folder the connect observed, when the protocol has one the
     /// client can name without asking the server (`~` is unreliable on FTP,
     /// so the post-login `PWD` is kept). `None` when unknown: callers fall

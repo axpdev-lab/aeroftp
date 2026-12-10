@@ -7108,6 +7108,12 @@ async fn prepare_ftp_upload_entries<R: tauri::Runtime>(
                 }
             };
 
+            // A download's private stage folder is not content yet.
+            if file_type.is_dir()
+                && crate::providers::atomic_write::is_download_staging_dir_name(&name)
+            {
+                continue;
+            }
             if file_type.is_symlink() {
                 result.files_skipped += 1;
                 crate::transfer_event_sink::emit_gui_transfer_event(
@@ -12660,6 +12666,39 @@ async fn copy_dir_recursive(
     copy_dir_recursive_cancellable(src, dst, depth, links, None, LocalPublish::Replace).await
 }
 
+/// The first download stage folder below `dir`, without following links.
+async fn find_download_stage(
+    dir: &std::path::Path,
+    depth: u32,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if depth > 50 {
+        return Err("Directory nesting too deep (max 50 levels)".to_string());
+    }
+    let mut entries = tokio::fs::read_dir(dir)
+        .await
+        .map_err(|e| format!("Failed to read directory: {}", e))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| format!("Failed to read entry: {}", e))?
+    {
+        let path = entry.path();
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|e| format!("Failed to read metadata: {}", e))?;
+        if !metadata.is_dir() {
+            continue;
+        }
+        if crate::providers::atomic_write::is_download_staging_name(&entry.file_name()) {
+            return Ok(Some(path));
+        }
+        if let Some(stage) = Box::pin(find_download_stage(&path, depth + 1)).await? {
+            return Ok(Some(stage));
+        }
+    }
+    Ok(None)
+}
+
 /// [`copy_dir_recursive`] that observes `cancel` between entries and copies
 /// each file with [`copy_file_cancellable`] (run on the blocking pool by its
 /// caller, `copy_local_file`).
@@ -12673,6 +12712,18 @@ async fn copy_dir_recursive_cancellable(
 ) -> Result<(), String> {
     if depth > 50 {
         return Err("Directory nesting too deep (max 50 levels)".to_string());
+    }
+    // A move refuses a folder that holds a download stage. It must refuse
+    // before it writes anything: found halfway, the files copied so far
+    // would already have replaced the destination's. The check in the loop
+    // below still catches a stage made after this walk.
+    if depth == 0 && links == NestedLinks::Recreate {
+        if let Some(stage) = find_download_stage(src, 0).await? {
+            return Err(format!(
+                "Cannot move a directory containing a download stage: {}",
+                stage.display()
+            ));
+        }
     }
     refuse_link_destination(dst)?;
     match publish {
@@ -12729,6 +12780,15 @@ async fn copy_dir_recursive_cancellable(
             continue;
         }
         if metadata.is_dir() {
+            if crate::providers::atomic_write::is_download_staging_name(&entry.file_name()) {
+                if links == NestedLinks::Recreate {
+                    return Err(format!(
+                        "Cannot move a directory containing a download stage: {}",
+                        src_path.display()
+                    ));
+                }
+                continue;
+            }
             Box::pin(copy_dir_recursive_cancellable(
                 &src_path,
                 &dst_path,
@@ -12766,6 +12826,72 @@ mod local_link_tests {
         copy_dir_recursive, copy_local_file_with, copy_then_delete_local, local_delete_walks_into,
         remove_local_file_or_link,
     };
+
+    #[tokio::test]
+    async fn folder_copy_skips_stage_and_cross_device_move_keeps_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let stage = source.join(".aeroftp-fallback-dl-active");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("partial"), b"pending").unwrap();
+        std::fs::write(source.join(".aeroftp-fallback-dl-notes"), b"published").unwrap();
+        let copied = dir.path().join("copied");
+        copy_dir_recursive(&source, &copied, 0, super::NestedLinks::Skip)
+            .await
+            .unwrap();
+        assert!(!copied.join(".aeroftp-fallback-dl-active").exists());
+        assert_eq!(
+            std::fs::read(copied.join(".aeroftp-fallback-dl-notes")).unwrap(),
+            b"published"
+        );
+        assert!(copy_then_delete_local(&source, &dir.path().join("moved"))
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(stage.join("partial")).unwrap(), b"pending");
+        assert!(source.join(".aeroftp-fallback-dl-notes").is_file());
+    }
+
+    /// CodeRabbit CLI on #1666: a move that meets a download stage refuses
+    /// before it writes. The destination keeps its files whatever order the
+    /// folder lists in: both layouts put the stage in one subfolder and a
+    /// file the destination already has in the other.
+    #[tokio::test]
+    async fn a_move_refused_for_a_stage_leaves_both_trees_unchanged() {
+        for (with_file, with_stage) in [("a", "b"), ("b", "a")] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            let stage = source.join(with_stage).join(".aeroftp-fallback-dl-active");
+            std::fs::create_dir_all(&stage).unwrap();
+            std::fs::write(stage.join("partial"), b"pending").unwrap();
+            std::fs::create_dir_all(source.join(with_file)).unwrap();
+            std::fs::write(source.join(with_file).join("report.txt"), b"new").unwrap();
+            let moved = dir.path().join("moved");
+            std::fs::create_dir_all(moved.join(with_file)).unwrap();
+            std::fs::write(moved.join(with_file).join("report.txt"), b"old").unwrap();
+
+            let refused = copy_then_delete_local(&source, &moved).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.contains("download stage")),
+                "{with_stage}: {refused:?}"
+            );
+            assert_eq!(
+                std::fs::read(moved.join(with_file).join("report.txt")).unwrap(),
+                b"old",
+                "the stage in {with_stage}: the destination keeps its file"
+            );
+            assert!(
+                !moved.join(with_stage).exists(),
+                "nothing new at the destination"
+            );
+            assert_eq!(
+                std::fs::read(source.join(with_file).join("report.txt")).unwrap(),
+                b"new"
+            );
+            assert_eq!(std::fs::read(stage.join("partial")).unwrap(), b"pending");
+        }
+    }
 
     /// Deep-scan 39, 40: a folder moved across devices arrives with the links
     /// inside it, as links, and their targets are left alone; a copy still
@@ -20203,7 +20329,8 @@ pub async fn get_local_files_recursive_checked(
                 .map(|p| crate::sync::normalize_relative_key(&p.to_string_lossy()))
                 .unwrap_or_else(|_| name.clone());
 
-            // Skip excluded paths
+            // Skip excluded paths, and a download's private stage folder with
+            // what it holds: it is not content yet.
             if excludes.is_excluded(&relative_path) {
                 continue;
             }
@@ -20232,6 +20359,9 @@ pub async fn get_local_files_recursive_checked(
             }
 
             let is_dir = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            if is_dir && crate::providers::atomic_write::is_download_staging_dir_name(&name) {
+                continue;
+            }
 
             let modified = metadata.as_ref().and_then(|m| {
                 m.modified().ok().map(|t| {
@@ -39533,6 +39663,27 @@ mod scan_completeness_gate_tests {
         get_local_files_recursive_checked(root, root, &[], false, None, None, None)
             .await
             .expect("walk should not hard-error")
+    }
+
+    /// Codex L2 3536: the GUI compare scan, which plans uploads, leaves a
+    /// download's private stage folder out at any depth, with no exclude,
+    /// and stays complete.
+    #[tokio::test]
+    async fn the_compare_scan_skips_a_download_stage_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("sub").join(".aeroftp-fallback-dl-Ab12");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        std::fs::write(stage.join("file.bin"), b"staged").unwrap();
+        std::fs::write(stage.join("nested").join("deep.bin"), b"staged").unwrap();
+        std::fs::write(dir.path().join("sub").join("file.bin"), b"published").unwrap();
+        let (files, completeness) = scan(dir.path().to_str().unwrap()).await;
+        assert!(completeness.is_complete());
+        assert!(files.contains_key("sub/file.bin"), "{:?}", files.keys());
+        assert!(
+            files.keys().all(|key| !key.contains(".aeroftp-")),
+            "{:?}",
+            files.keys()
+        );
     }
 
     #[cfg(unix)]

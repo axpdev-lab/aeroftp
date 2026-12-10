@@ -3437,7 +3437,11 @@ fn scan_local_files(
             if e.depth() == 0 {
                 return true;
             }
-            if exclude.is_excluded(&relative_of(e.path())) {
+            // A download's private stage folder is not content yet.
+            if e.file_type().is_dir()
+                && crate::providers::atomic_write::is_download_staging_name(e.file_name())
+                || exclude.is_excluded(&relative_of(e.path()))
+            {
                 return false;
             }
             if policy.refuses(e.path()) {
@@ -4687,6 +4691,26 @@ mod tests {
         for (rel, bytes) in entries {
             assert_eq!(files[rel].0, bytes.len() as u64);
         }
+    }
+
+    /// Codex L2 3536: the agent's local scan leaves a download's private
+    /// stage folder out at any depth, with no exclude, and stays complete.
+    #[test]
+    fn the_local_scan_skips_a_download_stage_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("sub").join(".aeroftp-fallback-dl-Ab12");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        std::fs::write(stage.join("file.bin"), b"staged").unwrap();
+        std::fs::write(stage.join("nested").join("deep.bin"), b"staged").unwrap();
+        std::fs::write(dir.path().join("sub").join("file.bin"), b"published").unwrap();
+        let (files, complete, protected) =
+            scan_local_files(dir.path(), &crate::sync_exclude::ExcludeMatcher::default());
+        assert!(complete.is_complete());
+        assert_eq!(protected, 0);
+        assert_eq!(
+            files.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["sub/file.bin"]
+        );
     }
 
     // A reconcile or sync doctor of the home lists, sizes and checksums what

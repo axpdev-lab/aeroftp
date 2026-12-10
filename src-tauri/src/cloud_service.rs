@@ -3511,7 +3511,6 @@ impl CloudService {
                     }
                 };
                 let path = entry.path();
-
                 // Use symlink_metadata to avoid following symlinks (CF-007)
                 let metadata = match path.symlink_metadata() {
                     Ok(m) => m,
@@ -3524,6 +3523,12 @@ impl CloudService {
                         continue;
                     }
                 };
+
+                if metadata.is_dir()
+                    && crate::providers::atomic_write::is_download_staging_name(&entry.file_name())
+                {
+                    continue;
+                }
 
                 // Skip symlinks entirely to prevent symlink-following attacks
                 if metadata.file_type().is_symlink() {
@@ -3725,6 +3730,20 @@ impl CloudService {
                     }
                 }
 
+                // A download's private stage folder is left out of the local
+                // scan. Read here it would hold files present on this side
+                // only, and a send-only cycle would delete them: it is a
+                // boundary instead, which keeps both sides of it, and their
+                // baseline entries, out of the cycle.
+                if entry.is_dir
+                    && crate::providers::atomic_write::is_download_staging_name(
+                        std::ffi::OsStr::new(&entry.name),
+                    )
+                {
+                    boundaries.unseen(&relative_path, "download_stage", Some(true));
+                    continue;
+                }
+
                 // Check exclusions: .aeroignore first, then config patterns
                 let decision = crate::sync_ignore::scan_decision(
                     aeroignore.as_ref(),
@@ -3903,6 +3922,11 @@ impl CloudService {
                 let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                     continue;
                 };
+                if crate::providers::atomic_write::is_download_staging_dir_name(&name)
+                    && entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                {
+                    continue;
+                }
                 let key = if prefix.is_empty() {
                     name
                 } else {
@@ -11388,6 +11412,42 @@ pub(crate) mod baseline_tests {
         assert!(!CloudService::delete_safety_trips(0, false, false, 0, true));
     }
 
+    /// Codex L2 3536: the full AeroCloud scan, and the probe that looks for a
+    /// real source file before a delete, leave a download's private stage
+    /// folder out at any depth, as the incremental scan and the watchers do.
+    /// No exclude is configured.
+    #[tokio::test]
+    async fn the_full_scan_and_the_source_probe_skip_a_download_stage_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join("album").join(".aeroftp-fallback-dl-Ab12");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        std::fs::write(stage.join("photo.jpg"), b"staged").unwrap();
+        std::fs::write(stage.join("nested").join("deep.jpg"), b"staged").unwrap();
+        let config = CloudConfig {
+            local_folder: root.path().to_path_buf(),
+            exclude_patterns: Vec::new(),
+            ..Default::default()
+        };
+        assert!(
+            !CloudService::local_source_has_syncable_file(&config).unwrap(),
+            "a staged file is no source"
+        );
+
+        std::fs::write(root.path().join("album").join("photo.jpg"), b"published").unwrap();
+        let (files, complete) = CloudService::new()
+            .scan_local_folder(&config)
+            .await
+            .unwrap();
+        assert!(complete);
+        assert!(files.contains_key("album/photo.jpg"), "{:?}", files.keys());
+        assert!(
+            files.keys().all(|key| !key.contains(".aeroftp-")),
+            "{:?}",
+            files.keys()
+        );
+        assert!(CloudService::local_source_has_syncable_file(&config).unwrap());
+    }
+
     // ---- CLAUDE-AV-B3-16: local scan completeness ----
 
     #[cfg(unix)]
@@ -17468,6 +17528,88 @@ mod secval_b_tests {
 #[cfg(test)]
 mod walk_scope_tests {
     use super::*;
+
+    /// CodeRabbit CLI on #1666: the local scan leaves a download stage folder
+    /// out. The remote scan read the folder of the same name, so its files
+    /// were present on the remote only and a send-only cycle with a baseline
+    /// would delete them. The remote scan bounds the folder instead: neither
+    /// side plans anything under it, and the file next to it still syncs.
+    #[tokio::test]
+    async fn a_stage_folder_bounds_both_sides_of_a_cycle() {
+        use crate::providers::RemoteEntry;
+        let local = tempfile::tempdir().expect("temp dir");
+        std::fs::write(local.path().join("keep.txt"), b"data").unwrap();
+        let stage = local.path().join("album").join(".aeroftp-fallback-dl-x");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("photo.jpg"), b"data").unwrap();
+        let dirs = [
+            (
+                "/root",
+                vec![
+                    RemoteEntry::file("keep.txt".into(), "/root/keep.txt".into(), 4),
+                    RemoteEntry::directory("album".into(), "/root/album".into()),
+                ],
+            ),
+            (
+                "/root/album",
+                vec![RemoteEntry::directory(
+                    ".aeroftp-fallback-dl-x".into(),
+                    "/root/album/.aeroftp-fallback-dl-x".into(),
+                )],
+            ),
+            (
+                "/root/album/.aeroftp-fallback-dl-x",
+                vec![RemoteEntry::file(
+                    "photo.jpg".into(),
+                    "/root/album/.aeroftp-fallback-dl-x/photo.jpg".into(),
+                    4,
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|(path, entries)| (path.to_string(), entries))
+        .collect();
+        let mut provider = crate::sync_core::scan::tests::WalkTreeProvider::new(dirs, false);
+        let config = CloudConfig {
+            local_folder: local.path().to_path_buf(),
+            remote_folder: "/root".into(),
+            ..Default::default()
+        };
+        let svc = CloudService::new();
+        let (mut locals, local_complete) = svc.scan_local_folder(&config).await.unwrap();
+        let RemoteScan {
+            files: mut remotes,
+            complete,
+            boundaries,
+        } = svc
+            .scan_remote_folder_with_provider(&mut provider, &config)
+            .await
+            .unwrap();
+        assert!(local_complete && complete);
+        assert!(
+            boundaries
+                .unseen
+                .iter()
+                .any(|unseen| unseen.rel_path == "album/.aeroftp-fallback-dl-x"),
+            "{:?}",
+            boundaries.unseen
+        );
+        CloudService::bound_scan_paths(
+            &local.path().to_string_lossy(),
+            &mut locals,
+            &mut remotes,
+            boundaries,
+        )
+        .unwrap();
+        for side in [&locals, &remotes] {
+            assert!(
+                side.keys().all(|path| !path.contains(".aeroftp-")),
+                "{:?}",
+                side.keys()
+            );
+        }
+        assert!(locals.contains_key("keep.txt") && remotes.contains_key("keep.txt"));
+    }
 
     /// The AeroCloud remote scan builds each folder's path from its parent
     /// and the name the listing gives, and its visited set compared those
