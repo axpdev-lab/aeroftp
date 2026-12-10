@@ -296,6 +296,7 @@ import { useOpenRequests } from './hooks/useOpenRequests';
 import { createNavigationGate, OS_OPEN_NAV_WAIT_MS } from './utils/navigationGate';
 import { addFolderTabs, mergeOpenBatch, openInFolderTab, planLocalOpen, sameLocalFolder, settleReusedTab, takeTabSelection, type LastLocalOpen, type LocalOpenGroup } from './utils/openRequestPlan';
 import { CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError, isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError } from './utils/connectCancel';
+import type { HeldConnectAttempt } from './utils/connectCancel';
 import { shouldPersistUsedScan } from './utils/usedScanPersist';
 import { usedScanBoundKey } from './utils/usedScanBound';
 import type { UpdateVerificationInfo } from './utils/updateVerification';
@@ -2773,17 +2774,22 @@ const App: React.FC = () => {
   // the backend, which makes the connect's tokio::select return CONNECT_CANCELLED;
   // `runConnect` then surfaces the calm cancelled toast. Idempotent and safe to
   // call when nothing is connecting.
-  const cancelActiveConnect = useCallback(async () => {
-    const token = activeConnectTokenRef.current;
-    if (!token) return;
-    connectCancelledRef.current = true;
+  // Cancels one attempt by its token: the cancel flag is that attempt's only
+  // while it is the live one, so a stale attempt's cancel never marks another.
+  const cancelConnectAttempt = useCallback(async (token: string) => {
+    if (activeConnectTokenRef.current === token) connectCancelledRef.current = true;
     try {
       await invoke('cancel_connection', { token });
     } catch (e) {
       // The backend call is best-effort: the connect may have already resolved.
-      logger.debug('[cancelActiveConnect] cancel_connection failed (likely already resolved):', e);
+      logger.debug('[cancelConnectAttempt] cancel_connection failed (likely already resolved):', e);
     }
   }, []);
+  const cancelActiveConnect = useCallback(async () => {
+    const token = activeConnectTokenRef.current;
+    if (!token) return;
+    await cancelConnectAttempt(token);
+  }, [cancelConnectAttempt]);
 
   // Arm a fresh connect attempt: mint a token, register it as the live attempt
   // so the Esc handler / "still connecting" Cancel can abort it, and start the
@@ -2802,38 +2808,34 @@ const App: React.FC = () => {
     return token;
   }, []);
 
+  // Ends one attempt: a no-op for an attempt another one replaced as the live
+  // one, whose still-connecting timer belongs to the live attempt.
   const endConnectAttempt = useCallback((token: string) => {
+    if (activeConnectTokenRef.current !== token) return;
     if (stillConnectingTimerRef.current) {
       clearTimeout(stillConnectingTimerRef.current);
       stillConnectingTimerRef.current = null;
     }
-    if (activeConnectTokenRef.current === token) {
-      activeConnectTokenRef.current = null;
-      setStillConnecting(false);
-    }
+    activeConnectTokenRef.current = null;
+    setStillConnecting(false);
   }, []);
 
   // A saved connect's preparation (the Jianguoyun `dav` probe, the profile
   // read and what follows until the connect command) runs under one held
-  // attempt that the next `cancellableConnect` takes over instead of arming a
-  // fresh one. Escape anywhere in that stretch cancels the whole logical
-  // connect: a fresh attempt would reset `connectCancelledRef`, and between the
-  // two attempts no token would be armed at all (Titan review 4604, F4/T10).
-  const heldAttemptRef = useRef<string | null>(null);
-  const holdConnectAttempt = useCallback((): string => {
-    const token = beginConnectAttempt();
-    heldAttemptRef.current = token;
-    return token;
-  }, [beginConnectAttempt]);
-  // Ends a held attempt no connect took over (an early return or a failure
-  // before the connect command); a no-op once `cancellableConnect` took it.
+  // attempt that its own connect takes over, by passing the held token to
+  // `runConnect` / `cancellableConnect`, instead of arming a fresh one.
+  // Escape anywhere in that stretch cancels the whole logical connect: a fresh
+  // attempt would reset `connectCancelledRef`, and between the two attempts no
+  // token would be armed at all (Titan review 4604, F4/T10). The token has one
+  // owner: no other connect consumes, cancels or ends it (review 4612).
+  const holdConnectAttempt = useCallback((): string => beginConnectAttempt(), [beginConnectAttempt]);
+  // Ends a held attempt (an early return, a failure before the connect
+  // command, or after its connect); a no-op once it was ended or replaced.
   const releaseHeldAttempt = useCallback((token: string) => {
-    if (heldAttemptRef.current !== token) return;
-    heldAttemptRef.current = null;
     endConnectAttempt(token);
   }, [endConnectAttempt]);
-  // Whether the held attempt was cancelled while it was the live one.
-  const heldAttemptCancelled = (token: string): boolean =>
+  // Whether this attempt was cancelled while it was the live one.
+  const attemptCancelled = (token: string): boolean =>
     activeConnectTokenRef.current === token && connectCancelledRef.current;
 
   // Every connect in flight, by its connect token, with the connect phase that
@@ -2947,12 +2949,13 @@ const App: React.FC = () => {
   const cancellableConnect = useCallback(async <T,>(
     run: (connectToken: string) => Promise<T>,
     receipt?: ConnectReceipt,
+    held?: HeldConnectAttempt,
   ): Promise<T> => {
-    // Take over a held preparation attempt (`holdConnectAttempt`): same token,
-    // same cancel state, no gap in which Escape finds nothing armed.
-    const held = heldAttemptRef.current;
-    heldAttemptRef.current = null;
-    const token = held ?? beginConnectAttempt();
+    // Take over this connect's own held preparation attempt
+    // (`holdConnectAttempt`): same token, same cancel state, no gap in which
+    // Escape finds nothing armed. Never a fresh attempt then: arming one would
+    // make it the live attempt and reset the cancel of a newer connect's.
+    const token = held?.token ?? beginConnectAttempt();
     let hardTimer: ReturnType<typeof setTimeout> | null = null;
     // This connect replaces the backend's provider (`replacingBackend`),
     // unless the backend refuses it as cancelled before its install.
@@ -2973,7 +2976,7 @@ const App: React.FC = () => {
     try {
       // Cancelled while it was held: the connect command is never sent, and
       // the catch below shows the cancel toast.
-      if (held && connectCancelledRef.current) throw new Error(CONNECT_CANCELLED_MARKER);
+      if (held && attemptCancelled(token)) throw new Error(CONNECT_CANCELLED_MARKER);
       // Race the connect against a hard-timeout deadline so even a backend
       // command that can never answer (a panic strands the IPC resolver) still
       // resolves the UI. The deadline is re-armable so "Keep waiting" extends it.
@@ -3003,13 +3006,13 @@ const App: React.FC = () => {
       // calm "cancelled" path. Detect it before the cancel check because the
       // best-effort cancel below flips connectCancelledRef.
       if (isConnectHardTimeoutError(error)) {
-        void cancelActiveConnect();
+        void cancelConnectAttempt(token);
         throw t('toast.connectTimedOut');
       }
       // A user cancel surfaces a calm toast here (single point), then re-throws
       // so the connect flow's success path is aborted. The per-flow catch sees
       // the CONNECT_CANCELLED marker and skips its "connection failed" report.
-      if (connectCancelledRef.current || isConnectCancelledError(error)) {
+      if (attemptCancelled(token) || isConnectCancelledError(error)) {
         notify.info(t('toast.connectionCancelled'));
         throw new Error(CONNECT_CANCELLED_MARKER);
       }
@@ -3017,11 +3020,13 @@ const App: React.FC = () => {
     } finally {
       if (hardTimer) clearTimeout(hardTimer);
       extendHardTimeoutRef.current = null;
-      endConnectAttempt(token);
+      // A held attempt borrowed for a step of the preparation stays armed for
+      // the connect that follows; its owner ends it.
+      if (!held?.keep) endConnectAttempt(token);
       const mark = endReplacement(sent && !refusedBeforeInstall);
       if (receipt) receipt.mark = mark;
     }
-  }, [beginConnectAttempt, cancelActiveConnect, endConnectAttempt, notify, t]);
+  }, [beginConnectAttempt, cancelConnectAttempt, endConnectAttempt, notify, t]);
 
   // Whether the live connection is an SFTP profile that went on over SCP:
   // cleared by every connect, set by the `scp-mode` session event that
@@ -3055,12 +3060,13 @@ const App: React.FC = () => {
     params: Record<string, unknown>,
     scope?: ConnectScope,
     receipt?: ConnectReceipt,
+    heldToken?: string | null,
   ): Promise<T> => cancellableConnect<T>((token) => {
     wentOnOverScpRef.current = false;
     return scope ? scope.cancellable(() => invoke<void>('cancel_connection', { token }),
       () => invoke<T>(command, { params: { ...params, connectToken: token } })) :
       invoke<T>(command, { params: { ...params, connectToken: token } });
-  }, receipt).then((answer) => {
+  }, receipt, heldToken ? { token: heldToken } : undefined).then((answer) => {
     if (command === 'provider_connect') showConnectWarnings(answer);
     return answer;
   }), [cancellableConnect, showConnectWarnings]);
@@ -8283,7 +8289,7 @@ const App: React.FC = () => {
     supportsSftpTransferPresets,
   ]);
 
-  const buildProviderParams = useLatestCallback(async (params: ConnectionParams, initialPath: string | null, connectScope: ConnectScope = new ConnectScope()) => {
+  const buildProviderParams = useLatestCallback(async (params: ConnectionParams, initialPath: string | null, connectScope: ConnectScope = new ConnectScope(), heldToken: string | null = null) => {
     const scopedInvoke = <T,>(command: string, args?: Record<string, unknown>) => connectScope.step(() => invoke<T>(command, args));
     connectScope.assert();
     let effectiveParams = normalizeProviderConnectionParams(params);
@@ -8303,9 +8309,11 @@ const App: React.FC = () => {
         // daemon is not running, and this preflight runs BEFORE runConnect's
         // token is armed, so Esc could not abort it. Run it under a connect
         // token so the backend honors a cancel and the Esc handler is live.
+        // A saved connect's held attempt is borrowed, not ended: the connect
+        // that follows takes it over.
         const url = await cancellableConnect<string>((connectToken) => connectScope.cancellable(
           () => invoke<void>('cancel_connection', { token: connectToken }),
-          () => invoke<string>('mega_webdav_url', { connectToken })));
+          () => invoke<string>('mega_webdav_url', { connectToken })), undefined, heldToken ? { token: heldToken, keep: true } : undefined);
         if (url) {
           let port = effectiveParams.port || 4443;
           try {
@@ -9522,6 +9530,12 @@ const App: React.FC = () => {
         // settle's certain answer is used even when its record failed.
         let qcBound = false;
         if (effectiveParams.savedServerId) {
+          // A newer connect began meanwhile: it owns the workspace and the
+          // live attempt, which holding this one would replace (review 4612).
+          if (connectPhase !== remoteConnectPhaseVersionRef.current) {
+            humanLog.updateEntry(logId, { status: 'cancelled' });
+            return;
+          }
           // Held until `runConnect` takes it over (`holdConnectAttempt`), so
           // an Escape after the probe answered still stops the connect.
           const probeToken = holdConnectAttempt();
@@ -9531,7 +9545,7 @@ const App: React.FC = () => {
               settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, connectToken: probeToken }),
               loadProfiles: () => loadSavedServerProfiles(),
             });
-            if (heldAttemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
+            if (attemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
           } catch (error) {
             releaseHeldAttempt(probeToken);
             if (isConnectCancelledError(error)) notify.info(t('toast.connectionCancelled'));
@@ -9546,7 +9560,7 @@ const App: React.FC = () => {
           effectiveParams.server,
           qcBound,
         ).start;
-        const providerPayload = await buildProviderParams(effectiveParams, resolvedRemoteDir);
+        const providerPayload = await buildProviderParams(effectiveParams, resolvedRemoteDir, undefined, heldProbeToken);
         effectiveParams = providerPayload.effectiveParams;
         setConnectionParams(effectiveParams);
         const providerParams = providerPayload.providerParams;
@@ -9556,7 +9570,7 @@ const App: React.FC = () => {
         const connHost = effectiveParams.server || getProviderHostFallback(protocol, effectiveParams.username);
         const { resolvedIp: connIp, connectingLogId } = await logConnectionSteps(connHost, effectiveParams.port || 443, protocol);
         const providerReceipt: ConnectReceipt = { phase: connectPhase };
-        await connectUnderRow(connectingLogId, () => runConnect('provider_connect', providerParams, undefined, providerReceipt));
+        await connectUnderRow(connectingLogId, () => runConnect('provider_connect', providerParams, undefined, providerReceipt, heldProbeToken));
         const providerReplacedAt = providerReceipt.mark!;
         // 2FA accepted: clear the saved-secret auto-retry budget (issue #128).
         totpRetryCountRef.current = 0;
@@ -22370,6 +22384,12 @@ const App: React.FC = () => {
                     // cancelled probe never reaches `runConnect`.
                     let savedBound = false;
                     if (normalizedParams.savedServerId) {
+                      // A newer connect began meanwhile, as on the other
+                      // saved-connect path: this one ends here.
+                      if (connectPhase !== remoteConnectPhaseVersionRef.current) {
+                        humanLog.updateEntry(logId, { status: 'cancelled' });
+                        return 'failed' as const;
+                      }
                       // Held until `runConnect` takes it over, as on the other
                       // saved-connect path.
                       const probeToken = holdConnectAttempt();
@@ -22379,7 +22399,7 @@ const App: React.FC = () => {
                           settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, connectToken: probeToken }),
                           loadProfiles: () => loadSavedServerProfiles(),
                         }));
-                        if (heldAttemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
+                        if (attemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
                       } catch (error) {
                         releaseHeldAttempt(probeToken);
                         // The catch below stays silent on a cancel because
@@ -22397,7 +22417,7 @@ const App: React.FC = () => {
                         normalizedParams.server,
                         savedBound,
                     ).start;
-                    const providerPayload = await connectScope.step(() => buildProviderParams(normalizedParams, resolvedSavedInitialPath, connectScope));
+                    const providerPayload = await connectScope.step(() => buildProviderParams(normalizedParams, resolvedSavedInitialPath, connectScope, savedHeldProbeToken));
                     const connectedParams = providerPayload.effectiveParams;
                     const providerParams = providerPayload.providerParams;
 
@@ -22405,7 +22425,7 @@ const App: React.FC = () => {
                     const savedConnHost = connectedParams.server || getProviderHostFallback(connectedParams.protocol, connectedParams.username);
                     const { resolvedIp: savedIp, connectingLogId: savedConnLogId } = await connectScope.step(() => logConnectionSteps(savedConnHost, connectedParams.port || 443, connectedParams.protocol || 'ftp'));
                       const savedProviderReceipt: ConnectReceipt = { phase: connectPhase };
-                      await connectUnderRow(savedConnLogId, () => connectScope.step(() => runConnect('provider_connect', providerParams, connectScope, savedProviderReceipt)));
+                      await connectUnderRow(savedConnLogId, () => connectScope.step(() => runConnect('provider_connect', providerParams, connectScope, savedProviderReceipt, savedHeldProbeToken)));
                       const savedProviderReplacedAt = savedProviderReceipt.mark!;
 
                       const isFilenConnect =
