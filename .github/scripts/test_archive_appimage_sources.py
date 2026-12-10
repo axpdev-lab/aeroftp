@@ -280,13 +280,18 @@ SIGNERS = {
 }
 
 
-@unittest.skipUnless(
-    shutil.which('gpg') and shutil.which('gpgv') and shutil.which('xz'),
-    'gpg, gpgv and xz are needed to sign and verify the fixture archive',
-)
+# No class-level skip for gpg, gpgv or xz: the Checks runner supplies them,
+# so their absence must fail visibly here rather than pass by skipping the
+# whole class.
 class ArchiveAppImageSources(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        missing = [tool for tool in ('gpg', 'gpgv', 'xz') if not shutil.which(tool)]
+        if missing:
+            raise AssertionError(
+                'gpg, gpgv and xz are required to sign and verify the fixture archive; '
+                f'missing: {", ".join(missing)}'
+            )
         cls.gnupg_tmp = tempfile.TemporaryDirectory()
         cls.gnupg_home = Path(cls.gnupg_tmp.name) / 'gnupg'
         cls.gnupg_home.mkdir()
@@ -300,7 +305,7 @@ class ArchiveAppImageSources(unittest.TestCase):
             )
             if done.returncode != 0:
                 cls.tearDownClass()
-                raise unittest.SkipTest(f'cannot generate a throwaway signing key: {done.stderr.strip()}')
+                raise AssertionError(f'cannot generate a throwaway signing key: {done.stderr.strip()}')
         exported = subprocess.run(
             ['gpg', '--batch', '--homedir', str(cls.gnupg_home), '--export', SIGNERS['good'][1]],
             capture_output=True, check=True,
@@ -919,6 +924,118 @@ class ArchiveAppImageSources(unittest.TestCase):
         )
         self.assertTrue(any(u.startswith('https://snapshot.ubuntu.com/') for u in fetched))
 
+    def test_an_incomplete_first_signed_snapshot_is_set_aside_for_a_later_complete_one(self):
+        # The window is 2024-01-01 to 2024-02-01: the first timestamp tried
+        # is one minute after publication (20240101T000100Z) and the middle
+        # one is 20240116T120000Z. The first snapshot's signed stanza lists
+        # both files and its pool serves the .dsc and the first file, but
+        # the later file is gone (404): that partial staging is discarded
+        # and the next signed snapshot in the window, which is complete,
+        # produces the tar.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {
+                'libxi_1.8.orig.tar.gz': b'xi orig first snapshot',
+                'libxi_1.8-1build1.debian.tar.xz': b'xi debian first snapshot',
+            },
+            timestamp='20240101T000100Z', pocket='jammy-updates',
+        )
+        first_pool = self.snapshot / '20240101T000100Z' / self.pool_directory('libxi', 'main')
+        (first_pool / 'libxi_1.8-1build1.debian.tar.xz').unlink()
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {
+                'libxi_1.8.orig.tar.gz': b'xi orig second snapshot',
+                'libxi_1.8-1build1.debian.tar.xz': b'xi debian second snapshot',
+            },
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature '
+            '(jammy-updates, snapshot 20240116T120000Z)',
+            result.stdout,
+        )
+        data = (self.state / 'assets' / 'libxi_1.8-1build1.tar').read_bytes()
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            members = {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
+        published = self.snapshot / '20240116T120000Z' / self.pool_directory('libxi', 'main')
+        self.assertEqual(members, {f'libxi_1.8-1build1/{p.name}': p.read_bytes() for p in published.iterdir()})
+        fetched = self.fetched()
+        # The first snapshot was tried first and served the first file
+        # before the later one answered 404; the complete second snapshot
+        # served every file the tar holds.
+        self.assertIn(
+            'https://snapshot.ubuntu.com/ubuntu/20240101T000100Z/pool/main/libx/libxi/libxi_1.8.orig.tar.gz',
+            fetched,
+        )
+        self.assertIn(
+            'https://snapshot.ubuntu.com/ubuntu/20240101T000100Z/pool/main/libx/libxi/libxi_1.8-1build1.debian.tar.xz',
+            fetched,
+        )
+        self.assertIn(
+            'https://snapshot.ubuntu.com/ubuntu/20240116T120000Z/pool/main/libx/libxi/libxi_1.8-1build1.debian.tar.xz',
+            fetched,
+        )
+
+    def test_a_first_signed_snapshot_whose_pool_fails_transiently_after_retries_is_set_aside_for_a_later_one(self):
+        # The window is 2024-01-01 to 2024-02-01: the first timestamp tried
+        # is one minute after publication (20240101T000100Z) and the middle
+        # one is 20240116T120000Z. The first snapshot's signed stanza lists
+        # the pair, but its .dsc answers HTTP 502 on every try: the
+        # flaky-fetch stub serves four 502s for that URL and the bounded
+        # fetch tries four times, so that resolution fails transiently
+        # after its retries. Its staging is
+        # discarded and the next signed snapshot in the window, which is
+        # complete, produces the tar.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {
+                'libxi_1.8.orig.tar.gz': b'xi orig first snapshot',
+                'libxi_1.8-1build1.debian.tar.xz': b'xi debian first snapshot',
+            },
+            timestamp='20240101T000100Z', pocket='jammy-updates',
+        )
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {
+                'libxi_1.8.orig.tar.gz': b'xi orig second snapshot',
+                'libxi_1.8-1build1.debian.tar.xz': b'xi debian second snapshot',
+            },
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1')
+        self.down.write_text(
+            '4 20240101T000100Z/pool/main/libx/libxi/libxi_1.8-1build1.dsc\n'
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature '
+            '(jammy-updates, snapshot 20240116T120000Z)',
+            result.stdout,
+        )
+        data = (self.state / 'assets' / 'libxi_1.8-1build1.tar').read_bytes()
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            members = {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
+        published = self.snapshot / '20240116T120000Z' / self.pool_directory('libxi', 'main')
+        self.assertEqual(members, {f'libxi_1.8-1build1/{p.name}': p.read_bytes() for p in published.iterdir()})
+        fetched = self.fetched()
+        # The bounded fetch tried the first snapshot's .dsc four times and
+        # every try answered 502; no file the .dsc lists was fetched from
+        # that snapshot, and the complete second snapshot served them all.
+        first_dsc = 'https://snapshot.ubuntu.com/ubuntu/20240101T000100Z/pool/main/libx/libxi/libxi_1.8-1build1.dsc'
+        self.assertEqual([u for u in fetched if u == first_dsc], [first_dsc] * 4)
+        self.assertEqual(self.down.read_text().split()[0], '0')
+        self.assertNotIn(
+            'https://snapshot.ubuntu.com/ubuntu/20240101T000100Z/pool/main/libx/libxi/libxi_1.8.orig.tar.gz',
+            fetched,
+        )
+        self.assertIn(
+            'https://snapshot.ubuntu.com/ubuntu/20240116T120000Z/pool/main/libx/libxi/libxi_1.8-1build1.dsc',
+            fetched,
+        )
+
     def test_a_fractional_publication_window_uses_the_whole_second_inside_it(self):
         # 12:00:00.500000Z to 12:00:01.400000Z: the only whole second at
         # request precision inside the window is 12:00:01Z, never 12:00:00Z.
@@ -934,6 +1051,34 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
         result = self.run_script()
         self.ok(result)
+        self.assertIn('verified by the archive signature (jammy-updates, snapshot 20240101T120001Z)', result.stdout)
+        stamps = {u.split('/')[4] for u in self.fetched() if u.startswith('https://snapshot.ubuntu.com/')}
+        self.assertEqual(stamps, {'20240101T120001Z'})
+
+    def test_an_overflowing_publication_entry_is_skipped_for_a_later_valid_fractional_one(self):
+        # 9999-12-31T23:59:59.5Z rounded up to a whole second overflows the
+        # representable range: only that entry is skipped, the rest of the
+        # Launchpad answer stands, and the later valid fractional window
+        # (12:00:00.500000Z to 12:00:01.400000Z, whose only whole second is
+        # 12:00:01Z) still resolves through its snapshot.
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1',
+            date_published='9999-12-31T23:59:59.5+00:00',
+            date_superseded=None,
+        )
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240101T120001Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1',
+            date_published='2024-01-01T12:00:00.500000+00:00',
+            date_superseded='2024-01-01T12:00:01.400000+00:00',
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        self.assertNotIn('OverflowError', result.stderr)
         self.assertIn('verified by the archive signature (jammy-updates, snapshot 20240101T120001Z)', result.stdout)
         stamps = {u.split('/')[4] for u in self.fetched() if u.startswith('https://snapshot.ubuntu.com/')}
         self.assertEqual(stamps, {'20240101T120001Z'})

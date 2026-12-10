@@ -2498,6 +2498,14 @@ test('AppImage: every bundled library ships the copyright file of the package th
             : path.join(tmpDir, baseRel, `dists/${pocket}/${rel}`);
           fs.mkdirSync(path.dirname(disk), { recursive: true });
           fs.writeFileSync(disk, xzBuf);
+          if (byHash) {
+            // The stable Sources.xz path serves stale bytes that do not
+            // match the signed entry: only the by-hash file verifies, so
+            // reading the stable path would fail the signed hash check.
+            const staleDisk = path.join(tmpDir, baseRel, `dists/${pocket}/${rel}`);
+            fs.mkdirSync(path.dirname(staleDisk), { recursive: true });
+            fs.writeFileSync(staleDisk, Buffer.from('stale Sources.xz, not the signed bytes\n'));
+          }
           const line = ` ${digestOf(xzBuf)} ${xzBuf.length} ${rel}`;
           if (unsignedFake.has(`${pocket}/${comp}`)) fakeLines.push(line);
           else signedLines.push(line);
@@ -2508,10 +2516,12 @@ test('AppImage: every bundled library ships the copyright file of the package th
           'Label: Ubuntu',
           `Suite: ${identity.suite ?? pocket}`,
           `Codename: ${identity.codename ?? 'jammy'}`,
-          ...(byHash ? ['Acquire-By-Hash: yes'] : []),
           'Components: main universe restricted multiverse',
           'SHA256:',
           ...signedLines,
+          // After the checksum section, as a real Jammy InRelease can
+          // carry it: reading top-level fields must not stop at SHA256.
+          ...(byHash ? ['Acquire-By-Hash: yes'] : []),
           '',
         ].join('\n');
         const outFile = path.join(tmpDir, baseRel, `dists/${pocket}/InRelease`);
@@ -2555,11 +2565,18 @@ test('AppImage: every bundled library ships the copyright file of the package th
       'candidate="$installed"',
       'if [ -f "$dir/candidate-$pkg" ]; then candidate="$(cat "$dir/candidate-$pkg")"; fi',
       'if [ -f "$dir/no-candidate-$pkg" ]; then candidate="(none)"; fi',
-      'printf "%s:\\n  Installed: %s\\n  Candidate: %s\\n  Version table:\\n" "$pkg" "$installed" "$candidate"',
+      'header_candidate="$candidate"',
+      'if [ -f "$dir/ppa-candidate-$pkg" ]; then header_candidate="$(cat "$dir/ppa-candidate-$pkg")"; fi',
+      'if [ -f "$dir/phased-candidate-$pkg" ]; then header_candidate="$candidate (phased 10%)"; fi',
+      'printf "%s:\\n  Installed: %s\\n  Candidate: %s\\n  Version table:\\n" "$pkg" "$installed" "$header_candidate"',
       'if [ -f "$dir/installed-only-candidate-$pkg" ]; then',
       '  printf " *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$candidate"',
       'elif [ "$candidate" = "(none)" ]; then',
       '  printf " *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/ppa-candidate-$pkg" ]; then',
+      '  printf "     %s 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n *** %s 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n" "$header_candidate" "$installed"',
+      'elif [ -f "$dir/phased-candidate-$pkg" ]; then',
+      '  printf " *** %s (phased 10%%) 500\\n        500 http://security.ubuntu.com/ubuntu jammy-security/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n" "$candidate"',
       'elif [ "$candidate" = "$installed" ]; then',
       '  printf " *** %s 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n" "$candidate"',
       'else',
@@ -2640,6 +2657,17 @@ test('AppImage: every bundled library ships the copyright file of the package th
     write('installed-only-candidate-libwebkit2gtk-4.1-0', '');
     fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 has no usable Ubuntu archive candidate from apt-cache policy/);
     fs.rmSync(path.join(tmpDir, 'installed-only-candidate-libwebkit2gtk-4.1-0'));
+    // A higher PPA-only Candidate beside the current official Ubuntu
+    // version is not the Ubuntu archive candidate: it must not reject a
+    // package that is current against Ubuntu.
+    write('ppa-candidate-libwebkit2gtk-4.1-0', '99.0-1');
+    run();
+    fs.rmSync(path.join(tmpDir, 'ppa-candidate-libwebkit2gtk-4.1-0'));
+    // A phased official Candidate row parses without its "(phased N%)"
+    // suffix: the phased version equals the installed one, so it passes.
+    write('phased-candidate-libwebkit2gtk-4.1-0', '');
+    run();
+    fs.rmSync(path.join(tmpDir, 'phased-candidate-libwebkit2gtk-4.1-0'));
     run();
     // A plugin in its own folder that one package installs under that name,
     // but only in another folder: the package is not where it came from.
@@ -2715,9 +2743,10 @@ test('AppImage: every bundled library ships the copyright file of the package th
     rebuildCurrent({ wrongIdentity: { jammy: { suite: 'jammy-updates' } } });
     fails(/signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy\/InRelease: its signed Suite and Codename do not match the requested pocket jammy and series jammy/);
     rebuildCurrent();
-    // An InRelease advertising Acquire-By-Hash serves Sources by hash
-    // (generation A: only the by-hash file is present); the stable run
-    // above is generation B.
+    // An InRelease advertising Acquire-By-Hash after its SHA256 entries
+    // serves Sources by hash (generation A: the by-hash file carries the
+    // signed bytes and the stable path only stale ones; the stable run
+    // above is generation B).
     rebuildCurrent({ acquireByHashPockets: ['jammy', 'jammy-updates', 'jammy-security'] });
     resetFetched();
     run();
@@ -2796,6 +2825,19 @@ test('AppImage: every bundled library ships the copyright file of the package th
     assert.match(fractional, /^source foo 2:1\.7-0ubuntu1: verified by the archive signature \(jammy-security, snapshot 20260201T120001Z\)$/m);
     assert.ok(fetchedNow().includes('https://snapshot.ubuntu.com/ubuntu/20260201T120001Z/dists/jammy-security/InRelease'), fetchedNow().join('\n'));
     assert.ok(!fetchedNow().some((u) => u.includes('/20260201T120000Z/')), fetchedNow().join('\n'));
+    // Timestamp arithmetic overflowing the representable range in one
+    // Launchpad entry is skipped per entry: the later valid fractional
+    // window still supplies the snapshot candidate that verifies foo.
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [
+        { ...fractionalEntry, pocket: 'Updates', date_published: '9999-12-31T23:59:59.5Z', date_superseded: '9999-12-31T23:59:59.900000Z' },
+        { ...fractionalEntry, pocket: 'Updates' },
+      ],
+    }));
+    resetFetched();
+    const afterOverflow = run();
+    assert.match(afterOverflow, /^source foo 2:1\.7-0ubuntu1: verified by the archive signature \(jammy-security, snapshot 20260201T120001Z\)$/m);
+    assert.ok(fetchedNow().includes('https://snapshot.ubuntu.com/ubuntu/20260201T120001Z/dists/jammy-security/InRelease'), fetchedNow().join('\n'));
     fs.rmSync(path.join(tmpDir, 'dsc/snapshot/20260201T120001Z'), { recursive: true });
     write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
       entries: [{
@@ -2822,6 +2864,54 @@ test('AppImage: every bundled library ships the copyright file of the package th
     write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', '<html>maintenance</html>');
     fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is absent from every current signed Ubuntu archive index .*Launchpad answer at .* is not a publication list/);
     fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    rebuildCurrent();
+    // A current signed stanza whose .dsc is not served (404) is not a
+    // broken signed chain: signature, Suite/Codename and hash or size
+    // failures stay fatal, but the pair remains eligible for Launchpad
+    // metadata plus a complete signed snapshot, which verifies it here.
+    const snapshotEntry = {
+      source_package_name: 'foo',
+      source_package_version: '2:1.7-0ubuntu1',
+      status: 'Superseded',
+      archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+      distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+      pocket: 'Security',
+      component_name: 'universe',
+      date_published: '2026-02-01T00:00:00+00:00',
+      date_superseded: '2026-04-01T00:00:00+00:00',
+    };
+    fs.rmSync(path.join(tmpDir, 'dsc/archive/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'));
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry] }));
+    resetFetched();
+    const missingCurrentDsc = run();
+    assert.match(missingCurrentDsc, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes('https://archive.ubuntu.com/ubuntu/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    rebuildCurrent();
+    // A .dsc missing from one signed snapshot likewise allows the next
+    // snapshot candidate: the first in-window snapshot names foo but
+    // does not serve its .dsc, a later candidate serves the full chain.
+    const NEXT_SNAPSHOT_TS = '20260202T000100Z';
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`));
+    buildRepo(`dsc/snapshot/${NEXT_SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [
+        { ...snapshotEntry, date_superseded: '2026-02-01T01:00:00+00:00' },
+        { ...snapshotEntry, date_published: '2026-02-02T00:00:00+00:00', date_superseded: '2026-02-02T01:00:00+00:00' },
+      ],
+    }));
+    resetFetched();
+    const nextSnapshot = run();
+    assert.match(nextSnapshot, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${NEXT_SNAPSHOT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${NEXT_SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${NEXT_SNAPSHOT_TS}`), { recursive: true });
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
     rebuildCurrent();
     // The verified cache: a run appends each pair it verified live through
     // the signed chain, as archive. A later run takes those pairs from it

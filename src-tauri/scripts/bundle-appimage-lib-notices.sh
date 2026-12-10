@@ -66,8 +66,8 @@
 # run as `<command> <url> <file>` that writes the body to <file> and prints
 # the HTTP status) and AEROFTP_DSC_BACKOFF (seconds, 5 by default) for the
 # fetch. AEROFTP_APT_CACHE replaces apt-cache in the tests. Every bundled
-# binary package must not be older than the Candidate in the current apt
-# indexes.
+# binary package must not be older than the highest official Ubuntu
+# archive-backed version in the current apt indexes.
 
 set -euo pipefail
 
@@ -207,33 +207,65 @@ version_of() {
         awk -F'\t' 'NR == 1 && $1 != "" && $2 != "" && $3 != "" { print $1 " " $2 " " $3 " https://launchpad.net/ubuntu/+source/" $2 "/" $3 }' || true
 }
 
-# The Candidate of binary package $1 in the current apt indexes, or nothing
-# when apt-cache cannot provide one or when the Candidate is backed only by
-# /var/lib/dpkg/status. A usable Candidate has at least one repository
-# Packages entry in its exact Version table block; the installed status
-# entry alone is not an archive backing, and a version present both as
-# installed and in an archive still counts through its Packages entry.
+# The highest official Ubuntu archive-backed version of binary package $1
+# in the current apt indexes, or nothing when apt-cache cannot provide one.
+# The effective APT Candidate is not used: a PPA or other third-party
+# repository can make it a version the Ubuntu archive does not carry, and
+# that alone must not reject an installed package that is current against
+# Ubuntu. A version counts only when its exact Version table block has a
+# Packages entry from an official archive.ubuntu.com or
+# security.ubuntu.com repository; /var/lib/dpkg/status alone and every
+# third-party repository entry are excluded. Version rows may carry a
+# "(phased N%)" suffix, which is not part of the version. Official versions
+# found are compared with dpkg semantics and the highest is printed.
 # LC_ALL=C keeps the field name stable.
 candidate_of() {
-    LC_ALL=C "${AEROFTP_APT_CACHE:-apt-cache}" policy "$1" 2>/dev/null |
-        awk '
-            /^[ \t]*Candidate:/ { candidate = $2; next }
-            /^[ \t]*Version table:/ { in_table = 1; next }
-            {
-                if (!in_table) next
-                if ($1 == "***" && NF == 3 && $3 ~ /^-?[0-9]+$/) { block = $2; next }
-                if (NF == 2 && $2 ~ /^-?[0-9]+$/) { block = $1; next }
-                if (block == candidate && candidate != "" && candidate != "(none)" && $NF == "Packages") {
-                    is_status = 0
-                    for (i = 1; i <= NF; i++) if ($i == "/var/lib/dpkg/status") is_status = 1
-                    if (!is_status) archive = 1
+    local versions="" version="" best=""
+    versions="$(
+        LC_ALL=C "${AEROFTP_APT_CACHE:-apt-cache}" policy "$1" 2>/dev/null |
+            awk '
+                /^[ \t]*Version table:/ { in_table = 1; next }
+                !in_table { next }
+                {
+                    if ($1 == "***") {
+                        if (block != "" && block != "(none)" && official) print block
+                        block = $2; official = 0; next
+                    }
+                    if (NF >= 2 && $1 ~ /^-?[0-9]+$/ && ($2 ~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\// || $2 ~ /\.(archive|security)\.ubuntu\.com(\/|$)/ || $2 == "/var/lib/dpkg/status")) {
+                        if (block != "" && $2 != "/var/lib/dpkg/status") {
+                            for (i = 1; i <= NF; i++) {
+                                host = $i
+                                sub(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//, "", host)
+                                sub(/\/.*/, "", host)
+                                sub(/:.*/, "", host)
+                                if (host == "archive.ubuntu.com" || host == "security.ubuntu.com" || host ~ /\.(archive|security)\.ubuntu\.com$/) official = 1
+                            }
+                        }
+                        next
+                    }
+                    if (NF == 2 && $2 ~ /^-?[0-9]+$/) {
+                        if (block != "" && block != "(none)" && official) print block
+                        block = $1; official = 0; next
+                    }
+                    if (NF == 4 && $2 == "(phased" && $3 ~ /^[0-9]+%\)$/ && $4 ~ /^-?[0-9]+$/) {
+                        if (block != "" && block != "(none)" && official) print block
+                        block = $1; official = 0; next
+                    }
                 }
-            }
-            END {
-                if (candidate == "(none)") print candidate
-                else if (candidate != "" && archive) print candidate
-            }
-        '
+                END {
+                    if (block != "" && block != "(none)" && official) print block
+                }
+            '
+    )" || versions=""
+    while IFS= read -r version || [ -n "$version" ]; do
+        [ -n "$version" ] || continue
+        if [ -z "$best" ] || dpkg --compare-versions "$version" gt "$best"; then
+            best="$version"
+        fi
+    done <<< "$versions"
+    if [ -n "$best" ]; then
+        printf '%s\n' "$best"
+    fi
 }
 
 # The body at the URL $1, into the file $2, in at most $3 tries (4 when
@@ -341,7 +373,10 @@ PY
 }
 
 # True when the verified cleartext InRelease $1 advertises
-# "Acquire-By-Hash: yes".
+# "Acquire-By-Hash: yes". Top-level fields are read throughout the
+# verified stanza: the field can follow the checksum sections (a real
+# Jammy InRelease puts it after them), whose continuation lines are not
+# top-level fields.
 inrelease_acquire_by_hash() {
     python3 - "$1" <<'PY'
 import sys
@@ -353,8 +388,8 @@ try:
 except (OSError, UnicodeError):
     sys.exit(2)
 for line in lines:
-    if line.lower().startswith("sha256:") or not line.strip():
-        break
+    if not line.strip():
+        continue
     if line[0] in " \t":
         continue
     if ":" in line:
@@ -609,23 +644,29 @@ for entry in entries:
     # Snapshot timestamps name whole seconds, so align the window first:
     # the first whole second at or after publication and the last whole
     # second before superseding. Truncating a fractional instant with
-    # strftime alone could name a second outside the window.
-    first_whole = published.replace(microsecond=0)
-    if published.microsecond:
-        first_whole += timedelta(seconds=1)
-    last_whole = None
-    if superseded is not None:
-        last_whole = superseded.replace(microsecond=0)
-        if last_whole == superseded:
-            last_whole -= timedelta(seconds=1)
-        if last_whole < first_whole:
-            continue
-    candidates = [first_whole + timedelta(seconds=60)]
-    if last_whole is not None:
-        candidates.append(first_whole + timedelta(seconds=int((last_whole - first_whole).total_seconds()) // 2))
-        candidates.append(last_whole - timedelta(seconds=60))
-    candidates.append(first_whole + timedelta(seconds=1))
-    candidates.append(first_whole)
+    # strftime alone could name a second outside the window. Arithmetic
+    # that overflows the representable date range (9999-12-31 with a
+    # fractional part, aligned up a second) skips this entry only; a
+    # later entry can still supply candidates.
+    try:
+        first_whole = published.replace(microsecond=0)
+        if published.microsecond:
+            first_whole += timedelta(seconds=1)
+        last_whole = None
+        if superseded is not None:
+            last_whole = superseded.replace(microsecond=0)
+            if last_whole == superseded:
+                last_whole -= timedelta(seconds=1)
+            if last_whole < first_whole:
+                continue
+        candidates = [first_whole + timedelta(seconds=60)]
+        if last_whole is not None:
+            candidates.append(first_whole + timedelta(seconds=int((last_whole - first_whole).total_seconds()) // 2))
+            candidates.append(last_whole - timedelta(seconds=60))
+        candidates.append(first_whole + timedelta(seconds=1))
+        candidates.append(first_whole)
+    except OverflowError:
+        continue
     for candidate in candidates:
         candidate = candidate.replace(microsecond=0)
         if candidate < first_whole:
@@ -647,7 +688,7 @@ PY
 # stanza on success, CHAIN_PROBLEM names the failed link on failure and
 # CHAIN_HARD is 1 when the signed chain itself is broken (a bad signature, a
 # hash or size mismatch, a malformed signed stanza) rather than a download
-# that simply did not answer.
+# that simply did not answer or a .dsc that is not served.
 CHAIN_POCKET=""
 CHAIN_PROBLEM=""
 CHAIN_HARD=0
@@ -796,9 +837,16 @@ verify_chain() {
             st=0
             fetch_dsc "$dsc_url" "$tmp_dsc" || st=$?
             if [ "$st" -eq 1 ]; then
-                CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $dsc_url: the signed Sources at $sources_url names it but that file is not served"
-                CHAIN_HARD=1
-                return 2
+                # A signed stanza naming a .dsc the server does not serve
+                # (404 or 410) is not a broken signed chain: signature,
+                # Suite/Codename and hash or size failures stay hard
+                # above and below, but this pair stays eligible for the
+                # Launchpad window and a complete signed snapshot, and a
+                # snapshot missing the .dsc likewise leaves the next
+                # snapshot candidate to try. Keep searching this chain,
+                # then report it as a soft failure.
+                first_transient="${first_transient:-source $src $srcver: $dsc_url is named by the signed Sources at $sources_url but is not served there, so that signed chain cannot verify it}"
+                continue
             fi
             if [ "$st" -ne 0 ]; then
                 first_transient="${first_transient:-source $src $srcver: the signed Ubuntu archive chain is broken at $dsc_url: the download did not answer after its retries}"

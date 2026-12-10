@@ -47,15 +47,18 @@ against the stanza, and its Source, Version and file list are checked as
 before; every file it lists comes from the same signed directory and is
 checked against the `.dsc`. When no current index lists the pair, or a
 signed current index lists it while the current pool no longer serves
-the `.dsc` or a later file it lists (HTTP 404/410), Launchpad's
+the `.dsc` or a later file it lists (HTTP 404/410, or another error
+status or no answer after the bounded fetch retries), Launchpad's
 `getPublishedSources` supplies only the publication metadata (series,
 pocket and publication window) of the exact pair in the primary archive,
 and the same signed chain is repeated against the Ubuntu snapshot
 archive at a timestamp inside that window, trying later timestamps in
-the window when a snapshot does not answer; a pool file that was served
-is discarded and the exact pair is restarted from a clean staging
-directory, while a checksum mismatch or other integrity failure is
-never retried that way. Launchpad never supplies source bytes or
+the window when a snapshot does not answer or its signed stanza's pool
+does not serve the `.dsc` or a later file it lists (HTTP 404/410, or
+another error status or no answer after the bounded fetch retries); a
+pool file that was served is discarded and the exact pair is restarted
+from a clean staging directory, while a signature, identity, SHA-256 or
+size failure is never retried that way. Launchpad never supplies source bytes or
 hashes. A verified `InRelease` cleartext and a parsed `Sources` index
 are cached for the run, so several source versions in one pocket do not
 download or verify the same index twice.
@@ -548,7 +551,7 @@ def parse_launchpad_time(value) -> dt.datetime | None:
         return None
     try:
         moment = dt.datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=dt.timezone.utc)
@@ -616,16 +619,20 @@ def launchpad_entries(source: str, version: str) -> list:
     return entries
 
 
-def resolve_signed_source(
+def iter_signed_resolutions(
     source: str, version: str, from_snapshot_only: bool = False, current_note: str = ''
-) -> Resolution:
-    """Where the signed chain proves one source version: the current
-    archive indexes first, then (only to obtain its publication window
-    from Launchpad) a snapshot timestamp inside that window. With
+):
+    """Yield each signed resolution of one source version in the order it
+    is tried: the current archive first, then every signed snapshot the
+    Launchpad publication window of the exact pair supplies. With
     `from_snapshot_only`, the current indexes are skipped and
     `current_note` names why (a signed current index whose pool no
-    longer serves a file it names). Fails naming the exact missing or
-    broken link."""
+    longer serves a file it names). A caller that tried the current
+    resolution and found its pool missing a file (NotFound), or not
+    serving it after the bounded fetch retries (Unavailable), resumes
+    this generator with `send()` carrying that note, which the failure
+    messages name; any other resume value is ignored. Exhaustion raises
+    Refused naming the exact missing or broken link."""
     series = os_series()
     if from_snapshot_only:
         current = current_note
@@ -634,9 +641,14 @@ def resolve_signed_source(
             pocket, directory, _component, checksums = locate_in_root(
                 ARCHIVE, pockets_for(series), source, version, series
             )
-            return Resolution(ARCHIVE, pocket, None, directory, checksums)
         except Miss as miss:
             current = str(miss)
+        else:
+            sent = yield Resolution(ARCHIVE, pocket, None, directory, checksums)
+            current = sent if isinstance(sent, str) and sent else (
+                f'the current index in {pocket} listed it but its pool does not serve '
+                'a file it names'
+            )
     try:
         entries = launchpad_entries(source, version)
     except Refused as e:
@@ -670,10 +682,17 @@ def resolve_signed_source(
     for entry in matching:
         pocket_name = entry_pocket(entry, series)
         pocket = series + POCKET_SUFFIX[pocket_name]
-        start = parse_launchpad_time(entry.get('date_published'))
-        end = parse_launchpad_time(entry.get('date_superseded'))
-        bad_superseded = bool(entry.get('date_superseded')) and end is None
-        stamps = snapshot_timestamps(start, end) if start is not None and not bad_superseded else []
+        try:
+            start = parse_launchpad_time(entry.get('date_published'))
+            end = parse_launchpad_time(entry.get('date_superseded'))
+            bad_superseded = bool(entry.get('date_superseded')) and end is None
+            stamps = snapshot_timestamps(start, end) if start is not None and not bad_superseded else []
+        except OverflowError:
+            # Only this entry's window arithmetic overflows (rounding a
+            # fractional second up past the last representable moment,
+            # for example): skip the entry and try a later valid one
+            # rather than discarding the whole API response.
+            stamps = []
         if not stamps:
             window_problems.append(
                 f'the pocket {pocket_name} entry gives no usable publication window '
@@ -699,7 +718,7 @@ def resolve_signed_source(
                 # the window may still verify, and is named if none does.
                 snapshot_problems.append(f'snapshot {stamp} ({root}/, pocket {pocket}): {e}')
                 continue
-            return Resolution(root, found_pocket, stamp, directory, checksums)
+            yield Resolution(root, found_pocket, stamp, directory, checksums)
     if not usable:
         raise Refused(
             f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
@@ -711,6 +730,14 @@ def resolve_signed_source(
         f'no snapshot inside the Launchpad publication window verified it '
         f'({"; ".join(snapshot_problems)})'
     )
+
+
+def resolve_signed_source(
+    source: str, version: str, from_snapshot_only: bool = False, current_note: str = ''
+) -> Resolution:
+    """The first signed resolution of one source version: see
+    iter_signed_resolutions for the order and the failure messages."""
+    return next(iter_signed_resolutions(source, version, from_snapshot_only, current_note))
 
 
 def resolution_label(resolution: Resolution) -> str:
@@ -819,31 +846,54 @@ def archive_with_resolution(source: str, version: str, work: Path, resolution: R
     return tar_path
 
 
+def clear_staging(work: Path, source: str, version: str) -> None:
+    """Discard the partial staging folder (and tar, if one was started) of
+    one source version, leaving `work` clean for the next resolution."""
+    name = asset_name(source, version)
+    shutil.rmtree(work / name[: -len('.tar')], ignore_errors=True)
+    (work / name).unlink(missing_ok=True)
+
+
 def archive(source: str, version: str, work: Path) -> Path:
     """The tar of one source version, proved through the signed chain. A
-    signed current index can remain cached while the current pool stops
-    serving its `.dsc` or a later file it lists (HTTP 404/410): then the
-    staging folder is discarded, the exact pair is resolved again
-    through a signed snapshot, and the tar is restarted clean. A
-    checksum mismatch or any other integrity failure is not retried
-    through a snapshot, and a pool file missing under a snapshot
-    resolution is not retried either."""
-    resolution = resolve_signed_source(source, version)
-    try:
-        return archive_with_resolution(source, version, work, resolution)
-    except NotFound as e:
-        if resolution.timestamp is not None:
+    signed index can remain cached while its pool stops serving its
+    `.dsc` or a later file it lists, or does not serve one after the
+    bounded fetch retries (HTTP 404/410, or another error status or no
+    answer): then the staging folder is discarded, the exact pair moves
+    on to the next signed snapshot resolution inside its publication
+    window, and the tar is restarted clean, until one resolution
+    produces a complete tar. That applies to the current archive (whose
+    pool can stop serving a file its signed index still lists, or fail
+    it transiently after the bounded retries) and to every snapshot
+    resolution in turn. A signature, identity, SHA-256 or size failure
+    is not retried through another resolution: it refuses at once."""
+    resolutions = iter_signed_resolutions(source, version)
+    started = False
+    sent = None
+    snapshot_pool_problems: list[str] = []
+    while True:
+        try:
+            resolution = resolutions.send(sent) if started else next(resolutions)
+            started = True
+        except Refused as e:
+            if snapshot_pool_problems:
+                raise Refused(
+                    f'{e}; a signed snapshot was set aside because its pool does not serve '
+                    f'a file it names ({"; ".join(snapshot_pool_problems)})'
+                ) from e
             raise
-        shutil.rmtree(work / asset_name(source, version)[: -len('.tar')], ignore_errors=True)
-        (work / asset_name(source, version)).unlink(missing_ok=True)
-        snapshot = resolve_signed_source(
-            source, version, from_snapshot_only=True,
-            current_note=(
-                f'the current index in {resolution.pocket} listed it but its pool does not serve '
-                f'a file it names ({e})'
-            ),
-        )
-        return archive_with_resolution(source, version, work, snapshot)
+        try:
+            return archive_with_resolution(source, version, work, resolution)
+        except (NotFound, Unavailable) as e:
+            clear_staging(work, source, version)
+            if resolution.timestamp is None:
+                sent = (
+                    f'the current index in {resolution.pocket} listed it but its pool does not serve '
+                    f'a file it names ({e})'
+                )
+            else:
+                sent = None
+                snapshot_pool_problems.append(f'{resolution_label(resolution)}: {e}')
 
 
 def release_by_tag(repo: str, tag: str) -> dict | None:

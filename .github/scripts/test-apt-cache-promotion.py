@@ -171,7 +171,7 @@ class OnlyUpgradeInput(unittest.TestCase):
         self.assertIn('if [ "${APT_SKIP_UPDATE:-false}" != \'true\' ]; then', script)
         self.assertIn("APT_ARCHIVES,APT_SKIP_UPDATE", script)
 
-    def run_real_install_phase(self, skip_update):
+    def run_real_install_phase(self, skip_update, only_upgrade=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake_bin = root / "bin"
@@ -212,8 +212,14 @@ class OnlyUpgradeInput(unittest.TestCase):
                 env.pop("APT_SKIP_UPDATE", None)
             else:
                 env["APT_SKIP_UPDATE"] = skip_update
+            env["APT_ONLY_UPGRADE"] = "true" if only_upgrade else "false"
+            install_args = (
+                ["--no-remove", "--only-upgrade", "libgtk-3-0"]
+                if only_upgrade
+                else ["libgtk-3-0"]
+            )
             done = subprocess.run(
-                ["bash", str(SCRIPT), "install", "libgtk-3-0"],
+                ["bash", str(SCRIPT), "install", *install_args],
                 env=env,
                 cwd=root,
                 capture_output=True,
@@ -232,6 +238,18 @@ class OnlyUpgradeInput(unittest.TestCase):
         self.assertEqual(len(installs), 1, calls)
         self.assertIn("libgtk-3-0", installs[0])
 
+    def test_skip_update_and_only_upgrade_true_reach_install_without_update(self):
+        calls = self.run_real_install_phase("true", only_upgrade=True)
+        self.assertFalse(
+            any(call == "update" or call.startswith("update ") for call in calls),
+            calls,
+        )
+        installs = [call for call in calls if call.startswith("install ")]
+        self.assertEqual(len(installs), 1, calls)
+        self.assertIn("--no-remove", installs[0])
+        self.assertIn("--only-upgrade", installs[0])
+        self.assertIn("libgtk-3-0", installs[0])
+
     def test_unset_or_false_skip_update_updates_before_install(self):
         for skip_update in (None, "false"):
             with self.subTest(skip_update=skip_update):
@@ -241,6 +259,8 @@ class OnlyUpgradeInput(unittest.TestCase):
                 self.assertEqual(len(updates), 1, calls)
                 self.assertEqual(len(installs), 1, calls)
                 self.assertLess(updates[0], installs[0])
+                self.assertNotIn("--no-remove", calls[installs[0]])
+                self.assertNotIn("--only-upgrade", calls[installs[0]])
 
 
 if __name__ == "__main__":
