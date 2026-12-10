@@ -2278,6 +2278,7 @@
             "discoverPuter": "Skýjageymsla Puter um WebDAV (200 MB ókeypis, ekkert kort)",
             "discoverLifetimeCloud": "LifetimeCloud geymsla í gegnum WebDAV (1 GB ókeypis, ekkert kort)",
             "discoverCoritan": "Coritan Object Storage: S3-samhæfð geymsla á 6 svæðum (10 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
+            "discoverMurena": "Murena Workspace (1 GB ókeypis, Nextcloud-byggt, EU)",
             "discover4sharedWebdav": "4shared skýjageymsla um WebDAV",
             "discoverFilenDesktopS3": "Staðbundin S3-samhæfð brú að innskráðu Filen Desktop tilviki. Sjálfgefin gátt 1800, keyrir á 127.0.0.1 um local.s3.filen.io. Slóðarmiðuð vistfangagerð; hver efsta stigs mappa á Filen drifinu þínu er bucket.",
             "discoverFilenDesktopWebdav": "Staðbundin WebDAV brú að innskráðu Filen Desktop tilviki. Sjálfgefin gátt 1900, keyrir á 127.0.0.1 um local.webdav.filen.io.",
@@ -6323,7 +6324,10 @@
             "pastedObscuredHint": "Veldu „Límt úr rclone.conf“ aðeins ef þú afritaðir þetta gildi úr rclone.conf-skrá, þar sem rclone geymir það hulið.",
             "formNotRecorded": "Ekki skráð: þetta gildi var vistað áður en AeroFTP spurði. Veldu hvernig það var slegið inn; gildi sem AeroFTP flutti inn úr rclone.conf var vistað sem slegið inn.",
             "secretFormTyped": "Slegið inn",
-            "secretFormChangeConfirm": "Þetta breytir því hvernig vistaða gildið er lesið, og þar með lyklinum sem opnar skrárnar: aðeins rétt val opnar þær. Breyta þessu vali?"
+            "secretFormChangeConfirm": "Þetta breytir því hvernig vistaða gildið er lesið, og þar með lyklinum sem opnar skrárnar: aðeins rétt val opnar þær. Breyta þessu vali?",
+            "undecryptedTitle": "Sumar færslur afkóðast ekki",
+            "undecryptedBody": "{count} af {total} færslum í dulrituðu möppunni afkóðast ekki: það eru skrár sem voru ekki dulritaðar, eða skrár dulritaðar með öðru lykilorði. Þær haldast faldar á meðan dulritaða sýnin er í gangi.",
+            "undecryptedRcloneHint": "Ef allar ættu að afkóðast skaltu athuga hvort lykilorðið og saltið voru slegin inn handvirkt eða límd úr rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Aðgerð í gangi",

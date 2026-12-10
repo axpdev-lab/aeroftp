@@ -2278,6 +2278,7 @@
             "discoverPuter": "Stocare cloud Puter prin WebDAV (200 MB gratuit, fără card)",
             "discoverLifetimeCloud": "Stocare LifetimeCloud prin WebDAV (1 GB gratuit, fără card)",
             "discoverCoritan": "Coritan Object Storage: stocare compatibilă S3 în 6 regiuni (10 GB gratuit, fără card)",
+            "discoverMurena": "Murena Workspace (1 GB gratuit, bazat pe Nextcloud, EU)",
             "discover4sharedWebdav": "Stocare în cloud 4shared prin WebDAV",
             "discoverFilenDesktopS3": "Punte locală compatibilă S3 către o instanță Filen Desktop autentificată. Port implicit 1800, rulează pe 127.0.0.1 prin local.s3.filen.io. Adresare în stil cale; fiecare dosar de nivel superior din unitatea ta Filen este un bucket.",
             "discoverFilenDesktopWebdav": "Punte WebDAV locală către o instanță Filen Desktop autentificată. Port implicit 1900, rulează pe 127.0.0.1 prin local.webdav.filen.io.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Alegeți „Lipit din rclone.conf” doar dacă ați copiat această valoare dintr-un fișier rclone.conf, unde rclone o păstrează obscurizată.",
             "formNotRecorded": "Neînregistrat: această valoare a fost salvată înainte ca AeroFTP să întrebe. Alegeți cum a fost introdusă; o valoare pe care AeroFTP a importat-o din rclone.conf a fost salvată ca „Tastat”.",
             "secretFormTyped": "Tastat",
-            "secretFormChangeConfirm": "Aceasta schimbă modul în care este citită valoarea salvată și, prin urmare, cheia cu care se deschid fișierele: doar alegerea corectă le deschide. Schimbați această alegere?"
+            "secretFormChangeConfirm": "Aceasta schimbă modul în care este citită valoarea salvată și, prin urmare, cheia cu care se deschid fișierele: doar alegerea corectă le deschide. Schimbați această alegere?",
+            "undecryptedTitle": "Unele intrări nu se decriptează",
+            "undecryptedBody": "{count} din {total} intrări din folderul criptat nu se decriptează: sunt fișiere care nu au fost criptate sau fișiere criptate cu o altă parolă. Rămân ascunse cât timp vizualizarea criptată este activă.",
+            "undecryptedRcloneHint": "Dacă toate ar trebui să se decripteze, verificați dacă parola și salt-ul au fost tastate sau lipite din rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operațiune în curs",

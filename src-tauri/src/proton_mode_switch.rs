@@ -3395,6 +3395,7 @@ mod tests {
     #[cfg(unix)]
     fn a_history_not_written_releases_the_hold_and_changes_nothing() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: libc::geteuid() has no arguments or preconditions; as root chmod cannot block the write, so the test skips itself here.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("running as root: chmod cannot block the write, skipping");
             return;
@@ -3495,6 +3496,7 @@ mod tests {
         // A history file written before the AeroCloud write cannot be
         // removed again (not as root, which chmod does not stop).
         #[cfg(unix)]
+        // SAFETY: libc::geteuid() has no arguments or preconditions; non-root is exactly when the read-only directory below makes the removal fail as intended.
         if unsafe { libc::geteuid() } != 0 {
             let f = fixture();
             write_index(

@@ -2278,6 +2278,7 @@
             "discoverPuter": "Puter-molnlagring via WebDAV (200 MB gratis, inget kort)",
             "discoverLifetimeCloud": "LifetimeCloud-lagring via WebDAV (1 GB gratis, inget kort)",
             "discoverCoritan": "Coritan Object Storage: S3-kompatibel lagring i 6 regioner (10 GB gratis, inget kort krävs)",
+            "discoverMurena": "Murena Workspace (1 GB gratis, Nextcloud-baserad, EU)",
             "discover4sharedWebdav": "4shared molnlagring via WebDAV",
             "discoverFilenDesktopS3": "Lokal S3-kompatibel brygga till en inloggad Filen Desktop-instans. Standardport 1800, körs på 127.0.0.1 via local.s3.filen.io. Sökvägsbaserad adressering; varje mapp på översta nivån i din Filen-enhet är en bucket.",
             "discoverFilenDesktopWebdav": "Lokal WebDAV-brygga till en inloggad Filen Desktop-instans. Standardport 1900, körs på 127.0.0.1 via local.webdav.filen.io.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Välj ”Inklistrat från rclone.conf” endast om du kopierade värdet från en rclone.conf-fil, där rclone lagrar det maskerat.",
             "formNotRecorded": "Inte registrerat: värdet sparades innan AeroFTP frågade. Välj hur det angavs; ett värde som AeroFTP importerade från rclone.conf sparades som ”Inskriven”.",
             "secretFormTyped": "Inskriven",
-            "secretFormChangeConfirm": "Detta ändrar hur det sparade värdet läses, och därmed nyckeln som filerna öppnas med: bara rätt val öppnar dem. Ändra detta val?"
+            "secretFormChangeConfirm": "Detta ändrar hur det sparade värdet läses, och därmed nyckeln som filerna öppnas med: bara rätt val öppnar dem. Ändra detta val?",
+            "undecryptedTitle": "Vissa poster dekrypteras inte",
+            "undecryptedBody": "{count} av {total} poster i den krypterade mappen dekrypteras inte: det är filer som inte krypterades, eller filer krypterade med ett annat lösenord. De förblir dolda medan den krypterade vyn är på.",
+            "undecryptedRcloneHint": "Om alla borde dekrypteras, kontrollera om lösenordet och saltet skrevs in manuellt eller klistrades in från rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Åtgärd pågår",

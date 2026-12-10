@@ -489,6 +489,7 @@ mod tests {
     #[tokio::test]
     async fn probe_contract_peer_cannot_hide_an_unreadable_item() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: libc::geteuid() has no arguments or preconditions; as root the mode 0400 directory stays readable, so the test skips itself here.
         if unsafe { libc::geteuid() } == 0 {
             return;
         }

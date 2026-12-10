@@ -1388,6 +1388,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("pipe");
         let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: c_path is a CString built from the tempdir fifo path, NUL-terminated and alive for the call; 0o644 is a plain mode value.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
         std::fs::write(dir.path().join("file.txt"), b"abc").unwrap();
         let mut provider = super::DirectoryProvider::local(dir.path().to_path_buf());
@@ -1578,6 +1579,7 @@ mod tests {
     #[tokio::test]
     async fn probe_contract_directory_cannot_hide_an_unreadable_item() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: libc::geteuid() has no arguments or preconditions; as root the mode 0400 directory stays readable, so the test skips itself here.
         if unsafe { libc::geteuid() } == 0 {
             return;
         }

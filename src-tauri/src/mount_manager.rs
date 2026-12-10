@@ -1942,6 +1942,7 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
         false
     } else {
         #[cfg(unix)]
+        // SAFETY: entry.pid is checked > 0, SIGTERM is a valid signal number, and kill takes no pointers.
         unsafe {
             if entry.pid > 0 {
                 // Graceful: send SIGTERM, the CLI shutdown_signal handler unmounts.
@@ -2999,6 +3000,7 @@ mod tests {
     #[test]
     fn an_unreadable_registry_dir_is_an_error_not_a_default() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: libc::geteuid() has no arguments or preconditions; as root chmod cannot block the read, so the test skips itself here.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("running as root: chmod cannot block the read, skipping");
             return;
@@ -3273,6 +3275,7 @@ mod tests {
     #[test]
     fn a_failed_stub_write_is_an_error_not_swallowed() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: libc::geteuid() has no arguments or preconditions; as root chmod cannot block the write, so the test skips itself here.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("running as root: chmod cannot block the write, skipping");
             return;
@@ -3328,6 +3331,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
+        // SAFETY: libc::geteuid() has no arguments or preconditions; as root chmod cannot block the write, so the test skips itself here.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("running as root: chmod cannot block the write, skipping");
             return;

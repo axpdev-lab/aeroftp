@@ -2278,6 +2278,7 @@
             "discoverPuter": "Shranjevanje v oblaku Puter prek WebDAV-a (200 MB brezplačno, brez kartice)",
             "discoverLifetimeCloud": "Shramba LifetimeCloud prek WebDAV (1 GB brezplačno, brez kartice)",
             "discoverCoritan": "Coritan Object Storage: shramba, združljiva z S3, v 6 regijah (10 GB brezplačno, brez kartice)",
+            "discoverMurena": "Murena Workspace (1 GB brezplačno, temelji na Nextcloud, EU)",
             "discover4sharedWebdav": "Shramba v oblaku 4shared prek WebDAV",
             "discoverFilenDesktopS3": "Lokalni most, združljiv s S3, do prijavljenega primerka Filen Desktop. Privzeta vrata 1800, deluje na 127.0.0.1 prek local.s3.filen.io. Naslavljanje v slogu poti; vsaka mapa najvišje ravni na vašem pogonu Filen je bucket.",
             "discoverFilenDesktopWebdav": "Lokalni WebDAV most do prijavljenega primerka Filen Desktop. Privzeta vrata 1900, deluje na 127.0.0.1 prek local.webdav.filen.io.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Izberite »Prilepljeno iz rclone.conf« samo, če ste to vrednost kopirali iz datoteke rclone.conf, v kateri jo rclone hrani zakrito.",
             "formNotRecorded": "Ni zabeleženo: ta vrednost je bila shranjena, preden je AeroFTP to vprašal. Izberite, kako je bila vnesena; vrednost, ki jo je AeroFTP uvozil iz rclone.conf, je bila shranjena kot „Vtipkano“.",
             "secretFormTyped": "Vtipkano",
-            "secretFormChangeConfirm": "To spremeni način branja shranjene vrednosti in s tem ključ, s katerim se datoteke odprejo: odpre jih le pravilna izbira. Želite spremeniti to izbiro?"
+            "secretFormChangeConfirm": "To spremeni način branja shranjene vrednosti in s tem ključ, s katerim se datoteke odprejo: odpre jih le pravilna izbira. Želite spremeniti to izbiro?",
+            "undecryptedTitle": "Nekaterih vnosov ni mogoče dešifrirati",
+            "undecryptedBody": "{count} od {total} vnosov v šifrirani mapi se ne dešifrira: to so datoteke, ki niso bile šifrirane, ali datoteke, šifrirane z drugim geslom. Ostanejo skrite, dokler je šifrirani pogled vklopljen.",
+            "undecryptedRcloneHint": "Če bi se morali dešifrirati vsi, preverite, ali sta bila geslo in sol vtipkana ročno ali prilepljena iz rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operacija poteka",

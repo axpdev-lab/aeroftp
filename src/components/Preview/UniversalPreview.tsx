@@ -16,9 +16,9 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { X, Download, ChevronLeft, ChevronRight, ExternalLink, Pencil, FileText } from 'lucide-react';
-import { UniversalPreviewProps, PreviewFileData } from './types';
-import { getPreviewCategory, formatFileSize, getCategoryIcon, isSourceViewable } from './utils/fileTypes';
+import { X, Download, ChevronLeft, ChevronRight, Pencil, FileText } from 'lucide-react';
+import { UniversalPreviewProps } from './types';
+import { getPreviewCategory, formatFileSize, isSourceViewable } from './utils/fileTypes';
 import { ImageViewer } from './viewers/ImageViewer';
 import { AudioPlayer } from './viewers/AudioPlayer';
 import { VideoPlayer } from './viewers/VideoPlayer';
