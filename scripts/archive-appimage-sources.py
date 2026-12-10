@@ -30,16 +30,27 @@ nothing that names it: it is deleted. So a version stays downloadable for at
 least three years after the last release that ships it, which is what the
 offer promises.
 
-Launchpad is not the only place these files are published: when it does not
-serve a file (no answer, or an error status other than a 404), the file is
-fetched instead from the Ubuntu archive pool
-(archive.ubuntu.com/ubuntu/pool), which serves the same `.dsc` and the same
-files for current versions, and once it has, the rest of the run goes
-straight to the pool (a file the pool lacks gets one more Launchpad try).
-The bytes are checked the same way whichever host they
-came from: the `.dsc`'s Source and Version, and every listed file's SHA-256
-and size. A Launchpad 404 still refuses at once: the version is not in the
-archive.
+Every source version is proved through the signed Ubuntu archive chain
+before it is archived: the series is the `VERSION_CODENAME` of the runner
+(`jammy` on CI), its pockets are the series, `<series>-updates` and
+`<series>-security`, and each pocket's `InRelease` is verified with
+`gpgv` against the Ubuntu archive keyring in the one operation that also
+extracts its cleartext. Hashes are read only from that verified cleartext:
+they name each component's `Sources.xz`, whose own SHA-256 and size are
+checked before `xz -dc` decompresses it, and the stanza it carries for the
+exact source and version gives the signed pool directory and the signed
+SHA-256 and size of the `.dsc`. The `.dsc` is downloaded from that
+directory, checked against the stanza, and its Source, Version and file
+list are checked as before; every file it lists comes from the same signed
+directory and is checked against the `.dsc`. When no current index lists
+the pair, Launchpad's `getPublishedSources` supplies only the publication
+metadata (series, pocket and publication window) of the exact pair in the
+primary archive, and the same signed chain is repeated against the Ubuntu
+snapshot archive at a timestamp inside that window, trying later
+timestamps in the window when a snapshot does not answer. Launchpad never
+supplies source bytes or hashes. A verified `InRelease` cleartext and a
+parsed `Sources` index are cached for the run, so several source versions
+in one pocket do not download or verify the same index twice.
 
 Usage: archive-appimage-sources.py <folder with this release's AppImage> <AeroFTP version>
 Reads GITHUB_REPOSITORY, GITHUB_REF_NAME and GITHUB_SHA; gh reads GH_TOKEN.
@@ -67,8 +78,11 @@ of this release names the archive.
 
 For the tests only: AEROFTP_SRC_FETCH (a command run as `<command> <url>
 <file>` that writes the body to <file> and prints the HTTP status),
-AEROFTP_SRC_BACKOFF (seconds between tries, 5 by default) and AEROFTP_TODAY
-(YYYY-MM-DD). Tests: .github/scripts/test_archive_appimage_sources.py
+AEROFTP_SRC_BACKOFF (seconds between tries, 5 by default), AEROFTP_TODAY
+(YYYY-MM-DD), AEROFTP_OS_RELEASE (the os-release file to read
+VERSION_CODENAME from) and AEROFTP_ARCHIVE_KEYRING (the keyring gpgv
+verifies InRelease files with, instead of the Ubuntu archive keyring).
+Tests: .github/scripts/test_archive_appimage_sources.py
 """
 
 from __future__ import annotations
@@ -85,18 +99,26 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections import namedtuple
 from pathlib import Path
 
 TAG = 'appimage-sources'
 MANIFEST = 'SOURCES.json'
 LIST_IN_APPIMAGE = 'usr/share/doc/BUNDLED-LIBRARIES.txt'
-SOURCEFILES = 'https://launchpad.net/ubuntu/+archive/primary/+sourcefiles'
-POOL = 'https://archive.ubuntu.com/ubuntu/pool'
-POOL_COMPONENTS = ('main', 'universe', 'restricted', 'multiverse')
-# Set for the rest of the run once Launchpad does not serve a file: every
-# later file goes straight to the Ubuntu archive pool.
-LAUNCHPAD_DOWN = False
+ARCHIVE = 'https://archive.ubuntu.com/ubuntu'
+SNAPSHOT = 'https://snapshot.ubuntu.com/ubuntu'
+LAUNCHPAD_API = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true'
+COMPONENTS = ('main', 'universe', 'restricted', 'multiverse')
+POCKET_SUFFIX = {'Release': '', 'Updates': '-updates', 'Security': '-security'}
+# Per-run caches of the signed chain: verified InRelease cleartext by
+# (archive root, pocket), and parsed Sources stanzas by (archive root,
+# pocket, component). A pair in a cached index does not make the run
+# download or verify that index again.
+INRELEASE_CACHE: dict[tuple[str, str], str] = {}
+SOURCES_CACHE: dict[tuple[str, str, str], dict[tuple[str, str], dict[str, list[str]] | None]] = {}
+Resolution = namedtuple('Resolution', ('root', 'pocket', 'timestamp', 'directory', 'checksums'))
 # Three years, and 30 days of margin, after the last release that bundles it.
 KEEP_AFTER_LAST_RELEASE = dt.timedelta(days=3 * 365 + 1 + 30)
 STATE_OPEN = '<!-- appimage-sources-state'
@@ -122,6 +144,12 @@ class Refused(Exception):
 class Unavailable(Refused):
     """The host did not serve the file after every try: no answer, or an error
     status other than 404/410."""
+
+
+class Miss(Exception):
+    """One link of the signed chain does not list this pair (or could not be
+    fetched): the search goes on to the next pocket, component or snapshot
+    timestamp, and the reason is named if none of them lists it."""
 
 
 def gh(*args: str) -> subprocess.CompletedProcess:
@@ -159,15 +187,63 @@ def asset_name(source: str, version: str) -> str:
     return re.sub(r'[^A-Za-z0-9._-]', '_', base) + '.tar'
 
 
-def pool_folder(source: str) -> str:
-    """Where the Ubuntu archive pool keeps a source package, its component
-    still open: the first four characters of a `lib...` name, else its first
-    character (the Debian pool layout)."""
-    prefix = source[:4] if source.startswith('lib') and len(source) > 3 else source[0]
-    return f'{POOL}/{{component}}/{prefix}/{source}'
+def os_series() -> str:
+    """VERSION_CODENAME of the runner, from /etc/os-release (or the
+    AEROFTP_OS_RELEASE file the tests give): the series whose pockets are
+    searched, `jammy` on CI."""
+    path = os.environ.get('AEROFTP_OS_RELEASE') or '/etc/os-release'
+    try:
+        text = Path(path).read_text(encoding='utf-8', errors='replace')
+    except OSError as e:
+        raise Refused(f'cannot read VERSION_CODENAME from {path}: {e.strerror or e}')
+    for line in text.splitlines():
+        key, sep, value = line.strip().partition('=')
+        if sep and key.strip() == 'VERSION_CODENAME':
+            series = value.strip().strip('"').strip("'")
+            if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', series):
+                return series
+            break
+    raise Refused(f'{path} has no usable VERSION_CODENAME: cannot tell which Ubuntu series to search')
 
 
-def fetch(url: str, out: Path, what: str = 'Launchpad', tries: int = 4) -> None:
+def pockets_for(series: str) -> tuple[str, ...]:
+    """The pockets searched for a series, in order."""
+    return (series, f'{series}-updates', f'{series}-security')
+
+
+def parse_stanzas(text: str) -> list[dict[str, list[str]]]:
+    """Deb822 stanzas of `text`: field names lowercased, continuation lines
+    joined to their field. Used only for the verified InRelease cleartext
+    and for a Sources index whose hash the cleartext signed."""
+    stanzas: list[dict[str, list[str]]] = []
+    current: dict[str, list[str]] = {}
+    field: str | None = None
+    for line in text.splitlines():
+        if not line.strip():
+            if current:
+                stanzas.append(current)
+            current, field = {}, None
+        elif line[0] in ' \t' and field:
+            current[field].append(line.strip())
+        elif ':' in line:
+            key, _, value = line.partition(':')
+            field = key.strip().lower()
+            current[field] = [value.strip()] if value.strip() else []
+        else:
+            field = None
+    if current:
+        stanzas.append(current)
+    return stanzas
+
+
+def safe_relative(path: str) -> bool:
+    """A plain relative path with no empty, `.` or `..` part and no backslash."""
+    return bool(path) and not path.startswith('/') and '\\' not in path and all(
+        part not in ('', '.', '..') for part in path.split('/')
+    )
+
+
+def fetch(url: str, out: Path, what: str = 'the Ubuntu archive', tries: int = 4) -> None:
     """The body of url into out, `tries` tries; a 404/410 refuses, any other failure
     is Unavailable. The socket timeout is per operation, so a large file still
     downloads."""
@@ -195,51 +271,371 @@ def fetch(url: str, out: Path, what: str = 'Launchpad', tries: int = 4) -> None:
     raise Unavailable(f'{what} did not serve {url} after {tries} tries ({"no answer" if code == "000" else "last HTTP " + code})')
 
 
-def fetch_file(source: str, version: str, name: str, out: Path, origins: set[str]) -> None:
-    """One file of a source version into out: from Launchpad, or from the
-    Ubuntu archive pool when Launchpad does not serve it (no answer, or an
-    error status other than 404/410). A file from the pool passes the same
-    checks as one from Launchpad, so any such failure may fall back; a 404 or
-    410 means the version is not in the archive, and refuses. `origins`
-    collects where the files of the version came from."""
-    global LAUNCHPAD_DOWN
-    url = f'{SOURCEFILES}/{source}/{version}/{name}'
-    launchpad = 'Launchpad was skipped after it failed earlier in this run'
-    if not LAUNCHPAD_DOWN:
+def verified_inrelease(root: str, pocket: str) -> str:
+    """The cleartext of the InRelease of `pocket` under `root`, verified and
+    extracted in one gpgv operation. Cached per run. A fetch failure is a
+    Miss (another pocket or snapshot may still list the pair); a signature
+    that does not verify with the Ubuntu archive keyring refuses at once,
+    naming the InRelease URL."""
+    key = (root, pocket)
+    if key in INRELEASE_CACHE:
+        return INRELEASE_CACHE[key]
+    url = f'{root}/dists/{pocket}/InRelease'
+    keyring = os.environ.get('AEROFTP_ARCHIVE_KEYRING') or '/usr/share/keyrings/ubuntu-archive-keyring.gpg'
+    gpgv = shutil.which('gpgv')
+    if gpgv is None:
+        raise Refused(f'gpgv is not installed: cannot verify the Ubuntu archive signature of {url}')
+    with tempfile.TemporaryDirectory() as tmp:
+        signed, cleartext = Path(tmp) / 'InRelease', Path(tmp) / 'InRelease.cleartext'
         try:
-            fetch(url, out)
-        except Unavailable as e:
-            LAUNCHPAD_DOWN = True
-            launchpad = str(e)
-        else:
-            origins.add('launchpad')
-            return
-    folder = pool_folder(source)
-    tried = []
-    for component in POOL_COMPONENTS:
-        try:
-            fetch(f'{folder.format(component=component)}/{name}', out, what='the Ubuntu archive pool', tries=2)
+            fetch(url, signed)
         except Refused as e:
-            tried.append(f'{component}: {e}')
-            continue
-        origins.add('pool')
-        return
-    if LAUNCHPAD_DOWN and launchpad.startswith('Launchpad was skipped'):
-        # The pool lacks it and Launchpad was only presumed down: one more try
-        # there before the job stops, so a passing failure on another file
-        # does not refuse a version only Launchpad still serves.
+            raise Miss(str(e)) from e
+        done = subprocess.run(
+            [gpgv, '--keyring', keyring, '--output', str(cleartext), str(signed)],
+            capture_output=True, text=True,
+        )
+        if done.returncode != 0 or not cleartext.is_file():
+            detail = ' '.join((done.stderr or done.stdout).split())
+            raise Refused(
+                f'InRelease at {url} did not verify with the Ubuntu archive keyring {keyring}: '
+                f'bad or missing signature' + (f' ({detail})' if detail else '')
+            )
+        text = cleartext.read_text(encoding='utf-8', errors='replace')
+    INRELEASE_CACHE[key] = text
+    return text
+
+
+def inrelease_hashes(text: str, root: str, pocket: str) -> dict[str, tuple[str, int]]:
+    """{path: (sha256, size)} of the SHA256 field of a verified InRelease
+    cleartext. Nothing outside that cleartext is ever parsed for hashes."""
+    url = f'{root}/dists/{pocket}/InRelease'
+    stanzas = parse_stanzas(text)
+    if not stanzas or 'sha256' not in stanzas[0]:
+        raise Miss(f'the verified InRelease at {url} has no SHA256 field')
+    hashes: dict[str, tuple[str, int]] = {}
+    for entry in stanzas[0]['sha256']:
+        parts = entry.split()
+        if len(parts) != 3 or not re.fullmatch(r'[0-9a-f]{64}', parts[0]) or not parts[1].isdigit():
+            raise Refused(f'cannot read this SHA256 line of the verified InRelease at {url}: {entry!r}')
+        if not safe_relative(parts[2]):
+            raise Refused(f'the verified InRelease at {url} names an unsafe path: {parts[2]!r}')
+        if parts[2] in hashes:
+            raise Refused(f'the verified InRelease at {url} lists {parts[2]} twice')
+        hashes[parts[2]] = (parts[0], int(parts[1]))
+    if not hashes:
+        raise Miss(f'the verified InRelease at {url} has an empty SHA256 field')
+    return hashes
+
+
+def verified_sources(
+    root: str, pocket: str, component: str, entry: tuple[str, int]
+) -> dict[tuple[str, str], dict[str, list[str]] | None]:
+    """The stanzas of one component's Sources.xz, downloaded from under
+    dists/<pocket>/, checked against the verified InRelease (SHA-256 and
+    size), decompressed with `xz -dc` and parsed. Cached per run; a stanza
+    pair seen twice maps to None. A transient fetch failure is a Miss; a
+    file the signed InRelease names but the archive does not serve, or a
+    hash or size mismatch against the signed InRelease, refuses at once."""
+    key = (root, pocket, component)
+    if key in SOURCES_CACHE:
+        return SOURCES_CACHE[key]
+    want_sha, want_size = entry
+    url = f'{root}/dists/{pocket}/{component}/source/Sources.xz'
+    xz = shutil.which('xz')
+    if xz is None:
+        raise Refused(f'xz is not installed: cannot decompress the signed Sources.xz at {url}')
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'Sources.xz'
         try:
-            fetch(url, out, tries=1)
+            fetch(url, path)
         except Unavailable as e:
-            launchpad = f'Launchpad was skipped after it failed earlier in this run, then {e}'
-        else:
-            origins.add('launchpad')
-            return
-    raise Refused(
-        f'cannot fetch {name} of {source} {version}: {launchpad}; '
-        f'the Ubuntu archive pool did not serve it ({"; ".join(tried)}); '
-        'run the publish again when Launchpad answers'
+            raise Miss(str(e)) from e
+        except Refused as e:
+            raise Refused(
+                f'Sources.xz at {url} is named by the signed InRelease for {pocket} but is not served: {e}'
+            ) from e
+        got_sha, got_size = sha256(path), path.stat().st_size
+        if (got_sha, got_size) != (want_sha, want_size):
+            raise Refused(
+                f'Sources.xz at {url} is {got_size} bytes with SHA-256 {got_sha}, '
+                f'the verified InRelease for {pocket} says {want_size} bytes with {want_sha}'
+            )
+        done = subprocess.run([xz, '-dc', str(path)], capture_output=True)
+    if done.returncode != 0:
+        detail = ' '.join(done.stderr.decode('utf-8', errors='replace').split())
+        raise Refused(f'cannot decompress Sources.xz at {url} with xz -dc' + (f': {detail}' if detail else ''))
+    parsed: dict[tuple[str, str], dict[str, list[str]] | None] = {}
+    for stanza in parse_stanzas(done.stdout.decode('utf-8', errors='replace')):
+        pair = (' '.join(stanza.get('package', [])).strip(), ' '.join(stanza.get('version', [])).strip())
+        if pair[0] and pair[1]:
+            parsed[pair] = None if pair in parsed else stanza
+    SOURCES_CACHE[key] = parsed
+    return parsed
+
+
+def signed_stanza(
+    stanza: dict[str, list[str]], source: str, version: str, label: str
+) -> tuple[str, dict[str, tuple[str, int]]]:
+    """(Directory, {name: (sha256, size)}) of the signed Sources stanza of
+    one source version. A malformed or unsafe Directory, or a malformed
+    Checksums-Sha256 line, refuses: the stanza is signed, so a broken one
+    is a broken link, never something to guess around."""
+
+    def malformed(why: str) -> Refused:
+        return Refused(f'the signed Sources entry for {source} {version} in {label} is malformed: {why}')
+
+    directory = ' '.join(stanza.get('directory', [])).strip()
+    parts = directory.split('/')
+    if (
+        not safe_relative(directory)
+        or len(parts) < 4
+        or parts[0] != 'pool'
+        or parts[1] not in COMPONENTS
+        or not all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.+\-]*', part) for part in parts[2:])
+    ):
+        raise malformed(f'unsafe or missing Directory {directory!r}')
+    checksums: dict[str, tuple[str, int]] = {}
+    for entry in stanza.get('checksums-sha256', []):
+        fields = entry.split()
+        if len(fields) != 3 or not re.fullmatch(r'[0-9a-f]{64}', fields[0]) or not fields[1].isdigit():
+            raise malformed(f'cannot read this Checksums-Sha256 line: {entry!r}')
+        if '/' in fields[2] or fields[2] in ('.', '..') or '\\' in fields[2]:
+            raise malformed(f'it lists a file outside its folder: {fields[2]!r}')
+        if fields[2] in checksums:
+            raise malformed(f'it lists {fields[2]} twice')
+        checksums[fields[2]] = (fields[0], int(fields[1]))
+    if not checksums:
+        raise malformed('it lists no file under Checksums-Sha256')
+    return directory, checksums
+
+
+def locate_in_root(
+    root: str, pockets: tuple[str, ...], source: str, version: str
+) -> tuple[str, str, str, dict[str, tuple[str, int]]]:
+    """The signed (directory, checksums) of the exact pair in one archive
+    root: pockets in order, components in order, hashes only from a
+    verified InRelease. Miss names every pocket that did not list it."""
+    misses: list[str] = []
+    for pocket in pockets:
+        try:
+            hashes = inrelease_hashes(verified_inrelease(root, pocket), root, pocket)
+        except Miss as e:
+            misses.append(str(e))
+            continue
+        for component in COMPONENTS:
+            entry = hashes.get(f'{component}/source/Sources.xz')
+            if entry is None:
+                continue
+            try:
+                sources = verified_sources(root, pocket, component, entry)
+            except Miss as e:
+                misses.append(str(e))
+                continue
+            if (source, version) not in sources:
+                continue
+            stanza = sources[(source, version)]
+            label = pocket if root == ARCHIVE else f'{pocket} at {root}'
+            if stanza is None:
+                raise Refused(f'the signed Sources index of {pocket} lists {source} {version} twice')
+            directory, checksums = signed_stanza(stanza, source, version, label)
+            return pocket, directory, component, checksums
+        misses.append(f'no {source} {version} in the verified {pocket} index')
+    raise Miss('; '.join(misses) if misses else f'no pocket searched under {root}')
+
+
+def entry_value(entry: dict, *names: str):
+    for name in names:
+        if entry.get(name) is not None:
+            return entry[name]
+    return None
+
+
+def entry_series(entry: dict) -> str:
+    raw = entry_value(
+        entry, 'distro_series_link', 'distroseries_link', 'distro_series',
+        'distro_series_name', 'series_name', 'series',
     )
+    if isinstance(raw, dict):
+        raw = entry_value(raw, 'name', 'display_name')
+    if isinstance(raw, str):
+        return raw.rstrip('/').rsplit('/', 1)[-1]
+    return ''
+
+
+def entry_pocket(entry: dict, series: str = '') -> str:
+    raw = entry_value(entry, 'pocket')
+    if isinstance(raw, dict):
+        raw = entry_value(raw, 'name', 'display_name')
+    if isinstance(raw, str):
+        for pocket in POCKET_SUFFIX:
+            if raw.lower() == pocket.lower():
+                return pocket
+        if series:
+            for pocket, suffix in POCKET_SUFFIX.items():
+                if raw == series + suffix:
+                    return pocket
+        if raw.endswith('-updates'):
+            return 'Updates'
+        if raw.endswith('-security'):
+            return 'Security'
+    return ''
+
+
+def entry_in_primary(entry: dict) -> bool:
+    raw = entry_value(entry, 'archive_link', 'archive')
+    if isinstance(raw, dict):
+        if raw.get('name') == 'primary':
+            return True
+        raw = entry_value(raw, 'self_link', 'web_link')
+    return isinstance(raw, str) and (raw.rstrip('/') == 'primary' or raw.rstrip('/').endswith('/+archive/primary'))
+
+
+def parse_launchpad_time(value) -> dt.datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        moment = dt.datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=dt.timezone.utc)
+    return moment.astimezone(dt.timezone.utc)
+
+
+def snapshot_timestamps(start: dt.datetime, end: dt.datetime | None) -> list[str]:
+    """UTC timestamps inside a publication window, in the order they are
+    tried: a minute after publication, the middle of the window, a minute
+    before it was superseded, then closer to publication. A later one can
+    be tried when an earlier snapshot does not verify the pair."""
+    if end is not None and end <= start:
+        return []
+    moments = [start + dt.timedelta(seconds=60)]
+    if end is not None:
+        moments.append(start + (end - start) / 2)
+        moments.append(end - dt.timedelta(seconds=60))
+    moments.append(start + dt.timedelta(seconds=1))
+    moments.append(start)
+    out: list[str] = []
+    for moment in moments:
+        if moment < start or (end is not None and moment >= end):
+            continue
+        stamp = moment.astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        if stamp not in out:
+            out.append(stamp)
+    return out
+
+
+def launchpad_entries(source: str, version: str) -> list:
+    """The entries of Launchpad's getPublishedSources for the exact pair:
+    publication metadata only. It is never proof, and no source byte or
+    hash is ever taken from it."""
+    url = (
+        f'{LAUNCHPAD_API}&source_name={urllib.parse.quote(source, safe="")}'
+        f'&version={urllib.parse.quote(version, safe="")}'
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        body = Path(tmp) / 'getPublishedSources.json'
+        fetch(url, body, what='Launchpad getPublishedSources')
+        try:
+            data = json.loads(body.read_text(encoding='utf-8', errors='replace'))
+            entries = data['entries']
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise Refused(f'the Launchpad getPublishedSources answer at {url} cannot be read: {e}')
+    if not isinstance(entries, list):
+        raise Refused(f'the Launchpad getPublishedSources answer at {url} has no list of entries')
+    return entries
+
+
+def resolve_signed_source(source: str, version: str) -> Resolution:
+    """Where the signed chain proves one source version: the current
+    archive indexes first, then (only to obtain its publication window
+    from Launchpad) a snapshot timestamp inside that window. Fails naming
+    the exact missing or broken link."""
+    series = os_series()
+    try:
+        pocket, directory, _component, checksums = locate_in_root(ARCHIVE, pockets_for(series), source, version)
+        return Resolution(ARCHIVE, pocket, None, directory, checksums)
+    except Miss as miss:
+        current = str(miss)
+    try:
+        entries = launchpad_entries(source, version)
+    except Refused as e:
+        raise Refused(
+            f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
+            f'the current indexes do not list it ({current}); '
+            f'Launchpad getPublishedSources could not supply a publication window ({e})'
+        ) from e
+    matching = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if entry_value(entry, 'source_package_name', 'source_name') != source:
+            continue
+        if entry_value(entry, 'source_package_version', 'version') != version:
+            continue
+        if entry.get('status') not in ('Published', 'Pending', 'Superseded', 'Obsolete'):
+            continue
+        if not entry_in_primary(entry) or entry_series(entry) != series or not entry_pocket(entry, series):
+            continue
+        matching.append(entry)
+    if not matching:
+        raise Refused(
+            f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
+            f'the current indexes do not list it ({current}); Launchpad lists no publication of it '
+            f'in the primary archive for series {series} (pocket Release, Updates or Security)'
+        )
+    window_problems: list[str] = []
+    snapshot_problems: list[str] = []
+    usable = False
+    for entry in matching:
+        pocket_name = entry_pocket(entry, series)
+        pocket = series + POCKET_SUFFIX[pocket_name]
+        start = parse_launchpad_time(entry.get('date_published'))
+        end = parse_launchpad_time(entry.get('date_superseded'))
+        bad_superseded = bool(entry.get('date_superseded')) and end is None
+        stamps = snapshot_timestamps(start, end) if start is not None and not bad_superseded else []
+        if not stamps:
+            window_problems.append(
+                f'the pocket {pocket_name} entry gives no usable publication window '
+                f'(date_published={entry.get("date_published")!r}, date_superseded={entry.get("date_superseded")!r})'
+            )
+            continue
+        usable = True
+        # The publication pocket first, then the other pockets of the
+        # series: a snapshot is searched as the current archive is, with
+        # the pocket Launchpad published it in tried first.
+        try_pockets = (pocket,) + tuple(p for p in pockets_for(series) if p != pocket)
+        for stamp in stamps:
+            root = f'{SNAPSHOT}/{stamp}'
+            try:
+                found_pocket, directory, _component, checksums = locate_in_root(root, try_pockets, source, version)
+            except Miss as e:
+                snapshot_problems.append(f'snapshot {stamp} ({root}/, pocket {pocket}): {e}')
+                continue
+            except Refused as e:
+                # A broken signed link at this timestamp: a later one in
+                # the window may still verify, and is named if none does.
+                snapshot_problems.append(f'snapshot {stamp} ({root}/, pocket {pocket}): {e}')
+                continue
+            return Resolution(root, found_pocket, stamp, directory, checksums)
+    if not usable:
+        raise Refused(
+            f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
+            f'the current indexes do not list it ({current}); Launchpad lists it in the primary archive '
+            f'for series {series}, but {"; ".join(window_problems)}; failing rather than guessing a snapshot time'
+        )
+    raise Refused(
+        f'cannot prove {source} {version} through the Ubuntu snapshot archive (the snapshot link of the chain): '
+        f'no snapshot inside the Launchpad publication window verified it '
+        f'({"; ".join(snapshot_problems)})'
+    )
+
+
+def resolution_label(resolution: Resolution) -> str:
+    if resolution.timestamp is None:
+        return resolution.pocket
+    return f'{resolution.pocket}, snapshot {resolution.timestamp}'
 
 
 def sha256(path: Path) -> str:
@@ -283,17 +679,40 @@ def dsc_files(dsc: str, source: str, version: str) -> list[tuple[str, str, int]]
 
 
 def archive(source: str, version: str, work: Path) -> Path:
-    """The tar of one source version: its .dsc and every file it lists, checked."""
+    """The tar of one source version: its .dsc and every file it lists, from
+    the directory the signed Sources stanza names, each checked against
+    the signed entry or the .dsc that the entry verified."""
+    resolution = resolve_signed_source(source, version)
+    label = resolution_label(resolution)
     name = asset_name(source, version)
     folder = work / name[: -len('.tar')]
     folder.mkdir()
     dsc_name = f'{source}_{version.split(":", 1)[-1]}.dsc'
-    origins = set()
-    fetch_file(source, version, dsc_name, folder / dsc_name, origins)
+    directory_url = f'{resolution.root}/{resolution.directory}'
+    signed_dsc = resolution.checksums.get(dsc_name)
+    if signed_dsc is None:
+        raise Refused(
+            f'the signed Sources entry for {source} {version} in {label} '
+            f'does not list {dsc_name} under Checksums-Sha256'
+        )
+    fetch(f'{directory_url}/{dsc_name}', folder / dsc_name, what=f'the signed Ubuntu archive ({label})')
+    got_sha, got_size = sha256(folder / dsc_name), (folder / dsc_name).stat().st_size
+    if (got_sha, got_size) != signed_dsc:
+        raise Refused(
+            f'the .dsc {dsc_name} of {source} {version} is {got_size} bytes with SHA-256 {got_sha}, '
+            f'the signed Sources entry in {label} says {signed_dsc[1]} bytes with {signed_dsc[0]}'
+        )
     listed = dsc_files((folder / dsc_name).read_text(encoding='utf-8', errors='replace'), source, version)
+    signed_files = {file_name: value for file_name, value in resolution.checksums.items() if file_name != dsc_name}
+    dsc_map = {file_name: (want_sha, want_size) for file_name, want_sha, want_size in listed}
+    if signed_files != dsc_map:
+        raise Refused(
+            f'the signed Sources entry for {source} {version} in {label} and its .dsc disagree on '
+            f'the files they list: Sources lists {sorted(signed_files)}, the .dsc lists {sorted(dsc_map)}'
+        )
     names = [dsc_name]
     for file_name, want_sha, want_size in listed:
-        fetch_file(source, version, file_name, folder / file_name, origins)
+        fetch(f'{directory_url}/{file_name}', folder / file_name, what=f'the signed Ubuntu archive ({label})')
         got_sha, got_size = sha256(folder / file_name), (folder / file_name).stat().st_size
         if (got_sha, got_size) != (want_sha, want_size):
             raise Refused(
@@ -315,8 +734,7 @@ def archive(source: str, version: str, work: Path) -> Path:
         for file_name in sorted(names):
             tar.add(folder / file_name, arcname=f'{folder.name}/{file_name}', filter=plain)
     shutil.rmtree(folder)
-    places = [p for p, mark in (('Launchpad', 'launchpad' in origins), ('the Ubuntu archive pool', 'pool' in origins)) if mark]
-    print(f'archived {source} {version} from {" and ".join(places)}')
+    print(f'archived {source} {version} verified by the archive signature ({label})')
     return tar_path
 
 

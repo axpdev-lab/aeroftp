@@ -618,20 +618,22 @@ jobs:
             fi
           done
 
-      # The source versions bundle-appimage-lib-notices.sh verified live in
-      # earlier runs on main (AEROFTP_DSC_CACHE there): a pair already
-      # verified needs no Launchpad, which on 2026-12-09 timed out for hours.
+      # The source versions bundle-appimage-lib-notices.sh verified live
+      # through the signed Ubuntu archive chain in earlier runs on main
+      # (AEROFTP_DSC_CACHE there): a pair already verified needs no network.
       # Every run restores the newest; only main saves, after the AppImage
       # step and even when it failed, since the script appends only pairs it
-      # verified live. actions/cache never overwrites a key, so each save gets
-      # its run's own; bump v1 in both keys to start from an empty cache.
+      # verified live through that signed chain. actions/cache never
+      # overwrites a key, so each save gets its run's own; bump v2 in both
+      # keys to start from an empty cache (v1 held pairs verified by the old
+      # unsigned Launchpad listing, .dsc fetch or pool checks).
       - name: Restore verified AppImage source versions
         if: matrix.target == 'linux'
         uses: chainguard-actions/actions-cache/restore@46c2783c2418d3de33490be27a0d86c6268bc4fd # v6.1.0
         with:
           path: .appimage-sources-cache
-          key: appimage-sources-verified-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: appimage-sources-verified-v1-
+          key: appimage-sources-verified-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: appimage-sources-verified-v2-
 
       # Fix Tauri AppImage for cross-distro compatibility (issue #90).
       #
@@ -806,7 +808,7 @@ jobs:
         uses: chainguard-actions/actions-cache/save@46c2783c2418d3de33490be27a0d86c6268bc4fd # v6.1.0
         with:
           path: .appimage-sources-cache
-          key: appimage-sources-verified-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: appimage-sources-verified-v2-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Assert Linux ACL packaging contracts
         if: matrix.target == 'linux'

@@ -1,5 +1,5 @@
 """Exercise scripts/archive-appimage-sources.py with a stub gh, a stub AppImage
-and a stub Launchpad.
+and a stub signed Ubuntu archive.
 
 The AppImage's written offer promises the source of each bundled library for
 at least three years, and names the release `appimage-sources` that keeps it.
@@ -7,9 +7,15 @@ The publish job runs the script before it publishes: a source it could not
 keep, or a release it could not read back, must stop the job, never pass.
 
 The stub gh keeps the release in a folder (one file per asset, plus
-release.json), the stub fetch serves a Launchpad laid out as
-<folder>/<source>/<version>/<file> and an Ubuntu archive pool laid out as
-<pool>/<component>/<prefix>/<source>/<file>, and the AppImage is never run: a
+release.json). The stub fetch serves an archive root laid out as the real
+one (dists/<pocket>/InRelease, dists/<pocket>/<component>/source/Sources.xz
+and pool/<component>/<prefix>/<source>/<file>), a snapshot tree keyed by
+the timestamp in the URL (snapshot/<timestamp>/...), and the Launchpad
+getPublishedSources API metadata. A throwaway ed25519 key generated for the
+test class in a temporary GNUPGHOME clear-signs every fixture InRelease;
+its exported public keyring reaches the script through
+AEROFTP_ARCHIVE_KEYRING, and a second throwaway key signs the bad-signature
+fixture. The key never enters the repository. The AppImage is never run: a
 stub AppImage is an ELF header followed by a stub squashfs image that names the list
 a test gives it, which the stub unsquashfs extracts at the offset the script
 reads from the ELF header. One test extracts a real squashfs image with the real
@@ -17,9 +23,11 @@ unsquashfs when squashfs-tools is installed.
 """
 
 from pathlib import Path
+import datetime as dt
 import hashlib
 import io
 import json
+import lzma
 import os
 import shutil
 import subprocess
@@ -27,6 +35,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import urllib.parse
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -134,22 +143,67 @@ print('unexpected gh call: ' + ' '.join(args), file=sys.stderr)
 sys.exit(2)
 '''
 
-STUB_FETCH = r'''#!/usr/bin/env bash
-url="$1"; out="$2"; dir="$STUB_LAUNCHPAD"; pool="$STUB_POOL"
-echo "$url" >> "$dir/../fetched"
+STUB_FETCH = r'''#!/usr/bin/env python3
+import json, os, shutil, sys, urllib.parse
+url, out = sys.argv[1], sys.argv[2]
+archive, snapshot = os.environ['STUB_ARCHIVE'], os.environ['STUB_SNAPSHOT']
+fetched = os.environ.get('STUB_FETCHED')
+if fetched:
+    with open(fetched, 'a') as f:
+        f.write(url + '\n')
 # A hang file holds one substring per line: a URL that contains one answers 000.
-if [ -f "$dir/hang" ] && grep -qFf "$dir/hang" <<< "$url"; then echo 000; exit 0; fi
-case "$url" in
-https://archive.ubuntu.com/ubuntu/pool/*)
-  rest="${url#https://archive.ubuntu.com/ubuntu/pool/}"
-  if [ -f "$pool/$rest" ]; then cp "$pool/$rest" "$out"; echo 200; else echo 404; fi
-  ;;
-*)
-  if [ -f "$dir/down" ] && [ "$(cat "$dir/down")" -gt 0 ]; then echo $(( $(cat "$dir/down") - 1 )) > "$dir/down"; echo 502; exit 0; fi
-  rest="${url#*+sourcefiles/}"
-  if [ -f "$dir/$rest" ]; then cp "$dir/$rest" "$out"; echo 200; else echo 404; fi
-  ;;
-esac
+hang = os.environ.get('STUB_HANG', '')
+if hang and os.path.isfile(hang):
+    with open(hang) as f:
+        if any(line.strip() and line.strip() in url for line in f):
+            print('000')
+            sys.exit(0)
+# A down file holds "<count> <substring>": that many matching tries answer 502.
+down = os.environ.get('STUB_DOWN', '')
+if down and os.path.isfile(down):
+    with open(down) as f:
+        parts = f.read().split(None, 1)
+    count = int(parts[0]) if parts and parts[0].isdigit() else 0
+    match = parts[1].strip() if len(parts) > 1 else ''
+    if count > 0 and match in url:
+        with open(down, 'w') as f:
+            f.write(f'{count - 1} {match}\n')
+        print('502')
+        sys.exit(0)
+
+def serve(local):
+    if os.path.isfile(local):
+        parent = os.path.dirname(out)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        shutil.copyfile(local, out)
+        print('200')
+    else:
+        print('404')
+
+prefix = 'https://archive.ubuntu.com/ubuntu/'
+if url.startswith(prefix):
+    serve(os.path.join(archive, url[len(prefix):]))
+elif url.startswith('https://snapshot.ubuntu.com/ubuntu/'):
+    serve(os.path.join(snapshot, url[len('https://snapshot.ubuntu.com/ubuntu/'):]))
+elif url.startswith('https://api.launchpad.net/'):
+    params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    source = params.get('source_name', [''])[0]
+    version = params.get('version', [''])[0]
+    api_file = os.environ.get('STUB_LAUNCHPAD_API', '')
+    entries = []
+    if api_file and os.path.isfile(api_file):
+        with open(api_file) as f:
+            entries = json.load(f)
+    chosen = [e for e in entries if e.get('source_package_name') == source and e.get('source_package_version') == version]
+    parent = os.path.dirname(out)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out, 'w') as f:
+        json.dump({'total_size': len(chosen), 'entries': chosen}, f)
+    print('200')
+else:
+    print('404')
 '''
 
 # unsquashfs as the script runs it: `-no-xattrs -o <offset> -d <folder>
@@ -219,16 +273,72 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+SIGNERS = {
+    'good': ('Good Archive', 'good-archive@example.invalid'),
+    'bad': ('Bad Archive', 'bad-archive@example.invalid'),
+}
+
+
+@unittest.skipUnless(
+    shutil.which('gpg') and shutil.which('gpgv') and shutil.which('xz'),
+    'gpg, gpgv and xz are needed to sign and verify the fixture archive',
+)
 class ArchiveAppImageSources(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.gnupg_tmp = tempfile.TemporaryDirectory()
+        cls.gnupg_home = Path(cls.gnupg_tmp.name) / 'gnupg'
+        cls.gnupg_home.mkdir()
+        cls.gnupg_home.chmod(0o700)
+        for real, email in SIGNERS.values():
+            done = subprocess.run(
+                ['gpg', '--batch', '--pinentry-mode', 'loopback', '--passphrase', '',
+                 '--homedir', str(cls.gnupg_home), '--quick-generate-key',
+                 f'{real} <{email}>', 'ed25519', 'sign', 'never'],
+                capture_output=True, text=True,
+            )
+            if done.returncode != 0:
+                cls.tearDownClass()
+                raise unittest.SkipTest(f'cannot generate a throwaway signing key: {done.stderr.strip()}')
+        exported = subprocess.run(
+            ['gpg', '--batch', '--homedir', str(cls.gnupg_home), '--export', SIGNERS['good'][1]],
+            capture_output=True, check=True,
+        )
+        # Only the good key is in the keyring the script is given: an
+        # InRelease signed with the bad key must not verify.
+        cls.keyring = Path(cls.gnupg_tmp.name) / 'ubuntu-archive-keyring.gpg'
+        cls.keyring.write_bytes(exported.stdout)
+
+    @classmethod
+    def tearDownClass(cls):
+        subprocess.run(
+            ['gpg-connect-agent', 'killagent', '/bye'], capture_output=True,
+            env={**os.environ, 'GNUPGHOME': str(cls.gnupg_home)},
+        )
+        cls.gnupg_tmp.cleanup()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         self.state = self.dir / 'state'
         self.state.mkdir()
-        self.launchpad = self.dir / 'launchpad'
-        self.launchpad.mkdir()
-        self.pool = self.dir / 'pool'
-        self.pool.mkdir()
+        self.archive = self.dir / 'archive'
+        self.archive.mkdir()
+        self.snapshot = self.dir / 'snapshot'
+        self.snapshot.mkdir()
+        self.hang = self.dir / 'hang'
+        self.down = self.dir / 'down'
+        self.launchpad_api = self.dir / 'launchpad-api.json'
+        self.launchpad_api.write_text('[]')
+        self.launchpad_entries = []
+        # {(pocket, component, source, version): entry} for each archive
+        # root. An entry holds its signed Directory, the files of the
+        # version and the .dsc name: refresh_indexes rebuilds Sources.xz
+        # and the signed InRelease from it.
+        self.current_registry = {}
+        self.snapshot_registries = {}
+        self.os_release = self.dir / 'os-release'
+        self.os_release.write_text('NAME="Ubuntu"\nVERSION_CODENAME=jammy\n')
         self.bin = self.dir / 'bin'
         self.bin.mkdir()
         for name, body in (('gh', STUB_GH), ('fetch', STUB_FETCH), ('unsquashfs', STUB_UNSQUASHFS)):
@@ -259,28 +369,130 @@ class ArchiveAppImageSources(unittest.TestCase):
             )
         return body
 
-    def publish_source(self, source, version, files, dsc_source=None, dsc_version=None, signed=False):
-        """A source version on the stub Launchpad: its .dsc lists files {name: bytes}."""
-        folder = self.launchpad / source / version
-        folder.mkdir(parents=True, exist_ok=True)
-        for name, data in files.items():
-            (folder / name).write_bytes(data)
-        (folder / f'{source}_{version.split(":", 1)[-1]}.dsc').write_text(
-            self.dsc_text(source, version, files, dsc_source, dsc_version, signed)
-        )
-
-    def publish_pool(self, source, version, files, component='universe', dsc_source=None, dsc_version=None, signed=False):
-        """The same source version in the stub Ubuntu archive pool: one folder
-        per source under its component and prefix, the files of every version
-        side by side."""
+    def pool_directory(self, source, component):
         prefix = source[:4] if source.startswith('lib') and len(source) > 3 else source[0]
-        folder = self.pool / component / prefix / source
+        return f'pool/{component}/{prefix}/{source}'
+
+    def register_source(self, root, registry, source, version, files, pocket, component,
+                          dsc_source=None, dsc_version=None, dsc_signed=False):
+        """One source version in one archive root: its files and .dsc in the
+        pool directory the signed stanza will name, listed in the registry
+        refresh_indexes signs. The .dsc fixture may itself be clear-signed
+        text; the script reads it as the pool publishes it."""
+        directory = self.pool_directory(source, component)
+        folder = root / directory
         folder.mkdir(parents=True, exist_ok=True)
         for name, data in files.items():
             (folder / name).write_bytes(data)
-        (folder / f'{source}_{version.split(":", 1)[-1]}.dsc').write_text(
-            self.dsc_text(source, version, files, dsc_source, dsc_version, signed)
+        dsc_name = f'{source}_{version.split(":", 1)[-1]}.dsc'
+        dsc_body = self.dsc_text(source, version, files, dsc_source, dsc_version, dsc_signed).encode()
+        (folder / dsc_name).write_bytes(dsc_body)
+        checksums = {name: (sha(data), len(data)) for name, data in files.items()}
+        checksums[dsc_name] = (sha(dsc_body), len(dsc_body))
+        registry[(pocket, component, source, version)] = {
+            'directory': directory,
+            'dsc_name': dsc_name,
+            'checksums': checksums,
+        }
+
+    def sign_inrelease(self, cleartext, signed_path, signer='good'):
+        done = subprocess.run(
+            ['gpg', '--batch', '--yes', '--pinentry-mode', 'loopback', '--passphrase', '',
+             '--homedir', str(self.gnupg_home),
+             '--local-user', SIGNERS[signer][1], '--clearsign', '--output', str(signed_path), str(cleartext)],
+            capture_output=True, text=True,
+            env={**os.environ, 'GNUPGHOME': str(self.gnupg_home)},
         )
+        if done.returncode != 0:
+            raise AssertionError(f'cannot clear-sign a fixture InRelease: {done.stderr}')
+
+    def refresh_indexes(self, root, registry, signer='good', wrong_signed_hash_pocket=None):
+        """Rebuild every Sources.xz and InRelease of one archive root from
+        its registry, then clear-sign the InRelease files. With
+        wrong_signed_hash_pocket, that pocket's signed size for its first
+        Sources.xz is one too large: the signature stays valid, the hash
+        entry it carries is wrong."""
+        pockets = {}
+        for (pocket, component, source, version), entry in sorted(registry.items()):
+            pockets.setdefault(pocket, {}).setdefault(component, []).append((source, version, entry))
+        scratch = self.dir / f'refresh-{root.name}'
+        scratch.mkdir(exist_ok=True)
+        for pocket, components in pockets.items():
+            hashes = []
+            for component, stanzas in sorted(components.items()):
+                lines = []
+                for source, version, entry in sorted(stanzas):
+                    lines += [
+                        f'Package: {source}',
+                        f'Version: {version}',
+                        f'Directory: {entry["directory"]}',
+                        'Checksums-Sha256:',
+                        *[f' {digest} {size} {name}' for name, (digest, size) in sorted(entry['checksums'].items())],
+                        '',
+                    ]
+                sources = root / 'dists' / pocket / component / 'source'
+                sources.mkdir(parents=True, exist_ok=True)
+                body = lzma.compress(('\n'.join(lines) + '\n').encode(), format=lzma.FORMAT_XZ)
+                (sources / 'Sources.xz').write_bytes(body)
+                hashes.append((sha(body), len(body), f'{component}/source/Sources.xz'))
+            hashes.sort(key=lambda item: item[2])
+            if pocket == wrong_signed_hash_pocket and hashes:
+                digest, size, path = hashes[0]
+                hashes[0] = (digest, size + 1, path)
+            codename = pocket.removesuffix('-updates').removesuffix('-security')
+            clear = [
+                'Origin: Ubuntu', 'Label: Ubuntu', f'Suite: {codename}', f'Codename: {codename}',
+                'Date: Mon, 01 Jan 2024 00:00:00 UTC', 'SHA256:',
+                *[f' {digest} {size} {path}' for digest, size, path in hashes],
+                '',
+            ]
+            clear_path = scratch / f'InRelease.{pocket}.cleartext'
+            clear_path.write_text('\n'.join(clear) + '\n')
+            signed_path = root / 'dists' / pocket / 'InRelease'
+            signed_path.parent.mkdir(parents=True, exist_ok=True)
+            self.sign_inrelease(clear_path, signed_path, signer)
+
+    def refresh_current(self, **kwargs):
+        self.refresh_indexes(self.archive, self.current_registry, **kwargs)
+
+    def publish_source(self, source, version, files, pocket='jammy', component='main',
+                       dsc_source=None, dsc_version=None, signed=False):
+        """A source version in the current stub archive: its .dsc lists
+        files {name: bytes}, and the signed indexes name them."""
+        self.register_source(
+            self.archive, self.current_registry, source, version, files, pocket, component,
+            dsc_source, dsc_version, signed,
+        )
+        self.refresh_current()
+
+    def publish_snapshot(self, source, version, files, timestamp, pocket='jammy-updates', component='main'):
+        """A source version that only a signed snapshot at `timestamp` lists."""
+        registry = self.snapshot_registries.setdefault(timestamp, {})
+        self.register_source(self.snapshot / timestamp, registry, source, version, files, pocket, component)
+        self.refresh_indexes(self.snapshot / timestamp, registry)
+
+    def current_entry(self, source, version, pocket='jammy', component='main'):
+        return self.current_registry[(pocket, component, source, version)]
+
+    def pool_file(self, source, name, component='main', root=None):
+        return (root or self.archive) / self.pool_directory(source, component) / name
+
+    def launchpad_publication(self, source, version, series='jammy', pocket='Updates', status='Superseded',
+                              date_published='2024-01-01T00:00:00+00:00', date_superseded='2024-02-01T00:00:00+00:00',
+                              component='main'):
+        """One getPublishedSources entry the stub API answers with."""
+        self.launchpad_entries.append({
+            'source_package_name': source,
+            'source_package_version': version,
+            'status': status,
+            'pocket': pocket,
+            'component_name': component,
+            'date_published': date_published,
+            'date_superseded': date_superseded,
+            'distro_series_link': f'https://api.launchpad.net/1.0/ubuntu/{series}',
+            'archive_link': 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+        })
+        self.launchpad_api.write_text(json.dumps(self.launchpad_entries))
 
     def bundle(self, *lines):
         self.list.write_text(HEADER + ''.join(
@@ -300,12 +512,19 @@ class ArchiveAppImageSources(unittest.TestCase):
                 'STUB_PUBLISHED_LIST': str(self.dir / 'PUBLISHED-BUNDLED-LIBRARIES.txt'),
                 'GITHUB_SHA': 'a' * 40,
                 'STUB_STATE': str(self.state),
-                'STUB_LAUNCHPAD': str(self.launchpad),
-                'STUB_POOL': str(self.pool),
+                'STUB_ARCHIVE': str(self.archive),
+                'STUB_SNAPSHOT': str(self.snapshot),
+                'STUB_FETCHED': str(self.dir / 'fetched'),
+                'STUB_HANG': str(self.hang),
+                'STUB_DOWN': str(self.down),
+                'STUB_LAUNCHPAD_API': str(self.launchpad_api),
                 'STUB_LIST': str(self.list),
                 'AEROFTP_SRC_FETCH': str(self.bin / 'fetch'),
                 'AEROFTP_SRC_BACKOFF': '0',
                 'AEROFTP_TODAY': today,
+                'AEROFTP_OS_RELEASE': str(self.os_release),
+                'AEROFTP_ARCHIVE_KEYRING': str(self.keyring),
+                'AEROFTP_DSC_CACHE': '',
                 **env,
             },
             capture_output=True,
@@ -353,7 +572,22 @@ class ArchiveAppImageSources(unittest.TestCase):
 
     def test_a_first_release_creates_the_archive_with_one_checked_tar_per_source_version(self):
         self.two_sources()
-        self.ok(self.run_script())
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn('archived gtk+3.0 3.24.33-1ubuntu2 verified by the archive signature (jammy)', result.stdout)
+        self.assertIn('archived libxi 2:1.8-1build1 verified by the archive signature (jammy)', result.stdout)
+        # The signed chain, and nothing else: no Launchpad source file and
+        # no pool-only guess is fetched, and the archiver never consults
+        # the build-time verified cache.
+        self.assertNotIn('AEROFTP_DSC_CACHE', SCRIPT.read_text())
+        fetched = self.fetched()
+        self.assertIn('https://archive.ubuntu.com/ubuntu/dists/jammy/InRelease', fetched)
+        self.assertIn('https://archive.ubuntu.com/ubuntu/dists/jammy/main/source/Sources.xz', fetched)
+        self.assertFalse([u for u in fetched if '+sourcefiles' in u])
+        # Both pairs live in one pocket and component: its verified index
+        # and its Sources are fetched once for the whole run.
+        self.assertEqual(fetched.count('https://archive.ubuntu.com/ubuntu/dists/jammy/InRelease'), 1)
+        self.assertEqual(fetched.count('https://archive.ubuntu.com/ubuntu/dists/jammy/main/source/Sources.xz'), 1)
         release = json.loads((self.state / 'release.json').read_text())
         self.assertEqual((release['tag_name'], release['prerelease'], release['latest']), ('appimage-sources', True, False))
         # Two libraries of one source are one asset; `+` and the epoch do not
@@ -372,8 +606,10 @@ class ArchiveAppImageSources(unittest.TestCase):
             self.assertEqual((e['first_release'], e['last_release'], e['last_release_date']), ('9.8.7', '9.8.7', '2026-11-20'))
             with tarfile.open(fileobj=io.BytesIO(data)) as tar:
                 members = {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
-            # The .dsc and every file it lists, byte for byte as published.
-            published = self.launchpad / e['source'] / e['version']
+            # The .dsc and every file it lists, byte for byte as published
+            # in the pool directory the signed stanza names.
+            entry = self.current_entry(e['source'], e['version'])
+            published = self.archive / entry['directory']
             folder = e['asset'][:-len('.tar')]
             self.assertEqual(members, {f'{folder}/{p.name}': p.read_bytes() for p in published.iterdir()})
 
@@ -422,10 +658,157 @@ class ArchiveAppImageSources(unittest.TestCase):
 
     def test_a_file_that_does_not_match_its_dsc_stops_the_job_and_records_nothing(self):
         self.two_sources()
-        (self.launchpad / 'gtk+3.0' / '3.24.33-1ubuntu2' / 'gtk+3.0_3.24.33.orig.tar.xz').write_bytes(b'tampered')
+        self.pool_file('gtk+3.0', 'gtk+3.0_3.24.33.orig.tar.xz').write_bytes(b'tampered')
         self.refused(self.run_script(), r'gtk\+3\.0_3\.24\.33\.orig\.tar\.xz of gtk\+3\.0 3\.24\.33-1ubuntu2 is 8 bytes')
         self.assertEqual(self.record(), [])
         self.assertNotIn('SOURCES.json', self.assets())
+
+    def test_a_file_with_the_wrong_size_for_its_dsc_stops_the_job(self):
+        self.two_sources()
+        self.pool_file('gtk+3.0', 'gtk+3.0_3.24.33.orig.tar.xz').write_bytes(b'tampered!')
+        self.refused(
+            self.run_script(),
+            r'gtk\+3\.0_3\.24\.33\.orig\.tar\.xz of gtk\+3\.0 3\.24\.33-1ubuntu2 is 9 bytes with SHA-256 [0-9a-f]+, '
+            r'the \.dsc says 8 bytes with [0-9a-f]+',
+        )
+        self.assertEqual(self.record(), [])
+
+    def test_an_inrelease_signed_by_another_key_stops_the_job(self):
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
+        self.refresh_current(signer='bad')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        self.refused(
+            self.run_script(),
+            r'InRelease at https://archive\.ubuntu\.com/ubuntu/dists/jammy/InRelease did not verify '
+            r'with the Ubuntu archive keyring',
+        )
+        self.assertEqual(self.record(), [])
+
+    def test_an_altered_sources_xz_stops_the_job(self):
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
+        (self.archive / 'dists/jammy/main/source/Sources.xz').write_bytes(b'altered')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        self.refused(
+            self.run_script(),
+            r'Sources\.xz at https://archive\.ubuntu\.com/ubuntu/dists/jammy/main/source/Sources\.xz is 7 bytes '
+            r'with SHA-256 [0-9a-f]+, the verified InRelease for jammy says \d+ bytes with [0-9a-f]+',
+        )
+
+    def test_a_wrong_hash_in_the_signed_inrelease_stops_the_job(self):
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
+        # The signature is valid; the size it signs for Sources.xz is wrong.
+        self.refresh_current(wrong_signed_hash_pocket='jammy')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        self.refused(
+            self.run_script(),
+            r'Sources\.xz at https://archive\.ubuntu\.com/ubuntu/dists/jammy/main/source/Sources\.xz is \d+ bytes '
+            r'with SHA-256 [0-9a-f]+, the verified InRelease for jammy says \d+ bytes with [0-9a-f]+',
+        )
+
+    def test_a_dsc_that_disagrees_with_the_signed_sources_entry_stops_the_job(self):
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
+        # The .dsc on disk is no longer the .dsc the signed stanza lists.
+        dsc = self.pool_file('libxi', 'libxi_1.8-1build1.dsc')
+        dsc.write_bytes(dsc.read_bytes() + b'# tampered\n')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        self.refused(
+            self.run_script(),
+            r'the \.dsc libxi_1\.8-1build1\.dsc of libxi 2:1\.8-1build1 is \d+ bytes with SHA-256 [0-9a-f]+, '
+            r'the signed Sources entry in jammy says \d+ bytes with [0-9a-f]+',
+        )
+
+    def test_unsigned_hashes_outside_the_verified_cleartext_supply_nothing(self):
+        # A decoy source is properly published, so the signed jammy
+        # InRelease exists and lists only its (empty for libxi) main index.
+        self.publish_source('decoy', '1.0-1', {'decoy_1.0.orig.tar.gz': b'decoy'})
+        # A forged index for libxi, with its pool files, is described only
+        # by hashes in an unsigned Release file beside the InRelease.
+        directory = self.pool_directory('libxi', 'universe')
+        folder = self.archive / directory
+        folder.mkdir(parents=True)
+        (folder / 'libxi_1.8.orig.tar.gz').write_bytes(b'xi forged')
+        dsc_body = self.dsc_text('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi forged'}).encode()
+        (folder / 'libxi_1.8-1build1.dsc').write_bytes(dsc_body)
+        checksums = {
+            'libxi_1.8.orig.tar.gz': (sha(b'xi forged'), len(b'xi forged')),
+            'libxi_1.8-1build1.dsc': (sha(dsc_body), len(dsc_body)),
+        }
+        stanza = '\n'.join([
+            'Package: libxi', 'Version: 2:1.8-1build1', f'Directory: {directory}', 'Checksums-Sha256:',
+            *[f' {digest} {size} {name}' for name, (digest, size) in sorted(checksums.items())], '',
+        ]) + '\n'
+        forged = self.archive / 'dists/jammy/universe/source'
+        forged.mkdir(parents=True)
+        body = lzma.compress(stanza.encode(), format=lzma.FORMAT_XZ)
+        (forged / 'Sources.xz').write_bytes(body)
+        (self.archive / 'dists/jammy/Release').write_text(
+            f'SHA256:\n {sha(body)} {len(body)} universe/source/Sources.xz\n'
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        self.refused(self.run_script(), r'cannot prove libxi 2:1\.8-1build1 from the signed Ubuntu archive chain')
+        fetched = self.fetched()
+        self.assertFalse([u for u in fetched if u.endswith('/dists/jammy/Release')])
+        self.assertFalse([u for u in fetched if 'universe/source/Sources.xz' in u])
+
+    def test_a_superseded_pair_absent_from_the_current_indexes_succeeds_through_a_signed_snapshot(self):
+        # The window is 2024-01-01 to 2024-02-01: the middle timestamp is
+        # 2024-01-16T12:00:00Z, and only a snapshot there lists the pair.
+        # The script tries the timestamp just after publication first
+        # (404 here), then this later one inside the window.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature '
+            '(jammy-updates, snapshot 20240116T120000Z)',
+            result.stdout,
+        )
+        self.assertEqual([(e['source'], e['version']) for e in self.record()], [('libxi', '2:1.8-1build1')])
+        data = (self.state / 'assets' / 'libxi_1.8-1build1.tar').read_bytes()
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            members = {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
+        published = self.snapshot / '20240116T120000Z' / self.pool_directory('libxi', 'main')
+        self.assertEqual(members, {f'libxi_1.8-1build1/{p.name}': p.read_bytes() for p in published.iterdir()})
+        fetched = self.fetched()
+        # Launchpad supplied metadata only: its API was asked, no
+        # Launchpad file was fetched, and every snapshot timestamp tried
+        # lies inside the publication window.
+        self.assertTrue(any(u.startswith('https://api.launchpad.net/') for u in fetched))
+        self.assertFalse([u for u in fetched if '+sourcefiles' in u])
+        stamps = [u.split('/')[4] for u in fetched if u.startswith('https://snapshot.ubuntu.com/')]
+        self.assertTrue(stamps)
+        for stamp in stamps:
+            moment = dt.datetime.strptime(stamp, '%Y%m%dT%H%M%SZ').replace(tzinfo=dt.timezone.utc)
+            self.assertLessEqual(dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc), moment)
+            self.assertLess(moment, dt.datetime(2024, 2, 1, tzinfo=dt.timezone.utc))
+        self.assertLess(stamps[0], '20240116T120000Z')
+
+    def test_a_snapshot_that_never_answers_fails_at_the_snapshot_link(self):
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1')
+        self.hang.write_text('snapshot.ubuntu.com\n')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.refused(result, r'cannot prove libxi 2:1\.8-1build1 through the Ubuntu snapshot archive')
+        self.assertRegex(result.stderr, r'the snapshot link of the chain')
+        self.assertRegex(result.stderr, r'snapshot \d{8}T\d{6}Z \(https://snapshot\.ubuntu\.com/ubuntu/\d{8}T\d{6}Z/')
+
+    def test_a_publication_without_a_usable_window_fails_rather_than_guessing(self):
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1',
+            date_published='2024-01-01T00:00:00+00:00', date_superseded='2024-01-01T00:00:00+00:00',
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        self.refused(self.run_script(), r'no usable publication window')
+        self.assertFalse([u for u in self.fetched() if 'snapshot.ubuntu.com' in u])
 
     def test_a_dsc_of_another_source_or_version_stops_the_job(self):
         self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi'}, dsc_version='2:1.8-1')
@@ -434,147 +817,85 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi'}, dsc_source='libxi-other')
         self.refused(self.run_script(), r'the \.dsc of libxi 2:1\.8-1build1 is source libxi-other 2:1\.8-1build1')
 
-    def test_a_version_launchpad_does_not_have_stops_the_job(self):
+    def test_a_version_no_signed_index_or_launchpad_publication_lists_stops_the_job(self):
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
-        # The pool has it: a Launchpad 404 still refuses, the pool is not tried.
-        self.publish_pool('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'}, component='main')
-        self.refused(self.run_script(), r'Launchpad has no .*/libxi/2:1\.8-1build1/libxi_1\.8-1build1\.dsc \(HTTP 404\)')
-        self.assertFalse([u for u in self.fetched() if 'archive.ubuntu.com' in u])
+        # Pool bytes alone prove nothing: files sit in the pool directory,
+        # but no signed index names them and Launchpad lists no publication.
+        folder = self.archive / self.pool_directory('libxi', 'main')
+        folder.mkdir(parents=True)
+        (folder / 'libxi_1.8.orig.tar.gz').write_bytes(b'xi orig')
+        (folder / 'libxi_1.8-1build1.dsc').write_text(
+            self.dsc_text('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
+        )
+        self.refused(
+            self.run_script(),
+            r'Launchpad lists no publication of it in the primary archive for series jammy',
+        )
+        fetched = self.fetched()
+        self.assertIn('https://archive.ubuntu.com/ubuntu/dists/jammy/InRelease', fetched)
+        self.assertFalse([u for u in fetched if '+sourcefiles' in u])
+        self.assertFalse([u for u in fetched if '/pool/' in u])
 
-    def test_launchpad_that_never_answers_is_tried_four_times_then_the_pool(self):
+    def test_an_archive_answer_that_fails_twice_is_retried_by_the_bounded_fetch(self):
         self.two_sources()
-        # Three failures, then the fourth try answers.
-        (self.launchpad / 'down').write_text('3')
+        # Two 502 answers, then the third try of the same InRelease answers.
+        self.down.write_text('2 archive.ubuntu.com\n')
         self.ok(self.run_script())
-        (self.state / 'assets' / 'libxi_1.8-1build1.tar').unlink()
-        (self.launchpad / 'down').write_text('4')
-        # libxi is not in the pool either: the run refuses, asking for a retry.
-        self.refused(self.run_script(version='9.8.8'), r'run the publish again when Launchpad answers')
-        self.assertEqual((self.launchpad / 'down').read_text().strip(), '0', 'four tries on Launchpad before the pool')
+        self.assertEqual(self.down.read_text().split()[0], '0')
 
-    def test_a_new_pair_is_archived_from_the_pool_when_launchpad_gives_no_answer(self):
-        self.two_sources()
-        gtk = {
-            'gtk+3.0_3.24.33.orig.tar.xz': b'gtk orig',
-            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
-        }
-        # gtk+3.0 is in universe only: main answers 404 before it.
-        self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', gtk, component='universe')
-        self.publish_pool('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'}, component='main', signed=True)
-        self.ok(self.run_script())
-        first = {e['asset']: (e['sha256'], e['size']) for e in self.record()}
-        tars = {n: (self.state / 'assets' / n).read_bytes() for n in self.assets() if n.endswith('.tar')}
-        for name in tars:
-            (self.state / 'assets' / name).unlink()
-        (self.launchpad / 'hang').write_text('launchpad.net\n')
-        result = self.run_script(version='9.8.8', today='2026-12-01')
-        self.ok(result)
-        self.assertIn('archived gtk+3.0 3.24.33-1ubuntu2 from the Ubuntu archive pool', result.stdout)
-        self.assertIn('archived libxi 2:1.8-1build1 from the Ubuntu archive pool', result.stdout)
-        # The same files, the same tar bytes, the same sha256 and size the
-        # Launchpad run recorded: the checks do not know the origin.
-        self.assertEqual({e['asset']: (e['sha256'], e['size']) for e in self.record()}, first)
-        for name, data in tars.items():
-            self.assertEqual((self.state / 'assets' / name).read_bytes(), data)
-        fetched = self.fetched()
-        self.assertTrue(any('/pool/main/g/gtk+3.0/' in u for u in fetched))
-        self.assertTrue(any('/pool/universe/g/gtk+3.0/' in u for u in fetched))
-        self.assertTrue(any('/pool/main/libx/libxi/' in u for u in fetched))
-
-    def test_after_launchpad_gives_no_answer_the_rest_of_the_run_uses_the_pool(self):
-        self.two_sources()
-        self.publish_pool('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'}, component='main', signed=True)
-        # Only libxi's Launchpad URLs hang: gtk+3.0 still comes from Launchpad.
-        (self.launchpad / 'hang').write_text('+sourcefiles/libxi/\n')
+    def test_a_pair_in_a_later_pocket_and_component_is_found_by_the_signed_search(self):
+        self.publish_source(
+            'gtk+3.0', '3.24.33-1ubuntu2',
+            {'gtk+3.0_3.24.33.orig.tar.xz': b'gtk orig'},
+            pocket='jammy-updates', component='universe',
+        )
+        self.bundle(('fallback/libgtk-3.so.0', 'libgtk-3-0', 'gtk+3.0', '3.24.33-1ubuntu2'))
         result = self.run_script()
         self.ok(result)
-        self.assertIn('archived gtk+3.0 3.24.33-1ubuntu2 from Launchpad', result.stdout)
-        self.assertIn('archived libxi 2:1.8-1build1 from the Ubuntu archive pool', result.stdout)
+        self.assertIn(
+            'archived gtk+3.0 3.24.33-1ubuntu2 verified by the archive signature (jammy-updates)',
+            result.stdout,
+        )
         fetched = self.fetched()
-        first_pool = next(i for i, u in enumerate(fetched) if 'archive.ubuntu.com' in u)
-        self.assertFalse([u for u in fetched[first_pool:] if 'launchpad.net' in u])
-        # libxi's .dsc was tried on Launchpad before the breaker; its listed
-        # file went straight to the pool.
-        self.assertTrue(any('libxi' in u for u in fetched[:first_pool]))
-        self.assertTrue(any(u.endswith('/libxi_1.8.orig.tar.gz') for u in fetched[first_pool:]))
+        self.assertIn('https://archive.ubuntu.com/ubuntu/dists/jammy-updates/InRelease', fetched)
+        self.assertIn('https://archive.ubuntu.com/ubuntu/dists/jammy-updates/universe/source/Sources.xz', fetched)
+        self.assertIn('https://archive.ubuntu.com/ubuntu/pool/universe/g/gtk+3.0/gtk+3.0_3.24.33.orig.tar.xz', fetched)
 
-    def test_a_file_launchpad_does_not_serve_comes_from_the_pool_checked_against_launchpads_dsc(self):
-        self.two_sources()
-        # Launchpad serves the .dsc of gtk+3.0 and hangs on its orig tarball:
-        # that file and the ones after it come from the pool, checked against
-        # the .dsc Launchpad gave.
-        self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', {
-            'gtk+3.0_3.24.33.orig.tar.xz': b'gtk orig',
-            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
-        }, component='main')
-        self.publish_pool('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'}, component='main', signed=True)
-        (self.launchpad / 'hang').write_text('+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33.orig.tar.xz\n')
-        result = self.run_script()
-        self.ok(result)
-        self.assertIn('archived gtk+3.0 3.24.33-1ubuntu2 from Launchpad and the Ubuntu archive pool', result.stdout)
-        fetched = self.fetched()
-        self.assertIn('https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33-1ubuntu2.dsc', fetched)
-        self.assertIn('https://archive.ubuntu.com/ubuntu/pool/main/g/gtk+3.0/gtk+3.0_3.24.33.orig.tar.xz', fetched)
-
-    def test_a_pool_file_that_does_not_match_launchpads_dsc_stops_the_job(self):
-        self.two_sources()
-        self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', {
-            'gtk+3.0_3.24.33.orig.tar.xz': b'tampered',
-            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
-        }, component='main')
-        (self.launchpad / 'hang').write_text('+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33.orig.tar.xz\n')
-        self.refused(self.run_script(), r'gtk\+3\.0_3\.24\.33\.orig\.tar\.xz of gtk\+3\.0 3\.24\.33-1ubuntu2 is 8 bytes')
-        self.assertEqual(self.record(), [])
-
-    def test_a_file_the_pool_lacks_gets_one_more_try_on_launchpad(self):
-        self.two_sources()
-        # gtk+3.0 makes Launchpad look down; libxi is only on Launchpad, which
-        # answers again: it is archived from there, with one try per file.
-        self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', {
-            'gtk+3.0_3.24.33.orig.tar.xz': b'gtk orig',
-            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
-        }, component='main')
-        (self.launchpad / 'hang').write_text('+sourcefiles/gtk+3.0/\n')
-        result = self.run_script()
-        self.ok(result)
-        self.assertIn('archived gtk+3.0 3.24.33-1ubuntu2 from the Ubuntu archive pool', result.stdout)
-        self.assertIn('archived libxi 2:1.8-1build1 from Launchpad', result.stdout)
-        dsc = 'https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/libxi/2:1.8-1build1/libxi_1.8-1build1.dsc'
-        self.assertEqual(self.fetched().count(dsc), 1)
-
-    def test_launchpads_error_status_is_named_when_the_job_stops(self):
+    def test_a_transient_snapshot_failure_is_retried_then_a_later_timestamp_succeeds(self):
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1')
+        # The first snapshot timestamp answers 502 twice (the bounded fetch
+        # retries the same InRelease), then has no snapshot; the middle
+        # timestamp of the window lists the pair.
+        self.down.write_text('2 snapshot.ubuntu.com\n')
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
-        (self.launchpad / 'down').write_text('1000')
         result = self.run_script()
-        self.refused(result, r'Launchpad did not serve \S+libxi_1\.8-1build1\.dsc after 4 tries \(last HTTP 502\)')
-        self.assertRegex(result.stderr, r'main: the Ubuntu archive pool has no https://archive\.ubuntu\.com/ubuntu/pool/main/libx/libxi/libxi_1\.8-1build1\.dsc \(HTTP 404\)')
+        self.ok(result)
+        self.assertIn('verified by the archive signature (jammy-updates, snapshot 20240116T120000Z)', result.stdout)
+        first_url = 'https://snapshot.ubuntu.com/ubuntu/20240101T000100Z/dists/jammy-updates/InRelease'
+        self.assertEqual([u for u in self.fetched() if u == first_url], [first_url] * 3)
 
-    def test_a_pool_file_that_does_not_match_its_dsc_stops_the_job(self):
-        self.two_sources()
-        self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', {
-            'gtk+3.0_3.24.33.orig.tar.xz': b'gtk orig',
-            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
-        }, component='universe')
-        (self.launchpad / 'hang').write_text('launchpad.net\n')
-        tampered = self.pool / 'universe' / 'g' / 'gtk+3.0' / 'gtk+3.0_3.24.33.orig.tar.xz'
-        tampered.write_bytes(b'tampered')
-        self.refused(self.run_script(), r'gtk\+3\.0_3\.24\.33\.orig\.tar\.xz of gtk\+3\.0 3\.24\.33-1ubuntu2 is 8 bytes')
-        self.assertEqual(self.record(), [])
-
-    def test_a_pool_dsc_of_another_version_stops_the_job(self):
-        self.publish_pool('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi'}, component='main', dsc_version='2:1.8-1')
+    def test_launchpad_api_that_never_answers_is_named_when_no_current_index_lists_the_pair(self):
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
-        (self.launchpad / 'hang').write_text('launchpad.net\n')
-        self.refused(self.run_script(), r'the \.dsc of libxi 2:1\.8-1build1 is source libxi 2:1\.8-1')
-
-    def test_launchpad_and_the_pool_that_do_not_answer_refuse_the_run(self):
-        self.two_sources()
-        (self.launchpad / 'hang').write_text('launchpad.net\narchive.ubuntu.com\n')
+        self.hang.write_text('api.launchpad.net\n')
         result = self.run_script()
-        self.refused(result, r'cannot fetch gtk\+3\.0_3\.24\.33-1ubuntu2\.dsc of gtk\+3\.0 3\.24\.33-1ubuntu2')
-        self.assertRegex(result.stderr, r'launchpad\.net/ubuntu/\+archive/primary/\+sourcefiles/gtk\+3\.0/3\.24\.33-1ubuntu2/gtk\+3\.0_3\.24\.33-1ubuntu2\.dsc')
-        self.assertRegex(result.stderr, r'main: the Ubuntu archive pool did not serve https://archive\.ubuntu\.com/ubuntu/pool/main/g/gtk\+3\.0/gtk\+3\.0_3\.24\.33-1ubuntu2\.dsc after 2 tries \(no answer\)')
-        self.assertIn('run the publish again when Launchpad answers', result.stderr)
+        self.assertIn('the current indexes do not list it', result.stderr)
+        self.refused(
+            result,
+            r'Launchpad getPublishedSources could not supply a publication window '
+            r'\(Launchpad getPublishedSources did not serve \S+ after 4 tries \(no answer\)\)',
+        )
+
+    def test_an_archive_that_never_answers_refuses_naming_the_inrelease_links(self):
+        self.two_sources()
+        self.hang.write_text('archive.ubuntu.com\n')
+        result = self.run_script()
+        self.refused(result, r'cannot prove gtk\+3\.0 3\.24\.33-1ubuntu2 from the signed Ubuntu archive chain')
+        self.assertIn('https://archive.ubuntu.com/ubuntu/dists/jammy/InRelease', result.stderr)
+        self.assertRegex(result.stderr, r'Launchpad lists no publication of it in the primary archive for series jammy')
 
     def test_a_kept_pair_is_not_fetched_again(self):
         self.two_sources()
@@ -607,14 +928,19 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.refused(self.run_script(STUB_FAIL='manifest-lost'), r'the release appimage-sources has no SOURCES\.json after the upload')
 
     def test_a_first_run_that_stops_halfway_is_completed_by_the_next(self):
-        self.two_sources()
-        libxi = self.launchpad / 'libxi'
-        libxi.rename(self.dir / 'libxi-later')
-        self.refused(self.run_script(), r'Launchpad has no .*libxi_1\.8-1build1\.dsc')
+        self.publish_source('gtk+3.0', '3.24.33-1ubuntu2', {
+            'gtk+3.0_3.24.33.orig.tar.xz': b'gtk orig',
+            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
+        })
+        self.bundle(
+            ('fallback/libgtk-3.so.0', 'libgtk-3-0', 'gtk+3.0', '3.24.33-1ubuntu2'),
+            ('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'),
+        )
+        self.refused(self.run_script(), r'cannot prove libxi 2:1\.8-1build1 from the signed Ubuntu archive chain')
         # gtk was uploaded before the stop, and the record does not name it yet.
         self.assertEqual(self.assets(), ['gtk_3.0_3.24.33-1ubuntu2.tar'])
         self.assertEqual(self.record(), [])
-        (self.dir / 'libxi-later').rename(libxi)
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
         self.ok(self.run_script())
         self.assertEqual([e['source'] for e in self.record()], ['gtk+3.0', 'libxi'])
         self.assertEqual(self.assets(), ['SOURCES.json', 'gtk_3.0_3.24.33-1ubuntu2.tar', 'libxi_1.8-1build1.tar'])
@@ -662,8 +988,11 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.ok(self.run_script())
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
         (self.state / 'assets' / 'gtk_3.0_3.24.33-1ubuntu2.tar').unlink()
-        (self.launchpad / 'gtk+3.0' / '3.24.33-1ubuntu2' / 'gtk+3.0_3.24.33-1ubuntu2.dsc').unlink()
-        self.refused(self.run_script(version='9.8.8'), r'Launchpad has no .*gtk\+3\.0_3\.24\.33-1ubuntu2\.dsc')
+        self.pool_file('gtk+3.0', 'gtk+3.0_3.24.33-1ubuntu2.dsc').unlink()
+        self.refused(
+            self.run_script(version='9.8.8'),
+            r'the signed Ubuntu archive \(jammy\) has no .*gtk\+3\.0_3\.24\.33-1ubuntu2\.dsc \(HTTP 404\)',
+        )
         self.assertIn('gtk+3.0', [e['source'] for e in self.record()])
 
     def test_a_tar_the_record_does_not_name_is_deleted_and_other_assets_stay(self):

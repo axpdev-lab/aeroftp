@@ -2408,37 +2408,125 @@ test('AppImage: every bundled library ships the copyright file of the package th
     for (const pkg of Object.keys(packages)) write(`doc/${pkg}/copyright`, `${pkg} terms`);
     dpkg(packages);
     ldcache(['libwebkit2gtk-4.1.so.0', 'libgtk-3.so.0', 'libfoo.so.1']);
-    // Launchpad, without the network. The API lists a source version as
-    // Superseded in the primary archive and its .dsc names that source and
-    // version, unless the fixture says otherwise: dsc/missing-<file> (the API
-    // lists nothing, the .dsc is a 404), dsc/api-<file> the API's body,
-    // dsc/<file> the .dsc's body, dsc/down the number of 502s first,
-    // dsc/api-down the API hanging, dsc/launchpad-down the .dsc hanging, dsc/lp-hang the number of .dsc tries that hang first. The
-    // archive pool serves dsc/pool/<path under pool/>, else a 404.
+    // The signed Ubuntu archive chain, without the network. Every pair the
+    // dpkg fixture can name lives at a fixed pocket and component of a
+    // throwaway signed archive: InRelease is clear-signed with a generated
+    // ed25519 key, Sources.xz carries the signed Directory and .dsc
+    // checksum of each pair, and the fetch helper serves that tree (and a
+    // snapshot tree under dsc/snapshot/<timestamp>/) by URL. Launchpad is
+    // only publication metadata: dsc/lp-<source>_<version>.dsc.json when
+    // present, else a default Superseded primary archive entry for the
+    // queried pair. dsc/api-flaky and dsc/snapshot-flaky hold a count of
+    // 502 answers first.
+    const archivePairs = [
+      { src: 'libwebkit2gtk-4.1-0', ver: '1.19-0ubuntu1', comp: 'main', pocket: 'jammy' },
+      { src: 'gtk+3.0', ver: '3.24.33-1ubuntu2', comp: 'main', pocket: 'jammy-updates' },
+      { src: 'foo', ver: '2:1.7-0ubuntu1', comp: 'universe', pocket: 'jammy-security' },
+      { src: 'foo-plugins', ver: '1.11-0ubuntu1', comp: 'main', pocket: 'jammy' },
+      { src: 'libsoup-3.0-0', ver: '1.13-0ubuntu1', comp: 'multiverse', pocket: 'jammy' },
+    ];
+    const folderOf = (src) => (src.startsWith('lib') && src.length > 3 ? src.slice(0, 4) : src[0]);
+    const dscNameOf = (p) => `${p.src}_${p.ver.split(':').pop()}.dsc`;
+    const dirOf = (p) => `pool/${p.comp}/${folderOf(p.src)}/${p.src}`;
+    const digestOf = (buf) => createHash('sha256').update(buf).digest('hex');
+    const dscContentOf = (p) => `Format: 3.0 (quilt)\nSource: ${p.src}\nVersion: ${p.ver}\n`;
+    write('os-release', 'ID=ubuntu\nVERSION_CODENAME=jammy\n');
+    const gnupgHome = path.join(tmpDir, 'gnupg');
+    const wrongGnupgHome = path.join(tmpDir, 'gnupg-wrong');
+    for (const home of [gnupgHome, wrongGnupgHome]) fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+    for (const home of [gnupgHome, wrongGnupgHome]) {
+      execFileSync('gpg', ['--batch', '--pinentry-mode', 'loopback', '--passphrase', '', '--homedir', home, '--quick-generate-key', 'Fixture Archive <fixture@example.invalid>', 'ed25519', 'sign', 'never'], { stdio: 'pipe' });
+    }
+    const archiveKeyring = path.join(tmpDir, 'ubuntu-archive-keyring.gpg');
+    fs.writeFileSync(archiveKeyring, execFileSync('gpg', ['--batch', '--homedir', gnupgHome, '--export'], { stdio: 'pipe' }));
+    const signInRelease = (clearText, outFile, home) => {
+      const clearFile = `${outFile}.clear.txt`;
+      fs.mkdirSync(path.dirname(outFile), { recursive: true });
+      fs.writeFileSync(clearFile, clearText);
+      execFileSync('gpg', ['--batch', '--yes', '--pinentry-mode', 'loopback', '--passphrase', '', '--homedir', home, '--clearsign', '--output', outFile, clearFile], { stdio: 'pipe' });
+      fs.rmSync(clearFile, { force: true });
+    };
+    const sourcesTextOf = (list) =>
+      list
+        .map((p) => {
+          const dsc = dscContentOf(p);
+          return [
+            `Package: ${p.src}`,
+            `Version: ${p.ver}`,
+            'Architecture: any',
+            `Directory: ${dirOf(p)}`,
+            'Checksums-Sha256:',
+            ` ${digestOf(Buffer.from(dsc))} ${Buffer.byteLength(dsc)} ${dscNameOf(p)}`,
+          ].join('\n');
+        })
+        .join('\n\n') + '\n';
+    // Rebuild one signed repo tree (dsc/archive, or dsc/snapshot/<ts>) from
+    // the given pairs. wrongPockets signs that pocket's InRelease with the
+    // wrong key; unsignedFake holds "<pocket>/<component>" keys whose signed
+    // entry is omitted and restated only as unsigned text after the
+    // signature, naming the Sources.xz the tree still serves.
+    const buildRepo = (baseRel, entries, opts = {}) => {
+      fs.rmSync(path.join(tmpDir, baseRel), { recursive: true, force: true });
+      const wrongPockets = new Set(opts.wrongPockets || []);
+      const unsignedFake = new Set(opts.unsignedFake || []);
+      for (const pocket of ['jammy', 'jammy-updates', 'jammy-security']) {
+        const fakeLines = [];
+        const signedLines = [];
+        const comps = [...new Set(entries.filter((p) => p.pocket === pocket).map((p) => p.comp))];
+        for (const comp of comps) {
+          const inComp = entries.filter((p) => p.pocket === pocket && p.comp === comp);
+          for (const p of inComp) write(`${baseRel}/${dirOf(p)}/${dscNameOf(p)}`, dscContentOf(p));
+          const xzBuf = execFileSync('xz', ['-c'], { input: sourcesTextOf(inComp), stdio: 'pipe' });
+          const rel = `${comp}/source/Sources.xz`;
+          const disk = path.join(tmpDir, baseRel, `dists/${pocket}/${rel}`);
+          fs.mkdirSync(path.dirname(disk), { recursive: true });
+          fs.writeFileSync(disk, xzBuf);
+          const line = ` ${digestOf(xzBuf)} ${xzBuf.length} ${rel}`;
+          if (unsignedFake.has(`${pocket}/${comp}`)) fakeLines.push(line);
+          else signedLines.push(line);
+        }
+        const clearText = [
+          'Origin: Ubuntu',
+          'Label: Ubuntu',
+          'Suite: jammy',
+          `Codename: ${pocket}`,
+          'Components: main universe restricted multiverse',
+          'SHA256:',
+          ...signedLines,
+          '',
+        ].join('\n');
+        const outFile = path.join(tmpDir, baseRel, `dists/${pocket}/InRelease`);
+        signInRelease(clearText, outFile, wrongPockets.has(pocket) ? wrongGnupgHome : gnupgHome);
+        if (fakeLines.length > 0) fs.appendFileSync(outFile, `\nSHA256:\n${fakeLines.join('\n')}\n`);
+      }
+    };
+    const rebuildCurrent = (opts = {}) =>
+      buildRepo('dsc/archive', archivePairs.filter((p) => !(opts.exclude || []).includes(p.src)), opts);
     write('fetch-dsc.sh', [
       '#!/bin/bash',
-      'url="$1"; out="$2"; base="${url##*/}"; dir="$(dirname "$0")/dsc"',
+      'url="$1"; out="$2"; dir="$(dirname "$0")/dsc"',
       'echo "$url" >> "$dir/../fetched"',
-      'if [ -f "$dir/down" ] && [ "$(cat "$dir/down")" -gt 0 ]; then echo $(( $(cat "$dir/down") - 1 )) > "$dir/down"; echo 502; exit 0; fi',
-      'case "$url" in https://archive.ubuntu.com/ubuntu/pool/*) rel="${url#https://archive.ubuntu.com/ubuntu/pool/}"; if [ -f "$dir/pool/$rel" ]; then cp "$dir/pool/$rel" "$out"; echo 200; else echo 404; fi; exit 0 ;; esac',
-      'case "$url" in https://api.launchpad.net/*)',
-      '  if [ -f "$dir/api-down" ]; then echo 000; exit 0; fi',
+      'case "$url" in',
+      'https://api.launchpad.net/*)',
+      '  if [ -f "$dir/api-flaky" ]; then n="$(cat "$dir/api-flaky")"; if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$dir/api-flaky"; echo 502; exit 0; fi; fi',
       '  q="${url#*&source_name=}"; src="${q%%&*}"; src="${src//%2B/+}"; q="${url#*&version=}"; ver="${q%%&*}"; ver="${ver//%2B/+}"; f="${src}_${ver#*:}.dsc"',
-      '  if [ -f "$dir/api-$f" ]; then cp "$dir/api-$f" "$out"',
-      '  elif [ -f "$dir/missing-$f" ]; then printf \'{"total_size": 0, "entries": []}\' > "$out"',
-      '  else printf \'{"total_size": 1, "entries": [{"source_package_name": "%s", "source_package_version": "%s", "status": "Superseded"}]}\' "$src" "$ver" > "$out"; fi',
+      '  series="$(awk -F= \'/^VERSION_CODENAME=/{print $2}\' "$dir/../os-release")"',
+      '  if [ -f "$dir/lp-$f.json" ]; then cp "$dir/lp-$f.json" "$out"',
+      '  elif [ -f "$dir/lp.json" ]; then cp "$dir/lp.json" "$out"',
+      '  else printf \'{"entries":[{"source_package_name":"%s","source_package_version":"%s","status":"Superseded","archive_link":"https://api.launchpad.net/1.0/ubuntu/+archive/primary","distro_series_link":"https://api.launchpad.net/1.0/ubuntu/%s","pocket":"Release","component_name":"main","date_published":"2026-01-01T00:00:00+00:00","date_superseded":"2026-06-01T00:00:00+00:00"}]}\' "$src" "$ver" "$series" > "$out"; fi',
       '  echo 200; exit 0 ;;',
+      'https://archive.ubuntu.com/ubuntu/*) rel="${url#https://archive.ubuntu.com/ubuntu/}"; root="$dir/archive" ;;',
+      'https://snapshot.ubuntu.com/ubuntu/*)',
+      '  if [ -f "$dir/snapshot-flaky" ]; then n="$(cat "$dir/snapshot-flaky")"; if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$dir/snapshot-flaky"; echo 502; exit 0; fi; fi',
+      '  rest="${url#https://snapshot.ubuntu.com/ubuntu/}"; ts="${rest%%/*}"; rel="${rest#*/}"; root="$dir/snapshot/$ts" ;;',
+      '*) echo 404; exit 0 ;;',
       'esac',
-      'if [ -f "$dir/lp-hang" ] && [ "$(cat "$dir/lp-hang")" -gt 0 ]; then echo $(( $(cat "$dir/lp-hang") - 1 )) > "$dir/lp-hang"; echo 000; exit 0; fi',
-      'if [ -f "$dir/launchpad-down" ]; then echo 000; exit 0; fi',
-      'if [ -f "$dir/missing-$base" ]; then echo 404; exit 0; fi',
-      'if [ -f "$dir/$base" ]; then cp "$dir/$base" "$out"; echo 200; exit 0; fi',
-      'rest="${url#*+sourcefiles/}"; src="${rest%%/*}"; rest="${rest#*/}"; ver="${rest%%/*}"',
-      'printf "Format: 3.0 (quilt)\\nSource: %s\\nVersion: %s\\n" "$src" "$ver" > "$out"; echo 200',
+      'if [ -f "$root/$rel" ]; then cp "$root/$rel" "$out"; echo 200; else echo 404; fi',
       '',
     ].join('\n'));
     fs.chmodSync(path.join(tmpDir, 'fetch-dsc.sh'), 0o755);
     fs.mkdirSync(path.join(tmpDir, 'dsc'), { recursive: true });
+    rebuildCurrent();
     write('apt-cache-fixture.sh', [
       '#!/bin/bash',
       'dir="$(dirname "$0")"',
@@ -2453,7 +2541,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fs.chmodSync(path.join(tmpDir, 'apt-cache-fixture.sh'), 0o755);
     const run = (extra = {}) =>
       execFileSync('bash', [script, path.join(tmpDir, 'app'), '9.8.7'], {
-        env: { ...process.env, AEROFTP_DPKG_ADMINDIR: path.join(tmpDir, 'dpkg'), AEROFTP_LDCONFIG_P: path.join(tmpDir, 'ldcache'), AEROFTP_DOC_ROOT: path.join(tmpDir, 'doc'), AEROFTP_APT_CACHE: path.join(tmpDir, 'apt-cache-fixture.sh'), AEROFTP_DSC_FETCH: path.join(tmpDir, 'fetch-dsc.sh'), AEROFTP_DSC_BACKOFF: '0', AEROFTP_DSC_CACHE: '', ...extra },
+        env: { ...process.env, GNUPGHOME: gnupgHome, AEROFTP_OS_RELEASE: path.join(tmpDir, 'os-release'), AEROFTP_ARCHIVE_KEYRING: archiveKeyring, AEROFTP_DPKG_ADMINDIR: path.join(tmpDir, 'dpkg'), AEROFTP_LDCONFIG_P: path.join(tmpDir, 'ldcache'), AEROFTP_DOC_ROOT: path.join(tmpDir, 'doc'), AEROFTP_APT_CACHE: path.join(tmpDir, 'apt-cache-fixture.sh'), AEROFTP_DSC_FETCH: path.join(tmpDir, 'fetch-dsc.sh'), AEROFTP_DSC_BACKOFF: '0', AEROFTP_DSC_CACHE: '', ...extra },
         stdio: 'pipe',
         encoding: 'utf8',
       });
@@ -2545,132 +2633,119 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fails(/fallback\/libsoup-3\.0\.so\.0: package libsoup-3\.0-0 has no version or source version/);
     dpkg({ ...packages, 'libsoup-3.0-0': [`${A}/libsoup-3.0.so.0`] });
     run();
-    // Every source version is checked once, by Launchpad's API (source name
-    // and version URL-encoded, the version with its epoch); its .dsc is not
-    // fetched when the API lists it.
-    const API = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true';
+    // The signed chain verifies every current pair once: one InRelease and
+    // one Sources.xz per pocket and component actually searched, one .dsc
+    // per pair, no Launchpad and no snapshot fetch, and the per-source log
+    // names the pocket that signed it.
     const fetchedNow = () => (fs.existsSync(path.join(tmpDir, 'fetched')) ? fs.readFileSync(path.join(tmpDir, 'fetched'), 'utf8').trim().split('\n').filter(Boolean) : []);
     const resetFetched = () => fs.rmSync(path.join(tmpDir, 'fetched'), { force: true });
     resetFetched();
     const out = run();
     const fetched = fetchedNow();
-    assert.ok(fetched.includes(`${API}&source_name=foo&version=2:1.7-0ubuntu1`), fetched.join('\n'));
-    assert.ok(fetched.includes(`${API}&source_name=gtk%2B3.0&version=3.24.33-1ubuntu2`), fetched.join('\n'));
-    assert.ok(fetched.every((u) => u.startsWith(API)), fetched.join('\n'));
-    assert.strictEqual(new Set(fetched).size, fetched.length, 'each source version once');
-    assert.match(out, /^source foo 2:1\.7-0ubuntu1: verified live \(api\)$/m);
-    assert.match(out, new RegExp(`^Source versions: ${fetched.length} verified live, 0 from the verified cache$`, 'm'));
-    const pairs = fetched.map((u) => {
-      const q = new URL(u).searchParams;
-      return [q.get('source_name'), q.get('version')];
-    });
-    // A source the API lists in no primary archive publication (a PPA,
-    // another repository, a version the archive lacks), or only as Deleted,
+    for (const pocket of ['jammy', 'jammy-updates', 'jammy-security']) {
+      assert.ok(fetched.includes(`https://archive.ubuntu.com/ubuntu/dists/${pocket}/InRelease`), fetched.join('\n'));
+    }
+    assert.ok(fetched.includes('https://archive.ubuntu.com/ubuntu/dists/jammy/main/source/Sources.xz'), fetched.join('\n'));
+    assert.ok(fetched.includes('https://archive.ubuntu.com/ubuntu/dists/jammy-updates/main/source/Sources.xz'), fetched.join('\n'));
+    assert.ok(fetched.includes('https://archive.ubuntu.com/ubuntu/dists/jammy-security/universe/source/Sources.xz'), fetched.join('\n'));
+    for (const p of archivePairs) {
+      assert.ok(fetched.includes(`https://archive.ubuntu.com/ubuntu/${dirOf(p)}/${dscNameOf(p)}`), fetched.join('\n'));
+      const line = `source ${p.src} ${p.ver}: verified by the archive signature (${p.pocket})`;
+      assert.strictEqual(out.split(line).length - 1, 1, line);
+    }
+    assert.ok(fetched.every((u) => u.startsWith('https://archive.ubuntu.com/ubuntu/')), fetched.join('\n'));
+    assert.strictEqual(new Set(fetched).size, fetched.length, 'each signed index and .dsc fetched once per run');
+    assert.match(out, new RegExp(`^Source versions: ${archivePairs.length} verified live, 0 from the verified cache$`, 'm'));
+    // A pair in no current signed index and in no primary archive
+    // publication (a PPA, another repository, a version the archive lacks)
     // fails the build and is named.
-    write('dsc/missing-foo_1.7-0ubuntu1.dsc', '');
-    fails(/fallback\/libfoo\.so\.1: package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication of it in the primary archive: https:\/\/api\.launchpad\.net\/\S+&source_name=foo&version=2:1\.7-0ubuntu1\)/);
-    fs.rmSync(path.join(tmpDir, 'dsc/missing-foo_1.7-0ubuntu1.dsc'));
-    write('dsc/api-foo_1.7-0ubuntu1.dsc', JSON.stringify({ total_size: 2, entries: [{ source_package_name: 'foo', source_package_version: '2:1.7-0ubuntu1', status: 'Deleted' }, { source_package_name: 'foo', source_package_version: '2:1.7-0ubuntu1~ppa1', status: 'Published' }] }));
-    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication/);
-    // A body that is no API answer is no verdict: the .dsc decides.
-    write('dsc/api-foo_1.7-0ubuntu1.dsc', '<html>maintenance</html>');
+    rebuildCurrent({ exclude: ['foo'] });
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [] }));
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication of it in the primary archive for jammy:/);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    rebuildCurrent();
+    // An InRelease signed with the wrong key is rejected at that link.
+    rebuildCurrent({ wrongPockets: ['jammy'] });
+    fails(/signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy\/InRelease: gpgv rejected its signature/);
+    rebuildCurrent();
+    // A Sources.xz altered after signing no longer matches the signed
+    // SHA-256 and size.
+    fs.appendFileSync(path.join(tmpDir, 'dsc/archive/dists/jammy/main/source/Sources.xz'), 'tampered');
+    fails(/dists\/jammy\/main\/source\/Sources\.xz: its SHA-256 or size does not match the signed InRelease entry/);
+    rebuildCurrent();
+    // A .dsc altered after its Sources stanza was signed no longer matches
+    // the signed SHA-256 and size.
+    write('dsc/archive/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc', 'Format: 3.0 (quilt)\nSource: foo\nVersion: 2:1.7-0ubuntu1~tampered\n');
+    fails(/pool\/universe\/f\/foo\/foo_1\.7-0ubuntu1\.dsc: it does not match the signed SHA-256 and size in .*dists\/jammy-security\/universe\/source\/Sources\.xz/);
+    rebuildCurrent();
+    // Unsigned text after the signature is never parsed: the signed entry
+    // for foo's Sources.xz is omitted and restated only outside the
+    // cleartext, naming the very file that is served, and foo still has no
+    // verified chain (and no snapshot here).
+    rebuildCurrent({ unsignedFake: ['jammy-security/universe'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 (was published .*signed snapshot|.*signed Ubuntu archive chain is broken at .*dists\/jammy-security\/InRelease)/);
+    rebuildCurrent();
+    // A superseded pair is verified through the signed snapshot chain at a
+    // timestamp inside its Launchpad publication window, after transient
+    // snapshot answers are retried.
+    const SNAPSHOT_TS = '20260201T000100Z';
+    const fooPair = archivePairs.find((p) => p.src === 'foo');
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{
+        source_package_name: 'foo',
+        source_package_version: '2:1.7-0ubuntu1',
+        status: 'Superseded',
+        archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+        distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+        pocket: 'Security',
+        component_name: 'universe',
+        date_published: '2026-02-01T00:00:00+00:00',
+        date_superseded: '2026-04-01T00:00:00+00:00',
+      }],
+    }));
+    write('dsc/snapshot-flaky', '2');
     resetFetched();
-    assert.match(run(), /^source foo 2:1\.7-0ubuntu1: verified live \(dsc\)$/m);
-    assert.ok(fetchedNow().includes('https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/foo/2:1.7-0ubuntu1/foo_1.7-0ubuntu1.dsc'));
-    fs.rmSync(path.join(tmpDir, 'dsc/api-foo_1.7-0ubuntu1.dsc'));
-    // The API hanging: the .dsc from Launchpad, at the exact URL of its .dsc
-    // (version without its epoch in the file name, with it in the folder),
-    // with its Source and Version checked. A 404 there, or a .dsc of another
-    // version (a PPA build of the same name), fails the build.
-    write('dsc/api-down', '');
-    resetFetched();
-    assert.match(run(), /^source foo 2:1\.7-0ubuntu1: verified live \(dsc\)$/m);
-    assert.ok(fetchedNow().includes('https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33-1ubuntu2.dsc'));
-    assert.strictEqual(fetchedNow().filter((u) => u.startsWith(API)).length, 6, 'the API is tried for the first source version only once it does not answer');
-    write('dsc/missing-foo_1.7-0ubuntu1.dsc', '');
-    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad has no https:\/\/launchpad\.net\/ubuntu\/\+archive\/primary\/\+sourcefiles\/foo\/2:1\.7-0ubuntu1\/foo_1\.7-0ubuntu1\.dsc\)/);
-    fs.rmSync(path.join(tmpDir, 'dsc/missing-foo_1.7-0ubuntu1.dsc'));
-    write('dsc/foo_1.7-0ubuntu1.dsc', 'Format: 3.0 (quilt)\nSource: foo\nVersion: 2:1.7-0ubuntu1~ppa1\n');
-    fails(/package libfoo1: Launchpad's \S+foo_1\.7-0ubuntu1\.dsc is source foo 2:1\.7-0ubuntu1~ppa1, not foo 2:1\.7-0ubuntu1/);
-    fs.rmSync(path.join(tmpDir, 'dsc/foo_1.7-0ubuntu1.dsc'));
-    fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
-    // Launchpad hanging for the first source version only: that one comes
-    // from the pool, and every later one, which the pool lacks, gets one
-    // more .dsc try on Launchpad and passes.
-    write('dsc/api-down', '');
-    write('dsc/lp-hang', '4');
-    {
-      const [src, ver] = pairs[0];
-      const folder = src.startsWith('lib') && src.length > 3 ? src.slice(0, 4) : src[0];
-      write(`dsc/pool/main/${folder}/${src}/${src}_${ver.split(':').pop()}.dsc`, `Format: 3.0 (quilt)\nSource: ${src}\nVersion: ${ver}\n`);
-    }
-    resetFetched();
-    const retried = run();
-    assert.match(retried, new RegExp(`^source ${pairs[0][0].replace(/[+.]/g, '\\$&')} \\S+: verified live \\(pool\\)$`, 'm'));
-    assert.match(retried, new RegExp(`^Source versions: ${pairs.length} verified live, 0 from the verified cache$`, 'm'));
-    const lpDsc = fetchedNow().filter((u) => u.startsWith('https://launchpad.net/'));
-    assert.strictEqual(lpDsc.length, 4 + pairs.length - 1, lpDsc.join('\n'));
-    fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
-    fs.rmSync(path.join(tmpDir, 'dsc/lp-hang'));
-    fs.rmSync(path.join(tmpDir, 'dsc/pool'), { recursive: true });
-    // Launchpad down: five 502s are retried by the API. With every try
-    // failing (six for the API, four for the .dsc) and the archive pool not
-    // answering either, the build fails, never a silent pass, and says to run
-    // it again.
-    write('dsc/down', '5');
-    run();
-    write('dsc/down', '1000');
-    fails(/source \S+ \S+ is a new pair \(not in the verified cache\) and Launchpad did not answer \(its API \S+, then \S+\), and no component of the Ubuntu archive's pool https:\/\/archive\.ubuntu\.com\/ubuntu\/pool answered with \S+: the source cannot be checked, so the build stops; run it again when Launchpad answers/);
-    fs.rmSync(path.join(tmpDir, 'dsc/down'));
-    // Launchpad hanging on every try: the .dsc comes from the Ubuntu
-    // archive's pool instead, from the first component that has it, and is
-    // checked the same way. Once Launchpad answered no try for one source
-    // version, the next ones skip it.
-    write('dsc/api-down', '');
-    write('dsc/launchpad-down', '');
-    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is a new pair/);
-    for (const [src, ver] of pairs) {
-      const folder = src.startsWith('lib') && src.length > 3 ? src.slice(0, 4) : src[0];
-      write(`dsc/pool/${src === 'foo' ? 'universe' : 'main'}/${folder}/${src}/${src}_${ver.split(':').pop()}.dsc`, `Format: 3.0 (quilt)\nSource: ${src}\nVersion: ${ver}\n`);
-    }
-    resetFetched();
-    assert.match(run(), /^source foo 2:1\.7-0ubuntu1: verified live \(pool\)$/m);
-    const fromPool = fetchedNow();
-    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/main/libw/libwebkit2gtk-4.1-0/libwebkit2gtk-4.1-0_1.19-0ubuntu1.dsc'), fromPool.join('\n'));
-    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/main/g/gtk+3.0/gtk+3.0_3.24.33-1ubuntu2.dsc'));
-    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/main/f/foo/foo_1.7-0ubuntu1.dsc'));
-    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'));
-    assert.strictEqual(fromPool.filter((u) => u.startsWith(API)).length, 6, 'the API is tried for the first source version only');
-    assert.strictEqual(fromPool.filter((u) => u.startsWith('https://launchpad.net/')).length, 4, 'the .dsc is tried for the first source version only');
-    // A pool .dsc of another version fails like Launchpad's.
-    write('dsc/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc', 'Format: 3.0 (quilt)\nSource: foo\nVersion: 2:1.7-0ubuntu1~ppa1\n');
-    fails(/package libfoo1: the Ubuntu archive's https:\/\/archive\.ubuntu\.com\/ubuntu\/pool\/universe\/f\/foo\/foo_1\.7-0ubuntu1\.dsc is source foo 2:1\.7-0ubuntu1~ppa1, not foo 2:1\.7-0ubuntu1/);
-    fs.rmSync(path.join(tmpDir, 'dsc/pool'), { recursive: true });
-    fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
-    fs.rmSync(path.join(tmpDir, 'dsc/launchpad-down'));
-    // The verified cache: a run appends each pair it verified live, with how
-    // and when. A later run takes those pairs from it without the network,
-    // says so, and writes none of them again. A pair the cache lacks still
-    // needs Launchpad, and a line in another form is ignored.
+    const fromSnapshot = run();
+    assert.match(fromSnapshot, /^source foo 2:1\.7-0ubuntu1: verified by the archive signature \(jammy-security, snapshot 20260201T000100Z\)$/m);
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/dists/jammy-security/universe/source/Sources.xz`), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes('https://snapshot.ubuntu.com/ubuntu/20260201T000100Z/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'), fetchedNow().join('\n'));
+    // The same publication with no snapshot tree fails clearly, naming the
+    // snapshot root that was tried.
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    fails(new RegExp(`package libfoo1: source foo 2:1\\.7-0ubuntu1 was published .*signed snapshot \\(tried https:\\/\\/snapshot\\.ubuntu\\.com\\/ubuntu\\/${SNAPSHOT_TS}\\/`));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    rebuildCurrent();
+    // A Launchpad answer that is no publication list proves nothing: with
+    // the pair absent from the current signed indexes the build stops.
+    rebuildCurrent({ exclude: ['foo'] });
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', '<html>maintenance</html>');
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is absent from every current signed Ubuntu archive index .*Launchpad answer at .* is not a publication list/);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    rebuildCurrent();
+    // The verified cache: a run appends each pair it verified live through
+    // the signed chain, as archive. A later run takes those pairs from it
+    // without the network, says so, and writes none of them again. Legacy
+    // api, dsc and pool lines, and guessed lines, are ignored.
     const cache = path.join(tmpDir, 'cache/verified.txt');
     const withCache = { AEROFTP_DSC_CACHE: cache };
     run(withCache);
     const cached = fs.readFileSync(cache, 'utf8').trim().split('\n');
-    assert.strictEqual(cached.length, pairs.length);
-    for (const line of cached) assert.match(line, /^\S+ \S+ api \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
-    assert.ok(cached.some((l) => l.startsWith('foo 2:1.7-0ubuntu1 api ')), cached.join('\n'));
-    write('dsc/api-down', '');
-    write('dsc/launchpad-down', '');
+    assert.strictEqual(cached.length, archivePairs.length);
+    for (const line of cached) assert.match(line, /^\S+ \S+ archive \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+    assert.ok(cached.some((l) => l.startsWith('foo 2:1.7-0ubuntu1 archive ')), cached.join('\n'));
     resetFetched();
     const fromCache = run(withCache);
     assert.deepStrictEqual(fetchedNow(), [], 'no network for cached pairs');
-    assert.match(fromCache, /^source foo 2:1\.7-0ubuntu1: from the verified cache \(verified by api at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\)$/m);
-    assert.match(fromCache, new RegExp(`^Source versions: 0 verified live, ${pairs.length} from the verified cache$`, 'm'));
+    assert.match(fromCache, /^source foo 2:1\.7-0ubuntu1: from the verified cache \(verified by archive at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\)$/m);
+    assert.match(fromCache, new RegExp(`^Source versions: 0 verified live, ${archivePairs.length} from the verified cache$`, 'm'));
     assert.deepStrictEqual(fs.readFileSync(cache, 'utf8').trim().split('\n'), cached, 'cached pairs are not written again');
-    write('cache/verified.txt', `${cached.filter((l) => !l.startsWith('foo ')).join('\n')}\nfoo 2:1.7-0ubuntu1 guessed 2026-12-09T00:00:00Z\nfoo 2:1.7-0ubuntu1\n`);
-    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is a new pair \(not in the verified cache\)/, withCache);
-    fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
-    fs.rmSync(path.join(tmpDir, 'dsc/launchpad-down'));
+    write('cache/verified.txt', `${cached.filter((l) => !l.startsWith('foo ')).join('\n')}\n${['api', 'dsc', 'pool', 'guessed'].map((via) => `foo 2:1.7-0ubuntu1 ${via} 2026-12-09T00:00:00Z`).join('\n')}\n`);
+    rebuildCurrent({ exclude: ['foo'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 was published .*signed snapshot/, withCache);
+    rebuildCurrent();
     fs.rmSync(path.join(tmpDir, 'cache'), { recursive: true });
     run();
     // A folder find cannot read fails the build instead of shipping the

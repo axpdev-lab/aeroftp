@@ -32,31 +32,42 @@
 #
 # Run on the system the libraries were bundled from, after the AppDir is
 # final (patch-appimage-lib-fallback.sh moves them to usr/lib/fallback).
-# Every source version listed must be one of the Ubuntu archive, which the
-# written offer names. Launchpad's API (getPublishedSources on the primary
-# archive) must list that exact source and version as published at some
-# time; when the API does not answer, the .dsc of that version is fetched
-# from Launchpad, then from the archive's own pool
-# (https://archive.ubuntu.com/ubuntu/pool, each component in turn, which
-# keeps current versions only), and its Source and Version must be the ones
-# dpkg gives. A library from a PPA or another repository, or a version the
-# archive does not have, fails the build and is named. A source version none
-# of them answers for fails the build too, never a silent pass, unless an
-# earlier run verified it live (AEROFTP_DSC_CACHE, below). The log says for
-# each source version whether it was verified live or taken from the cache,
+# Every source version listed must be proved through the signed Ubuntu
+# archive chain, which the written offer names. The series is
+# VERSION_CODENAME from /etc/os-release. For the series, series-updates
+# and series-security pockets, in turn, the InRelease of that pocket is
+# verified with gpgv against the Ubuntu archive keyring and only its
+# verified cleartext is read; the SHA-256 and size it signs for each
+# component's Sources.xz are checked after download, and the exact
+# Package and Version stanza then signs the Directory and Checksums-Sha256
+# of the .dsc, whose SHA-256, size, Source and Version must match dpkg.
+# A pair absent from every current index is looked up through Launchpad's
+# getPublishedSources only for its primary archive publication window; the
+# same signed chain is then repeated against an in-window
+# snapshot.ubuntu.com timestamp. Launchpad metadata alone, an unsigned
+# text, or a pool file with no signed chain never verifies a pair. A bad
+# signature, a hash or size mismatch, or a missing file fails the build
+# naming the broken chain link, never a silent pass, unless an earlier run
+# verified the pair live (AEROFTP_DSC_CACHE, below). The log says for each
+# source version whether it was verified live or taken from the cache,
 # then the counts.
 #
-# AEROFTP_DSC_CACHE, optional: a file of source versions verified live in
-# earlier runs, read and appended to (see dsc_problem). The build workflow
-# keeps it in an Actions cache that only runs on main save.
+# AEROFTP_DSC_CACHE, optional: a file of source versions verified live
+# through the signed chain in earlier runs, read and appended to (see
+# dsc_problem). Only archive and snapshot lines are accepted or written;
+# legacy lines are ignored. The build workflow keeps it in an Actions
+# cache that only runs on main save.
 #
 # AEROFTP_DPKG_ADMINDIR, AEROFTP_LDCONFIG_P (a file with the output of
 # ldconfig -p) and AEROFTP_DOC_ROOT replace /var/lib/dpkg, ldconfig and
-# /usr/share/doc, for the tests only; so do AEROFTP_DSC_FETCH (a command run
-# as `<command> <url> <file>` that writes the body to <file> and prints the
-# HTTP status) and AEROFTP_DSC_BACKOFF (seconds, 5 by default) for the fetch.
-# AEROFTP_APT_CACHE replaces apt-cache in the tests. Every bundled binary
-# package must not be older than the Candidate in the current apt indexes.
+# /usr/share/doc, for the tests only; so do AEROFTP_OS_RELEASE (the
+# os-release file read for VERSION_CODENAME), AEROFTP_ARCHIVE_KEYRING (the
+# keyring gpgv verifies InRelease against), AEROFTP_DSC_FETCH (a command
+# run as `<command> <url> <file>` that writes the body to <file> and prints
+# the HTTP status) and AEROFTP_DSC_BACKOFF (seconds, 5 by default) for the
+# fetch. AEROFTP_APT_CACHE replaces apt-cache in the tests. Every bundled
+# binary package must not be older than the Candidate in the current apt
+# indexes.
 
 set -euo pipefail
 
@@ -226,80 +237,497 @@ fetch_dsc() {
     done
 }
 
-# Launchpad's API says whether a source version was ever published in the
-# primary archive. It answers from Launchpad's application servers, which
-# often still answer when the librarian that serves the .dsc hangs
-# (2026-12-09: launchpadlibrarian.net timed out on every try while the API
-# answered about one query in three, in under 2 s).
+# Launchpad is used only for publication metadata when a pair is absent
+# from every current signed index. It never supplies accepted hashes or a
+# .dsc body by itself.
 DSC_API="https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true"
+ARCHIVE_BASE="https://archive.ubuntu.com/ubuntu"
+SNAPSHOT_BASE_PREFIX="https://snapshot.ubuntu.com/ubuntu"
+OS_RELEASE_FILE="${AEROFTP_OS_RELEASE:-/etc/os-release}"
 
-# Exit status 0 when the API answer in the file $1 lists source $2 at
-# version $3 as published in the primary archive at some time (Published,
-# Pending, Superseded or Obsolete; never only Deleted), 1 when it does not,
-# 2 when the file is no API answer.
-api_lists() {
-    python3 - "$1" "$2" "$3" <<'PY'
-import json
+# The series this build is running on (VERSION_CODENAME). A missing or
+# malformed value leaves SERIES empty, and every source check then fails
+# naming the file instead of guessing a pocket.
+SERIES=""
+if [ -f "$OS_RELEASE_FILE" ]; then
+    while IFS= read -r os_line || [ -n "$os_line" ]; do
+        case "$os_line" in
+            VERSION_CODENAME=*)
+                SERIES="${os_line#VERSION_CODENAME=}"
+                SERIES="${SERIES%\"}"; SERIES="${SERIES#\"}"
+                SERIES="${SERIES%\'}"; SERIES="${SERIES#\'}"
+                break
+                ;;
+        esac
+    done < "$OS_RELEASE_FILE"
+fi
+if ! [[ "$SERIES" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    SERIES=""
+fi
+SERIES_POCKETS=()
+if [ -n "$SERIES" ]; then
+    SERIES_POCKETS=("$SERIES" "$SERIES-updates" "$SERIES-security")
+fi
+
+# Private per-run cache of verified InRelease cleartext and decompressed
+# Sources indexes, removed on exit. Many source pairs share one pocket and
+# component, so this avoids redownloading the same signed index per pair.
+ARCHIVE_TMP="$(mktemp -d)" || { echo "ERROR: could not create a private temporary directory for the signed archive indexes" >&2; exit 1; }
+trap 'rm -rf -- "$ARCHIVE_TMP"' EXIT
+mkdir -p -- "$ARCHIVE_TMP/cache" "$ARCHIVE_TMP/work"
+
+sanitize_key() {
+    local s="$1"
+    s="${s//[^A-Za-z0-9._-]/_}"
+    printf '%s' "$s"
+}
+
+sha256_of() {
+    sha256sum -- "$1" | awk '{ print $1 }'
+}
+
+# The signed SHA256 entry for relative path $2 in the verified cleartext
+# InRelease $1: prints "<sha256> <size>". Only the cleartext gpgv produced
+# is parsed, never the signed file itself. Exit 1 when the entry is absent,
+# 2 when the signed entry is malformed.
+inrelease_entry() {
+    python3 - "$1" "$2" <<'PY'
+import re
 import sys
 
 try:
-    with open(sys.argv[1], encoding='utf-8') as f:
-        entries = json.load(f)['entries']
-    listed = any(
-        e.get('source_package_name') == sys.argv[2]
-        and e.get('source_package_version') == sys.argv[3]
-        and e.get('status') in ('Published', 'Pending', 'Superseded', 'Obsolete')
-        for e in entries
-    )
-except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    with open(sys.argv[1], encoding="utf-8", errors="strict") as f:
+        lines = f.read().splitlines()
+except (OSError, UnicodeError):
     sys.exit(2)
-sys.exit(0 if listed else 1)
+target = sys.argv[2]
+in_sha256 = False
+for line in lines:
+    if not in_sha256:
+        if line.lower().startswith("sha256:"):
+            in_sha256 = True
+            rest = line.split(":", 1)[1].strip()
+            if rest:
+                line = " " + rest
+            else:
+                continue
+        else:
+            continue
+    if not line.strip():
+        break
+    if line[0] not in " \t":
+        break
+    parts = line.split()
+    if len(parts) != 3:
+        continue
+    digest, size, path = parts
+    if path != target:
+        continue
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", digest) or not size.isdigit():
+        sys.exit(2)
+    print(f"{digest.lower()} {size}")
+    sys.exit(0)
+sys.exit(1)
 PY
 }
 
-# The Ubuntu archive's pool, which keeps the .dsc of every source version the
-# archive publishes now (not the superseded ones) under
-# pool/<component>/<folder>/<source>/.
-DSC_POOL="https://archive.ubuntu.com/ubuntu/pool"
+# The stanza for source $2 at version $3 in the decompressed Sources file
+# $1: prints "<Directory>\t<.dsc SHA-256>\t<.dsc size>" taken from its
+# Checksums-Sha256 for the .dsc file $4. Exit 1 when no exact stanza is
+# present, 2 when the stanza is malformed or names an unsafe path.
+sources_find() {
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+import re
+import sys
 
-# The pool folder of a source package: lib and its next letter for a name
-# that starts with lib, else its first letter (libsoup3 is in libs, glib2.0
-# in g).
-pool_prefix() {
-    case "$1" in
-        lib?*) echo "${1:0:4}" ;;
-        *) echo "${1:0:1}" ;;
+def stanzas(text):
+    fields = {}
+    current = None
+    def flush():
+        if fields:
+            yield {k: list(v) for k, v in fields.items()}
+    for line in text.splitlines():
+        if not line.strip():
+            yield from flush()
+            fields = {}
+            current = None
+        elif line[0] in " \t" and current is not None:
+            fields[current].append(line.strip())
+        elif ":" in line:
+            name, value = line.split(":", 1)
+            current = name.strip().lower()
+            fields[current] = [value.strip()] if value.strip() else []
+        else:
+            current = None
+    yield from flush()
+
+def one(fields, name):
+    values = fields.get(name) or []
+    return values[0].strip() if values else ""
+
+def unsafe_directory(path):
+    if not path.startswith("pool/"):
+        return True
+    if not re.fullmatch(r"[A-Za-z0-9.+_~/-]+", path):
+        return True
+    return any(seg in ("", ".", "..") for seg in path.split("/"))
+
+try:
+    with open(sys.argv[1], encoding="utf-8", errors="strict") as f:
+        text = f.read()
+except (OSError, UnicodeError):
+    sys.exit(2)
+src, ver, dsc_file = sys.argv[2], sys.argv[3], sys.argv[4]
+for fields in stanzas(text):
+    if one(fields, "package") != src or one(fields, "version") != ver:
+        continue
+    directory = one(fields, "directory")
+    if not directory or unsafe_directory(directory):
+        sys.exit(2)
+    for entry in fields.get("checksums-sha256", []):
+        parts = entry.split()
+        if len(parts) != 3 or parts[2] != dsc_file:
+            continue
+        digest, size = parts[0], parts[1]
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", digest) or not size.isdigit():
+            sys.exit(2)
+        print(f"{directory}\t{digest.lower()}\t{size}")
+        sys.exit(0)
+    sys.exit(2)
+sys.exit(1)
+PY
+}
+
+# "<Source>\t<Version>" of the .dsc in $1, exit 2 when either is absent.
+dsc_source_version() {
+    python3 - "$1" <<'PY'
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
+except OSError:
+    sys.exit(2)
+fields = {}
+current = None
+for line in lines:
+    if not line.strip():
+        break
+    if line[0] in " \t" and current is not None:
+        continue
+    if ":" in line:
+        name, value = line.split(":", 1)
+        current = name.strip().lower()
+        fields[current] = value.strip()
+    else:
+        current = None
+src = fields.get("source", "")
+ver = fields.get("version", "")
+if not src or not ver:
+    sys.exit(2)
+print(f"{src}\t{ver}")
+PY
+}
+
+# Valid Launchpad publication windows for source $2 at version $3 on series
+# $4 in the API answer $1: one "<YYYYMMDDTHHMMSSZ>\t<pocket>" line per
+# candidate snapshot timestamp inside a publication window. A candidate is
+# accepted only for the primary archive, the exact series and a Release,
+# Updates or Security pocket, and never for a Deleted publication. Exit 1
+# when no entry qualifies, 2 when the file is no publication list.
+lp_candidates() {
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+
+def parse_dt(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        entries = json.load(f)["entries"]
+    if not isinstance(entries, list):
+        raise TypeError("entries is not a list")
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    sys.exit(2)
+src, ver, series = sys.argv[2], sys.argv[3], sys.argv[4]
+pockets = {
+    "Release": series,
+    "Updates": series + "-updates",
+    "Security": series + "-security",
+    series: series,
+    series + "-updates": series + "-updates",
+    series + "-security": series + "-security",
+}
+allowed_status = ("Published", "Pending", "Superseded", "Obsolete")
+seen = set()
+printed = False
+for entry in entries:
+    if not isinstance(entry, dict):
+        continue
+    if entry.get("source_package_name") != src or entry.get("source_package_version") != ver:
+        continue
+    archive = entry.get("archive_link") or entry.get("archive") or ""
+    if not isinstance(archive, str) or not archive:
+        continue
+    archive = archive.rstrip("/")
+    if archive != "primary" and not archive.endswith("/+archive/primary"):
+        continue
+    link = entry.get("distro_series_link") or entry.get("distroseries_link") or ""
+    if isinstance(link, str) and link:
+        entry_series = link.rstrip("/").rsplit("/", 1)[-1]
+    else:
+        entry_series = entry.get("series_name") or entry.get("series") or ""
+    if entry_series != series:
+        continue
+    pocket = pockets.get(entry.get("pocket") or "")
+    if pocket is None:
+        continue
+    if entry.get("status") not in allowed_status:
+        continue
+    published = parse_dt(entry.get("date_published"))
+    if published is None:
+        continue
+    raw_superseded = entry.get("date_superseded")
+    superseded = parse_dt(raw_superseded) if raw_superseded else None
+    if raw_superseded and superseded is None:
+        continue
+    if superseded is not None and superseded <= published:
+        continue
+    candidates = [published + timedelta(seconds=60)]
+    if superseded is not None:
+        candidates.append(published + (superseded - published) / 2)
+        candidates.append(superseded - timedelta(seconds=60))
+    candidates.append(published + timedelta(seconds=1))
+    candidates.append(published)
+    for candidate in candidates:
+        if superseded is not None and not (published <= candidate < superseded):
+            continue
+        if candidate < published:
+            continue
+        stamp = candidate.strftime("%Y%m%dT%H%M%SZ")
+        key = (stamp, pocket)
+        if key in seen:
+            continue
+        seen.add(key)
+        print(f"{stamp}\t{pocket}")
+        printed = True
+sys.exit(0 if printed else 1)
+PY
+}
+
+# Globals set by verify_chain: CHAIN_POCKET is the dist pocket that held the
+# stanza on success, CHAIN_PROBLEM names the failed link on failure and
+# CHAIN_HARD is 1 when the signed chain itself is broken (a bad signature, a
+# hash or size mismatch, a malformed signed stanza) rather than a download
+# that simply did not answer.
+CHAIN_POCKET=""
+CHAIN_PROBLEM=""
+CHAIN_HARD=0
+
+# Prove source $3 at version $4 through the signed chain under base $1
+# ("https://archive.ubuntu.com/ubuntu" or one snapshot root), searching the
+# dist pockets named after it and caching cleartext and decompressed
+# Sources under key $2 in the private temporary directory. Exit 0 when the
+# exact stanza and its .dsc verify, 1 when no index in any searched pocket
+# holds the pair, 2 when a chain link is broken or a download exhausts its
+# retries.
+verify_chain() {
+    local base="$1" base_key="$2" src="$3" srcver="$4"
+    shift 4
+    local pockets=("$@")
+    CHAIN_POCKET=""
+    CHAIN_PROBLEM=""
+    CHAIN_HARD=0
+    case "$src" in
+        "" | */* | *..*)
+            CHAIN_PROBLEM="source $src $srcver has an unsafe source package name for the signed archive chain"
+            CHAIN_HARD=1
+            return 2
+            ;;
     esac
+    if [[ "$srcver" =~ [[:space:]/\\] ]]; then
+        CHAIN_PROBLEM="source $src $srcver has an unsafe source version for the signed archive chain"
+        CHAIN_HARD=1
+        return 2
+    fi
+    local dsc_file="${src}_${srcver#*:}.dsc"
+    local first_transient=""
+    local pocket comp rel signed_hash signed_size entry st clear_file tmp_in clear_tmp inrelease_url
+    local sources_url sources_file tmp_xz tmp_plain actual_size actual_hash found dir_field dsc_hash dsc_size dsc_url tmp_dsc got got_src got_ver cache_tag pocket_key
+    for pocket in "${pockets[@]}"; do
+        pocket_key="$(sanitize_key "$base_key-$pocket")"
+        clear_file="$ARCHIVE_TMP/cache/$pocket_key.clear"
+        if [ ! -f "$clear_file" ]; then
+            inrelease_url="$base/dists/$pocket/InRelease"
+            tmp_in="$ARCHIVE_TMP/work/inrelease-$pocket_key.tmp"
+            st=0
+            fetch_dsc "$inrelease_url" "$tmp_in" || st=$?
+            if [ "$st" -eq 1 ]; then
+                continue
+            fi
+            if [ "$st" -ne 0 ]; then
+                first_transient="${first_transient:-source $src $srcver: the signed Ubuntu archive chain is broken at $inrelease_url: the download did not answer after its retries}"
+                continue
+            fi
+            clear_tmp="$ARCHIVE_TMP/work/clear-$pocket_key.tmp"
+            if ! gpgv --keyring "${AEROFTP_ARCHIVE_KEYRING:-/usr/share/keyrings/ubuntu-archive-keyring.gpg}" --output "$clear_tmp" "$tmp_in" 2>/dev/null; then
+                rm -f -- "$tmp_in" "$clear_tmp"
+                CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $inrelease_url: gpgv rejected its signature against ${AEROFTP_ARCHIVE_KEYRING:-/usr/share/keyrings/ubuntu-archive-keyring.gpg}"
+                CHAIN_HARD=1
+                return 2
+            fi
+            rm -f -- "$tmp_in"
+            mv -- "$clear_tmp" "$clear_file"
+        fi
+        for comp in main universe restricted multiverse; do
+            rel="$comp/source/Sources.xz"
+            sources_url="$base/dists/$pocket/$rel"
+            entry=""
+            st=0
+            entry="$(inrelease_entry "$clear_file" "$rel" 2>/dev/null)" || st=$?
+            if [ "$st" -eq 1 ]; then
+                continue
+            fi
+            if [ "$st" -ne 0 ]; then
+                CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $sources_url: its entry in the signed InRelease at $base/dists/$pocket/InRelease is malformed"
+                CHAIN_HARD=1
+                return 2
+            fi
+            read -r signed_hash signed_size <<< "$entry"
+            cache_tag="$(sanitize_key "$base_key-$pocket-$comp")"
+            sources_file="$ARCHIVE_TMP/cache/$cache_tag.sources"
+            if [ ! -f "$sources_file" ]; then
+                tmp_xz="$ARCHIVE_TMP/work/sources-$cache_tag.xz.tmp"
+                st=0
+                fetch_dsc "$sources_url" "$tmp_xz" || st=$?
+                if [ "$st" -eq 1 ]; then
+                    CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $sources_url: the signed InRelease names it but that file is not served"
+                    CHAIN_HARD=1
+                    return 2
+                fi
+                if [ "$st" -ne 0 ]; then
+                    first_transient="${first_transient:-source $src $srcver: the signed Ubuntu archive chain is broken at $sources_url: the download did not answer after its retries}"
+                    continue
+                fi
+                actual_size="$(stat -c %s -- "$tmp_xz")"
+                actual_hash="$(sha256_of "$tmp_xz")"
+                if [ "$actual_size" != "$signed_size" ] || [ "$actual_hash" != "$signed_hash" ]; then
+                    rm -f -- "$tmp_xz"
+                    CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $sources_url: its SHA-256 or size does not match the signed InRelease entry"
+                    CHAIN_HARD=1
+                    return 2
+                fi
+                tmp_plain="$ARCHIVE_TMP/work/sources-$cache_tag.tmp"
+                if ! xz -dc -- "$tmp_xz" > "$tmp_plain" 2>/dev/null; then
+                    rm -f -- "$tmp_xz" "$tmp_plain"
+                    CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $sources_url: xz could not decompress the file the signed InRelease verified"
+                    CHAIN_HARD=1
+                    return 2
+                fi
+                rm -f -- "$tmp_xz"
+                mv -- "$tmp_plain" "$sources_file"
+            fi
+            found=""
+            st=0
+            found="$(sources_find "$sources_file" "$src" "$srcver" "$dsc_file" 2>/dev/null)" || st=$?
+            if [ "$st" -eq 1 ]; then
+                continue
+            fi
+            if [ "$st" -ne 0 ]; then
+                CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $sources_url: the exact stanza is malformed, names an unsafe Directory, or has no signed .dsc checksum"
+                CHAIN_HARD=1
+                return 2
+            fi
+            IFS=$'\t' read -r dir_field dsc_hash dsc_size <<< "$found"
+            if ! [[ "$dir_field" =~ ^pool/[A-Za-z0-9][A-Za-z0-9._+~-]*/[A-Za-z0-9][A-Za-z0-9._+~-]*/[A-Za-z0-9][A-Za-z0-9._+~-]*$ ]] || [[ "$dir_field" == *".."* ]]; then
+                CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $sources_url: it names the unsafe Directory $dir_field"
+                CHAIN_HARD=1
+                return 2
+            fi
+            dsc_url="$base/$dir_field/$dsc_file"
+            tmp_dsc="$ARCHIVE_TMP/work/dsc-$cache_tag-$(sanitize_key "$src").tmp"
+            st=0
+            fetch_dsc "$dsc_url" "$tmp_dsc" || st=$?
+            if [ "$st" -eq 1 ]; then
+                CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $dsc_url: the signed Sources at $sources_url names it but that file is not served"
+                CHAIN_HARD=1
+                return 2
+            fi
+            if [ "$st" -ne 0 ]; then
+                first_transient="${first_transient:-source $src $srcver: the signed Ubuntu archive chain is broken at $dsc_url: the download did not answer after its retries}"
+                continue
+            fi
+            actual_size="$(stat -c %s -- "$tmp_dsc")"
+            actual_hash="$(sha256_of "$tmp_dsc")"
+            if [ "$actual_size" != "$dsc_size" ] || [ "$actual_hash" != "$dsc_hash" ]; then
+                rm -f -- "$tmp_dsc"
+                CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $dsc_url: it does not match the signed SHA-256 and size in $sources_url"
+                CHAIN_HARD=1
+                return 2
+            fi
+            got=""
+            st=0
+            got="$(dsc_source_version "$tmp_dsc" 2>/dev/null)" || st=$?
+            if [ "$st" -ne 0 ]; then
+                rm -f -- "$tmp_dsc"
+                CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $dsc_url: it has no Source and Version matching the signed Sources at $sources_url"
+                CHAIN_HARD=1
+                return 2
+            fi
+            IFS=$'\t' read -r got_src got_ver <<< "$got"
+            rm -f -- "$tmp_dsc"
+            if [ "$got_src" != "$src" ] || [ "$got_ver" != "$srcver" ]; then
+                CHAIN_PROBLEM="$dsc_url is source ${got_src:-?} ${got_ver:-?}, not $src $srcver"
+                CHAIN_HARD=1
+                return 2
+            fi
+            CHAIN_POCKET="$pocket"
+            return 0
+        done
+    done
+    if [ -n "$first_transient" ]; then
+        CHAIN_PROBLEM="$first_transient"
+        CHAIN_HARD=0
+        return 2
+    fi
+    return 1
 }
 
 # The verified cache (AEROFTP_DSC_CACHE, optional): one line per source
-# version this script verified live in an earlier run, "<source> <version>
-# <api|dsc|pool> <UTC time>". A source version published once in the primary
-# archive stays so, so a listed pair is accepted without the network, and
-# the log says it came from the cache. Only a pair verified live in this run
-# is appended, with how and when; a pair read from the cache is never
-# written again. A line in another form is ignored.
+# version this script verified live through the signed chain in an earlier
+# run, "<source> <version> <archive|snapshot> <UTC time>". A listed pair is
+# accepted without the network and the log says it came from the cache.
+# Only a pair verified live in this run is appended, with how and when; a
+# pair read from the cache is never written again. Lines in another form,
+# legacy api, dsc or pool lines included, are ignored.
 DSC_CACHE="${AEROFTP_DSC_CACHE:-}"
 declare -A DSC_CACHED=()
 if [ -n "$DSC_CACHE" ] && [ -f "$DSC_CACHE" ]; then
     while read -r c_src c_ver c_via c_when c_rest; do
-        case "$c_via" in api | dsc | pool) ;; *) continue ;; esac
+        case "$c_via" in archive | snapshot) ;; *) continue ;; esac
         [ -n "$c_when" ] && [ -z "$c_rest" ] && DSC_CACHED["$c_src $c_ver"]="$c_via $c_when"
     done < "$DSC_CACHE"
 fi
 DSC_LIVE=0
 DSC_FROM_CACHE=0
-# Set once Launchpad (API and .dsc) answered no try for one source version:
-# the next ones skip it and go to the pool, so an outage costs minutes, not
-# hours. A version the pool lacks still gets one more .dsc try.
-DSC_LAUNCHPAD_DOWN=0
-# Set once the API alone answered no try: the next source versions go to
-# the .dsc directly instead of waiting on the API again.
-DSC_API_DOWN=0
 
-# Sets DSC_PROBLEM: empty when the source version is the Ubuntu archive's,
-# else why not. Each source version is checked once (in this shell, not a
-# subshell, so the cache holds).
+# Sets DSC_PROBLEM: empty when the source version is verified through the
+# signed Ubuntu archive chain, else why not, naming the failed chain link.
+# Each source version is checked once (in this shell, not a subshell, so
+# the cache holds).
 declare -A DSC_CHECKED=()
 DSC_PROBLEM=""
 dsc_problem() {
@@ -316,87 +744,82 @@ dsc_problem() {
         DSC_PROBLEM=""
         return
     fi
-    local file="${src}_${srcver#*:}.dsc"
-    local url="https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/$src/$srcver/$file"
+    local problem="" via="" found_pocket="" found_ts="" st=0 soft_current=""
     local api_url="$DSC_API&source_name=${src//+/%2B}&version=${srcver//+/%2B}"
-    local body problem="" status=2 via="" where="Launchpad's $url" api=0 listed=0 dsc_tried=0
-    body="$(mktemp)"
-    if [ "$DSC_LAUNCHPAD_DOWN" -eq 0 ] && [ "$DSC_API_DOWN" -eq 0 ]; then
-        fetch_dsc "$api_url" "$body" 6 || api=$?
-        if [ "$api" -eq 0 ]; then
-            api_lists "$body" "$src" "$srcver" || listed=$?
-            if [ "$listed" -eq 0 ]; then
-                status=0
-                via=api
-            elif [ "$listed" -eq 1 ]; then
-                status=1
-                problem="source $src $srcver is not in the Ubuntu archive (Launchpad lists no publication of it in the primary archive: $api_url): a PPA, another repository, or a version the archive does not have"
-            fi
+    if [ -z "$SERIES" ]; then
+        problem="source $src $srcver cannot be checked: VERSION_CODENAME is missing or malformed in $OS_RELEASE_FILE, so no signed Ubuntu archive pocket can be searched"
+    else
+        verify_chain "$ARCHIVE_BASE" "archive" "$src" "$srcver" "${SERIES_POCKETS[@]}" || st=$?
+        if [ "$st" -eq 0 ]; then
+            via="archive"
+            found_pocket="$CHAIN_POCKET"
+        elif [ "$st" -eq 2 ] && [ "$CHAIN_HARD" -eq 1 ]; then
+            problem="$CHAIN_PROBLEM"
         else
-            DSC_API_DOWN=1
-        fi
-    fi
-    if [ "$status" -eq 2 ]; then
-        # The API did not answer: the .dsc from Launchpad, then from the
-        # first component of the archive's pool that has it. A 404 in every
-        # component is no proof that the archive lacks it, only that it
-        # cannot be checked, so the status stays 2.
-        if [ "$DSC_LAUNCHPAD_DOWN" -eq 0 ]; then
-            dsc_tried=1
-            status=0
-            fetch_dsc "$url" "$body" || status=$?
-            if [ "$status" -eq 0 ]; then
-                via=dsc
-            elif [ "$status" -eq 1 ]; then
-                problem="source $src $srcver is not in the Ubuntu archive (Launchpad has no $url): a PPA, another repository, or a version the archive does not have"
+            if [ "$st" -eq 2 ]; then
+                soft_current="$CHAIN_PROBLEM"
+            fi
+            local body="$ARCHIVE_TMP/work/lp-$(sanitize_key "$src-$srcver").json"
+            local api_status=0
+            fetch_dsc "$api_url" "$body" 6 || api_status=$?
+            if [ "$api_status" -eq 1 ]; then
+                problem="source $src $srcver is not in the Ubuntu archive (Launchpad has no publication of it in the primary archive: $api_url): a PPA, another repository, or a version the archive does not have"
+            elif [ "$api_status" -ne 0 ]; then
+                problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and Launchpad did not answer (its API $api_url), so the signed chain cannot be checked: the build stops; run it again when Launchpad answers"
+                [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
             else
-                DSC_LAUNCHPAD_DOWN=1
-            fi
-        fi
-        if [ "$status" -eq 2 ]; then
-            local comp pool_url pool_status
-            for comp in main universe restricted multiverse; do
-                pool_url="$DSC_POOL/$comp/$(pool_prefix "$src")/$src/$file"
-                pool_status=0
-                fetch_dsc "$pool_url" "$body" 2 || pool_status=$?
-                if [ "$pool_status" -eq 0 ]; then
-                    status=0
-                    via=pool
-                    where="the Ubuntu archive's $pool_url"
-                    break
+                local cand="" cand_status=0
+                cand="$(lp_candidates "$body" "$src" "$srcver" "$SERIES" 2>/dev/null)" || cand_status=$?
+                if [ "$cand_status" -eq 1 ]; then
+                    problem="source $src $srcver is not in the Ubuntu archive (Launchpad lists no publication of it in the primary archive for $SERIES: $api_url): a PPA, another repository, or a version the archive does not have"
+                elif [ "$cand_status" -ne 0 ]; then
+                    problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and the Launchpad answer at $api_url is not a publication list, so the signed chain cannot be checked"
+                    [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
+                else
+                    local tried="" last_chain_problem="" last_chain_hard_problem="" snap_ok=0 cand_ts="" cand_pocket="" snap_status=0 pocket_try=""
+                    local try_pockets=()
+                    while IFS=$'\t' read -r cand_ts cand_pocket; do
+                        [ -n "$cand_ts" ] || continue
+                        tried="${tried:+$tried }$SNAPSHOT_BASE_PREFIX/$cand_ts/"
+                        try_pockets=("$cand_pocket")
+                        for pocket_try in "${SERIES_POCKETS[@]}"; do
+                            [ "$pocket_try" = "$cand_pocket" ] || try_pockets+=("$pocket_try")
+                        done
+                        snap_status=0
+                        verify_chain "$SNAPSHOT_BASE_PREFIX/$cand_ts" "snapshot-$cand_ts" "$src" "$srcver" "${try_pockets[@]}" || snap_status=$?
+                        if [ "$snap_status" -eq 0 ]; then
+                            via="snapshot"
+                            found_pocket="$CHAIN_POCKET"
+                            found_ts="$cand_ts"
+                            snap_ok=1
+                            break
+                        elif [ "$snap_status" -eq 2 ] && [ "$CHAIN_HARD" -eq 1 ]; then
+                            last_chain_hard_problem="$CHAIN_PROBLEM"
+                        elif [ "$snap_status" -eq 2 ]; then
+                            last_chain_problem="$CHAIN_PROBLEM"
+                        fi
+                    done <<< "$cand"
+                    if [ "$snap_ok" -ne 1 ]; then
+                        if [ -n "$last_chain_hard_problem" ]; then
+                            problem="source $src $srcver was published in a primary archive publication window for $SERIES, but no in-window signed snapshot verified it (tried $tried): $last_chain_hard_problem"
+                        elif [ -n "$last_chain_problem" ]; then
+                            problem="source $src $srcver was published in a primary archive publication window for $SERIES, but no in-window signed snapshot verified it (tried $tried): $last_chain_problem"
+                        else
+                            problem="source $src $srcver was published in a primary archive publication window for $SERIES, but it is absent from every in-window signed snapshot (tried $tried): the signed snapshot chain is broken or absent, so the build stops"
+                        fi
+                        [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
+                    fi
                 fi
-            done
-        fi
-        if [ "$status" -eq 2 ] && [ "$dsc_tried" -eq 0 ]; then
-            # The pool lacks it and Launchpad was only presumed down, from
-            # another source version: one more try there before the build
-            # stops, so a passing failure does not refuse a version only
-            # Launchpad still has.
-            status=0
-            fetch_dsc "$url" "$body" 1 || status=$?
-            if [ "$status" -eq 0 ]; then
-                via=dsc
-                where="Launchpad's $url"
-            elif [ "$status" -eq 1 ]; then
-                problem="source $src $srcver is not in the Ubuntu archive (Launchpad has no $url): a PPA, another repository, or a version the archive does not have"
             fi
-        fi
-        if [ "$status" -eq 0 ]; then
-            local got_src got_ver
-            # The field value is all after the first colon: a version keeps
-            # its epoch ("2:1.7-0ubuntu1").
-            got_src="$(awk 'tolower($0) ~ /^source:/ { sub(/^[^:]*:[ \t]*/, ""); print; exit }' "$body" | tr -d '\r')"
-            got_ver="$(awk 'tolower($0) ~ /^version:/ { sub(/^[^:]*:[ \t]*/, ""); print; exit }' "$body" | tr -d '\r')"
-            if [ "$got_src" != "$src" ] || [ "$got_ver" != "$srcver" ]; then
-                problem="$where is source ${got_src:-?} ${got_ver:-?}, not $src $srcver"
-            fi
-        elif [ "$status" -eq 2 ]; then
-            problem="source $src $srcver is a new pair (not in the verified cache) and Launchpad did not answer (its API $api_url, then $url), and no component of the Ubuntu archive's pool $DSC_POOL answered with $file: the source cannot be checked, so the build stops; run it again when Launchpad answers"
+            rm -f -- "$body"
         fi
     fi
-    rm -f -- "$body"
     if [ -z "$problem" ]; then
-        echo "source $src $srcver: verified live ($via)"
+        if [ "$via" = "snapshot" ]; then
+            echo "source $src $srcver: verified by the archive signature ($found_pocket, snapshot $found_ts)"
+        else
+            echo "source $src $srcver: verified by the archive signature ($found_pocket)"
+        fi
         DSC_LIVE=$((DSC_LIVE + 1))
         if [ -n "$DSC_CACHE" ]; then
             mkdir -p -- "$(dirname -- "$DSC_CACHE")"

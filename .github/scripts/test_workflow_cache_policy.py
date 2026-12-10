@@ -296,6 +296,19 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertEqual(len(restores), 1, "build.yml must restore the verified AppImage source versions once")
         self.assertEqual(len(saves), 1, "build.yml must save the verified AppImage source versions once")
         self.assertIn("github.ref == 'refs/heads/main'", saves[0]["if"], "only main may save the verified AppImage source versions")
+        # v2 is the signed-archive-chain cache: the v1 entries were verified
+        # by the old unsigned Launchpad listing, .dsc fetch or pool checks
+        # and must never be restored or saved again.
+        self.assertEqual(restores[0]["with"].get("restore-keys"), "appimage-sources-verified-v2-")
+        self.assertTrue(
+            saves[0]["with"].get("key", "").startswith("appimage-sources-verified-v2-"),
+            "the saved AppImage sources cache key must be the v2 signed-chain cache",
+        )
+        self.assertTrue(
+            restores[0]["with"].get("key", "").startswith("appimage-sources-verified-v2-"),
+            "the restored AppImage sources cache key must be the v2 signed-chain cache",
+        )
+        self.assertNotIn("appimage-sources-verified-v1", (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8"))
         self.assertEqual(saves[0]["with"].get("key"), restores[0]["with"].get("key"))
         self.assertIn("github.run_id", saves[0]["with"].get("key", ""), "a cache key is immutable: each save needs the run's own")
         self.assertTrue(
