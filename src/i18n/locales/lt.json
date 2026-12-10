@@ -2278,6 +2278,7 @@
             "discoverPuter": "„Puter“ debesų saugykla per WebDAV (200 MB nemokamai, be kortelės)",
             "discoverLifetimeCloud": "LifetimeCloud saugykla per WebDAV (1 GB nemokamai, be kortelės)",
             "discoverCoritan": "Coritan Object Storage: su S3 suderinama saugykla 6 regionuose (10 GB nemokamai, kortelė nereikalinga)",
+            "discoverMurena": "Murena Workspace (1 GB nemokamai, Nextcloud pagrindu, EU)",
             "discover4sharedWebdav": "4shared debesų saugykla per WebDAV",
             "discoverFilenDesktopS3": "Vietinis su S3 suderinamas tiltas į prisijungusį Filen Desktop egzempliorių. Numatytasis prievadas 1800, veikia 127.0.0.1 per local.s3.filen.io. Kelio stiliaus adresavimas; kiekvienas aukščiausio lygio jūsų Filen disko aplankas yra bucket.",
             "discoverFilenDesktopWebdav": "Vietinis WebDAV tiltas į prisijungusį Filen Desktop egzempliorių. Numatytasis prievadas 1900, veikia 127.0.0.1 per local.webdav.filen.io.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Pasirinkite „Įklijuota iš rclone.conf“ tik jei šią reikšmę nukopijavote iš rclone.conf failo, kuriame rclone ją laiko užmaskuotą.",
             "formNotRecorded": "Neužfiksuota: ši reikšmė buvo įrašyta dar prieš AeroFTP pradedant to klausti. Pasirinkite, kaip ji buvo įvesta; reikšmė, kurią AeroFTP importavo iš rclone.conf, buvo įrašyta kaip „Įvesta ranka“.",
             "secretFormTyped": "Įvesta ranka",
-            "secretFormChangeConfirm": "Tai pakeičia, kaip nuskaitoma įrašyta reikšmė, taigi ir raktą, kuriuo atidaromi failai: juos atidaro tik teisingas pasirinkimas. Pakeisti šį pasirinkimą?"
+            "secretFormChangeConfirm": "Tai pakeičia, kaip nuskaitoma įrašyta reikšmė, taigi ir raktą, kuriuo atidaromi failai: juos atidaro tik teisingas pasirinkimas. Pakeisti šį pasirinkimą?",
+            "undecryptedTitle": "Kai kurių įrašų nepavyksta iššifruoti",
+            "undecryptedBody": "{count} iš {total} įrašų užšifruotame aplanke nepavyksta iššifruoti: tai failai, kurie nebuvo užšifruoti, arba failai, užšifruoti kitu slaptažodžiu. Jie lieka paslėpti, kol įjungtas užšifruotas rodinys.",
+            "undecryptedRcloneHint": "Jei visi turėtų iššifruotis, patikrinkite, ar slaptažodis ir druska buvo įvesti ranka, ar įklijuoti iš rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Vykdoma operacija",

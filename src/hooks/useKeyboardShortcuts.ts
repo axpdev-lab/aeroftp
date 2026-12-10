@@ -13,14 +13,16 @@ interface ShortcutConfig {
 // A container marked `data-keyboard-island` keeps its keys the way an input
 // does, buttons included: Security Tools in AeroTools sits next to the file
 // panels, and a Tab or Delete on one of its buttons must not switch or delete
-// files behind it.
+// files behind it. A modal (`aria-modal`) does the same wherever focus is in
+// it, on a control or on the dialog itself: Enter, Space, Delete or Ctrl+A
+// there must not open, preview, delete or select files it covers.
 const isTextEditingTarget = (element: HTMLElement | null): boolean => {
     if (!element) return false;
     const tag = element.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || element.isContentEditable) {
         return true;
     }
-    return !!element.closest('.monaco-editor, .xterm, [role="textbox"], [contenteditable="true"], [data-keyboard-island]');
+    return !!element.closest('.monaco-editor, .xterm, [role="textbox"], [contenteditable="true"], [data-keyboard-island], [aria-modal="true"]');
 };
 
 // An ordinary text field, not a field inside an embedded terminal, editor or
@@ -51,8 +53,13 @@ export const useKeyboardShortcuts = (config: ShortcutConfig, deps: React.Depende
             const target = event.target instanceof HTMLElement ? event.target : null;
             const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
             if (isTextEditingTarget(target) || isTextEditingTarget(active)) {
-                // Allow F-keys and Escape even in inputs
-                if (!event.key.startsWith('F') && event.key !== 'Escape') {
+                // F-keys and Escape run even from inputs, editors and islands.
+                // In a modal only Escape and F1 (the shortcuts help) do: F2
+                // would rename, F4 to F7 act on, the files the modal covers.
+                const inModal = !!(target?.closest('[aria-modal="true"]') || active?.closest('[aria-modal="true"]'));
+                const isFunctionKey = /^F\d{1,2}$/.test(event.key);
+                if (inModal && isFunctionKey && event.key !== 'F1') return;
+                if (!isFunctionKey && event.key !== 'Escape') {
                     // Ctrl+L still runs from ordinary text fields (Quick
                     // Connect, the dialog's URL field); terminals and editor
                     // islands keep their Ctrl keys, and every other combo

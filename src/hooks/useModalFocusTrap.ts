@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { useEffect, type RefObject } from 'react';
+import { isCoveredByLockScreen, keyBelongsElsewhere } from './useGuardedClose';
 
 const FOCUSABLE_SELECTOR = [
     'a[href]',
@@ -20,7 +21,7 @@ const FOCUSABLE_SELECTOR = [
  * panel underneath. On mount focus moves to `initialFocusRef` (or the first
  * control of the panel), Tab and Shift+Tab wrap at its ends, and on unmount
  * focus goes back to the element that had it, the same contract as
- * `ConfirmOverlay`.
+ * `ConfirmOverlay`, unless another modal above it holds focus by then.
  *
  * Tab is also kept from the window-level shortcuts: the file manager binds it
  * to switching panels, and that handler would swallow the key and switch the
@@ -35,11 +36,23 @@ export function useModalFocusTrap(
 ): void {
     useEffect(() => {
         const returnTo = document.activeElement as HTMLElement | null;
+        const panelAtMount = panelRef.current;
         const focusable = () => Array.from(panelRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? []);
         const onKey = (event: KeyboardEvent) => {
             if (event.key !== 'Tab') return;
+            // Another modal opened above this one (the lock screen, a confirm
+            // portaled elsewhere) owns the keyboard: Tab must move between its
+            // controls, not be pulled back into a panel the user cannot see.
+            if (keyBelongsElsewhere(panelRef.current)) return;
             event.stopPropagation();
-            const items = focusable();
+            // The topmost dialog open inside this panel (the account manager on
+            // the account lock screen, its avatar editor, a confirm over it)
+            // owns Tab, wherever focus was left: it wraps there, not across
+            // what the dialog covers. Nested dialogs render after what they
+            // cover, so the topmost is the last one in document order.
+            const nested = panelRef.current?.querySelectorAll<HTMLElement>('[aria-modal="true"]');
+            const scope = nested && nested.length > 0 ? nested[nested.length - 1] : panelRef.current;
+            const items = Array.from(scope?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? []);
             if (items.length === 0) {
                 event.preventDefault();
                 return;
@@ -47,7 +60,10 @@ export function useModalFocusTrap(
             const first = items[0];
             const last = items[items.length - 1];
             const active = document.activeElement;
-            const inside = !!panelRef.current?.contains(active);
+            // Focus on the panel itself (a prompt that opens on its own and
+            // takes no action on a stray key) is not on a control yet: Tab
+            // goes to the first, Shift+Tab to the last.
+            const inside = active !== scope && !!scope?.contains(active);
             if (event.shiftKey && (active === first || !inside)) {
                 event.preventDefault();
                 last.focus();
@@ -57,9 +73,30 @@ export function useModalFocusTrap(
             }
         };
         document.addEventListener('keydown', onKey, true);
-        (initialFocusRef?.current ?? focusable()[0])?.focus();
+        const focusInitial = () => (initialFocusRef?.current ?? focusable()[0])?.focus();
+        // A modal mounted under a lock screen (an offer arriving while the app
+        // is locked) waits: focus stays on the unlock form, and moves here
+        // once the lock screen is gone, unless something else took it.
+        let unlockWatch: MutationObserver | null = null;
+        // A lock screen (or a dialog inside one) is not covered by itself.
+        if (!isCoveredByLockScreen(panelAtMount)) {
+            focusInitial();
+        } else {
+            unlockWatch = new MutationObserver(() => {
+                if (isCoveredByLockScreen(panelAtMount)) return;
+                unlockWatch?.disconnect();
+                unlockWatch = null;
+                const active = document.activeElement;
+                if (!active || active === document.body) focusInitial();
+            });
+            unlockWatch.observe(document.body, { childList: true, subtree: true });
+        }
         return () => {
             document.removeEventListener('keydown', onKey, true);
+            unlockWatch?.disconnect();
+            // A modal above this one (the lock screen) keeps focus when this
+            // one closes underneath it: the opener sits behind it.
+            if (keyBelongsElsewhere(panelAtMount)) return;
             returnTo?.focus?.();
         };
     }, [panelRef, initialFocusRef]);

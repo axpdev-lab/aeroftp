@@ -145,8 +145,6 @@ describe('remote sync target ownership', () => {
 });
 
 it.each([undefined, 'B'])('refuses a resume journal with owner %s on profile A', async (owner) => {
-    const { transformWithOxc } = await import('vite');
-    const { default: app } = await import('../App.tsx?raw');
     const code = await appLauncher('aerosync-resume.ts', { withCapture: true });
     const notify = { error: vi.fn(), info: vi.fn() };
     const context = {
@@ -224,8 +222,6 @@ it('passes the saved backup and EC policy through the actual resume handler', as
 
 // The prompt retains App's actual launch closure, not a substitute helper.
 it('does not launch the App delta continuation after a tab switch', async () => {
-    const { transformWithOxc } = await import('vite');
-    const { default: app } = await import('../App.tsx?raw');
     const code = await appLauncher('aerosync-launch.ts', { withCapture: true });
     let current = 'A';
     let prompt: { onContinue: () => void } | undefined;
@@ -267,8 +263,6 @@ it('does not launch the App delta continuation after a tab switch', async () => 
 // typed verdict), and also with the "do not ask again" opt-out. The run stops
 // there: no runner, no prompt to continue, nothing written.
 it.each([['fresh', false, false], ['cached', false, false], ['opted out of the prompt', true, false], ['saved profiles unreadable, delta off', false, true]] as const)('stops the run at the sync-start gate on a hard delta refusal (%s)', async (_label, skipPrompt, profilesFail) => {
-    const { transformWithOxc } = await import('vite');
-    const { default: app } = await import('../App.tsx?raw');
     const code = await appLauncher('aerosync-hard-gate.ts', { withCapture: true });
     let prompt: unknown;
     const runner = vi.fn();
@@ -398,8 +392,6 @@ it('validates the backend auth owner before archiving the next download destinat
 });
 
 it.each([false, true])('runs an unsaved quick-connect sync with an epoch owner (resume=%s)', async resume => {
-    const { transformWithOxc } = await import('vite');
-    const { default: app } = await import('../App.tsx?raw');
     const code = await appLauncher('quick-sync.ts', { withCapture: true });
     const runner = vi.fn((..._args: unknown[]) => new Promise(() => {}));
     const notify = { error: vi.fn(), info: vi.fn() };

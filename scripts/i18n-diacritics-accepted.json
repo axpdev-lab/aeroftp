@@ -628,6 +628,13 @@
       "twin": "målfiler",
       "reason": "Malfiler means template files in Norwegian (mal = template), whereas mål = target/goal."
     },
+    "da\u001faerocryptProfile.undecryptedTitle\u001fNogle poster dekrypteres ikke": {
+      "locale": "da",
+      "key": "aerocryptProfile.undecryptedTitle",
+      "folded": "nogle",
+      "twin": "nøgle",
+      "reason": "Nogle is the Danish word for some; nøgle (key) is a different word."
+    },
     "lt\u001fsettings.themeDarkDesc\u001fPatogi akims su tamsiai pilka palete": {
       "locale": "lt",
       "key": "settings.themeDarkDesc",

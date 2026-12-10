@@ -2278,6 +2278,7 @@
             "discoverPuter": "Armazenamento em nuvem Puter via WebDAV (200 MB grátis, sem cartão)",
             "discoverLifetimeCloud": "Armazenamento LifetimeCloud via WebDAV (1 GB grátis, sem cartão)",
             "discoverCoritan": "Coritan Object Storage: armazenamento compatível com S3 em 6 regiões (10 GB grátis, sem cartão)",
+            "discoverMurena": "Murena Workspace (1 GB grátis, baseado em Nextcloud, EU)",
             "discover4sharedWebdav": "Armazenamento em nuvem 4shared via WebDAV",
             "discoverFilenDesktopS3": "Ponte local compatível com S3 para uma instância do Filen Desktop com sessão iniciada. Porta padrão 1800, executa em 127.0.0.1 via local.s3.filen.io. Endereçamento em estilo de caminho; cada pasta de nível superior da sua unidade Filen é um bucket.",
             "discoverFilenDesktopWebdav": "Ponte WebDAV local para uma instância do Filen Desktop com sessão iniciada. Porta padrão 1900, executa em 127.0.0.1 via local.webdav.filen.io.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Escolha \"Colado do rclone.conf\" somente se você copiou este valor de um arquivo rclone.conf, onde o rclone o mantém ofuscado.",
             "formNotRecorded": "Não registrado: este valor foi salvo antes de o AeroFTP perguntar. Escolha como ele foi inserido; um valor que o AeroFTP importou do rclone.conf foi salvo como digitado.",
             "secretFormTyped": "Digitado",
-            "secretFormChangeConfirm": "Isto altera como o valor salvo é lido e, portanto, a chave com que os arquivos abrem: só a escolha certa os abre. Alterar esta escolha?"
+            "secretFormChangeConfirm": "Isto altera como o valor salvo é lido e, portanto, a chave com que os arquivos abrem: só a escolha certa os abre. Alterar esta escolha?",
+            "undecryptedTitle": "Algumas entradas não são decifradas",
+            "undecryptedBody": "{count} de {total} entradas na pasta cifrada não são decifradas: são ficheiros que não foram cifrados ou ficheiros cifrados com outra palavra-passe. Permanecem ocultas enquanto a vista cifrada estiver ativa.",
+            "undecryptedRcloneHint": "Se todas deviam ser decifradas, verifique se a palavra-passe e o salt foram digitados ou colados a partir de rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operação em curso",

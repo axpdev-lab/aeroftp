@@ -280,6 +280,7 @@ fn lock_batches_within(exe_dir: &Path, wait: Option<Duration>) -> io::Result<Bat
     // lock, which releases and closes it.
     let handle = open_named_lock(
         deadline,
+        // SAFETY: the closure runs synchronously inside open_named_lock while the live HSTRING name outlives it; null security attributes are accepted defaults.
         || unsafe {
             // A mutex that exists with less than full access for this
             // process: opened for what the lock needs (wait and release).

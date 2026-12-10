@@ -325,6 +325,12 @@ export const openAeroShareSend = (detail: AeroShareSendDetail): void => {
 /** Global "open the received-files Inbox" event. */
 export const AERO_SHARE_INBOX_EVENT = 'aeroftp-open-aeroshare-inbox';
 
+/** Ask the (always-mounted) AeroShare hub to open the received-files Inbox.
+ *  No-op if AeroShare is off (the listener is only mounted when on). */
+export const openAeroShareInbox = (): void => {
+  window.dispatchEvent(new CustomEvent(AERO_SHARE_INBOX_EVENT));
+};
+
 /** Last path component of an absolute path (handles both `/` and `\`). */
 export const basenameOf = (p: string): string => {
   const trimmed = p.replace(/[/\\]+$/, '');
