@@ -1909,6 +1909,7 @@ fn file_owner_components(metadata: &std::fs::Metadata) -> (u32, u32) {
 /// receivers might mishandle when XMIT_USER_NAME_FOLLOWS is set).
 fn lookup_user_name(uid: u32) -> String {
     #[cfg(unix)]
+    // SAFETY: libc::passwd is plain C data, so zeroed() is valid before getpwuid_r fills it; buf outlives the call and pw_name is read only when rc is 0 and non-null.
     unsafe {
         let mut pwd: libc::passwd = std::mem::zeroed();
         let mut buf = [0i8; 1024];
@@ -1935,6 +1936,7 @@ fn lookup_user_name(uid: u32) -> String {
 /// strategy as `lookup_user_name`.
 fn lookup_group_name(gid: u32) -> String {
     #[cfg(unix)]
+    // SAFETY: libc::group is plain C data, so zeroed() is valid before getgrgid_r fills it; buf outlives the call and gr_name is read only when rc is 0 and non-null.
     unsafe {
         let mut grp: libc::group = std::mem::zeroed();
         let mut buf = [0i8; 1024];

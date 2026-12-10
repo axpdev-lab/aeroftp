@@ -31,8 +31,8 @@ source version and its SHA-256.
 ## Summary of Components
 
 - **Rust (Cargo) Production Crates:** 1169
-- **Node.js / Web (npm) Production Packages:** 131
-- **Total Listed Components:** 1300
+- **Node.js / Web (npm) Production Packages:** 130
+- **Total Listed Components:** 1299
 
 ---
 
@@ -1222,7 +1222,6 @@ source version and its SHA-256.
 | @tauri-apps/plugin-autostart | 2.5.1 | MIT OR Apache-2.0 | n/a |
 | @tauri-apps/plugin-dialog | 2.7.3 | MIT OR Apache-2.0 | n/a |
 | @tauri-apps/plugin-fs | 2.5.2 | MIT OR Apache-2.0 | n/a |
-| @tauri-apps/plugin-log | 2.9.2 | MIT OR Apache-2.0 | n/a |
 | @tauri-apps/plugin-notification | 2.4.0 | MIT OR Apache-2.0 | n/a |
 | @tauri-apps/plugin-shell | 2.3.6 | MIT OR Apache-2.0 | n/a |
 | @types/debug | 4.1.13 | MIT | n/a |
@@ -1791,7 +1790,6 @@ SOFTWARE.
 - `@tauri-apps/plugin-autostart@2.5.1` (npm, file: `LICENSE.spdx`)
 - `@tauri-apps/plugin-dialog@2.7.3` (npm, file: `LICENSE.spdx`)
 - `@tauri-apps/plugin-fs@2.5.2` (npm, file: `LICENSE.spdx`)
-- `@tauri-apps/plugin-log@2.9.2` (npm, file: `LICENSE.spdx`)
 - `@tauri-apps/plugin-notification@2.4.0` (npm, file: `LICENSE.spdx`)
 - `@tauri-apps/plugin-shell@2.3.6` (npm, file: `LICENSE.spdx`)
 - `tauri-plugin-autostart@2.5.1` (cargo, file: `LICENSE.spdx`)
@@ -45986,7 +45984,6 @@ they are the license terms, not a copy of any component's license file, and the 
 <a id="notice-@tauri-apps/plugin-autostart"></a>
 <a id="notice-@tauri-apps/plugin-dialog"></a>
 <a id="notice-@tauri-apps/plugin-fs"></a>
-<a id="notice-@tauri-apps/plugin-log"></a>
 <a id="notice-@tauri-apps/plugin-notification"></a>
 <a id="notice-@tauri-apps/plugin-shell"></a>
 <a id="notice-acto"></a>
@@ -46069,10 +46066,6 @@ Authors for the following components as listed in package manifests or reviewed 
   - (c) 2015 - Present - The Tauri Programme within The Commons Conservancy. (README.md)
   - Copyright 2019-2023 Tauri Programme within The Commons Conservancy (dist-js/index.cjs)
 - `@tauri-apps/plugin-fs@2.5.2` - SPDX: `MIT OR Apache-2.0` (authors: The Tauri Programme in the Commons Conservancy)
-  - Copyright 2019-2022, The Tauri Programme in the Commons Conservancy (LICENSE.spdx)
-  - (c) 2015 - Present - The Tauri Programme within The Commons Conservancy. (README.md)
-  - Copyright 2019-2023 Tauri Programme within The Commons Conservancy (dist-js/index.cjs)
-- `@tauri-apps/plugin-log@2.9.2` - SPDX: `MIT OR Apache-2.0` (authors: The Tauri Programme in the Commons Conservancy)
   - Copyright 2019-2022, The Tauri Programme in the Commons Conservancy (LICENSE.spdx)
   - (c) 2015 - Present - The Tauri Programme within The Commons Conservancy. (README.md)
   - Copyright 2019-2023 Tauri Programme within The Commons Conservancy (dist-js/index.cjs)
@@ -47186,10 +47179,6 @@ Authors for the following components as listed in package manifests or reviewed 
   - (c) 2015 - Present - The Tauri Programme within The Commons Conservancy. (README.md)
   - Copyright 2019-2023 Tauri Programme within The Commons Conservancy (dist-js/index.cjs)
 - `@tauri-apps/plugin-fs@2.5.2` - SPDX: `MIT OR Apache-2.0` (authors: The Tauri Programme in the Commons Conservancy)
-  - Copyright 2019-2022, The Tauri Programme in the Commons Conservancy (LICENSE.spdx)
-  - (c) 2015 - Present - The Tauri Programme within The Commons Conservancy. (README.md)
-  - Copyright 2019-2023 Tauri Programme within The Commons Conservancy (dist-js/index.cjs)
-- `@tauri-apps/plugin-log@2.9.2` - SPDX: `MIT OR Apache-2.0` (authors: The Tauri Programme in the Commons Conservancy)
   - Copyright 2019-2022, The Tauri Programme in the Commons Conservancy (LICENSE.spdx)
   - (c) 2015 - Present - The Tauri Programme within The Commons Conservancy. (README.md)
   - Copyright 2019-2023 Tauri Programme within The Commons Conservancy (dist-js/index.cjs)

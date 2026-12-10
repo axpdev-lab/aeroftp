@@ -805,6 +805,8 @@ async fn list_mounted_volumes_windows() -> Result<Vec<VolumeInfo>, String> {
     const DRIVE_REMOTE: u32 = 4;
     const DRIVE_CDROM: u32 = 5;
 
+    // SAFETY: GetLogicalDrives takes no arguments and has no pointer preconditions;
+    // its u32 bitmask result is checked against zero right below.
     let drive_mask = unsafe { GetLogicalDrives() };
     if drive_mask == 0 {
         return Err("GetLogicalDrives failed".to_string());
@@ -825,6 +827,8 @@ async fn list_mounted_volumes_windows() -> Result<Vec<VolumeInfo>, String> {
         let root_pcwstr = PCWSTR(root.as_ptr());
 
         // Drive type classification
+        // SAFETY: root_pcwstr points into the live NUL-terminated root Vec<u16>,
+        // which outlives this call.
         let drive_type = unsafe { GetDriveTypeW(root_pcwstr) };
         let (volume_type, is_ejectable) = match drive_type {
             DRIVE_REMOVABLE => ("removable", true),
@@ -837,6 +841,8 @@ async fn list_mounted_volumes_windows() -> Result<Vec<VolumeInfo>, String> {
         // Volume name and filesystem type
         let mut vol_name_buf = [0u16; 256];
         let mut fs_name_buf = [0u16; 64];
+        // SAFETY: root_pcwstr is the live NUL-terminated root string, and the
+        // Some buffers are the live writable vol_name_buf and fs_name_buf arrays.
         let vol_ok = unsafe {
             GetVolumeInformationW(
                 root_pcwstr,
@@ -876,6 +882,8 @@ async fn list_mounted_volumes_windows() -> Result<Vec<VolumeInfo>, String> {
         let mut free_bytes_available = 0u64;
         let mut total_bytes = 0u64;
         let mut _total_free = 0u64;
+        // SAFETY: root_pcwstr points into the live NUL-terminated root Vec<u16>,
+        // and each out pointer addresses a distinct initialized u64 local.
         let _ = unsafe {
             GetDiskFreeSpaceExW(
                 root_pcwstr,
@@ -2243,6 +2251,8 @@ pub async fn set_local_file_attributes(
                     let failed = match file.as_ref() {
                         Some(file) => {
                             let rc =
+                                // SAFETY: file is the live owned File in scope and
+                                // as_raw_fd is its descriptor; next is a masked mode.
                                 unsafe { libc::fchmod(file.as_raw_fd(), next as libc::mode_t) };
                             rc != 0
                         }
@@ -2286,6 +2296,8 @@ pub async fn set_local_file_attributes(
                 apply(&mut attrs, FILE_ATTRIBUTE_HIDDEN.0, h);
             }
             if attrs != metadata.file_attributes() {
+                // SAFETY: the HSTRING temporary lives for the whole call statement,
+                // and attrs is a plain u32 of attribute flags.
                 unsafe {
                     SetFileAttributesW(
                         &HSTRING::from(target.as_str()),
@@ -3342,6 +3354,8 @@ pub async fn volumes_changed() -> bool {
     use std::sync::atomic::Ordering;
     use windows::Win32::Storage::FileSystem::GetLogicalDrives;
 
+    // SAFETY: GetLogicalDrives takes no arguments and has no pointer preconditions;
+    // its plain u32 bitmask result is consumed by value below.
     let mask = unsafe { GetLogicalDrives() };
     let last = LAST_DRIVE_MASK.swap(mask, Ordering::SeqCst);
     last != mask
@@ -3427,6 +3441,8 @@ pub fn start_mount_watcher(app_handle: tauri::AppHandle) {
                 ];
                 let nfds: libc::nfds_t = if inotify_fd >= 0 { 2 } else { 1 };
 
+                // SAFETY: fds is a live initialized pollfd array and nfds is 1 or 2
+                // matching inotify_fd, so poll accesses only initialized entries.
                 let ret = unsafe { libc::poll(fds.as_mut_ptr(), nfds, -1) };
 
                 if ret < 0 {
@@ -3451,6 +3467,8 @@ pub fn start_mount_watcher(app_handle: tauri::AppHandle) {
                 // Drain inotify events (GVFS directory changed)
                 if inotify_fd >= 0 && fds[1].revents != 0 {
                     let mut event_buf = [0u8; 4096];
+                    // SAFETY: this drain runs only when inotify_fd is non-negative;
+                    // event_buf is a live writable buffer passed with its exact length.
                     while unsafe {
                         libc::read(
                             inotify_fd,
@@ -3470,6 +3488,8 @@ pub fn start_mount_watcher(app_handle: tauri::AppHandle) {
 
             // Cleanup
             if inotify_fd >= 0 {
+                // SAFETY: inotify_fd was checked non-negative and is the fd from
+                // inotify_init1, not closed anywhere else before this point.
                 unsafe {
                     libc::close(inotify_fd);
                 }
@@ -3594,6 +3614,8 @@ pub fn start_mount_watcher(app_handle: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("mount-watcher".to_string())
         .spawn(move || {
+            // SAFETY: None requests the current process module, so there is no
+            // caller pointer to validate; the returned Result is matched below.
             let hinstance: HINSTANCE = match unsafe { GetModuleHandleW(None) } {
                 Ok(h) => h.into(),
                 Err(e) => {
@@ -3624,6 +3646,7 @@ pub fn start_mount_watcher(app_handle: tauri::AppHandle) {
             // SAFETY: wc points at valid WNDCLASSEXW for the duration of the call.
             let atom = unsafe { RegisterClassExW(&wc) };
             if atom == 0 {
+                // SAFETY: GetLastError takes no arguments and only reads this thread's last-error value, set by the failed RegisterClassExW above.
                 let err = unsafe { GetLastError() };
                 // Class may already exist after a hot-reload; CreateWindow can still use it.
                 if err.0 != ERROR_CLASS_ALREADY_EXISTS {
@@ -3686,6 +3709,8 @@ pub fn start_mount_watcher(app_handle: tauri::AppHandle) {
                     warn!("mount-watcher: GetMessageW error; exiting watcher thread");
                     break;
                 }
+                // SAFETY: msg is the live MSG that GetMessageW just filled in this
+                // loop iteration, so both calls read a valid message struct.
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);

@@ -108,6 +108,8 @@ export function fixture(options: { hold?: { holdFileCompletions: (ids: readonly 
     sessions: [{ id: 'A', connectionParams: { protocol } }], activeSessionId: 'A', connectionParams: { protocol },
     liveConnectionParams: { protocol },
     usesProviderApi, aeroVaultOverlaySession: null, aeroVaultSessionRef: { current: null }, currentRemotePath: '/panel',
+    // The overlay busy lock only brackets the vault call; its own commands are covered in aerovaultOverlayBusy.test.ts.
+    withOverlayBusyLock: <T,>(_sessionId: string, run: () => Promise<T>) => run(),
     localFiles: direction === 'upload' ? [file('a.bin', 100)] : panel,
     // The rows shown, which a nested row of a flattened search is found in.
     sortedLocalFiles: options.nested ?? [],

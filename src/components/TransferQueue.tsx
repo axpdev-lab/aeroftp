@@ -17,7 +17,6 @@ import {
     clearRestoredFlags as clearRestoredFlagsHelper,
     isInterruptibleTransfer,
     listRestoredPendingIds,
-    removeItem as removeItemHelper,
     removeRestoredPending as removeRestoredPendingHelper,
     reorder as reorderHelper,
     startAll as startAllHelper,
@@ -32,7 +31,7 @@ import {
     type NewQueueItem,
 } from './transferQueueActions';
 import { copyText } from '../utils/clipboard';
-import { sanitizeTransferErrorText, withoutErrorTag } from '../utils/transferErrorClassifier';
+import { sanitizeTransferErrorText } from '../utils/transferErrorClassifier';
 
 // `staged` was added by TQ-3 (APPENDIX-TRANSFER-QUEUE). It represents an
 // entry that was added to the queue without launching: the user can prune,
