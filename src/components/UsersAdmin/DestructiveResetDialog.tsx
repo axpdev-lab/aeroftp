@@ -11,6 +11,7 @@ import {
 } from '../../utils/userPartitions';
 import { PasswordStrengthBar } from '../vault/PasswordStrengthBar';
 import { useTranslation } from '../../i18n';
+import { useTakeFocus } from '../../hooks/useTakeFocus';
 import type { TranslationFunction } from '../../i18n';
 
 interface DestructiveResetDialogProps {
@@ -52,6 +53,8 @@ export const DestructiveResetDialog: React.FC<DestructiveResetDialogProps> = ({
     const [showPassphrase, setShowPassphrase] = React.useState(false);
     const [submitting, setSubmitting] = React.useState(false);
     const [error, setError] = React.useState('');
+    const formRef = React.useRef<HTMLFormElement>(null);
+    useTakeFocus(formRef);
 
     React.useEffect(() => {
         let cancelled = false;
@@ -113,14 +116,19 @@ export const DestructiveResetDialog: React.FC<DestructiveResetDialogProps> = ({
                 onClick={submitting ? undefined : onClose}
             />
             <form
+                ref={formRef}
+                tabIndex={-1}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="destructive-reset-title"
                 onSubmit={handleSubmit}
-                className="relative w-full max-w-lg overflow-hidden rounded-lg border border-red-200 bg-white shadow-2xl dark:border-red-900/60 dark:bg-gray-800"
+                className="relative w-full max-w-lg overflow-hidden rounded-lg border border-red-200 bg-white shadow-2xl focus:outline-none dark:border-red-900/60 dark:bg-gray-800"
             >
                 <div className="flex items-center justify-between border-b border-red-200 bg-red-50 px-4 py-3 text-red-900 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-100">
                     <div className="flex min-w-0 items-center gap-2">
                         <RotateCcw size={18} className="shrink-0" />
                         <div className="min-w-0">
-                            <h3 className="truncate text-sm font-semibold">{t('manageUsers.destructiveReset.title')}</h3>
+                            <h3 id="destructive-reset-title" className="truncate text-sm font-semibold">{t('manageUsers.destructiveReset.title')}</h3>
                             <p className="truncate text-xs opacity-80">{target.name}</p>
                         </div>
                     </div>

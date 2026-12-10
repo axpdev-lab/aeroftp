@@ -4,6 +4,7 @@
 import * as React from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { useTranslation } from '../../i18n';
+import { keyBelongsElsewhere } from '../../hooks/useGuardedClose';
 
 /**
  * The one styled confirmation for a component that raises its own.
@@ -74,6 +75,9 @@ export const ConfirmOverlay: React.FC<ConfirmOverlayProps> = ({
     React.useEffect(() => {
         const returnTo = document.activeElement as HTMLElement | null;
         const onKey = (event: KeyboardEvent) => {
+            // A modal above the one that raised this confirm (an incoming
+            // offer, the lock screen) owns the keyboard.
+            if (keyBelongsElsewhere(boxRef.current)) return;
             if (event.key === 'Escape') {
                 event.stopPropagation();
                 onCancelRef.current();

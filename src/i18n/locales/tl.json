@@ -2278,6 +2278,7 @@
             "discoverPuter": "Puter cloud storage sa pamamagitan ng WebDAV (200 MB libre, walang card)",
             "discoverLifetimeCloud": "Imbakan ng LifetimeCloud sa pamamagitan ng WebDAV (1 GB libre, walang card)",
             "discoverCoritan": "Coritan Object Storage: storage na compatible sa S3 sa 6 rehiyon (10 GB libre, hindi kailangan ng card)",
+            "discoverMurena": "Murena Workspace (1 GB libre, nakabatay sa Nextcloud, EU)",
             "discover4sharedWebdav": "4shared cloud storage sa pamamagitan ng WebDAV",
             "discoverFilenDesktopS3": "Lokal na S3-compatible na tulay papunta sa naka-log in na instance ng Filen Desktop. Default na port 1800, tumatakbo sa 127.0.0.1 sa pamamagitan ng local.s3.filen.io. Path-style na addressing; ang bawat top-level na folder ng iyong Filen drive ay isang bucket.",
             "discoverFilenDesktopWebdav": "Lokal na WebDAV na tulay papunta sa naka-log in na instance ng Filen Desktop. Default na port 1900, tumatakbo sa 127.0.0.1 sa pamamagitan ng local.webdav.filen.io.",
@@ -6323,7 +6324,10 @@
             "pastedObscuredHint": "Piliin lamang ang \"Na-paste mula sa rclone.conf\" kung kinopya mo ang value na ito mula sa isang rclone.conf file, kung saan ito itinatago ng rclone nang nakakubli.",
             "formNotRecorded": "Hindi naitala: na-save ang value na ito bago nagtanong ang AeroFTP. Piliin kung paano ito inilagay; ang value na in-import ng AeroFTP mula sa rclone.conf ay na-save bilang na-type.",
             "secretFormTyped": "Na-type",
-            "secretFormChangeConfirm": "Binabago nito kung paano binabasa ang naka-save na value, at kaya pati ang key na nagbubukas sa mga file: tanging ang tamang pagpili ang magbubukas sa mga ito. Baguhin ang pagpiling ito?"
+            "secretFormChangeConfirm": "Binabago nito kung paano binabasa ang naka-save na value, at kaya pati ang key na nagbubukas sa mga file: tanging ang tamang pagpili ang magbubukas sa mga ito. Baguhin ang pagpiling ito?",
+            "undecryptedTitle": "May mga entry na hindi nada-decrypt",
+            "undecryptedBody": "{count} sa {total} entry sa naka-encrypt na folder ang hindi nada-decrypt: mga file ito na hindi na-encrypt, o mga file na na-encrypt gamit ang ibang password. Mananatili silang nakatago habang naka-on ang naka-encrypt na view.",
+            "undecryptedRcloneHint": "Kung dapat ma-decrypt ang lahat, tingnan kung ang password at salt ay tinype o pinaste mula sa rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "May isinasagawang operasyon",

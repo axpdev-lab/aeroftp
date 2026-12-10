@@ -2278,6 +2278,7 @@
             "discoverPuter": "Lưu trữ đám mây Puter qua WebDAV (200 MB miễn phí, không cần thẻ)",
             "discoverLifetimeCloud": "Lưu trữ LifetimeCloud qua WebDAV (1 GB miễn phí, không cần thẻ)",
             "discoverCoritan": "Coritan Object Storage: lưu trữ tương thích S3 tại 6 khu vực (miễn phí 10 GB, không cần thẻ)",
+            "discoverMurena": "Murena Workspace (1 GB miễn phí, dựa trên Nextcloud, EU)",
             "discover4sharedWebdav": "Lưu trữ đám mây 4shared qua WebDAV",
             "discoverFilenDesktopS3": "Cầu nối cục bộ tương thích S3 tới phiên bản Filen Desktop đã đăng nhập. Cổng mặc định 1800, chạy trên 127.0.0.1 qua local.s3.filen.io. Định địa chỉ kiểu đường dẫn; mỗi thư mục cấp cao nhất trong ổ Filen của bạn là một bucket.",
             "discoverFilenDesktopWebdav": "Cầu nối WebDAV cục bộ tới phiên bản Filen Desktop đã đăng nhập. Cổng mặc định 1900, chạy trên 127.0.0.1 qua local.webdav.filen.io.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Chỉ chọn \"Dán từ rclone.conf\" nếu bạn đã sao chép giá trị này từ một tệp rclone.conf, nơi rclone lưu giá trị ở dạng đã làm rối.",
             "formNotRecorded": "Chưa ghi nhận: giá trị này được lưu trước khi AeroFTP hỏi. Hãy chọn cách giá trị đã được nhập; giá trị mà AeroFTP đã nhập từ rclone.conf được lưu dưới dạng \"Gõ trực tiếp\".",
             "secretFormTyped": "Gõ trực tiếp",
-            "secretFormChangeConfirm": "Thao tác này thay đổi cách đọc giá trị đã lưu, và do đó thay đổi khóa dùng để mở tệp: chỉ lựa chọn đúng mới mở được tệp. Thay đổi lựa chọn này?"
+            "secretFormChangeConfirm": "Thao tác này thay đổi cách đọc giá trị đã lưu, và do đó thay đổi khóa dùng để mở tệp: chỉ lựa chọn đúng mới mở được tệp. Thay đổi lựa chọn này?",
+            "undecryptedTitle": "Một số mục không giải mã được",
+            "undecryptedBody": "{count} trên {total} mục trong thư mục được mã hóa không giải mã được: đó là các tệp chưa được mã hóa, hoặc các tệp được mã hóa bằng mật khẩu khác. Chúng vẫn bị ẩn trong khi chế độ xem mã hóa đang bật.",
+            "undecryptedRcloneHint": "Nếu tất cả đều phải giải mã được, hãy kiểm tra xem mật khẩu và salt được gõ tay hay dán từ rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Đang thực hiện thao tác",

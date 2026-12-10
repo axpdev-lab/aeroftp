@@ -2278,6 +2278,7 @@
             "discoverPuter": "Hifadhi ya wingu ya Puter kupitia WebDAV (MB 200 bila malipo, bila kadi)",
             "discoverLifetimeCloud": "Hifadhi ya LifetimeCloud kupitia WebDAV (1 GB bure, bila kadi)",
             "discoverCoritan": "Coritan Object Storage: hifadhi inayooana na S3 katika maeneo 6 (10 GB bila malipo, kadi haihitajiki)",
+            "discoverMurena": "Murena Workspace (1 GB bure, inategemea Nextcloud, EU)",
             "discover4sharedWebdav": "Hifadhi ya wingu ya 4shared kupitia WebDAV",
             "discoverFilenDesktopS3": "Daraja la ndani linalooana na S3 kwa Filen Desktop iliyoingia. Mlango chaguo-msingi 1800, inaendeshwa kwenye 127.0.0.1 kupitia local.s3.filen.io. Uelekezaji wa mtindo wa njia; kila folda ya ngazi ya juu ya hifadhi yako ya Filen ni bucket.",
             "discoverFilenDesktopWebdav": "Daraja la WebDAV la ndani kwa Filen Desktop iliyoingia. Mlango chaguo-msingi 1900, inaendeshwa kwenye 127.0.0.1 kupitia local.webdav.filen.io.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Chagua \"Imebandikwa kutoka rclone.conf\" tu ikiwa ulinakili thamani hii kutoka kwenye faili ya rclone.conf, ambamo rclone huihifadhi ikiwa imefichwa.",
             "formNotRecorded": "Haijarekodiwa: thamani hii ilihifadhiwa kabla AeroFTP haijauliza. Chagua jinsi ilivyoingizwa; thamani ambayo AeroFTP iliingiza kutoka rclone.conf ilihifadhiwa kama “Imechapwa”.",
             "secretFormTyped": "Imechapwa",
-            "secretFormChangeConfirm": "Hii inabadilisha jinsi thamani iliyohifadhiwa inavyosomwa, na hivyo ufunguo unaofungua faili: ni chaguo sahihi pekee linalozifungua. Badilisha chaguo hili?"
+            "secretFormChangeConfirm": "Hii inabadilisha jinsi thamani iliyohifadhiwa inavyosomwa, na hivyo ufunguo unaofungua faili: ni chaguo sahihi pekee linalozifungua. Badilisha chaguo hili?",
+            "undecryptedTitle": "Baadhi ya vipengee havifunguliwi",
+            "undecryptedBody": "{count} kati ya vipengee {total} katika folda iliyosimbwa havifunguliwi: ni faili ambazo hazikusimbwa, au faili zilizosimbwa kwa nenosiri tofauti. Vinabaki vimefichwa wakati mwonekano uliosimbwa umewashwa.",
+            "undecryptedRcloneHint": "Ikiwa vyote vinapaswa kufunguliwa, angalia kama nenosiri na chumvi viliandikwa kwa mkono au vilibandikwa kutoka rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operesheni inaendelea",

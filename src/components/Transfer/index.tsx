@@ -5,9 +5,9 @@
  * Transfer progress components
  */
 
-import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import { Download, Upload, Folder, X, Minus, ArrowUpDown } from 'lucide-react';
-import { formatBytes, formatSpeed, formatETA } from '../../utils/formatters';
+import { formatSpeed, formatETA } from '../../utils/formatters';
 import { useTheme, getEffectiveTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
 import { liveEta, useLiveSpeed } from '../../utils/liveSpeed';
@@ -65,12 +65,6 @@ export interface TransferToastState {
     maxChannels?: number;
     /** Speed over the whole transfer for the collapsible graph. */
     speedProfile?: SpeedProfile;
-}
-
-// ============ Animated Bytes (Matrix-style for uploads) ============
-interface AnimatedBytesProps {
-    bytes: number;
-    isAnimated: boolean;
 }
 
 // AeroProgress: the rich bar carries a dedicated gradient for each of the app's

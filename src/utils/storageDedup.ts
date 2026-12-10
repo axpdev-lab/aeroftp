@@ -65,10 +65,21 @@ const WEBDAV_PRESET_IDS = new Set<string>([
     'mailru-cloud',
     'jianguoyun',
     'filelu-webdav',
-    'felicloud-webdav',
     'puter-webdav',
     'lifetimecloud',
+    'murena',
+    // Hosted Nextcloud presets on one fixed server: the account is the user
+    // name, so the port a profile writes never splits it (Rust `is_webdav_preset`).
+    'felicloud',
+    'tabdigital',
 ]);
+
+// Provider ids older profiles of a hosted Nextcloud preset carry, with the
+// preset they name: the same account. Mirrors the Rust `LEGACY_HOSTED_NEXTCLOUD_IDS`.
+const LEGACY_HOSTED_NEXTCLOUD_IDS: Record<string, string> = {
+    'tabdigital-webdav': 'tabdigital',
+    'felicloud-webdav': 'felicloud',
+};
 
 const S3_PRESET_IDS = new Set<string>([
     'backblaze',
@@ -95,7 +106,7 @@ const S3_PRESET_IDS = new Set<string>([
 export const normalizeHost = (raw: string | undefined): string => {
     if (!raw) return '';
     let s = raw.trim().toLowerCase();
-    for (const scheme of ['https://', 'http://', 'webdavs://', 'webdav://']) {
+    for (const scheme of ['https://', 'http://', 'webdavs://', 'webdav://', 'davs://', 'dav://']) {
         if (s.startsWith(scheme)) {
             s = s.slice(scheme.length);
             break;
@@ -103,8 +114,10 @@ export const normalizeHost = (raw: string | undefined): string => {
     }
     // The authority ends at the path, the query or the fragment; none of
     // them names the server, and a query can carry a credential that a
-    // dedup key printed by the logs must never hold.
-    const authorityEnd = s.search(/[/?#]/);
+    // dedup key printed by the logs must never hold. A backslash ends it
+    // too, as it does for the URL the connection opens
+    // (`https://a.example\@b.example/` reaches `a.example`).
+    const authorityEnd = s.search(/[/\\?#]/);
     if (authorityEnd !== -1) {
         s = s.slice(0, authorityEnd);
     }
@@ -227,16 +240,29 @@ const isWebDavPreset = (providerId: string | undefined): boolean =>
     !!providerId && WEBDAV_PRESET_IDS.has(providerId);
 
 /**
- * The port a WebDAV host with no port of its own connects to: 80 for a clear
- * scheme (`http://`, and `webdav://`, which `normalizeHost` reads the same
- * way), 443 for `https://`, `webdavs://` and a host with no scheme. Read from
- * the host as written, before `normalizeHost` drops the scheme. Mirrors the
- * Rust `default_webdav_port`.
+ * The port the scheme written in a WebDAV host names, read as
+ * `WebDavConfig::from_provider_config` reads it: 80 for `http://`,
+ * `webdav://` and `dav://`, 443 for `https://`, `webdavs://` and `davs://`,
+ * nothing for a host without a scheme it knows. Mirrors the Rust
+ * `webdav_scheme_port`.
  */
-const defaultWebDavPort = (rawHost: string | undefined): number => {
-    const s = (rawHost || '').trim().toLowerCase();
-    return s.startsWith('http://') || s.startsWith('webdav://') ? 80 : 443;
+const webDavSchemePort = (rawHost: string | undefined): number | undefined => {
+    const trimmed = (rawHost || '').trim();
+    const sep = trimmed.indexOf('://');
+    if (sep < 0) return undefined;
+    const scheme = trimmed.slice(0, sep).toLowerCase();
+    if (scheme === 'http' || scheme === 'webdav' || scheme === 'dav') return 80;
+    if (scheme === 'https' || scheme === 'webdavs' || scheme === 'davs') return 443;
+    return undefined;
 };
+
+/**
+ * The port a WebDAV host with no port of its own connects to: its scheme's
+ * (`webDavSchemePort`), 443 for a host with no scheme. Read from the host as
+ * written, before `normalizeHost` drops the scheme. Mirrors the Rust
+ * `default_webdav_port`.
+ */
+const defaultWebDavPort = (rawHost: string | undefined): number => webDavSchemePort(rawHost) ?? 443;
 
 /**
  * First path segment of the server URL: for `https://dav.puter.com/alice`
@@ -248,7 +274,7 @@ const defaultWebDavPort = (rawHost: string | undefined): number => {
 const puterAccount = (rawHost: string | undefined): string => {
     if (!rawHost) return '';
     let s = rawHost.trim().toLowerCase();
-    for (const scheme of ['https://', 'http://', 'webdavs://', 'webdav://']) {
+    for (const scheme of ['https://', 'http://', 'webdavs://', 'webdav://', 'davs://', 'dav://']) {
         if (s.startsWith(scheme)) {
             s = s.slice(scheme.length);
             break;
@@ -286,6 +312,52 @@ const defaultPort = (proto: ProviderType): number => {
 };
 
 /**
+ * A hosted Nextcloud preset whose accounts live on separate regional servers
+ * (tab.digital: `fie.nl.tab.digital` and its siblings). The same username on
+ * two of them is two accounts, so its storage key keeps the server. Held
+ * equal to `hosted_preset_has_regional_servers` in `src-tauri/src/storage_dedup.rs`.
+ */
+const hostedPresetHasRegionalServers = (providerId: string): boolean => providerId === 'tabdigital';
+
+/**
+ * Hosted Nextcloud presets by the domain they live on. Held equal to the table
+ * in `nextcloud_preset_for_host` (src-tauri/src/bridge_shared.rs), which names
+ * an imported rclone remote after its host.
+ */
+const HOSTED_NEXTCLOUD_PRESET_DOMAINS: ReadonlyArray<readonly [string, string]> = [
+    ['murena.io', 'murena'],
+    ['felicloud.com', 'felicloud'],
+    ['tab.digital', 'tabdigital'],
+];
+
+/** The hosted Nextcloud preset whose domain `host` is on, the domain itself or a subdomain. */
+export const hostedNextcloudPresetForHost = (host: string | undefined): string | undefined => {
+    const authority = normalizeHost(host);
+    const bare = authority.split(':')[0].replace(/\.+$/, '');
+    return HOSTED_NEXTCLOUD_PRESET_DOMAINS
+        .find(([domain]) => bare === domain || bare.endsWith(`.${domain}`))?.[1];
+};
+
+/**
+ * The host (without its port) and the port a WebDAV profile connects to, read
+ * as `WebDavConfig::from_provider_config` builds the URL: a port written in
+ * the host wins; a host with a scheme is the URL as it is, so its port is the
+ * scheme's and the port field is not used; a host without a scheme takes the
+ * port field, else 443. The port is kept out of the host so `:8443` in the
+ * host and in the port field key alike. Mirrors the Rust
+ * `effective_webdav_endpoint`.
+ */
+const effectiveWebDavEndpoint = (server: ServerProfile): { host: string; port: number } => {
+    const normalized = normalizeHost(server.host);
+    const embedded = /:(\d+)$/.exec(normalized);
+    const host = embedded ? normalized.slice(0, embedded.index) : normalized;
+    const port = embedded
+        ? Number(embedded[1])
+        : webDavSchemePort(server.host) ?? (server.port || defaultWebDavPort(server.host));
+    return { host, port };
+};
+
+/**
  * Compute the canonical dedup key for `server`. See the Phase 4 handoff for
  * the per-category formula. The fallback is `id:<profileId>` so distinct
  * profiles never collapse by mistake.
@@ -294,7 +366,17 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
     const proto = (server.protocol || 'ftp') as ProviderType;
     // A stored alias (`fastly-object-storage`) keys like its preset, or one
     // account counts twice, once per spelling. Mirrors the Rust `dedup_key`.
-    const providerId = canonicalPresetId(server.providerId) ?? undefined;
+    const canonical = canonicalPresetId(server.providerId) ?? undefined;
+    // A generic Nextcloud profile on a hosted preset's domain is that preset's
+    // drive: it keys like the preset, as in the Rust `dedup_key`, or the profile
+    // saved before the preset existed and the one an rclone import names after
+    // the host count one account twice.
+    const hostedPreset = canonical === 'nextcloud' && proto === 'webdav'
+        ? hostedNextcloudPresetForHost(server.host)
+        : undefined;
+    const providerId = hostedPreset
+        ? (canonicalPresetId(hostedPreset) ?? hostedPreset)
+        : (canonical && LEGACY_HOSTED_NEXTCLOUD_IDS[canonical]) ?? canonical;
     const userNorm = normalizeUser(server.username);
     const userOrId = userNorm || `id:${server.id}`;
 
@@ -323,17 +405,23 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
             return `webdav:puter-webdav:${userOrId}`;
         }
         if (isUserHostedWebDavPreset(providerId)) {
-            // An embedded `:port` in the host and the port field name the
-            // same endpoint: take the embedded one as effective and keep it
-            // out of the host portion so both spellings key alike.
-            const normalized = normalizeHost(server.host);
-            const embedded = /:(\d+)$/.exec(normalized);
-            const host = embedded ? normalized.slice(0, embedded.index) : normalized;
-            const port = embedded
-                ? Number(embedded[1])
-                : server.port || defaultWebDavPort(server.host);
+            const { host, port } = effectiveWebDavEndpoint(server);
             const portPart = port === 443 ? '' : `:${port}`;
             return `webdav:${providerId}:${host}${portPart}:${userOrId}`;
+        }
+        // A hosted Nextcloud preset is keyed by its account, not by its host.
+        // A port other than the default names another endpoint, so it stays in
+        // the key: the port the connection reaches (`effectiveWebDavEndpoint`),
+        // 443 being one drive with no port at all, another port another. A
+        // preset whose accounts live on separate regional servers
+        // (`hostedPresetHasRegionalServers`) keeps the server too: one username
+        // on two of them is two accounts. Mirrors the Rust `dedup_key`.
+        if (providerId && HOSTED_NEXTCLOUD_PRESET_DOMAINS.some(([, id]) => id === providerId)) {
+            const { host, port } = effectiveWebDavEndpoint(server);
+            const serverPart = hostedPresetHasRegionalServers(providerId) ? `${host}:` : '';
+            return port === 443
+                ? `webdav:${providerId}:${serverPart}${userOrId}`
+                : `webdav:${providerId}:${serverPart}${port}:${userOrId}`;
         }
         if (isWebDavPreset(providerId)) {
             return `webdav:${providerId}:${userOrId}`;

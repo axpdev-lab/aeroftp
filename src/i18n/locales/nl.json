@@ -2278,6 +2278,7 @@
             "discoverPuter": "Puter-cloudopslag via WebDAV (200 MB gratis, zonder kaart)",
             "discoverLifetimeCloud": "LifetimeCloud-opslag via WebDAV (1 GB gratis, geen kaart)",
             "discoverCoritan": "Coritan Object Storage: S3-compatibele opslag in 6 regio's (10 GB gratis, geen kaart vereist)",
+            "discoverMurena": "Murena Workspace (1 GB gratis, Nextcloud-gebaseerd, EU)",
             "discover4sharedWebdav": "4shared-cloudopslag via WebDAV",
             "discoverFilenDesktopS3": "Lokale S3-compatibele brug naar een aangemelde Filen Desktop-instantie. Standaardpoort 1800, draait op 127.0.0.1 via local.s3.filen.io. Padgebaseerde adressering; elke map op het hoogste niveau van je Filen-schijf is een bucket.",
             "discoverFilenDesktopWebdav": "Lokale WebDAV-brug naar een aangemelde Filen Desktop-instantie. Standaardpoort 1900, draait op 127.0.0.1 via local.webdav.filen.io.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Kies \"Geplakt uit rclone.conf\" alleen als u deze waarde uit een rclone.conf-bestand hebt gekopieerd, waarin rclone de waarde versluierd bewaart.",
             "formNotRecorded": "Niet vastgelegd: deze waarde is opgeslagen voordat AeroFTP ernaar vroeg. Kies hoe ze is ingevoerd; een waarde die AeroFTP uit rclone.conf heeft geïmporteerd, is als getypt opgeslagen.",
             "secretFormTyped": "Getypt",
-            "secretFormChangeConfirm": "Dit verandert hoe de opgeslagen waarde wordt gelezen, en dus de sleutel waarmee de bestanden opengaan: alleen de juiste keuze opent ze. Deze keuze wijzigen?"
+            "secretFormChangeConfirm": "Dit verandert hoe de opgeslagen waarde wordt gelezen, en dus de sleutel waarmee de bestanden opengaan: alleen de juiste keuze opent ze. Deze keuze wijzigen?",
+            "undecryptedTitle": "Sommige items worden niet ontsleuteld",
+            "undecryptedBody": "{count} van {total} items in de versleutelde map worden niet ontsleuteld: het zijn bestanden die niet versleuteld zijn, of bestanden die met een ander wachtwoord zijn versleuteld. Ze blijven verborgen zolang de versleutelde weergave aan staat.",
+            "undecryptedRcloneHint": "Als alles ontsleuteld zou moeten worden, controleer dan of het wachtwoord en de salt zijn getypt of geplakt uit rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Bewerking bezig",
