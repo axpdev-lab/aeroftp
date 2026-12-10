@@ -46,15 +46,19 @@ const typeInto = async (input: HTMLInputElement, value: string) => act(async () 
 });
 const flush = () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
 
-async function expectCancelAsksThenDiscards(onClose: ReturnType<typeof vi.fn>) {
+// Cancel on a dirty dialog asks first; Keep editing leaves it open with the
+// edits, and a second Cancel then Discard closes it once.
+async function expectCancelAsksThenDiscards(onClose: ReturnType<typeof vi.fn>, expectEditsKept?: () => void) {
     await click(buttonByText('common.cancel')!);
     expect(host.textContent).toContain('modalGuard.dirtyTitle');
     expect(onClose).not.toHaveBeenCalled();
     await click(buttonByText('modalGuard.keepEditing')!);
     expect(host.textContent).not.toContain('modalGuard.dirtyTitle');
     expect(onClose).not.toHaveBeenCalled();
-    await click(buttonByText('modalGuard.discardAndClose')!);
+    expectEditsKept?.();
     await click(buttonByText('common.cancel')!);
+    expect(host.textContent).toContain('modalGuard.dirtyTitle');
+    await click(buttonByText('modalGuard.discardAndClose')!);
     expect(onClose).toHaveBeenCalledTimes(1);
 }
 
@@ -63,11 +67,7 @@ it('ArchivePasswordDialog Cancel asks before dropping a typed password', async (
     const onSubmit = vi.fn(async () => {});
     await act(async () => root.render(<ArchivePasswordDialog archiveName="a.zip" format="zip" onSubmit={onSubmit} onClose={onClose} />));
     await typeInto(host.querySelector<HTMLInputElement>('input[type="password"]')!, 's3cr3t');
-    await click(buttonByText('common.cancel')!);
-    expect(host.textContent).toContain('modalGuard.dirtyTitle');
-    expect(onClose).not.toHaveBeenCalled();
-    await click(buttonByText('modalGuard.discardAndClose')!);
-    expect(onClose).toHaveBeenCalledTimes(1);
+    await expectCancelAsksThenDiscards(onClose);
 });
 
 it('MasterPasswordSetupDialog Cancel asks before dropping typed passwords', async () => {
@@ -78,11 +78,11 @@ it('MasterPasswordSetupDialog Cancel asks before dropping typed passwords', asyn
     expect(passwords.length).toBeGreaterThanOrEqual(2);
     await typeInto(passwords[0], 'long-enough-passphrase');
     await typeInto(passwords[1], 'long-enough-passphrase');
-    await click(buttonByText('common.cancel')!);
-    expect(host.textContent).toContain('modalGuard.dirtyTitle');
-    expect(onClose).not.toHaveBeenCalled();
-    await click(buttonByText('modalGuard.discardAndClose')!);
-    expect(onClose).toHaveBeenCalledTimes(1);
+    // Either field alone keeps the dialog dirty, so check both survive.
+    await expectCancelAsksThenDiscards(onClose, () => {
+        expect(passwords[0].value).toBe('long-enough-passphrase');
+        expect(passwords[1].value).toBe('long-enough-passphrase');
+    });
 });
 
 it('S3TagsDialog Cancel asks before dropping edited tags', async () => {
@@ -96,11 +96,7 @@ it('S3TagsDialog Cancel asks before dropping edited tags', async () => {
     const valueInput = host.querySelector<HTMLInputElement>('input[placeholder="s3.tagValue"]')!;
     expect(valueInput).toBeTruthy();
     await typeInto(valueInput, 'dev');
-    await click(buttonByText('common.cancel')!);
-    expect(host.textContent).toContain('modalGuard.dirtyTitle');
-    expect(onClose).not.toHaveBeenCalled();
-    await click(buttonByText('modalGuard.discardAndClose')!);
-    expect(onClose).toHaveBeenCalledTimes(1);
+    await expectCancelAsksThenDiscards(onClose);
 });
 
 it('CompressDialog Cancel asks before dropping a renamed archive', async () => {
@@ -119,11 +115,7 @@ it('CompressDialog Cancel asks before dropping a renamed archive', async () => {
         .find(i => i.value === 'out.zip')!;
     expect(nameInput).toBeTruthy();
     await typeInto(nameInput, 'other.zip');
-    await click(buttonByText('common.cancel')!);
-    expect(host.textContent).toContain('modalGuard.dirtyTitle');
-    expect(onClose).not.toHaveBeenCalled();
-    await click(buttonByText('modalGuard.discardAndClose')!);
-    expect(onClose).toHaveBeenCalledTimes(1);
+    await expectCancelAsksThenDiscards(onClose);
 });
 
 it('CloudPairsEditor Cancel asks before dropping an edited pair', async () => {
@@ -147,11 +139,7 @@ it('CloudPairsEditor Cancel asks before dropping an edited pair', async () => {
     const nameInput = host.querySelector<HTMLInputElement>('input[placeholder="cloud.pairNamePlaceholder"]')!;
     expect(nameInput).toBeTruthy();
     await typeInto(nameInput, 'Renamed pair');
-    await click(buttonByText('common.cancel')!);
-    expect(host.textContent).toContain('modalGuard.dirtyTitle');
-    expect(onClose).not.toHaveBeenCalled();
-    await click(buttonByText('modalGuard.discardAndClose')!);
-    expect(onClose).toHaveBeenCalledTimes(1);
+    await expectCancelAsksThenDiscards(onClose);
 });
 
 it('CloudPairsEditor stays open while a pair removal is in flight', async () => {

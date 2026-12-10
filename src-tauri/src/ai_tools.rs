@@ -1983,41 +1983,45 @@ pub(crate) fn load_saved_servers() -> Result<Vec<SavedServerInfo>, String> {
             }
         };
 
-    let servers: Vec<SavedServerInfo> = profiles
-        .iter()
-        .filter_map(|p| {
-            Some(SavedServerInfo {
-                id: p.get("id")?.as_str()?.to_string(),
-                name: p.get("name")?.as_str()?.to_string(),
-                host: p
-                    .get("host")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                port: p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
-                username: p
-                    .get("username")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                protocol: p
-                    .get("protocol")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("ftp")
-                    .to_string(),
-                initial_path: p
-                    .get("initialPath")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                provider_id: p
-                    .get("providerId")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-            })
-        })
-        .collect();
+    let servers: Vec<SavedServerInfo> = profiles.iter().filter_map(saved_server_info).collect();
 
     Ok(servers)
+}
+
+/// One saved profile as the AI tools see it, without credentials.
+fn saved_server_info(p: &serde_json::Value) -> Option<SavedServerInfo> {
+    Some(SavedServerInfo {
+        id: p.get("id")?.as_str()?.to_string(),
+        name: p.get("name")?.as_str()?.to_string(),
+        host: p
+            .get("host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        port: p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+        username: p
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        protocol: p
+            .get("protocol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ftp")
+            .to_string(),
+        // The folder the connection opens, read by the rule the CLI,
+        // the MCP pool and the GUI share: a hosted Nextcloud root
+        // saved by an older preset, or an old-preset Jianguoyun
+        // `/dav`, is the root, `{username}` is filled.
+        initial_path: p
+            .get("initialPath")
+            .and_then(|v| v.as_str())
+            .map(|_| crate::profile_loader::profile_start_folder(p)),
+        provider_id: p
+            .get("providerId")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    })
 }
 
 /// Find a saved server by name (case-insensitive, fuzzy) or exact ID.
@@ -2645,6 +2649,48 @@ async fn execute_ai_tool_of_turn(
             res = dispatch => res.map_err(|e| e.to_string()),
         },
         None => dispatch.await.map_err(|e| e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod saved_server_info_tests {
+    use super::saved_server_info;
+
+    /// The AI tools open the folder the CLI, the MCP pool and the GUI open: a
+    /// hosted Nextcloud root saved by an older preset and an old-preset
+    /// Jianguoyun `/dav` are the root, a bound Jianguoyun profile keeps its
+    /// folder, `{username}` is filled, and no start folder stays none.
+    #[test]
+    fn a_saved_server_opens_the_start_folder_the_cli_opens() {
+        let start = |profile: serde_json::Value| saved_server_info(&profile).unwrap().initial_path;
+        let jianguoyun = serde_json::json!({
+            "id": "j", "name": "j", "protocol": "webdav", "providerId": "jianguoyun",
+            "host": "https://dav.jianguoyun.com/dav", "initialPath": "/dav/"
+        });
+        assert_eq!(start(jianguoyun.clone()).as_deref(), Some("/"));
+        let mut bound = jianguoyun;
+        bound["aeroCryptOverlay"] = serde_json::json!({ "enabled": true });
+        assert_eq!(start(bound).as_deref(), Some("/dav/"));
+        assert_eq!(
+            start(serde_json::json!({
+                "id": "m", "name": "m", "protocol": "webdav", "providerId": "murena",
+                "username": "alice", "initialPath": "/remote.php/dav/files/{username}/"
+            }))
+            .as_deref(),
+            Some("/")
+        );
+        assert_eq!(
+            start(serde_json::json!({
+                "id": "s", "name": "s", "protocol": "sftp", "username": "alice",
+                "initialPath": "/home/{username}/docs"
+            }))
+            .as_deref(),
+            Some("/home/alice/docs")
+        );
+        assert_eq!(
+            start(serde_json::json!({ "id": "n", "name": "n", "protocol": "sftp" })),
+            None
+        );
     }
 }
 

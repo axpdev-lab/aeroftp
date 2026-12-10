@@ -2278,6 +2278,7 @@
             "discoverPuter": "Puter-Cloudspeicher über WebDAV (200 MB kostenlos, ohne Karte)",
             "discoverLifetimeCloud": "LifetimeCloud-Speicher über WebDAV (1 GB kostenlos, ohne Karte)",
             "discoverCoritan": "Coritan Object Storage: S3-kompatibler Speicher in 6 Regionen (10 GB kostenlos, keine Karte erforderlich)",
+            "discoverMurena": "Murena Workspace (1 GB kostenlos, Nextcloud-basiert, EU)",
             "discover4sharedWebdav": "4shared Cloud-Speicher über WebDAV",
             "discoverFilenDesktopS3": "Lokale S3-kompatible Brücke zu einer angemeldeten Filen Desktop-Instanz. Standardport 1800, läuft auf 127.0.0.1 über local.s3.filen.io. Pfadbasierte Adressierung; jeder Ordner der obersten Ebene Ihres Filen-Laufwerks ist ein Bucket.",
             "discoverFilenDesktopWebdav": "Lokale WebDAV-Brücke zu einer angemeldeten Filen Desktop-Instanz. Standardport 1900, läuft auf 127.0.0.1 über local.webdav.filen.io.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Wählen Sie „Aus rclone.conf eingefügt“ nur, wenn Sie diesen Wert aus einer rclone.conf-Datei kopiert haben, in der rclone ihn verschleiert speichert.",
             "formNotRecorded": "Nicht erfasst: Dieser Wert wurde gespeichert, bevor AeroFTP danach gefragt hat. Wählen Sie, wie er eingegeben wurde; ein Wert, den AeroFTP aus rclone.conf importiert hat, wurde als eingetippt gespeichert.",
             "secretFormTyped": "Eingetippt",
-            "secretFormChangeConfirm": "Dies ändert, wie der gespeicherte Wert gelesen wird, und damit den Schlüssel, mit dem sich die Dateien öffnen lassen: Nur die richtige Wahl öffnet sie. Diese Wahl ändern?"
+            "secretFormChangeConfirm": "Dies ändert, wie der gespeicherte Wert gelesen wird, und damit den Schlüssel, mit dem sich die Dateien öffnen lassen: Nur die richtige Wahl öffnet sie. Diese Wahl ändern?",
+            "undecryptedTitle": "Einige Einträge lassen sich nicht entschlüsseln",
+            "undecryptedBody": "{count} von {total} Einträgen im verschlüsselten Ordner lassen sich nicht entschlüsseln: Es sind Dateien, die nicht verschlüsselt wurden, oder Dateien, die mit einem anderen Passwort verschlüsselt wurden. Sie bleiben ausgeblendet, solange die verschlüsselte Ansicht aktiv ist.",
+            "undecryptedRcloneHint": "Falls sich alle entschlüsseln lassen sollten, prüfen Sie, ob Passwort und Salt von Hand eingegeben oder aus rclone.conf eingefügt wurden."
         },
         "modalGuard": {
             "busyTitle": "Vorgang läuft",

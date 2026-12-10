@@ -1069,6 +1069,70 @@ impl Default for PreambleProfile {
     }
 }
 
+/// Test stand-in for `AEROFTP_RSYNC_CSUM_ALGOS`, scoped to the calling thread.
+/// The live checksum tests force an algorithm through it rather than through
+/// the process environment, so no other test can see their value and no test
+/// edits the environment while others read it.
+#[cfg(test)]
+pub(crate) mod test_checksum_override {
+    use std::cell::RefCell;
+
+    /// The forced algorithms and whether a profile has been built from them.
+    struct Forced {
+        algos: String,
+        consumed: bool,
+    }
+
+    thread_local! {
+        static FORCED: RefCell<Option<Forced>> = const { RefCell::new(None) };
+    }
+
+    /// The forced algorithms, recording that a profile used them.
+    pub(crate) fn current() -> Option<String> {
+        FORCED.with(|slot| {
+            slot.borrow_mut().as_mut().map(|forced| {
+                forced.consumed = true;
+                forced.algos.clone()
+            })
+        })
+    }
+
+    /// Forces the checksum advertisement on this thread until dropped.
+    pub(crate) struct ChecksumAlgosOverride(());
+
+    impl ChecksumAlgosOverride {
+        pub(crate) fn set(algos: impl Into<String>) -> Self {
+            let algos = algos.into();
+            FORCED.with(|slot| {
+                *slot.borrow_mut() = Some(Forced {
+                    algos,
+                    consumed: false,
+                })
+            });
+            Self(())
+        }
+
+        /// Clears the override and fails the test unless a profile on this
+        /// thread was built from it: a transfer that resolved its profile on
+        /// another thread would otherwise run the default algorithm while the
+        /// test still passes.
+        pub(crate) fn expect_consumed(self) {
+            let consumed = FORCED.with(|slot| slot.borrow().as_ref().is_some_and(|f| f.consumed));
+            drop(self);
+            assert!(
+                consumed,
+                "the forced checksum algorithms never reached PreambleProfile::for_host on this thread"
+            );
+        }
+    }
+
+    impl Drop for ChecksumAlgosOverride {
+        fn drop(&mut self) {
+            FORCED.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+}
+
 impl PreambleProfile {
     /// Select a profile from the endpoint host. Every host (rsync.net,
     /// Hetzner, stock SFTP+rsync, the dev fixtures) currently keeps the
@@ -1077,7 +1141,21 @@ impl PreambleProfile {
     /// advertisement here without disturbing the byte-pinned path; the
     /// `with_env_overrides` knobs cover live tuning in the meantime.
     pub fn for_host(_host: &str) -> Self {
-        Self::default().with_env_overrides()
+        Self::resolve(|name| std::env::var(name).ok())
+    }
+
+    /// [`Self::for_host`] reading the environment through `env`. In tests a
+    /// forced checksum advertisement replaces only the checksum knob, so the
+    /// compression override still applies.
+    fn resolve(env: impl Fn(&str) -> Option<String>) -> Self {
+        let profile = Self::default().with_overrides_from(&env);
+        #[cfg(test)]
+        if let Some(algos) = test_checksum_override::current() {
+            return profile.with_overrides_from(|name| {
+                (name == "AEROFTP_RSYNC_CSUM_ALGOS").then(|| algos.clone())
+            });
+        }
+        profile
     }
 
     /// Live-tuning escape hatch: `AEROFTP_RSYNC_CSUM_ALGOS` and
@@ -1086,13 +1164,19 @@ impl PreambleProfile {
     /// wrapper accepts can be found against a live endpoint without a
     /// rebuild per attempt. No-op when unset (the common path), so
     /// production behaviour and the byte-pinned default are unchanged.
-    pub fn with_env_overrides(mut self) -> Self {
-        if let Ok(v) = std::env::var("AEROFTP_RSYNC_CSUM_ALGOS") {
+    pub fn with_env_overrides(self) -> Self {
+        self.with_overrides_from(|name| std::env::var(name).ok())
+    }
+
+    /// [`Self::with_env_overrides`] reading the two knobs through `lookup`,
+    /// so tests can drive it without touching the process environment.
+    fn with_overrides_from(mut self, lookup: impl Fn(&str) -> Option<String>) -> Self {
+        if let Some(v) = lookup("AEROFTP_RSYNC_CSUM_ALGOS") {
             if !v.trim().is_empty() {
                 self.checksum_algos = v.trim().to_string();
             }
         }
-        if let Ok(v) = std::env::var("AEROFTP_RSYNC_COMPRESS_ALGOS") {
+        if let Some(v) = lookup("AEROFTP_RSYNC_COMPRESS_ALGOS") {
             if !v.trim().is_empty() {
                 self.compression_algos = v.trim().to_string();
             }
@@ -6275,15 +6359,71 @@ mod tests {
     #[test]
     fn preamble_profile_env_overrides_are_noop_when_unset() {
         // The common path (no env knobs) must leave the resolved profile
-        // exactly equal to the byte-pinned default. The override branch
-        // itself is exercised live, not in a parallel unit test (process
-        // env is global and would race other tests).
-        std::env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
-        std::env::remove_var("AEROFTP_RSYNC_COMPRESS_ALGOS");
+        // exactly equal to the byte-pinned default. The knobs are read
+        // through a lookup, so this never edits the process environment,
+        // which other tests in the same parallel run read.
         assert_eq!(
-            PreambleProfile::default().with_env_overrides(),
+            PreambleProfile::default().with_overrides_from(|_| None),
             PreambleProfile::default()
         );
+        assert_eq!(
+            PreambleProfile::default().with_overrides_from(|_| Some("  ".into())),
+            PreambleProfile::default(),
+            "a blank knob is ignored"
+        );
+    }
+
+    #[test]
+    fn the_checksum_override_is_seen_only_by_the_thread_that_set_it() {
+        use super::test_checksum_override::ChecksumAlgosOverride;
+        let unset = || PreambleProfile::default().with_env_overrides();
+        let forced = ChecksumAlgosOverride::set("md5");
+        assert_eq!(PreambleProfile::for_host("h").checksum_algos, "md5");
+        let (other, other_unset) =
+            std::thread::spawn(move || (PreambleProfile::for_host("h"), unset()))
+                .join()
+                .expect("reader thread");
+        assert_eq!(other, other_unset, "another thread keeps its own profile");
+        forced.expect_consumed();
+        assert_eq!(
+            PreambleProfile::for_host("h"),
+            unset(),
+            "dropping the guard clears it"
+        );
+    }
+
+    #[test]
+    fn a_forced_checksum_keeps_the_compression_override() {
+        use super::test_checksum_override::ChecksumAlgosOverride;
+        let forced = ChecksumAlgosOverride::set("md5");
+        let profile = PreambleProfile::resolve(|name| match name {
+            "AEROFTP_RSYNC_CSUM_ALGOS" => Some("xxh128".into()),
+            "AEROFTP_RSYNC_COMPRESS_ALGOS" => Some("zlibx".into()),
+            _ => None,
+        });
+        forced.expect_consumed();
+        assert_eq!(profile.checksum_algos, "md5", "the forced checksum wins");
+        assert_eq!(
+            profile.compression_algos, "zlibx",
+            "the compression override stays"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "never reached PreambleProfile::for_host")]
+    fn an_override_no_profile_used_fails_the_test() {
+        super::test_checksum_override::ChecksumAlgosOverride::set("md5").expect_consumed();
+    }
+
+    #[test]
+    fn preamble_profile_env_overrides_replace_the_advertised_algorithms() {
+        let profile = PreambleProfile::default().with_overrides_from(|name| match name {
+            "AEROFTP_RSYNC_CSUM_ALGOS" => Some(" md5 ".into()),
+            "AEROFTP_RSYNC_COMPRESS_ALGOS" => Some("zstd".into()),
+            _ => None,
+        });
+        assert_eq!(profile.checksum_algos, "md5");
+        assert_eq!(profile.compression_algos, "zstd");
     }
 
     #[tokio::test]

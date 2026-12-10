@@ -991,9 +991,10 @@ mod webdav_methods {
 /// `boundary` is the effective root (auto-detected `server_root` if known,
 /// otherwise the user-supplied `initial_path`). Issue #175.
 ///
-/// The check trims trailing slashes for case-insensitive prefix matching,
-/// and short-circuits on empty / "/" boundaries (no-op since the WebDAV
-/// server has effectively no boundary to enforce in those cases).
+/// The check trims trailing slashes and compares case-sensitively, step by
+/// step (`/Docsx` is not under `/Docs`), and short-circuits on empty / "/"
+/// boundaries (no-op since the WebDAV server has effectively no boundary to
+/// enforce in those cases).
 fn path_violates_root(path: &str, boundary: Option<&str>) -> bool {
     let Some(boundary) = boundary else {
         return false;
@@ -1133,6 +1134,14 @@ fn body_cut_short(error: reqwest::Error, received: u64, announced: u64) -> Strin
         format!("the download stopped after {received} bytes ({cause})")
     }
 }
+
+/// Hosted Nextcloud presets whose versions app is off: the versions
+/// collection answers 404 (cloud.felicloud.com and murena.io, measured on
+/// 2026-11-16), so their file menu must not offer versions. Their registry rows
+/// declare `versioning: false`, and `featureClaims.test.ts` holds the registry
+/// and this list equal. `felicloud-webdav` is the id a Felicloud profile saved
+/// on the generic WebDAV form is matched to.
+const VERSIONS_OFF_PRESETS: &[&str] = &["felicloud", "felicloud-webdav", "murena"];
 
 /// #958: the Filen Desktop bridge never answers `Depth: infinity`, so asking
 /// it cost every used-storage scan the whole header cap.
@@ -1967,6 +1976,78 @@ impl WebDavProvider {
         }
     }
 
+    /// The Nextcloud files root the configured URL itself ends with
+    /// (`/remote.php/dav/files/<user>` or the legacy `/remote.php/webdav`,
+    /// after any install subpath), decoded, without a trailing slash. `None`
+    /// when the URL stops anywhere else.
+    fn url_files_root(&self) -> Option<String> {
+        let segments = Self::dav_path_segments(Self::url_path_component(&self.config.url), &[]);
+        let n = segments.len();
+        let files = n >= 4 && segments[n - 4..n - 1] == ["remote.php", "dav", "files"];
+        let legacy = n >= 2 && segments[n - 2..] == ["remote.php", "webdav"];
+        (files || legacy).then(|| format!("/{}", segments.join("/")))
+    }
+
+    /// `path` spelled from the configured URL when that URL already carries
+    /// the files root: the full form `/remote.php/dav/files/<user>/Docs` of a
+    /// profile saved under a bare origin is `/Docs` here, since the URL
+    /// supplies the root. Any other path comes back as given.
+    fn without_url_files_root(&self, path: &str) -> String {
+        let Some(root) = self.url_files_root() else {
+            return path.to_string();
+        };
+        match path.strip_prefix(root.as_str()) {
+            Some("") => "/".to_string(),
+            Some(rest) if rest.starts_with('/') => rest.to_string(),
+            _ => path.to_string(),
+        }
+    }
+
+    /// `path` in the spelling the `cd` boundary compares: its `.` and `..`
+    /// steps resolved as the request URL resolves them (`/Docs/../Other` is
+    /// `/Other`), a files root the URL carries read from the URL and, under a
+    /// start folder written relative (`relative_root`), a relative folder
+    /// (`docs`) the absolute folder (`/docs`) a request names. Under an
+    /// absolute start folder a relative path stays relative, so the boundary
+    /// refuses it as before.
+    fn boundary_form(&self, path: &str, relative_root: bool) -> String {
+        let path = self.without_url_files_root(&Self::without_dot_steps(path));
+        let path = if !relative_root || path.is_empty() || path.starts_with('/') {
+            path
+        } else {
+            format!("/{path}")
+        };
+        Self::without_dot_steps(&path)
+    }
+
+    /// `path` with its `.` and `..` steps resolved, as a URL resolves them
+    /// before the request leaves: a `..` at the top of an absolute path stays
+    /// at the top, and a relative path keeps the `..` steps it starts with.
+    /// A path without such a step comes back as given.
+    fn without_dot_steps(path: &str) -> String {
+        if !path.split('/').any(|step| step == "." || step == "..") {
+            return path.to_string();
+        }
+        let absolute = path.starts_with('/');
+        let mut steps: Vec<&str> = Vec::new();
+        for step in path.split('/').filter(|step| !step.is_empty()) {
+            match step {
+                "." => {}
+                ".." if steps.last().is_some_and(|last| *last != "..") => {
+                    steps.pop();
+                }
+                ".." if absolute => {}
+                other => steps.push(other),
+            }
+        }
+        let joined = steps.join("/");
+        if absolute {
+            format!("/{joined}")
+        } else {
+            joined
+        }
+    }
+
     /// Compose a caller path under the auto-detected `server_root`.
     ///
     /// On Nextcloud / ownCloud the real WebDAV root lives under a versioned
@@ -1984,7 +2065,16 @@ impl WebDavProvider {
     /// so non-Nextcloud backends and the connect-time auto-detection probes
     /// (which run before `server_root` is set) are unaffected.
     fn resolve_root(&self, path: &str) -> String {
-        let root = match self.server_root.as_deref() {
+        // A URL that carries the files root names it once: a path or a start
+        // folder written in the full form is read from that URL, never
+        // composed onto it a second time.
+        let path = self.without_url_files_root(path);
+        let path = path.as_str();
+        let root = self
+            .server_root
+            .as_deref()
+            .map(|r| self.without_url_files_root(r));
+        let root = match root.as_deref() {
             Some(r) if !r.is_empty() && r != "/" => r,
             _ => return path.to_string(),
         };
@@ -1996,13 +2086,28 @@ impl WebDavProvider {
             return p.to_string();
         }
 
+        // A start folder written relative (`docs`) is requested at `/docs`
+        // like an absolute one: an absolute path names it in that form, and
+        // is composed under it in that form, never under `docs` a second
+        // time. A relative path keeps the relative form it always had.
+        let root_abs = format!("/{}", root_trim.trim_start_matches('/'));
+        let absolute = p.starts_with('/');
+        if absolute && (p_norm == root_abs || p.starts_with(&format!("{root_abs}/"))) {
+            return p.to_string();
+        }
+        let base = if absolute {
+            root_abs.as_str()
+        } else {
+            root_trim
+        };
+
         let rel = p.trim_start_matches('/');
         if rel.is_empty() {
-            format!("{}/", root_trim)
+            format!("{}/", base)
         } else if p.ends_with('/') {
-            format!("{}/{}/", root_trim, rel.trim_end_matches('/'))
+            format!("{}/{}/", base, rel.trim_end_matches('/'))
         } else {
-            format!("{}/{}", root_trim, rel)
+            format!("{}/{}", base, rel)
         }
     }
 
@@ -2947,14 +3052,16 @@ impl WebDavProvider {
     //   PUT    https://host/remote.php/dav/uploads/<userid>/<transferId>/<NNNNNNNNNNNNNNNNNNNN>
     //          OC-Total-Length: <total_size>
     //   MOVE   https://host/remote.php/dav/uploads/<userid>/<transferId>/.file
-    //          Destination: https://host/remote.php/dav/files/<userid>/<final_path>
+    //          Destination: <the URL a plain PUT of final_path is sent to>
     //          OC-Total-Length: <total_size>
     //   DELETE https://host/remote.php/dav/uploads/<userid>/<transferId>/   (abort)
     //
     // The chunked endpoint lives OUTSIDE the per-user `/files/` root,
-    // under `/uploads/<userid>/`, so we build absolute URLs against
+    // under `/uploads/<userid>/`, so the upload URLs are built against
     // `nextcloud_chunked_base_url()` directly instead of going through
-    // `build_url()` (which would prefix `server_root`).
+    // `build_url()` (which would prefix `server_root`). The Destination is
+    // the file's own URL, `build_url(final_path)`, so a profile URL that
+    // carries the files root keeps it.
 
     /// Detect a Nextcloud-class WebDAV server for DAG chunked upload purposes.
     ///
@@ -3075,11 +3182,6 @@ impl WebDavProvider {
         Some(format!("{}.file", folder))
     }
 
-    /// Build the destination URL the MOVE finalization sends in the
-    /// `Destination:` header. This is the final user-visible path under
-    /// `/remote.php/dav/files/<userid>/`. `final_path` must be `resolve_root`
-    /// applied already (i.e. start with `/remote.php/dav/files/<userid>/`
-    /// when the server uses the well-known root).
     /// The handle of an upload this connection began for this destination:
     /// one of another user, or one whose destination URL is not the one this
     /// connection would assemble it at (the profile's root changed since the
@@ -3105,11 +3207,14 @@ impl WebDavProvider {
         Ok(payload)
     }
 
+    /// The URL the assembled file is moved to: the one an ordinary upload of
+    /// `final_path` writes, so a profile whose URL already carries the files
+    /// root (`https://host/remote.php/dav/files/<user>/`, every hosted
+    /// Nextcloud preset) keeps it. Composing the path onto the bare origin
+    /// dropped that root and moved the file to `https://host/<path>`.
     fn nextcloud_chunked_destination_url(&self, final_path: &str) -> Option<String> {
-        let base = self.nextcloud_chunked_base_url()?;
-        let rooted = self.resolve_root(final_path);
-        let path = rooted.trim_start_matches('/');
-        Some(format!("{}/{}", base, Self::encode_path(path)))
+        self.nextcloud_chunked_base_url()?;
+        Some(self.build_url(final_path))
     }
 
     /// Make an authenticated request to an arbitrary URL (for OCS / trashbin endpoints
@@ -3893,17 +3998,20 @@ impl WebDavProvider {
 
     /// Whether this server keeps file versions AeroFTP can read: the
     /// Nextcloud versions DAV collection. ownCloud, also Nextcloud-class for
-    /// the file root, keeps versions under another path, so it is left out.
+    /// the file root, keeps versions under another path, so it is left out,
+    /// and so is a hosted preset whose versions app is off
+    /// ([`VERSIONS_OFF_PRESETS`]).
     fn supports_nextcloud_versions(&self) -> bool {
-        let owncloud = self
-            .config
-            .provider_id
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|id| {
-                id.eq_ignore_ascii_case("owncloud") || id.eq_ignore_ascii_case("owncloud-webdav")
-            });
-        self.is_nextcloud_for_dav() && !owncloud
+        let id = self.config.provider_id.as_deref().map(str::trim);
+        let owncloud = id.is_some_and(|id| {
+            id.eq_ignore_ascii_case("owncloud") || id.eq_ignore_ascii_case("owncloud-webdav")
+        });
+        let versions_off = id.is_some_and(|id| {
+            VERSIONS_OFF_PRESETS
+                .iter()
+                .any(|off| id.eq_ignore_ascii_case(off))
+        });
+        self.is_nextcloud_for_dav() && !owncloud && !versions_off
     }
 
     /// `oc:fileid` of `path` ([`Self::nextcloud_file_of`]). Versions are
@@ -5475,6 +5583,56 @@ impl NextcloudMultipartHandle {
 
 #[async_trait]
 impl StorageProvider for WebDavProvider {
+    /// A URL that already ends in the files root reads a path under that root
+    /// as the path without it, and under the root plus the start folder as
+    /// the path inside the start folder: both are spellings of `/`.
+    fn root_aliases(&self) -> Vec<String> {
+        let Some(files_root) = self.url_files_root() else {
+            return Vec::new();
+        };
+        let start = self.canonical_path("/");
+        let start = start.trim_end_matches('/');
+        let mut roots = vec![files_root.clone()];
+        if !start.is_empty() {
+            roots.push(format!("{files_root}{start}"));
+        }
+        roots
+    }
+
+    /// An absolute path in the form every request resolves it to: under the
+    /// files root found at connect time (`/docs` and `<root>docs` are one
+    /// folder on Nextcloud), with its empty and `.` steps dropped first, as
+    /// a server reads them (`/./<root>docs` and `<root>/docs` are that
+    /// folder too, never one below the root a second time). The answer is
+    /// absolute even when the root is a start folder written relative. A
+    /// `..` step is kept: the callers that map a path refuse it. Under a
+    /// start folder written relative (`docs`), a relative path is requested
+    /// under that folder ([`Self::resolve_root`]: `docs/x` and `x` are
+    /// `/docs/x`), so it is spelled in that absolute form too; any other
+    /// relative path is left as it is.
+    fn canonical_path(&self, path: &str) -> String {
+        if !path.starts_with('/') {
+            let relative_root = self
+                .server_root
+                .as_deref()
+                .is_some_and(|root| !root.starts_with('/') && !root.trim_matches('/').is_empty());
+            if relative_root && !path.is_empty() && !path.starts_with('~') {
+                let requested = self.resolve_root(path);
+                return self.canonical_path(&format!("/{}", requested.trim_start_matches('/')));
+            }
+            return path.to_string();
+        }
+        let steps: Vec<&str> = path
+            .split('/')
+            .filter(|step| !step.is_empty() && *step != ".")
+            .collect();
+        let mut tidy = format!("/{}", steps.join("/"));
+        if path.ends_with('/') && tidy != "/" {
+            tidy.push('/');
+        }
+        self.resolve_root(&tidy)
+    }
+
     fn sync_owner_identity(&self) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
         use secrecy::ExposeSecret;
         if upstream_account_unverified(self.config.provider_id.as_deref(), &self.config.url) {
@@ -5992,7 +6150,14 @@ impl StorageProvider for WebDavProvider {
             .unwrap_or("/")
             .to_string();
         let path = if path == "/" { root.as_str() } else { path };
-        if path_violates_root(path, boundary) {
+        // The target and the boundary are compared in the spelling a request
+        // names (`canonical_path` hands the overlay the short form under a URL
+        // that carries the files root, and `/docs` for a start folder written
+        // `docs`), so a folder inside the start folder is inside it however
+        // either is written.
+        let relative_root = boundary.is_some_and(|b| !b.is_empty() && !b.starts_with('/'));
+        let bounded = boundary.map(|b| self.boundary_form(b, relative_root));
+        if path_violates_root(&self.boundary_form(path, relative_root), bounded.as_deref()) {
             return Err(ProviderError::InvalidPath(format!(
                 "Cannot navigate above WebDAV root: {}",
                 boundary.unwrap_or("/")
@@ -6109,11 +6274,18 @@ impl StorageProvider for WebDavProvider {
             .or(self.config.initial_path.as_deref())
             .filter(|p| !p.is_empty())
             .unwrap_or("/");
+        // The folder, its parent and the root are compared in the spelling
+        // `cd` compares them: under a URL that carries the files root the
+        // short form `/Docs/a` lies inside a start folder saved in the full
+        // form, and under a start folder written `docs` the folder `/docs/a`
+        // lies inside it, so either goes up one level, not to the root.
+        let relative_root = !root.starts_with('/') && !root.trim_matches('/').is_empty();
+        let bounded = self.boundary_form(root, relative_root);
 
         // Already at root: cannot go higher
-        let current_trimmed = self.current_path.trim_end_matches('/');
-        let root_trimmed = root.trim_end_matches('/');
-        if current_trimmed == root_trimmed || current_trimmed.is_empty() {
+        let current = self.boundary_form(&self.current_path, relative_root);
+        let current_trimmed = current.trim_end_matches('/');
+        if current_trimmed == bounded.trim_end_matches('/') || current_trimmed.is_empty() {
             return Ok(());
         }
 
@@ -6128,8 +6300,10 @@ impl StorageProvider for WebDavProvider {
         };
 
         // Clamp: if parent would go above root, stay at root
-        let parent_trimmed = parent.trim_end_matches('/');
-        if !parent_trimmed.starts_with(root_trimmed) {
+        if path_violates_root(
+            &self.boundary_form(&parent, relative_root),
+            Some(bounded.as_str()),
+        ) {
             self.current_path = root.to_string();
         } else {
             self.current_path = parent;
@@ -8938,9 +9112,12 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = axum::Router::new().fallback(axum::routing::any(
             |req: axum::extract::Request| async move {
-                if req.method().as_str() == "PROPFIND"
-                    && req.uri().path() == "/remote.php/dav/files/user/"
-                {
+                let propfind_root = req.method().as_str() == "PROPFIND"
+                    && req.uri().path() == "/remote.php/dav/files/user/";
+                // Read the request body before answering: a reply sent while
+                // the client still writes can reset the connection (Windows).
+                let _ = axum::body::to_bytes(req.into_body(), 1 << 16).await;
+                if propfind_root {
                     axum::http::StatusCode::MULTI_STATUS
                 } else {
                     axum::http::StatusCode::METHOD_NOT_ALLOWED
@@ -8955,6 +9132,46 @@ mod tests {
         server.abort();
         outcome.expect("connect");
         assert_eq!(provider.current_path, "/remote.php/dav/files/user/reports ");
+    }
+
+    /// A legacy start folder read as the root on a server URL without the
+    /// WebDAV root still opens the user's root: the connect discovers it.
+    #[tokio::test]
+    async fn a_stripped_nextcloud_start_folder_opens_the_discovered_root() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(axum::routing::any(
+            |req: axum::extract::Request| async move {
+                let propfind_root = req.method().as_str() == "PROPFIND"
+                    && req.uri().path() == "/remote.php/dav/files/user/";
+                // Read the request body before answering: a reply sent while
+                // the client still writes can reset the connection (Windows).
+                let _ = axum::body::to_bytes(req.into_body(), 1 << 16).await;
+                if propfind_root {
+                    axum::http::StatusCode::MULTI_STATUS
+                } else {
+                    axum::http::StatusCode::METHOD_NOT_ALLOWED
+                }
+            },
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let start = crate::profile_loader::start_and_scope(
+            "/remote.php/dav/files/user/",
+            "",
+            "nextcloud",
+            "user",
+            &base,
+            false,
+        )
+        .start;
+        assert_eq!(start, "/");
+        let mut config = test_config(&base);
+        config.initial_path = Some(start);
+        let mut provider = WebDavProvider::new(config).expect("provider");
+        let outcome = provider.connect().await;
+        server.abort();
+        outcome.expect("connect");
+        assert_eq!(provider.current_path, "/remote.php/dav/files/user/");
     }
 
     /// A Nextcloud with `password.enforced` refusing a link share without a
@@ -12862,6 +13079,38 @@ exit 1
         assert_eq!(resolved, "/remote.php/dav/files/testuser/");
     }
 
+    /// Up from a folder the start folder does not contain lands on the start
+    /// folder: a parent that only shares a prefix with it (`/Docsx`) is not
+    /// inside it.
+    #[tokio::test]
+    async fn up_from_outside_the_start_folder_clamps_at_the_start_folder() {
+        let mut provider = WebDavProvider::new(test_config("https://cloud.example.com")).unwrap();
+        provider.connected = true;
+        provider.server_root = Some("/Docs".to_string());
+        for outside in ["/Docsx/a", "/Other/a", "/Docs/../Other/a"] {
+            provider.current_path = outside.to_string();
+            provider.cd_up().await.unwrap();
+            assert_eq!(provider.current_path, "/Docs", "{outside}");
+        }
+    }
+
+    /// The boundary reads `.` and `..` steps as the request URL does.
+    #[test]
+    fn the_boundary_resolves_dot_steps_as_the_request_url_does() {
+        for (path, resolved) in [
+            ("/Docs/../Other", "/Other"),
+            ("/Docs/./Sub/..", "/Docs"),
+            ("/../../Docs", "/Docs"),
+            ("/Docs//a/../b/", "/Docs/b"),
+            ("docs/../x", "x"),
+            ("../x", "../x"),
+            ("/Docs/Sub", "/Docs/Sub"),
+            ("docs/a/", "docs/a/"),
+        ] {
+            assert_eq!(WebDavProvider::without_dot_steps(path), resolved, "{path}");
+        }
+    }
+
     #[test]
     fn cd_up_uses_server_root_over_config_initial_path() {
         // Sanity check the resolution order used by `cd_up`. Without going
@@ -12879,6 +13128,43 @@ exit 1
             .filter(|p| !p.is_empty())
             .unwrap_or("/");
         assert_eq!(chosen, "/remote.php/dav/files/testuser/");
+    }
+
+    /// The spellings the window's folder comparisons rely on
+    /// (`src/shared/placed-path-cases.json`, run by
+    /// `src/utils/cryptScope.test.ts` too): the session answers a path with
+    /// the one every request resolves it to, and the whole account and a
+    /// relative or `~` path as given, with or without the crypt overlay.
+    #[test]
+    fn the_session_spells_a_path_as_the_shared_table_says() {
+        use crate::crypt_overlay_provider::{place_remote_path, CryptOverlayProvider, OverlayKeys};
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../../src/shared/placed-path-cases.json"))
+                .unwrap();
+        let mut provider = WebDavProvider::new(test_config("https://cloud.example.com")).unwrap();
+        provider.server_root = Some(table["root"].as_str().unwrap().to_string());
+        let spellings = table["spellings"].as_array().unwrap();
+        assert!(spellings.len() >= 10);
+        let check = |provider: &dyn StorageProvider| {
+            for row in spellings {
+                let path = row["path"].as_str().unwrap();
+                assert_eq!(
+                    place_remote_path(provider, path),
+                    row["placed"].as_str().unwrap(),
+                    "{path}"
+                );
+            }
+        };
+        check(&provider);
+        let keys = OverlayKeys::AeroCrypt {
+            master_key: [7; 32],
+            config: crate::aerocrypt::overlay::OverlayConfig::v3_bootstrap([9; 32]),
+        };
+        check(&CryptOverlayProvider::new(
+            Box::new(provider),
+            keys,
+            "/Vault",
+        ));
     }
 
     #[test]
@@ -13656,6 +13942,72 @@ exit 1
         );
     }
 
+    /// The Murena Workspace preset is Nextcloud on murena.io: its manifest
+    /// server, with the user name filled in, opens the share and trashbin
+    /// surfaces at the murena.io origin, as the twin Felicloud preset does.
+    #[test]
+    fn murena_preset_server_is_a_nextcloud_root_at_the_murena_origin() {
+        let preset = crate::connection_manifest::preset("murena").expect("murena preset");
+        let server = preset
+            .defaults
+            .get("server")
+            .and_then(|v| v.as_str())
+            .expect("preset server");
+        let mut extra = std::collections::HashMap::new();
+        extra.insert("provider_id".to_string(), "murena".to_string());
+        let config = crate::providers::ProviderConfig {
+            name: "murena".into(),
+            provider_type: crate::providers::ProviderType::WebDav,
+            host: server.into(),
+            port: Some(443),
+            username: Some("alice".into()),
+            password: None,
+            initial_path: None,
+            extra,
+        };
+        let p = WebDavProvider::new(WebDavConfig::from_provider_config(&config).unwrap())
+            .expect("provider");
+        assert_eq!(
+            p.config.url,
+            "https://murena.io/remote.php/dav/files/alice/"
+        );
+        assert!(p.is_nextcloud());
+        assert_eq!(
+            p.nextcloud_base_url(),
+            Some("https://murena.io".to_string())
+        );
+    }
+
+    /// Murena and Felicloud answer 404 on the versions collection, so the
+    /// gate the GUI file menu, the CLI and MCP read stays shut for them,
+    /// while the same file root under the `nextcloud` id still offers versions.
+    #[test]
+    fn a_preset_with_the_versions_app_off_offers_no_versions() {
+        let at = |url: &str, id: &str| {
+            let mut config = test_config(url);
+            config.provider_id = Some(id.into());
+            WebDavProvider::new(config).unwrap()
+        };
+        let murena = "https://murena.io/remote.php/dav/files/alice/";
+        let felicloud = "https://cloud.felicloud.com/remote.php/dav/files/alice/";
+        for (url, id) in [
+            (murena, "murena"),
+            (murena, " Murena "),
+            (felicloud, "felicloud"),
+            (felicloud, "felicloud-webdav"),
+        ] {
+            let p = at(url, id);
+            assert!(p.is_nextcloud_for_dav(), "{id}: a Nextcloud file root");
+            assert!(!p.supports_versions(), "{id}: versions");
+            assert!(!p.supports_version_delete(), "{id}: version delete");
+            assert!(!p.supports_version_restore(), "{id}: version restore");
+        }
+        let nextcloud = at(murena, "nextcloud");
+        assert!(nextcloud.supports_versions());
+        assert!(nextcloud.supports_version_delete());
+        assert!(nextcloud.supports_version_restore());
+    }
+
     /// The guard must stay a guard: vanilla WebDAV is still not Nextcloud, so
     /// the trash commands keep failing closed instead of building bogus URLs.
     #[test]
@@ -13856,6 +14208,222 @@ exit 1
         assert_eq!(
             dest,
             "https://cloud.example.com/remote.php/dav/files/alice/aeroftp-utest/big.bin"
+        );
+    }
+
+    /// The assembly MOVE writes where an ordinary upload of the same path
+    /// writes, for a URL that carries the files root (a hosted Nextcloud
+    /// preset, at the root and at a start folder) and for a root the connect
+    /// discovered under a bare origin.
+    #[test]
+    fn nextcloud_chunked_destination_is_the_ordinary_upload_url() {
+        let full_root = |root: &str| {
+            let mut cfg = test_config("https://murena.io/remote.php/dav/files/alice/");
+            cfg.provider_id = Some("murena".to_string());
+            let mut p = WebDavProvider::new(cfg).unwrap();
+            p.server_root = Some(root.to_string());
+            p
+        };
+        let p = full_root("/");
+        assert_eq!(
+            p.nextcloud_chunked_destination_url("/big.bin").as_deref(),
+            Some("https://murena.io/remote.php/dav/files/alice/big.bin")
+        );
+        assert_eq!(
+            p.nextcloud_chunked_destination_url("/big.bin"),
+            Some(p.build_url("/big.bin"))
+        );
+        let p = full_root("/Docs");
+        assert_eq!(
+            p.nextcloud_chunked_destination_url("/Docs/big.bin")
+                .as_deref(),
+            Some("https://murena.io/remote.php/dav/files/alice/Docs/big.bin")
+        );
+        // A start folder saved in the full form (the profile was made under
+        // the bare origin) names the same folder under this URL: every
+        // spelling of the file is requested once under the files root.
+        for start in ["/remote.php/dav/files/alice/Docs", "/Docs"] {
+            let p = full_root(start);
+            for path in [
+                "/remote.php/dav/files/alice/Docs/big.bin",
+                "/Docs/big.bin",
+                "big.bin",
+            ] {
+                assert_eq!(
+                    p.nextcloud_chunked_destination_url(path).as_deref(),
+                    Some("https://murena.io/remote.php/dav/files/alice/Docs/big.bin"),
+                    "{start} {path}"
+                );
+                assert_eq!(
+                    p.nextcloud_chunked_destination_url(path),
+                    Some(p.build_url(path)),
+                    "{start} {path}"
+                );
+            }
+        }
+        // The session spells the folder from the URL, in every spelling.
+        for start in ["/remote.php/dav/files/alice/Docs", "/Docs"] {
+            let p = full_root(start);
+            for path in [
+                "/remote.php/dav/files/alice/Docs/big.bin",
+                "/remote.php//dav/files/alice/./Docs/big.bin",
+                "/Docs/big.bin",
+            ] {
+                assert_eq!(p.canonical_path(path), "/Docs/big.bin", "{start} {path}");
+            }
+        }
+        let p = full_root("/");
+        assert_eq!(
+            p.build_url("/remote.php/dav/files/alice/"),
+            "https://murena.io/remote.php/dav/files/alice/"
+        );
+        assert_eq!(
+            p.build_url("/remote.php/dav/files/alice2/x"),
+            "https://murena.io/remote.php/dav/files/alice/remote.php/dav/files/alice2/x"
+        );
+
+        let mut discovered = WebDavProvider::new(test_config("https://cloud.example.com")).unwrap();
+        discovered.config.provider_id = Some("nextcloud".to_string());
+        discovered.server_root = Some("/remote.php/dav/files/alice/".to_string());
+        assert_eq!(
+            discovered
+                .nextcloud_chunked_destination_url("/big.bin")
+                .as_deref(),
+            Some("https://cloud.example.com/remote.php/dav/files/alice/big.bin")
+        );
+        assert_eq!(
+            discovered.nextcloud_chunked_destination_url("/big.bin"),
+            Some(discovered.build_url("/big.bin"))
+        );
+    }
+
+    /// The legacy files root (`/remote.php/webdav`, after an install
+    /// subpath) is read like the per-user one: a URL that ends with it
+    /// names it once, in every spelling of a path or start folder, and a
+    /// folder only named like it stays a folder of its own.
+    #[test]
+    fn a_legacy_files_root_url_is_named_once() {
+        let mut p = WebDavProvider::new(test_config(
+            "https://cloud.example.com/nc/remote.php/webdav/",
+        ))
+        .unwrap();
+        for start in ["/nc/remote.php/webdav/Docs", "/Docs"] {
+            p.server_root = Some(start.to_string());
+            for path in ["/nc/remote.php/webdav/Docs/x.txt", "/Docs/x.txt", "x.txt"] {
+                assert_eq!(
+                    p.build_url(path),
+                    "https://cloud.example.com/nc/remote.php/webdav/Docs/x.txt",
+                    "{start} {path}"
+                );
+            }
+            assert_eq!(
+                p.canonical_path("/nc/remote.php/webdav/Docs/x.txt"),
+                "/Docs/x.txt"
+            );
+        }
+        p.server_root = Some("/".to_string());
+        assert_eq!(
+            p.build_url("/nc/remote.php/webdavX/x.txt"),
+            "https://cloud.example.com/nc/remote.php/webdav/nc/remote.php/webdavX/x.txt"
+        );
+    }
+
+    /// A chunked upload begun and finished for a start folder saved in the
+    /// full form, under a URL that already carries the files root: the
+    /// chunks go to the uploads area and the assembled file, and a plain
+    /// upload of the same folder, land in that folder, not under the files
+    /// root a second time.
+    #[tokio::test]
+    async fn a_full_form_start_folder_under_a_files_root_url_is_written_once() {
+        use axum::response::IntoResponse;
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, String, Option<String>)>>>;
+        let seen: Seen = Default::default();
+        let log = seen.clone();
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push((
+                        req.method().to_string(),
+                        req.uri().path().to_string(),
+                        req.headers()
+                            .get("Destination")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string),
+                    ));
+                    // Read the whole body before answering: a reply sent while
+                    // the client still writes the upload resets the
+                    // connection on Windows (os error 10053).
+                    let _ = axum::body::to_bytes(req.into_body(), usize::MAX).await;
+                    axum::http::StatusCode::CREATED.into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let mut cfg = test_config(&format!("{base}/remote.php/dav/files/alice/"));
+        cfg.provider_id = Some("murena".to_string());
+        let mut p = WebDavProvider::new(cfg).unwrap();
+        p.server_root = Some("/remote.php/dav/files/alice/Docs".to_string());
+        p.connected = true;
+
+        let handle = p
+            .begin_multipart_upload("/remote.php/dav/files/alice/Docs/big.bin", 3, None, None)
+            .await
+            .expect("begin");
+        p.upload_part(&handle, 1, b"abc".to_vec())
+            .await
+            .expect("part");
+        p.complete_multipart_upload(handle, Vec::new())
+            .await
+            .expect("complete");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("small.txt");
+        std::fs::write(&file, b"payload").unwrap();
+        p.upload(
+            file.to_str().unwrap(),
+            "/remote.php/dav/files/alice/Docs/small.txt",
+            None,
+        )
+        .await
+        .expect("upload");
+        server.abort();
+
+        let seen = seen.lock().unwrap().clone();
+        let moved: Vec<_> = seen.iter().filter(|(m, _, _)| m == "MOVE").collect();
+        assert_eq!(moved.len(), 1, "{seen:?}");
+        assert!(
+            moved[0].1.starts_with("/remote.php/dav/uploads/alice/")
+                && moved[0].1.ends_with("/.file"),
+            "{seen:?}"
+        );
+        assert_eq!(
+            moved[0].2.as_deref(),
+            Some(format!("{base}/remote.php/dav/files/alice/Docs/big.bin").as_str()),
+            "{seen:?}"
+        );
+        let puts: Vec<&str> = seen
+            .iter()
+            .filter(|(m, _, _)| m == "PUT")
+            .map(|(_, path, _)| path.as_str())
+            .collect();
+        assert_eq!(puts.len(), 2, "{seen:?}");
+        assert!(
+            puts[0].starts_with("/remote.php/dav/uploads/alice/"),
+            "{seen:?}"
+        );
+        assert_eq!(
+            puts[1], "/remote.php/dav/files/alice/Docs/small.txt",
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .all(|(_, path, _)| !path.contains("files/alice/remote.php")),
+            "{seen:?}"
         );
     }
 

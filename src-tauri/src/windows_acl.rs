@@ -200,6 +200,8 @@ mod win {
     impl Drop for LocalAcl {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: self.0 is the LocalAlloc ACL from SetEntriesInAclW,
+                // checked non-null above and freed only here in Drop.
                 unsafe {
                     let _ = LocalFree(HLOCAL(self.0 as *mut core::ffi::c_void));
                 }
@@ -225,6 +227,8 @@ mod win {
         fn new() -> Result<Self, String> {
             let mut acl = Self { buffer: [0u32; 16] };
             let size = core::mem::size_of_val(&acl.buffer) as u32;
+            // SAFETY: acl.buffer is live storage of exactly size bytes and is
+            // DWORD-aligned u32 storage; ACL_REVISION is passed as revision.
             unsafe {
                 InitializeAcl(acl.buffer.as_mut_ptr() as *mut ACL, size, ACL_REVISION)
                     .map_err(|e| format!("InitializeAcl failed: {e}"))?;
@@ -243,6 +247,8 @@ mod win {
     impl Drop for TokenHandle {
         fn drop(&mut self) {
             if !self.0.is_invalid() {
+                // SAFETY: the handle passed the validity guard above, comes from
+                // OpenProcessToken, and is closed only here in Drop.
                 unsafe {
                     let _ = CloseHandle(self.0);
                 }
@@ -258,6 +264,8 @@ mod win {
 
     impl TokenUserSid {
         fn query() -> Result<Self, String> {
+            // SAFETY: raw is a live out-parameter for the current process token;
+            // needed is checked before sizing the buffer for the second call.
             unsafe {
                 let mut raw = HANDLE(core::ptr::null_mut());
                 OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw)
@@ -306,6 +314,8 @@ mod win {
         fn new(kind: WELL_KNOWN_SID_TYPE) -> Result<Self, String> {
             let mut buffer = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
             let mut size = SECURITY_MAX_SID_SIZE;
+            // SAFETY: buffer has SECURITY_MAX_SID_SIZE bytes, size starts at
+            // that capacity, and its pointer is writable for this call.
             unsafe {
                 CreateWellKnownSid(
                     kind,
@@ -382,6 +392,8 @@ mod win {
         ];
 
         let mut raw_acl: *mut ACL = core::ptr::null_mut();
+        // SAFETY: entries and the SID buffers behind their trustee pointers live
+        // in this scope, and raw_acl is a live out-parameter for the new ACL.
         let acl = unsafe {
             check(
                 SetEntriesInAclW(Some(&entries), None, &mut raw_acl),
@@ -402,6 +414,8 @@ mod win {
     pub(super) fn apply_owner_only_dacl(path: &Path, is_dir: bool) -> Result<(), String> {
         let acl = owner_only_acl(is_dir)?;
         let path_w = wide(path);
+        // SAFETY: path_w is the live NUL-terminated wide path and acl.0 is the
+        // non-null owner-only ACL that owner_only_acl checked before returning.
         unsafe {
             check(
                 SetNamedSecurityInfoW(
@@ -422,6 +436,8 @@ mod win {
     /// open handle.
     fn file_identity(handle: HANDLE) -> Result<(u32, u32, u32), String> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: handle is an open File handle from this module callers, and
+        // info is a live writable BY_HANDLE_FILE_INFORMATION local.
         unsafe {
             GetFileInformationByHandle(handle, &mut info)
                 .map_err(|e| format!("GetFileInformationByHandle failed: {e}"))?;
@@ -475,6 +491,8 @@ mod win {
         // Identity first: harden only if the path is still our staged file.
         path_still_staged()?;
         let acl = owner_only_acl(false).map_err(other)?;
+        // SAFETY: staging_handle is the raw handle of the live staging File and
+        // acl is the non-null owner-only ACL still owned by this scope.
         unsafe {
             check(
                 SetSecurityInfo(
@@ -510,6 +528,8 @@ mod win {
     impl Drop for PsdGuard {
         fn drop(&mut self) {
             if !self.0 .0.is_null() {
+                // SAFETY: self.0 is the descriptor from GetSecurityInfo, checked
+                // non-null above and freed only here in Drop.
                 unsafe {
                     let _ = LocalFree(HLOCAL(self.0 .0));
                 }
@@ -532,6 +552,9 @@ mod win {
         let system = WellKnownSid::new(WinLocalSystemSid)?;
         let admins = WellKnownSid::new(WinBuiltinAdministratorsSid)?;
         let expected = [user.psid(), system.psid(), admins.psid()];
+        // SAFETY: handle is a live open File handle; psd and the scalar out-params
+        // are live locals; dacl is checked before use, and each ACE is read only
+        // after GetAce succeeded for an index below the DACL's AceCount.
         unsafe {
             let mut psd = PSECURITY_DESCRIPTOR(core::ptr::null_mut());
             check(
@@ -607,6 +630,8 @@ mod win {
     /// pointed at another file.
     pub(super) fn restore_inherited_dacl_by_handle(handle: HANDLE) -> Result<(), String> {
         let acl = EmptyAcl::new()?;
+        // SAFETY: acl.as_ptr() points into the live EmptyAcl buffer for this
+        // call, and handle is the open staging File handle from the caller.
         unsafe {
             check(
                 SetSecurityInfo(
@@ -631,6 +656,8 @@ mod win {
     pub(super) fn set_inherited_dacl(path: &Path) -> Result<(), String> {
         let acl = EmptyAcl::new()?;
         let path_w = wide(path);
+        // SAFETY: path_w is the live NUL-terminated wide path and acl owns the
+        // live EmptyAcl buffer, both valid for the duration of this call.
         unsafe {
             check(
                 SetNamedSecurityInfoW(

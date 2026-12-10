@@ -6,6 +6,7 @@ import app from '../App.tsx?raw';
 import { describe, expect, it, vi } from 'vitest';
 import { shouldPersistUsedScan } from './usedScanPersist';
 import { usedScanRoot } from './protonPaths';
+import { profileScanRoot } from './legacyStartFolder';
 
 // Execute the actual App closures without mounting Monaco/Tauri. Only their
 // surrounding component is omitted; no lifecycle implementation is copied here.
@@ -53,6 +54,11 @@ function fixture(mode: Mode, options: {
   storageInfoFails?: boolean;
   /** The figure the saved profile already holds from an earlier scan. */
   lastQuota?: { used: number; total: number; usedSource: string };
+  /** The saved profile's preset, account name, server URL and crypt binding. */
+  providerId?: string;
+  username?: string;
+  host?: string;
+  cryptBound?: boolean;
 } = {}) {
   const holdFirstProfileRead = options.holdFirstProfileRead ?? true;
   let profilesRequested!: () => void;
@@ -61,9 +67,11 @@ function fixture(mode: Mode, options: {
   const profilesPending = new Promise<unknown[]>(resolve => { release = resolve; });
   const protocol = options.protocol ?? 'webdav';
   const profile = { id: 'A', protocol, initialPath: options.initialPath ?? '/A',
+    providerId: options.providerId, username: options.username, host: options.host,
+    aeroCryptOverlay: options.cryptBound ? { enabled: true, kind: 'rclone-crypt' } : undefined,
     options: { autoScanUsedOnConnect: true }, lastQuota: options.lastQuota };
-  const params = { protocol, savedServerId: 'A',
-    providerId: mode === 'InfiniCloud' ? 'infinicloud' : undefined,
+  const params = { protocol, savedServerId: 'A', username: options.username,
+    providerId: mode === 'InfiniCloud' ? 'infinicloud' : options.providerId,
     options: { ...profile.options, apiKey: 'fixture', infinicloudNode: 'fixture' } };
   // React closures belong to render A; changing the backend does not magically
   // update their captured session values. Only the refs are shared.
@@ -112,7 +120,7 @@ function fixture(mode: Mode, options: {
     isMegaCmdQuotaProfile: () => false, setStorageQuota: display,
     scanInFlightRef: { current: false }, usedScanStatus: null, storageQuota: null,
     currentRemotePath: '/A', resolveUsernameTemplate: (path: string) => path,
-    stripLegacyNextcloudWebdavRoot: (path: string) => path, setUsedScanStatus: vi.fn(),
+    profileScanRoot, setUsedScanStatus: vi.fn(),
     notify, activityLog,
     t: (key: string) => key, formatBytes: String, shouldPersistUsedScan, usedScanRoot,
     usedScanBoundKey: () => null, listen: vi.fn(options.listen ?? (async () => vi.fn())),
@@ -393,6 +401,45 @@ describe('App used-storage scan root', () => {
   ] as const)('a %s profile with a saved folder, automatic %s, scans from %s', async (protocol, automatic, root) => {
     const f = fixture('no quota API', { holdFirstProfileRead: false, protocol, initialPath: '/my-files/docs' });
     await (f.runtime.scan as (options: { automatic: boolean }) => Promise<void>)({ automatic });
+    const roots = f.invoke.mock.calls
+      .filter(([command]) => command === 'provider_scan_used')
+      .map(([, args]) => (args as { path: string }).path);
+    expect(roots).toEqual([root]);
+  });
+
+  // A hosted Nextcloud WebDAV root saved as the start folder opens the root:
+  // the scan starts there too, never at the legacy path, which the provider
+  // would join under the root a second time. A crypt-bound profile opens
+  // where a plain one does, as its connection does.
+  it.each([
+    ['/remote.php/dav/files/alice/', false, '/'],
+    ['/remote.php/dav/files/alice/Docs/', false, '/remote.php/dav/files/alice/Docs/'],
+    ['/remote.php/dav/files/alice/', true, '/'],
+    ['/remote.php/dav/files/alice/Docs/', true, '/remote.php/dav/files/alice/Docs/'],
+  ] as const)('a Murena profile saved at %s (crypt %s) scans from %s', async (initialPath, cryptBound, root) => {
+    const f = fixture('no quota API', { holdFirstProfileRead: false, initialPath,
+      providerId: 'murena', username: 'alice', cryptBound });
+    await (f.runtime.scan as (options: { automatic: boolean }) => Promise<void>)({ automatic: false });
+    const roots = f.invoke.mock.calls
+      .filter(([command]) => command === 'provider_scan_used')
+      .map(([, args]) => (args as { path: string }).path);
+    expect(roots).toEqual([root]);
+  });
+
+  // The old Jianguoyun preset saved `/dav/` under a server URL already ending
+  // in `/dav`: a plain profile opens the root, so the scan starts there; a
+  // profile with an encrypted folder bound keeps `/dav/`, as its connection
+  // does. Under a server URL without that path, `/dav` is a folder of its own.
+  it.each([
+    ['https://dav.jianguoyun.com/dav', '/dav/', false, '/'],
+    ['https://dav.jianguoyun.com/dav/', '/dav', false, '/'],
+    ['https://dav.jianguoyun.com/dav', '/dav/', true, '/dav/'],
+    ['https://dav.jianguoyun.com/dav', '/dav/projects', false, '/dav/projects'],
+    ['https://dav.jianguoyun.com', '/dav/', false, '/dav/'],
+  ] as const)('a Jianguoyun profile on %s saved at %s (crypt %s) scans from %s', async (host, initialPath, cryptBound, root) => {
+    const f = fixture('no quota API', { holdFirstProfileRead: false, initialPath,
+      providerId: 'jianguoyun', host, cryptBound });
+    await (f.runtime.scan as (options: { automatic: boolean }) => Promise<void>)({ automatic: false });
     const roots = f.invoke.mock.calls
       .filter(([command]) => command === 'provider_scan_used')
       .map(([, args]) => (args as { path: string }).path);

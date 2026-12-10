@@ -2278,6 +2278,7 @@
             "discoverPuter": "Puter felhőalapú tároló WebDAV-on keresztül (200 MB ingyenes, kártya nélkül)",
             "discoverLifetimeCloud": "LifetimeCloud tárhely WebDAV-on keresztül (1 GB ingyen, kártya nélkül)",
             "discoverCoritan": "Coritan Object Storage: S3-kompatibilis tárhely 6 régióban (10 GB ingyenes, kártya nélkül)",
+            "discoverMurena": "Murena Workspace (1 GB ingyenes, Nextcloud-alapú, EU)",
             "discover4sharedWebdav": "4shared felhőtárhely WebDAV-on keresztül",
             "discoverFilenDesktopS3": "Helyi S3-kompatibilis híd egy bejelentkezett Filen Desktop példányhoz. Alapértelmezett port 1800, a 127.0.0.1 címen fut a local.s3.filen.io révén. Útvonal stílusú címzés; a Filen meghajtó minden legfelső szintű mappája egy bucket.",
             "discoverFilenDesktopWebdav": "Helyi WebDAV-híd egy bejelentkezett Filen Desktop példányhoz. Alapértelmezett port 1900, a 127.0.0.1 címen fut a local.webdav.filen.io révén.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Csak akkor válassza a „Beillesztve az rclone.conf fájlból” lehetőséget, ha ezt az értéket egy rclone.conf fájlból másolta, ahol az rclone álcázva tárolja.",
             "formNotRecorded": "Nincs rögzítve: ez az érték még azelőtt lett mentve, hogy az AeroFTP rákérdezett volna. Válassza ki, hogyan adta meg; az AeroFTP által az rclone.conf fájlból importált érték „Begépelve” módon lett tárolva.",
             "secretFormTyped": "Begépelve",
-            "secretFormChangeConfirm": "Ez megváltoztatja, hogyan olvassa be a program a tárolt értéket, és így azt a kulcsot is, amellyel a fájlok megnyílnak: csak a helyes választás nyitja meg őket. Módosítja ezt a választást?"
+            "secretFormChangeConfirm": "Ez megváltoztatja, hogyan olvassa be a program a tárolt értéket, és így azt a kulcsot is, amellyel a fájlok megnyílnak: csak a helyes választás nyitja meg őket. Módosítja ezt a választást?",
+            "undecryptedTitle": "Néhány elem nem fejthető vissza",
+            "undecryptedBody": "A titkosított mappa {total} elemából {count} nem fejthető vissza: ezek olyan fájlok, amelyeket nem titkosítottak, vagy más jelszóval titkosított fájlok. Rejtve maradnak, amíg a titkosított nézet be van kapcsolva.",
+            "undecryptedRcloneHint": "Ha mindnek vissza kellene fejtődnie, ellenőrizze, hogy a jelszót és a sót kézzel írták-e be, vagy az rclone.conf fájlból illesztették be."
         },
         "modalGuard": {
             "busyTitle": "Művelet folyamatban",

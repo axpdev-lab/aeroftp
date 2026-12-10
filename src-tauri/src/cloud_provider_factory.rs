@@ -741,7 +741,12 @@ pub(crate) fn resolve_scheduler_profile(
 /// The root is also in the target identity, so a config made when `docs`
 /// read from the root starts a fresh index instead of reading the old
 /// folder's state against another folder. A starting folder the user name
-/// cannot fill is refused (`filled_starting_folder`).
+/// cannot fill is refused (`filled_starting_folder`). The hosted Nextcloud
+/// WebDAV root reads as `/`, by the rule every surface reads the start folder
+/// and the overlay anchor with (`profile_loader::start_and_scope`): on a
+/// profile URL that already ends in that root, the root as written doubled
+/// it in every request. The identity keeps the folder as saved
+/// (`identity_root`), so no index of such a profile starts over.
 pub(crate) fn profile_root(profile: &serde_json::Value) -> Result<String, String> {
     // No trim: the session opens the space as part of the folder name
     // (#1523, `549820d79`; #1449), so `" /var/www "` is a different folder
@@ -749,7 +754,17 @@ pub(crate) fn profile_root(profile: &serde_json::Value) -> Result<String, String
     // (`profile_overlay_scope`). Trimming here named a folder the connect
     // never opened.
     let folder = filled_starting_folder(profile)?;
-    Ok(placed_root(&folder, profile))
+    let text = |key: &str| profile.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let start = crate::profile_loader::start_and_scope(
+        &folder,
+        "",
+        text("providerId"),
+        text("username"),
+        text("host"),
+        crate::profile_loader::profile_overlay_bound(profile),
+    )
+    .start;
+    Ok(placed_root(&start, profile))
 }
 
 /// The root an AeroCloud identity carries where the session placed no
@@ -4043,6 +4058,90 @@ mod tests {
             let mut edited = base.clone();
             edit(&mut edited);
             assert_ne!(endpoint_fingerprint(&edited), fingerprint, "{what}");
+        }
+    }
+
+    /// One profile, one start folder: the AeroCloud root reads it by the
+    /// rule the CLI connect, `pwd`, the agent connect and MCP read it with
+    /// (`profile_start_folder`), and the overlay anchor is that folder when
+    /// the binding names none. The identity keeps the folder as saved, so an
+    /// index made before the rule does not start over.
+    #[test]
+    fn the_aerocloud_root_opens_the_start_folder_of_the_shared_rule() {
+        for (initial, root) in [
+            ("/remote.php/dav/files/alice/", "/"),
+            ("/remote.php/dav/files/{username}", "/"),
+            (
+                "/remote.php/dav/files/alice/Docs",
+                "/remote.php/dav/files/alice/Docs",
+            ),
+        ] {
+            let profile = serde_json::json!({
+                "protocol": "webdav",
+                "providerId": "murena",
+                "username": "alice",
+                "initialPath": initial,
+                "aeroCryptOverlay": { "enabled": true, "kind": "aerocrypt" },
+            });
+            assert_eq!(profile_root(&profile).unwrap(), root, "{initial}");
+            assert_eq!(
+                crate::profile_loader::profile_start_folder(&profile),
+                root,
+                "{initial}"
+            );
+            assert_eq!(
+                crate::crypt_overlay_provider::profile_overlay_scope(&profile),
+                root,
+                "{initial}"
+            );
+            let saved =
+                crate::connection_manifest::expand_username_in_path(initial, "alice").unwrap();
+            for remote_folder in ["/Sync", "Sync", ""] {
+                assert_eq!(
+                    identity_root(&profile, remote_folder).unwrap(),
+                    saved,
+                    "{initial} {remote_folder:?}"
+                );
+            }
+        }
+    }
+
+    /// The old Jianguoyun preset saved `/dav/` under a server URL already
+    /// ending in `/dav`: AeroCloud opens a plain profile at the root, as the
+    /// CLI and the GUI do, and keeps `/dav/` for a profile with an encrypted
+    /// folder bound, where its overlay is anchored. Under a server URL without
+    /// that path, `/dav` is a folder of its own.
+    #[test]
+    fn an_old_preset_jianguoyun_aerocloud_root_follows_the_binding() {
+        for (host, bound, root) in [
+            ("https://dav.jianguoyun.com/dav", false, "/"),
+            ("https://dav.jianguoyun.com/dav", true, "/dav/"),
+            ("https://dav.jianguoyun.com", false, "/dav/"),
+            ("https://dav.jianguoyun.com", true, "/dav/"),
+        ] {
+            let mut profile = serde_json::json!({
+                "protocol": "webdav",
+                "providerId": "jianguoyun",
+                "host": host,
+                "initialPath": "/dav/",
+            });
+            if bound {
+                profile["aeroCryptOverlay"] =
+                    serde_json::json!({ "enabled": true, "kind": "rclone-crypt" });
+            }
+            assert_eq!(profile_root(&profile).unwrap(), root, "{host} {bound}");
+            assert_eq!(
+                crate::profile_loader::profile_start_folder(&profile),
+                root,
+                "{host} {bound}"
+            );
+            if bound {
+                assert_eq!(
+                    crate::crypt_overlay_provider::profile_overlay_scope(&profile),
+                    root,
+                    "{host}"
+                );
+            }
         }
     }
 
