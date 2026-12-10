@@ -101,19 +101,42 @@ def install_step(text=None):
     return "\n".join(collected) + ("\n" if collected else "")
 
 
-def load_action_yaml():
-    """Parse action.yml with PyYAML, failing clearly when it is unavailable."""
+def load_yaml_text(text, source="action.yml"):
+    """Parse YAML text with PyYAML, failing clearly when it is unavailable.
+
+    The loader is strict: a duplicate key in any mapping is rejected
+    instead of silently keeping the last value, which would let a second
+    env entry in the install step mask the first.
+    """
     try:
         import yaml
     except ImportError as exc:
         raise AssertionError(
-            "PyYAML is required to parse action.yml by parsed YAML key; "
+            f"PyYAML is required to parse {source} by parsed YAML key; "
             "install PyYAML instead of falling back to text assertions"
         ) from exc
+
+    class StrictSafeLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            seen = []
+            for key_node, _value_node in node.value:
+                key = self.construct_object(key_node, deep=True)
+                if key in seen:
+                    raise yaml.YAMLError(
+                        f"found duplicate key {key!r} at line {key_node.start_mark.line + 1}"
+                    )
+                seen.append(key)
+            return super().construct_mapping(node, deep=deep)
+
     try:
-        return yaml.safe_load((ACTION_DIR / "action.yml").read_text(encoding="utf-8"))
+        return yaml.load(text, Loader=StrictSafeLoader)
     except yaml.YAMLError as exc:
-        raise AssertionError(f"action.yml is not valid YAML: {exc}") from exc
+        raise AssertionError(f"{source} is not valid YAML: {exc}") from exc
+
+
+def load_action_yaml():
+    """Parse action.yml with the strict PyYAML loader."""
+    return load_yaml_text((ACTION_DIR / "action.yml").read_text(encoding="utf-8"))
 
 
 def install_step_parsed():
@@ -261,6 +284,64 @@ class OnlyUpgradeInput(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             return record.read_text(encoding="utf-8")
 
+    def run_real_composite_install(self, only_upgrade, skip_update="true"):
+        """The complete composite dispatch against the real helper: the
+        install step run script from action.yml, with GITHUB_ACTION_PATH
+        at the real action directory and apt-get/dpkg/rm stubbed on PATH,
+        so the only apt-get calls are the ones the helper itself makes."""
+        step = install_step_parsed()
+        run = step.get("run")
+        self.assertIsInstance(run, str, "Install apt packages step must carry a run script")
+        helper_env = helper_env_from_install_step(
+            {
+                "only-upgrade": only_upgrade,
+                "skip-update": skip_update,
+                "packages": "libgtk-3-0 libglib2.0-0",
+                "budget-seconds": "720",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            archives = root / "archives"
+            archives.mkdir()
+            record = root / "apt-calls.log"
+            record.touch()
+            (root / "apt-install.state").write_text(f"started={int(time.time())}\n")
+            stubs = {
+                "sudo": (
+                    "#!/bin/sh\n"
+                    "while [ \"$#\" -gt 0 ]; do\n"
+                    "  case \"$1\" in\n"
+                    "    -*) shift ;;\n"
+                    "    *) break ;;\n"
+                    "  esac\n"
+                    "done\n"
+                    "exec \"$@\"\n"
+                ),
+                "apt-get": "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$STUB_RECORD\"\n",
+                "dpkg": "#!/bin/sh\nexit 0\n",
+                "rm": "#!/bin/sh\nexit 0\n",
+            }
+            for name, body in stubs.items():
+                stub = fake_bin / name
+                stub.write_text(body, encoding="utf-8")
+                stub.chmod(0o755)
+            env = dict(
+                os.environ,
+                APT_ARCHIVES=str(archives),
+                RUNNER_TEMP=str(root),
+                GITHUB_ACTION_PATH=str(ACTION_DIR),
+                GITHUB_OUTPUT=str(root / "output"),
+                STUB_RECORD=str(record),
+                PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+            )
+            env.update(helper_env)
+            done = subprocess.run(["bash", "-c", run], env=env, cwd=root, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            return record.read_text(encoding="utf-8").splitlines()
+
     def test_upgrade_mode_dispatch_reaches_helper(self):
         self.assertEqual(
             self.run_composite_install("true"),
@@ -270,6 +351,72 @@ class OnlyUpgradeInput(unittest.TestCase):
             self.run_composite_install("false"),
             "3|install libgtk-3-0 libglib2.0-0|true|false\n",
         )
+        # The complete composite dispatch through the real helper, with
+        # skip-update=true (the cache-miss path: the archives are absent
+        # and the indexes come from the earlier invocation in the job):
+        # it must reach only the helper install path, with no apt-get
+        # update anywhere in front of it.
+        for only_upgrade, expected_flags, forbidden_flags in (
+            ("true", ("--no-remove", "--only-upgrade"), ()),
+            ("false", (), ("--no-remove", "--only-upgrade")),
+        ):
+            with self.subTest(only_upgrade=only_upgrade):
+                calls = self.run_real_composite_install(only_upgrade)
+                self.assertFalse(
+                    any(call == "update" or call.startswith("update ") for call in calls),
+                    calls,
+                )
+                installs = [call for call in calls if call.startswith("install ")]
+                self.assertEqual(len(installs), 1, calls)
+                for flag in expected_flags:
+                    self.assertIn(flag, installs[0], calls)
+                for flag in forbidden_flags:
+                    self.assertNotIn(flag, installs[0], calls)
+                for package in ("libgtk-3-0", "libglib2.0-0"):
+                    self.assertEqual(installs[0].split().count(package), 1, calls)
+
+    def test_no_apt_get_update_outside_real_helper_install_phase(self):
+        """No composite step may run apt-get update; the one update in the
+        helper lives in its install phase, behind the skip-update guard."""
+        action = load_action_yaml()
+        steps = action["runs"]["steps"]
+        for step in steps:
+            self.assertIsInstance(step, dict)
+            self.assertNotIn(
+                "apt-get update",
+                str(step.get("run", "")),
+                f"composite step {step.get('name')!r} must not run apt-get update",
+            )
+        script = SCRIPT.read_text(encoding="utf-8")
+        lines = script.splitlines()
+        update_lines = [idx for idx, line in enumerate(lines) if "apt-get update" in line]
+        self.assertEqual(len(update_lines), 1, lines)
+        self.assertIn("APT_SKIP_UPDATE", lines[update_lines[0] - 1], lines)
+        self.assertLess(script.index("\ninstall)"), script.index("apt-get update"))
+        self.assertLess(script.index("apt-get update"), script.index("\nfinish)"))
+
+    def test_strict_yaml_loader_rejects_duplicate_install_step_env_mapping(self):
+        """A second env entry in the install step must fail parsing, not
+        silently override the first (for example a second APT_SKIP_UPDATE
+        that turns the cache-miss reuse off again)."""
+        duplicate_yaml = """
+name: apt install
+runs:
+  using: composite
+  steps:
+    - name: Install apt packages
+      shell: bash
+      env:
+        APT_ONLY_UPGRADE: ${{ inputs.only-upgrade }}
+        APT_SKIP_UPDATE: ${{ inputs.skip-update }}
+        APT_SKIP_UPDATE: 'false'
+      run: echo install
+"""
+        with self.assertRaises(AssertionError) as ctx:
+            load_yaml_text(duplicate_yaml, "synthetic action.yml (duplicate install step env)")
+        message = str(ctx.exception)
+        self.assertIn("duplicate", message.lower())
+        self.assertIn("APT_SKIP_UPDATE", message)
 
     def test_missing_env_bindings_fail_env_derivation(self):
         supplied = {

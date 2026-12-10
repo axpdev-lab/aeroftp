@@ -2470,12 +2470,16 @@ test('AppImage: every bundled library ships the copyright file of the package th
     // the given pairs. wrongPockets signs that pocket's InRelease with the
     // wrong key; unsignedFake holds "<pocket>/<component>" keys whose signed
     // entry is omitted and restated only as unsigned text after the
-    // signature, naming the Sources.xz the tree still serves.
+    // signature, naming the Sources.xz the tree still serves;
+    // malformedEntries holds "<pocket>/<component>" keys mapped to 'extra'
+    // or 'missing', whose signed entry carries an extra field or lacks its
+    // size field.
     const buildRepo = (baseRel, entries, opts = {}) => {
       fs.rmSync(path.join(tmpDir, baseRel), { recursive: true, force: true });
       const wrongPockets = new Set(opts.wrongPockets || []);
       const unsignedFake = new Set(opts.unsignedFake || []);
       const wrongIdentity = opts.wrongIdentity || {};
+      const malformedEntries = opts.malformedEntries || {};
       const byHashPockets = new Set(opts.acquireByHashPockets || []);
       const byHashMissingPockets = new Set(opts.byHashMissingPockets || []);
       for (const pocket of ['jammy', 'jammy-updates', 'jammy-security']) {
@@ -2518,7 +2522,10 @@ test('AppImage: every bundled library ships the copyright file of the package th
             fs.writeFileSync(staleDisk, Buffer.from('stale Sources.xz, not the signed bytes\n'));
           }
           const line = ` ${digestOf(xzBuf)} ${xzBuf.length} ${rel}`;
-          if (unsignedFake.has(`${pocket}/${comp}`)) fakeLines.push(line);
+          const malformedMode = malformedEntries[`${pocket}/${comp}`];
+          if (malformedMode === 'extra') signedLines.push(`${line} extra`);
+          else if (malformedMode === 'missing') signedLines.push(` ${digestOf(xzBuf)} ${rel}`);
+          else if (unsignedFake.has(`${pocket}/${comp}`)) fakeLines.push(line);
           else signedLines.push(line);
         }
         const identity = wrongIdentity[pocket] || {};
@@ -2551,6 +2558,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
       '  if [ -f "$dir/api-flaky" ]; then n="$(cat "$dir/api-flaky")"; if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$dir/api-flaky"; echo 502; exit 0; fi; fi',
       '  q="${url#*&source_name=}"; src="${q%%&*}"; src="${src//%2B/+}"; q="${url#*&version=}"; ver="${q%%&*}"; ver="${ver//%2B/+}"; f="${src}_${ver#*:}.dsc"',
       '  series="$(awk -F= \'/^VERSION_CODENAME=/{print $2}\' "$dir/../os-release")"',
+      '  case "$url" in *page=2*) if [ -f "$dir/lp-$f.page2.json" ]; then cp "$dir/lp-$f.page2.json" "$out"; echo 200; exit 0; fi ;; esac',
       '  if [ -f "$dir/lp-$f.json" ]; then cp "$dir/lp-$f.json" "$out"',
       '  elif [ -f "$dir/lp.json" ]; then cp "$dir/lp.json" "$out"',
       '  else printf \'{"entries":[{"source_package_name":"%s","source_package_version":"%s","status":"Superseded","archive_link":"https://api.launchpad.net/1.0/ubuntu/+archive/primary","distro_series_link":"https://api.launchpad.net/1.0/ubuntu/%s","pocket":"Release","component_name":"main","date_published":"2026-01-01T00:00:00+00:00","date_superseded":"2026-06-01T00:00:00+00:00"}]}\' "$src" "$ver" "$series" > "$out"; fi',
@@ -2581,11 +2589,34 @@ test('AppImage: every bundled library ships the copyright file of the package th
       'if [ -f "$dir/phased-candidate-$pkg" ]; then header_candidate="$candidate (phased 10%)"; fi',
       'if [ -f "$dir/phased-out-installed-candidate-$pkg" ]; then header_candidate="$installed (phased 10%)"; fi',
       'if [ -f "$dir/phased-row-candidate-$pkg" ]; then header_candidate="$candidate (phased 10%)"; fi',
+      'if [ -f "$dir/numeric-equal-candidate-$pkg" ] || [ -f "$dir/exact-official-candidate-$pkg" ]; then header_candidate="1.10"; fi',
+      'if [ -f "$dir/status-only-phased-candidate-$pkg" ]; then header_candidate="$installed (phased 10%)"; fi',
+      'if [ -f "$dir/status-only-third-party-candidate-$pkg" ]; then header_candidate="99.0-1"; fi',
       'printf "%s:\\n  Installed: %s\\n  Candidate: %s\\n  Version table:\\n" "$pkg" "$installed" "$header_candidate"',
       'if [ -f "$dir/installed-only-candidate-$pkg" ]; then',
       '  printf " *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$candidate"',
       'elif [ "$candidate" = "(none)" ]; then',
       '  printf " *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/numeric-equal-candidate-$pkg" ]; then',
+      // The effective Candidate 1.10 is third-party; the only official
+      // row is 1.1. As numbers they are equal, as versions they are not:
+      // only a string match may treat the effective Candidate as official.
+      '  printf "     1.10 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n     1.1 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/exact-official-candidate-$pkg" ]; then',
+      // The effective Candidate 1.10 has an official row of exactly that
+      // version, so it is used as the effective Candidate even though a
+      // higher official row sits at a negative priority.
+      '  printf "     1.10 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n     99.0-1 -10\\n        -10 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/status-only-phased-candidate-$pkg" ]; then',
+      // The effective Candidate is the installed version, backed only by
+      // dpkg status, while a newer phased official row exists: APT holds
+      // the package at the installed version, so that version is used.
+      '  printf " *** %s (phased 10%%) 100\\n        100 /var/lib/dpkg/status\\n     99.0-1 (phased 10%%) 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n" "$installed"',
+      'elif [ -f "$dir/status-only-third-party-candidate-$pkg" ]; then',
+      // The effective Candidate is a different third-party version and the
+      // installed version has no official row: there is no official
+      // fallback to use, so no archive candidate can be named.
+      '  printf "     99.0-1 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
       'elif [ -f "$dir/ppa-candidate-$pkg" ]; then',
       '  printf "     %s 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n *** %s 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n" "$header_candidate" "$installed"',
       'elif [ -f "$dir/phased-out-installed-candidate-$pkg" ]; then',
@@ -2677,9 +2708,11 @@ test('AppImage: every bundled library ships the copyright file of the package th
     write('no-candidate-libwebkit2gtk-4.1-0', '');
     fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 has no usable Ubuntu archive candidate from apt-cache policy/);
     fs.rmSync(path.join(tmpDir, 'no-candidate-libwebkit2gtk-4.1-0'));
-    // A Candidate backed only by the installed status is no archive candidate.
+    // A Candidate equal to the installed version is used even when backed
+    // only by the installed status: APT intentionally holds the package
+    // there, so the installed package is current against that Candidate.
     write('installed-only-candidate-libwebkit2gtk-4.1-0', '');
-    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 has no usable Ubuntu archive candidate from apt-cache policy/);
+    run();
     fs.rmSync(path.join(tmpDir, 'installed-only-candidate-libwebkit2gtk-4.1-0'));
     // A higher PPA-only Candidate beside the current official Ubuntu
     // version is not the Ubuntu archive candidate: it must not reject a
@@ -2706,6 +2739,35 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 is installed at 1\.19-0ubuntu1, older than the Ubuntu archive candidate 99\.0-1; upgrade it before bundling/);
     fs.rmSync(path.join(tmpDir, 'candidate-libwebkit2gtk-4.1-0'));
     fs.rmSync(path.join(tmpDir, 'phased-row-candidate-libwebkit2gtk-4.1-0'));
+    run();
+    // The effective Candidate is matched to a version table block as a
+    // string: third-party 1.10 beside official 1.1 is not an official
+    // effective Candidate, even though the two compare equal as numbers.
+    // The official fallback 1.1 is used, and libfoo1 at 1.7 is current
+    // against it (treating 1.10 as official would reject it).
+    write('numeric-equal-candidate-libfoo1', '');
+    run();
+    fs.rmSync(path.join(tmpDir, 'numeric-equal-candidate-libfoo1'));
+    // Exact-official control: an official row of exactly 1.10 makes 1.10
+    // the effective Candidate, used over the higher official fallback row,
+    // so libfoo1 at 1.7 is older than the archive candidate 1.10.
+    write('exact-official-candidate-libfoo1', '');
+    fails(/fallback\/libfoo\.so\.1: package libfoo1 is installed at 1\.7-0ubuntu1, older than the Ubuntu archive candidate 1\.10; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'exact-official-candidate-libfoo1'));
+    run();
+    // The effective Candidate equals the installed version and is backed
+    // only by dpkg status, with a newer phased official archive version
+    // in the table: the installed version is used and passes, instead of
+    // the newer phased fallback.
+    write('status-only-phased-candidate-libwebkit2gtk-4.1-0', '');
+    run();
+    fs.rmSync(path.join(tmpDir, 'status-only-phased-candidate-libwebkit2gtk-4.1-0'));
+    // A different third-party effective Candidate still uses only the
+    // official fallback: with the installed version backed only by dpkg
+    // status and no official row, no archive candidate can be named.
+    write('status-only-third-party-candidate-libwebkit2gtk-4.1-0', '');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 has no usable Ubuntu archive candidate from apt-cache policy/);
+    fs.rmSync(path.join(tmpDir, 'status-only-third-party-candidate-libwebkit2gtk-4.1-0'));
     run();
     // A plugin in its own folder that one package installs under that name,
     // but only in another folder: the package is not where it came from.
@@ -2944,6 +3006,56 @@ test('AppImage: every bundled library ships the copyright file of the package th
     assert.ok(fetchedNow().includes('https://archive.ubuntu.com/ubuntu/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'), fetchedNow().join('\n'));
     assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`), fetchedNow().join('\n'));
     fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    rebuildCurrent();
+    // A signed InRelease row for the requested Sources path with an extra
+    // field, or with its size field missing, is malformed rather than
+    // absent: the signed chain breaks hard at that entry, and no
+    // Launchpad snapshot may rescue the pair.
+    for (const malformedMode of ['extra', 'missing']) {
+      rebuildCurrent({ malformedEntries: { 'jammy-security/universe': malformedMode } });
+      fails(/source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/universe\/source\/Sources\.xz: its entry in the signed InRelease at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/InRelease is malformed/);
+    }
+    rebuildCurrent();
+    // A genuinely absent signed entry is not malformed: the current chain
+    // simply does not hold foo there, and the Launchpad snapshot chain
+    // verifies it.
+    rebuildCurrent({ unsignedFake: ['jammy-security/universe'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry] }));
+    resetFetched();
+    const fromAbsentEntry = run();
+    assert.match(fromAbsentEntry, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // Launchpad pagination: the first page holds no usable Jammy
+    // publication and its next_collection_link leads to a second page,
+    // whose primary archive Jammy publication supplies the snapshot
+    // candidate that verifies foo.
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    const pageTwoUrl = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&page=2';
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/noble' }],
+      next_collection_link: pageTwoUrl,
+    }));
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.page2.json', JSON.stringify({ entries: [snapshotEntry] }));
+    resetFetched();
+    const fromPageTwo = run();
+    assert.match(fromPageTwo, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().some((u) => u.startsWith('https://api.launchpad.net/') && u.includes('source_name=foo') && !u.includes('page=2')), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes(pageTwoUrl), fetchedNow().join('\n'));
+    // A malformed second page keeps the malformed-answer diagnostic when
+    // neither page supplied a candidate.
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.page2.json', '<html>maintenance</html>');
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is absent from every current signed Ubuntu archive index .*Launchpad answer at .* is not a publication list/);
+    // Exhausted pages with no usable publication keep the no-fallback
+    // diagnostic.
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.page2.json', JSON.stringify({ entries: [] }));
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication of it in the primary archive for jammy:/);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.page2.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
     rebuildCurrent();
     // A .dsc missing from one signed snapshot likewise allows the next
     // snapshot candidate: the first in-window snapshot names foo but

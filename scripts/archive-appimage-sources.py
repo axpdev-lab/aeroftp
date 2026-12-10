@@ -31,7 +31,8 @@ least three years after the last release that ships it, which is what the
 offer promises.
 
 Every source version is proved through the signed Ubuntu archive chain
-before it is archived: the series is the `VERSION_CODENAME` of the runner
+before it is archived: the series is `AEROFTP_SOURCE_SERIES` when that
+production override is set, otherwise the `VERSION_CODENAME` of the runner
 (`jammy` on CI), its pockets are the series, `<series>-updates` and
 `<series>-security`, and each pocket's `InRelease` is verified with
 `gpgv` against the Ubuntu archive keyring in the one operation that also
@@ -51,7 +52,10 @@ longer serves the `.dsc` or a later file it lists (HTTP 404/410, or
 another error status or no answer after the bounded fetch retries),
 Launchpad's `getPublishedSources` supplies only the publication
 metadata (series, pocket and publication window) of the exact pair in
-the primary archive, and the same signed chain is repeated against the
+the primary archive: its `next_collection_link` pages are followed, up
+to a bounded number of pages and until a page carries a usable
+publication, with the exact filtering applied across every page read.
+The same signed chain is repeated against the
 Ubuntu snapshot archive at a timestamp inside that window, trying later
 timestamps in the window when a snapshot does not answer or does not
 list the pair, or its signed stanza's pool does not serve the `.dsc` or
@@ -131,6 +135,8 @@ SNAPSHOT = 'https://snapshot.ubuntu.com/ubuntu'
 # Snapshots are available for any date and time after 1 March 2023.
 SNAPSHOT_COVERAGE_START = dt.datetime(2023, 3, 1, tzinfo=dt.timezone.utc)
 LAUNCHPAD_API = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true'
+# getPublishedSources answers are paged: follow at most this many pages.
+LAUNCHPAD_PAGE_LIMIT = 10
 COMPONENTS = ('main', 'universe', 'restricted', 'multiverse')
 POCKET_SUFFIX = {'Release': '', 'Updates': '-updates', 'Security': '-security'}
 # Per-run caches of the signed chain: verified InRelease cleartext by
@@ -227,9 +233,21 @@ def asset_name(source: str, version: str) -> str:
 
 
 def os_series() -> str:
-    """VERSION_CODENAME of the runner, from /etc/os-release (or the
-    AEROFTP_OS_RELEASE file the tests give): the series whose pockets are
-    searched, `jammy` on CI."""
+    """The series whose pockets are searched. `AEROFTP_SOURCE_SERIES`,
+    when set, is the explicit production override and takes precedence
+    over /etc/os-release and over AEROFTP_OS_RELEASE; it is validated
+    with the same series syntax as a VERSION_CODENAME. Without it, the
+    series is VERSION_CODENAME of the runner, from /etc/os-release (or
+    the AEROFTP_OS_RELEASE file the tests give): `jammy` on CI."""
+    forced = os.environ.get('AEROFTP_SOURCE_SERIES')
+    if forced is not None:
+        series = forced.strip()
+        if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', series):
+            return series
+        raise Refused(
+            f'AEROFTP_SOURCE_SERIES {forced!r} is not a usable Ubuntu series name: '
+            'cannot tell which Ubuntu series to search'
+        )
     path = os.environ.get('AEROFTP_OS_RELEASE') or '/etc/os-release'
     try:
         text = Path(path).read_text(encoding='utf-8', errors='replace')
@@ -676,24 +694,100 @@ def snapshot_timestamps(start: dt.datetime, end: dt.datetime | None) -> list[str
     return out
 
 
-def launchpad_entries(source: str, version: str) -> list:
+def launchpad_entry_matches(entry, source: str, version: str, series: str) -> bool:
+    """Whether one getPublishedSources entry publishes the exact source
+    and version in the primary archive for this series, in a Release,
+    Updates or Security pocket. Publication metadata only."""
+    if not isinstance(entry, dict):
+        return False
+    if entry_value(entry, 'source_package_name', 'source_name') != source:
+        return False
+    if entry_value(entry, 'source_package_version', 'version') != version:
+        return False
+    if entry.get('status') not in ('Published', 'Pending', 'Superseded', 'Obsolete', 'Deleted'):
+        return False
+    return entry_in_primary(entry) and entry_series(entry) == series and bool(entry_pocket(entry, series))
+
+
+def launchpad_entry_stamps(entry: dict) -> list[str]:
+    """The snapshot timestamps of one entry's publication window. A
+    Deleted publication is accepted only on the same terms as any
+    other: a usable date_published, and date_removed as its window end
+    when date_superseded is absent. An entry whose window arithmetic
+    overflows gives no timestamps rather than discarding the answer."""
+    try:
+        start = parse_launchpad_time(entry.get('date_published'))
+        raw_end = entry.get('date_superseded')
+        if not raw_end and entry.get('status') == 'Deleted':
+            raw_end = entry.get('date_removed')
+        end = parse_launchpad_time(raw_end)
+        bad_end = bool(raw_end) and end is None
+        return snapshot_timestamps(start, end) if start is not None and not bad_end else []
+    except OverflowError:
+        return []
+
+
+def launchpad_entry_usable(entry, source: str, version: str, series: str) -> bool:
+    """Whether one entry exact-matches and gives a usable window of
+    snapshot timestamps to try."""
+    return launchpad_entry_matches(entry, source, version, series) and bool(launchpad_entry_stamps(entry))
+
+
+def launchpad_entries(source: str, version: str, series: str) -> list:
     """The entries of Launchpad's getPublishedSources for the exact pair:
     publication metadata only. It is never proof, and no source byte or
-    hash is ever taken from it."""
+    hash is ever taken from it. The answer is paged by
+    `next_collection_link`: pages are followed verbatim, at most
+    LAUNCHPAD_PAGE_LIMIT of them, and following stops once a page
+    carries a usable entry for this series, since later pages cannot
+    be needed before it is tried. A page that cannot be read, has no
+    list of entries, or carries a malformed or repeated
+    `next_collection_link` refuses as before; needing more than the
+    page limit refuses too rather than truncating in silence."""
     url = (
         f'{LAUNCHPAD_API}&source_name={urllib.parse.quote(source, safe="")}'
         f'&version={urllib.parse.quote(version, safe="")}'
     )
-    with tempfile.TemporaryDirectory() as tmp:
-        body = Path(tmp) / 'getPublishedSources.json'
-        fetch(url, body, what='Launchpad getPublishedSources')
-        try:
-            data = json.loads(body.read_text(encoding='utf-8', errors='replace'))
-            entries = data['entries']
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            raise Refused(f'the Launchpad getPublishedSources answer at {url} cannot be read: {e}')
-    if not isinstance(entries, list):
-        raise Refused(f'the Launchpad getPublishedSources answer at {url} has no list of entries')
+    entries: list = []
+    seen_urls: set[str] = set()
+    for page in range(1, LAUNCHPAD_PAGE_LIMIT + 1):
+        if url in seen_urls:
+            raise Refused(f'the Launchpad getPublishedSources answer at {url} repeats a page link')
+        seen_urls.add(url)
+        with tempfile.TemporaryDirectory() as tmp:
+            body = Path(tmp) / 'getPublishedSources.json'
+            fetch(url, body, what='Launchpad getPublishedSources')
+            try:
+                data = json.loads(body.read_text(encoding='utf-8', errors='replace'))
+                page_entries = data['entries']
+                next_link = data.get('next_collection_link')
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                raise Refused(f'the Launchpad getPublishedSources answer at {url} cannot be read: {e}')
+        if not isinstance(page_entries, list):
+            raise Refused(f'the Launchpad getPublishedSources answer at {url} has no list of entries')
+        entries.extend(page_entries)
+        if any(launchpad_entry_usable(entry, source, version, series) for entry in page_entries):
+            break
+        if next_link is None:
+            break
+        if not isinstance(next_link, str) or not next_link.strip():
+            raise Refused(
+                f'the Launchpad getPublishedSources answer at {url} has a malformed '
+                f'next_collection_link: {next_link!r}'
+            )
+        next_url = next_link.strip()
+        parsed = urllib.parse.urlsplit(next_url)
+        if parsed.scheme != 'https' or parsed.netloc != 'api.launchpad.net':
+            raise Refused(
+                f'the Launchpad getPublishedSources answer at {url} has a malformed '
+                f'next_collection_link: {next_link!r}'
+            )
+        if page == LAUNCHPAD_PAGE_LIMIT:
+            raise Refused(
+                f'the Launchpad getPublishedSources answer at {url} needs more than '
+                f'{LAUNCHPAD_PAGE_LIMIT} pages to supply a usable publication of {source} {version}'
+            )
+        url = next_url
     return entries
 
 
@@ -745,26 +839,17 @@ def iter_signed_resolutions(
                 current_detail = '; '.join(pool_notes)
     current_clause = current_lead + (f' ({current_detail})' if current_detail else '')
     try:
-        entries = launchpad_entries(source, version)
+        entries = launchpad_entries(source, version, series)
     except Refused as e:
         raise Refused(
             f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
             f'{current_clause}; '
             f'Launchpad getPublishedSources could not supply a publication window ({e})'
         ) from e
-    matching = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        if entry_value(entry, 'source_package_name', 'source_name') != source:
-            continue
-        if entry_value(entry, 'source_package_version', 'version') != version:
-            continue
-        if entry.get('status') not in ('Published', 'Pending', 'Superseded', 'Obsolete', 'Deleted'):
-            continue
-        if not entry_in_primary(entry) or entry_series(entry) != series or not entry_pocket(entry, series):
-            continue
-        matching.append(entry)
+    matching = [
+        entry for entry in entries
+        if launchpad_entry_matches(entry, source, version, series)
+    ]
     if not matching:
         raise Refused(
             f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
@@ -777,25 +862,12 @@ def iter_signed_resolutions(
     for entry in matching:
         pocket_name = entry_pocket(entry, series)
         pocket = series + POCKET_SUFFIX[pocket_name]
-        try:
-            start = parse_launchpad_time(entry.get('date_published'))
-            # A Deleted publication is accepted only on the same terms as
-            # any other: a usable date_published above, and here
-            # date_removed is its window end when date_superseded is
-            # absent. The signed snapshot inside the window (when a
-            # usable one exists) remains the only proof.
-            raw_end = entry.get('date_superseded')
-            if not raw_end and entry.get('status') == 'Deleted':
-                raw_end = entry.get('date_removed')
-            end = parse_launchpad_time(raw_end)
-            bad_end = bool(raw_end) and end is None
-            stamps = snapshot_timestamps(start, end) if start is not None and not bad_end else []
-        except OverflowError:
-            # Only this entry's window arithmetic overflows (rounding a
-            # fractional second up past the last representable moment,
-            # for example): skip the entry and try a later valid one
-            # rather than discarding the whole API response.
-            stamps = []
+        # launchpad_entry_stamps is where the window of an entry is
+        # read (date_removed ends a Deleted window when
+        # date_superseded is absent, an overflowing window gives no
+        # timestamps); the signed snapshot inside a usable window
+        # remains the only proof.
+        stamps = launchpad_entry_stamps(entry)
         if not stamps:
             window_problems.append(
                 f'the pocket {pocket_name} entry gives no usable publication window '

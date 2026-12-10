@@ -217,14 +217,20 @@ version_of() {
 # official Ubuntu backing, it is used even when it is the installed
 # version or is phased (phased rows carry a "(phased N%)" suffix, which
 # is not part of the version, on the header and on installed and
-# non-installed table rows alike). Only when the effective candidate is
-# third-party or otherwise unusable does the search fall back to the
-# highest official Ubuntu version in the Version table. A version counts
-# as official only when its exact Version table block has a Packages
-# entry from an official archive.ubuntu.com or security.ubuntu.com
-# repository; /var/lib/dpkg/status alone and every third-party repository
-# entry are excluded. Official versions found for the fallback are
-# compared with dpkg semantics and the highest is printed.
+# non-installed table rows alike). When the effective candidate is the
+# installed version it is used even when backed only by dpkg status,
+# because APT intentionally holds the package there. Only when the
+# effective candidate is a different third-party version or otherwise
+# unusable does the search fall back to the highest official Ubuntu
+# version in the Version table. A version counts as official only when
+# its exact Version table block has a Packages entry from an official
+# archive.ubuntu.com or security.ubuntu.com repository; every
+# third-party repository entry is excluded, and dpkg status backs only
+# the installed version itself. The effective candidate is matched to a
+# table block by string, never by number, so official 1.1 and
+# third-party 1.10 are not the same version. Official versions found for
+# the fallback are compared with dpkg semantics and the highest is
+# printed.
 # LC_ALL=C keeps the field name stable.
 candidate_of() {
     local versions="" version="" best="" effective_official=""
@@ -234,9 +240,13 @@ candidate_of() {
                 function flush_block() {
                     if (block != "" && block != "(none)" && official) {
                         print block
-                        if (block == effective) effective_official = 1
                     }
+                    if (block != "" && block != "(none)" && effective != "" && effective != "(none)" && ("v" block) == ("v" effective) && (official || saw_status || (installed != "" && installed != "(none)" && ("v" block) == ("v" installed)))) {
+                        effective_official = 1
+                    }
+                    saw_status = 0
                 }
+                /^[ \t]*Installed:/ { installed = $2; next }
                 /^[ \t]*Candidate:/ { effective = $2; next }
                 /^[ \t]*Version table:/ { in_table = 1; next }
                 !in_table { next }
@@ -246,6 +256,7 @@ candidate_of() {
                         block = $2; official = 0; next
                     }
                     if (NF >= 2 && $1 ~ /^-?[0-9]+$/ && ($2 ~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\// || $2 ~ /\.(archive|security)\.ubuntu\.com(\/|$)/ || $2 == "/var/lib/dpkg/status")) {
+                        if (block != "" && $2 == "/var/lib/dpkg/status") saw_status = 1
                         if (block != "" && $2 != "/var/lib/dpkg/status") {
                             for (i = 1; i <= NF; i++) {
                                 host = $i
@@ -451,8 +462,10 @@ for line in lines:
     if line[0] not in " \t":
         break
     parts = line.split()
-    if len(parts) != 3:
+    if target not in parts:
         continue
+    if len(parts) != 3:
+        sys.exit(2)
     digest, size, path = parts
     if path != target:
         continue
@@ -740,6 +753,25 @@ for entry in entries:
         print(f"{stamp}\t{pocket}")
         printed = True
 sys.exit(0 if printed else 3 if matching_unusable else 1)
+PY
+}
+
+# The next_collection_link of the Launchpad answer in $1, printed when it
+# is a string on the Launchpad API host, else nothing: a malformed answer
+# has no next page to follow and is reported by lp_candidates instead.
+lp_next_link() {
+    python3 - "$1" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+    link = data.get("next_collection_link") if isinstance(data, dict) else None
+except (OSError, ValueError, AttributeError):
+    link = None
+if isinstance(link, str) and link.startswith("https://api.launchpad.net/"):
+    print(link)
 PY
 }
 
@@ -1040,8 +1072,57 @@ dsc_problem() {
                 [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
             else
                 local cand="" cand_status=0
-                cand="$(lp_candidates "$body" "$src" "$srcver" "$SERIES" 2>/dev/null)" || cand_status=$?
-                if [ "$cand_status" -eq 1 ]; then
+                # Follow next_collection_link for at most five pages, applying
+                # the same lp_candidates filters and dates to every page and
+                # collecting their candidates in page order.
+                local lp_url="$api_url" lp_next="" lp_page_cand="" lp_page_status=0 lp_fetch_status=0 lp_malformed=0 lp_unusable=0 lp_pages=0
+                while [ -n "$lp_url" ] && [ "$lp_pages" -lt 5 ]; do
+                    lp_pages=$((lp_pages + 1))
+                    if [ "$lp_pages" -gt 1 ]; then
+                        lp_fetch_status=0
+                        fetch_dsc "$lp_url" "$body" 6 || lp_fetch_status=$?
+                        if [ "$lp_fetch_status" -ne 0 ]; then
+                            break
+                        fi
+                    fi
+                    lp_next="$(lp_next_link "$body" 2>/dev/null)" || lp_next=""
+                    lp_page_status=0
+                    lp_page_cand="$(lp_candidates "$body" "$src" "$srcver" "$SERIES" 2>/dev/null)" || lp_page_status=$?
+                    case "$lp_page_status" in
+                        0)
+                            if [ -n "$lp_page_cand" ]; then
+                                if [ -n "$cand" ]; then
+                                    cand="$cand
+$lp_page_cand"
+                                else
+                                    cand="$lp_page_cand"
+                                fi
+                            fi
+                            ;;
+                        2) lp_malformed=1 ;;
+                        3) lp_unusable=1 ;;
+                    esac
+                    if [ "$lp_page_status" -eq 2 ] || [ -z "$lp_next" ] || [ "$lp_next" = "$lp_url" ]; then
+                        break
+                    fi
+                    lp_url="$lp_next"
+                done
+                if [ -n "$cand" ]; then
+                    cand="$(printf '%s\n' "$cand" | awk '!seen[$0]++')"
+                    cand_status=0
+                elif [ "$lp_malformed" -eq 1 ]; then
+                    cand_status=2
+                elif [ "$lp_pages" -gt 1 ] && [ "$lp_fetch_status" -ne 0 ] && [ "$lp_fetch_status" -ne 1 ]; then
+                    cand_status=4
+                elif [ "$lp_unusable" -eq 1 ]; then
+                    cand_status=3
+                else
+                    cand_status=1
+                fi
+                if [ "$cand_status" -eq 4 ]; then
+                    problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and Launchpad did not answer (its API $lp_url), so the signed chain cannot be checked: the build stops; run it again when Launchpad answers"
+                    [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
+                elif [ "$cand_status" -eq 1 ]; then
                     if [ -n "$soft_current" ]; then
                         problem="$soft_current; Launchpad supplied no fallback candidate for it ($api_url)"
                     else

@@ -15,8 +15,9 @@ Enforces GitHub Actions cache quota constraints (tracker Requested 76):
 6. All workflow YAML files exist and are readable with valid job structure.
 
 Read as text, except the publish-series test, which reads the Linux matrix
-entry and the publish job by parsed YAML key and fails clearly when PyYAML is
-unavailable instead of falling back to key order or regex.
+entry, the publish job runner and its AppImage source series by parsed YAML
+key, with a strict loader that rejects duplicate keys, and fails clearly when
+PyYAML is unavailable instead of falling back to key order or regex.
 """
 from pathlib import Path
 import os
@@ -186,7 +187,12 @@ def parse_steps(workflow_text):
 
 
 def load_parsed_yaml(text, source):
-    """Parse YAML with PyYAML, failing clearly when it is unavailable."""
+    """Parse YAML with PyYAML, failing clearly when it is unavailable.
+
+    The loader is strict: a duplicate key in any mapping is rejected
+    instead of silently keeping the last value, which would let a second
+    `runs-on` (or any other repeated key) mask the first.
+    """
     try:
         import yaml
     except ImportError as exc:
@@ -194,8 +200,21 @@ def load_parsed_yaml(text, source):
             f"PyYAML is required to parse {source} by YAML key; "
             "install PyYAML instead of falling back to key-order or regex parsing"
         ) from exc
+
+    class StrictSafeLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            seen = []
+            for key_node, _value_node in node.value:
+                key = self.construct_object(key_node, deep=True)
+                if key in seen:
+                    raise yaml.YAMLError(
+                        f"found duplicate key {key!r} at line {key_node.start_mark.line + 1}"
+                    )
+                seen.append(key)
+            return super().construct_mapping(node, deep=deep)
+
     try:
-        return yaml.safe_load(text)
+        return yaml.load(text, Loader=StrictSafeLoader)
     except yaml.YAMLError as exc:
         raise AssertionError(f"{source} is not valid YAML: {exc}") from exc
 
@@ -402,6 +421,12 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             "matrix.target == 'linux' && steps.appimage-upgrades.outputs.packages != ''",
         )
         self.assertEqual(upgrade["uses"], "./.github/actions/apt-install")
+        self.assertEqual(
+            upgrade["with"].get("packages"),
+            "${{ steps.appimage-upgrades.outputs.packages }}",
+            "the upgrade action must receive exactly the resolver step output, "
+            "not a literal package list",
+        )
         self.assertEqual(upgrade["with"].get("cache-prefix"), "apt-tauri-dev")
         self.assertEqual(upgrade["with"].get("only-upgrade"), "true")
         self.assertEqual(upgrade["with"].get("skip-update"), "true")
@@ -457,7 +482,28 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             "a renamed resolver id must not satisfy the upgrade step id check",
         )
 
-    def test_publish_github_release_runs_on_linux_appimage_build_series(self):
+    def test_appimage_upgrade_literal_packages_list_is_rejected(self):
+        """A literal packages list must not satisfy the upgrade step check:
+        only the resolver step output may feed the upgrade action."""
+        altered_yaml = """
+- name: Upgrade AppImage dependency closure
+  if: matrix.target == 'linux' && steps.appimage-upgrades.outputs.packages != ''
+  uses: ./.github/actions/apt-install
+  with:
+    packages: libgtk-3-0 libglib2.0-0
+    cache-prefix: apt-tauri-dev
+    only-upgrade: 'true'
+    skip-update: 'true'
+"""
+        steps = parse_steps(altered_yaml)
+        upgrade = next(s for s in steps if s["name"] == "Upgrade AppImage dependency closure")
+        self.assertNotEqual(
+            upgrade["with"].get("packages"),
+            "${{ steps.appimage-upgrades.outputs.packages }}",
+            "a literal packages list must not satisfy the exact-output check",
+        )
+
+    def test_publish_github_release_runs_on_supported_runner_with_jammy_source_series(self):
         content = (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8")
         parsed = load_parsed_yaml(content, "build.yml")
         linux_platform = linux_leg_platform(parsed)
@@ -474,19 +520,31 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         )
         self.assertEqual(
             publisher.get("runs-on"),
-            linux_platform,
-            "publish-github-release must run on the Linux AppImage build series "
-            f"({linux_platform}), not a moving ubuntu-latest series",
+            "ubuntu-latest",
+            "publish-github-release must stay on the supported ubuntu-latest "
+            "runner, not on the retiring Jammy (ubuntu-22.04) runner",
         )
-        publisher_runs = "\n".join(
-            str(step.get("run", ""))
+        archive_steps = [
+            step
             for step in publisher.get("steps", [])
-            if isinstance(step, dict)
+            if isinstance(step, dict) and "archive-appimage-sources.py" in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            len(archive_steps),
+            1,
+            "the publisher must build the AppImage source archive in exactly one step",
         )
-        self.assertIn(
-            "archive-appimage-sources.py",
-            publisher_runs,
-            "the publisher builds the AppImage source archive this assertion is about",
+        archive_env = archive_steps[0].get("env")
+        self.assertIsInstance(
+            archive_env,
+            dict,
+            "the AppImage source archive step must carry an env mapping",
+        )
+        self.assertEqual(
+            archive_env.get("AEROFTP_SOURCE_SERIES"),
+            "jammy",
+            "the publisher no longer runs on the Jammy series, so the source "
+            "archive step must pin AEROFTP_SOURCE_SERIES: jammy explicitly",
         )
 
         platform_first = """
@@ -500,7 +558,7 @@ jobs:
           - platform: windows-latest
             target: windows
   publish-github-release:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
 """
         target_first = """
 jobs:
@@ -513,7 +571,7 @@ jobs:
           - target: windows
             platform: windows-latest
   publish-github-release:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
 """
         for label, snippet in (
             ("platform first", platform_first),
@@ -525,7 +583,22 @@ jobs:
                     linux_leg_platform(altered, "synthetic build.yml"),
                     "ubuntu-22.04",
                 )
-                self.assertEqual(publish_job(altered).get("runs-on"), "ubuntu-22.04")
+                self.assertEqual(publish_job(altered).get("runs-on"), "ubuntu-latest")
+
+    def test_strict_yaml_loader_rejects_duplicate_publisher_runs_on(self):
+        """A second runs-on in publish-github-release must fail parsing,
+        not silently override the first."""
+        duplicate_yaml = """
+jobs:
+  publish-github-release:
+    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
+"""
+        with self.assertRaises(AssertionError) as ctx:
+            load_parsed_yaml(duplicate_yaml, "synthetic build.yml (duplicate runs-on)")
+        message = str(ctx.exception)
+        self.assertIn("duplicate", message.lower())
+        self.assertIn("runs-on", message)
 
     def test_build_workflow_rejects_altered_apt_install_condition(self):
         """Regression test: verify that changing the build-and-release condition fails the gate."""

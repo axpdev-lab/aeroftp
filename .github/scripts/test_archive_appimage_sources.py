@@ -188,7 +188,8 @@ if url.startswith(prefix):
 elif url.startswith('https://snapshot.ubuntu.com/ubuntu/'):
     serve(os.path.join(snapshot, url[len('https://snapshot.ubuntu.com/ubuntu/'):]))
 elif url.startswith('https://api.launchpad.net/'):
-    params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    split = urllib.parse.urlsplit(url)
+    params = urllib.parse.parse_qs(split.query)
     source = params.get('source_name', [''])[0]
     version = params.get('version', [''])[0]
     api_file = os.environ.get('STUB_LAUNCHPAD_API', '')
@@ -197,11 +198,32 @@ elif url.startswith('https://api.launchpad.net/'):
         with open(api_file) as f:
             entries = json.load(f)
     chosen = [e for e in entries if e.get('source_package_name') == source and e.get('source_package_version') == version]
+    # STUB_LAUNCHPAD_PAGE_SIZE pages the chosen entries by ws.start and
+    # links each page to the next with next_collection_link, as the real
+    # API does; unset (or 0) serves every chosen entry on one page.
+    try:
+        page_size = int(os.environ.get('STUB_LAUNCHPAD_PAGE_SIZE', '0'))
+    except ValueError:
+        page_size = 0
+    try:
+        start = int(params.get('ws.start', ['0'])[0])
+    except ValueError:
+        start = 0
+    if start < 0:
+        start = 0
+    page_entries = chosen[start:start + page_size] if page_size > 0 else chosen[start:]
+    answer = {'total_size': len(chosen), 'entries': page_entries}
+    if page_size > 0 and start + page_size < len(chosen):
+        query = [(k, v) for k, v in urllib.parse.parse_qsl(split.query, keep_blank_values=True) if k != 'ws.start']
+        query.append(('ws.start', str(start + page_size)))
+        answer['next_collection_link'] = urllib.parse.urlunsplit(
+            (split.scheme, split.netloc, split.path, urllib.parse.urlencode(query), split.fragment)
+        )
     parent = os.path.dirname(out)
     if parent:
         os.makedirs(parent, exist_ok=True)
     with open(out, 'w') as f:
-        json.dump({'total_size': len(chosen), 'entries': chosen}, f)
+        json.dump(answer, f)
     print('200')
 else:
     print('404')
@@ -1421,6 +1443,52 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.assertIn('verified by the archive signature (jammy-updates, snapshot 20240116T120000Z)', result.stdout)
         first_url = 'https://snapshot.ubuntu.com/ubuntu/20240101T000100Z/dists/jammy-updates/InRelease'
         self.assertEqual([u for u in self.fetched() if u == first_url], [first_url] * 3)
+
+    def test_a_usable_jammy_publication_on_the_second_launchpad_page_is_found(self):
+        # With a page size of one, page one carries only a publication
+        # of the same pair for another series (noble), which the exact
+        # series filtering rejects, and page two carries the usable
+        # jammy publication. Following next_collection_link across the
+        # pages finds it, and the signed snapshot inside its window
+        # (the middle timestamp, 20240116T120000Z) is the proof.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1', series='noble')
+        self.launchpad_publication('libxi', '2:1.8-1build1', series='jammy')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script(STUB_LAUNCHPAD_PAGE_SIZE='1')
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature '
+            '(jammy-updates, snapshot 20240116T120000Z)',
+            result.stdout,
+        )
+        self.assertEqual([(e['source'], e['version']) for e in self.record()], [('libxi', '2:1.8-1build1')])
+        launchpad_urls = [u for u in self.fetched() if u.startswith('https://api.launchpad.net/')]
+        self.assertEqual(len(launchpad_urls), 2)
+        self.assertNotIn('ws.start=', launchpad_urls[0])
+        self.assertIn('ws.start=1', launchpad_urls[1])
+
+    def test_an_explicit_source_series_overrides_the_runner_os_release(self):
+        # The host os-release says noble, but the explicit production
+        # override AEROFTP_SOURCE_SERIES=jammy wins: the jammy pockets
+        # are searched and the pair is archived from the signed jammy
+        # index, with no noble pocket ever asked for. This is what lets
+        # a supported ubuntu-latest publisher archive a Jammy AppImage.
+        self.os_release.write_text('NAME="Ubuntu"\nVERSION_CODENAME=noble\n')
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script(AEROFTP_SOURCE_SERIES='jammy')
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature (jammy)',
+            result.stdout,
+        )
+        fetched = self.fetched()
+        self.assertIn('https://archive.ubuntu.com/ubuntu/dists/jammy/InRelease', fetched)
+        self.assertFalse([u for u in fetched if 'noble' in u])
 
     def test_launchpad_api_that_never_answers_is_named_when_no_current_index_lists_the_pair(self):
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))

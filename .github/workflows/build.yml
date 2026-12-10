@@ -1036,7 +1036,7 @@ jobs:
   publish-github-release:
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.linux-validate.result == 'success' }}
     needs: [linux-validate, build-and-release]
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     # One tag at a time across all tags: the step that keeps the AppImage
     # sources reads and rewrites the record of the release appimage-sources.
     # queue: max keeps every waiting tag; the default queue holds one, so a
@@ -1112,10 +1112,13 @@ jobs:
           # that it is installed.
           command -v unsquashfs
 
+      # The AppImage was built on Jammy (the ubuntu-22.04 Linux leg); this
+      # job runs on ubuntu-latest, so the series is pinned explicitly.
       - name: Keep the source of the libraries the AppImage bundles
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AEROFTP_SOURCE_SERIES: jammy
         run: python3 scripts/archive-appimage-sources.py release-assets/appimage "${GITHUB_REF_NAME#v}"
 
       - name: Install Cosign
