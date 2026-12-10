@@ -69,6 +69,15 @@ it('moves focus to the password field and keeps Tab inside the lock', async () =
     expect(document.activeElement).toBe(items[items.length - 1]);
     expect(lock.contains(document.activeElement)).toBe(true);
     expect(document.activeElement).not.toBe(behind);
+    // A click on the eye button can leave focus on it in a webview; native
+    // order places it after the last boundary control, so Tab from it must
+    // still wrap to the first control instead of leaving the lock.
+    const eye = lock.querySelector<HTMLButtonElement>('button[tabindex="-1"]')!;
+    eye.focus();
+    await tab();
+    expect(document.activeElement).toBe(items[0]);
+    expect(lock.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(behind);
 });
 
 it('starts on the TOTP field in TOTP-only mode and keeps Tab inside', async () => {
