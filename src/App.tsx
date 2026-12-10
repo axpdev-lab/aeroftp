@@ -587,6 +587,7 @@ import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
 import { profileScanRoot, profileStartAndScope, startAndScope } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
+import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
 
 // W3.1 (#270.5): marker the backend connect commands return when the user
 // aborts an in-progress connection (Esc / "still connecting" Cancel). The
@@ -3035,20 +3036,11 @@ const App: React.FC = () => {
     return answer;
   }), [cancellableConnect, showConnectWarnings]);
 
-  // Esc aborts an in-progress connection. Always-mounted listener that only
-  // acts while a token is live, so it never competes with other Esc handlers
-  // when nothing is connecting.
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && activeConnectTokenRef.current) {
-        e.preventDefault();
-        e.stopPropagation();
-        void cancelActiveConnect();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [cancelActiveConnect]);
+  // Esc aborts an in-progress connection (see useEscapeCancelsConnect).
+  useEscapeCancelsConnect(
+    () => !!activeConnectTokenRef.current,
+    () => { void cancelActiveConnect(); },
+  );
 
   // File > Quit and the Ctrl+Q shortcut share one guarded handler. Quitting
   // while a transfer is in flight would end the process immediately

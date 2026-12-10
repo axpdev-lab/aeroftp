@@ -9,6 +9,7 @@ import { Shield, Lock, Eye, EyeOff, ShieldCheck, AlertCircle, KeyRound } from 'l
 import { useTranslation } from '../i18n';
 import { WindowControls } from './WindowControls';
 import { MODAL_Z } from '../utils/modalLayers';
+import { useLockScreenEscape } from '../hooks/useLockScreenEscape';
 import { parseMasterThrottle, throttleNowMs, throttleSecondsLeft } from '../utils/masterUnlockThrottle';
 
 // ============ Lock Screen Background Patterns ============
@@ -113,6 +114,9 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
 
     useEffect(() => { getVersion().then(setAppVersion).catch(() => {}); }, []);
     const stepTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+    // Escape on the unlock form never reaches a dialog the lock covers.
+    const rootRef = useRef<HTMLDivElement>(null);
+    useLockScreenEscape(rootRef);
 
     // Cryptographic unlock steps: real terms matching the actual vault unlock flow
     const unlockSteps = [
@@ -235,6 +239,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
         // dialog of the z-9999 tier left open when the idle probe fired stayed
         // legible on top of the lock screen.
         <div
+            ref={rootRef}
             className={`fixed inset-0 ${MODAL_Z.lock} flex items-center justify-center bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900`}
             role="dialog"
             aria-modal="true"
