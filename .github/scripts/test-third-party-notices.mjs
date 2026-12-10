@@ -2359,17 +2359,23 @@ test('third-party license files: reproduced as notices, a package\'s own only wh
 });
 
 // The AppImage is built on Ubuntu: the script reads the versions with
-// dpkg-query, so the fixture runs where dpkg is (the Checks job), never as a
-// silent pass elsewhere.
-const HAS_DPKG_QUERY = process.platform === 'linux' && spawnSync('dpkg-query', ['--version'], { stdio: 'ignore' }).status === 0;
+// dpkg-query and verifies the signed chain with gpgv, gpg and xz, so the
+// fixture runs where those tools are (the Checks job), never as a silent
+// pass elsewhere.
+const APPIMAGE_FIXTURE_TOOLS = ['dpkg-query', 'gpg', 'gpgv', 'xz'];
+const hasAppImageTool = (tool) => spawnSync(tool, ['--version'], { stdio: 'ignore' }).status === 0;
+const HAS_APPIMAGE_TOOLS = process.platform === 'linux' && APPIMAGE_FIXTURE_TOOLS.every(hasAppImageTool);
 
 test('AppImage: the fixture is never skipped on the Linux CI runner', () => {
   if (process.env.GITHUB_ACTIONS === 'true' && process.platform === 'linux') {
-    assert.ok(HAS_DPKG_QUERY, 'dpkg-query is on the Ubuntu runner, so the AppImage fixture runs there');
+    for (const tool of APPIMAGE_FIXTURE_TOOLS) {
+      assert.ok(hasAppImageTool(tool), `${tool} is on the Ubuntu runner, so the AppImage fixture runs there`);
+    }
+    assert.ok(HAS_APPIMAGE_TOOLS, 'dpkg-query, gpg, gpgv and xz are on the Ubuntu runner, so the AppImage fixture runs there');
   }
 });
 
-test('AppImage: every bundled library ships the copyright file of the package that installed its file, and one without it fails the build', { skip: !HAS_DPKG_QUERY && 'needs Linux with dpkg-query, as the AppImage build' }, () => {
+test('AppImage: every bundled library ships the copyright file of the package that installed its file, and one without it fails the build', { skip: !HAS_APPIMAGE_TOOLS && 'needs Linux with dpkg-query, gpg, gpgv and xz, as the AppImage build' }, () => {
   const script = path.join(ROOT, 'src-tauri/scripts/bundle-appimage-lib-notices.sh');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'appimage-notices-fixture-'));
   const write = (rel, content) => {
@@ -2471,6 +2477,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
       const unsignedFake = new Set(opts.unsignedFake || []);
       const wrongIdentity = opts.wrongIdentity || {};
       const byHashPockets = new Set(opts.acquireByHashPockets || []);
+      const byHashMissingPockets = new Set(opts.byHashMissingPockets || []);
       for (const pocket of ['jammy', 'jammy-updates', 'jammy-security']) {
         const fakeLines = [];
         const signedLines = [];
@@ -2493,12 +2500,16 @@ test('AppImage: every bundled library ships the copyright file of the package th
           }
           const xzBuf = execFileSync('xz', ['-c'], { input: sourcesTextOf(inComp, contents), stdio: 'pipe' });
           const rel = `${comp}/source/Sources.xz`;
-          const disk = byHash
+          // byHashMissingPockets advertises Acquire-By-Hash but serves no
+          // by-hash file: only the canonical Sources.xz carries the signed
+          // bytes, so the script must fall back to it (and verify it).
+          const byHashMissing = byHash && byHashMissingPockets.has(pocket);
+          const disk = byHash && !byHashMissing
             ? path.join(tmpDir, baseRel, `dists/${pocket}/${comp}/source/by-hash/SHA256/${digestOf(xzBuf)}`)
             : path.join(tmpDir, baseRel, `dists/${pocket}/${rel}`);
           fs.mkdirSync(path.dirname(disk), { recursive: true });
           fs.writeFileSync(disk, xzBuf);
-          if (byHash) {
+          if (byHash && !byHashMissing) {
             // The stable Sources.xz path serves stale bytes that do not
             // match the signed entry: only the by-hash file verifies, so
             // reading the stable path would fail the signed hash check.
@@ -2568,6 +2579,8 @@ test('AppImage: every bundled library ships the copyright file of the package th
       'header_candidate="$candidate"',
       'if [ -f "$dir/ppa-candidate-$pkg" ]; then header_candidate="$(cat "$dir/ppa-candidate-$pkg")"; fi',
       'if [ -f "$dir/phased-candidate-$pkg" ]; then header_candidate="$candidate (phased 10%)"; fi',
+      'if [ -f "$dir/phased-out-installed-candidate-$pkg" ]; then header_candidate="$installed (phased 10%)"; fi',
+      'if [ -f "$dir/phased-row-candidate-$pkg" ]; then header_candidate="$candidate (phased 10%)"; fi',
       'printf "%s:\\n  Installed: %s\\n  Candidate: %s\\n  Version table:\\n" "$pkg" "$installed" "$header_candidate"',
       'if [ -f "$dir/installed-only-candidate-$pkg" ]; then',
       '  printf " *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$candidate"',
@@ -2575,6 +2588,17 @@ test('AppImage: every bundled library ships the copyright file of the package th
       '  printf " *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
       'elif [ -f "$dir/ppa-candidate-$pkg" ]; then',
       '  printf "     %s 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n *** %s 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n" "$header_candidate" "$installed"',
+      'elif [ -f "$dir/phased-out-installed-candidate-$pkg" ]; then',
+      // The effective Candidate is the installed version, phased, with
+      // official backing. A higher official row sits at a negative
+      // priority, so it is not the Candidate: using the effective
+      // Candidate (not the highest official row) must let it pass.
+      '  printf " *** %s (phased 10%%) 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n     99.0-1 -10\\n        -10 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n" "$installed"',
+      'elif [ -f "$dir/phased-row-candidate-$pkg" ]; then',
+      // The phased row is not the installed one (no "***"): the higher
+      // phased version is the effective Candidate with official backing,
+      // so the installed package is older than it and must fail.
+      '  printf "     %s (phased 10%%) 500\\n        500 http://security.ubuntu.com/ubuntu jammy-security/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$candidate" "$installed"',
       'elif [ -f "$dir/phased-candidate-$pkg" ]; then',
       '  printf " *** %s (phased 10%%) 500\\n        500 http://security.ubuntu.com/ubuntu jammy-security/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n" "$candidate"',
       'elif [ "$candidate" = "$installed" ]; then',
@@ -2668,6 +2692,20 @@ test('AppImage: every bundled library ships the copyright file of the package th
     write('phased-candidate-libwebkit2gtk-4.1-0', '');
     run();
     fs.rmSync(path.join(tmpDir, 'phased-candidate-libwebkit2gtk-4.1-0'));
+    // A phased-out installed Candidate is used as the effective APT
+    // Candidate when it has official backing, even though a higher
+    // official row exists at a negative priority: it passes.
+    write('phased-out-installed-candidate-libwebkit2gtk-4.1-0', '');
+    run();
+    fs.rmSync(path.join(tmpDir, 'phased-out-installed-candidate-libwebkit2gtk-4.1-0'));
+    // A non-installed official phased row is the effective Candidate:
+    // the phased higher version is used without its suffix, so the
+    // older installed package fails against it.
+    write('candidate-libwebkit2gtk-4.1-0', '99.0-1');
+    write('phased-row-candidate-libwebkit2gtk-4.1-0', '');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 is installed at 1\.19-0ubuntu1, older than the Ubuntu archive candidate 99\.0-1; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'candidate-libwebkit2gtk-4.1-0'));
+    fs.rmSync(path.join(tmpDir, 'phased-row-candidate-libwebkit2gtk-4.1-0'));
     run();
     // A plugin in its own folder that one package installs under that name,
     // but only in another folder: the package is not where it came from.
@@ -2753,6 +2791,19 @@ test('AppImage: every bundled library ships the copyright file of the package th
     const fetchedByHash = fetchedNow();
     assert.ok(fetchedByHash.some((u) => /\/source\/by-hash\/SHA256\/[0-9a-f]{64}$/.test(u)), fetchedByHash.join('\n'));
     assert.ok(!fetchedByHash.some((u) => u.endsWith('/Sources.xz')), fetchedByHash.join('\n'));
+    // When the by-hash Sources URL is not served (404), the canonical
+    // Sources.xz of the same pocket is tried and accepted only because
+    // its SHA-256 and size match the signed InRelease entry.
+    rebuildCurrent({ acquireByHashPockets: ['jammy', 'jammy-updates', 'jammy-security'], byHashMissingPockets: ['jammy', 'jammy-updates', 'jammy-security'] });
+    resetFetched();
+    run();
+    const fetchedByHashFallback = fetchedNow();
+    assert.ok(fetchedByHashFallback.some((u) => /\/source\/by-hash\/SHA256\/[0-9a-f]{64}$/.test(u)), fetchedByHashFallback.join('\n'));
+    assert.ok(fetchedByHashFallback.includes('https://archive.ubuntu.com/ubuntu/dists/jammy/main/source/Sources.xz'), fetchedByHashFallback.join('\n'));
+    // The canonical fallback bytes are verified against the signed
+    // entry: tampering with them is still a hard integrity failure.
+    fs.appendFileSync(path.join(tmpDir, 'dsc/archive/dists/jammy/main/source/Sources.xz'), 'tampered');
+    fails(/dists\/jammy\/main\/source\/Sources\.xz: its SHA-256 or size does not match the signed InRelease entry/);
     rebuildCurrent();
     // A Sources.xz altered after signing no longer matches the signed
     // SHA-256 and size.
@@ -2828,9 +2879,13 @@ test('AppImage: every bundled library ships the copyright file of the package th
     // Timestamp arithmetic overflowing the representable range in one
     // Launchpad entry is skipped per entry: the later valid fractional
     // window still supplies the snapshot candidate that verifies foo.
+    // The same holds when normalizing the publication timestamp itself
+    // overflows in UTC (9999-12-31T23:59:59-01:00): it cannot hide the
+    // later valid entry.
     write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
       entries: [
         { ...fractionalEntry, pocket: 'Updates', date_published: '9999-12-31T23:59:59.5Z', date_superseded: '9999-12-31T23:59:59.900000Z' },
+        { ...fractionalEntry, pocket: 'Updates', date_published: '9999-12-31T23:59:59-01:00' },
         { ...fractionalEntry, pocket: 'Updates' },
       ],
     }));
@@ -2947,7 +3002,10 @@ test('AppImage: every bundled library ships the copyright file of the package th
     };
     write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [deletedEntry] }));
     resetFetched();
-    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication of it in the primary archive for jammy:/);
+    // A matching Deleted publication without date_published is distinct
+    // from no publication: it reports the missing date instead of
+    // suggesting a PPA, and still refuses (no snapshot is tried).
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 has a matching publication in the primary archive for jammy but no usable publication date: its missing or unusable date_published/);
     assert.ok(!fetchedNow().some((u) => u.includes('snapshot.ubuntu.com')), fetchedNow().join('\n'));
     write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [{ ...deletedEntry, date_published: '2026-02-01T00:00:00+00:00' }] }));
     resetFetched();
@@ -2982,27 +3040,67 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
     fs.rmSync(path.join(tmpDir, `dsc/snapshot/${COVERAGE_TS}`), { recursive: true });
     rebuildCurrent();
+    // The midpoint candidate uses the exclusive window end, like the
+    // Python archiver: 1 January to 1 February 2024 midpoints to
+    // 20240116T120000Z, never to 20240116T115959Z. Only that snapshot
+    // tree is served, so foo verifies there and not a second earlier.
+    rebuildCurrent({ exclude: ['foo'] });
+    const MIDPOINT_TS = '20240116T120000Z';
+    buildRepo(`dsc/snapshot/${MIDPOINT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{
+        source_package_name: 'foo',
+        source_package_version: '2:1.7-0ubuntu1',
+        status: 'Superseded',
+        archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+        distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+        pocket: 'Security',
+        component_name: 'universe',
+        date_published: '2024-01-01T00:00:00+00:00',
+        date_superseded: '2024-02-01T00:00:00+00:00',
+      }],
+    }));
+    resetFetched();
+    const fromMidpoint = run();
+    assert.match(fromMidpoint, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${MIDPOINT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${MIDPOINT_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes('/20240116T115959Z/')), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${MIDPOINT_TS}`), { recursive: true });
+    rebuildCurrent();
     // The verified cache: a run appends each pair it verified live through
-    // the signed chain, as archive. A later run takes those pairs from it
-    // without the network, says so, and writes none of them again. Legacy
-    // api, dsc and pool lines, and guessed lines, are ignored.
+    // the signed chain, as "<series> <source> <version> archive <UTC>" for
+    // the current series (jammy). A later run on the same series takes
+    // those pairs from it without the network, says so, and writes none
+    // of them again. Legacy api, dsc and pool lines (no series), guessed
+    // lines and other-series records are ignored.
     const cache = path.join(tmpDir, 'cache/verified.txt');
     const withCache = { AEROFTP_DSC_CACHE: cache };
     run(withCache);
     const cached = fs.readFileSync(cache, 'utf8').trim().split('\n');
     assert.strictEqual(cached.length, archivePairs.length);
-    for (const line of cached) assert.match(line, /^\S+ \S+ archive \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
-    assert.ok(cached.some((l) => l.startsWith('foo 2:1.7-0ubuntu1 archive ')), cached.join('\n'));
+    for (const line of cached) assert.match(line, /^jammy \S+ \S+ archive \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+    assert.ok(cached.some((l) => l.startsWith('jammy foo 2:1.7-0ubuntu1 archive ')), cached.join('\n'));
     resetFetched();
     const fromCache = run(withCache);
     assert.deepStrictEqual(fetchedNow(), [], 'no network for cached pairs');
     assert.match(fromCache, /^source foo 2:1\.7-0ubuntu1: from the verified cache \(verified by archive at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\)$/m);
     assert.match(fromCache, new RegExp(`^Source versions: 0 verified live, ${archivePairs.length} from the verified cache$`, 'm'));
     assert.deepStrictEqual(fs.readFileSync(cache, 'utf8').trim().split('\n'), cached, 'cached pairs are not written again');
-    write('cache/verified.txt', `${cached.filter((l) => !l.startsWith('foo ')).join('\n')}\n${['api', 'dsc', 'pool', 'guessed'].map((via) => `foo 2:1.7-0ubuntu1 ${via} 2026-12-09T00:00:00Z`).join('\n')}\n`);
+    write('cache/verified.txt', `${cached.filter((l) => !l.startsWith('jammy foo ')).join('\n')}\n${['api', 'dsc', 'pool', 'guessed'].map((via) => `foo 2:1.7-0ubuntu1 ${via} 2026-12-09T00:00:00Z`).join('\n')}\nnoble foo 2:1.7-0ubuntu1 archive 2026-12-09T00:00:00Z\n`);
     rebuildCurrent({ exclude: ['foo'] });
     fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 was published .*signed snapshot/, withCache);
     rebuildCurrent();
+    // Neither the legacy lines nor the noble-series record satisfies the
+    // jammy run: foo verifies live again (and is appended as jammy),
+    // while the other pairs still come from the same-series cache.
+    resetFetched();
+    const liveAfterOtherSeries = run(withCache);
+    assert.match(liveAfterOtherSeries, /^source foo 2:1\.7-0ubuntu1: verified by the archive signature \(jammy-security\)$/m);
+    assert.doesNotMatch(liveAfterOtherSeries, /^source foo 2:1\.7-0ubuntu1: from the verified cache/m);
+    assert.ok(fetchedNow().includes('https://archive.ubuntu.com/ubuntu/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'), fetchedNow().join('\n'));
+    assert.match(liveAfterOtherSeries, new RegExp(`^Source versions: 1 verified live, ${archivePairs.length - 1} from the verified cache$`, 'm'));
+    assert.ok(fs.readFileSync(cache, 'utf8').trim().split('\n').some((l) => /^jammy foo 2:1\.7-0ubuntu1 archive \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(l)));
     fs.rmSync(path.join(tmpDir, 'cache'), { recursive: true });
     run();
     // A folder find cannot read fails the build instead of shipping the

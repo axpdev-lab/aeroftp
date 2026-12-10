@@ -54,9 +54,12 @@
 #
 # AEROFTP_DSC_CACHE, optional: a file of source versions verified live
 # through the signed chain in earlier runs, read and appended to (see
-# dsc_problem). Only archive and snapshot lines are accepted or written;
-# legacy lines are ignored. The build workflow keeps it in an Actions
-# cache that only runs on main save.
+# dsc_problem). Records are "<series> <source> <version> <archive|snapshot>
+# <UTC>", scoped to the VERSION_CODENAME series of this run: only a record
+# for the current series in exactly that form is accepted, and only such a
+# record is written. Legacy lines (no series) and records for another
+# series are ignored, so a different series verifies live again. The build
+# workflow keeps it in an Actions cache that only runs on main save.
 #
 # AEROFTP_DPKG_ADMINDIR, AEROFTP_LDCONFIG_P (a file with the output of
 # ldconfig -p) and AEROFTP_DOC_ROOT replace /var/lib/dpkg, ldconfig and
@@ -207,28 +210,39 @@ version_of() {
         awk -F'\t' 'NR == 1 && $1 != "" && $2 != "" && $3 != "" { print $1 " " $2 " " $3 " https://launchpad.net/ubuntu/+source/" $2 "/" $3 }' || true
 }
 
-# The highest official Ubuntu archive-backed version of binary package $1
-# in the current apt indexes, or nothing when apt-cache cannot provide one.
-# The effective APT Candidate is not used: a PPA or other third-party
-# repository can make it a version the Ubuntu archive does not carry, and
-# that alone must not reject an installed package that is current against
-# Ubuntu. A version counts only when its exact Version table block has a
-# Packages entry from an official archive.ubuntu.com or
-# security.ubuntu.com repository; /var/lib/dpkg/status alone and every
-# third-party repository entry are excluded. Version rows may carry a
-# "(phased N%)" suffix, which is not part of the version. Official versions
-# found are compared with dpkg semantics and the highest is printed.
+# The official Ubuntu archive-backed version of binary package $1 to be
+# current against, or nothing when apt-cache cannot provide one. This
+# mirrors APT phasing and the build workflow resolver, which reads the
+# effective "Candidate:" header: when that effective candidate has
+# official Ubuntu backing, it is used even when it is the installed
+# version or is phased (phased rows carry a "(phased N%)" suffix, which
+# is not part of the version, on the header and on installed and
+# non-installed table rows alike). Only when the effective candidate is
+# third-party or otherwise unusable does the search fall back to the
+# highest official Ubuntu version in the Version table. A version counts
+# as official only when its exact Version table block has a Packages
+# entry from an official archive.ubuntu.com or security.ubuntu.com
+# repository; /var/lib/dpkg/status alone and every third-party repository
+# entry are excluded. Official versions found for the fallback are
+# compared with dpkg semantics and the highest is printed.
 # LC_ALL=C keeps the field name stable.
 candidate_of() {
-    local versions="" version="" best=""
+    local versions="" version="" best="" effective_official=""
     versions="$(
         LC_ALL=C "${AEROFTP_APT_CACHE:-apt-cache}" policy "$1" 2>/dev/null |
             awk '
+                function flush_block() {
+                    if (block != "" && block != "(none)" && official) {
+                        print block
+                        if (block == effective) effective_official = 1
+                    }
+                }
+                /^[ \t]*Candidate:/ { effective = $2; next }
                 /^[ \t]*Version table:/ { in_table = 1; next }
                 !in_table { next }
                 {
                     if ($1 == "***") {
-                        if (block != "" && block != "(none)" && official) print block
+                        flush_block()
                         block = $2; official = 0; next
                     }
                     if (NF >= 2 && $1 ~ /^-?[0-9]+$/ && ($2 ~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\// || $2 ~ /\.(archive|security)\.ubuntu\.com(\/|$)/ || $2 == "/var/lib/dpkg/status")) {
@@ -244,26 +258,32 @@ candidate_of() {
                         next
                     }
                     if (NF == 2 && $2 ~ /^-?[0-9]+$/) {
-                        if (block != "" && block != "(none)" && official) print block
+                        flush_block()
                         block = $1; official = 0; next
                     }
                     if (NF == 4 && $2 == "(phased" && $3 ~ /^[0-9]+%\)$/ && $4 ~ /^-?[0-9]+$/) {
-                        if (block != "" && block != "(none)" && official) print block
+                        flush_block()
                         block = $1; official = 0; next
                     }
                 }
                 END {
-                    if (block != "" && block != "(none)" && official) print block
+                    flush_block()
+                    if (effective_official && effective != "" && effective != "(none)") print "__effective__ " effective
                 }
             '
     )" || versions=""
     while IFS= read -r version || [ -n "$version" ]; do
         [ -n "$version" ] || continue
+        case "$version" in
+            "__effective__ "*) effective_official="${version#__effective__ }"; continue ;;
+        esac
         if [ -z "$best" ] || dpkg --compare-versions "$version" gt "$best"; then
             best="$version"
         fi
     done <<< "$versions"
-    if [ -n "$best" ]; then
+    if [ -n "$effective_official" ]; then
+        printf '%s\n' "$effective_official"
+    elif [ -n "$best" ]; then
         printf '%s\n' "$best"
     fi
 }
@@ -571,7 +591,9 @@ PY
 # snapshot coverage, which starts on 1 March 2023: an older window that
 # reaches coverage gets the first covered timestamp inside it, and none is
 # ever emitted outside the publication window. Exit 1
-# when no entry qualifies, 2 when the file is no publication list.
+# when no entry qualifies, 2 when the file is no publication list, and 3
+# when a matching publication exists but its dates are missing or
+# unusable, so no candidate can be named for it.
 lp_candidates() {
     python3 - "$1" "$2" "$3" "$4" <<'PY'
 import json
@@ -612,6 +634,7 @@ allowed_status = ("Published", "Pending", "Superseded", "Obsolete", "Deleted")
 snapshot_coverage_start = datetime(2023, 3, 1, tzinfo=timezone.utc)
 seen = set()
 printed = False
+matching_unusable = False
 for entry in entries:
     if not isinstance(entry, dict):
         continue
@@ -638,48 +661,68 @@ for entry in entries:
         continue
     if entry.get("status") not in allowed_status:
         continue
-    published = parse_dt(entry.get("date_published"))
-    if published is None:
-        continue
-    raw_superseded = entry.get("date_superseded")
-    superseded = parse_dt(raw_superseded) if raw_superseded else None
-    if raw_superseded and superseded is None:
-        continue
-    if superseded is None:
-        raw_removed = entry.get("date_removed")
-        removed = parse_dt(raw_removed) if raw_removed else None
-        if raw_removed and removed is None:
-            continue
-        superseded = removed
-    if superseded is not None and superseded <= published:
-        continue
-    # Snapshot timestamps name whole seconds, so align the window first:
-    # the first whole second at or after publication and the last whole
-    # second before superseding. Truncating a fractional instant with
-    # strftime alone could name a second outside the window. Arithmetic
-    # that overflows the representable date range (9999-12-31 with a
-    # fractional part, aligned up a second) skips this entry only; a
-    # later entry can still supply candidates.
+    # From here the entry is a matching primary archive publication for
+    # this series and pocket, so unusable or missing dates are reported
+    # as such (exit 3) instead of looking like no publication at all.
+    # Normalizing the timestamps (including the UTC conversion, which
+    # overflows for an instant such as 9999-12-31T23:59:59-01:00) and
+    # the whole-second alignment below stay inside this per-entry guard:
+    # an overflow skips this entry only and cannot hide a later one.
     try:
+        published = parse_dt(entry.get("date_published"))
+        if published is None:
+            matching_unusable = True
+            continue
+        raw_superseded = entry.get("date_superseded")
+        superseded = parse_dt(raw_superseded) if raw_superseded else None
+        if raw_superseded and superseded is None:
+            matching_unusable = True
+            continue
+        if superseded is None:
+            raw_removed = entry.get("date_removed")
+            removed = parse_dt(raw_removed) if raw_removed else None
+            if raw_removed and removed is None:
+                matching_unusable = True
+                continue
+            superseded = removed
+        if superseded is not None and superseded <= published:
+            matching_unusable = True
+            continue
+        # Snapshot timestamps name whole seconds, so align the window
+        # first: the first whole second at or after publication and the
+        # last whole second before superseding. Truncating a fractional
+        # instant with strftime alone could name a second outside the
+        # window. Arithmetic that overflows the representable date
+        # range (9999-12-31 with a fractional part, aligned up a second)
+        # skips this entry only; a later entry can still supply
+        # candidates.
         first_whole = published.replace(microsecond=0)
         if published.microsecond:
             first_whole += timedelta(seconds=1)
         last_whole = None
+        window_end = None
         if superseded is not None:
             last_whole = superseded.replace(microsecond=0)
             if last_whole == superseded:
                 last_whole -= timedelta(seconds=1)
             if last_whole < first_whole:
+                matching_unusable = True
                 continue
+            window_end = last_whole + timedelta(seconds=1)
         candidates = [first_whole + timedelta(seconds=60)]
-        if last_whole is not None:
-            candidates.append(first_whole + timedelta(seconds=int((last_whole - first_whole).total_seconds()) // 2))
+        if window_end is not None:
+            # Midpoint of the exclusive window, as the Python archiver
+            # computes it (window_end minus first_whole, halved): for
+            # 1 January to 1 February that is 16 January 12:00:00Z, not
+            # 11:59:59Z from halving the inclusive last second.
+            candidates.append(first_whole + timedelta(seconds=int((window_end - first_whole).total_seconds()) // 2))
             candidates.append(last_whole - timedelta(seconds=60))
         candidates.append(first_whole + timedelta(seconds=1))
         candidates.append(first_whole)
         if first_whole < snapshot_coverage_start and (last_whole is None or snapshot_coverage_start <= last_whole):
             candidates.insert(0, snapshot_coverage_start)
     except OverflowError:
+        matching_unusable = True
         continue
     for candidate in candidates:
         candidate = candidate.replace(microsecond=0)
@@ -696,7 +739,7 @@ for entry in entries:
         seen.add(key)
         print(f"{stamp}\t{pocket}")
         printed = True
-sys.exit(0 if printed else 1)
+sys.exit(0 if printed else 3 if matching_unusable else 1)
 PY
 }
 
@@ -738,7 +781,7 @@ verify_chain() {
     local dsc_file="${src}_${srcver#*:}.dsc"
     local first_transient=""
     local pocket comp rel signed_hash signed_size entry st clear_file tmp_in clear_tmp inrelease_url expected_codename
-    local sources_url sources_file tmp_xz tmp_plain actual_size actual_hash found dir_field dsc_hash dsc_size dsc_url tmp_dsc got got_src got_ver cache_tag pocket_key acquire_by_hash=0
+    local sources_url canonical_url canonical_st sources_file tmp_xz tmp_plain actual_size actual_hash found dir_field dsc_hash dsc_size dsc_url tmp_dsc got got_src got_ver cache_tag pocket_key acquire_by_hash=0
     for pocket in "${pockets[@]}"; do
         pocket_key="$(sanitize_key "$base_key-$pocket")"
         clear_file="$ARCHIVE_TMP/cache/$pocket_key.clear"
@@ -794,6 +837,7 @@ verify_chain() {
                 return 2
             fi
             read -r signed_hash signed_size <<< "$entry"
+            canonical_url="$base/dists/$pocket/$rel"
             if [ "$acquire_by_hash" -eq 1 ]; then
                 rel="$comp/source/by-hash/SHA256/$signed_hash"
                 sources_url="$base/dists/$pocket/$rel"
@@ -804,6 +848,28 @@ verify_chain() {
                 tmp_xz="$ARCHIVE_TMP/work/sources-$cache_tag.xz.tmp"
                 st=0
                 fetch_dsc "$sources_url" "$tmp_xz" || st=$?
+                if [ "$st" -eq 1 ] && [ "$acquire_by_hash" -eq 1 ]; then
+                    # A by-hash Sources URL the server does not serve
+                    # (404 or 410) falls back to the canonical Sources.xz
+                    # of the same pocket and component. The downloaded
+                    # bytes are accepted only when the signed SHA-256
+                    # and size check below matches, so this cannot weaken
+                    # the chain; a mismatch stays a hard failure there.
+                    canonical_st=0
+                    fetch_dsc "$canonical_url" "$tmp_xz" || canonical_st=$?
+                    if [ "$canonical_st" -eq 0 ]; then
+                        sources_url="$canonical_url"
+                        st=0
+                    elif [ "$canonical_st" -eq 1 ]; then
+                        rm -f -- "$tmp_xz"
+                        CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $canonical_url: the signed InRelease names it but that file is not served (the by-hash URL $base/dists/$pocket/$comp/source/by-hash/SHA256/$signed_hash is not served either)"
+                        CHAIN_HARD=1
+                        return 2
+                    else
+                        first_transient="${first_transient:-source $src $srcver: the signed Ubuntu archive chain is broken at $canonical_url: the download did not answer after its retries}"
+                        continue
+                    fi
+                fi
                 if [ "$st" -eq 1 ]; then
                     CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $sources_url: the signed InRelease names it but that file is not served"
                     CHAIN_HARD=1
@@ -906,15 +972,18 @@ verify_chain() {
 
 # The verified cache (AEROFTP_DSC_CACHE, optional): one line per source
 # version this script verified live through the signed chain in an earlier
-# run, "<source> <version> <archive|snapshot> <UTC time>". A listed pair is
-# accepted without the network and the log says it came from the cache.
-# Only a pair verified live in this run is appended, with how and when; a
-# pair read from the cache is never written again. Lines in another form,
-# legacy api, dsc or pool lines included, are ignored.
+# run, "<series> <source> <version> <archive|snapshot> <UTC time>". A pair
+# is accepted without the network, and the log says it came from the
+# cache, only when the record names the current VERSION_CODENAME series
+# in exactly that form. Only a pair verified live in this run is appended,
+# with the current series, how and when; a pair read from the cache is
+# never written again. Lines in another form, other-series records and
+# legacy api, dsc or pool lines included, are ignored and verify live.
 DSC_CACHE="${AEROFTP_DSC_CACHE:-}"
 declare -A DSC_CACHED=()
 if [ -n "$DSC_CACHE" ] && [ -f "$DSC_CACHE" ]; then
-    while read -r c_src c_ver c_via c_when c_rest; do
+    while read -r c_series c_src c_ver c_via c_when c_rest; do
+        [ -n "$SERIES" ] && [ "$c_series" = "$SERIES" ] || continue
         case "$c_via" in archive | snapshot) ;; *) continue ;; esac
         [ -n "$c_when" ] && [ -z "$c_rest" ] && DSC_CACHED["$c_src $c_ver"]="$c_via $c_when"
     done < "$DSC_CACHE"
@@ -978,6 +1047,9 @@ dsc_problem() {
                     else
                         problem="source $src $srcver is not in the Ubuntu archive (Launchpad lists no publication of it in the primary archive for $SERIES: $api_url): a PPA, another repository, or a version the archive does not have"
                     fi
+                elif [ "$cand_status" -eq 3 ]; then
+                    problem="source $src $srcver has a matching publication in the primary archive for $SERIES but no usable publication date: its missing or unusable date_published, date_superseded or date_removed in the Launchpad answer at $api_url names no in-window signed snapshot, so the signed chain cannot be checked and the build stops"
+                    [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
                 elif [ "$cand_status" -ne 0 ]; then
                     problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and the Launchpad answer at $api_url is not a publication list, so the signed chain cannot be checked"
                     [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
@@ -1036,7 +1108,7 @@ dsc_problem() {
         DSC_LIVE=$((DSC_LIVE + 1))
         if [ -n "$DSC_CACHE" ]; then
             mkdir -p -- "$(dirname -- "$DSC_CACHE")"
-            printf '%s %s %s %s\n' "$src" "$srcver" "$via" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$DSC_CACHE"
+            printf '%s %s %s %s %s\n' "$SERIES" "$src" "$srcver" "$via" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$DSC_CACHE"
         fi
     fi
     DSC_CHECKED[$key]="$problem"

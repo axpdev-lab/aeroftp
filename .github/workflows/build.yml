@@ -640,16 +640,18 @@ jobs:
       # Every run restores the newest; only main saves, after the AppImage
       # step and even when it failed, since the script appends only pairs it
       # verified live through that signed chain. actions/cache never
-      # overwrites a key, so each save gets its run's own; bump v2 in both
-      # keys to start from an empty cache (v1 held pairs verified by the old
-      # unsigned Launchpad listing, .dsc fetch or pool checks).
+      # overwrites a key, so each save gets its run's own; bump v3 in both
+      # keys to start from an empty cache. The record format now carries the
+      # Ubuntu series, so a v2 proof (no series field) cannot be trusted on
+      # another series. v1 held pairs verified by the old unsigned Launchpad
+      # listing, .dsc fetch or pool checks.
       - name: Restore verified AppImage source versions
         if: matrix.target == 'linux'
         uses: chainguard-actions/actions-cache/restore@46c2783c2418d3de33490be27a0d86c6268bc4fd # v6.1.0
         with:
           path: .appimage-sources-cache
-          key: appimage-sources-verified-v2-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: appimage-sources-verified-v2-
+          key: appimage-sources-verified-v3-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: appimage-sources-verified-v3-
 
       # Fix Tauri AppImage for cross-distro compatibility (issue #90).
       #
@@ -824,7 +826,7 @@ jobs:
         uses: chainguard-actions/actions-cache/save@46c2783c2418d3de33490be27a0d86c6268bc4fd # v6.1.0
         with:
           path: .appimage-sources-cache
-          key: appimage-sources-verified-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          key: appimage-sources-verified-v3-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Assert Linux ACL packaging contracts
         if: matrix.target == 'linux'

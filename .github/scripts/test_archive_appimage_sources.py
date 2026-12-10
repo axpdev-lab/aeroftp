@@ -806,6 +806,32 @@ class ArchiveAppImageSources(unittest.TestCase):
         published = self.archive / self.current_entry('libxi', '2:1.8-1build1')['directory']
         self.assertEqual(members, {f'libxi_1.8-1build1/{p.name}': p.read_bytes() for p in published.iterdir()})
 
+    def test_a_missing_by_hash_sources_falls_back_to_a_canonical_copy_matching_the_signed_hash(self):
+        self.publish_source(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi canonical'}, acquire_by_hash=True,
+        )
+        stable = self.archive / 'dists/jammy/main/source/Sources.xz'
+        signed_digest = sha(stable.read_bytes())
+        # The by-hash path the signed digest names answers 404; the
+        # canonical path still serves the bytes whose SHA-256 and size
+        # are the signed ones, because refresh_indexes wrote the same
+        # body to both paths.
+        (stable.parent / 'by-hash' / 'SHA256' / signed_digest).unlink()
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        by_hash_url = f'https://archive.ubuntu.com/ubuntu/dists/jammy/main/source/by-hash/SHA256/{signed_digest}'
+        stable_url = 'https://archive.ubuntu.com/ubuntu/dists/jammy/main/source/Sources.xz'
+        fetched = self.fetched()
+        self.assertIn(by_hash_url, fetched)
+        self.assertIn(stable_url, fetched)
+        self.assertLess(fetched.index(by_hash_url), fetched.index(stable_url))
+        data = (self.state / 'assets' / 'libxi_1.8-1build1.tar').read_bytes()
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            members = {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
+        published = self.archive / self.current_entry('libxi', '2:1.8-1build1')['directory']
+        self.assertEqual(members, {f'libxi_1.8-1build1/{p.name}': p.read_bytes() for p in published.iterdir()})
+
     def test_a_dsc_that_disagrees_with_the_signed_sources_entry_stops_the_job(self):
         self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
         # The .dsc on disk is no longer the .dsc the signed stanza lists.
@@ -1262,8 +1288,14 @@ class ArchiveAppImageSources(unittest.TestCase):
             '(jammy-updates, snapshot 20230301T000000Z)',
             result.stdout,
         )
-        stamps = [u.split('/')[4] for u in self.fetched() if u.startswith('https://snapshot.ubuntu.com/')]
+        fetched = self.fetched()
+        stamps = [u.split('/')[4] for u in fetched if u.startswith('https://snapshot.ubuntu.com/')]
         self.assertTrue(stamps)
+        self.assertEqual(stamps[0], '20230301T000000Z')
+        self.assertEqual(
+            next(u for u in fetched if u.startswith('https://snapshot.ubuntu.com/')),
+            'https://snapshot.ubuntu.com/ubuntu/20230301T000000Z/dists/jammy-updates/InRelease',
+        )
         self.assertIn('20230301T000000Z', stamps)
         for stamp in stamps:
             moment = dt.datetime.strptime(stamp, '%Y%m%dT%H%M%SZ').replace(tzinfo=dt.timezone.utc)

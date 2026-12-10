@@ -14,8 +14,9 @@ Enforces GitHub Actions cache quota constraints (tracker Requested 76):
    cache save to prevent packaging transient C++ build trees.
 6. All workflow YAML files exist and are readable with valid job structure.
 
-Read as text, not PyYAML: PyYAML is not guaranteed on every runner or local
-Python installation (matches test_workflow_checkout_credentials.py convention).
+Read as text, except the publish-series test, which reads the Linux matrix
+entry and the publish job by parsed YAML key and fails clearly when PyYAML is
+unavailable instead of falling back to key order or regex.
 """
 from pathlib import Path
 import os
@@ -184,6 +185,51 @@ def parse_steps(workflow_text):
     return steps
 
 
+def load_parsed_yaml(text, source):
+    """Parse YAML with PyYAML, failing clearly when it is unavailable."""
+    try:
+        import yaml
+    except ImportError as exc:
+        raise AssertionError(
+            f"PyYAML is required to parse {source} by YAML key; "
+            "install PyYAML instead of falling back to key-order or regex parsing"
+        ) from exc
+    try:
+        return yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise AssertionError(f"{source} is not valid YAML: {exc}") from exc
+
+
+def linux_leg_platform(parsed, source="build.yml"):
+    """Platform of the single Linux matrix leg, read by parsed key."""
+    try:
+        include = parsed["jobs"]["build-and-release"]["strategy"]["matrix"]["include"]
+    except (KeyError, TypeError) as exc:
+        raise AssertionError(
+            f"{source} has no build-and-release matrix include to read the Linux leg from"
+        ) from exc
+    if not isinstance(include, list):
+        raise AssertionError(f"{source} build-and-release matrix include must be a list")
+    platforms = [
+        entry.get("platform")
+        for entry in include
+        if isinstance(entry, dict) and entry.get("target") == "linux"
+    ]
+    if len(platforms) != 1:
+        raise AssertionError(
+            f"{source} must declare exactly one Linux matrix leg, found {len(platforms)}"
+        )
+    return platforms[0]
+
+
+def publish_job(parsed, source="build.yml"):
+    """The publish-github-release job, read by parsed YAML key."""
+    jobs = parsed.get("jobs") if isinstance(parsed, dict) else None
+    if not isinstance(jobs, dict) or "publish-github-release" not in jobs:
+        raise AssertionError(f"{source} must declare publish-github-release by parsed YAML key")
+    return jobs["publish-github-release"]
+
+
 class TestWorkflowCachePolicy(unittest.TestCase):
     def test_all_workflows_exist_and_readable(self):
         files = get_all_workflow_files()
@@ -296,19 +342,23 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertEqual(len(restores), 1, "build.yml must restore the verified AppImage source versions once")
         self.assertEqual(len(saves), 1, "build.yml must save the verified AppImage source versions once")
         self.assertIn("github.ref == 'refs/heads/main'", saves[0]["if"], "only main may save the verified AppImage source versions")
-        # v2 is the signed-archive-chain cache: the v1 entries were verified
-        # by the old unsigned Launchpad listing, .dsc fetch or pool checks
-        # and must never be restored or saved again.
-        self.assertEqual(restores[0]["with"].get("restore-keys"), "appimage-sources-verified-v2-")
+        # v3 is the signed-archive-chain cache with the Ubuntu series field:
+        # the v2 entries carry no series, so their proofs cannot be trusted
+        # across series, and the v1 entries were verified by the old unsigned
+        # Launchpad listing, .dsc fetch or pool checks. None of them may be
+        # restored or saved again.
+        self.assertEqual(restores[0]["with"].get("restore-keys"), "appimage-sources-verified-v3-")
         self.assertTrue(
-            saves[0]["with"].get("key", "").startswith("appimage-sources-verified-v2-"),
-            "the saved AppImage sources cache key must be the v2 signed-chain cache",
+            saves[0]["with"].get("key", "").startswith("appimage-sources-verified-v3-"),
+            "the saved AppImage sources cache key must be the v3 signed-chain cache",
         )
         self.assertTrue(
-            restores[0]["with"].get("key", "").startswith("appimage-sources-verified-v2-"),
-            "the restored AppImage sources cache key must be the v2 signed-chain cache",
+            restores[0]["with"].get("key", "").startswith("appimage-sources-verified-v3-"),
+            "the restored AppImage sources cache key must be the v3 signed-chain cache",
         )
-        self.assertNotIn("appimage-sources-verified-v1", (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8"))
+        build_yml_text = (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8")
+        self.assertNotIn("appimage-sources-verified-v1", build_yml_text)
+        self.assertNotIn("appimage-sources-verified-v2", build_yml_text)
         self.assertEqual(saves[0]["with"].get("key"), restores[0]["with"].get("key"))
         self.assertIn("github.run_id", saves[0]["with"].get("key", ""), "a cache key is immutable: each save needs the run's own")
         self.assertTrue(
@@ -330,6 +380,19 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         resolver, upgrade = resolvers[0], upgrades[0]
         resolver_raw = "\n".join(resolver["raw_lines"])
         upgrade_raw = "\n".join(upgrade["raw_lines"])
+
+        referenced_id = re.search(r"steps\.([\w-]+)\.outputs\.packages", upgrade["if"])
+        self.assertIsNotNone(
+            referenced_id,
+            "the upgrade step must read its packages output by step id",
+        )
+        self.assertEqual(referenced_id.group(1), "appimage-upgrades")
+        self.assertEqual(
+            resolver["id"],
+            referenced_id.group(1),
+            "the resolver step id must be exactly the id the upgrade step reads",
+        )
+        self.assertEqual(resolver["id"], "appimage-upgrades")
 
         self.assertEqual(resolver["if"], "matrix.target == 'linux'")
         self.assertEqual(resolver["uses"], "", "the resolver must be an uncached run step")
@@ -367,28 +430,102 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         for package in ("libwebkit2gtk-4.1-dev", "libappindicator3-dev", "librsvg2-dev", "librsvg2-common", "gstreamer1.0-gl"):
             self.assertIn(package, run, f"the dependency roots must include {package}")
 
+    def test_appimage_resolver_renamed_id_is_rejected(self):
+        """A resolver renamed away from the id the upgrade step reads must fail."""
+        altered_yaml = """
+- name: Select AppImage dependency upgrades
+  id: renamed-upgrades
+  if: matrix.target == 'linux'
+  shell: bash
+  run: |
+    echo packages=
+- name: Upgrade AppImage dependency closure
+  if: matrix.target == 'linux' && steps.appimage-upgrades.outputs.packages != ''
+  uses: ./.github/actions/apt-install
+  with:
+    packages: ${{ steps.appimage-upgrades.outputs.packages }}
+"""
+        steps = parse_steps(altered_yaml)
+        resolver = next(s for s in steps if s["name"] == "Select AppImage dependency upgrades")
+        upgrade = next(s for s in steps if s["name"] == "Upgrade AppImage dependency closure")
+        referenced = re.search(r"steps\.([\w-]+)\.outputs\.packages", upgrade["if"])
+        self.assertIsNotNone(referenced)
+        self.assertEqual(referenced.group(1), "appimage-upgrades")
+        self.assertNotEqual(
+            resolver["id"],
+            referenced.group(1),
+            "a renamed resolver id must not satisfy the upgrade step id check",
+        )
+
     def test_publish_github_release_runs_on_linux_appimage_build_series(self):
         content = (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8")
-        linux_leg = re.search(r"-\s*platform:\s*(\S+)\s*\n\s*target:\s*linux\b", content)
-        self.assertIsNotNone(linux_leg, "build-and-release must declare its Linux leg platform")
-        publisher = re.search(
-            r"^  publish-github-release:\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)",
-            content,
-            re.M | re.S,
+        parsed = load_parsed_yaml(content, "build.yml")
+        linux_platform = linux_leg_platform(parsed)
+        self.assertEqual(
+            linux_platform,
+            "ubuntu-22.04",
+            "the Linux AppImage leg must stay on ubuntu-22.04",
         )
-        self.assertIsNotNone(publisher, "build.yml must declare publish-github-release")
-        block = publisher.group(1)
+        publisher = publish_job(parsed)
+        self.assertIsInstance(
+            publisher,
+            dict,
+            "publish-github-release must be a mapping read by parsed YAML key",
+        )
+        self.assertEqual(
+            publisher.get("runs-on"),
+            linux_platform,
+            "publish-github-release must run on the Linux AppImage build series "
+            f"({linux_platform}), not a moving ubuntu-latest series",
+        )
+        publisher_runs = "\n".join(
+            str(step.get("run", ""))
+            for step in publisher.get("steps", [])
+            if isinstance(step, dict)
+        )
         self.assertIn(
             "archive-appimage-sources.py",
-            block,
+            publisher_runs,
             "the publisher builds the AppImage source archive this assertion is about",
         )
-        self.assertRegex(
-            block,
-            rf"(?m)^    runs-on:\s*{re.escape(linux_leg.group(1))}\s*$",
-            "publish-github-release must run on the Linux AppImage build series "
-            f"({linux_leg.group(1)}), not a moving ubuntu-latest series",
-        )
+
+        platform_first = """
+jobs:
+  build-and-release:
+    strategy:
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            target: linux
+          - platform: windows-latest
+            target: windows
+  publish-github-release:
+    runs-on: ubuntu-22.04
+"""
+        target_first = """
+jobs:
+  build-and-release:
+    strategy:
+      matrix:
+        include:
+          - target: linux
+            platform: ubuntu-22.04
+          - target: windows
+            platform: windows-latest
+  publish-github-release:
+    runs-on: ubuntu-22.04
+"""
+        for label, snippet in (
+            ("platform first", platform_first),
+            ("target first", target_first),
+        ):
+            with self.subTest(matrix_order=label):
+                altered = load_parsed_yaml(snippet, f"synthetic build.yml ({label} matrix order)")
+                self.assertEqual(
+                    linux_leg_platform(altered, "synthetic build.yml"),
+                    "ubuntu-22.04",
+                )
+                self.assertEqual(publish_job(altered).get("runs-on"), "ubuntu-22.04")
 
     def test_build_workflow_rejects_altered_apt_install_condition(self):
         """Regression test: verify that changing the build-and-release condition fails the gate."""

@@ -404,13 +404,15 @@ def verified_sources(
 ) -> dict[tuple[str, str], dict[str, list[str]] | None]:
     """The stanzas of one component's Sources.xz, downloaded from under
     dists/<pocket>/ (from its by-hash path, named by the signed SHA-256,
-    when the verified InRelease advertises Acquire-By-Hash; from the
-    stable path otherwise), checked against the verified InRelease
-    (SHA-256 and size), decompressed with `xz -dc` and parsed. Cached per
-    run; a stanza pair seen twice maps to None. A transient fetch failure
-    is a Miss; a file the signed InRelease names but the archive does not
-    serve, or a hash or size mismatch against the signed InRelease,
-    refuses at once."""
+    when the verified InRelease advertises Acquire-By-Hash, with the
+    canonical `<component>/source/Sources.xz` tried only when that
+    by-hash path answers HTTP 404/410; from the stable path otherwise),
+    checked against the verified InRelease (SHA-256 and size, also for
+    the canonical fallback), decompressed with `xz -dc` and parsed.
+    Cached per run; a stanza pair seen twice maps to None. A transient
+    fetch failure is a Miss; a file the signed InRelease names but the
+    archive does not serve, or a hash or size mismatch against the
+    signed InRelease, refuses at once."""
     discard_snapshot_caches_except(root)
     key = (root, pocket, component)
     if key in SOURCES_CACHE:
@@ -427,6 +429,21 @@ def verified_sources(
         path = Path(tmp) / 'Sources.xz'
         try:
             fetch(url, path)
+        except NotFound as e:
+            if not by_hash:
+                raise Refused(
+                    f'Sources.xz at {url} is named by the signed InRelease for {pocket} but is not served: {e}'
+                ) from e
+            url = f'{root}/dists/{pocket}/{component}/source/Sources.xz'
+            try:
+                fetch(url, path)
+            except Unavailable as fallback_error:
+                raise Miss(str(fallback_error)) from fallback_error
+            except Refused as fallback_error:
+                raise Refused(
+                    f'Sources.xz at {url} is named by the signed InRelease for {pocket} but is not served: '
+                    f'{fallback_error}'
+                ) from fallback_error
         except Unavailable as e:
             raise Miss(str(e)) from e
         except Refused as e:
@@ -612,7 +629,8 @@ def snapshot_timestamps(start: dt.datetime, end: dt.datetime | None) -> list[str
     1 March 2023, so the candidates are also intersected with that
     coverage: a window that starts before it is tried from the first
     covered second inside the window, and no timestamp is ever emitted
-    outside the publication window or before coverage starts."""
+    outside the publication window or before coverage starts. A window
+    that straddles that boundary tries the exact boundary first."""
     if end is not None and end <= start:
         return []
     start = start.astimezone(dt.timezone.utc)
@@ -628,15 +646,18 @@ def snapshot_timestamps(start: dt.datetime, end: dt.datetime | None) -> list[str
         window_end = last_whole + dt.timedelta(seconds=1)
     # Intersect with snapshot coverage: for a window that opens before
     # coverage starts, the candidates are anchored at the first covered
-    # whole second inside the window (so an older open window tries the
-    # first usable covered timestamp, not only publication + 60s). A
-    # window that ends at or before coverage starts has no candidate.
+    # whole second inside the window, and that exact boundary is tried
+    # first (not the boundary plus 60 seconds). Every other window
+    # keeps its ordering. A window that ends at or before coverage
+    # starts has no candidate.
+    straddles_coverage = window_start < SNAPSHOT_COVERAGE_START
     effective_start = window_start
     if effective_start < SNAPSHOT_COVERAGE_START:
         if window_end is not None and window_end <= SNAPSHOT_COVERAGE_START:
             return []
         effective_start = SNAPSHOT_COVERAGE_START
-    moments = [effective_start + dt.timedelta(seconds=60)]
+    moments = [effective_start] if straddles_coverage else []
+    moments.append(effective_start + dt.timedelta(seconds=60))
     if window_end is not None:
         moments.append(effective_start + (window_end - effective_start) / 2)
         moments.append(window_end - dt.timedelta(seconds=60))

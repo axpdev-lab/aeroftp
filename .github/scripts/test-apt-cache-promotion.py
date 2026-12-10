@@ -101,6 +101,68 @@ def install_step(text=None):
     return "\n".join(collected) + ("\n" if collected else "")
 
 
+def load_action_yaml():
+    """Parse action.yml with PyYAML, failing clearly when it is unavailable."""
+    try:
+        import yaml
+    except ImportError as exc:
+        raise AssertionError(
+            "PyYAML is required to parse action.yml by parsed YAML key; "
+            "install PyYAML instead of falling back to text assertions"
+        ) from exc
+    try:
+        return yaml.safe_load((ACTION_DIR / "action.yml").read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise AssertionError(f"action.yml is not valid YAML: {exc}") from exc
+
+
+def install_step_parsed():
+    """The `Install apt packages` step of action.yml, read by parsed YAML key."""
+    action = load_action_yaml()
+    runs = action.get("runs") if isinstance(action, dict) else None
+    steps = runs.get("steps") if isinstance(runs, dict) else None
+    if not isinstance(steps, list):
+        raise AssertionError("action.yml composite runs.steps must be a list")
+    for step in steps:
+        if isinstance(step, dict) and step.get("name") == "Install apt packages":
+            return step
+    raise AssertionError("action.yml has no Install apt packages step")
+
+
+def helper_env_from_install_step(inputs, env_mapping=None):
+    """Resolve the install step env mapping against the supplied inputs.
+
+    Fails when APT_ONLY_UPGRADE or APT_SKIP_UPDATE has no binding, so
+    removing either binding from action.yml cannot pass unnoticed.
+    """
+    if env_mapping is None:
+        env_mapping = install_step_parsed().get("env")
+    if not isinstance(env_mapping, dict):
+        raise AssertionError("Install apt packages step in action.yml must carry an env mapping")
+    for required in ("APT_ONLY_UPGRADE", "APT_SKIP_UPDATE"):
+        if required not in env_mapping:
+            raise AssertionError(
+                f"Install apt packages step env in action.yml is missing {required}; "
+                "the helper would not receive it"
+            )
+    pattern = re.compile(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}")
+    resolved = {}
+    for key, value in env_mapping.items():
+        text = "" if value is None else str(value)
+
+        def replace(match, supplied=inputs):
+            name = match.group(1)
+            if name not in supplied:
+                raise AssertionError(
+                    f"action.yml install step env reads inputs.{name}, "
+                    "which this test did not supply"
+                )
+            return str(supplied[name])
+
+        resolved[str(key)] = pattern.sub(replace, text)
+    return resolved
+
+
 def action_input(name):
     """One named input block of action.yml, never the following input."""
     text = (ACTION_DIR / "action.yml").read_text()
@@ -155,39 +217,46 @@ class OnlyUpgradeInput(unittest.TestCase):
         self.assertIn("default: 'false'", action_input("only-upgrade"))
 
     def test_opt_in_adds_only_upgrade_and_no_remove(self):
-        step = install_step()
-        self.assertIn("APT_ONLY_UPGRADE: ${{ inputs.only-upgrade }}", step)
-        self.assertIn('if [ "$APT_ONLY_UPGRADE" = \'true\' ]; then', step)
-        self.assertIn('install --no-remove --only-upgrade "${pkgs[@]}"', step)
-        self.assertIn('install "${pkgs[@]}"', step)
+        step = install_step_parsed()
+        env = step.get("env") or {}
+        self.assertEqual(env.get("APT_ONLY_UPGRADE"), "${{ inputs.only-upgrade }}")
+        run = str(step.get("run", ""))
+        self.assertIn('if [ "$APT_ONLY_UPGRADE" = \'true\' ]; then', run)
+        self.assertIn('install --no-remove --only-upgrade "${pkgs[@]}"', run)
+        self.assertIn('install "${pkgs[@]}"', run)
 
     def test_input_stays_out_of_the_script_body(self):
-        step = install_step()
-        run = re.search(r"^\s*run: \|\n(.*)$", step, re.M | re.S).group(1)
+        run = str(install_step_parsed().get("run", ""))
         self.assertNotIn("${{", run)
 
-    def run_composite_install(self, only_upgrade):
-        step = install_step()
-        run = re.search(r"^\s*run: \|\n(.*)$", step, re.M | re.S).group(1)
+    def run_composite_install(self, only_upgrade, skip_update="true"):
+        step = install_step_parsed()
+        run = step.get("run")
+        self.assertIsInstance(run, str, "Install apt packages step must carry a run script")
+        helper_env = helper_env_from_install_step(
+            {
+                "only-upgrade": only_upgrade,
+                "skip-update": skip_update,
+                "packages": "libgtk-3-0 libglib2.0-0",
+                "budget-seconds": "720",
+            }
+        )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             record = root / "record"
             recorder = root / "apt-install.sh"
             recorder.write_text(
                 "#!/bin/bash\n"
-                "printf '%s|%s|%s\\n' \"$#\" \"$*\" \"${APT_SKIP_UPDATE:-}\" > \"$RECORD\"\n",
+                "printf '%s|%s|%s|%s\\n' \"$#\" \"$*\" \"${APT_SKIP_UPDATE:-}\" \"${APT_ONLY_UPGRADE:-}\" > \"$RECORD\"\n",
                 encoding="utf-8",
             )
             recorder.chmod(0o755)
             env = dict(
                 os.environ,
                 GITHUB_ACTION_PATH=str(root),
-                APT_BUDGET_SECONDS="720",
-                APT_PACKAGES="libgtk-3-0 libglib2.0-0",
-                APT_ONLY_UPGRADE=only_upgrade,
-                APT_SKIP_UPDATE="true",
                 RECORD=str(record),
             )
+            env.update(helper_env)
             done = subprocess.run(["bash", "-c", run], env=env, cwd=root, capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
             return record.read_text(encoding="utf-8")
@@ -195,16 +264,45 @@ class OnlyUpgradeInput(unittest.TestCase):
     def test_upgrade_mode_dispatch_reaches_helper(self):
         self.assertEqual(
             self.run_composite_install("true"),
-            "5|install --no-remove --only-upgrade libgtk-3-0 libglib2.0-0|true\n",
+            "5|install --no-remove --only-upgrade libgtk-3-0 libglib2.0-0|true|true\n",
         )
         self.assertEqual(
             self.run_composite_install("false"),
-            "3|install libgtk-3-0 libglib2.0-0|true\n",
+            "3|install libgtk-3-0 libglib2.0-0|true|false\n",
         )
+
+    def test_missing_env_bindings_fail_env_derivation(self):
+        supplied = {
+            "only-upgrade": "true",
+            "skip-update": "true",
+            "packages": "libgtk-3-0",
+            "budget-seconds": "720",
+        }
+        for missing in ("APT_ONLY_UPGRADE", "APT_SKIP_UPDATE"):
+            with self.subTest(missing=missing):
+                env_mapping = {
+                    "APT_ONLY_UPGRADE": "${{ inputs.only-upgrade }}",
+                    "APT_SKIP_UPDATE": "${{ inputs.skip-update }}",
+                }
+                del env_mapping[missing]
+                with self.assertRaises(AssertionError) as ctx:
+                    helper_env_from_install_step(supplied, env_mapping=env_mapping)
+                self.assertIn(missing, str(ctx.exception))
 
     def test_skip_update_defaults_off_and_is_forwarded(self):
         self.assertIn("default: 'false'", action_input("skip-update"))
-        self.assertIn("APT_SKIP_UPDATE: ${{ inputs.skip-update }}", install_step())
+        env = install_step_parsed().get("env") or {}
+        self.assertEqual(env.get("APT_SKIP_UPDATE"), "${{ inputs.skip-update }}")
+        derived = helper_env_from_install_step(
+            {
+                "only-upgrade": "false",
+                "skip-update": "true",
+                "packages": "libgtk-3-0",
+                "budget-seconds": "720",
+            }
+        )
+        self.assertEqual(derived.get("APT_SKIP_UPDATE"), "true")
+        self.assertEqual(derived.get("APT_ONLY_UPGRADE"), "false")
         script = SCRIPT.read_text()
         self.assertIn('if [ "${APT_SKIP_UPDATE:-false}" != \'true\' ]; then', script)
         self.assertIn("APT_ARCHIVES,APT_SKIP_UPDATE", script)
