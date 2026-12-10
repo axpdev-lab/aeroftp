@@ -2555,6 +2555,42 @@ impl S3Provider {
         self.config.endpoint.as_deref().is_some_and(is_tigris_host)
     }
 
+    /// What a Tigris session says at connect when the profile carries a
+    /// server-side encryption setting. Tigris encrypts every object at rest
+    /// and takes no SSE request header, so `append_upload_headers` sends
+    /// none there: an upload or a copy that succeeds did not apply the
+    /// setting, and the user is told so instead of finding out from the
+    /// object. `None` on every other endpoint, and with no SSE setting.
+    fn ignored_sse_notice(&self) -> Option<String> {
+        if !self.is_tigris_endpoint() {
+            return None;
+        }
+        match self.config.sse_mode.as_deref() {
+            Some("aws:kms") => Some(
+                "Tigris: this profile asks for SSE-KMS, which Tigris does not apply. Uploads \
+                 and copies are stored with Tigris' own encryption at rest, not with the \
+                 chosen KMS key."
+                    .to_string(),
+            ),
+            Some("AES256") => Some(
+                "Tigris: this profile asks for SSE-S3 (AES256), a setting Tigris does not \
+                 take. Every object is stored with Tigris' own encryption at rest."
+                    .to_string(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Report [`Self::ignored_sse_notice`] for a session that just connected:
+    /// the GUI shows it as a toast and a log line, the CLI on stderr, MCP in
+    /// the tool result.
+    fn report_ignored_sse_setting(&self) {
+        if let Some(message) = self.ignored_sse_notice() {
+            warn!("[S3] {message}");
+            crate::providers::report_warning(message);
+        }
+    }
+
     /// Detect Fastly Object Storage: a host that ends in
     /// `.object.fastlystorage.app` on a domain boundary, never a substring.
     /// Host-parsed so a profile saved from the "Custom S3" form gets the same
@@ -2688,9 +2724,10 @@ impl S3Provider {
 
     /// The fallback marker PUT for a refused CopyObject: the same zero-byte
     /// body as [`Self::put_folder_marker`], but signed with the copy
-    /// operation's configured upload headers (SSE-KMS and key id, storage
-    /// class, ACL), so a bucket policy that requires them accepts the
-    /// marker too. `mkdir` keeps the plain marker PUT.
+    /// operation's configured upload headers (SSE-KMS and key id where the
+    /// endpoint takes them, storage class, ACL), so a bucket policy that
+    /// requires them accepts the marker too. `mkdir` keeps the plain marker
+    /// PUT.
     async fn put_folder_marker_as_copy(&mut self, marker: &str) -> Result<(), ProviderError> {
         let mut headers = HashMap::new();
         self.append_upload_headers(&mut headers);
@@ -6812,6 +6849,7 @@ impl StorageProvider for S3Provider {
         // valid for the actual upload workload.
         if self.no_check_bucket {
             self.connected = true;
+            self.report_ignored_sse_setting();
             if let Some(ref prefix) = self.config.prefix {
                 self.current_prefix = prefix.trim_matches('/').to_string();
             }
@@ -6861,6 +6899,7 @@ impl StorageProvider for S3Provider {
                 // left unread and the connection closes, as before.
                 drain_bounded(&mut response, CONNECT_PROBE_DRAIN_BYTES).await;
                 self.connected = true;
+                self.report_ignored_sse_setting();
                 if let Some(ref prefix) = self.config.prefix {
                     self.current_prefix = prefix.trim_matches('/').to_string();
                 }
@@ -6911,6 +6950,7 @@ impl StorageProvider for S3Provider {
                         return match retry.status() {
                             StatusCode::OK => {
                                 self.connected = true;
+                                self.report_ignored_sse_setting();
                                 if let Some(ref prefix) = self.config.prefix {
                                     self.current_prefix = prefix.trim_matches('/').to_string();
                                 }
@@ -17050,6 +17090,55 @@ mod tests {
             .filter(|r| r.method == method)
             .cloned()
             .collect()
+    }
+
+    /// A Tigris profile that carries an SSE setting is told at connect, once,
+    /// that Tigris does not apply it, on the probed connect and on the
+    /// `no_check_bucket` one. A Tigris profile with no SSE setting, and
+    /// another endpoint that asks for SSE-KMS, are told nothing.
+    #[tokio::test]
+    async fn a_tigris_connect_says_an_sse_setting_is_not_applied() {
+        async fn said_at_connect(provider: &mut S3Provider) -> Vec<String> {
+            let warnings = crate::providers::CallWarnings::default();
+            warnings
+                .scope(provider.connect())
+                .await
+                .expect("the double answers the connect probe");
+            warnings.take()
+        }
+
+        let (mut kms, _, _) = tigris_double(&[], TigrisDoubleConfig::default()).await;
+        kms.connected = false;
+        kms.config.sse_mode = Some("aws:kms".to_string());
+        kms.config.sse_kms_key_id = Some("alias/chosen".to_string());
+        let said = said_at_connect(&mut kms).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("SSE-KMS"), "{said:?}");
+        assert!(said[0].contains("not with the chosen KMS key"), "{said:?}");
+
+        let (mut aes, _, _) = tigris_double(&[], TigrisDoubleConfig::default()).await;
+        aes.connected = false;
+        aes.config.sse_mode = Some("AES256".to_string());
+        let said = said_at_connect(&mut aes).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("SSE-S3"), "{said:?}");
+
+        let (mut unchecked, _, _) = tigris_double(&[], TigrisDoubleConfig::default()).await;
+        unchecked.connected = false;
+        unchecked.set_no_check_bucket(true);
+        unchecked.config.sse_mode = Some("aws:kms".to_string());
+        let said = said_at_connect(&mut unchecked).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+
+        let (mut plain, _, _) = tigris_double(&[], TigrisDoubleConfig::default()).await;
+        plain.connected = false;
+        assert!(said_at_connect(&mut plain).await.is_empty());
+
+        let (mut elsewhere, _, _) = tigris_double(&[], TigrisDoubleConfig::default()).await;
+        elsewhere.connected = false;
+        elsewhere.force_tigris = false;
+        elsewhere.config.sse_mode = Some("aws:kms".to_string());
+        assert!(said_at_connect(&mut elsewhere).await.is_empty());
     }
 
     #[test]
