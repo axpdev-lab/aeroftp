@@ -8,7 +8,8 @@ Enforces GitHub Actions cache quota constraints (tracker Requested 76):
    to refs/heads/main or disabled entirely (save-if: false).
 4. build.yml uses the resilient ./.github/actions/apt-install composite action
    in both linux-validate and the Linux leg of build-and-release with
-   cache-prefix: apt-tauri-dev.
+   cache-prefix: apt-tauri-dev, and linux-validate installs libmtp-dev so the
+   Linux MTP backend (cfg mtp_libmtp) is compiled, linted and tested in CI.
 5. Windows workflows purge transient whisper-rs-sys build artifacts before
    cache save to prevent packaging transient C++ build trees.
 6. All workflow YAML files exist and are readable with valid job structure.
@@ -257,6 +258,13 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             "libwebkit2gtk-4.1-dev",
             apt_steps[0]["with"].get("packages", ""),
             f"build.yml step '{apt_steps[0]['name']}' missing libwebkit2gtk-4.1-dev",
+        )
+        # Without libmtp-dev, build.rs leaves cfg mtp_libmtp unset and the
+        # Linux MTP backend is silently neither linted nor tested in CI.
+        self.assertIn(
+            "libmtp-dev",
+            apt_steps[0]["with"].get("packages", "").split(),
+            f"build.yml step '{apt_steps[0]['name']}' in linux-validate missing libmtp-dev",
         )
 
         # Second apt-install belongs to build-and-release and is conditioned to matrix.target == 'linux'

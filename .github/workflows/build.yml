@@ -107,8 +107,13 @@ jobs:
         timeout-minutes: 13
         uses: ./.github/actions/apt-install
         with:
+          # libmtp-dev lets build.rs find the system libmtp and set cfg
+          # `mtp_libmtp`, so the Linux MTP backend
+          # (src/providers/mtp/linux_libmtp.rs) is compiled, linted by the
+          # clippy step and tested by cargo test here. Only this job installs
+          # it: the release legs keep building without libmtp.
           packages: >-
-            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev dbus libacl1-dev libacl1
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev dbus libacl1-dev libacl1 libmtp-dev
           cache-prefix: apt-tauri-dev
 
       - name: Install npm dependencies
