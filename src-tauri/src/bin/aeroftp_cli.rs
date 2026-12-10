@@ -89420,6 +89420,130 @@ mod tests {
         );
     }
 
+    /// T4 / F2: a CLI connect of a profile whose stored answer is "present"
+    /// while the account no longer has a `dav` folder learns "absent" before
+    /// the provider is built. The base path the connect returns and the
+    /// provider's own root are both the account root (a `cd` after connect
+    /// would have moved neither the WebDAV server root nor the base), and the
+    /// certain answer is stored in the account's profile.
+    #[test]
+    fn a_cli_connect_that_learns_absent_opens_the_account_root() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DAV_PRESENT_TO_ABSENT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    // PROPFIND answers by (path, Depth): the endpoint is a
+                    // collection holding one file, and it has no `dav`
+                    // folder (both stat forms 404); anything else 404s.
+                    let collection = |href: &str, children: &[&str]| {
+                        let mut doc = format!(
+                            r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                        );
+                        for name in children {
+                            doc.push_str(&format!(
+                                r#"<d:response><d:href>{href}{name}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                            ));
+                        }
+                        doc.push_str("</d:multistatus>");
+                        doc
+                    };
+                    let mut script = std::collections::HashMap::new();
+                    for path in ["/dav", "/dav/"] {
+                        script.insert((path.to_string(), "0".to_string()), collection(path, &[]));
+                    }
+                    script.insert(
+                        ("/dav/".to_string(), "1".to_string()),
+                        collection("/dav/", &["account-root.txt"]),
+                    );
+                    let script = std::sync::Arc::new(script);
+                    let app = axum::Router::new().fallback(axum::routing::any(
+                        move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                            let script = script.clone();
+                            async move {
+                                use axum::response::IntoResponse;
+                                let depth = headers
+                                    .get("depth")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_string();
+                                match script.get(&(uri.path().to_string(), depth)) {
+                                    Some(body) => (axum::http::StatusCode::MULTI_STATUS, body.clone())
+                                        .into_response(),
+                                    None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                                }
+                            }
+                        },
+                    ));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    tokio::spawn(async move {
+                        axum::serve(listener, app).await.ok();
+                    });
+
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        &[serde_json::json!({
+                            "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                            "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                            "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                            "jianguoyunDavFolder": "present",
+                        })],
+                    )
+                    .unwrap();
+                    up::store_credential_for_user(&store, user, "server_srv_dav", "server", "pw")
+                        .unwrap();
+
+                    let (mut provider, path, _, _) = connect_with_base_path(
+                        "",
+                        &cli,
+                        Some("dav"),
+                        OutputFormat::Text,
+                        false,
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|code| panic!("connect failed with exit code {code}"));
+                    assert_eq!(path, "/", "the base follows the settled start folder");
+                    assert_eq!(provider.pwd().await.unwrap(), "/");
+                    let names: Vec<String> = provider
+                        .list("/")
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|e| e.name)
+                        .collect();
+                    assert_eq!(names, ["account-root.txt"], "the root is the account root");
+                    let stored = up::cli_list_server_profiles_for_user(&store, user).unwrap();
+                    assert_eq!(stored[0]["jianguoyunDavFolder"], "absent");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_connect_that_learns_absent_opens_the_account_root",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
     /// The same profile id saved under two accounts holds different
     /// credentials in each: an export scoped to `--user Bob` while Alice is
     /// active must read Bob's password AND Bob's AWS session token through the

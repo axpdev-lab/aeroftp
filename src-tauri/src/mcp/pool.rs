@@ -1538,6 +1538,44 @@ mod tests {
     /// (path, Depth header): status and body.
     type DavScript = std::collections::HashMap<(String, String), (u16, String)>;
 
+    /// A local WebDAV server answering the scripted PROPFINDs (404 for
+    /// anything unscripted). It stays up until the test's runtime ends: the
+    /// provider the factory returns still has to connect to it.
+    async fn serve_dav_script(script: DavScript) -> std::net::SocketAddr {
+        let script = std::sync::Arc::new(std::sync::Mutex::new(script));
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let script = script.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let depth = headers
+                        .get("depth")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    match script
+                        .lock()
+                        .unwrap()
+                        .get(&(uri.path().to_string(), depth))
+                        .cloned()
+                    {
+                        Some((status, body)) => {
+                            (axum::http::StatusCode::from_u16(status).unwrap(), body)
+                                .into_response()
+                        }
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
     /// The Jianguoyun `dav` probe end to end through the real pool connect:
     /// temp config dir, unlocked test vault, the profile stored for the
     /// active account, a local WebDAV server answering the scripted
@@ -1569,39 +1607,7 @@ mod tests {
             .unwrap()
             .expect("the fixture account")
             .id;
-        let script = std::sync::Arc::new(std::sync::Mutex::new(script));
-        let app = axum::Router::new().fallback(axum::routing::any(
-            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
-                let script = script.clone();
-                async move {
-                    use axum::response::IntoResponse;
-                    let depth = headers
-                        .get("depth")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    match script
-                        .lock()
-                        .unwrap()
-                        .get(&(uri.path().to_string(), depth))
-                        .cloned()
-                    {
-                        Some((status, body)) => {
-                            (axum::http::StatusCode::from_u16(status).unwrap(), body)
-                                .into_response()
-                        }
-                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
-                    }
-                }
-            },
-        ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        // The server stays up until the test's runtime ends: the provider the
-        // factory returns still has to connect to it.
-        let _server = tokio::spawn(async move {
-            axum::serve(listener, app).await.ok();
-        });
+        let addr = serve_dav_script(script).await;
 
         // The stored profile and the one the pool matches name the same
         // endpoint, the local server: `record` refuses an answer probed
@@ -1760,6 +1766,100 @@ mod tests {
         let entries = provider.list("/").await.unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["inside.txt"], "{names:?}");
+    }
+
+    /// T9: the active account switches after the GUI command's gate read
+    /// (under the first account) and before the probe. Everything after the
+    /// gate runs under the one account the factory captures: the provider is
+    /// built from that account's profile and credentials, and the answer lands
+    /// in that account's profile; the first account's profile with the same
+    /// id is left as it was.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_switch_after_the_gate_probes_and_records_under_one_account() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_switch_after_the_gate_probes_and_records_under_one_account",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic dav switch master").unwrap();
+        CredentialStore::unlock_with_master("synthetic dav switch master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let first = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let second = crate::user_partitions::cli_create_user(&store, "Second", None, None, None)
+            .unwrap()
+            .id;
+
+        let mut script = dav_connect_answers();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            script.insert(
+                (path.to_string(), "0".to_string()),
+                (207, dav_collection_doc(path)),
+            );
+        }
+        let addr = serve_dav_script(script).await;
+        // The same profile id in both accounts, told apart by user name.
+        let profile_for = |username: &str| {
+            let mut profile = jgyun_dav_profile(None);
+            profile["host"] = serde_json::json!(format!("http://{addr}/dav"));
+            profile["username"] = serde_json::json!(username);
+            profile
+        };
+        for (user, username) in [(first, "first@b.c"), (second, "second@b.c")] {
+            crate::user_partitions::cli_replace_server_profiles_for_user(
+                &store,
+                user,
+                &[profile_for(username)],
+            )
+            .unwrap();
+            crate::user_partitions::store_credential_for_user(
+                &store,
+                user,
+                "server_srv_dav",
+                "server",
+                "fixture-secret",
+            )
+            .unwrap();
+        }
+
+        // The gate the GUI command runs first, under the first account.
+        crate::user_partitions::cli_set_active_user(&store, first).unwrap();
+        let gate = crate::user_partitions::cli_list_server_profiles_for_user(&store, first)
+            .unwrap()
+            .into_iter()
+            .find(|p| p["id"] == "srv_dav")
+            .unwrap();
+        assert!(crate::jianguoyun_dav_folder::needs_probe(&gate));
+        // The switch lands between the gate and the factory.
+        crate::user_partitions::cli_set_active_user(&store, second).unwrap();
+        let (_provider, _name, _proto, _deadline, settled_profile, user, settled) =
+            create_provider_from_vault("srv_dav", None).await.unwrap();
+
+        assert_eq!(user, Some(second), "the factory captures one account");
+        assert_eq!(settled, Some(true));
+        assert_eq!(settled_profile["username"], "second@b.c");
+        let field = |user| {
+            crate::user_partitions::cli_list_server_profiles_for_user(&store, user)
+                .unwrap()
+                .into_iter()
+                .find(|p| p["id"] == "srv_dav")
+                .unwrap()
+                .get(crate::jianguoyun_dav_folder::FIELD)
+                .cloned()
+        };
+        assert_eq!(field(second), Some(serde_json::json!("present")));
+        assert_eq!(field(first), None, "the gate's account is not written");
+        CredentialStore::clear_cache();
     }
 
     /// F2 (c): a stored "present" the probe cannot confirm (the server

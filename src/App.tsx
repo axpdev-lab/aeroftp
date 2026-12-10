@@ -2813,6 +2813,29 @@ const App: React.FC = () => {
     }
   }, []);
 
+  // A saved connect's preparation (the Jianguoyun `dav` probe, the profile
+  // read and what follows until the connect command) runs under one held
+  // attempt that the next `cancellableConnect` takes over instead of arming a
+  // fresh one. Escape anywhere in that stretch cancels the whole logical
+  // connect: a fresh attempt would reset `connectCancelledRef`, and between the
+  // two attempts no token would be armed at all (Titan review 4604, F4/T10).
+  const heldAttemptRef = useRef<string | null>(null);
+  const holdConnectAttempt = useCallback((): string => {
+    const token = beginConnectAttempt();
+    heldAttemptRef.current = token;
+    return token;
+  }, [beginConnectAttempt]);
+  // Ends a held attempt no connect took over (an early return or a failure
+  // before the connect command); a no-op once `cancellableConnect` took it.
+  const releaseHeldAttempt = useCallback((token: string) => {
+    if (heldAttemptRef.current !== token) return;
+    heldAttemptRef.current = null;
+    endConnectAttempt(token);
+  }, [endConnectAttempt]);
+  // Whether the held attempt was cancelled while it was the live one.
+  const heldAttemptCancelled = (token: string): boolean =>
+    activeConnectTokenRef.current === token && connectCancelledRef.current;
+
   // Every connect in flight, by its connect token, with the connect phase that
   // was current when it began. The backend keeps one provider slot: a connect
   // a newer phase overtook must not install over the newer one's, so a new
@@ -2925,7 +2948,11 @@ const App: React.FC = () => {
     run: (connectToken: string) => Promise<T>,
     receipt?: ConnectReceipt,
   ): Promise<T> => {
-    const token = beginConnectAttempt();
+    // Take over a held preparation attempt (`holdConnectAttempt`): same token,
+    // same cancel state, no gap in which Escape finds nothing armed.
+    const held = heldAttemptRef.current;
+    heldAttemptRef.current = null;
+    const token = held ?? beginConnectAttempt();
     let hardTimer: ReturnType<typeof setTimeout> | null = null;
     // This connect replaces the backend's provider (`replacingBackend`),
     // unless the backend refuses it as cancelled before its install.
@@ -2944,6 +2971,9 @@ const App: React.FC = () => {
       }
     };
     try {
+      // Cancelled while it was held: the connect command is never sent, and
+      // the catch below shows the cancel toast.
+      if (held && connectCancelledRef.current) throw new Error(CONNECT_CANCELLED_MARKER);
       // Race the connect against a hard-timeout deadline so even a backend
       // command that can never answer (a panic strands the IPC resolver) still
       // resolves the UI. The deadline is re-armable so "Keep waiting" extends it.
@@ -9446,6 +9476,9 @@ const App: React.FC = () => {
       // On a 2FA retry, reuse the original attempt's entry (#128) instead of
       // minting a new one, so the single line carries the whole lifecycle.
       const logId = opts?.existingLogId ?? humanLog.logStart('CONNECT', { server: maskedProviderName, protocol: protocolLabel });
+      // The saved connect's held preparation attempt, ended below if no
+      // connect took it over.
+      let heldProbeToken: string | null = null;
 
       try {
         // SEC-P1-06: TOFU host key check for SFTP and SCP (one known_hosts),
@@ -9489,17 +9522,20 @@ const App: React.FC = () => {
         // settle's certain answer is used even when its record failed.
         let qcBound = false;
         if (effectiveParams.savedServerId) {
-          const probeToken = beginConnectAttempt();
+          // Held until `runConnect` takes it over (`holdConnectAttempt`), so
+          // an Escape after the probe answered still stops the connect.
+          const probeToken = holdConnectAttempt();
+          heldProbeToken = probeToken;
           try {
             qcBound = await resolveSavedKeepWritten(effectiveParams.savedServerId, {
               settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, connectToken: probeToken }),
               loadProfiles: () => loadSavedServerProfiles(),
             });
+            if (heldAttemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
           } catch (error) {
+            releaseHeldAttempt(probeToken);
             if (isConnectCancelledError(error)) notify.info(t('toast.connectionCancelled'));
             throw error;
-          } finally {
-            endConnectAttempt(probeToken);
           }
         }
         const resolvedRemoteDir = startAndScope(
@@ -9677,7 +9713,10 @@ const App: React.FC = () => {
           void recordProfileConnectFailure(effectiveParams.savedServerId, error);
         }
       }
-      finally { setLoading(false); }
+      finally {
+        if (heldProbeToken) releaseHeldAttempt(heldProbeToken);
+        setLoading(false);
+      }
       return;
     }
 
@@ -22295,6 +22334,9 @@ const App: React.FC = () => {
                     : providerName;
                   const logId = humanLog.logStart('CONNECT', { server: maskedProviderName, protocol: protocolLabel });
 
+                  // The held preparation attempt of this saved connect, ended
+                  // below if no connect took it over.
+                  let savedHeldProbeToken: string | null = null;
                   try {
                     // Refused before any state change or request (connectStartFolder).
                     const savedProviderStartFolder = connectStartFolder(initialPath, normalizedParams.username);
@@ -22328,20 +22370,23 @@ const App: React.FC = () => {
                     // cancelled probe never reaches `runConnect`.
                     let savedBound = false;
                     if (normalizedParams.savedServerId) {
-                      const probeToken = beginConnectAttempt();
+                      // Held until `runConnect` takes it over, as on the other
+                      // saved-connect path.
+                      const probeToken = holdConnectAttempt();
+                      savedHeldProbeToken = probeToken;
                       try {
                         savedBound = await connectScope.step(() => resolveSavedKeepWritten(normalizedParams.savedServerId, {
                           settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, connectToken: probeToken }),
                           loadProfiles: () => loadSavedServerProfiles(),
                         }));
+                        if (heldAttemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
                       } catch (error) {
+                        releaseHeldAttempt(probeToken);
                         // The catch below stays silent on a cancel because
                         // runConnect toasts it; a cancel here never reached
                         // runConnect, so it is toasted here.
                         if (isConnectCancelledError(error)) notify.info(t('toast.connectionCancelled'));
                         throw error;
-                      } finally {
-                        endConnectAttempt(probeToken);
                       }
                     }
                     const resolvedSavedInitialPath = startAndScope(
@@ -22500,6 +22545,7 @@ const App: React.FC = () => {
                       if (savedId) void recordProfileConnectFailure(savedId, error);
                     }
                   } finally {
+                    if (savedHeldProbeToken) releaseHeldAttempt(savedHeldProbeToken);
                     setLoading(false);
                   }
                   return 'failed' as const;

@@ -9,16 +9,17 @@ import { resolveSavedKeepWritten } from './legacyStartFolder';
 // Both saved-profile connects resolve the keep-written answer through
 // `resolveSavedKeepWritten` (legacyStartFolder.ts): the one-time Jianguoyun
 // `dav` probe first, then the profile list, combined by `keepWrittenForConnect`.
-// Each arms the connect attempt's token before the probe so Escape reaches it
-// (`beginConnectAttempt` / `endConnectAttempt`), and a cancelled probe never
-// reaches `runConnect`.
+// Each holds the connect attempt's token from before the probe until
+// `runConnect` takes it over (`holdConnectAttempt` / `releaseHeldAttempt`), so
+// Escape reaches the probe and everything after it; the behavior is pinned by
+// connectAttemptHold.wiring.test.ts.
 describe('App Jianguoyun dav probe wiring', () => {
     const CONNECTS = [
         { params: 'effectiveParams', bound: 'qcBound' },
         { params: 'normalizedParams', bound: 'savedBound' },
     ];
 
-    it.each(CONNECTS)('resolves $bound through resolveSavedKeepWritten under an armed attempt', ({ params, bound }) => {
+    it.each(CONNECTS)('resolves $bound through resolveSavedKeepWritten under a held attempt', ({ params, bound }) => {
         const call = `resolveSavedKeepWritten(${params}.savedServerId,`;
         const at = app.indexOf(call);
         expect(at, call).toBeGreaterThan(0);
@@ -27,16 +28,17 @@ describe('App Jianguoyun dav probe wiring', () => {
         const block = app.slice(at, at + 700);
         expect(block).toContain(`invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, connectToken: probeToken })`);
         expect(app.slice(Math.max(0, at - 120), at)).toContain(`${bound} = await`);
-        // The attempt is armed before the helper and ended after it, on both paths.
-        const armed = app.lastIndexOf('const probeToken = beginConnectAttempt();', at);
-        const ended = app.indexOf('endConnectAttempt(probeToken);', at);
+        // The attempt is held before the helper and released only on its
+        // failure (a connect takes it over otherwise), on both paths.
+        const armed = app.lastIndexOf('const probeToken = holdConnectAttempt();', at);
+        const ended = app.indexOf('releaseHeldAttempt(probeToken);', at);
         expect(armed, 'arm before resolve').toBeGreaterThan(0);
         expect(armed).toBeLessThan(at);
         expect(ended, 'end after resolve').toBeGreaterThan(at);
     });
 
-    it('arms exactly the two saved-connect probes', () => {
-        expect([...app.matchAll(/const probeToken = beginConnectAttempt\(\);/g)]).toHaveLength(2);
+    it('holds exactly the two saved-connect probes', () => {
+        expect([...app.matchAll(/const probeToken = holdConnectAttempt\(\);/g)]).toHaveLength(2);
         expect([...app.matchAll(/resolveSavedKeepWritten\(/g)]).toHaveLength(2);
     });
 });
