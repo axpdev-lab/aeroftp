@@ -21,7 +21,7 @@ const { users, translate } = vi.hoisted(() => ({
     ],
 }));
 vi.mock('../utils/userPartitions', () => ({
-    addUser: vi.fn(), changeUserPassphrase: vi.fn(), copyUser: vi.fn(), deleteUser: vi.fn(),
+    addUser: vi.fn(), adminResetUserPassphrase: vi.fn(async () => ({})), changeUserPassphrase: vi.fn(), copyUser: vi.fn(), deleteUser: vi.fn(),
     defaultUserIdFromList: vi.fn(() => 1),
     // Shown to switch accounts while alice (an admin) is unlocked: the manager
     // then offers the avatar editor and the password reset.
@@ -196,4 +196,56 @@ it('Escape on the password form goes back to the account list and never reaches 
     } finally {
         window.removeEventListener('keydown', onBehind);
     }
+});
+
+const openManagerAndReset = async () => {
+    await act(async () => root.render(<AccountLockScreen onContinue={vi.fn()} />));
+    await flush();
+    const open = [...screen().querySelectorAll<HTMLButtonElement>('button')]
+        .find(b => b.getAttribute('aria-label') === 'accountLock.newUser')!;
+    await act(async () => open.click());
+    await flush();
+    const manager = document.querySelector<HTMLElement>('[aria-labelledby="users-manage-title"]')!;
+    const resetTrigger = [...manager.querySelectorAll<HTMLButtonElement>('button')]
+        .find(b => b.getAttribute('title') === 'manageUsers.resetPassword')!;
+    await act(async () => resetTrigger.click());
+    await flush();
+    return document.querySelector<HTMLElement>('[aria-labelledby="destructive-reset-title"]')!;
+};
+
+const escapeKey = () => act(async () => {
+    (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+});
+
+it('Escape on the reset dialog closes the dialog, not the account manager', async () => {
+    const reset = await openManagerAndReset();
+    expect(reset).not.toBeNull();
+    await escapeKey();
+    await flush();
+    expect(document.querySelector('[aria-labelledby="destructive-reset-title"]')).toBeNull();
+    expect(document.querySelector('[aria-labelledby="users-manage-title"]')).not.toBeNull();
+});
+
+it('Escape closes neither the reset dialog nor the manager while a reset is submitting', async () => {
+    const { adminResetUserPassphrase } = await import('../utils/userPartitions');
+    vi.mocked(adminResetUserPassphrase).mockImplementation(() => new Promise(() => {}));
+    const reset = await openManagerAndReset();
+    const inputs = [...reset.querySelectorAll('input')] as HTMLInputElement[];
+    const setValue = async (el: HTMLInputElement, value: string) => {
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+    };
+    await setValue(inputs[0], 'RESET');
+    await setValue(inputs[1], 'new-passphrase');
+    await setValue(inputs[2], 'new-passphrase');
+    await act(async () => {
+        reset.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    await escapeKey();
+    await flush();
+    expect(document.querySelector('[aria-labelledby="destructive-reset-title"]')).not.toBeNull();
+    expect(document.querySelector('[aria-labelledby="users-manage-title"]')).not.toBeNull();
 });
