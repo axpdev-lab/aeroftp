@@ -4,12 +4,16 @@
 import { useEffect, type RefObject } from 'react';
 import { isCoveredByLockScreen, keyBelongsElsewhere } from './useGuardedClose';
 
+// Controls with a negative tabindex (the show/hide password eye) are skipped
+// by native Tab, so they must not be the trap's boundary controls either:
+// counting one as "last" leaves a real Tab from the field before it
+// unprevented, and focus walks out of the panel.
 const FOCUSABLE_SELECTOR = [
-    'a[href]',
-    'button:not([disabled])',
-    'input:not([disabled])',
-    'select:not([disabled])',
-    'textarea:not([disabled])',
+    'a[href]:not([tabindex="-1"])',
+    'button:not([disabled]):not([tabindex="-1"])',
+    'input:not([disabled]):not([tabindex="-1"])',
+    'select:not([disabled]):not([tabindex="-1"])',
+    'textarea:not([disabled]):not([tabindex="-1"])',
     '[tabindex]:not([tabindex="-1"])',
 ].join(',');
 

@@ -34,7 +34,7 @@ const tab = (shiftKey = false) => act(async () => {
     (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true }));
 });
 const screen = () => document.querySelector<HTMLElement>('[data-focus-lock="true"]')!;
-const focusables = (scope: Element) => [...scope.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), [href], select, textarea, [tabindex]:not([tabindex="-1"])')];
+const focusables = (scope: Element) => [...scope.querySelectorAll<HTMLElement>('a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])')];
 
 beforeEach(() => {
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -56,8 +56,13 @@ it('moves focus to the password field and keeps Tab inside the lock', async () =
     await flush();
     const lock = screen();
     expect(document.activeElement?.id).toBe('lock-password-input');
+    // Empty password: the submit button is disabled and the eye button has
+    // tabIndex={-1}, so native Tab would skip both and leave the lock; the
+    // trap must wrap from the password field itself.
     const items = focusables(lock);
-    items[items.length - 1].focus();
+    expect(items[items.length - 1].id).toBe('lock-password-input');
+    const password = document.getElementById('lock-password-input')!;
+    password.focus();
     await tab();
     expect(document.activeElement).toBe(items[0]);
     await tab(true);
@@ -75,7 +80,9 @@ it('starts on the TOTP field in TOTP-only mode and keeps Tab inside', async () =
     const lock = screen();
     expect(document.activeElement?.id).toBe('lock-totp-input');
     const items = focusables(lock);
-    items[items.length - 1].focus();
+    expect(items[items.length - 1].id).toBe('lock-totp-input');
+    const totp = document.getElementById('lock-totp-input')!;
+    totp.focus();
     await tab();
     expect(document.activeElement).toBe(items[0]);
     await tab(true);
