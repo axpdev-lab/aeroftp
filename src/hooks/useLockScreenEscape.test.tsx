@@ -8,6 +8,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useLockScreenEscape } from './useLockScreenEscape';
 import { useEscapeClose } from './useEscapeClose';
+import { useGuardedClose } from './useGuardedClose';
 
 vi.mock('../i18n', () => ({ useTranslation: () => (key: string) => key }));
 import { GuardedCloseConfirm } from '../components/GuardedCloseConfirm';
@@ -124,5 +125,45 @@ it('a dialog open in the lock keeps Escape when focus moved to its backdrop', as
     await escape(backdrop);
     expect(onManager).toHaveBeenCalledTimes(1);
     expect(onEscape).not.toHaveBeenCalled();
+    expect(behind).not.toHaveBeenCalled();
+});
+
+// A guarded modal that arrives while the lock is shown (an AeroShare offer)
+// registers its Escape token after the manager's, on top of the shared stack,
+// but sits behind the lock and yields there.
+function GuardedBehind({ onClose }: { onClose: () => void }) {
+    const ref = useRef<HTMLDivElement>(null);
+    useGuardedClose({ guard: null, onClose, escape: true });
+    return (
+        <div ref={ref} role="dialog" aria-modal="true" id="offer">
+            <button id="offer-button">offer</button>
+        </div>
+    );
+}
+
+it('a covered guarded modal on top of the stack does not block Escape for the dialog inside the lock', async () => {
+    const onEscape = vi.fn();
+    const onManager = vi.fn();
+    const onOffer = vi.fn();
+    await act(async () => root.render(
+        <>
+            <LockWithManager onEscape={onEscape} onManager={onManager} />
+            <GuardedBehind onClose={onOffer} />
+        </>,
+    ));
+    // Focus inside the manager: Escape closes the manager, not the covered offer.
+    const button = document.getElementById('manager-button')!;
+    button.focus();
+    await escape(button);
+    expect(onManager).toHaveBeenCalledTimes(1);
+    expect(onOffer).not.toHaveBeenCalled();
+    expect(onEscape).not.toHaveBeenCalled();
+    expect(behind).not.toHaveBeenCalled();
+    // Focus on the manager's backdrop: same.
+    const backdrop = document.getElementById('manager-backdrop')!;
+    backdrop.focus();
+    await escape(backdrop);
+    expect(onManager).toHaveBeenCalledTimes(2);
+    expect(onOffer).not.toHaveBeenCalled();
     expect(behind).not.toHaveBeenCalled();
 });

@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { useCallback, useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react';
-import { isCoveredByLockScreen, joinEscapeStack, topOfEscapeStack } from './useGuardedClose';
+import { isCoveredByLockScreen, isLockScreenShown, joinEscapeStack, topOfEscapeStack, walkEscapeStackTopDown } from './useGuardedClose';
 
 interface Owner {
     ref: RefObject<HTMLElement | null>;
@@ -14,9 +14,31 @@ interface Owner {
  *  one is open (isEscapeClaimed) and keeps one order for every modal. */
 const owners = new Map<symbol, Owner>();
 
+/** The token that may take Escape now. Outside a lock that is the plain stack
+ *  top. While a lock screen is shown, only a dialog of this hook inside the
+ *  lock may take it: a modal that registered behind the lock (an offer
+ *  arriving while locked) yields under the lock and must not block the
+ *  visible dialog inside it. */
+function topEscapeToken(): symbol | undefined {
+    const top = topOfEscapeStack();
+    if (top === undefined || !isLockScreenShown()) return top;
+    const lock = document.querySelector('[data-focus-lock="true"]');
+    let eligible: symbol | undefined;
+    walkEscapeStackTopDown((token) => {
+        const owner = owners.get(token);
+        const element = owner?.ref.current;
+        if (owner && element && !!lock && lock.contains(element)) {
+            eligible = token;
+            return true;
+        }
+        return false;
+    });
+    return eligible;
+}
+
 /** The dialog of this hook on top of the Escape stack, when the top is one. */
 function topOwner(): Owner | undefined {
-    const top = topOfEscapeStack();
+    const top = topEscapeToken();
     return top === undefined ? undefined : owners.get(top);
 }
 
@@ -53,7 +75,7 @@ export function useEscapeClose(
         owners.set(token, { ref, run: () => onEscapeRef.current() });
         const onKey = (event: KeyboardEvent) => {
             if (event.key !== 'Escape' || event.defaultPrevented) return;
-            if (topOfEscapeStack() !== token) return;
+            if (topEscapeToken() !== token) return;
             if (isCoveredByLockScreen(ref.current)) return;
             event.preventDefault();
             onEscapeRef.current();
