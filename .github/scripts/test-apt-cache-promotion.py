@@ -120,6 +120,42 @@ class OnlyUpgradeInput(unittest.TestCase):
         run = re.search(r"^\s*run: \|\n(.*)$", step, re.M | re.S).group(1)
         self.assertNotIn("${{", run)
 
+    def run_composite_install(self, only_upgrade):
+        step = install_step()
+        run = re.search(r"^\s*run: \|\n(.*)$", step, re.M | re.S).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            record = root / "record"
+            recorder = root / "apt-install.sh"
+            recorder.write_text(
+                "#!/bin/bash\n"
+                "printf '%s|%s|%s\\n' \"$#\" \"$*\" \"${APT_SKIP_UPDATE:-}\" > \"$RECORD\"\n",
+                encoding="utf-8",
+            )
+            recorder.chmod(0o755)
+            env = dict(
+                os.environ,
+                GITHUB_ACTION_PATH=str(root),
+                APT_BUDGET_SECONDS="720",
+                APT_PACKAGES="libgtk-3-0 libglib2.0-0",
+                APT_ONLY_UPGRADE=only_upgrade,
+                APT_SKIP_UPDATE="true",
+                RECORD=str(record),
+            )
+            done = subprocess.run(["bash", "-c", run], env=env, cwd=root, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return record.read_text(encoding="utf-8")
+
+    def test_upgrade_mode_dispatch_reaches_helper(self):
+        self.assertEqual(
+            self.run_composite_install("true"),
+            "5|install --no-remove --only-upgrade libgtk-3-0 libglib2.0-0|true\n",
+        )
+        self.assertEqual(
+            self.run_composite_install("false"),
+            "3|install libgtk-3-0 libglib2.0-0|true\n",
+        )
+
     def test_skip_update_defaults_off_and_is_forwarded(self):
         text = (ACTION_DIR / "action.yml").read_text()
         self.assertRegex(text, r"  skip-update:\n[\s\S]*?    default: 'false'")
