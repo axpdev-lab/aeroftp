@@ -14330,6 +14330,8 @@ fn load_active_user_profiles(
     cli: &Cli,
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
 ) -> Result<Vec<serde_json::Value>, String> {
+    #[cfg(test)]
+    tests::PROFILE_LIST_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let target = profile_target(cli, store)?;
     load_profiles_of(cli, store, &target)
 }
@@ -33166,7 +33168,25 @@ async fn connect_with_base_path(
             }
             (config, path)
         }
-        None => resolve_url_or_profile_with(url, cli, profile_override, format)?,
+        // The saved profile resolved above: its config is translated from
+        // that same snapshot, so the `dav` probe below can never pair one
+        // profile's probe rule with another profile's config (a list
+        // reordered between two reads, review on #1712). A URL beside
+        // `--profile` still goes through `resolve_url_or_profile_with`, which
+        // refuses it.
+        None => match saved_profile_for_settle.as_ref() {
+            Some(profile) if !(cli.profile.is_some() && url.contains("://")) => {
+                let store = match open_vault(cli) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        print_error(format, &e, 5);
+                        return Err(5);
+                    }
+                };
+                profile_value_to_provider_config(profile, &store, cli, format)?
+            }
+            _ => resolve_url_or_profile_with(url, cli, profile_override, format)?,
+        },
     };
     let metadata = ConnectMetadata::from_config(&config);
     let url_target = config.extra.get("url_target").cloned();
@@ -85345,6 +85365,10 @@ mod isolated_cli;
 
 #[cfg(test)]
 mod tests {
+    /// How many times `load_active_user_profiles` read the profile list.
+    pub(super) static PROFILE_LIST_READS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
     #[test]
     fn update_notice_points_store_builds_at_the_store() {
         assert_eq!(
@@ -89507,6 +89531,7 @@ mod tests {
                     up::store_credential_for_user(&store, user, "server_srv_dav", "server", "pw")
                         .unwrap();
 
+                    let reads_before = PROFILE_LIST_READS.load(std::sync::atomic::Ordering::SeqCst);
                     let (mut provider, path, _, _) = connect_with_base_path(
                         "",
                         &cli,
@@ -89517,6 +89542,13 @@ mod tests {
                     )
                     .await
                     .unwrap_or_else(|code| panic!("connect failed with exit code {code}"));
+                    // One snapshot of the profile list: the profile the probe
+                    // rule matched is the one the config is built from.
+                    assert_eq!(
+                        PROFILE_LIST_READS.load(std::sync::atomic::Ordering::SeqCst) - reads_before,
+                        1,
+                        "the connect read the profile list once"
+                    );
                     assert_eq!(path, "/", "the base follows the settled start folder");
                     assert_eq!(provider.pwd().await.unwrap(), "/");
                     let names: Vec<String> = provider

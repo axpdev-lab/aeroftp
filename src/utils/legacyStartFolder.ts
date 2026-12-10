@@ -148,9 +148,12 @@ export interface SavedKeepWrittenDeps {
  * once first (its certain answer is recorded and also returned, so it is used
  * even when the record failed), then the profile list is read and
  * [`keepWrittenForConnect`] combines the fresh answer with the stored one. A
- * connect with no saved profile keeps nothing; a list that cannot be read
- * keeps the folder, as the folder is then kept as the profile wrote it. A
- * cancelled settle propagates: the connect must not go on.
+ * certain answer stands on its own when the list cannot be read or no longer
+ * holds the profile (the probe never runs for a profile with an enabled
+ * binding). With no answer, a connect with no saved profile keeps nothing and
+ * a list that cannot be read keeps the folder, as the folder is then kept as
+ * the profile wrote it. A cancelled settle propagates: the connect must not
+ * go on.
  */
 export const resolveSavedKeepWritten = async (
     savedServerId: string | undefined,
@@ -162,9 +165,13 @@ export const resolveSavedKeepWritten = async (
         return null;
     });
     const profiles = await deps.loadProfiles().catch(() => null);
-    if (!profiles) return true;
-    const profile = profiles.find((p) => p.id === savedServerId);
-    return profile ? keepWrittenForConnect(answer, profile) : false;
+    const profile = profiles?.find((p) => p.id === savedServerId);
+    if (profile) return keepWrittenForConnect(answer, profile);
+    // A certain answer came from a profile the probe rule matched, and the
+    // rule excludes an enabled binding: it stands when the list cannot be
+    // read or no longer holds the profile.
+    if (answer !== null) return answer;
+    return !profiles;
 };
 
 /**

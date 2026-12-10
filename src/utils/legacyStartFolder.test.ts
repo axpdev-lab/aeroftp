@@ -152,16 +152,30 @@ describe('resolveSavedKeepWritten', () => {
             settle: async () => { throw new Error('vault locked'); },
             loadProfiles: async () => [stored],
         })).resolves.toBe(true);
-        // A list that cannot be read counts as keeping the folder.
+        // With no answer, a list that cannot be read counts as keeping the folder.
         await expect(resolveSavedKeepWritten('srv_dav', {
             settle: async () => null,
             loadProfiles: async () => { throw new Error('vault locked'); },
         })).resolves.toBe(true);
-        // A profile that is not in the list keeps nothing.
+        // With no answer, a profile that is not in the list keeps nothing.
         await expect(resolveSavedKeepWritten('srv_missing', {
-            settle: async () => true,
+            settle: async () => null,
             loadProfiles: async () => [davProfile],
         })).resolves.toBe(false);
+    });
+
+    it('keeps a certain answer when the list cannot be read or no longer holds the profile', async () => {
+        // The probe runs only for a profile with no enabled binding, so the
+        // server's answer stands on its own.
+        const unreadable = async () => { throw new Error('vault locked'); };
+        await expect(resolveSavedKeepWritten('srv_dav', { settle: async () => false, loadProfiles: unreadable }))
+            .resolves.toBe(false);
+        await expect(resolveSavedKeepWritten('srv_dav', { settle: async () => true, loadProfiles: unreadable }))
+            .resolves.toBe(true);
+        await expect(resolveSavedKeepWritten('srv_missing', { settle: async () => true, loadProfiles: async () => [davProfile] }))
+            .resolves.toBe(true);
+        await expect(resolveSavedKeepWritten('srv_missing', { settle: async () => false, loadProfiles: async () => [davProfile] }))
+            .resolves.toBe(false);
     });
 
     it('propagates a connect cancellation: the connect must not go on', async () => {

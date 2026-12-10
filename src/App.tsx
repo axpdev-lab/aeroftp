@@ -9542,13 +9542,16 @@ const App: React.FC = () => {
           heldProbeToken = probeToken;
           try {
             qcBound = await resolveSavedKeepWritten(effectiveParams.savedServerId, {
-              settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, connectToken: probeToken }),
+              settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: { host: effectiveParams.server ?? null, username: effectiveParams.username ?? null }, connectToken: probeToken }),
               loadProfiles: () => loadSavedServerProfiles(),
             });
             if (attemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
           } catch (error) {
             releaseHeldAttempt(probeToken);
-            if (isConnectCancelledError(error)) notify.info(t('toast.connectionCancelled'));
+            if (isConnectCancelledError(error)) {
+              humanLog.updateEntry(logId, { status: 'cancelled' });
+              notify.info(t('toast.connectionCancelled'));
+            }
             throw error;
           }
         }
@@ -9703,8 +9706,12 @@ const App: React.FC = () => {
       } catch (error) {
         // W3.1: a user-initiated cancel is not a failure. runConnect already
         // showed the calm "cancelled" toast; skip the error path and the
-        // connect-failure marker. finally still re-enables the form.
-        if (isConnectCancelledError(error)) return;
+        // connect-failure marker. finally still re-enables the form. Its
+        // CONNECT row is settled as cancelled, not left running.
+        if (isConnectCancelledError(error)) {
+          humanLog.updateEntry(logId, { status: 'cancelled' });
+          return;
+        }
         // Same for a listing aborted from the panel spinner's Cancel: the login
         // itself succeeded, so a "connection failed" toast and a failure marker
         // on the saved-server card would both be lies. cancelRemoteNavigation is
@@ -22396,7 +22403,7 @@ const App: React.FC = () => {
                       savedHeldProbeToken = probeToken;
                       try {
                         savedBound = await connectScope.step(() => resolveSavedKeepWritten(normalizedParams.savedServerId, {
-                          settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, connectToken: probeToken }),
+                          settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: { host: normalizedParams.server ?? null, username: normalizedParams.username ?? null }, connectToken: probeToken }),
                           loadProfiles: () => loadSavedServerProfiles(),
                         }));
                         if (attemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
@@ -22404,8 +22411,12 @@ const App: React.FC = () => {
                         releaseHeldAttempt(probeToken);
                         // The catch below stays silent on a cancel because
                         // runConnect toasts it; a cancel here never reached
-                        // runConnect, so it is toasted here.
-                        if (isConnectCancelledError(error)) notify.info(t('toast.connectionCancelled'));
+                        // runConnect, so it is toasted here. Its CONNECT row
+                        // is settled as cancelled, not left running.
+                        if (isConnectCancelledError(error)) {
+                          humanLog.updateEntry(logId, { status: 'cancelled' });
+                          notify.info(t('toast.connectionCancelled'));
+                        }
                         throw error;
                       }
                     }
@@ -22544,7 +22555,11 @@ const App: React.FC = () => {
                     // report 'failed': a bare return reaches performConnect as
                     // undefined, which it maps to 'connected', leaving the GUI
                     // controller waiting on a commit that will never happen.
-                    if (isConnectCancelledError(error)) return 'failed' as const;
+                    // Its CONNECT row is settled as cancelled, not left running.
+                    if (isConnectCancelledError(error)) {
+                      humanLog.updateEntry(logId, { status: 'cancelled' });
+                      return 'failed' as const;
+                    }
                     // Nor is a listing aborted from the panel spinner's Cancel.
                     if (isListingCancelled(error)) return 'failed' as const;
                     // Issue #128: surface dedicated 2FA prompt for MEGA / Filen / Internxt.

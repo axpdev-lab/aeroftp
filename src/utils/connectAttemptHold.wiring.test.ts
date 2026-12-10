@@ -66,13 +66,14 @@ interface Script {
 
 const invoke = vi.fn();
 const notify = { info: vi.fn(), error: vi.fn(), warning: vi.fn() };
-let calls: { command: string; token?: string }[];
+const humanLog = { updateEntry: vi.fn(), log: vi.fn() };
+let calls: { command: string; token?: string; expectedEndpoint?: unknown }[];
 let pendingSettles: Map<string, ReturnType<typeof deferred<boolean | null>>>;
 
 const flowSource = (block: string) => `async (connectPhase, s) => {
   const outerInvoke = invoke;
   const invokeForFlow = (command, args) => outerInvoke(command, command === 'settle_saved_jianguoyun_dav_folder' ? { ...args, settle: s.settle } : args);
-  let effectiveParams = { savedServerId: 'srv_dav', providerId: 'jianguoyun', server: 'https://dav.jianguoyun.com/dav' };
+  let effectiveParams = { savedServerId: 'srv_dav', providerId: 'jianguoyun', server: 'https://dav.jianguoyun.com/dav', username: 'a@b.c' };
   const normalizedParams = effectiveParams;
   const connectScope = new ConnectScope();
   const loadSavedServerProfiles = () => s.loadProfiles();
@@ -121,7 +122,7 @@ return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, 
         CONNECT_HARD_TIMEOUT_MS: 120000,
         replacingBackend: () => () => undefined,
         logger: { debug: vi.fn() },
-        humanLog: { updateEntry: vi.fn(), log: vi.fn() },
+        humanLog,
         logId: 'log-1',
         invoke, notify, t: (key: string) => key,
         CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
@@ -154,10 +155,11 @@ beforeEach(() => {
     calls = [];
     pendingSettles = new Map();
     notify.info.mockReset();
+    humanLog.updateEntry.mockReset();
     invoke.mockReset();
-    invoke.mockImplementation(async (command: string, args: { token?: string; connectToken?: string; params?: { connectToken: string }; settle?: () => Promise<boolean | null> }) => {
+    invoke.mockImplementation(async (command: string, args: { token?: string; connectToken?: string; params?: { connectToken: string }; settle?: () => Promise<boolean | null>; expectedEndpoint?: unknown }) => {
         const token = args?.token ?? args?.connectToken ?? args?.params?.connectToken;
-        calls.push({ command, token });
+        calls.push({ command, token, expectedEndpoint: args?.expectedEndpoint });
         if (command === 'cancel_connection') {
             // The backend aborts a probe still registered under the token.
             pendingSettles.get(token!)?.reject(new Error(CONNECT_CANCELLED_MARKER));
@@ -185,6 +187,15 @@ describe.each(PATHS.map((p, index) => ({ ...p, index })))('$name: one cancellati
         expect(sent('provider_connect')).toHaveLength(0);
         expect(notify.info).toHaveBeenCalledTimes(1);
         expect(activeConnectTokenRef.current).toBeNull();
+        // The CONNECT row is settled, not left running.
+        expect(humanLog.updateEntry).toHaveBeenCalledWith('log-1', { status: 'cancelled' });
+    });
+
+    it('asks the probe about the endpoint this connect opens', async () => {
+        const { flows } = await build();
+        await flows[index](1, { settle: async () => true, loadProfiles: async () => PROFILES, prepare: async () => {} });
+        expect(sent('settle_saved_jianguoyun_dav_folder')[0].expectedEndpoint)
+            .toEqual({ host: 'https://dav.jianguoyun.com/dav', username: 'a@b.c' });
     });
 
     it('Escape after the probe answered, during the profile read, stops the connect', async () => {
@@ -338,5 +349,20 @@ describe('the MEGAcmd preflight borrows the held attempt', () => {
         const block = app.slice(from, app.indexOf("invoke<string>('mega_webdav_url'", from) + 200);
         expect(block).toContain('heldToken: string | null = null');
         expect(block).toContain('heldToken ? { token: heldToken, keep: true } : undefined');
+    });
+});
+
+describe('a cancelled saved connect settles its CONNECT row', () => {
+    it('both saved-connect paths mark the row cancelled when the connect was cancelled after the probe', () => {
+        // The cancel `runConnect` reports reaches each path's outer catch; the
+        // row the path opened must not stay running (CodeRabbit on #1712).
+        expect(app).toContain(`        if (isConnectCancelledError(error)) {
+          humanLog.updateEntry(logId, { status: 'cancelled' });
+          return;
+        }`);
+        expect(app).toContain(`                    if (isConnectCancelledError(error)) {
+                      humanLog.updateEntry(logId, { status: 'cancelled' });
+                      return 'failed' as const;
+                    }`);
     });
 });

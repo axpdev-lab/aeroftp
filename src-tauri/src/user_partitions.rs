@@ -11649,12 +11649,40 @@ pub(crate) fn read_legacy_server_profiles_blob(
     serde_json::from_str(&raw).map_err(|e| format!("Failed to parse profiles: {e}"))
 }
 
+/// The endpoint a GUI connect is about to open, sent with the settle request:
+/// the answer describes the stored profile the factory read, so it is
+/// returned only when that profile still names this endpoint.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettleEndpoint {
+    pub host: Option<String>,
+    pub username: Option<String>,
+}
+
+impl SettleEndpoint {
+    /// Whether `profile` names this endpoint: the same server URL and user,
+    /// compared as written (a Quick Connect form edited to another path, or a
+    /// profile edited to another server after the form was filled, does not).
+    pub fn describes(&self, profile: &Value) -> bool {
+        let field = |key: &str| profile.get(key).and_then(|v| v.as_str());
+        field("host") == self.host.as_deref() && field("username") == self.username.as_deref()
+    }
+
+    /// The settle's answer for this endpoint: the answer probed for
+    /// `settled_profile` when that profile names this endpoint, else None.
+    pub fn answer(&self, settled_profile: &Value, settled: Option<bool>) -> Option<bool> {
+        settled.filter(|_| self.describes(settled_profile))
+    }
+}
+
 /// Ask the server once whether the Jianguoyun account behind
 /// `saved_server_id` has a real top-level `dav` folder and record the answer
 /// in the profile (`jianguoyun_dav_folder`), so the start-folder readers keep
 /// a real one as written. The GUI calls it before reading the start folder
 /// of a saved connect. `Ok(None)` when the profile does not match the probe
-/// rule, so no connection is opened for it.
+/// rule, so no connection is opened for it, and when the profile the probe
+/// ran for no longer names `expected_endpoint`: that answer is recorded for
+/// the profile but says nothing about the endpoint this connect opens.
 ///
 /// The probe runs inside `mcp::pool::create_provider_from_vault`, which
 /// captures the active account once and shares it between the profile read,
@@ -11663,6 +11691,7 @@ pub(crate) fn read_legacy_server_profiles_blob(
 #[tauri::command]
 pub async fn settle_saved_jianguoyun_dav_folder(
     saved_server_id: String,
+    expected_endpoint: SettleEndpoint,
     connect_token: Option<String>,
     cancel_registry: tauri::State<'_, crate::provider_commands::ConnectionCancelRegistry>,
 ) -> Result<Option<bool>, String> {
@@ -11679,18 +11708,36 @@ pub async fn settle_saved_jianguoyun_dav_folder(
     }
     // The factory builds (but does not connect) the real provider on the
     // settled start folder; only its probe answer is needed here, and the
-    // unconnected provider is dropped. The wait is abortable under the
-    // connect token the frontend armed for this attempt: an Escape drops the
-    // in-flight probe instead of leaving the connect waiting on it.
-    crate::provider_commands::run_cancellable_connect(
+    // unconnected provider is dropped.
+    settle_detached(
         cancel_registry.inner(),
         connect_token.as_deref(),
         async move {
-            let (_provider, .., settled) =
+            let (_provider, _, _, _, settled_profile, _, settled) =
                 crate::mcp::pool::create_provider_from_vault(&saved_server_id, None).await?;
-            Ok(settled)
+            Ok(expected_endpoint.answer(&settled_profile, settled))
         },
     )
+    .await
+}
+
+/// Runs the settle on a task of its own and waits for it under the connect
+/// token: an Escape ends the wait at once, even while the answer's write
+/// waits for the profile-list lock (up to a minute, on its own thread), and
+/// the write still finishes in the background, as the answer is certain.
+pub(crate) async fn settle_detached<F>(
+    cancel_registry: &crate::provider_commands::ConnectionCancelRegistry,
+    connect_token: Option<&str>,
+    settle: F,
+) -> Result<Option<bool>, String>
+where
+    F: std::future::Future<Output = Result<Option<bool>, String>> + Send + 'static,
+{
+    let task = tokio::spawn(settle);
+    crate::provider_commands::run_cancellable_connect(cancel_registry, connect_token, async move {
+        task.await
+            .map_err(|e| format!("Jianguoyun dav probe task failed: {e}"))?
+    })
     .await
 }
 
@@ -13655,6 +13702,72 @@ pub(crate) fn wait_for_the_session_without_reserving<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    /// Escape ends a settle whose answer's write waits for the profile-list
+    /// lock: the write waits as `ProfileListLock::acquire_within` does (a
+    /// blocking wait on a runtime worker, `block_in_place`), and the cancel
+    /// returns well before that wait is over (review on #1712).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn escape_ends_a_settle_whose_record_waits_for_the_profile_list_lock() {
+        let registry =
+            std::sync::Arc::new(crate::provider_commands::ConnectionCancelRegistry::default());
+        let canceller = registry.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            canceller.cancel("settle-token");
+        });
+        let started = std::time::Instant::now();
+        let outcome = super::settle_detached(&registry, Some("settle-token"), async {
+            tokio::task::block_in_place(|| std::thread::sleep(std::time::Duration::from_secs(4)));
+            Ok(Some(true))
+        })
+        .await;
+        assert_eq!(
+            outcome,
+            Err(crate::provider_commands::CONNECT_CANCELLED.to_string())
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the cancel waited for the write: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The settle answer is returned only for the endpoint the connect opens.
+    #[test]
+    fn a_settle_answer_describes_only_the_endpoint_it_was_probed_for() {
+        let profile = serde_json::json!({
+            "host": "https://dav.jianguoyun.com/dav",
+            "username": "user@example.test",
+        });
+        let endpoint = |host: &str, username: &str| super::SettleEndpoint {
+            host: Some(host.to_string()),
+            username: Some(username.to_string()),
+        };
+        assert!(
+            endpoint("https://dav.jianguoyun.com/dav", "user@example.test").describes(&profile)
+        );
+        assert!(
+            !endpoint("https://dav.jianguoyun.com/two/dav", "user@example.test")
+                .describes(&profile)
+        );
+        assert!(
+            !endpoint("https://dav.jianguoyun.com/dav", "other@example.test").describes(&profile)
+        );
+        assert!(!super::SettleEndpoint {
+            host: None,
+            username: None
+        }
+        .describes(&profile));
+        // The probe's answer for that profile reaches only a connect to it.
+        let same = endpoint("https://dav.jianguoyun.com/dav", "user@example.test");
+        let other = endpoint("https://dav.jianguoyun.com/two/dav", "user@example.test");
+        assert_eq!(same.answer(&profile, Some(true)), Some(true));
+        assert_eq!(same.answer(&profile, Some(false)), Some(false));
+        assert_eq!(other.answer(&profile, Some(true)), None);
+        assert_eq!(other.answer(&profile, Some(false)), None);
+        assert_eq!(same.answer(&profile, None), None);
+    }
+
     use super::*;
     use rusqlite::params;
     use serde_json::json;

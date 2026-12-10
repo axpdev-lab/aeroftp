@@ -5123,6 +5123,12 @@ impl WebDavProvider {
         let mut buf = Vec::new();
         let mut current_tag: Option<String> = None;
         let mut in_resourcetype = false;
+        // Whether `resourcetype` came back in a propstat whose status is 2xx:
+        // a failed propstat (403, 500) carries an empty `resourcetype` that
+        // says nothing about the resource, so "not a collection" is only
+        // known when the server confirmed the property (RESOURCETYPE_CONFIRMED).
+        let mut propstat_has_resourcetype = false;
+        let mut propstat_status = String::new();
 
         loop {
             match reader.read_event_into(&mut buf) {
@@ -5130,8 +5136,13 @@ impl WebDavProvider {
                 Ok(Event::Start(ref e)) => {
                     let local = local_name(e.name().as_ref());
                     match local.as_str() {
+                        "propstat" => {
+                            propstat_has_resourcetype = false;
+                            propstat_status.clear();
+                        }
                         "resourcetype" => {
                             in_resourcetype = true;
+                            propstat_has_resourcetype = true;
                         }
                         "collection" if in_resourcetype => {
                             props.insert("_is_collection".to_string(), "true".to_string());
@@ -5146,11 +5157,20 @@ impl WebDavProvider {
                     if local == "collection" && in_resourcetype {
                         props.insert("_is_collection".to_string(), "true".to_string());
                     }
+                    if local == "resourcetype" {
+                        propstat_has_resourcetype = true;
+                    }
                 }
                 Ok(Event::End(ref e)) => {
                     let local = local_name(e.name().as_ref());
                     if local == "resourcetype" {
                         in_resourcetype = false;
+                    }
+                    if local == "propstat"
+                        && propstat_has_resourcetype
+                        && propstat_status_is_success(&propstat_status)
+                    {
+                        props.insert(RESOURCETYPE_CONFIRMED.to_string(), "true".to_string());
                     }
                     if current_tag.as_deref() == Some(local.as_str()) {
                         current_tag = None;
@@ -5166,6 +5186,9 @@ impl WebDavProvider {
                 Ok(Event::Text(ref e)) => {
                     if let Some(ref tag) = current_tag {
                         let raw = e.as_ref().to_string();
+                        if tag == "status" {
+                            propstat_status.push_str(&raw);
+                        }
                         if !raw.trim().is_empty() {
                             if tag == "iscollection" && raw.trim() == "1" {
                                 props.insert("_is_collection".to_string(), "true".to_string());
@@ -5204,6 +5227,20 @@ impl WebDavProvider {
         }
         Ok(props)
     }
+}
+
+/// Set in a [`RemoteEntry`]'s `metadata` by `stat` when the server returned
+/// `resourcetype` in a propstat with a 2xx status, so `is_dir == false` is
+/// the server's answer and not an unreadable property.
+pub const RESOURCETYPE_CONFIRMED: &str = "dav:resourcetype-confirmed";
+
+/// Whether a propstat `status` line (`HTTP/1.1 200 OK`) reports a 2xx.
+fn propstat_status_is_success(status: &str) -> bool {
+    status
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .is_some_and(|code| (200..300).contains(&code))
 }
 
 #[derive(Debug, PartialEq)]
@@ -6907,6 +6944,10 @@ impl StorageProvider for WebDavProvider {
 
                     let props = self.extract_xml_properties(&xml, path)?;
                     let is_dir = props.contains_key("_is_collection");
+                    let mut metadata = HashMap::new();
+                    if props.contains_key(RESOURCETYPE_CONFIRMED) {
+                        metadata.insert(RESOURCETYPE_CONFIRMED.to_string(), "true".to_string());
+                    }
                     let size: u64 = props
                         .get("getcontentlength")
                         .and_then(|s| s.parse().ok())
@@ -6931,7 +6972,7 @@ impl StorageProvider for WebDavProvider {
                         is_symlink: false,
                         link_target: None,
                         mime_type,
-                        metadata: Default::default(),
+                        metadata,
                     });
                 }
                 StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED => {
@@ -12354,6 +12395,102 @@ exit 1
         assert_eq!(
             provider.router_hint(),
             crate::transfer_router::ProviderHint::WebDavNextcloud
+        );
+    }
+
+    /// `resourcetype` is confirmed only by a 2xx propstat: a 200 empty
+    /// `resourcetype` is a regular file the server described, a 403 one is a
+    /// property it did not return, which says nothing about the type.
+    #[test]
+    fn resourcetype_is_confirmed_only_by_a_successful_propstat() {
+        let provider = WebDavProvider::new(test_config("https://example.com"))
+            .expect("Failed to create WebDavProvider");
+        let doc = |propstats: &str| {
+            format!(
+                r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav</d:href>{propstats}</d:response></d:multistatus>"#
+            )
+        };
+        let file_ok = doc(
+            r#"<d:propstat><d:prop><d:resourcetype/><d:getcontentlength>3</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#,
+        );
+        let props = provider.extract_xml_properties(&file_ok, "/dav").unwrap();
+        assert!(!props.contains_key("_is_collection"));
+        assert!(props.contains_key(RESOURCETYPE_CONFIRMED));
+
+        let type_forbidden = doc(
+            r#"<d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"#,
+        );
+        let props = provider
+            .extract_xml_properties(&type_forbidden, "/dav")
+            .unwrap();
+        assert!(!props.contains_key("_is_collection"));
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+
+        let type_failed = doc(
+            r#"<d:propstat><d:prop><d:resourcetype></d:resourcetype></d:prop><d:status>HTTP/1.1 500 Internal Server Error</d:status></d:propstat>"#,
+        );
+        let props = provider
+            .extract_xml_properties(&type_failed, "/dav")
+            .unwrap();
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+
+        let dir_ok = doc(
+            r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#,
+        );
+        let props = provider.extract_xml_properties(&dir_ok, "/dav").unwrap();
+        assert!(props.contains_key("_is_collection"));
+        assert!(props.contains_key(RESOURCETYPE_CONFIRMED));
+    }
+
+    /// The Jianguoyun `dav` probe through a real `stat`: a regular file whose
+    /// `resourcetype` a 200 propstat returned is a certain "no folder"; the
+    /// same answer with `resourcetype` in a 403 propstat is unknown, so the
+    /// stored answer is not overwritten with "absent".
+    #[tokio::test]
+    async fn the_dav_probe_reads_a_file_as_absent_only_when_the_type_was_returned() {
+        use axum::response::IntoResponse;
+        async fn probe_with(propstats: &'static str) -> Option<bool> {
+            let app = axum::Router::new().fallback(axum::routing::any(move || async move {
+                (
+                    axum::http::StatusCode::MULTI_STATUS,
+                    format!(
+                        r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav</d:href>{propstats}</d:response></d:multistatus>"#
+                    ),
+                )
+                    .into_response()
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let mut provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+            provider.connected = true;
+            let answer = crate::jianguoyun_dav_folder::probe(&mut provider).await;
+            server.abort();
+            answer
+        }
+        assert_eq!(
+            probe_with(
+                r#"<d:propstat><d:prop><d:resourcetype/><d:getcontentlength>3</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#
+            )
+            .await,
+            Some(false)
+        );
+        assert_eq!(
+            probe_with(
+                r#"<d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"#
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            probe_with(
+                r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#
+            )
+            .await,
+            Some(true)
         );
     }
 

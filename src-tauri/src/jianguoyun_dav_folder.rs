@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 use crate::credential_store::CredentialStore;
+use crate::providers::webdav::RESOURCETYPE_CONFIRMED;
 use crate::providers::{ProviderConfig, ProviderError, ProviderFactory, StorageProvider};
 use crate::user_partitions as users;
 
@@ -35,11 +36,15 @@ pub fn needs_probe(profile: &Value) -> bool {
 
 /// The server's certain answer, or None when there is none: `stat` on `/dav`
 /// tells a real folder (`is_dir`) from a regular file of the same name
-/// (a certain "no folder"), a `NotFound` is a certain "no folder", and any
-/// other error leaves the stored value as it was.
+/// (a certain "no folder" only when the server confirmed `resourcetype` in
+/// a 2xx propstat, [`RESOURCETYPE_CONFIRMED`]: a failed propstat leaves the
+/// type unread), a `NotFound` is a certain "no folder", and any other error
+/// leaves the stored value as it was.
 pub async fn probe(provider: &mut dyn StorageProvider) -> Option<bool> {
     match provider.stat("/dav").await {
-        Ok(entry) => Some(entry.is_dir),
+        Ok(entry) if entry.is_dir => Some(true),
+        Ok(entry) if entry.metadata.contains_key(RESOURCETYPE_CONFIRMED) => Some(false),
+        Ok(_) => None,
         Err(ProviderError::NotFound(_)) => Some(false),
         Err(_) => None,
     }
@@ -176,8 +181,12 @@ mod tests {
     enum StatScript {
         /// A directory named `dav`: a certain "present".
         Dir,
-        /// A regular file named `dav`: a certain "absent".
+        /// A regular file named `dav`, its `resourcetype` confirmed by a
+        /// 2xx propstat: a certain "absent".
         File,
+        /// Not a collection, but `resourcetype` came back in a failed
+        /// propstat: unknown.
+        TypeUnread,
         /// `NotFound`: a certain "absent".
         Missing,
         /// A connect failure: unknown.
@@ -278,7 +287,14 @@ mod tests {
         async fn stat(&mut self, p: &str) -> Result<RemoteEntry, ProviderError> {
             match self.stat {
                 StatScript::Dir => Ok(RemoteEntry::directory("dav".into(), p.into())),
-                StatScript::File => Ok(RemoteEntry::file("dav".into(), p.into(), 3)),
+                StatScript::File => {
+                    let mut entry = RemoteEntry::file("dav".into(), p.into(), 3);
+                    entry
+                        .metadata
+                        .insert(RESOURCETYPE_CONFIRMED.to_string(), "true".to_string());
+                    Ok(entry)
+                }
+                StatScript::TypeUnread => Ok(RemoteEntry::file("dav".into(), p.into(), 0)),
                 StatScript::Missing => Err(ProviderError::NotFound(p.into())),
                 StatScript::ConnectFails => Err(ProviderError::ConnectionFailed("down".into())),
                 StatScript::AuthFails => Err(ProviderError::AuthenticationFailed("denied".into())),
@@ -375,7 +391,9 @@ mod tests {
         assert_eq!(probe(&mut file).await, Some(false));
         let mut missing = ProbeProvider::scripted(StatScript::Missing);
         assert_eq!(probe(&mut missing).await, Some(false));
+        // A failed `resourcetype` propstat says nothing about the type.
         for stat in [
+            StatScript::TypeUnread,
             StatScript::ConnectFails,
             StatScript::AuthFails,
             StatScript::ServerFails,

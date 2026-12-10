@@ -24,9 +24,10 @@ describe('App Jianguoyun dav probe wiring', () => {
         const at = app.indexOf(call);
         expect(at, call).toBeGreaterThan(0);
         // The probe invoke carries the armed attempt's token, so a cancel
-        // reaches the backend probe.
-        const block = app.slice(at, at + 700);
-        expect(block).toContain(`invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, connectToken: probeToken })`);
+        // reaches the backend probe, and the endpoint this connect opens, so
+        // an answer for another endpoint is not applied to it.
+        const block = app.slice(at, at + 800);
+        expect(block).toContain(`invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: { host: ${params}.server ?? null, username: ${params}.username ?? null }, connectToken: probeToken })`);
         expect(app.slice(Math.max(0, at - 120), at)).toContain(`${bound} = await`);
         // The attempt is held before the helper and released only on its
         // failure (a connect takes it over otherwise), on both paths.
