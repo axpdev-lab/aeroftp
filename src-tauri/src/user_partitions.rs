@@ -3811,6 +3811,14 @@ fn relocate_secret_key_dual(
             None => get_user_credential_for(conn, root_key, source_user_id, source_key),
         };
         match secret {
+            Ok(None)
+                if another_account_holds_row(conn, source_user_id, source_key).unwrap_or(true) =>
+            {
+                // Another account's row makes this absence ambiguous: report
+                // the secret as not copied and never delete the shared source.
+                tracing::warn!("Relocate: {source_key} is withheld by another account");
+                copied = false;
+            }
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!("Relocate: {source_key} could not be read: {e}");
@@ -15197,6 +15205,63 @@ mod tests {
         assert_eq!(
             read(target.id, "oauth_dropbox_new").as_deref(),
             Some("token")
+        );
+    }
+
+    /// An ambiguous absence is not an empty source: Copy reports the withheld
+    /// secret, and Move neither loses that report nor deletes the shared vault.
+    #[test]
+    fn a_withheld_relocation_secret_is_not_copied_or_deleted() {
+        let _guard = test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let store = throwaway_vault(dir.path());
+        let mut conn = open_or_init_path(dir.path().join("partitions.db")).expect("open");
+        let root = store.derive_user_partition_wrapping_key();
+        migrate_legacy_payloads(&mut conn, Some("[]"), None, &root).expect("seed");
+        let source = nonprofile_secret_owner(&conn).unwrap().unwrap();
+        let other = create_passphrase_less_user(&mut conn, &root, "Other", None, None).unwrap();
+        let target = create_passphrase_less_user(&mut conn, &root, "Target", None, None).unwrap();
+        clear_user_session();
+        store.store("server_old", "other-secret").unwrap();
+        set_user_credential_for(
+            &conn,
+            &root,
+            other.id,
+            "server_old",
+            "server",
+            "other-secret",
+        )
+        .unwrap();
+        let relocation = |moved: bool| ProfileRelocation {
+            source_profile_id: "old".into(),
+            new_profile_id: "new".into(),
+            profile_name: "P".into(),
+            target_user_id: target.id,
+            moved,
+            inserted: true,
+            already_present: false,
+            protocol: "sftp".into(),
+            secrets_not_copied: Vec::new(),
+        };
+        // Run both before asserting: the original bug both hides Copy's missing
+        // secret and deletes the shared source during Move.
+        let copy_missing =
+            relocate_server_credential_dual(&conn, &store, &root, source, &relocation(false), None);
+        let move_missing =
+            relocate_server_credential_dual(&conn, &store, &root, source, &relocation(true), None);
+        assert_eq!(copy_missing, vec!["server_new".to_string()]);
+        assert_eq!(move_missing, vec!["server_new".to_string()]);
+        assert_eq!(store.get("server_old").unwrap(), "other-secret");
+        assert_eq!(
+            get_user_credential_for(&conn, &root, target.id, "server_new").unwrap(),
+            None
+        );
+        assert_eq!(
+            get_user_credential_for(&conn, &root, other.id, "server_old")
+                .unwrap()
+                .map(|value| value.to_string())
+                .as_deref(),
+            Some("other-secret")
         );
     }
 
