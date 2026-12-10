@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import appSource from '../App.tsx?raw';
 import cases from '../shared/start-and-scope-cases.json';
 import type { ServerProfile } from '../types';
-import { profileKeepsWrittenStart, profileScanRoot, profileStartAndScope, startAndScope } from './legacyStartFolder';
+import { keepWrittenForConnect, profileKeepsWrittenStart, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, startAndScope } from './legacyStartFolder';
+import { CONNECT_CANCELLED_MARKER } from './connectCancel';
 import { profileOverlayScope } from './cryptScope';
 import { aeroCloudBase, profileRoot } from '../components/CloudSetupWizard';
 
@@ -97,6 +98,82 @@ describe('profileKeepsWrittenStart', () => {
     });
 });
 
+describe('keepWrittenForConnect', () => {
+    const base = { initialPath: '/dav/', providerId: 'jianguoyun', host: 'https://dav.jianguoyun.com/dav', username: 'a@b.c' } as ServerProfile;
+
+    it('uses the certain probe answer over the stored field, the stored field only when there is none', () => {
+        // A fresh "absent" beats a stale stored "present" (the record failed).
+        expect(keepWrittenForConnect(false, { ...base, jianguoyunDavFolder: 'present' })).toBe(false);
+        expect(keepWrittenForConnect(true, { ...base, jianguoyunDavFolder: 'absent' })).toBe(true);
+        expect(keepWrittenForConnect(true, base)).toBe(true);
+        expect(keepWrittenForConnect(false, base)).toBe(false);
+        // No answer: the stored field decides, as before.
+        expect(keepWrittenForConnect(null, { ...base, jianguoyunDavFolder: 'present' })).toBe(true);
+        expect(keepWrittenForConnect(null, { ...base, jianguoyunDavFolder: 'absent' })).toBe(false);
+        expect(keepWrittenForConnect(null, base)).toBe(false);
+        // An enabled binding keeps the folder whatever the answer says.
+        const bound = { ...base, aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt' } } as ServerProfile;
+        expect(keepWrittenForConnect(false, bound)).toBe(true);
+        expect(keepWrittenForConnect(null, bound)).toBe(true);
+    });
+});
+
+describe('resolveSavedKeepWritten', () => {
+    const davProfile = {
+        id: 'srv_dav', name: 'Dav', host: 'https://dav.jianguoyun.com/dav', port: 443,
+        protocol: 'webdav', providerId: 'jianguoyun', username: 'a@b.c', initialPath: '/dav/',
+    } as ServerProfile;
+
+    it('reads the profiles only after the settle answer lands, and a "present" answer keeps /dav', async () => {
+        let release!: (answer: boolean | null) => void;
+        const settle = vi.fn(() => new Promise<boolean | null>((resolve) => { release = resolve; }));
+        const loadProfiles = vi.fn(async () => [davProfile]);
+        const pending = resolveSavedKeepWritten('srv_dav', { settle, loadProfiles });
+        await Promise.resolve();
+        expect(settle).toHaveBeenCalledWith('srv_dav');
+        expect(loadProfiles).not.toHaveBeenCalled();
+        release(true);
+        await expect(pending).resolves.toBe(true);
+        expect(loadProfiles).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps nothing for a connect with no saved profile, without calling either dependency', async () => {
+        const settle = vi.fn(async () => true);
+        const loadProfiles = vi.fn(async () => [davProfile]);
+        await expect(resolveSavedKeepWritten(undefined, { settle, loadProfiles })).resolves.toBe(false);
+        expect(settle).not.toHaveBeenCalled();
+        expect(loadProfiles).not.toHaveBeenCalled();
+    });
+
+    it('reads a settle failure and an unreadable list the way the old closure did', async () => {
+        const stored = { ...davProfile, jianguoyunDavFolder: 'present' as const };
+        // A probe that fails for any reason but a cancel falls back to the stored field.
+        await expect(resolveSavedKeepWritten('srv_dav', {
+            settle: async () => { throw new Error('vault locked'); },
+            loadProfiles: async () => [stored],
+        })).resolves.toBe(true);
+        // A list that cannot be read counts as keeping the folder.
+        await expect(resolveSavedKeepWritten('srv_dav', {
+            settle: async () => null,
+            loadProfiles: async () => { throw new Error('vault locked'); },
+        })).resolves.toBe(true);
+        // A profile that is not in the list keeps nothing.
+        await expect(resolveSavedKeepWritten('srv_missing', {
+            settle: async () => true,
+            loadProfiles: async () => [davProfile],
+        })).resolves.toBe(false);
+    });
+
+    it('propagates a connect cancellation: the connect must not go on', async () => {
+        const loadProfiles = vi.fn(async () => [davProfile]);
+        await expect(resolveSavedKeepWritten('srv_dav', {
+            settle: async () => { throw new Error(CONNECT_CANCELLED_MARKER); },
+            loadProfiles,
+        })).rejects.toThrow(CONNECT_CANCELLED_MARKER);
+        expect(loadProfiles).not.toHaveBeenCalled();
+    });
+});
+
 describe('profileScanRoot', () => {
     it('scans the root when the start folder is a legacy Nextcloud root, not the legacy path again', () => {
         expect(profileScanRoot('/remote.php/dav/files/alice/', 'murena', 'alice', 'https://murena.io', false)).toBe('/');
@@ -137,8 +214,9 @@ describe('the GUI connects', () => {
         expect(block).toMatch(new RegExp(
             `const ${start} = startAndScope\\(\\s*${template},\\s*null,\\s*${params}\\.providerId,\\s*${params}\\.username,\\s*${params}\\.server,\\s*${bound},\\s*\\)\\.start;`,
         ));
-        // The keep-written answer is read from the saved profile behind the connect.
-        expect(block).toMatch(new RegExp(`const ${bound} = await .*savedKeepsWrittenStart\\(${params}\\.savedServerId\\)`));
+        // The keep-written answer is resolved by the shared helper, which
+        // probes the saved profile's server before reading the profile list.
+        expect(block).toMatch(new RegExp(`${bound} = await .*resolveSavedKeepWritten\\(${params}\\.savedServerId`));
         expect(block).toContain(`buildProviderParams(${params}, ${start}`);
     });
 

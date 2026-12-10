@@ -4,13 +4,20 @@
 //! data, so the connect asks the server and saves the answer in the profile.
 
 use serde_json::Value;
+use std::time::Duration;
 
 use crate::credential_store::CredentialStore;
-use crate::providers::StorageProvider;
+use crate::providers::{ProviderConfig, ProviderError, ProviderFactory, StorageProvider};
 use crate::user_partitions as users;
 
 /// The derived profile key: "present" or "absent"; missing means unknown.
 pub const FIELD: &str = "jianguoyunDavFolder";
+
+/// How long each phase of the pre-connect probe may take (its connect, then
+/// its `stat`): best effort only, it must never delay a connect noticeably.
+/// A timeout writes nothing and the current rule (the stored answer, or the
+/// old-preset fallback) decides the start folder.
+pub const PROBE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Whether a saved profile keeps its written start folder: an encrypted
 /// folder is bound, or the server said the account has a real `dav` folder.
@@ -26,11 +33,16 @@ pub fn needs_probe(profile: &Value) -> bool {
     crate::profile_loader::profile_needs_jianguoyun_dav_probe(profile)
 }
 
-/// The server's certain answer, or None when there is none: only a `true`
-/// or a `false` (a 404 the provider maps to `Ok(false)`) is an answer; any
-/// error leaves the stored value as it was.
+/// The server's certain answer, or None when there is none: `stat` on `/dav`
+/// tells a real folder (`is_dir`) from a regular file of the same name
+/// (a certain "no folder"), a `NotFound` is a certain "no folder", and any
+/// other error leaves the stored value as it was.
 pub async fn probe(provider: &mut dyn StorageProvider) -> Option<bool> {
-    provider.exists("/dav").await.ok()
+    match provider.stat("/dav").await {
+        Ok(entry) => Some(entry.is_dir),
+        Err(ProviderError::NotFound(_)) => Some(false),
+        Err(_) => None,
+    }
 }
 
 /// Set the field on an in-memory profile.
@@ -38,17 +50,29 @@ pub fn apply(profile: &mut Value, present: bool) {
     profile[FIELD] = Value::from(if present { "present" } else { "absent" });
 }
 
-/// Store the answer in the saved profile `profile_id`: the same list writer
-/// and lock as `profile_auth::materialize_github_metadata`
+/// Store the answer in the saved profile `probed` names: the same list
+/// writer and lock as `profile_auth::materialize_github_metadata`
 /// (`src-tauri/src/profile_auth.rs`): `users::cli_update_server_profiles_for_user`
 /// for a user account, else the legacy `config_server_profiles` list under
-/// `users::ProfileListLock`.
+/// `users::ProfileListLock`. The write happens only while the stored profile
+/// still names the endpoint the probe ran against (`providerId`, `host`,
+/// `username`, `initialPath`): an edit that landed during the probe makes
+/// the answer about another endpoint, so nothing is written.
 pub fn record(
     store: &CredentialStore,
     user_id: Option<i64>,
-    profile_id: &str,
+    probed: &Value,
     present: bool,
 ) -> Result<(), String> {
+    let profile_id = probed.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let same_endpoint = |profile: &Value| {
+        ["providerId", "host", "username", "initialPath"]
+            .iter()
+            .all(|key| {
+                profile.get(key).and_then(|v| v.as_str())
+                    == probed.get(key).and_then(|v| v.as_str())
+            })
+    };
     let write = |profiles: &mut Vec<Value>| {
         let Some(profile) = profiles
             .iter_mut()
@@ -56,6 +80,12 @@ pub fn record(
         else {
             return false;
         };
+        if !same_endpoint(profile) {
+            tracing::debug!(
+                "jianguoyun dav probe: profile {profile_id} changed endpoint during the probe; answer not recorded"
+            );
+            return false;
+        }
         apply(profile, present);
         true
     };
@@ -94,13 +124,46 @@ pub async fn settle(
     if !needs_probe(profile) {
         return None;
     }
-    let answer = probe(provider).await?;
-    let profile_id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    if let Err(e) = record(store, user_id, profile_id, answer) {
+    // The probe is best effort: past the deadline it answers "unknown",
+    // which writes nothing and leaves the stored value (or the old-preset
+    // fallback) to decide the start folder.
+    let answer = tokio::time::timeout(PROBE_DEADLINE, probe(provider))
+        .await
+        .ok()??;
+    if let Err(e) = record(store, user_id, profile, answer) {
         tracing::warn!("Could not record the Jianguoyun dav folder answer: {e}");
     }
     apply(profile, answer);
     Some(answer)
+}
+
+/// Ask the server, on a short-lived connection at the account root, whether
+/// the account has a real top-level `dav` folder, before the real provider
+/// is built, so the real provider opens the right root from the start. Only
+/// for profiles that need it (`needs_probe`); each phase is bounded by
+/// [`PROBE_DEADLINE`]. The caller recomputes the start folder from the
+/// (possibly updated) profile afterwards.
+pub async fn settle_before_connect(
+    config: &ProviderConfig,
+    store: &CredentialStore,
+    user_id: Option<i64>,
+    profile: &mut Value,
+) -> Option<bool> {
+    if !needs_probe(profile) {
+        return None;
+    }
+    let mut probe_config = config.clone();
+    probe_config.initial_path = Some("/".to_string());
+    let Ok(mut provider) = ProviderFactory::create(&probe_config) else {
+        return None;
+    };
+    let connected = tokio::time::timeout(PROBE_DEADLINE, provider.connect()).await;
+    if !matches!(connected, Ok(Ok(()))) {
+        return None;
+    }
+    let answer = settle(provider.as_mut(), store, user_id, profile).await;
+    let _ = provider.disconnect().await;
+    answer
 }
 
 #[cfg(test)]
@@ -109,11 +172,37 @@ mod tests {
     use crate::providers::{ProviderError, ProviderType, RemoteEntry};
     use async_trait::async_trait;
 
-    /// The smallest provider the probe needs: `exists` answers what the test
+    /// What `stat` answers the probe, scripted per test.
+    enum StatScript {
+        /// A directory named `dav`: a certain "present".
+        Dir,
+        /// A regular file named `dav`: a certain "absent".
+        File,
+        /// `NotFound`: a certain "absent".
+        Missing,
+        /// A connect failure: unknown.
+        ConnectFails,
+        /// An auth failure: unknown.
+        AuthFails,
+        /// A server error: unknown.
+        ServerFails,
+        /// A timeout: unknown.
+        TimesOut,
+        /// A `stat` that never answers inside the deadline.
+        Stalls,
+    }
+
+    /// The smallest provider the probe needs: `stat` answers what the test
     /// scripts, everything else is unreachable.
     struct ProbeProvider {
-        answer: Result<bool, ProviderError>,
+        stat: StatScript,
         cds: Vec<String>,
+    }
+
+    impl ProbeProvider {
+        fn scripted(stat: StatScript) -> Self {
+            Self { stat, cds: vec![] }
+        }
     }
 
     #[async_trait]
@@ -186,26 +275,26 @@ mod tests {
         async fn prepare_file_move(&mut self, _path: &str) -> Result<(), ProviderError> {
             Err(ProviderError::NotSupported("move".into()))
         }
-        async fn stat(&mut self, _p: &str) -> Result<RemoteEntry, ProviderError> {
-            Err(ProviderError::NotFound(_p.to_string()))
+        async fn stat(&mut self, p: &str) -> Result<RemoteEntry, ProviderError> {
+            match self.stat {
+                StatScript::Dir => Ok(RemoteEntry::directory("dav".into(), p.into())),
+                StatScript::File => Ok(RemoteEntry::file("dav".into(), p.into(), 3)),
+                StatScript::Missing => Err(ProviderError::NotFound(p.into())),
+                StatScript::ConnectFails => Err(ProviderError::ConnectionFailed("down".into())),
+                StatScript::AuthFails => Err(ProviderError::AuthenticationFailed("denied".into())),
+                StatScript::ServerFails => Err(ProviderError::ServerError("500".into())),
+                StatScript::TimesOut => Err(ProviderError::Timeout),
+                StatScript::Stalls => {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    Ok(RemoteEntry::directory("dav".into(), p.into()))
+                }
+            }
         }
         async fn size(&mut self, _p: &str) -> Result<u64, ProviderError> {
             Err(ProviderError::NotFound(_p.to_string()))
         }
         async fn exists(&mut self, _p: &str) -> Result<bool, ProviderError> {
-            match &self.answer {
-                Ok(v) => Ok(*v),
-                Err(e) => Err(match e {
-                    ProviderError::NotFound(p) => ProviderError::NotFound(p.clone()),
-                    ProviderError::ConnectionFailed(m) => {
-                        ProviderError::ConnectionFailed(m.clone())
-                    }
-                    ProviderError::AuthenticationFailed(m) => {
-                        ProviderError::AuthenticationFailed(m.clone())
-                    }
-                    _ => ProviderError::ServerError("scripted".into()),
-                }),
-            }
+            Err(ProviderError::NotSupported("exists".into()))
         }
         async fn keep_alive(&mut self) -> Result<(), ProviderError> {
             Ok(())
@@ -278,28 +367,58 @@ mod tests {
 
     #[tokio::test]
     async fn probe_returns_only_certain_answers() {
-        let mut yes = ProbeProvider {
-            answer: Ok(true),
-            cds: vec![],
-        };
-        assert_eq!(probe(&mut yes).await, Some(true));
-        let mut no = ProbeProvider {
-            answer: Ok(false),
-            cds: vec![],
-        };
-        assert_eq!(probe(&mut no).await, Some(false));
-        for answer in [
-            Err(ProviderError::ConnectionFailed("down".into())),
-            Err(ProviderError::AuthenticationFailed("denied".into())),
-            Err(ProviderError::ServerError("500".into())),
-            Err(ProviderError::Timeout),
+        // A directory is "present"; a regular file of the same name and a
+        // NotFound are both a certain "absent".
+        let mut dir = ProbeProvider::scripted(StatScript::Dir);
+        assert_eq!(probe(&mut dir).await, Some(true));
+        let mut file = ProbeProvider::scripted(StatScript::File);
+        assert_eq!(probe(&mut file).await, Some(false));
+        let mut missing = ProbeProvider::scripted(StatScript::Missing);
+        assert_eq!(probe(&mut missing).await, Some(false));
+        for stat in [
+            StatScript::ConnectFails,
+            StatScript::AuthFails,
+            StatScript::ServerFails,
+            StatScript::TimesOut,
         ] {
-            let mut provider = ProbeProvider {
-                answer,
-                cds: vec![],
-            };
+            let mut provider = ProbeProvider::scripted(stat);
             assert_eq!(probe(&mut provider).await, None);
         }
+    }
+
+    /// A `stat` that outlives the deadline is an unknown answer: `settle`
+    /// returns None and writes nothing, so the stored value stays as it was.
+    #[tokio::test(start_paused = true)]
+    async fn settle_gives_up_when_the_probe_outlives_the_deadline() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "jianguoyun_dav_folder::tests::settle_gives_up_when_the_probe_outlives_the_deadline",
+        ) {
+            return;
+        }
+        let _guard = users::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic dav deadline fixture").unwrap();
+        CredentialStore::unlock_with_master("synthetic dav deadline fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        users::init_or_migrate_cli(&store).unwrap();
+        let profile = candidate(serde_json::json!({ FIELD: "present" }));
+        store
+            .store(
+                "config_server_profiles",
+                &serde_json::to_string(&vec![profile.clone()]).unwrap(),
+            )
+            .unwrap();
+        let mut provider = ProbeProvider::scripted(StatScript::Stalls);
+        let mut profile = profile;
+        assert_eq!(
+            settle(&mut provider, &store, None, &mut profile).await,
+            None
+        );
+        assert_eq!(profile[FIELD], Value::from("present"));
+        let raw = store.get("config_server_profiles").unwrap();
+        let profiles: Vec<Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(profiles[0][FIELD], Value::from("present"));
+        CredentialStore::clear_cache();
     }
 
     /// `settle` on a real store in the isolated fixture child: the certain
@@ -325,7 +444,7 @@ mod tests {
         rt.block_on(async {
             async fn run(
                 store: &CredentialStore,
-                answer: Result<bool, ProviderError>,
+                stat: StatScript,
                 field: Option<&str>,
             ) -> (Option<bool>, Value, Option<String>) {
                 let mut profile = candidate(serde_json::json!({}));
@@ -338,10 +457,7 @@ mod tests {
                         &serde_json::to_string(&vec![profile.clone()]).unwrap(),
                     )
                     .unwrap();
-                let mut provider = ProbeProvider {
-                    answer,
-                    cds: vec![],
-                };
+                let mut provider = ProbeProvider::scripted(stat);
                 let got = settle(&mut provider, store, None, &mut profile).await;
                 let raw = store.get("config_server_profiles").unwrap();
                 let profiles: Vec<Value> = serde_json::from_str(&raw).unwrap();
@@ -352,26 +468,52 @@ mod tests {
                 (got, profile, stored)
             }
 
-            // Certain answers: recorded and applied.
-            let (got, profile, stored) = run(&store, Ok(true), None).await;
+            // Certain answers: recorded and applied. A directory is "present";
+            // a regular file named `dav` and a NotFound are both "absent".
+            let (got, profile, stored) = run(&store, StatScript::Dir, None).await;
             assert_eq!(got, Some(true));
             assert_eq!(profile[FIELD], Value::from("present"));
             assert_eq!(stored.as_deref(), Some("present"));
-            let (got, profile, stored) = run(&store, Ok(false), Some("present")).await;
-            assert_eq!(got, Some(false));
-            assert_eq!(profile[FIELD], Value::from("absent"));
-            assert_eq!(stored.as_deref(), Some("absent"));
+            for stat in [StatScript::File, StatScript::Missing] {
+                let (got, profile, stored) = run(&store, stat, Some("present")).await;
+                assert_eq!(got, Some(false));
+                assert_eq!(profile[FIELD], Value::from("absent"));
+                assert_eq!(stored.as_deref(), Some("absent"));
+            }
 
             // An error answer: nothing recorded, nothing applied, a stored
             // "present" stays "present".
-            for answer in [
-                Err(ProviderError::ConnectionFailed("down".into())),
-                Err(ProviderError::AuthenticationFailed("denied".into())),
+            for stat in [
+                StatScript::ConnectFails,
+                StatScript::AuthFails,
+                StatScript::ServerFails,
+                StatScript::TimesOut,
             ] {
-                let (got, profile, stored) = run(&store, answer, Some("present")).await;
+                let (got, profile, stored) = run(&store, stat, Some("present")).await;
                 assert_eq!(got, None);
                 assert_eq!(profile[FIELD], Value::from("present"));
                 assert_eq!(stored.as_deref(), Some("present"));
+            }
+
+            // The endpoint moved while the probe ran: the stored profile
+            // names another host, so the answer is not recorded (the
+            // in-memory profile still gets it for this connect).
+            {
+                let mut probed = candidate(serde_json::json!({}));
+                probed["host"] = Value::from("https://elsewhere.example/dav");
+                store
+                    .store(
+                        "config_server_profiles",
+                        &serde_json::to_string(&vec![candidate(serde_json::json!({}))]).unwrap(),
+                    )
+                    .unwrap();
+                let mut provider = ProbeProvider::scripted(StatScript::Dir);
+                let got = settle(&mut provider, &store, None, &mut probed).await;
+                assert_eq!(got, Some(true));
+                assert_eq!(probed[FIELD], Value::from("present"));
+                let raw = store.get("config_server_profiles").unwrap();
+                let profiles: Vec<Value> = serde_json::from_str(&raw).unwrap();
+                assert!(profiles[0].get(FIELD).is_none());
             }
 
             // A profile that does not match the old-preset rule is never
@@ -384,10 +526,7 @@ mod tests {
                     &serde_json::to_string(&vec![other.clone()]).unwrap(),
                 )
                 .unwrap();
-            let mut provider = ProbeProvider {
-                answer: Ok(true),
-                cds: vec![],
-            };
+            let mut provider = ProbeProvider::scripted(StatScript::Dir);
             assert_eq!(settle(&mut provider, &store, None, &mut other).await, None);
             let raw = store.get("config_server_profiles").unwrap();
             let profiles: Vec<Value> = serde_json::from_str(&raw).unwrap();

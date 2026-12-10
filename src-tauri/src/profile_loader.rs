@@ -387,7 +387,7 @@ pub fn profile_start_and_scope(profile: &serde_json::Value) -> StartAndScope {
 /// Whether a saved profile matches [`is_legacy_jianguoyun_dav`] with only an
 /// encrypted folder bound as "keep written", whatever
 /// `jianguoyunDavFolder` says: the connect then asks the server whether a
-/// real `dav` folder exists (`jianguoyun_dav_folder::settle`).
+/// real `dav` folder exists (`jianguoyun_dav_folder::settle_before_connect`).
 pub(crate) fn profile_needs_jianguoyun_dav_probe(profile: &serde_json::Value) -> bool {
     let text = |pointer: &str| {
         profile

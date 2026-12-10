@@ -31546,7 +31546,7 @@ pub(crate) fn redact_imported_server(
     // outside `prepare_import`.
     let mut sanitized_options = s.options.clone();
     let _ = extract_and_strip_inline_s3_session_token(&mut sanitized_options);
-    serde_json::json!({
+    let mut profile = serde_json::json!({
         "id": s.id,
         "name": s.name,
         "host": s.host,
@@ -31591,9 +31591,17 @@ pub(crate) fn redact_imported_server(
         // creds restored above (or prompts normally if the export omitted them).
         "persistModeCredentials": s.persist_mode_credentials,
         // The Jianguoyun `dav` probe answer is a fact about the server
-        // account: it round-trips verbatim like the overlay binding.
+        // account: it round-trips verbatim like the overlay binding, and a
+        // profile without one emits no key at all, so an overwrite keeps the
+        // stored answer instead of writing a null over it.
         "jianguoyunDavFolder": s.jianguoyun_dav_folder,
-    })
+    });
+    if s.jianguoyun_dav_folder.is_none() {
+        if let Some(object) = profile.as_object_mut() {
+            object.remove("jianguoyunDavFolder");
+        }
+    }
+    profile
 }
 
 // ============ Full Keystore Export/Import =====
@@ -32513,6 +32521,22 @@ mod per_profile_vault_keys_tests {
             std::slice::from_ref(&overwritten),
         );
         assert_eq!(existing[0]["jianguoyunDavFolder"], "present");
+        // A profile the probe never answered emits no key at all, never a
+        // null an overwrite could write over a stored answer.
+        let silent = super::redact_imported_server(
+            &crate::profile_export::ServerProfileExport {
+                id: "srv_dav".to_string(),
+                name: "Dav".to_string(),
+                host: "https://dav.jianguoyun.com/dav".to_string(),
+                port: 443,
+                username: "a@b.c".to_string(),
+                protocol: Some("webdav".to_string()),
+                jianguoyun_dav_folder: None,
+                ..Default::default()
+            },
+            &restored,
+        );
+        assert!(silent.get("jianguoyunDavFolder").is_none(), "{silent}");
     }
 
     #[test]

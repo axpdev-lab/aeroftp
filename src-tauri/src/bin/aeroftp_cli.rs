@@ -33004,8 +33004,9 @@ async fn connect_with_base_path(
     i32,
 > {
     // The saved profile this connect resolved, kept for the Jianguoyun
-    // `dav` probe after connect (`settle` below). A synthesized profile is
-    // not a saved one and never records an answer.
+    // `dav` probe before the provider is built (`settle_before_connect`
+    // below). A synthesized profile is not a saved one and never records an
+    // answer.
     let mut saved_profile_for_settle: Option<serde_json::Value> = None;
 
     // Check if the selected profile points to an OAuth provider - handle separately
@@ -33140,7 +33141,7 @@ async fn connect_with_base_path(
         }
     }
 
-    let (config, mut path) = match synth_profile {
+    let (mut config, mut path) = match synth_profile {
         // Synthesized (in-memory) profile: same translation as a saved one, so
         // the fan-out cannot drift from the normal connect path. The credential
         // is still read from the vault under the value's own `id`.
@@ -33169,6 +33170,34 @@ async fn connect_with_base_path(
     };
     let metadata = ConnectMetadata::from_config(&config);
     let url_target = config.extra.get("url_target").cloned();
+
+    // Jianguoyun `dav` probe, before the real provider exists: a saved
+    // profile that matches the old-preset rule gets a short-lived connection
+    // at the account root that asks the server whether a real top-level `dav`
+    // folder exists, records a certain answer in the profile and applies it
+    // to this in-memory copy. The provider is then built on the settled
+    // start folder, so its `server_root` opens where the files are; a `cd`
+    // after connect could never move that root.
+    if let Some(profile) = saved_profile_for_settle.as_mut() {
+        if let Ok(store) = open_vault(cli) {
+            let user_id = scoped_credential_user_id(cli, &store);
+            // `path` follows the settled start only when it was the profile's
+            // own start folder: a path the user typed stays as typed.
+            let start_before = profile_connect_start(profile).ok();
+            let settled = ftp_client_gui_lib::jianguoyun_dav_folder::settle_before_connect(
+                &config, &store, user_id, profile,
+            )
+            .await;
+            if settled.is_some() {
+                if let Ok(start) = profile_connect_start(profile) {
+                    config.initial_path = Some(start.clone());
+                    if start_before.as_deref() == Some(path.as_str()) {
+                        path = start;
+                    }
+                }
+            }
+        }
+    }
 
     dump_connection_info(cli, &config);
 
@@ -33211,35 +33240,6 @@ async fn connect_with_base_path(
         let code = provider_error_to_exit_code(&e);
         print_error(format, &connect_failure_message(&e), code);
         return Err(code);
-    }
-
-    // Jianguoyun `dav` probe: a saved profile that matches the old-preset
-    // rule asks the server once whether the account has a real top-level
-    // `dav` folder. A certain answer is recorded in the profile and this
-    // connect lands in it; any error leaves the stored value as it was.
-    if let Some(mut profile) = saved_profile_for_settle {
-        if let Ok(store) = open_vault(cli) {
-            let user_id = scoped_credential_user_id(cli, &store);
-            if let Some(present) = ftp_client_gui_lib::jianguoyun_dav_folder::settle(
-                provider.as_mut(),
-                &store,
-                user_id,
-                &mut profile,
-            )
-            .await
-            {
-                if present {
-                    let start =
-                        profile_connect_start(&profile).unwrap_or_else(|_| "/dav".to_string());
-                    if let Err(e) = provider.cd(&start).await {
-                        let code = provider_error_to_exit_code(&e);
-                        print_error(format, &connect_failure_message(&e), code);
-                        return Err(code);
-                    }
-                    path = start;
-                }
-            }
-        }
     }
 
     // A server with no SFTP went on over SCP: said once per server, on

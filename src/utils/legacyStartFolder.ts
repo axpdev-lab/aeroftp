@@ -1,4 +1,5 @@
 import type { ServerProfile } from '../types';
+import { isConnectCancelledError } from './connectCancel';
 import { expandUsernameInPath } from './usernameTemplate';
 
 /** Hosted Nextcloud presets whose WebDAV root profiles saved as start folder. */
@@ -117,6 +118,54 @@ export const startAndScope = (
 export const profileKeepsWrittenStart = (
     profile: Pick<ServerProfile, 'aeroCryptOverlay'> & Partial<Pick<ServerProfile, 'jianguoyunDavFolder'>>,
 ): boolean => !!profile.aeroCryptOverlay?.enabled || profile.jianguoyunDavFolder === 'present';
+
+/**
+ * The keep-written answer a connect uses for a saved profile: an enabled
+ * binding always keeps the folder; a certain probe answer wins over the
+ * stored `jianguoyunDavFolder` field, so a connect whose record failed still
+ * opens where the server said; with no answer (`null`) the stored field
+ * decides, as before.
+ */
+export const keepWrittenForConnect = (
+    answer: boolean | null,
+    profile: Pick<ServerProfile, 'aeroCryptOverlay'> & Partial<Pick<ServerProfile, 'jianguoyunDavFolder'>>,
+): boolean => !!profile.aeroCryptOverlay?.enabled
+    || (answer ?? profile.jianguoyunDavFolder === 'present');
+
+export interface SavedKeepWrittenDeps {
+    /**
+     * The one-time Jianguoyun `dav` probe for the saved profile: resolves the
+     * certain answer (`true`/`false`) or `null` when there is none. A rejected
+     * promise that is not a connect cancellation also reads as `null`.
+     */
+    settle: (savedServerId: string) => Promise<boolean | null>;
+    /** The saved profile list, or a rejection when it cannot be read. */
+    loadProfiles: () => Promise<readonly ServerProfile[]>;
+}
+
+/**
+ * The keep-written answer for a saved-profile connect: the server is asked
+ * once first (its certain answer is recorded and also returned, so it is used
+ * even when the record failed), then the profile list is read and
+ * [`keepWrittenForConnect`] combines the fresh answer with the stored one. A
+ * connect with no saved profile keeps nothing; a list that cannot be read
+ * keeps the folder, as the folder is then kept as the profile wrote it. A
+ * cancelled settle propagates: the connect must not go on.
+ */
+export const resolveSavedKeepWritten = async (
+    savedServerId: string | undefined,
+    deps: SavedKeepWrittenDeps,
+): Promise<boolean> => {
+    if (!savedServerId) return false;
+    const answer = await deps.settle(savedServerId).catch((error: unknown) => {
+        if (isConnectCancelledError(error)) throw error;
+        return null;
+    });
+    const profiles = await deps.loadProfiles().catch(() => null);
+    if (!profiles) return true;
+    const profile = profiles.find((p) => p.id === savedServerId);
+    return profile ? keepWrittenForConnect(answer, profile) : false;
+};
 
 /**
  * [`startAndScope`] of a saved profile: its `initialPath` and its binding's

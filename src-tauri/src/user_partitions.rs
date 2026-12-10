@@ -11655,9 +11655,16 @@ pub(crate) fn read_legacy_server_profiles_blob(
 /// a real one as written. The GUI calls it before reading the start folder
 /// of a saved connect. `Ok(None)` when the profile does not match the probe
 /// rule, so no connection is opened for it.
+///
+/// The probe runs inside `mcp::pool::create_provider_from_vault`, which
+/// captures the active account once and shares it between the profile read,
+/// the credentials, the short-lived probe provider and the record, before
+/// the real provider is built on the settled start folder (T1/T9).
 #[tauri::command]
 pub async fn settle_saved_jianguoyun_dav_folder(
     saved_server_id: String,
+    connect_token: Option<String>,
+    cancel_registry: tauri::State<'_, crate::provider_commands::ConnectionCancelRegistry>,
 ) -> Result<Option<bool>, String> {
     let store = CredentialStore::from_cache().ok_or_else(|| "STORE_NOT_READY".to_string())?;
     let user_id = cli_get_active_user(&store)?.map(|user| user.id);
@@ -11670,20 +11677,21 @@ pub async fn settle_saved_jianguoyun_dav_folder(
     if !crate::jianguoyun_dav_folder::needs_probe(&profile) {
         return Ok(None);
     }
-    // The same provider the MCP pool builds for this profile, credentials
-    // included; it connects at the root the rule gives today.
-    let (mut provider, ..) =
-        crate::mcp::pool::create_provider_from_vault(&saved_server_id, None).await?;
-    provider
-        .connect()
-        .await
-        .map_err(|e| format!("Probe connect failed: {e}"))?;
-    let mut profile = profile;
-    let answer =
-        crate::jianguoyun_dav_folder::settle(provider.as_mut(), &store, user_id, &mut profile)
-            .await;
-    let _ = provider.disconnect().await;
-    Ok(answer)
+    // The factory builds (but does not connect) the real provider on the
+    // settled start folder; only its probe answer is needed here, and the
+    // unconnected provider is dropped. The wait is abortable under the
+    // connect token the frontend armed for this attempt: an Escape drops the
+    // in-flight probe instead of leaving the connect waiting on it.
+    crate::provider_commands::run_cancellable_connect(
+        cancel_registry.inner(),
+        connect_token.as_deref(),
+        async move {
+            let (_provider, .., settled) =
+                crate::mcp::pool::create_provider_from_vault(&saved_server_id, None).await?;
+            Ok(settled)
+        },
+    )
+    .await
 }
 
 /// CLI bridge: read a credential preferring the per-user store and falling back

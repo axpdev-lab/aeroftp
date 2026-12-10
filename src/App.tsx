@@ -585,7 +585,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { profileKeepsWrittenStart, profileScanRoot, profileStartAndScope, startAndScope } from './utils/legacyStartFolder';
+import { profileKeepsWrittenStart, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, startAndScope } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 
 // W3.1 (#270.5): marker the backend connect commands return when the user
@@ -7127,18 +7127,10 @@ const App: React.FC = () => {
   // activation gate of maybeAutoUnlockProfileOverlay (enabled + a stored
   // password), so we only suppress when the unlock will actually be attempted.
   // Returns the overlay kind + anchored remote folder, or null.
-  // Whether the saved profile behind a connect keeps its written start
-  // folder: an encrypted folder is bound, or the server said the account
-  // has a real top-level `dav` folder (startAndScope). Profiles that cannot
-  // be read count as keeping it, which keeps the start folder as the
-  // profile wrote it.
-  const savedKeepsWrittenStart = async (savedServerId?: string): Promise<boolean> => {
-    if (!savedServerId) return false;
-    const profiles = await loadSavedServerProfiles().catch(() => null);
-    if (!profiles) return true;
-    const profile = profiles.find((p) => p.id === savedServerId);
-    return profile ? profileKeepsWrittenStart(profile) : false;
-  };
+  // The keep-written answer a saved-profile connect uses is resolved by
+  // `resolveSavedKeepWritten` (legacyStartFolder.ts): the one-time Jianguoyun
+  // `dav` probe first, armed under the connect attempt's token so Escape
+  // reaches it, then the profile list, combined by `keepWrittenForConnect`.
 
   const getProfileOverlayHint = async (
     savedServerId?: string,
@@ -9491,12 +9483,25 @@ const App: React.FC = () => {
         // with (see startAndScope).
         const qcTemplateResolved = providerStartFolder;
         // Ask the server once whether the account has a real top-level `dav`
-        // folder, so the saved answer below keeps a real one as written. An
-        // error means nothing was written and today's rule applies.
+        // folder. The connect attempt is armed first so Escape reaches the
+        // probe (the backend registers the token and a cancel drops the
+        // wait), and a cancelled probe never reaches `runConnect`. The
+        // settle's certain answer is used even when its record failed.
+        let qcBound = false;
         if (effectiveParams.savedServerId) {
-          await invoke('settle_saved_jianguoyun_dav_folder', { savedServerId: effectiveParams.savedServerId }).catch(() => null);
+          const probeToken = beginConnectAttempt();
+          try {
+            qcBound = await resolveSavedKeepWritten(effectiveParams.savedServerId, {
+              settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, connectToken: probeToken }),
+              loadProfiles: () => loadSavedServerProfiles(),
+            });
+          } catch (error) {
+            if (isConnectCancelledError(error)) notify.info(t('toast.connectionCancelled'));
+            throw error;
+          } finally {
+            endConnectAttempt(probeToken);
+          }
         }
-        const qcBound = await savedKeepsWrittenStart(effectiveParams.savedServerId);
         const resolvedRemoteDir = startAndScope(
           qcTemplateResolved,
           null,
@@ -14179,6 +14184,9 @@ const App: React.FC = () => {
               host: endpointSelectorProfiles.find(p => p.id === activeUnifiedRemoteProfile.savedProfileId)?.host
                 ?? liveConnectionParams.server,
               aeroCryptOverlay: endpointSelectorProfiles.find(p => p.id === activeUnifiedRemoteProfile.savedProfileId)?.aeroCryptOverlay,
+              // The server's saved `dav` answer, which keeps a real `/dav`
+              // folder as written, as the CLI reads it.
+              jianguoyunDavFolder: endpointSelectorProfiles.find(p => p.id === activeUnifiedRemoteProfile.savedProfileId)?.jianguoyunDavFolder,
             }).start ?? undefined
             : undefined,
           activeProfileSaved: activeUnifiedRemoteProfile?.saved,
@@ -22316,11 +22324,26 @@ const App: React.FC = () => {
                     // folder is read with (see startAndScope).
                     const templateResolved = savedProviderStartFolder;
                     // Same one-time server probe as the other connect path:
-                    // the answer lands in the profile before it is read.
+                    // the attempt is armed first so Escape reaches it, and a
+                    // cancelled probe never reaches `runConnect`.
+                    let savedBound = false;
                     if (normalizedParams.savedServerId) {
-                      await connectScope.step(() => invoke('settle_saved_jianguoyun_dav_folder', { savedServerId: normalizedParams.savedServerId }).catch(() => null));
+                      const probeToken = beginConnectAttempt();
+                      try {
+                        savedBound = await connectScope.step(() => resolveSavedKeepWritten(normalizedParams.savedServerId, {
+                          settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, connectToken: probeToken }),
+                          loadProfiles: () => loadSavedServerProfiles(),
+                        }));
+                      } catch (error) {
+                        // The catch below stays silent on a cancel because
+                        // runConnect toasts it; a cancel here never reached
+                        // runConnect, so it is toasted here.
+                        if (isConnectCancelledError(error)) notify.info(t('toast.connectionCancelled'));
+                        throw error;
+                      } finally {
+                        endConnectAttempt(probeToken);
+                      }
                     }
-                    const savedBound = await connectScope.step(() => savedKeepsWrittenStart(normalizedParams.savedServerId));
                     const resolvedSavedInitialPath = startAndScope(
                         templateResolved,
                         null,

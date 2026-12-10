@@ -132,7 +132,7 @@ impl ConnectionPool {
 
         // Create new connection, by the id resolved above and only while the
         // profile still connects where it did then.
-        let (provider, name, protocol, auth_deadline, mut saved_profile, saved_user) =
+        let (provider, name, protocol, auth_deadline, _saved_profile, _saved_user, _settled) =
             create_provider_from_vault(&profile_id, identity.as_deref()).await?;
         let mut connected = provider;
         connected.connect().await.map_err(|e| {
@@ -140,29 +140,6 @@ impl ConnectionPool {
             let safe_msg = crate::providers::sanitize_api_error(&e.to_string());
             format!("Connection to '{}' failed: {}", server_query, safe_msg)
         })?;
-
-        // Jianguoyun `dav` probe: a saved profile that matches the
-        // old-preset rule asks the server once whether the account has a
-        // real top-level `dav` folder, before the start folder is used. A
-        // certain answer is recorded in the profile and this connect lands
-        // in it; any error leaves the stored value as it was.
-        if let Some(store) = CredentialStore::from_cache() {
-            if let Some(present) = crate::jianguoyun_dav_folder::settle(
-                connected.as_mut(),
-                &store,
-                saved_user,
-                &mut saved_profile,
-            )
-            .await
-            {
-                if present {
-                    connected.cd("/dav").await.map_err(|e| {
-                        let safe_msg = crate::providers::sanitize_api_error(&e.to_string());
-                        format!("Connection to '{}' failed: {}", server_query, safe_msg)
-                    })?;
-                }
-            }
-        }
 
         // Crypt-overlay chokepoint (Phase 2 T2.2): wrap the connected provider
         // fail-closed when the saved profile carries an enabled binding, so the
@@ -676,9 +653,10 @@ fn credential_after_strict_check<T>(
 /// plus OAuth2 providers when valid tokens exist in the vault.
 ///
 /// Returns the provider, the profile name, the profile's protocol label
-/// (upper-case), the auth deadline, the matched profile and the captured user
-/// id, so the pool can run the Jianguoyun `dav` probe
-/// (`jianguoyun_dav_folder::settle`) on the connected provider.
+/// (upper-case), the auth deadline, the matched profile (with the Jianguoyun
+/// `dav` answer applied when the probe ran), the captured user id and the
+/// probe's answer, so the pool builds the provider on the settled start
+/// folder (`jianguoyun_dav_folder::settle_before_connect`).
 pub(crate) async fn create_provider_from_vault(
     server_query: &str,
     identity: Option<&str>,
@@ -690,6 +668,7 @@ pub(crate) async fn create_provider_from_vault(
         Option<i64>,
         serde_json::Value,
         Option<i64>,
+        Option<bool>,
     ),
     String,
 > {
@@ -738,6 +717,7 @@ async fn create_provider_from_vault_with_reader(
         Option<i64>,
         serde_json::Value,
         Option<i64>,
+        Option<bool>,
     ),
     String,
 > {
@@ -835,6 +815,7 @@ async fn create_provider_from_vault_with_reader(
             deadline,
             matched.clone(),
             user_id,
+            None,
         ));
     }
 
@@ -874,7 +855,7 @@ async fn create_provider_from_vault_with_reader(
         },
     )?;
 
-    let config = ProviderConfig {
+    let mut config = ProviderConfig {
         name: profile_name.to_string(),
         provider_type,
         host: resolved_host,
@@ -893,6 +874,24 @@ async fn create_provider_from_vault_with_reader(
         extra,
     };
 
+    // Jianguoyun `dav` probe, before the real provider exists: a short-lived
+    // connection at the account root asks the server whether a real top-level
+    // `dav` folder exists, records a certain answer in the saved profile and
+    // applies it to this in-memory copy. The real provider is then built on
+    // the settled start folder, so its `server_root` opens where the files
+    // are; a `cd` after connect could never move that root (T1/T8).
+    let mut settled_profile = matched.clone();
+    let settled = crate::jianguoyun_dav_folder::settle_before_connect(
+        &config,
+        &store,
+        user_id,
+        &mut settled_profile,
+    )
+    .await;
+    if settled.is_some() {
+        config.initial_path = Some(profile_initial_path(&settled_profile));
+    }
+
     let provider = ProviderFactory::create(&config)
         .map_err(|e| format!("Failed to create provider for '{}': {}", profile_name, e))?;
 
@@ -901,8 +900,9 @@ async fn create_provider_from_vault_with_reader(
         profile_name.to_string(),
         protocol.to_uppercase(),
         None,
-        matched.clone(),
+        settled_profile,
         user_id,
+        settled,
     ))
 }
 
@@ -1499,5 +1499,302 @@ mod tests {
             Some(ProviderType::FourShared)
         );
         assert_eq!(protocol_to_provider_type("definitely-not-a-protocol"), None);
+    }
+
+    /// The DAV multistatus a `Depth: 0` PROPFIND gets for a collection.
+    fn dav_collection_doc(href: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getcontentlength>0</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+        )
+    }
+
+    /// The DAV multistatus a `Depth: 1` PROPFIND gets for the collection at
+    /// `self_href`: itself plus `children` as `(name, is_dir)`.
+    fn dav_listing_doc(self_href: &str, children: &[(&str, bool)]) -> String {
+        let mut doc = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{self_href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+        );
+        for (name, is_dir) in children {
+            let href = if *is_dir {
+                format!("{self_href}{name}/")
+            } else {
+                format!("{self_href}{name}")
+            };
+            let resourcetype = if *is_dir {
+                "<d:resourcetype><d:collection/></d:resourcetype>"
+            } else {
+                "<d:resourcetype/>"
+            };
+            doc.push_str(&format!(
+                r#"<d:response><d:href>{href}</d:href><d:propstat><d:prop>{resourcetype}<d:getcontentlength>1</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+            ));
+        }
+        doc.push_str("</d:multistatus>");
+        doc
+    }
+
+    /// Scripted PROPFIND answers of the local WebDAV server, keyed by
+    /// (path, Depth header): status and body.
+    type DavScript = std::collections::HashMap<(String, String), (u16, String)>;
+
+    /// The Jianguoyun `dav` probe end to end through the real pool connect:
+    /// temp config dir, unlocked test vault, the profile stored for the
+    /// active account, a local WebDAV server answering the scripted
+    /// PROPFINDs, then `create_provider_from_vault_with_reader`. Returns the
+    /// built provider (not yet connected), the settled profile, the probe's
+    /// answer and the answer stored back for the account.
+    #[allow(clippy::type_complexity)]
+    async fn connect_jgyun_dav_profile(
+        stored: serde_json::Value,
+        script: DavScript,
+    ) -> (
+        Box<dyn StorageProvider>,
+        serde_json::Value,
+        Option<bool>,
+        Option<String>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let previous_passphrase = std::env::var_os("AEROFTP_USER_PASSPHRASE");
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic dav pool master").unwrap();
+        CredentialStore::unlock_with_master("synthetic dav pool master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let user_id = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let script = std::sync::Arc::new(std::sync::Mutex::new(script));
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let script = script.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let depth = headers
+                        .get("depth")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    match script
+                        .lock()
+                        .unwrap()
+                        .get(&(uri.path().to_string(), depth))
+                        .cloned()
+                    {
+                        Some((status, body)) => {
+                            (axum::http::StatusCode::from_u16(status).unwrap(), body)
+                                .into_response()
+                        }
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The server stays up until the test's runtime ends: the provider the
+        // factory returns still has to connect to it.
+        let _server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        // The stored profile and the one the pool matches name the same
+        // endpoint, the local server: `record` refuses an answer probed
+        // against another host.
+        let mut profile = stored;
+        profile["host"] = serde_json::json!(format!("http://{addr}/dav"));
+        crate::user_partitions::cli_replace_server_profiles_for_user(
+            &store,
+            user_id,
+            &[profile.clone()],
+        )
+        .unwrap();
+        let result = create_provider_from_vault_with_reader(
+            "dav",
+            None,
+            {
+                let profile = profile.clone();
+                move |_, _| Ok(vec![profile])
+            },
+            false,
+            |_, _, _| Ok("fixture-secret".to_string()),
+        )
+        .await
+        .expect("the pool connect must build");
+        let (provider, _name, _proto, _deadline, settled_profile, _user, settled) = result;
+        let stored_field =
+            crate::user_partitions::cli_list_server_profiles_for_user(&store, user_id)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.get("id").and_then(|v| v.as_str()) == Some("srv_dav"))
+                .and_then(|p| {
+                    p.get(crate::jianguoyun_dav_folder::FIELD)
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                });
+        match previous_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match previous_passphrase {
+            Some(v) => std::env::set_var("AEROFTP_USER_PASSPHRASE", v),
+            None => std::env::remove_var("AEROFTP_USER_PASSPHRASE"),
+        }
+        CredentialStore::clear_cache();
+        (provider, settled_profile, settled, stored_field, dir)
+    }
+
+    /// The old-preset Jianguoyun profile the probe tests share: `/dav` start
+    /// folder under a `/dav` server URL path, no answer yet.
+    fn jgyun_dav_profile(field: Option<&str>) -> serde_json::Value {
+        let mut profile = serde_json::json!({
+            "id": "srv_dav",
+            "name": "dav",
+            "providerId": "jianguoyun",
+            "protocol": "webdav",
+            "host": "https://dav.jianguoyun.com/dav",
+            "port": 443,
+            "username": "a@b.c",
+            "initialPath": "/dav/",
+        });
+        if let Some(field) = field {
+            profile[crate::jianguoyun_dav_folder::FIELD] = serde_json::json!(field);
+        }
+        profile
+    }
+
+    /// The PROPFINDs every connect of the fixture profile makes before its
+    /// own work: the single-file probe on the URL verbatim and the connect
+    /// probe on the endpoint, both Depth 0, answered as collections.
+    fn dav_connect_answers() -> DavScript {
+        let mut script = DavScript::new();
+        for path in ["/dav", "/dav/"] {
+            script.insert(
+                (path.to_string(), "0".to_string()),
+                (207, dav_collection_doc(path)),
+            );
+        }
+        script
+    }
+
+    /// F2/T1/T8 (a): a stored "present" the server contradicts is learned
+    /// again BEFORE the real provider is built: the answer becomes "absent",
+    /// is stored, and the provider opens the account root `/`, so `pwd` and
+    /// `list("/")` see the endpoint's own children.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn present_to_absent_reopens_account_root() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::present_to_absent_reopens_account_root",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let mut script = dav_connect_answers();
+        // No `dav` folder inside the endpoint: both stat forms 404.
+        for path in ["/dav/dav", "/dav/dav/"] {
+            script.insert((path.to_string(), "0".to_string()), (404, String::new()));
+        }
+        script.insert(
+            ("/dav/".to_string(), "1".to_string()),
+            (
+                207,
+                dav_listing_doc("/dav/", &[("account-root.txt", false)]),
+            ),
+        );
+        let (mut provider, settled_profile, settled, stored_field, _dir) =
+            connect_jgyun_dav_profile(jgyun_dav_profile(Some("present")), script).await;
+        assert_eq!(settled, Some(false));
+        assert_eq!(
+            settled_profile[crate::jianguoyun_dav_folder::FIELD],
+            serde_json::json!("absent")
+        );
+        assert_eq!(stored_field.as_deref(), Some("absent"));
+        provider.connect().await.unwrap();
+        assert_eq!(provider.pwd().await.unwrap(), "/");
+        let entries = provider.list("/").await.unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["account-root.txt"], "{names:?}");
+    }
+
+    /// F2/T1/T8 (b): no stored answer, a real `dav` collection: the answer
+    /// becomes "present", is stored, and the provider opens `/dav/` exactly
+    /// as a reconnect does, so `list("/")` sees the `dav` folder's children.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn unknown_to_present_opens_dav_root() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::unknown_to_present_opens_dav_root",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let mut script = dav_connect_answers();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            script.insert(
+                (path.to_string(), "0".to_string()),
+                (207, dav_collection_doc(path)),
+            );
+        }
+        script.insert(
+            ("/dav/dav/".to_string(), "1".to_string()),
+            (207, dav_listing_doc("/dav/dav/", &[("inside.txt", false)])),
+        );
+        let (mut provider, settled_profile, settled, stored_field, _dir) =
+            connect_jgyun_dav_profile(jgyun_dav_profile(None), script).await;
+        assert_eq!(settled, Some(true));
+        assert_eq!(
+            settled_profile[crate::jianguoyun_dav_folder::FIELD],
+            serde_json::json!("present")
+        );
+        assert_eq!(stored_field.as_deref(), Some("present"));
+        provider.connect().await.unwrap();
+        assert_eq!(provider.pwd().await.unwrap(), "/dav/");
+        let entries = provider.list("/").await.unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["inside.txt"], "{names:?}");
+    }
+
+    /// F2 (c): a stored "present" the probe cannot confirm (the server
+    /// answers 500) keeps its answer and its root: nothing is written, the
+    /// current rule decides, and the provider still opens `/dav/`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn present_stays_on_probe_error() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::present_stays_on_probe_error",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let mut script = dav_connect_answers();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            script.insert((path.to_string(), "0".to_string()), (500, String::new()));
+        }
+        script.insert(
+            ("/dav/dav/".to_string(), "1".to_string()),
+            (207, dav_listing_doc("/dav/dav/", &[("inside.txt", false)])),
+        );
+        let (mut provider, settled_profile, settled, stored_field, _dir) =
+            connect_jgyun_dav_profile(jgyun_dav_profile(Some("present")), script).await;
+        assert_eq!(settled, None);
+        assert_eq!(
+            settled_profile[crate::jianguoyun_dav_folder::FIELD],
+            serde_json::json!("present")
+        );
+        assert_eq!(stored_field.as_deref(), Some("present"));
+        provider.connect().await.unwrap();
+        assert_eq!(provider.pwd().await.unwrap(), "/dav/");
+        let entries = provider.list("/").await.unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["inside.txt"], "{names:?}");
     }
 }

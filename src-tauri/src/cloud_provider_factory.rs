@@ -746,7 +746,9 @@ pub(crate) fn resolve_scheduler_profile(
 /// and the overlay anchor with (`profile_loader::start_and_scope`): on a
 /// profile URL that already ends in that root, the root as written doubled
 /// it in every request. The identity keeps the folder as saved
-/// (`identity_root`), so no index of such a profile starts over.
+/// (`identity_root`), so no index of such a profile starts over, except
+/// where the Jianguoyun `dav` probe answer moves the data path between two
+/// folders: there the identity names the settled root.
 pub(crate) fn profile_root(profile: &serde_json::Value) -> Result<String, String> {
     // No trim: the session opens the space as part of the folder name
     // (#1523, `549820d79`; #1449), so `" /var/www "` is a different folder
@@ -754,17 +756,25 @@ pub(crate) fn profile_root(profile: &serde_json::Value) -> Result<String, String
     // (`profile_overlay_scope`). Trimming here named a folder the connect
     // never opened.
     let folder = filled_starting_folder(profile)?;
+    Ok(placed_root(&settled_start(profile, &folder), profile))
+}
+
+/// The folder `start_and_scope` gives the profile's filled start folder,
+/// with the profile's keep-written answer (`keeps_written_start`): the root
+/// the connect opens (`profile_root`) and the one the identity names where
+/// the data path follows it (`identity_root`). The Jianguoyun `dav` probe
+/// answer moves it between `/` and `/dav/`.
+fn settled_start(profile: &serde_json::Value, folder: &str) -> String {
     let text = |key: &str| profile.get(key).and_then(|v| v.as_str()).unwrap_or("");
-    let start = crate::profile_loader::start_and_scope(
-        &folder,
+    crate::profile_loader::start_and_scope(
+        folder,
         "",
         text("providerId"),
         text("username"),
         text("host"),
         crate::jianguoyun_dav_folder::keeps_written_start(profile),
     )
-    .start;
-    Ok(placed_root(&start, profile))
+    .start
 }
 
 /// The root an AeroCloud identity carries where the session placed no
@@ -782,11 +792,23 @@ pub(crate) fn profile_root(profile: &serde_json::Value) -> Result<String, String
 /// against the other. Pinned by `identity_root_follows_the_data_path`.
 fn identity_root(profile: &serde_json::Value, remote_folder: &str) -> Result<String, String> {
     let folder = filled_starting_folder(profile)?;
+    // The identity keeps the folder as saved (#1628), so an index made
+    // before the start-folder rule does not start over. The one exception is
+    // an old-preset Jianguoyun profile the `dav` probe applies to
+    // (`jianguoyun_dav_folder::needs_probe`): its answer moves the data path
+    // between `/` and `/dav/`, so the identity names the settled root
+    // (`settled_start`, as `profile_root` reads it) and a baseline made for
+    // one folder is never planned against the other.
+    let start = if crate::jianguoyun_dav_folder::needs_probe(profile) {
+        settled_start(profile, &folder)
+    } else {
+        folder
+    };
     Ok(
         if remote_folder_is_root_independent(remote_folder, profile) {
-            placed_root(folder.trim(), profile)
+            placed_root(start.trim(), profile)
         } else {
-            placed_root(&folder, profile)
+            placed_root(&start, profile)
         },
     )
 }
@@ -3650,6 +3672,42 @@ mod tests {
                 resolved_target_identity(&config(root), &binding, Some("account-one")).unwrap(),
                 golden,
                 "the AeroCloud identity changed for {folder:?} with {remote:?}: the install would start a fresh index"
+            );
+        }
+    }
+
+    /// The Jianguoyun `dav` probe answer moves the folder the connect opens
+    /// (`profile_root`): with no answer or "absent" an old-preset profile
+    /// opens the account root `/`, with "present" it opens `/dav/`. The
+    /// identity must move with the data path, or a sync baseline made for
+    /// one folder is planned against the other under the same identity.
+    #[test]
+    fn identity_root_follows_the_settled_dav_answer() {
+        let profile = |answer: Option<&str>| {
+            let mut profile = serde_json::json!({
+                "providerId": "jianguoyun",
+                "protocol": "webdav",
+                "host": "https://dav.jianguoyun.com/dav",
+                "username": "a@b.c",
+                "initialPath": "/dav/",
+            });
+            if let Some(answer) = answer {
+                profile["jianguoyunDavFolder"] = serde_json::json!(answer);
+            }
+            profile
+        };
+        for remote in ["backup", "/cloud/", "/"] {
+            let unknown = identity_root(&profile(None), remote).unwrap();
+            let absent = identity_root(&profile(Some("absent")), remote).unwrap();
+            let present = identity_root(&profile(Some("present")), remote).unwrap();
+            assert_eq!(unknown, absent, "{remote}: no answer reads as absent");
+            assert_ne!(unknown, present, "{remote}: the answer moves the data path");
+            // Each identity is the root `profile_root` opens for that answer.
+            assert_eq!(unknown, profile_root(&profile(None)).unwrap(), "{remote}");
+            assert_eq!(
+                present,
+                profile_root(&profile(Some("present"))).unwrap(),
+                "{remote}"
             );
         }
     }
