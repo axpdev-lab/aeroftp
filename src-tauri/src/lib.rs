@@ -31546,6 +31546,10 @@ pub(crate) fn redact_imported_server(
     // outside `prepare_import`.
     let mut sanitized_options = s.options.clone();
     let _ = extract_and_strip_inline_s3_session_token(&mut sanitized_options);
+    let dav_answer = s
+        .jianguoyun_dav_folder
+        .as_deref()
+        .and_then(jianguoyun_dav_folder::answer_value);
     let mut profile = serde_json::json!({
         "id": s.id,
         "name": s.name,
@@ -31591,12 +31595,14 @@ pub(crate) fn redact_imported_server(
         // creds restored above (or prompts normally if the export omitted them).
         "persistModeCredentials": s.persist_mode_credentials,
         // The Jianguoyun `dav` probe answer is a fact about the server
-        // account: it round-trips verbatim like the overlay binding, and a
-        // profile without one emits no key at all, so an overwrite keeps the
-        // stored answer instead of writing a null over it.
-        "jianguoyunDavFolder": s.jianguoyun_dav_folder,
+        // account: it round-trips like the overlay binding, and a profile
+        // without one emits no key at all, so an overwrite keeps the stored
+        // answer instead of writing a null over it. Only the two answers the
+        // probe writes pass: any other value (a backup can carry a secret in
+        // any field) is dropped as if absent, never echoed to the webview.
+        "jianguoyunDavFolder": dav_answer,
     });
-    if s.jianguoyun_dav_folder.is_none() {
+    if dav_answer.is_none() {
         if let Some(object) = profile.as_object_mut() {
             object.remove("jianguoyunDavFolder");
         }
@@ -32537,6 +32543,56 @@ mod per_profile_vault_keys_tests {
             &restored,
         );
         assert!(silent.get("jianguoyunDavFolder").is_none(), "{silent}");
+    }
+
+    /// A backup can carry anything in `jianguoyunDavFolder`: only the two
+    /// answers the probe writes pass the import. A credential-shaped value
+    /// reaches neither the preview returned to the webview nor the stored
+    /// list, and an overwrite with it keeps the stored answer, as a missing
+    /// one does.
+    #[test]
+    fn import_drops_a_jianguoyun_dav_folder_value_that_is_not_an_answer() {
+        let secret = "ghp_SyntheticTokenThatMustNeverReachTheWebview0123";
+        let restored = super::restored_import_secrets(&[], &std::collections::HashMap::new());
+        for value in [secret, "PRESENT", "", "present "] {
+            let server = crate::profile_export::ServerProfileExport {
+                id: "srv_dav".to_string(),
+                name: "Dav".to_string(),
+                host: "https://dav.jianguoyun.com/dav".to_string(),
+                port: 443,
+                username: "a@b.c".to_string(),
+                protocol: Some("webdav".to_string()),
+                jianguoyun_dav_folder: Some(value.to_string()),
+                ..Default::default()
+            };
+            let preview = super::redact_imported_server(&server, &restored);
+            assert!(preview.get("jianguoyunDavFolder").is_none(), "{value:?}");
+            assert!(!preview.to_string().contains(secret));
+            let mut stored = vec![serde_json::json!({
+                "id": "srv_dav",
+                "jianguoyunDavFolder": "present",
+            })];
+            let mut overwritten = preview.clone();
+            overwritten["importOutcome"] = serde_json::json!("overwritten");
+            crate::profile_import_plan::lay_import_over(
+                &mut stored,
+                std::slice::from_ref(&overwritten),
+            );
+            assert_eq!(stored[0]["jianguoyunDavFolder"], "present", "{value:?}");
+            assert!(!serde_json::to_string(&stored).unwrap().contains(secret));
+        }
+        // The two real answers pass unchanged.
+        for answer in ["present", "absent"] {
+            let server = crate::profile_export::ServerProfileExport {
+                id: "srv_dav".to_string(),
+                jianguoyun_dav_folder: Some(answer.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                super::redact_imported_server(&server, &restored)["jianguoyunDavFolder"],
+                answer
+            );
+        }
     }
 
     #[test]

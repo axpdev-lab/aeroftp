@@ -27,7 +27,12 @@ describe('App Jianguoyun dav probe wiring', () => {
         // reaches the backend probe, and the endpoint this connect opens, so
         // an answer for another endpoint is not applied to it.
         const block = app.slice(at, at + 800);
-        expect(block).toContain(`invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: { host: ${params}.server ?? null, username: ${params}.username ?? null }, connectToken: probeToken })`);
+        // One endpoint object, built from this path's own parameters, goes
+        // to the probe and to the stored-answer fallback.
+        const endpoint = bound === 'qcBound' ? 'qcEndpoint' : 'savedEndpoint';
+        expect(app.slice(Math.max(0, at - 400), at)).toContain(`const ${endpoint} = { host: ${params}.server ?? null, username: ${params}.username ?? null };`);
+        expect(block).toContain(`invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: ${endpoint}, connectToken: probeToken })`);
+        expect(block).toContain(`endpoint: ${endpoint},`);
         expect(app.slice(Math.max(0, at - 120), at)).toContain(`${bound} = await`);
         // The attempt is held before the helper and released only on its
         // failure (a connect takes it over otherwise), on both paths.
@@ -57,7 +62,7 @@ describe('resolveSavedKeepWritten as the connects use it', () => {
         let release!: (answer: boolean | null) => void;
         const settle = vi.fn(() => new Promise<boolean | null>((resolve) => { release = resolve; }));
         const loadProfiles = vi.fn(async () => [davProfile]);
-        const pending = resolveSavedKeepWritten('srv_dav', { settle, loadProfiles });
+        const pending = resolveSavedKeepWritten('srv_dav', { settle, loadProfiles, endpoint: { host: davProfile.host, username: davProfile.username } });
         await Promise.resolve();
         expect(loadProfiles).not.toHaveBeenCalled();
         release(true);

@@ -141,6 +141,14 @@ export interface SavedKeepWrittenDeps {
     settle: (savedServerId: string) => Promise<boolean | null>;
     /** The saved profile list, or a rejection when it cannot be read. */
     loadProfiles: () => Promise<readonly ServerProfile[]>;
+    /**
+     * The endpoint this connect opens (server URL and user name, as the
+     * connect parameters hold them). The answer stored in the profile is
+     * read only when the profile names this same endpoint: a Quick Connect
+     * form edited to another server path gets no stored answer about another
+     * endpoint, as the probe gives it none (`SettleEndpoint` in Rust).
+     */
+    endpoint: { host: string | null; username: string | null };
 }
 
 /**
@@ -166,7 +174,11 @@ export const resolveSavedKeepWritten = async (
     });
     const profiles = await deps.loadProfiles().catch(() => null);
     const profile = profiles?.find((p) => p.id === savedServerId);
-    if (profile) return keepWrittenForConnect(answer, profile);
+    if (profile) {
+        const sameEndpoint = (profile.host ?? null) === deps.endpoint.host
+            && (profile.username ?? null) === deps.endpoint.username;
+        return keepWrittenForConnect(answer, sameEndpoint ? profile : { aeroCryptOverlay: profile.aeroCryptOverlay });
+    }
     // A certain answer came from a profile the probe rule matched, and the
     // rule excludes an enabled binding: it stands when the list cannot be
     // read or no longer holds the profile.

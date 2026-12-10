@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import appSource from '../App.tsx?raw';
 import cases from '../shared/start-and-scope-cases.json';
 import type { ServerProfile } from '../types';
-import { keepWrittenForConnect, profileKeepsWrittenStart, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, startAndScope } from './legacyStartFolder';
+import { keepWrittenForConnect, profileKeepsWrittenStart, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
 import { CONNECT_CANCELLED_MARKER } from './connectCancel';
 import { profileOverlayScope } from './cryptScope';
 import { aeroCloudBase, profileRoot } from '../components/CloudSetupWizard';
@@ -123,12 +123,16 @@ describe('resolveSavedKeepWritten', () => {
         id: 'srv_dav', name: 'Dav', host: 'https://dav.jianguoyun.com/dav', port: 443,
         protocol: 'webdav', providerId: 'jianguoyun', username: 'a@b.c', initialPath: '/dav/',
     } as ServerProfile;
+    // The endpoint of davProfile, the one most connects open.
+    const SAME = { host: 'https://dav.jianguoyun.com/dav', username: 'a@b.c' };
+    const resolve = (id: string | undefined, deps: Omit<SavedKeepWrittenDeps, 'endpoint'>, endpoint = SAME) =>
+        resolveSavedKeepWritten(id, { ...deps, endpoint });
 
     it('reads the profiles only after the settle answer lands, and a "present" answer keeps /dav', async () => {
         let release!: (answer: boolean | null) => void;
         const settle = vi.fn(() => new Promise<boolean | null>((resolve) => { release = resolve; }));
         const loadProfiles = vi.fn(async () => [davProfile]);
-        const pending = resolveSavedKeepWritten('srv_dav', { settle, loadProfiles });
+        const pending = resolve('srv_dav', { settle, loadProfiles });
         await Promise.resolve();
         expect(settle).toHaveBeenCalledWith('srv_dav');
         expect(loadProfiles).not.toHaveBeenCalled();
@@ -140,7 +144,7 @@ describe('resolveSavedKeepWritten', () => {
     it('keeps nothing for a connect with no saved profile, without calling either dependency', async () => {
         const settle = vi.fn(async () => true);
         const loadProfiles = vi.fn(async () => [davProfile]);
-        await expect(resolveSavedKeepWritten(undefined, { settle, loadProfiles })).resolves.toBe(false);
+        await expect(resolve(undefined, { settle, loadProfiles })).resolves.toBe(false);
         expect(settle).not.toHaveBeenCalled();
         expect(loadProfiles).not.toHaveBeenCalled();
     });
@@ -148,17 +152,17 @@ describe('resolveSavedKeepWritten', () => {
     it('reads a settle failure and an unreadable list the way the old closure did', async () => {
         const stored = { ...davProfile, jianguoyunDavFolder: 'present' as const };
         // A probe that fails for any reason but a cancel falls back to the stored field.
-        await expect(resolveSavedKeepWritten('srv_dav', {
+        await expect(resolve('srv_dav', {
             settle: async () => { throw new Error('vault locked'); },
             loadProfiles: async () => [stored],
         })).resolves.toBe(true);
         // With no answer, a list that cannot be read counts as keeping the folder.
-        await expect(resolveSavedKeepWritten('srv_dav', {
+        await expect(resolve('srv_dav', {
             settle: async () => null,
             loadProfiles: async () => { throw new Error('vault locked'); },
         })).resolves.toBe(true);
         // With no answer, a profile that is not in the list keeps nothing.
-        await expect(resolveSavedKeepWritten('srv_missing', {
+        await expect(resolve('srv_missing', {
             settle: async () => null,
             loadProfiles: async () => [davProfile],
         })).resolves.toBe(false);
@@ -168,19 +172,36 @@ describe('resolveSavedKeepWritten', () => {
         // The probe runs only for a profile with no enabled binding, so the
         // server's answer stands on its own.
         const unreadable = async () => { throw new Error('vault locked'); };
-        await expect(resolveSavedKeepWritten('srv_dav', { settle: async () => false, loadProfiles: unreadable }))
+        await expect(resolve('srv_dav', { settle: async () => false, loadProfiles: unreadable }))
             .resolves.toBe(false);
-        await expect(resolveSavedKeepWritten('srv_dav', { settle: async () => true, loadProfiles: unreadable }))
+        await expect(resolve('srv_dav', { settle: async () => true, loadProfiles: unreadable }))
             .resolves.toBe(true);
-        await expect(resolveSavedKeepWritten('srv_missing', { settle: async () => true, loadProfiles: async () => [davProfile] }))
+        await expect(resolve('srv_missing', { settle: async () => true, loadProfiles: async () => [davProfile] }))
             .resolves.toBe(true);
-        await expect(resolveSavedKeepWritten('srv_missing', { settle: async () => false, loadProfiles: async () => [davProfile] }))
+        await expect(resolve('srv_missing', { settle: async () => false, loadProfiles: async () => [davProfile] }))
             .resolves.toBe(false);
+    });
+
+    it('reads the stored answer only for the endpoint the profile names', async () => {
+        // A stored "present" for /one/dav says nothing about a form that
+        // connects to /two/dav: with no probe answer (the backend gives none
+        // for another endpoint) the stored answer is not used there.
+        const stored = { ...davProfile, host: 'https://files.example.test/one/dav', jianguoyunDavFolder: 'present' as const };
+        const other = { host: 'https://files.example.test/two/dav', username: 'a@b.c' };
+        const same = { host: 'https://files.example.test/one/dav', username: 'a@b.c' };
+        const loadProfiles = async () => [stored];
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, other)).resolves.toBe(false);
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, { ...same, username: 'b@c.d' })).resolves.toBe(false);
+        // The same endpoint still reads it.
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, same)).resolves.toBe(true);
+        // An enabled binding keeps the folder whatever the endpoint.
+        const bound = { ...stored, aeroCryptOverlay: { enabled: true } } as unknown as ServerProfile;
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bound] }, other)).resolves.toBe(true);
     });
 
     it('propagates a connect cancellation: the connect must not go on', async () => {
         const loadProfiles = vi.fn(async () => [davProfile]);
-        await expect(resolveSavedKeepWritten('srv_dav', {
+        await expect(resolve('srv_dav', {
             settle: async () => { throw new Error(CONNECT_CANCELLED_MARKER); },
             loadProfiles,
         })).rejects.toThrow(CONNECT_CANCELLED_MARKER);

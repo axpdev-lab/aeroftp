@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 use crate::credential_store::CredentialStore;
-use crate::providers::webdav::RESOURCETYPE_CONFIRMED;
+use crate::providers::webdav::{CONFIRMED_COLLECTION, CONFIRMED_FILE, RESOURCETYPE_CONFIRMED};
 use crate::providers::{ProviderConfig, ProviderError, ProviderFactory, StorageProvider};
 use crate::user_partitions as users;
 
@@ -35,18 +35,35 @@ pub fn needs_probe(profile: &Value) -> bool {
 }
 
 /// The server's certain answer, or None when there is none: `stat` on `/dav`
-/// tells a real folder (`is_dir`) from a regular file of the same name
-/// (a certain "no folder" only when the server confirmed `resourcetype` in
-/// a 2xx propstat, [`RESOURCETYPE_CONFIRMED`]: a failed propstat leaves the
-/// type unread), a `NotFound` is a certain "no folder", and any other error
-/// leaves the stored value as it was.
+/// tells a real folder from a regular file of the same name (a certain "no
+/// folder") only by the type the server confirmed in a 2xx propstat
+/// ([`RESOURCETYPE_CONFIRMED`]): a `resourcetype` in a failed propstat leaves
+/// the type unread, whatever it holds. A `NotFound` is a certain "no folder",
+/// and any other error leaves the stored value as it was.
 pub async fn probe(provider: &mut dyn StorageProvider) -> Option<bool> {
     match provider.stat("/dav").await {
-        Ok(entry) if entry.is_dir => Some(true),
-        Ok(entry) if entry.metadata.contains_key(RESOURCETYPE_CONFIRMED) => Some(false),
-        Ok(_) => None,
+        Ok(entry) => match entry
+            .metadata
+            .get(RESOURCETYPE_CONFIRMED)
+            .map(String::as_str)
+        {
+            Some(CONFIRMED_COLLECTION) => Some(true),
+            Some(CONFIRMED_FILE) => Some(false),
+            _ => None,
+        },
         Err(ProviderError::NotFound(_)) => Some(false),
         Err(_) => None,
+    }
+}
+
+/// The stored form of an answer, for a value read from outside (an imported
+/// backup): `present` and `absent` are the only values the probe writes, and
+/// anything else is no answer.
+pub fn answer_value(value: &str) -> Option<&'static str> {
+    match value {
+        "present" => Some("present"),
+        "absent" => Some("absent"),
+        _ => None,
     }
 }
 
@@ -187,6 +204,8 @@ mod tests {
         /// Not a collection, but `resourcetype` came back in a failed
         /// propstat: unknown.
         TypeUnread,
+        /// A collection read from a failed `resourcetype` propstat: unknown.
+        DirTypeUnread,
         /// `NotFound`: a certain "absent".
         Missing,
         /// A connect failure: unknown.
@@ -286,12 +305,21 @@ mod tests {
         }
         async fn stat(&mut self, p: &str) -> Result<RemoteEntry, ProviderError> {
             match self.stat {
-                StatScript::Dir => Ok(RemoteEntry::directory("dav".into(), p.into())),
+                StatScript::Dir => {
+                    let mut entry = RemoteEntry::directory("dav".into(), p.into());
+                    entry.metadata.insert(
+                        RESOURCETYPE_CONFIRMED.to_string(),
+                        CONFIRMED_COLLECTION.to_string(),
+                    );
+                    Ok(entry)
+                }
+                StatScript::DirTypeUnread => Ok(RemoteEntry::directory("dav".into(), p.into())),
                 StatScript::File => {
                     let mut entry = RemoteEntry::file("dav".into(), p.into(), 3);
-                    entry
-                        .metadata
-                        .insert(RESOURCETYPE_CONFIRMED.to_string(), "true".to_string());
+                    entry.metadata.insert(
+                        RESOURCETYPE_CONFIRMED.to_string(),
+                        CONFIRMED_FILE.to_string(),
+                    );
                     Ok(entry)
                 }
                 StatScript::TypeUnread => Ok(RemoteEntry::file("dav".into(), p.into(), 0)),
@@ -394,6 +422,7 @@ mod tests {
         // A failed `resourcetype` propstat says nothing about the type.
         for stat in [
             StatScript::TypeUnread,
+            StatScript::DirTypeUnread,
             StatScript::ConnectFails,
             StatScript::AuthFails,
             StatScript::ServerFails,

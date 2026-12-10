@@ -5128,6 +5128,7 @@ impl WebDavProvider {
         // says nothing about the resource, so "not a collection" is only
         // known when the server confirmed the property (RESOURCETYPE_CONFIRMED).
         let mut propstat_has_resourcetype = false;
+        let mut propstat_has_collection = false;
         let mut propstat_status = String::new();
 
         loop {
@@ -5138,6 +5139,7 @@ impl WebDavProvider {
                     match local.as_str() {
                         "propstat" => {
                             propstat_has_resourcetype = false;
+                            propstat_has_collection = false;
                             propstat_status.clear();
                         }
                         "resourcetype" => {
@@ -5146,6 +5148,7 @@ impl WebDavProvider {
                         }
                         "collection" if in_resourcetype => {
                             props.insert("_is_collection".to_string(), "true".to_string());
+                            propstat_has_collection = true;
                         }
                         _ => {
                             current_tag = Some(local);
@@ -5156,6 +5159,7 @@ impl WebDavProvider {
                     let local = local_name(e.name().as_ref());
                     if local == "collection" && in_resourcetype {
                         props.insert("_is_collection".to_string(), "true".to_string());
+                        propstat_has_collection = true;
                     }
                     if local == "resourcetype" {
                         propstat_has_resourcetype = true;
@@ -5170,7 +5174,12 @@ impl WebDavProvider {
                         && propstat_has_resourcetype
                         && propstat_status_is_success(&propstat_status)
                     {
-                        props.insert(RESOURCETYPE_CONFIRMED.to_string(), "true".to_string());
+                        let confirmed = if propstat_has_collection {
+                            CONFIRMED_COLLECTION
+                        } else {
+                            CONFIRMED_FILE
+                        };
+                        props.insert(RESOURCETYPE_CONFIRMED.to_string(), confirmed.to_string());
                     }
                     if current_tag.as_deref() == Some(local.as_str()) {
                         current_tag = None;
@@ -5230,9 +5239,15 @@ impl WebDavProvider {
 }
 
 /// Set in a [`RemoteEntry`]'s `metadata` by `stat` when the server returned
-/// `resourcetype` in a propstat with a 2xx status, so `is_dir == false` is
-/// the server's answer and not an unreadable property.
+/// `resourcetype` in a propstat with a 2xx status: [`CONFIRMED_COLLECTION`]
+/// or [`CONFIRMED_FILE`], the type that propstat gave. A `resourcetype` in a
+/// failed propstat (403, 500) leaves it unset, whatever it holds, so the
+/// type is the server's answer and not an unreadable property.
 pub const RESOURCETYPE_CONFIRMED: &str = "dav:resourcetype-confirmed";
+/// [`RESOURCETYPE_CONFIRMED`] for a collection.
+pub const CONFIRMED_COLLECTION: &str = "collection";
+/// [`RESOURCETYPE_CONFIRMED`] for anything that is not a collection.
+pub const CONFIRMED_FILE: &str = "file";
 
 /// Whether a propstat `status` line (`HTTP/1.1 200 OK`) reports a 2xx.
 fn propstat_status_is_success(status: &str) -> bool {
@@ -6945,8 +6960,8 @@ impl StorageProvider for WebDavProvider {
                     let props = self.extract_xml_properties(&xml, path)?;
                     let is_dir = props.contains_key("_is_collection");
                     let mut metadata = HashMap::new();
-                    if props.contains_key(RESOURCETYPE_CONFIRMED) {
-                        metadata.insert(RESOURCETYPE_CONFIRMED.to_string(), "true".to_string());
+                    if let Some(confirmed) = props.get(RESOURCETYPE_CONFIRMED) {
+                        metadata.insert(RESOURCETYPE_CONFIRMED.to_string(), confirmed.clone());
                     }
                     let size: u64 = props
                         .get("getcontentlength")
@@ -12415,7 +12430,10 @@ exit 1
         );
         let props = provider.extract_xml_properties(&file_ok, "/dav").unwrap();
         assert!(!props.contains_key("_is_collection"));
-        assert!(props.contains_key(RESOURCETYPE_CONFIRMED));
+        assert_eq!(
+            props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+            Some(CONFIRMED_FILE)
+        );
 
         let type_forbidden = doc(
             r#"<d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"#,
@@ -12439,7 +12457,31 @@ exit 1
         );
         let props = provider.extract_xml_properties(&dir_ok, "/dav").unwrap();
         assert!(props.contains_key("_is_collection"));
-        assert!(props.contains_key(RESOURCETYPE_CONFIRMED));
+        assert_eq!(
+            props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+            Some(CONFIRMED_COLLECTION)
+        );
+
+        // A collection in a failed propstat is not a confirmed type either.
+        let collection_forbidden = doc(
+            r#"<d:propstat><d:prop><d:getcontentlength>0</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"#,
+        );
+        let props = provider
+            .extract_xml_properties(&collection_forbidden, "/dav")
+            .unwrap();
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+
+        // The confirmed type is the one the successful propstat gave: a
+        // collection seen only in an earlier failed propstat does not turn it
+        // into one.
+        let mixed = doc(
+            r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#,
+        );
+        let props = provider.extract_xml_properties(&mixed, "/dav").unwrap();
+        assert_eq!(
+            props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+            Some(CONFIRMED_FILE)
+        );
     }
 
     /// The Jianguoyun `dav` probe through a real `stat`: a regular file whose
@@ -12491,6 +12533,14 @@ exit 1
             )
             .await,
             Some(true)
+        );
+        // A collection in a 403 propstat is unknown too, not "present".
+        assert_eq!(
+            probe_with(
+                r#"<d:propstat><d:prop><d:getcontentlength>0</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"#
+            )
+            .await,
+            None
         );
     }
 

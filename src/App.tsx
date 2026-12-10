@@ -9540,10 +9540,14 @@ const App: React.FC = () => {
           // an Escape after the probe answered still stops the connect.
           const probeToken = holdConnectAttempt();
           heldProbeToken = probeToken;
+          // The endpoint this connect opens: the probe's answer and the
+          // stored one are used only when the profile names it.
+          const qcEndpoint = { host: effectiveParams.server ?? null, username: effectiveParams.username ?? null };
           try {
             qcBound = await resolveSavedKeepWritten(effectiveParams.savedServerId, {
-              settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: { host: effectiveParams.server ?? null, username: effectiveParams.username ?? null }, connectToken: probeToken }),
+              settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: qcEndpoint, connectToken: probeToken }),
               loadProfiles: () => loadSavedServerProfiles(),
+              endpoint: qcEndpoint,
             });
             if (attemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
           } catch (error) {
@@ -22401,10 +22405,13 @@ const App: React.FC = () => {
                       // saved-connect path.
                       const probeToken = holdConnectAttempt();
                       savedHeldProbeToken = probeToken;
+                      // The endpoint this connect opens, as on the other path.
+                      const savedEndpoint = { host: normalizedParams.server ?? null, username: normalizedParams.username ?? null };
                       try {
                         savedBound = await connectScope.step(() => resolveSavedKeepWritten(normalizedParams.savedServerId, {
-                          settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: { host: normalizedParams.server ?? null, username: normalizedParams.username ?? null }, connectToken: probeToken }),
+                          settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: savedEndpoint, connectToken: probeToken }),
                           loadProfiles: () => loadSavedServerProfiles(),
+                          endpoint: savedEndpoint,
                         }));
                         if (attemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
                       } catch (error) {
