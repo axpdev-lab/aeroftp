@@ -55,6 +55,8 @@
 # /usr/share/doc, for the tests only; so do AEROFTP_DSC_FETCH (a command run
 # as `<command> <url> <file>` that writes the body to <file> and prints the
 # HTTP status) and AEROFTP_DSC_BACKOFF (seconds, 5 by default) for the fetch.
+# AEROFTP_APT_CACHE replaces apt-cache in the tests. Every bundled binary
+# package must not be older than the Candidate in the current apt indexes.
 
 set -euo pipefail
 
@@ -192,6 +194,13 @@ done <<< "$owners"
 version_of() {
     dpkg-query --admindir="$ADMINDIR" -W -f='${Version}\t${source:Package}\t${source:Version}\n' "$1" 2>/dev/null |
         awk -F'\t' 'NR == 1 && $1 != "" && $2 != "" && $3 != "" { print $1 " " $2 " " $3 " https://launchpad.net/ubuntu/+source/" $2 "/" $3 }' || true
+}
+
+# The Candidate of binary package $1 in the current apt indexes, or nothing
+# when apt-cache cannot provide one. LC_ALL=C keeps the field name stable.
+candidate_of() {
+    LC_ALL=C "${AEROFTP_APT_CACHE:-apt-cache}" policy "$1" 2>/dev/null |
+        awk '/^[ \t]*Candidate:/ { print $2; exit }'
 }
 
 # The body at the URL $1, into the file $2, in at most $3 tries (4 when
@@ -398,6 +407,8 @@ dsc_problem() {
     DSC_PROBLEM="$problem"
 }
 
+declare -A CANDIDATE=()
+
 mkdir -p "$OUT_DOC"
 missing=()
 declare -A lines=()
@@ -432,7 +443,20 @@ for rel in "${LIBS[@]}"; do
         missing+=("$rel: package $pkg has no version or source version in $ADMINDIR")
         continue
     fi
-    read -r _ src_pkg src_ver _ <<< "$version"
+    read -r installed_version src_pkg src_ver _ <<< "$version"
+    if [ -z "${CANDIDATE[$pkg]+x}" ]; then
+        candidate="$(candidate_of "$pkg")" || candidate=""
+        CANDIDATE[$pkg]="$candidate"
+    fi
+    candidate="${CANDIDATE[$pkg]}"
+    if [ -z "$candidate" ] || [ "$candidate" = '(none)' ]; then
+        missing+=("$rel: package $pkg has no usable Ubuntu archive candidate from apt-cache policy; cannot prove the installed version is current")
+        continue
+    fi
+    if dpkg --compare-versions "$installed_version" lt "$candidate"; then
+        missing+=("$rel: package $pkg is installed at $installed_version, older than the Ubuntu archive candidate $candidate; upgrade it before bundling")
+        continue
+    fi
     dsc_problem "$src_pkg" "$src_ver"
     if [ -n "$DSC_PROBLEM" ]; then
         missing+=("$rel: package $pkg: $DSC_PROBLEM")

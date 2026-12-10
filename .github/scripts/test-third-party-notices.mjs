@@ -2439,9 +2439,21 @@ test('AppImage: every bundled library ships the copyright file of the package th
     ].join('\n'));
     fs.chmodSync(path.join(tmpDir, 'fetch-dsc.sh'), 0o755);
     fs.mkdirSync(path.join(tmpDir, 'dsc'), { recursive: true });
+    write('apt-cache-fixture.sh', [
+      '#!/bin/bash',
+      'dir="$(dirname "$0")"',
+      'if [ -f "$dir/apt-cache-down" ]; then exit 100; fi',
+      'pkg="${@: -1}"',
+      'candidate="1.${#pkg}-0ubuntu1"',
+      'if [ -f "$dir/candidate-$pkg" ]; then candidate="$(cat "$dir/candidate-$pkg")"; fi',
+      'if [ -f "$dir/no-candidate-$pkg" ]; then candidate="(none)"; fi',
+      'printf "%s:\\n  Installed: %s\\n  Candidate: %s\\n" "$pkg" "$candidate" "$candidate"',
+      '',
+    ].join('\n'));
+    fs.chmodSync(path.join(tmpDir, 'apt-cache-fixture.sh'), 0o755);
     const run = (extra = {}) =>
       execFileSync('bash', [script, path.join(tmpDir, 'app'), '9.8.7'], {
-        env: { ...process.env, AEROFTP_DPKG_ADMINDIR: path.join(tmpDir, 'dpkg'), AEROFTP_LDCONFIG_P: path.join(tmpDir, 'ldcache'), AEROFTP_DOC_ROOT: path.join(tmpDir, 'doc'), AEROFTP_DSC_FETCH: path.join(tmpDir, 'fetch-dsc.sh'), AEROFTP_DSC_BACKOFF: '0', AEROFTP_DSC_CACHE: '', ...extra },
+        env: { ...process.env, AEROFTP_DPKG_ADMINDIR: path.join(tmpDir, 'dpkg'), AEROFTP_LDCONFIG_P: path.join(tmpDir, 'ldcache'), AEROFTP_DOC_ROOT: path.join(tmpDir, 'doc'), AEROFTP_APT_CACHE: path.join(tmpDir, 'apt-cache-fixture.sh'), AEROFTP_DSC_FETCH: path.join(tmpDir, 'fetch-dsc.sh'), AEROFTP_DSC_BACKOFF: '0', AEROFTP_DSC_CACHE: '', ...extra },
         stdio: 'pipe',
         encoding: 'utf8',
       });
@@ -2495,6 +2507,18 @@ test('AppImage: every bundled library ships the copyright file of the package th
     write('ldcache', `4 libs found in cache \`/etc/ld.so.cache'\n${ldLine('libwebkit2gtk-4.1.so.0', '/usr/local/lib/libwebkit2gtk-4.1.so.0')}${ldLine('libgtk-3.so.0', `${A}/libgtk-3.so.0`)}${ldLine('libfoo.so.1', `${A}/libfoo.so.1`)}`);
     fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: only package libwebkit2gtk-4\.1-0 installs that name, but the loader resolves it \(ldconfig -p\) to \/usr\/local\/lib\/libwebkit2gtk-4\.1\.so\.0, a file that package does not own/);
     ldcache(['libwebkit2gtk-4.1.so.0', 'libgtk-3.so.0', 'libfoo.so.1']);
+    run();
+    // Every bundled binary package must be current against apt's Candidate.
+    // The fake uses the same version as dpkg by default, so equal passes.
+    write('candidate-libwebkit2gtk-4.1-0', '99.0-1');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 is installed at 1\.19-0ubuntu1, older than the Ubuntu archive candidate 99\.0-1; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'candidate-libwebkit2gtk-4.1-0'));
+    write('apt-cache-down', '');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 has no usable Ubuntu archive candidate from apt-cache policy/);
+    fs.rmSync(path.join(tmpDir, 'apt-cache-down'));
+    write('no-candidate-libwebkit2gtk-4.1-0', '');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 has no usable Ubuntu archive candidate from apt-cache policy/);
+    fs.rmSync(path.join(tmpDir, 'no-candidate-libwebkit2gtk-4.1-0'));
     run();
     // A plugin in its own folder that one package installs under that name,
     // but only in another folder: the package is not where it came from.
