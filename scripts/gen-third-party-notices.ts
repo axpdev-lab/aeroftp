@@ -1,4 +1,4 @@
-#!/usr/bin/env npx tsx
+#!/usr/bin/env node
 /**
  * AeroFTP Third-Party License Notices Generator
  *
@@ -17,8 +17,8 @@
  * Standard license texts sourced from SPDX License List v3.26.0 (spdx.org/licenses).
  *
  * Usage:
- *   npx tsx scripts/gen-third-party-notices.ts --check
- *   npx tsx scripts/gen-third-party-notices.ts --write
+ *   node scripts/gen-third-party-notices.ts --check
+ *   node scripts/gen-third-party-notices.ts --write
  */
 
 import { execFileSync } from 'node:child_process';

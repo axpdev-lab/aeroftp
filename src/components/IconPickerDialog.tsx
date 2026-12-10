@@ -3,6 +3,7 @@ import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { pickFile } from '../utils/pickPath';
+import { useTakeFocus } from '../hooks/useTakeFocus';
 import { readFile } from '@tauri-apps/plugin-fs';
 import { Image as ImageIcon, Upload, Trash2, X, Search, PencilLine } from 'lucide-react';
 import { PROVIDER_LOGOS } from './ProviderLogos';
@@ -30,7 +31,7 @@ const POPULARITY_PRIORITY: Record<string, number> = {
     'minio': 4, 'storj': 5, 'backblaze': 6, 'wasabi': 7, 'idrive-e2': 8,
     'mega-s4': 9, 'digitalocean-spaces': 10, 'filebase': 11, 'tigris': 12, 'fastly': 13, 'coritan': 14,
     // WebDAV
-    'custom-webdav': 0, 'nextcloud': 1, 'koofr-webdav': 2, 'felicloud': 3, 'tabdigital': 4, 'seafile': 5,
+    'custom-webdav': 0, 'nextcloud': 1, 'koofr-webdav': 2, 'felicloud': 3, 'tabdigital': 4, 'seafile': 5, 'murena': 6,
     // Cloud
     'googledrive': 0, 'dropbox': 1, 'onedrive': 2, 'mega': 3, 'box': 4,
     'pcloud': 5, 'koofr-cloud': 6, 'kdrive': 7, 'filen': 8, 'internxt': 9,
@@ -477,6 +478,10 @@ export function IconPickerDialog({ onSelect, onClose, currentIcon, detectedFavic
         }
     }, [uploading, ingestIconBytes]);
 
+    // Opened over another dialog (the avatar editor), the picker takes focus.
+    const dialogRef = useRef<HTMLDivElement>(null);
+    useTakeFocus(dialogRef);
+
     // Esc closes
     useEffect(() => {
         const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -486,7 +491,9 @@ export function IconPickerDialog({ onSelect, onClose, currentIcon, detectedFavic
 
     return (
         <div
-            className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50"
+            ref={dialogRef}
+            tabIndex={-1}
+            className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 focus:outline-none"
             role="dialog"
             aria-modal="true"
             aria-label={t('iconPicker.title')}

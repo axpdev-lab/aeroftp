@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { syncBuiltinESMExports } from 'node:module';
 import { createHash } from 'node:crypto';
 import YAML from 'yaml';
 import {
@@ -2408,14 +2408,29 @@ test('AppImage: every bundled library ships the copyright file of the package th
     for (const pkg of Object.keys(packages)) write(`doc/${pkg}/copyright`, `${pkg} terms`);
     dpkg(packages);
     ldcache(['libwebkit2gtk-4.1.so.0', 'libgtk-3.so.0', 'libfoo.so.1']);
-    // Launchpad, without the network: the .dsc of a source version names that
-    // source and version, unless the fixture says otherwise (dsc/<file> its
-    // body, dsc/missing-<file> a 404, dsc/down the number of 502s first).
+    // Launchpad, without the network. The API lists a source version as
+    // Superseded in the primary archive and its .dsc names that source and
+    // version, unless the fixture says otherwise: dsc/missing-<file> (the API
+    // lists nothing, the .dsc is a 404), dsc/api-<file> the API's body,
+    // dsc/<file> the .dsc's body, dsc/down the number of 502s first,
+    // dsc/api-down the API hanging, dsc/launchpad-down the .dsc hanging, dsc/lp-hang the number of .dsc tries that hang first. The
+    // archive pool serves dsc/pool/<path under pool/>, else a 404.
     write('fetch-dsc.sh', [
       '#!/bin/bash',
       'url="$1"; out="$2"; base="${url##*/}"; dir="$(dirname "$0")/dsc"',
       'echo "$url" >> "$dir/../fetched"',
       'if [ -f "$dir/down" ] && [ "$(cat "$dir/down")" -gt 0 ]; then echo $(( $(cat "$dir/down") - 1 )) > "$dir/down"; echo 502; exit 0; fi',
+      'case "$url" in https://archive.ubuntu.com/ubuntu/pool/*) rel="${url#https://archive.ubuntu.com/ubuntu/pool/}"; if [ -f "$dir/pool/$rel" ]; then cp "$dir/pool/$rel" "$out"; echo 200; else echo 404; fi; exit 0 ;; esac',
+      'case "$url" in https://api.launchpad.net/*)',
+      '  if [ -f "$dir/api-down" ]; then echo 000; exit 0; fi',
+      '  q="${url#*&source_name=}"; src="${q%%&*}"; src="${src//%2B/+}"; q="${url#*&version=}"; ver="${q%%&*}"; ver="${ver//%2B/+}"; f="${src}_${ver#*:}.dsc"',
+      '  if [ -f "$dir/api-$f" ]; then cp "$dir/api-$f" "$out"',
+      '  elif [ -f "$dir/missing-$f" ]; then printf \'{"total_size": 0, "entries": []}\' > "$out"',
+      '  else printf \'{"total_size": 1, "entries": [{"source_package_name": "%s", "source_package_version": "%s", "status": "Superseded"}]}\' "$src" "$ver" > "$out"; fi',
+      '  echo 200; exit 0 ;;',
+      'esac',
+      'if [ -f "$dir/lp-hang" ] && [ "$(cat "$dir/lp-hang")" -gt 0 ]; then echo $(( $(cat "$dir/lp-hang") - 1 )) > "$dir/lp-hang"; echo 000; exit 0; fi',
+      'if [ -f "$dir/launchpad-down" ]; then echo 000; exit 0; fi',
       'if [ -f "$dir/missing-$base" ]; then echo 404; exit 0; fi',
       'if [ -f "$dir/$base" ]; then cp "$dir/$base" "$out"; echo 200; exit 0; fi',
       'rest="${url#*+sourcefiles/}"; src="${rest%%/*}"; rest="${rest#*/}"; ver="${rest%%/*}"',
@@ -2424,13 +2439,13 @@ test('AppImage: every bundled library ships the copyright file of the package th
     ].join('\n'));
     fs.chmodSync(path.join(tmpDir, 'fetch-dsc.sh'), 0o755);
     fs.mkdirSync(path.join(tmpDir, 'dsc'), { recursive: true });
-    const run = () =>
+    const run = (extra = {}) =>
       execFileSync('bash', [script, path.join(tmpDir, 'app'), '9.8.7'], {
-        env: { ...process.env, AEROFTP_DPKG_ADMINDIR: path.join(tmpDir, 'dpkg'), AEROFTP_LDCONFIG_P: path.join(tmpDir, 'ldcache'), AEROFTP_DOC_ROOT: path.join(tmpDir, 'doc'), AEROFTP_DSC_FETCH: path.join(tmpDir, 'fetch-dsc.sh'), AEROFTP_DSC_BACKOFF: '0' },
+        env: { ...process.env, AEROFTP_DPKG_ADMINDIR: path.join(tmpDir, 'dpkg'), AEROFTP_LDCONFIG_P: path.join(tmpDir, 'ldcache'), AEROFTP_DOC_ROOT: path.join(tmpDir, 'doc'), AEROFTP_DSC_FETCH: path.join(tmpDir, 'fetch-dsc.sh'), AEROFTP_DSC_BACKOFF: '0', AEROFTP_DSC_CACHE: '', ...extra },
         stdio: 'pipe',
         encoding: 'utf8',
       });
-    const fails = (pattern) => assert.throws(run, (e) => pattern.test(String(e.stderr)) || assert.fail(String(e.stderr)));
+    const fails = (pattern, extra = {}) => assert.throws(() => run(extra), (e) => pattern.test(String(e.stderr)) || assert.fail(String(e.stderr)));
     run();
     const doc = path.join(tmpDir, 'app/usr/share/doc');
     for (const pkg of ['libwebkit2gtk-4.1-0', 'libgtk-3-0', 'libfoo1', 'foo-plugins']) assert.strictEqual(fs.readFileSync(path.join(doc, pkg, 'copyright'), 'utf8'), `${pkg} terms`);
@@ -2506,31 +2521,133 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fails(/fallback\/libsoup-3\.0\.so\.0: package libsoup-3\.0-0 has no version or source version/);
     dpkg({ ...packages, 'libsoup-3.0-0': [`${A}/libsoup-3.0.so.0`] });
     run();
-    // Every source version is checked once against Launchpad's primary
-    // archive, at the exact URL of its .dsc (version without its epoch in the
-    // file name, with it in the folder).
-    fs.rmSync(path.join(tmpDir, 'fetched'), { force: true });
-    run();
-    const fetched = fs.readFileSync(path.join(tmpDir, 'fetched'), 'utf8').trim().split('\n');
-    assert.ok(fetched.includes('https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/foo/2:1.7-0ubuntu1/foo_1.7-0ubuntu1.dsc'), fetched.join('\n'));
-    assert.ok(fetched.includes('https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33-1ubuntu2.dsc'));
+    // Every source version is checked once, by Launchpad's API (source name
+    // and version URL-encoded, the version with its epoch); its .dsc is not
+    // fetched when the API lists it.
+    const API = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true';
+    const fetchedNow = () => (fs.existsSync(path.join(tmpDir, 'fetched')) ? fs.readFileSync(path.join(tmpDir, 'fetched'), 'utf8').trim().split('\n').filter(Boolean) : []);
+    const resetFetched = () => fs.rmSync(path.join(tmpDir, 'fetched'), { force: true });
+    resetFetched();
+    const out = run();
+    const fetched = fetchedNow();
+    assert.ok(fetched.includes(`${API}&source_name=foo&version=2:1.7-0ubuntu1`), fetched.join('\n'));
+    assert.ok(fetched.includes(`${API}&source_name=gtk%2B3.0&version=3.24.33-1ubuntu2`), fetched.join('\n'));
+    assert.ok(fetched.every((u) => u.startsWith(API)), fetched.join('\n'));
     assert.strictEqual(new Set(fetched).size, fetched.length, 'each source version once');
-    // A source Launchpad does not have (a PPA, another repository, a version
-    // the archive lacks) fails the build and is named.
+    assert.match(out, /^source foo 2:1\.7-0ubuntu1: verified live \(api\)$/m);
+    assert.match(out, new RegExp(`^Source versions: ${fetched.length} verified live, 0 from the verified cache$`, 'm'));
+    const pairs = fetched.map((u) => {
+      const q = new URL(u).searchParams;
+      return [q.get('source_name'), q.get('version')];
+    });
+    // A source the API lists in no primary archive publication (a PPA,
+    // another repository, a version the archive lacks), or only as Deleted,
+    // fails the build and is named.
     write('dsc/missing-foo_1.7-0ubuntu1.dsc', '');
-    fails(/fallback\/libfoo\.so\.1: package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad has no https:\/\/launchpad\.net\/ubuntu\/\+archive\/primary\/\+sourcefiles\/foo\/2:1\.7-0ubuntu1\/foo_1\.7-0ubuntu1\.dsc\)/);
+    fails(/fallback\/libfoo\.so\.1: package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication of it in the primary archive: https:\/\/api\.launchpad\.net\/\S+&source_name=foo&version=2:1\.7-0ubuntu1\)/);
     fs.rmSync(path.join(tmpDir, 'dsc/missing-foo_1.7-0ubuntu1.dsc'));
-    // A .dsc of another version (a PPA build of the same name) fails too.
+    write('dsc/api-foo_1.7-0ubuntu1.dsc', JSON.stringify({ total_size: 2, entries: [{ source_package_name: 'foo', source_package_version: '2:1.7-0ubuntu1', status: 'Deleted' }, { source_package_name: 'foo', source_package_version: '2:1.7-0ubuntu1~ppa1', status: 'Published' }] }));
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication/);
+    // A body that is no API answer is no verdict: the .dsc decides.
+    write('dsc/api-foo_1.7-0ubuntu1.dsc', '<html>maintenance</html>');
+    resetFetched();
+    assert.match(run(), /^source foo 2:1\.7-0ubuntu1: verified live \(dsc\)$/m);
+    assert.ok(fetchedNow().includes('https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/foo/2:1.7-0ubuntu1/foo_1.7-0ubuntu1.dsc'));
+    fs.rmSync(path.join(tmpDir, 'dsc/api-foo_1.7-0ubuntu1.dsc'));
+    // The API hanging: the .dsc from Launchpad, at the exact URL of its .dsc
+    // (version without its epoch in the file name, with it in the folder),
+    // with its Source and Version checked. A 404 there, or a .dsc of another
+    // version (a PPA build of the same name), fails the build.
+    write('dsc/api-down', '');
+    resetFetched();
+    assert.match(run(), /^source foo 2:1\.7-0ubuntu1: verified live \(dsc\)$/m);
+    assert.ok(fetchedNow().includes('https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33-1ubuntu2.dsc'));
+    assert.strictEqual(fetchedNow().filter((u) => u.startsWith(API)).length, 6, 'the API is tried for the first source version only once it does not answer');
+    write('dsc/missing-foo_1.7-0ubuntu1.dsc', '');
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad has no https:\/\/launchpad\.net\/ubuntu\/\+archive\/primary\/\+sourcefiles\/foo\/2:1\.7-0ubuntu1\/foo_1\.7-0ubuntu1\.dsc\)/);
+    fs.rmSync(path.join(tmpDir, 'dsc/missing-foo_1.7-0ubuntu1.dsc'));
     write('dsc/foo_1.7-0ubuntu1.dsc', 'Format: 3.0 (quilt)\nSource: foo\nVersion: 2:1.7-0ubuntu1~ppa1\n');
     fails(/package libfoo1: Launchpad's \S+foo_1\.7-0ubuntu1\.dsc is source foo 2:1\.7-0ubuntu1~ppa1, not foo 2:1\.7-0ubuntu1/);
     fs.rmSync(path.join(tmpDir, 'dsc/foo_1.7-0ubuntu1.dsc'));
-    // Launchpad down: two 502s are retried, three fail the build, never a
-    // silent pass.
-    write('dsc/down', '2');
+    fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
+    // Launchpad hanging for the first source version only: that one comes
+    // from the pool, and every later one, which the pool lacks, gets one
+    // more .dsc try on Launchpad and passes.
+    write('dsc/api-down', '');
+    write('dsc/lp-hang', '4');
+    {
+      const [src, ver] = pairs[0];
+      const folder = src.startsWith('lib') && src.length > 3 ? src.slice(0, 4) : src[0];
+      write(`dsc/pool/main/${folder}/${src}/${src}_${ver.split(':').pop()}.dsc`, `Format: 3.0 (quilt)\nSource: ${src}\nVersion: ${ver}\n`);
+    }
+    resetFetched();
+    const retried = run();
+    assert.match(retried, new RegExp(`^source ${pairs[0][0].replace(/[+.]/g, '\\$&')} \\S+: verified live \\(pool\\)$`, 'm'));
+    assert.match(retried, new RegExp(`^Source versions: ${pairs.length} verified live, 0 from the verified cache$`, 'm'));
+    const lpDsc = fetchedNow().filter((u) => u.startsWith('https://launchpad.net/'));
+    assert.strictEqual(lpDsc.length, 4 + pairs.length - 1, lpDsc.join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-hang'));
+    fs.rmSync(path.join(tmpDir, 'dsc/pool'), { recursive: true });
+    // Launchpad down: five 502s are retried by the API. With every try
+    // failing (six for the API, four for the .dsc) and the archive pool not
+    // answering either, the build fails, never a silent pass, and says to run
+    // it again.
+    write('dsc/down', '5');
     run();
     write('dsc/down', '1000');
-    fails(/Launchpad did not answer for \S+ after three tries/);
+    fails(/source \S+ \S+ is a new pair \(not in the verified cache\) and Launchpad did not answer \(its API \S+, then \S+\), and no component of the Ubuntu archive's pool https:\/\/archive\.ubuntu\.com\/ubuntu\/pool answered with \S+: the source cannot be checked, so the build stops; run it again when Launchpad answers/);
     fs.rmSync(path.join(tmpDir, 'dsc/down'));
+    // Launchpad hanging on every try: the .dsc comes from the Ubuntu
+    // archive's pool instead, from the first component that has it, and is
+    // checked the same way. Once Launchpad answered no try for one source
+    // version, the next ones skip it.
+    write('dsc/api-down', '');
+    write('dsc/launchpad-down', '');
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is a new pair/);
+    for (const [src, ver] of pairs) {
+      const folder = src.startsWith('lib') && src.length > 3 ? src.slice(0, 4) : src[0];
+      write(`dsc/pool/${src === 'foo' ? 'universe' : 'main'}/${folder}/${src}/${src}_${ver.split(':').pop()}.dsc`, `Format: 3.0 (quilt)\nSource: ${src}\nVersion: ${ver}\n`);
+    }
+    resetFetched();
+    assert.match(run(), /^source foo 2:1\.7-0ubuntu1: verified live \(pool\)$/m);
+    const fromPool = fetchedNow();
+    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/main/libw/libwebkit2gtk-4.1-0/libwebkit2gtk-4.1-0_1.19-0ubuntu1.dsc'), fromPool.join('\n'));
+    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/main/g/gtk+3.0/gtk+3.0_3.24.33-1ubuntu2.dsc'));
+    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/main/f/foo/foo_1.7-0ubuntu1.dsc'));
+    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'));
+    assert.strictEqual(fromPool.filter((u) => u.startsWith(API)).length, 6, 'the API is tried for the first source version only');
+    assert.strictEqual(fromPool.filter((u) => u.startsWith('https://launchpad.net/')).length, 4, 'the .dsc is tried for the first source version only');
+    // A pool .dsc of another version fails like Launchpad's.
+    write('dsc/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc', 'Format: 3.0 (quilt)\nSource: foo\nVersion: 2:1.7-0ubuntu1~ppa1\n');
+    fails(/package libfoo1: the Ubuntu archive's https:\/\/archive\.ubuntu\.com\/ubuntu\/pool\/universe\/f\/foo\/foo_1\.7-0ubuntu1\.dsc is source foo 2:1\.7-0ubuntu1~ppa1, not foo 2:1\.7-0ubuntu1/);
+    fs.rmSync(path.join(tmpDir, 'dsc/pool'), { recursive: true });
+    fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
+    fs.rmSync(path.join(tmpDir, 'dsc/launchpad-down'));
+    // The verified cache: a run appends each pair it verified live, with how
+    // and when. A later run takes those pairs from it without the network,
+    // says so, and writes none of them again. A pair the cache lacks still
+    // needs Launchpad, and a line in another form is ignored.
+    const cache = path.join(tmpDir, 'cache/verified.txt');
+    const withCache = { AEROFTP_DSC_CACHE: cache };
+    run(withCache);
+    const cached = fs.readFileSync(cache, 'utf8').trim().split('\n');
+    assert.strictEqual(cached.length, pairs.length);
+    for (const line of cached) assert.match(line, /^\S+ \S+ api \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+    assert.ok(cached.some((l) => l.startsWith('foo 2:1.7-0ubuntu1 api ')), cached.join('\n'));
+    write('dsc/api-down', '');
+    write('dsc/launchpad-down', '');
+    resetFetched();
+    const fromCache = run(withCache);
+    assert.deepStrictEqual(fetchedNow(), [], 'no network for cached pairs');
+    assert.match(fromCache, /^source foo 2:1\.7-0ubuntu1: from the verified cache \(verified by api at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\)$/m);
+    assert.match(fromCache, new RegExp(`^Source versions: 0 verified live, ${pairs.length} from the verified cache$`, 'm'));
+    assert.deepStrictEqual(fs.readFileSync(cache, 'utf8').trim().split('\n'), cached, 'cached pairs are not written again');
+    write('cache/verified.txt', `${cached.filter((l) => !l.startsWith('foo ')).join('\n')}\nfoo 2:1.7-0ubuntu1 guessed 2026-12-09T00:00:00Z\nfoo 2:1.7-0ubuntu1\n`);
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is a new pair \(not in the verified cache\)/, withCache);
+    fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
+    fs.rmSync(path.join(tmpDir, 'dsc/launchpad-down'));
+    fs.rmSync(path.join(tmpDir, 'cache'), { recursive: true });
     run();
     // A folder find cannot read fails the build instead of shipping the
     // libraries it did list (as root every folder is readable).
@@ -2545,7 +2662,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
     }
     // The release workflow runs it on the AppDir it packs.
     const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/build.yml'), 'utf8');
-    assert.match(workflow, /\n {10}AEROFTP_VERSION=\$\(jq -r \.version src-tauri\/tauri\.conf\.json\)\n[\s\S]*?\n {10}"\$GITHUB_WORKSPACE\/src-tauri\/scripts\/patch-appimage-lib-fallback\.sh" "\$\(pwd\)"\n[\s\S]*?\n {10}"\$GITHUB_WORKSPACE\/src-tauri\/scripts\/bundle-appimage-lib-notices\.sh" "\$\(pwd\)" "\$AEROFTP_VERSION"\n[\s\S]*?appimagetool/);
+    assert.match(workflow, /\n {10}AEROFTP_VERSION=\$\(jq -r \.version src-tauri\/tauri\.conf\.json\)\n[\s\S]*?\n {10}"\$GITHUB_WORKSPACE\/src-tauri\/scripts\/patch-appimage-lib-fallback\.sh" "\$\(pwd\)"\n[\s\S]*?\n {10}AEROFTP_DSC_CACHE="\$GITHUB_WORKSPACE\/\.appimage-sources-cache\/verified\.txt" "\$GITHUB_WORKSPACE\/src-tauri\/scripts\/bundle-appimage-lib-notices\.sh" "\$\(pwd\)" "\$AEROFTP_VERSION"\n[\s\S]*?appimagetool/);
     // The source is offered in writing, not downloaded or published by the build.
     assert.doesNotMatch(workflow, /download-appimage-lib-sources|apt-get source|lib-sources\.tar|deb-src/);
     assert.ok(!fs.existsSync(path.join(ROOT, 'src-tauri/scripts/download-appimage-lib-sources.sh')));
@@ -3540,9 +3657,8 @@ test('CLI mode: exactly one of --check and --write, and both together are refuse
   const before = fs.readFileSync(noticesFile);
   const mtime = fs.statSync(noticesFile).mtimeMs;
   assert.throws(
-    // The pinned tsx CLI run by this Node, as `npm run` does: an npx shim is
-    // not an executable execFileSync can start on Windows.
-    () => execFileSync(process.execPath, [createRequire(path.join(ROOT, 'package.json')).resolve('tsx/cli'), 'scripts/gen-third-party-notices.ts', '--check', '--write'], { cwd: ROOT, encoding: 'utf8', stdio: 'pipe' }),
+    // This Node running the script directly, as `npm run check:licenses` does.
+    () => execFileSync(process.execPath, ['scripts/gen-third-party-notices.ts', '--check', '--write'], { cwd: ROOT, encoding: 'utf8', stdio: 'pipe' }),
     (err) => err.status === 1 && /exactly one of them/.test(String(err.stderr))
   );
   assert.ok(fs.readFileSync(noticesFile).equals(before));
@@ -3624,9 +3740,8 @@ test('check:licenses drift reporting: nonzero with a line location, never notice
     assert.ok(!r.output.includes(dummyCredential), 'drift diagnostics must not reproduce notice contents');
     // Through Node, as --check runs it: a failed check is a nonzero exit, and
     // stderr carries the line, not the text.
-    const tsxCli = createRequire(path.join(ROOT, 'package.json')).resolve('tsx/cli');
     const script = `import { checkNoticesFiles } from './scripts/gen-third-party-notices.ts'; if (!checkNoticesFiles(${JSON.stringify(generated)}, ${JSON.stringify(documents)}, ${JSON.stringify(tmpDir)})) process.exit(1);`;
-    const child = spawnSync(process.execPath, [tsxCli, '-e', script], { cwd: ROOT, encoding: 'utf8', stdio: 'pipe' });
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: ROOT, encoding: 'utf8', stdio: 'pipe' });
     const childOutput = `${child.stdout}${child.stderr}`;
     assert.strictEqual(child.status, 1, childOutput);
     assert.match(childOutput, /First difference at line 3\./);
@@ -5524,9 +5639,8 @@ test('GPL audit: rejected license values containing credentials never reach stde
   assert.doesNotMatch(joined, /private\.example\.com/);
 
   // Verify nonzero exit code and secret-free stderr through Node execution.
-  const tsxCli = createRequire(path.join(ROOT, 'package.json')).resolve('tsx/cli');
   const script = `import { auditGplCompatibility } from './scripts/gen-third-party-notices.ts'; if (!auditGplCompatibility([${JSON.stringify(badDep)}])) process.exit(1);`;
-  const run = spawnSync(process.execPath, [tsxCli, '-e', script], { cwd: ROOT, encoding: 'utf8' });
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: ROOT, encoding: 'utf8' });
   assert.strictEqual(run.status, 1);
   assert.match(run.stderr, /cred-license-pkg@1\.0\.0/);
   assert.doesNotMatch(run.stderr, new RegExp(secret));

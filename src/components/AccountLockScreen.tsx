@@ -26,6 +26,7 @@ import {
 import { PROFILES_CHANGED_EVENT } from '../utils/serverProfileStore';
 import { mapUserPartitionError } from '../utils/userPartitionErrors';
 import { MODAL_Z } from '../utils/modalLayers';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 
 const LOCK_PATTERN_KEY = 'aeroftp_lock_pattern';
 const DEFAULT_PATTERN = 'isometric';
@@ -239,11 +240,34 @@ export const AccountLockScreen: React.FC<AccountLockScreenProps> = ({ onContinue
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [pendingUser, isLoading]);
 
+    // The screen is a modal over the whole app: focus moves into it and Tab
+    // stays in it (in the account manager while that is open). The account
+    // list loads after mount, so the first account takes focus once it is
+    // there, and again on the way back from the password form, unless the
+    // user already moved focus to a control.
+    const rootRef = React.useRef<HTMLDivElement>(null);
+    const firstAccountRef = React.useRef<HTMLButtonElement>(null);
+    useModalFocusTrap(rootRef, rootRef);
+    const firstAccountId = sortedUsers[0]?.id;
+    React.useEffect(() => {
+        if (pendingUser || firstAccountId === undefined) return;
+        const active = document.activeElement;
+        if (!active || active === document.body || active === rootRef.current) {
+            firstAccountRef.current?.focus();
+        }
+    }, [pendingUser, firstAccountId]);
+
     return (
         <div
+            ref={rootRef}
+            tabIndex={-1}
             // Same layer as the master-password lock screen: this one also
             // renders over a fully mounted app tree (see MODAL_Z.lock).
-            className={`fixed inset-0 ${MODAL_Z.lock} flex flex-col items-center justify-center overflow-auto bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900 text-gray-100`}
+            className={`fixed inset-0 ${MODAL_Z.lock} flex flex-col items-center justify-center overflow-auto bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900 text-gray-100 focus:outline-none`}
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('accountLock.title')}
+            data-focus-lock="true"
         >
             {lockFeedback}
             {/* Background pattern overlay. This screen reuses the lock screen's
@@ -297,13 +321,14 @@ export const AccountLockScreen: React.FC<AccountLockScreenProps> = ({ onContinue
                 {!pendingUser && (
                     <>
                         <div className="grid w-full grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
-                            {sortedUsers.map((user) => {
+                            {sortedUsers.map((user, index) => {
                                 const isUserLocked = user.hasPassphrase;
                                 const isCurrentUnlocked = status?.unlockedUserId === user.id && status.isUnlocked;
                                 const lastUnlockedLabel = formatLastUnlocked(user.lastUnlockedAt);
                                 return (
                                     <button
                                         key={user.id}
+                                        ref={index === 0 ? firstAccountRef : undefined}
                                         type="button"
                                         disabled={isLoading}
                                         onClick={() => handleCardClick(user)}

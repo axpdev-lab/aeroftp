@@ -1986,7 +1986,7 @@
             "ftpDesc": "ファイル転送プロトコル",
             "ftpsDesc": "TLS/SSL 経由の FTP",
             "sftpDesc": "SSHファイル転送",
-            "webdavDesc": "Nextcloud, Synology, Koofr",
+            "webdavDesc": "Nextcloud, CloudMe, Koofr",
             "s3Desc": "AWS S3, MEGA S4, R2, B2",
             "aerocloudDesc": "パーソナルクラウド同期（21プロトコル）",
             "googledriveDesc": "Google Drive（15 GB無料）",
@@ -2278,6 +2278,7 @@
             "discoverPuter": "WebDAV経由のPuterクラウドストレージ（200 MB無料、カード不要）",
             "discoverLifetimeCloud": "WebDAV 経由の LifetimeCloud ストレージ (1 GB 無料、カード不要)",
             "discoverCoritan": "Coritan Object Storage: 6リージョンで利用できるS3互換ストレージ (10 GB無料、カード不要)",
+            "discoverMurena": "Murena Workspace (1 GB無料、Nextcloudベース、EU)",
             "discover4sharedWebdav": "WebDAV 経由の 4shared クラウドストレージ",
             "discoverFilenDesktopS3": "ログイン済みの Filen Desktop インスタンスへのローカル S3 互換ブリッジ。デフォルトポート 1800、local.s3.filen.io 経由で 127.0.0.1 上で動作します。パス形式のアドレス指定。Filen ドライブの各トップレベルフォルダーがバケットになります。",
             "discoverFilenDesktopWebdav": "ログイン済みの Filen Desktop インスタンスへのローカル WebDAV ブリッジ。デフォルトポート 1900、local.webdav.filen.io 経由で 127.0.0.1 上で動作します。",
@@ -3778,7 +3779,7 @@
             "encryptFileNamesHint": "内容だけでなくファイル名も隠します。その場合、アーカイブの一覧表示にもパスワードが必要になります。",
             "fastest": "最速",
             "ultra": "ウルトラ",
-            "singleFileOnly": "[ja]",
+            "singleFileOnly": "単一ファイルのみ",
             "advanced": "詳細設定",
             "method": "メソッド",
             "dictionary": "辞書サイズ",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "「rclone.conf から貼り付け」は、この値を rclone.conf ファイルからコピーした場合にのみ選択してください。rclone はこのファイルに値を難読化して保存しています。",
             "formNotRecorded": "未記録：この値は AeroFTP が確認するようになる前に保存されました。入力方法を選択してください。AeroFTP が rclone.conf からインポートした値は「手入力」として保存されています。",
             "secretFormTyped": "手入力",
-            "secretFormChangeConfirm": "保存された値の読み取り方が変わり、それに伴いファイルを開く鍵も変わります。正しい選択でなければファイルは開けません。この選択を変更しますか？"
+            "secretFormChangeConfirm": "保存された値の読み取り方が変わり、それに伴いファイルを開く鍵も変わります。正しい選択でなければファイルは開けません。この選択を変更しますか？",
+            "undecryptedTitle": "復号できない項目があります",
+            "undecryptedBody": "暗号化フォルダー内の {total} 件中 {count} 件の項目を復号できません。暗号化されていないファイル、または別のパスワードで暗号化されたファイルです。暗号化ビューがオンの間、これらは非表示のままです。",
+            "undecryptedRcloneHint": "すべて復号できるはずの場合は、パスワードとソルトを手入力したか、rclone.conf から貼り付けたかを確認してください。"
         },
         "modalGuard": {
             "busyTitle": "操作の実行中",

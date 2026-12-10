@@ -548,7 +548,7 @@
             "ftpDesc": "File Transfer Protocol",
             "ftpsDesc": "FTP su TLS/SSL",
             "sftpDesc": "SSH File Transfer",
-            "webdavDesc": "Nextcloud, Synology, Koofr",
+            "webdavDesc": "Nextcloud, CloudMe, Koofr",
             "minioDesc": "Object storage S3-compatibile self-hosted",
             "s3Desc": "AWS S3, MEGA S4, R2, B2",
             "aerocloudDesc": "Cloud personale con sincronizzazione (21 protocolli)",
@@ -840,6 +840,7 @@
             "discoverPuter": "Archiviazione cloud Puter via WebDAV (200 MB gratis, senza carta)",
             "discoverLifetimeCloud": "Archiviazione LifetimeCloud tramite WebDAV (1 GB gratis, senza carta)",
             "discoverCoritan": "Coritan Object Storage: archiviazione compatibile con S3 in 6 regioni (10 GB gratis, senza carta)",
+            "discoverMurena": "Murena Workspace (1 GB gratis, basato su Nextcloud, EU)",
             "discover4sharedWebdav": "Archiviazione cloud 4shared tramite WebDAV",
             "discoverFilenDesktopS3": "Bridge locale compatibile S3 verso un'istanza di Filen Desktop con accesso effettuato. Porta predefinita 1800, in esecuzione su 127.0.0.1 tramite local.s3.filen.io. Indirizzamento path-style; ogni cartella di primo livello del tuo drive Filen è un bucket.",
             "discoverFilenDesktopWebdav": "Bridge WebDAV locale verso un'istanza di Filen Desktop con accesso effettuato. Porta predefinita 1900, in esecuzione su 127.0.0.1 tramite local.webdav.filen.io.",
@@ -6313,7 +6314,10 @@
             "pastedObscuredHint": "Scegli \"Incollato da rclone.conf\" solo se hai copiato questo valore da un file rclone.conf, dove rclone lo tiene offuscato.",
             "formNotRecorded": "Non registrato: questo valore è stato salvato prima che AeroFTP lo chiedesse. Scegli come è stato inserito; un valore che AeroFTP ha importato da rclone.conf è stato salvato come digitato.",
             "secretFormTyped": "Digitato",
-            "secretFormChangeConfirm": "Questo cambia come viene letto il valore salvato, e quindi la chiave con cui si aprono i file: solo la scelta giusta li apre. Vuoi cambiare questa scelta?"
+            "secretFormChangeConfirm": "Questo cambia come viene letto il valore salvato, e quindi la chiave con cui si aprono i file: solo la scelta giusta li apre. Vuoi cambiare questa scelta?",
+            "undecryptedTitle": "Alcune voci non si decifrano",
+            "undecryptedBody": "{count} voci su {total} nella cartella cifrata non si decifrano: sono file che non sono stati cifrati oppure file cifrati con una password diversa. Restano nascoste finché la vista cifrata è attiva.",
+            "undecryptedRcloneHint": "Se dovrebbero decifrarsi tutte, controlla se password e salt sono stati digitati a mano o incollati da rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operazione in corso",

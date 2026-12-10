@@ -1986,7 +1986,7 @@
             "ftpDesc": "Protocole de transfert de fichiers",
             "ftpsDesc": "FTP sur TLS/SSL",
             "sftpDesc": "Transfert de fichiers SSH",
-            "webdavDesc": "Nextcloud, Synology, Koofr",
+            "webdavDesc": "Nextcloud, CloudMe, Koofr",
             "s3Desc": "AWS S3, MEGA S4, R2, B2",
             "aerocloudDesc": "Cloud personnel avec synchronisation (21 protocoles)",
             "googledriveDesc": "Google Drive (15 GB gratuits)",
@@ -2278,6 +2278,7 @@
             "discoverPuter": "Stockage cloud Puter via WebDAV (200 Mo gratuits, sans carte)",
             "discoverLifetimeCloud": "Stockage LifetimeCloud via WebDAV (1 GB gratuit, sans carte)",
             "discoverCoritan": "Coritan Object Storage : stockage compatible S3 dans 6 régions (10 GB gratuits, sans carte)",
+            "discoverMurena": "Murena Workspace (1 GB gratuit, basé sur Nextcloud, EU)",
             "discover4sharedWebdav": "Stockage cloud 4shared via WebDAV",
             "discoverFilenDesktopS3": "Passerelle locale compatible S3 vers une instance Filen Desktop connectée. Port par défaut 1800, s'exécute sur 127.0.0.1 via local.s3.filen.io. Adressage de type chemin ; chaque dossier de premier niveau de votre disque Filen est un bucket.",
             "discoverFilenDesktopWebdav": "Passerelle WebDAV locale vers une instance Filen Desktop connectée. Port par défaut 1900, s'exécute sur 127.0.0.1 via local.webdav.filen.io.",
@@ -3803,7 +3804,7 @@
             "encryptFileNamesHint": "Masque aussi les noms des fichiers, pas seulement leur contenu. Le mot de passe est alors requis même pour lister l'archive.",
             "fastest": "Le plus rapide",
             "ultra": "Ultra",
-            "singleFileOnly": "[fr]",
+            "singleFileOnly": "Un seul fichier",
             "advanced": "Avancé",
             "method": "Méthode",
             "dictionary": "Taille du dictionnaire",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Choisissez « Collé depuis rclone.conf » uniquement si vous avez copié cette valeur depuis un fichier rclone.conf, où rclone la conserve obscurcie.",
             "formNotRecorded": "Non renseigné : cette valeur a été enregistrée avant qu'AeroFTP ne pose la question. Choisissez comment elle a été saisie ; une valeur importée par AeroFTP depuis rclone.conf a été enregistrée comme « Saisi ».",
             "secretFormTyped": "Saisi",
-            "secretFormChangeConfirm": "Cela change la façon dont la valeur enregistrée est lue, et donc la clé qui ouvre les fichiers : seul le bon choix les ouvre. Modifier ce choix ?"
+            "secretFormChangeConfirm": "Cela change la façon dont la valeur enregistrée est lue, et donc la clé qui ouvre les fichiers : seul le bon choix les ouvre. Modifier ce choix ?",
+            "undecryptedTitle": "Certaines entrées ne se déchiffrent pas",
+            "undecryptedBody": "{count} entrées sur {total} du dossier chiffré ne se déchiffrent pas : ce sont des fichiers qui n'ont pas été chiffrés, ou des fichiers chiffrés avec un autre mot de passe. Elles restent masquées tant que la vue chiffrée est activée.",
+            "undecryptedRcloneHint": "Si toutes devraient se déchiffrer, vérifiez si le mot de passe et le sel ont été saisis à la main ou collés depuis rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Opération en cours",

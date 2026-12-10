@@ -158,6 +158,8 @@ pub fn register_cloud_sync_root(path: &Path, display_name: &str) -> Result<(), S
         ..Default::default()
     };
 
+    // SAFETY: h_path, registration and policies outlive the call; the registration pointers reference the live h_name/h_version HSTRINGs
+    // and the static SYNC_ROOT_IDENTITY slice, with lengths taken from those same values.
     unsafe {
         CfRegisterSyncRoot(&h_path, &registration, &policies, flags)
             .map_err(|e| format!("CfRegisterSyncRoot failed: {}", e))?;
@@ -180,6 +182,7 @@ fn unregister_cloud_sync_root_inner(path: &Path) -> Result<(), String> {
     let path_str = path.to_str().ok_or("Invalid UTF-8 in path")?;
     let h_path = HSTRING::from(path_str);
 
+    // SAFETY: h_path is the live HSTRING built from the checked UTF-8 path_str and outlives this unregister call.
     unsafe {
         CfUnregisterSyncRoot(&h_path).map_err(|e| format!("CfUnregisterSyncRoot failed: {}", e))?;
     }
@@ -207,6 +210,7 @@ pub fn set_cloud_sync_state(path: &Path, state: SyncBadgeState) -> Result<(), St
         _ => CF_IN_SYNC_STATE_NOT_IN_SYNC,
     };
 
+    // SAFETY: h_path outlives CreateFileW; the handle it returns is used once by CfSetInSyncState and closed right after, whatever the result.
     unsafe {
         // CfSetInSyncState requires a file HANDLE (windows 0.58 API change).
         // FILE_WRITE_ATTRIBUTES (0x100) is needed for sync state updates.
@@ -283,6 +287,8 @@ fn query_sync_root_by_path(path: &Path) -> Result<Option<SyncRootInfo>, String> 
     let path_str = path.to_str().ok_or("Invalid UTF-8 in path")?;
     let h_path = HSTRING::from(path_str);
 
+    // SAFETY: the u64-backed buf holds capacity.div_ceil(8) words, at least the capacity passed to CfGetSyncRootInfoByPath, and returned is a live out-param;
+    // the header and identity inside buf are read only after the call returns Ok.
     unsafe {
         let header = std::mem::size_of::<CF_SYNC_ROOT_STANDARD_INFO>();
         let capacity = header + MAX_SYNC_ROOT_IDENTITY as usize;
@@ -339,6 +345,7 @@ fn query_sync_root_by_path(path: &Path) -> Result<Option<SyncRootInfo>, String> 
 fn path_dir_identity(path: &Path) -> Result<DirIdentity, String> {
     let path_str = path.to_str().ok_or("Invalid UTF-8 in path")?;
     let h_path = HSTRING::from(path_str);
+    // SAFETY: h_path outlives CreateFileW; its handle goes to GetFileInformationByHandle with a live &mut info and is closed right after.
     unsafe {
         let handle = CreateFileW(
             &h_path,
@@ -377,10 +384,12 @@ fn volume_guid_of_dir(dir: &Path) -> Option<String> {
     // than 64 chars. The GUID-path buffer below stays at 64: a volume GUID
     // path is 49 chars.
     let mut mount = [0u16; 260];
+    // SAFETY: h_dir is a live HSTRING and mount is a writable [u16; 260] out-buffer whose length the binding passes; both outlive the call.
     unsafe { GetVolumePathNameW(&h_dir, &mut mount).ok()? };
     let mount_len = mount.iter().position(|&c| c == 0).unwrap_or(mount.len());
     let h_mount = HSTRING::from_wide(&mount[..mount_len]).ok()?;
     let mut name = [0u16; 64];
+    // SAFETY: h_mount is a live HSTRING and name is a writable [u16; 64] out-buffer (a volume GUID path is 49 chars) whose length the binding passes.
     unsafe { GetVolumeNameForVolumeMountPointW(&h_mount, &mut name).ok()? };
     let name_len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
     Some(String::from_utf16_lossy(&name[..name_len]))
