@@ -62,6 +62,14 @@ def install_step():
     return match.group(1)
 
 
+def action_input(name):
+    """One named input block of action.yml, never the following input."""
+    text = (ACTION_DIR / "action.yml").read_text()
+    match = re.search(rf"^  {re.escape(name)}:\n(.*?)(?=^  [a-z][a-z-]*:\n|^runs:\n)", text, re.M | re.S)
+    assert match, f"action.yml has no input named {name}"
+    return match.group(1)
+
+
 class CachePrefixInput(unittest.TestCase):
     """`inputs.cache-prefix` reaches the shell as data, never as script text."""
 
@@ -105,8 +113,7 @@ class CachePrefixInput(unittest.TestCase):
 
 class OnlyUpgradeInput(unittest.TestCase):
     def test_default_preserves_existing_callers(self):
-        text = (ACTION_DIR / "action.yml").read_text()
-        self.assertRegex(text, r"  only-upgrade:\n[\s\S]*?    default: 'false'")
+        self.assertIn("default: 'false'", action_input("only-upgrade"))
 
     def test_opt_in_adds_only_upgrade_and_no_remove(self):
         step = install_step()
@@ -157,8 +164,7 @@ class OnlyUpgradeInput(unittest.TestCase):
         )
 
     def test_skip_update_defaults_off_and_is_forwarded(self):
-        text = (ACTION_DIR / "action.yml").read_text()
-        self.assertRegex(text, r"  skip-update:\n[\s\S]*?    default: 'false'")
+        self.assertIn("default: 'false'", action_input("skip-update"))
         self.assertIn("APT_SKIP_UPDATE: ${{ inputs.skip-update }}", install_step())
         script = SCRIPT.read_text()
         self.assertIn('if [ "${APT_SKIP_UPDATE:-false}" != \'true\' ]; then', script)
