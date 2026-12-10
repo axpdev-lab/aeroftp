@@ -1257,13 +1257,12 @@ pub async fn execute_tool(
             // (Ehud, discussion #364). Resolve the overlay secrets before the
             // scan so server-side checksums and the flat fast-path are disabled
             // under crypt. A missing overlay password fails closed here.
-            let overlay_secrets =
-                match crate::mcp::pool::resolve_overlay_secrets(&server, &remote_dir) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return finish(tool_name, Some(&server), Some(&remote_dir), err(e), start);
-                    }
-                };
+            let overlay_secrets = match crate::mcp::pool::resolve_overlay_secrets(&server) {
+                Ok(v) => v,
+                Err(e) => {
+                    return finish(tool_name, Some(&server), Some(&remote_dir), err(e), start);
+                }
+            };
             let crypt_active = overlay_secrets.is_some();
 
             // When `checksum=true`, request hashes on BOTH sides. The scan

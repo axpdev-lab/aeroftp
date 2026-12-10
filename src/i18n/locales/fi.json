@@ -2278,6 +2278,7 @@
             "discoverPuter": "Puter-pilvitallennus WebDAVin kautta (200 MB ilmaiseksi, ei korttia)",
             "discoverLifetimeCloud": "LifetimeCloud-tallennustila WebDAVin kautta (1 GB ilmaiseksi, ei korttia)",
             "discoverCoritan": "Coritan Object Storage: S3-yhteensopiva tallennustila 6 alueella (10 GB ilmaiseksi, ei korttia)",
+            "discoverMurena": "Murena Workspace (1 GB ilmaiseksi, Nextcloud-pohjainen, EU)",
             "discover4sharedWebdav": "4shared-pilvitallennus WebDAVin kautta",
             "discoverFilenDesktopS3": "Paikallinen S3-yhteensopiva silta kirjautuneeseen Filen Desktop -instanssiin. Oletusportti 1800, toimii osoitteessa 127.0.0.1 local.s3.filen.io:n kautta. Polkutyylinen osoitus; jokainen Filen-asemasi ylimmän tason kansio on bucket.",
             "discoverFilenDesktopWebdav": "Paikallinen WebDAV-silta kirjautuneeseen Filen Desktop -instanssiin. Oletusportti 1900, toimii osoitteessa 127.0.0.1 local.webdav.filen.io:n kautta.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Valitse \"Liitetty rclone.conf-tiedostosta\" vain, jos kopioit tämän arvon rclone.conf-tiedostosta, jossa rclone säilyttää sen hämärrettynä.",
             "formNotRecorded": "Ei kirjattu: tämä arvo tallennettiin ennen kuin AeroFTP alkoi kysyä asiaa. Valitse, miten se syötettiin; AeroFTP:n rclone.conf-tiedostosta tuoma arvo tallennettiin valinnalla ”Kirjoitettu”.",
             "secretFormTyped": "Kirjoitettu",
-            "secretFormChangeConfirm": "Tämä muuttaa sitä, miten tallennettu arvo luetaan, ja siten avainta, jolla tiedostot avautuvat: vain oikea valinta avaa ne. Muutetaanko tätä valintaa?"
+            "secretFormChangeConfirm": "Tämä muuttaa sitä, miten tallennettu arvo luetaan, ja siten avainta, jolla tiedostot avautuvat: vain oikea valinta avaa ne. Muutetaanko tätä valintaa?",
+            "undecryptedTitle": "Joitakin kohteita ei voi purkaa",
+            "undecryptedBody": "{count} kohdetta {total}:sta salatussa kansiossa ei pura salausta: ne ovat tiedostoja, joita ei salattu, tai tiedostoja, jotka on salattu eri salasanalla. Ne pysyvät piilossa, kun salattu näkymä on käytössä.",
+            "undecryptedRcloneHint": "Jos kaikkien pitäisi purkautua, tarkista, kirjoitettiinko salasana ja suola käsin vai liitettiinkö ne tiedostosta rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Toiminto käynnissä",

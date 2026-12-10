@@ -21,9 +21,95 @@ fn speedup_of(report: &crate::aerorsync::types::TransferReport) -> f64 {
         1.0
     }
 }
+use crate::aerorsync::native_driver::test_checksum_override::ChecksumAlgosOverride;
 use crate::aerorsync::remote_command::RemoteCommandSpec;
 use crate::aerorsync::ssh_transport::{SshHostKeyPolicy, SshTransportConfig};
 use crate::aerorsync::transport::RemoteExecRequest;
+
+/// The transfer tests below share fixture files in the harness workspace
+/// (`upload/target.bin`, `download/target.bin` and their local twins), so each
+/// takes this lock first and they run one at a time whatever
+/// `--test-threads` says. The forced checksum algorithms need no lock: they are
+/// scoped to the test's own thread by `ChecksumAlgosOverride`.
+static FIXTURE_FILES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Puts fixture files back as they were when dropped, also when the test
+/// fails. A test that reseeds a fixture other tests read (the shared download
+/// target, its expected twin, the local basis) must not leave its own payload
+/// for whichever test takes `FIXTURE_FILES` next. Declare it after the lock
+/// guard so it is dropped, and the files restored, while the lock is held.
+struct RestoreFixtures(Vec<(PathBuf, Option<Vec<u8>>)>);
+
+impl RestoreFixtures {
+    /// Reads every fixture before the test touches any. Only a file that does
+    /// not exist is recorded as absent (and removed again on drop); any other
+    /// read error fails the capture, so an existing fixture that cannot be
+    /// read is never mistaken for a missing one and deleted.
+    fn capture(paths: &[&Path]) -> std::io::Result<Self> {
+        let mut saved = Vec::with_capacity(paths.len());
+        for path in paths {
+            let bytes = match fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            saved.push((path.to_path_buf(), bytes));
+        }
+        Ok(Self(saved))
+    }
+}
+
+impl Drop for RestoreFixtures {
+    fn drop(&mut self) {
+        for (path, saved) in &self.0 {
+            let _ = match saved {
+                Some(bytes) => fs::write(path, bytes),
+                None => fs::remove_file(path),
+            };
+        }
+    }
+}
+
+#[test]
+fn restore_fixtures_puts_files_back_even_when_the_test_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shared = dir.path().join("target.bin");
+    let created = dir.path().join("created.bin");
+    fs::write(&shared, b"fixture").unwrap();
+    let outcome = std::panic::catch_unwind(|| {
+        let _restore = RestoreFixtures::capture(&[&shared, &created]).expect("capture");
+        fs::write(&shared, b"payload of a failing test").unwrap();
+        fs::write(&created, b"left behind").unwrap();
+        panic!("the transfer failed");
+    });
+    assert!(outcome.is_err());
+    assert_eq!(fs::read(&shared).unwrap(), b"fixture");
+    assert!(
+        !created.exists(),
+        "a file that did not exist is removed again"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_fixture_fails_the_capture_and_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let locked = dir.path().join("target.bin");
+    fs::write(&locked, b"fixture").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&locked).is_ok() {
+        // Running as root: permissions do not stop the read, nothing to pin.
+        return;
+    }
+    assert!(RestoreFixtures::capture(&[&locked]).is_err());
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        fs::read(&locked).unwrap(),
+        b"fixture",
+        "the fixture is still there"
+    );
+}
 
 fn env_path(name: &str) -> PathBuf {
     PathBuf::from(env::var(name).unwrap_or_else(|_| panic!("missing env var {name}")))
@@ -316,6 +402,7 @@ async fn live_real_rsync_native_delta_download_verifies_whole_file() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
     let (transport, remote, local, expected) =
         real_rsync_delta_download_inputs("RSNP_TEST_REAL_LOCAL_DOWNLOAD_FILE");
@@ -365,22 +452,17 @@ async fn live_real_rsync_native_delta_download_md5_peer() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
     // Force md5 as the only advertised client algo so negotiation cannot
-    // prefer xxh128. PreambleProfile::for_host reads this via with_env_overrides.
-    // SAFETY: live test process; no other concurrent reader of this var in
-    // the md5 peer path. Cleared before return.
-    unsafe {
-        env::set_var("AEROFTP_RSYNC_CSUM_ALGOS", "md5");
-    }
+    // prefer xxh128. ChecksumAlgosOverride scopes it to this test's thread.
+    let csum_override = ChecksumAlgosOverride::set("md5");
 
     let (transport, remote, local, expected) =
         real_rsync_delta_download_inputs("RSNP_TEST_REAL_LOCAL_DOWNLOAD_FILE_MD5");
 
     let result = transport.download_inner(&remote, &local, None).await;
-    unsafe {
-        env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
-    }
+    csum_override.expect_consumed();
 
     let report = result.unwrap_or_else(|e| {
         panic!("native delta download (md5 peer) against real rsync failed: {e:?}")
@@ -417,20 +499,15 @@ async fn live_real_rsync_native_delta_download_md4_peer() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
-    // SAFETY: live test process; no other concurrent reader of this var
-    // in the md4 peer path. Cleared before return.
-    unsafe {
-        env::set_var("AEROFTP_RSYNC_CSUM_ALGOS", "md4");
-    }
+    let csum_override = ChecksumAlgosOverride::set("md4");
 
     let (transport, remote, local, expected) =
         real_rsync_delta_download_inputs("RSNP_TEST_REAL_LOCAL_DOWNLOAD_FILE_MD4");
 
     let result = transport.download_inner(&remote, &local, None).await;
-    unsafe {
-        env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
-    }
+    csum_override.expect_consumed();
 
     let report = result.unwrap_or_else(|e| {
         panic!("native delta download (md4 peer) against real rsync failed: {e:?}")
@@ -461,20 +538,15 @@ async fn live_real_rsync_native_delta_download_sha1_peer() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
-    // SAFETY: live test process; no other concurrent reader of this var
-    // in the sha1 peer path. Cleared before return.
-    unsafe {
-        env::set_var("AEROFTP_RSYNC_CSUM_ALGOS", "sha1");
-    }
+    let csum_override = ChecksumAlgosOverride::set("sha1");
 
     let (transport, remote, local, expected) =
         real_rsync_delta_download_inputs("RSNP_TEST_REAL_LOCAL_DOWNLOAD_FILE_SHA1");
 
     let result = transport.download_inner(&remote, &local, None).await;
-    unsafe {
-        env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
-    }
+    csum_override.expect_consumed();
 
     let report = result.unwrap_or_else(|e| {
         panic!("native delta download (sha1 peer) against real rsync failed: {e:?}")
@@ -498,18 +570,28 @@ async fn live_real_rsync_native_delta_download_sha1_peer() {
 /// cases decoded the complete file-list frame as truncated and timed out
 /// waiting for a second frame that the server would never send.
 ///
-/// Run with `--test-threads=1`: the checksum advertisement override is a
-/// process-global environment variable.
+/// The checksum advertisement is forced through `ChecksumAlgosOverride`,
+/// scoped to this test's thread; `FIXTURE_FILES` orders it with the other
+/// transfer tests that share the workspace files.
 #[tokio::test]
 #[ignore = "requires the Docker real-rsync SSH fixture + xxh64/xxh3 overrides"]
 async fn live_real_rsync_native_download_completes_for_xxh64_and_xxh3_peers() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
     let workspace = real_workspace();
     let remote_bind = workspace.join("download/target.bin");
     let expected_path = env_path("RSNP_TEST_REAL_EXPECT_DOWNLOAD_FILE");
+    // This test swaps in a 1 MiB payload; the delta download tests read the
+    // same three files, so they are put back when it ends, pass or fail.
+    let _restore = RestoreFixtures::capture(&[
+        &remote_bind,
+        &expected_path,
+        &env_path("RSNP_TEST_REAL_LOCAL_DOWNLOAD_FILE"),
+    ])
+    .expect("read the shared download fixtures before replacing them");
     let baseline = make_incompressible_payload(1024 * 1024, 0xA11C_E55A_55E5_1A11);
     let mut expected_bytes = baseline.clone();
     for byte in &mut expected_bytes[512 * 1024..512 * 1024 + 4096] {
@@ -531,15 +613,9 @@ async fn live_real_rsync_native_download_completes_for_xxh64_and_xxh3_peers() {
         // so both algorithms exercise the transfer path independently.
         fs::write(&local, &baseline).expect("reseed local baseline");
 
-        // SAFETY: ignored live test, documented and invoked with one test
-        // thread. Clear the override before asserting on the result.
-        unsafe {
-            env::set_var("AEROFTP_RSYNC_CSUM_ALGOS", algorithm);
-        }
+        let csum_override = ChecksumAlgosOverride::set(algorithm);
         let result = transport.download_inner(&remote, &local, None).await;
-        unsafe {
-            env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
-        }
+        csum_override.expect_consumed();
 
         let report = result.unwrap_or_else(|e| {
             panic!("native download ({algorithm} peer) against real rsync failed: {e:?}")
@@ -576,6 +652,7 @@ async fn live_real_rsync_native_upload_completes_for_xxh64_and_xxh3_peers() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
     let algorithms = env::var("RSNP_TEST_ONLY_CSUM_ALGO")
         .map(|value| vec![value])
@@ -590,15 +667,9 @@ async fn live_real_rsync_native_upload_completes_for_xxh64_and_xxh3_peers() {
         write_bytes(&remote_bind, &baseline);
         write_bytes(&local, &expected);
 
-        // SAFETY: ignored live test, documented and invoked with one test
-        // thread. Clear the override before asserting on the result.
-        unsafe {
-            env::set_var("AEROFTP_RSYNC_CSUM_ALGOS", &algorithm);
-        }
+        let csum_override = ChecksumAlgosOverride::set(&algorithm);
         let result = transport.upload_inner(&local, &remote, None).await;
-        unsafe {
-            env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
-        }
+        csum_override.expect_consumed();
 
         let report = result.unwrap_or_else(|e| {
             panic!("native upload ({algorithm} peer) against real rsync failed: {e:?}")
@@ -637,6 +708,7 @@ async fn live_real_rsync_native_upload_verifies_whole_file() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
     let (transport, remote, local, remote_bind) = real_rsync_delta_upload_inputs();
     let baseline = make_incompressible_payload(1024 * 1024, 0xC0FF_EE11_2233_4455);
     let mut expected = baseline.clone();
@@ -678,14 +750,16 @@ async fn live_real_rsync_native_upload_verifies_whole_file() {
 /// our whole-file trailer (`receiver.c` compares `file_sum1/2`), so a
 /// seeded trailer would fail the transfer outright.
 ///
-/// Run with `--test-threads=1`: the checksum advertisement override is a
-/// process-global environment variable.
+/// The checksum advertisement is forced through `ChecksumAlgosOverride`,
+/// scoped to this test's thread; `FIXTURE_FILES` orders it with the other
+/// transfer tests that share the workspace files.
 #[tokio::test]
 #[ignore = "requires the Docker real-rsync SSH fixture + md4/sha1 overrides"]
 async fn live_real_rsync_native_upload_completes_for_md4_and_sha1_peers() {
     if !real_lane_active() {
         return;
     }
+    let _fixture_files = FIXTURE_FILES.lock().await;
 
     let algorithms = env::var("RSNP_TEST_ONLY_CSUM_ALGO")
         .map(|value| vec![value])
@@ -700,15 +774,9 @@ async fn live_real_rsync_native_upload_completes_for_md4_and_sha1_peers() {
         write_bytes(&remote_bind, &baseline);
         write_bytes(&local, &expected);
 
-        // SAFETY: ignored live test, documented and invoked with one test
-        // thread. Clear the override before asserting on the result.
-        unsafe {
-            env::set_var("AEROFTP_RSYNC_CSUM_ALGOS", &algorithm);
-        }
+        let csum_override = ChecksumAlgosOverride::set(&algorithm);
         let result = transport.upload_inner(&local, &remote, None).await;
-        unsafe {
-            env::remove_var("AEROFTP_RSYNC_CSUM_ALGOS");
-        }
+        csum_override.expect_consumed();
 
         let report = result.unwrap_or_else(|e| {
             panic!("native upload ({algorithm} peer) against real rsync failed: {e:?}")

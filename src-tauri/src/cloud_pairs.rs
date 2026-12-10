@@ -510,6 +510,7 @@ mod tests {
     #[test]
     fn a_save_refuses_when_the_pairs_file_is_unreadable() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: libc::geteuid() has no arguments or preconditions; as root chmod cannot block the write, so the test skips itself here.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("running as root: chmod cannot block the write, skipping");
             return;
@@ -564,6 +565,7 @@ mod tests {
     #[test]
     fn an_unreadable_pairs_dir_is_an_error_not_a_default() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: libc::geteuid() has no arguments or preconditions; as root chmod cannot block the read, so the test skips itself here.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("running as root: chmod cannot block the read, skipping");
             return;

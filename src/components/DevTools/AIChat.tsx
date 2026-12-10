@@ -57,7 +57,7 @@ import { TokenBudgetIndicator, type TokenBudgetData } from './TokenBudgetIndicat
 import { BranchSelector } from './ConversationBranch';
 import type { ProjectContext } from '../../types/contextIntelligence';
 import { AIChatHeader } from './AIChatHeader';
-import { DEFAULT_TEMPLATES, loadCustomTemplates, resolveTemplate } from './aiChatPromptTemplates';
+import { DEFAULT_TEMPLATES, resolveTemplate } from './aiChatPromptTemplates';
 import type { PromptTemplate } from './aiChatPromptTemplates';
 import PromptTemplateSelector from './PromptTemplateSelector';
 import { ChatSearchOverlay } from './ChatSearchOverlay';
@@ -759,7 +759,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
     const [showSearch, setShowSearch] = useState(false);
     const [showHistoryManager, setShowHistoryManager] = useState(false);
     const [showTemplates, setShowTemplates] = useState(false);
-    const [allTemplates, setAllTemplates] = useState<PromptTemplate[]>(DEFAULT_TEMPLATES);
     const [conversationTokens, setConversationTokens] = useState<number | null>(null);
     const messageListRef = useRef<HTMLDivElement>(null);
     // PERF-07: only materialize the search-projection array while the Ctrl+F
@@ -975,13 +974,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         load();
         window.addEventListener(MCP_SERVERS_CHANGED, load);
         return () => { loader.stop(); window.removeEventListener(MCP_SERVERS_CHANGED, load); };
-    }, []);
-
-    // Phase 4: Load custom templates on mount
-    useEffect(() => {
-        loadCustomTemplates().then(custom => {
-            if (custom.length > 0) setAllTemplates([...DEFAULT_TEMPLATES, ...custom]);
-        });
     }, []);
 
     const toolRegistry = useMemo(() => buildToolRegistry(pluginManifests, macros, mcpServers), [pluginManifests, macros, mcpServers]);
@@ -3516,7 +3508,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     {/* Phase 4: Prompt template selector (#75) */}
                     <PromptTemplateSelector
                         input={input}
-                        templates={allTemplates}
+                        templates={DEFAULT_TEMPLATES}
                         onSelect={handleTemplateSelect}
                         onDismiss={() => setShowTemplates(false)}
                         visible={showTemplates}

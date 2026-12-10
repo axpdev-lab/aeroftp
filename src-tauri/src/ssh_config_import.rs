@@ -64,6 +64,7 @@ fn passwd_home(user: &str) -> Option<String> {
     #[cfg(unix)]
     {
         let name = std::ffi::CString::new(user).ok()?;
+        // SAFETY: libc::passwd is plain C data (integers and char pointers, no references or Drop), so an all-zero value is valid before getpwnam_r fills it.
         let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut buf = vec![0 as libc::c_char; 16 * 1024];
         let mut result: *mut libc::passwd = std::ptr::null_mut();
@@ -237,6 +238,7 @@ fn local_account() -> Account {
     tests::ACCOUNT_READS.with(|n| n.set(n.get() + 1));
     #[cfg(unix)]
     {
+        // SAFETY: libc::passwd is plain C data (integers and char pointers, no references or Drop), so an all-zero value is valid before getpwuid_r fills it.
         let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut buf = vec![0 as libc::c_char; 16 * 1024];
         let mut result: *mut libc::passwd = std::ptr::null_mut();
@@ -257,6 +259,7 @@ fn local_account() -> Account {
         let field = |ptr: *const libc::c_char| {
             (!ptr.is_null())
                 .then(|| {
+                    // SAFETY: the closure checks ptr non-null, and its only callers pass pw_name/pw_dir after a successful getpwuid_r: NUL-terminated strings inside the still-live buf.
                     unsafe { std::ffi::CStr::from_ptr(ptr) }
                         .to_str()
                         .ok()
@@ -1649,6 +1652,7 @@ fn include_trusted(meta: &std::fs::Metadata) -> bool {
 /// with no member but that account (Debian's `secure_permissions`).
 #[cfg(unix)]
 fn own_group(gid: u32, uid: u32) -> bool {
+    // SAFETY: libc::passwd is plain C data (integers and char pointers, no references or Drop), so an all-zero value is valid before getpwuid_r fills it.
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut pbuf = vec![0 as libc::c_char; 16 * 1024];
     let mut presult: *mut libc::passwd = std::ptr::null_mut();
@@ -1663,6 +1667,7 @@ fn own_group(gid: u32, uid: u32) -> bool {
     }
     // SAFETY: `pw_name` points into `pbuf`, which is alive and ends it in NUL.
     let owner = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_owned();
+    // SAFETY: libc::group is plain C data, so all-zero is a valid value before getgrgid_r fills it.
     let mut grp: libc::group = unsafe { std::mem::zeroed() };
     let mut gbuf = vec![0 as libc::c_char; 64 * 1024];
     let mut gresult: *mut libc::group = std::ptr::null_mut();
@@ -2686,8 +2691,8 @@ fn scoped_address(name: &str) -> Option<String> {
         };
         // SAFETY: `found` came from `getaddrinfo` and is freed once.
         unsafe { libc::freeaddrinfo(found) };
-        // SAFETY: on success `host` holds a NUL-terminated string.
         (rc == 0).then(|| {
+            // SAFETY: on success `host` holds a NUL-terminated string.
             unsafe { std::ffi::CStr::from_ptr(host.as_ptr()) }
                 .to_string_lossy()
                 .into_owned()
@@ -4930,6 +4935,7 @@ Host roundtrip
         ];
         // root opens a folder whatever its mode.
         let closed = folder("closed", 0o311);
+        // SAFETY: libc::geteuid() has no arguments or preconditions; root opens a folder whatever its mode, so the closed case is added only for non-root.
         if unsafe { libc::geteuid() } != 0 {
             cases.push((closed.clone(), None));
         }

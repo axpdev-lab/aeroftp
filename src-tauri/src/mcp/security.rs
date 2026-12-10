@@ -614,6 +614,7 @@ mod tests {
         let result = policy.validate(&opaque.join("new/key"));
         std::fs::set_permissions(&opaque, std::fs::Permissions::from_mode(0o700)).unwrap();
         // A root test runner can traverse mode 0000; do not claim a permission proof there.
+        // SAFETY: libc::geteuid() has no arguments or preconditions; non-root is exactly when mode 0000 should make the validate above fail.
         if unsafe { libc::geteuid() } != 0 {
             assert!(result.is_err());
         }
