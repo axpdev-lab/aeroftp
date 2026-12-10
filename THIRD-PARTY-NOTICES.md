@@ -280,7 +280,7 @@ source version and its SHA-256.
 | dyn-clone | 1.0.20 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/dyn-clone) |
 | eax | 0.5.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/AEADs) |
 | ecdsa | 0.16.9 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/signatures/tree/master/ecdsa) |
-| ecdsa | 0.17.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/signatures) |
+| ecdsa | 0.17.1 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/signatures) |
 | ed25519 | 2.2.3 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/signatures/tree/master/ed25519) |
 | ed25519 | 3.0.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/signatures) |
 | ed25519-dalek | 2.2.0 | BSD-3-Clause | [Link](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek) |
@@ -650,7 +650,7 @@ source version and its SHA-256.
 | p384 | 0.13.1 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/elliptic-curves/tree/master/p384) |
 | p384 | 0.14.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/elliptic-curves) |
 | p521 | 0.13.3 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/elliptic-curves/tree/master/p521) |
-| p521 | 0.14.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/elliptic-curves) |
+| p521 | 0.14.1 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/elliptic-curves) |
 | page_size | 0.6.0 | MIT/Apache-2.0 | [Link](https://github.com/Elzair/page_size_rs) |
 | pageant | 0.2.5 | Apache-2.0 | [Link](https://github.com/warp-tech/russh) |
 | pango | 0.18.3 | MIT | [Link](https://github.com/gtk-rs/gtk-rs-core) |
@@ -3411,7 +3411,7 @@ DEALINGS IN THE SOFTWARE.
   - Copyright (c) 2015-2020 the fiat-crypto authors (src/arithmetic/field.rs)
 - `p521@0.13.3` (cargo, file: `LICENSE-APACHE`)
   - Copyright (c) 2015-2020 the fiat-crypto authors (src/arithmetic/field.rs)
-- `p521@0.14.0` (cargo, file: `LICENSE-APACHE`)
+- `p521@0.14.1` (cargo, file: `LICENSE-APACHE`)
   - Copyright (c) 2015-2020 the fiat-crypto authors (src/arithmetic/field.rs)
 - `password-hash@0.5.0` (cargo, file: `LICENSE-APACHE`)
 - `password-hash@0.6.1` (cargo, file: `LICENSE-APACHE`)
@@ -17973,7 +17973,7 @@ have been licensed under extremely permissive terms.
 **Used by component(s):**
 - `dsa@0.6.3` (cargo, file: `LICENSE-APACHE`)
 - `ecdsa@0.16.9` (cargo, file: `LICENSE-APACHE`)
-- `ecdsa@0.17.0` (cargo, file: `LICENSE-APACHE`)
+- `ecdsa@0.17.1` (cargo, file: `LICENSE-APACHE`)
 - `ed25519@2.2.3` (cargo, file: `LICENSE-APACHE`)
 - `ed25519@3.0.0` (cargo, file: `LICENSE-APACHE`)
 - `rfc6979@0.4.0` (cargo, file: `LICENSE-APACHE`)
@@ -18675,7 +18675,7 @@ DEALINGS IN THE SOFTWARE.
 ### Notice Entry 195
 
 **Used by component(s):**
-- `ecdsa@0.17.0` (cargo, file: `LICENSE-MIT`)
+- `ecdsa@0.17.1` (cargo, file: `LICENSE-MIT`)
 - `ed25519@3.0.0` (cargo, file: `LICENSE-MIT`)
 - `rfc6979@0.6.0` (cargo, file: `LICENSE-MIT`)
 - `signature@3.0.0` (cargo, file: `LICENSE-MIT`)
@@ -18828,7 +18828,7 @@ DEALINGS IN THE SOFTWARE.
 **Used by component(s):**
 - `elliptic-curve@0.14.3` (cargo, file: `LICENSE-MIT`)
 - `p256@0.14.0` (cargo, file: `LICENSE-MIT`)
-- `p521@0.14.0` (cargo, file: `LICENSE-MIT`)
+- `p521@0.14.1` (cargo, file: `LICENSE-MIT`)
 - `password-hash@0.6.1` (cargo, file: `LICENSE-MIT`)
 
 ```text
