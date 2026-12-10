@@ -367,6 +367,29 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         for package in ("libwebkit2gtk-4.1-dev", "libappindicator3-dev", "librsvg2-dev", "librsvg2-common", "gstreamer1.0-gl"):
             self.assertIn(package, run, f"the dependency roots must include {package}")
 
+    def test_publish_github_release_runs_on_linux_appimage_build_series(self):
+        content = (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8")
+        linux_leg = re.search(r"-\s*platform:\s*(\S+)\s*\n\s*target:\s*linux\b", content)
+        self.assertIsNotNone(linux_leg, "build-and-release must declare its Linux leg platform")
+        publisher = re.search(
+            r"^  publish-github-release:\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)",
+            content,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(publisher, "build.yml must declare publish-github-release")
+        block = publisher.group(1)
+        self.assertIn(
+            "archive-appimage-sources.py",
+            block,
+            "the publisher builds the AppImage source archive this assertion is about",
+        )
+        self.assertRegex(
+            block,
+            rf"(?m)^    runs-on:\s*{re.escape(linux_leg.group(1))}\s*$",
+            "publish-github-release must run on the Linux AppImage build series "
+            f"({linux_leg.group(1)}), not a moving ubuntu-latest series",
+        )
+
     def test_build_workflow_rejects_altered_apt_install_condition(self):
         """Regression test: verify that changing the build-and-release condition fails the gate."""
         altered_yaml = """
@@ -706,7 +729,9 @@ class TestAppImageDependencyResolver(unittest.TestCase):
         dpkg_query = bin_dir / "dpkg-query"
         dpkg_query.write_text(
             "#!/usr/bin/env python3\n"
-            "import sys\n"
+            "import os, sys\n"
+            "if os.environ.get('FIXTURE_DPKG_EXIT_2') == '1':\n"
+            "    sys.exit(2)\n"
             "pkg = sys.argv[-1]\n"
             "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1'}\n"
             "if pkg not in versions:\n"
@@ -739,6 +764,16 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("Could not resolve the AppImage dependency closure", done.stdout)
             self.assertFalse(output.exists() and output.read_text(encoding="utf-8").strip())
+
+    def test_dpkg_query_error_stops_resolver_without_packages_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output, env = self.fixture(Path(tmp))
+            env["FIXTURE_DPKG_EXIT_2"] = "1"
+            done = subprocess.run(["bash", "-c", self.resolver_run()], env=env, capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("Could not query installed status of AppImage dependency", done.stdout)
+            self.assertIn("dpkg-query exited 2", done.stdout)
+            self.assertFalse(output.exists() and "packages=" in output.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

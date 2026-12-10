@@ -29,6 +29,7 @@ import io
 import json
 import lzma
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -406,12 +407,20 @@ class ArchiveAppImageSources(unittest.TestCase):
         if done.returncode != 0:
             raise AssertionError(f'cannot clear-sign a fixture InRelease: {done.stderr}')
 
-    def refresh_indexes(self, root, registry, signer='good', wrong_signed_hash_pocket=None):
+    def refresh_indexes(self, root, registry, signer='good', wrong_signed_hash_pocket=None,
+                        wrong_signed_size_pocket=None, acquire_by_hash_pockets=(),
+                        signed_suite=None, signed_codename=None):
         """Rebuild every Sources.xz and InRelease of one archive root from
-        its registry, then clear-sign the InRelease files. With
-        wrong_signed_hash_pocket, that pocket's signed size for its first
-        Sources.xz is one too large: the signature stays valid, the hash
-        entry it carries is wrong."""
+        its registry, then clear-sign the InRelease files. The cleartext
+        carries the real Ubuntu identity fields: Suite is the pocket and
+        Codename its base series, unless signed_suite/signed_codename say
+        otherwise. With wrong_signed_hash_pocket, that pocket's signed
+        SHA-256 for its first Sources.xz is wrong while its signed size
+        stays right; with wrong_signed_size_pocket its signed size is one
+        too large while the digest stays right: in both the signature
+        stays valid, the entry it carries is wrong. For a pocket in
+        acquire_by_hash_pockets the cleartext advertises Acquire-By-Hash:
+        yes and the same body is also served under its by-hash path."""
         pockets = {}
         for (pocket, component, source, version), entry in sorted(registry.items()):
             pockets.setdefault(pocket, {}).setdefault(component, []).append((source, version, entry))
@@ -434,14 +443,23 @@ class ArchiveAppImageSources(unittest.TestCase):
                 sources.mkdir(parents=True, exist_ok=True)
                 body = lzma.compress(('\n'.join(lines) + '\n').encode(), format=lzma.FORMAT_XZ)
                 (sources / 'Sources.xz').write_bytes(body)
+                if pocket in acquire_by_hash_pockets:
+                    by_hash = sources / 'by-hash' / 'SHA256' / sha(body)
+                    by_hash.parent.mkdir(parents=True, exist_ok=True)
+                    by_hash.write_bytes(body)
                 hashes.append((sha(body), len(body), f'{component}/source/Sources.xz'))
             hashes.sort(key=lambda item: item[2])
             if pocket == wrong_signed_hash_pocket and hashes:
                 digest, size, path = hashes[0]
+                hashes[0] = (('0' if digest[0] != '0' else '1') + digest[1:], size, path)
+            if pocket == wrong_signed_size_pocket and hashes:
+                digest, size, path = hashes[0]
                 hashes[0] = (digest, size + 1, path)
             codename = pocket.removesuffix('-updates').removesuffix('-security')
             clear = [
-                'Origin: Ubuntu', 'Label: Ubuntu', f'Suite: {codename}', f'Codename: {codename}',
+                'Origin: Ubuntu', 'Label: Ubuntu',
+                f'Suite: {signed_suite or pocket}', f'Codename: {signed_codename or codename}',
+                *(["Acquire-By-Hash: yes"] if pocket in acquire_by_hash_pockets else []),
                 'Date: Mon, 01 Jan 2024 00:00:00 UTC', 'SHA256:',
                 *[f' {digest} {size} {path}' for digest, size, path in hashes],
                 '',
@@ -456,14 +474,16 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.refresh_indexes(self.archive, self.current_registry, **kwargs)
 
     def publish_source(self, source, version, files, pocket='jammy', component='main',
-                       dsc_source=None, dsc_version=None, signed=False):
+                       dsc_source=None, dsc_version=None, signed=False, acquire_by_hash=False):
         """A source version in the current stub archive: its .dsc lists
         files {name: bytes}, and the signed indexes name them."""
         self.register_source(
             self.archive, self.current_registry, source, version, files, pocket, component,
             dsc_source, dsc_version, signed,
         )
-        self.refresh_current()
+        self.refresh_current(
+            acquire_by_hash_pockets=(pocket,) if acquire_by_hash else (),
+        )
 
     def publish_snapshot(self, source, version, files, timestamp, pocket='jammy-updates', component='main'):
         """A source version that only a signed snapshot at `timestamp` lists."""
@@ -696,14 +716,87 @@ class ArchiveAppImageSources(unittest.TestCase):
 
     def test_a_wrong_hash_in_the_signed_inrelease_stops_the_job(self):
         self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
-        # The signature is valid; the size it signs for Sources.xz is wrong.
+        # The signature is valid; the SHA-256 it signs for Sources.xz is
+        # wrong while the size it signs stays the file's own size.
         self.refresh_current(wrong_signed_hash_pocket='jammy')
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.refused(
+            result,
+            r'Sources\.xz at https://archive\.ubuntu\.com/ubuntu/dists/jammy/main/source/Sources\.xz is (\d+) bytes '
+            r'with SHA-256 ([0-9a-f]+), the verified InRelease for jammy says (\d+) bytes with ([0-9a-f]+)',
+        )
+        got_size, got_digest, signed_size, signed_digest = re.search(
+            r'is (\d+) bytes with SHA-256 ([0-9a-f]+), the verified InRelease for jammy says (\d+) bytes with ([0-9a-f]+)',
+            result.stderr,
+        ).groups()
+        self.assertEqual(got_size, signed_size)
+        self.assertNotEqual(got_digest, signed_digest)
+
+    def test_a_wrong_size_in_the_signed_inrelease_stops_the_job(self):
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
+        # The signature is valid; the size it signs for Sources.xz is one
+        # too large while the SHA-256 it signs stays the file's own.
+        self.refresh_current(wrong_signed_size_pocket='jammy')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.refused(
+            result,
+            r'Sources\.xz at https://archive\.ubuntu\.com/ubuntu/dists/jammy/main/source/Sources\.xz is (\d+) bytes '
+            r'with SHA-256 ([0-9a-f]+), the verified InRelease for jammy says (\d+) bytes with ([0-9a-f]+)',
+        )
+        got_size, got_digest, signed_size, signed_digest = re.search(
+            r'is (\d+) bytes with SHA-256 ([0-9a-f]+), the verified InRelease for jammy says (\d+) bytes with ([0-9a-f]+)',
+            result.stderr,
+        ).groups()
+        self.assertEqual(int(signed_size), int(got_size) + 1)
+        self.assertEqual(got_digest, signed_digest)
+
+    def test_a_signed_inrelease_for_another_pocket_or_series_stops_the_job(self):
+        self.publish_source(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'}, pocket='jammy-updates',
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        # Correctly signed, but for the base pocket, not jammy-updates.
+        self.refresh_current(signed_suite='jammy', signed_codename='jammy')
+        result = self.run_script()
+        self.refused(
+            result,
+            r"the verified InRelease at https://archive\.ubuntu\.com/ubuntu/dists/jammy-updates/InRelease "
+            r"is signed for Suite 'jammy' Codename 'jammy', not for pocket 'jammy-updates' of series 'jammy'",
+        )
+        self.assertFalse([u for u in self.fetched() if 'api.launchpad.net' in u])
+        self.assertEqual(self.record(), [])
+        # Correctly signed, but for another series altogether.
+        self.refresh_current(signed_suite='noble-updates', signed_codename='noble')
         self.refused(
             self.run_script(),
-            r'Sources\.xz at https://archive\.ubuntu\.com/ubuntu/dists/jammy/main/source/Sources\.xz is \d+ bytes '
-            r'with SHA-256 [0-9a-f]+, the verified InRelease for jammy says \d+ bytes with [0-9a-f]+',
+            r"the verified InRelease at https://archive\.ubuntu\.com/ubuntu/dists/jammy-updates/InRelease "
+            r"is signed for Suite 'noble-updates' Codename 'noble', not for pocket 'jammy-updates' of series 'jammy'",
         )
+        self.assertEqual(self.record(), [])
+
+    def test_acquire_by_hash_fetches_the_signed_sources_from_its_by_hash_path(self):
+        self.publish_source(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi generation A'}, acquire_by_hash=True,
+        )
+        stable = self.archive / 'dists/jammy/main/source/Sources.xz'
+        signed_digest = sha(stable.read_bytes())
+        # The stable path now serves a different generation; only the
+        # by-hash path named by the signed digest serves generation A.
+        stable.write_bytes(lzma.compress(b'Package: decoy\nVersion: 9.9\n\n', format=lzma.FORMAT_XZ))
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        by_hash_url = f'https://archive.ubuntu.com/ubuntu/dists/jammy/main/source/by-hash/SHA256/{signed_digest}'
+        stable_url = 'https://archive.ubuntu.com/ubuntu/dists/jammy/main/source/Sources.xz'
+        self.assertIn(by_hash_url, self.fetched())
+        self.assertNotIn(stable_url, self.fetched())
+        data = (self.state / 'assets' / 'libxi_1.8-1build1.tar').read_bytes()
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            members = {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
+        published = self.archive / self.current_entry('libxi', '2:1.8-1build1')['directory']
+        self.assertEqual(members, {f'libxi_1.8-1build1/{p.name}': p.read_bytes() for p in published.iterdir()})
 
     def test_a_dsc_that_disagrees_with_the_signed_sources_entry_stops_the_job(self):
         self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
@@ -787,6 +880,63 @@ class ArchiveAppImageSources(unittest.TestCase):
             self.assertLessEqual(dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc), moment)
             self.assertLess(moment, dt.datetime(2024, 2, 1, tzinfo=dt.timezone.utc))
         self.assertLess(stamps[0], '20240116T120000Z')
+
+    def test_a_current_index_whose_pool_stops_serving_a_later_file_is_resolved_through_a_signed_snapshot(self):
+        # The signed current index still lists the pair, and the first
+        # file downloads, but the later file it lists is gone (404).
+        self.publish_source('libxi', '2:1.8-1build1', {
+            'libxi_1.8.orig.tar.gz': b'xi orig current',
+            'libxi_1.8-1build1.debian.tar.xz': b'xi debian current',
+        })
+        self.pool_file('libxi', 'libxi_1.8-1build1.debian.tar.xz').unlink()
+        # A complete signed snapshot inside the publication window lists
+        # the same pair, with its own bytes for both files.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {
+                'libxi_1.8.orig.tar.gz': b'xi orig snapshot',
+                'libxi_1.8-1build1.debian.tar.xz': b'xi debian snapshot',
+            },
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature '
+            '(jammy-updates, snapshot 20240116T120000Z)',
+            result.stdout,
+        )
+        data = (self.state / 'assets' / 'libxi_1.8-1build1.tar').read_bytes()
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            members = {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
+        published = self.snapshot / '20240116T120000Z' / self.pool_directory('libxi', 'main')
+        self.assertEqual(members, {f'libxi_1.8-1build1/{p.name}': p.read_bytes() for p in published.iterdir()})
+        fetched = self.fetched()
+        self.assertIn(
+            'https://archive.ubuntu.com/ubuntu/pool/main/libx/libxi/libxi_1.8-1build1.debian.tar.xz',
+            fetched,
+        )
+        self.assertTrue(any(u.startswith('https://snapshot.ubuntu.com/') for u in fetched))
+
+    def test_a_fractional_publication_window_uses_the_whole_second_inside_it(self):
+        # 12:00:00.500000Z to 12:00:01.400000Z: the only whole second at
+        # request precision inside the window is 12:00:01Z, never 12:00:00Z.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240101T120001Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1',
+            date_published='2024-01-01T12:00:00.500000+00:00',
+            date_superseded='2024-01-01T12:00:01.400000+00:00',
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn('verified by the archive signature (jammy-updates, snapshot 20240101T120001Z)', result.stdout)
+        stamps = {u.split('/')[4] for u in self.fetched() if u.startswith('https://snapshot.ubuntu.com/')}
+        self.assertEqual(stamps, {'20240101T120001Z'})
 
     def test_a_snapshot_that_never_answers_fails_at_the_snapshot_link(self):
         self.publish_snapshot(

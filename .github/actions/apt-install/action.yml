@@ -21,8 +21,11 @@ inputs:
     default: apt-tauri-dev
   only-upgrade:
     description: >-
-      Upgrade only listed installed packages to newer candidates selected by
-      the caller, and refuse dependency resolution that would remove packages.
+      Request upgrades for the listed installed packages to newer candidates
+      selected by the caller, and refuse dependency resolution that would
+      remove packages. APT may install or otherwise change required
+      dependencies of those packages, so packages beyond the listed ones can
+      change.
     required: false
     default: 'false'
   skip-update:

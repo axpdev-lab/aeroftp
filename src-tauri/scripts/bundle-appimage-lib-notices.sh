@@ -208,10 +208,32 @@ version_of() {
 }
 
 # The Candidate of binary package $1 in the current apt indexes, or nothing
-# when apt-cache cannot provide one. LC_ALL=C keeps the field name stable.
+# when apt-cache cannot provide one or when the Candidate is backed only by
+# /var/lib/dpkg/status. A usable Candidate has at least one repository
+# Packages entry in its exact Version table block; the installed status
+# entry alone is not an archive backing, and a version present both as
+# installed and in an archive still counts through its Packages entry.
+# LC_ALL=C keeps the field name stable.
 candidate_of() {
     LC_ALL=C "${AEROFTP_APT_CACHE:-apt-cache}" policy "$1" 2>/dev/null |
-        awk '/^[ \t]*Candidate:/ { print $2; exit }'
+        awk '
+            /^[ \t]*Candidate:/ { candidate = $2; next }
+            /^[ \t]*Version table:/ { in_table = 1; next }
+            {
+                if (!in_table) next
+                if ($1 == "***" && NF == 3 && $3 ~ /^-?[0-9]+$/) { block = $2; next }
+                if (NF == 2 && $2 ~ /^-?[0-9]+$/) { block = $1; next }
+                if (block == candidate && candidate != "" && candidate != "(none)" && $NF == "Packages") {
+                    is_status = 0
+                    for (i = 1; i <= NF; i++) if ($i == "/var/lib/dpkg/status") is_status = 1
+                    if (!is_status) archive = 1
+                }
+            }
+            END {
+                if (candidate == "(none)") print candidate
+                else if (candidate != "" && archive) print candidate
+            }
+        '
 }
 
 # The body at the URL $1, into the file $2, in at most $3 tries (4 when
@@ -284,6 +306,62 @@ sanitize_key() {
 
 sha256_of() {
     sha256sum -- "$1" | awk '{ print $1 }'
+}
+
+# True when the verified cleartext InRelease $1 names the requested pocket
+# $2: its Suite is the pocket itself and its Codename is the base series
+# (the pocket without a -updates or -security suffix). A correctly signed
+# InRelease for another pocket or series must not be cached or used.
+inrelease_identity() {
+    python3 - "$1" "$2" <<'PY'
+import sys
+
+pocket = sys.argv[2]
+codename = pocket
+for suffix in ("-updates", "-security"):
+    if pocket.endswith(suffix):
+        codename = pocket[: -len(suffix)]
+        break
+fields = {}
+try:
+    with open(sys.argv[1], encoding="utf-8", errors="strict") as f:
+        lines = f.read().splitlines()
+except (OSError, UnicodeError):
+    sys.exit(2)
+for line in lines:
+    if line.lower().startswith("sha256:") or not line.strip():
+        break
+    if line[0] in " \t":
+        continue
+    if ":" in line:
+        name, value = line.split(":", 1)
+        fields[name.strip().lower()] = value.strip()
+sys.exit(0 if fields.get("suite") == pocket and fields.get("codename") == codename else 1)
+PY
+}
+
+# True when the verified cleartext InRelease $1 advertises
+# "Acquire-By-Hash: yes".
+inrelease_acquire_by_hash() {
+    python3 - "$1" <<'PY'
+import sys
+
+fields = {}
+try:
+    with open(sys.argv[1], encoding="utf-8", errors="strict") as f:
+        lines = f.read().splitlines()
+except (OSError, UnicodeError):
+    sys.exit(2)
+for line in lines:
+    if line.lower().startswith("sha256:") or not line.strip():
+        break
+    if line[0] in " \t":
+        continue
+    if ":" in line:
+        name, value = line.split(":", 1)
+        fields[name.strip().lower()] = value.strip()
+sys.exit(0 if fields.get("acquire-by-hash", "").lower() == "yes" else 1)
+PY
 }
 
 # The signed SHA256 entry for relative path $2 in the verified cleartext
@@ -399,6 +477,9 @@ PY
 }
 
 # "<Source>\t<Version>" of the .dsc in $1, exit 2 when either is absent.
+# Plain and clear-signed forms are both read: the armor headers of a
+# clear-signed .dsc are skipped (the blank line after them is not the end of
+# the stanza), and parsing stops at the PGP signature.
 dsc_source_version() {
     python3 - "$1" <<'PY'
 import sys
@@ -410,15 +491,31 @@ except OSError:
     sys.exit(2)
 fields = {}
 current = None
+in_armor = False
+started = False
 for line in lines:
-    if not line.strip():
+    if line.startswith("-----BEGIN PGP SIGNATURE"):
         break
+    if line.startswith("-----BEGIN PGP SIGNED MESSAGE"):
+        in_armor = True
+        continue
+    if in_armor:
+        if not line.strip():
+            in_armor = False
+        continue
+    if line.startswith("- "):
+        line = line[2:]
+    if not line.strip():
+        if started:
+            break
+        continue
     if line[0] in " \t" and current is not None:
         continue
     if ":" in line:
         name, value = line.split(":", 1)
         current = name.strip().lower()
         fields[current] = value.strip()
+        started = True
     else:
         current = None
 src = fields.get("source", "")
@@ -492,7 +589,10 @@ for entry in entries:
         entry_series = entry.get("series_name") or entry.get("series") or ""
     if entry_series != series:
         continue
-    pocket = pockets.get(entry.get("pocket") or "")
+    raw_pocket = entry.get("pocket")
+    if not isinstance(raw_pocket, str):
+        continue
+    pocket = pockets.get(raw_pocket)
     if pocket is None:
         continue
     if entry.get("status") not in allowed_status:
@@ -506,16 +606,31 @@ for entry in entries:
         continue
     if superseded is not None and superseded <= published:
         continue
-    candidates = [published + timedelta(seconds=60)]
+    # Snapshot timestamps name whole seconds, so align the window first:
+    # the first whole second at or after publication and the last whole
+    # second before superseding. Truncating a fractional instant with
+    # strftime alone could name a second outside the window.
+    first_whole = published.replace(microsecond=0)
+    if published.microsecond:
+        first_whole += timedelta(seconds=1)
+    last_whole = None
     if superseded is not None:
-        candidates.append(published + (superseded - published) / 2)
-        candidates.append(superseded - timedelta(seconds=60))
-    candidates.append(published + timedelta(seconds=1))
-    candidates.append(published)
-    for candidate in candidates:
-        if superseded is not None and not (published <= candidate < superseded):
+        last_whole = superseded.replace(microsecond=0)
+        if last_whole == superseded:
+            last_whole -= timedelta(seconds=1)
+        if last_whole < first_whole:
             continue
-        if candidate < published:
+    candidates = [first_whole + timedelta(seconds=60)]
+    if last_whole is not None:
+        candidates.append(first_whole + timedelta(seconds=int((last_whole - first_whole).total_seconds()) // 2))
+        candidates.append(last_whole - timedelta(seconds=60))
+    candidates.append(first_whole + timedelta(seconds=1))
+    candidates.append(first_whole)
+    for candidate in candidates:
+        candidate = candidate.replace(microsecond=0)
+        if candidate < first_whole:
+            continue
+        if last_whole is not None and candidate > last_whole:
             continue
         stamp = candidate.strftime("%Y%m%dT%H%M%SZ")
         key = (stamp, pocket)
@@ -565,8 +680,8 @@ verify_chain() {
     fi
     local dsc_file="${src}_${srcver#*:}.dsc"
     local first_transient=""
-    local pocket comp rel signed_hash signed_size entry st clear_file tmp_in clear_tmp inrelease_url
-    local sources_url sources_file tmp_xz tmp_plain actual_size actual_hash found dir_field dsc_hash dsc_size dsc_url tmp_dsc got got_src got_ver cache_tag pocket_key
+    local pocket comp rel signed_hash signed_size entry st clear_file tmp_in clear_tmp inrelease_url expected_codename
+    local sources_url sources_file tmp_xz tmp_plain actual_size actual_hash found dir_field dsc_hash dsc_size dsc_url tmp_dsc got got_src got_ver cache_tag pocket_key acquire_by_hash=0
     for pocket in "${pockets[@]}"; do
         pocket_key="$(sanitize_key "$base_key-$pocket")"
         clear_file="$ARCHIVE_TMP/cache/$pocket_key.clear"
@@ -589,8 +704,23 @@ verify_chain() {
                 CHAIN_HARD=1
                 return 2
             fi
+            expected_codename="$pocket"
+            case "$expected_codename" in
+                *-updates) expected_codename="${expected_codename%-updates}" ;;
+                *-security) expected_codename="${expected_codename%-security}" ;;
+            esac
+            if ! inrelease_identity "$clear_tmp" "$pocket"; then
+                rm -f -- "$tmp_in" "$clear_tmp"
+                CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $inrelease_url: its signed Suite and Codename do not match the requested pocket $pocket and series $expected_codename"
+                CHAIN_HARD=1
+                return 2
+            fi
             rm -f -- "$tmp_in"
             mv -- "$clear_tmp" "$clear_file"
+        fi
+        acquire_by_hash=0
+        if inrelease_acquire_by_hash "$clear_file"; then
+            acquire_by_hash=1
         fi
         for comp in main universe restricted multiverse; do
             rel="$comp/source/Sources.xz"
@@ -607,6 +737,10 @@ verify_chain() {
                 return 2
             fi
             read -r signed_hash signed_size <<< "$entry"
+            if [ "$acquire_by_hash" -eq 1 ]; then
+                rel="$comp/source/by-hash/SHA256/$signed_hash"
+                sources_url="$base/dists/$pocket/$rel"
+            fi
             cache_tag="$(sanitize_key "$base_key-$pocket-$comp")"
             sources_file="$ARCHIVE_TMP/cache/$cache_tag.sources"
             if [ ! -f "$sources_file" ]; then
@@ -763,7 +897,11 @@ dsc_problem() {
             local api_status=0
             fetch_dsc "$api_url" "$body" 6 || api_status=$?
             if [ "$api_status" -eq 1 ]; then
-                problem="source $src $srcver is not in the Ubuntu archive (Launchpad has no publication of it in the primary archive: $api_url): a PPA, another repository, or a version the archive does not have"
+                if [ -n "$soft_current" ]; then
+                    problem="$soft_current; Launchpad supplied no fallback candidate for it ($api_url)"
+                else
+                    problem="source $src $srcver is not in the Ubuntu archive (Launchpad has no publication of it in the primary archive: $api_url): a PPA, another repository, or a version the archive does not have"
+                fi
             elif [ "$api_status" -ne 0 ]; then
                 problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and Launchpad did not answer (its API $api_url), so the signed chain cannot be checked: the build stops; run it again when Launchpad answers"
                 [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
@@ -771,7 +909,11 @@ dsc_problem() {
                 local cand="" cand_status=0
                 cand="$(lp_candidates "$body" "$src" "$srcver" "$SERIES" 2>/dev/null)" || cand_status=$?
                 if [ "$cand_status" -eq 1 ]; then
-                    problem="source $src $srcver is not in the Ubuntu archive (Launchpad lists no publication of it in the primary archive for $SERIES: $api_url): a PPA, another repository, or a version the archive does not have"
+                    if [ -n "$soft_current" ]; then
+                        problem="$soft_current; Launchpad supplied no fallback candidate for it ($api_url)"
+                    else
+                        problem="source $src $srcver is not in the Ubuntu archive (Launchpad lists no publication of it in the primary archive for $SERIES: $api_url): a PPA, another repository, or a version the archive does not have"
+                    fi
                 elif [ "$cand_status" -ne 0 ]; then
                     problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and the Launchpad answer at $api_url is not a publication list, so the signed chain cannot be checked"
                     [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"

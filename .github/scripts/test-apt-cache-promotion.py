@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 
 ACTION_DIR = Path(__file__).resolve().parents[1] / "actions/apt-install"
@@ -169,6 +170,77 @@ class OnlyUpgradeInput(unittest.TestCase):
         script = SCRIPT.read_text()
         self.assertIn('if [ "${APT_SKIP_UPDATE:-false}" != \'true\' ]; then', script)
         self.assertIn("APT_ARCHIVES,APT_SKIP_UPDATE", script)
+
+    def run_real_install_phase(self, skip_update):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            archives = root / "archives"
+            archives.mkdir()
+            record = root / "apt-calls.log"
+            record.touch()
+            (root / "apt-install.state").write_text(f"started={int(time.time())}\n")
+            stubs = {
+                "sudo": (
+                    "#!/bin/sh\n"
+                    "while [ \"$#\" -gt 0 ]; do\n"
+                    "  case \"$1\" in\n"
+                    "    -*) shift ;;\n"
+                    "    *) break ;;\n"
+                    "  esac\n"
+                    "done\n"
+                    "exec \"$@\"\n"
+                ),
+                "apt-get": "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$STUB_RECORD\"\n",
+                "dpkg": "#!/bin/sh\nexit 0\n",
+                "rm": "#!/bin/sh\nexit 0\n",
+            }
+            for name, body in stubs.items():
+                stub = fake_bin / name
+                stub.write_text(body, encoding="utf-8")
+                stub.chmod(0o755)
+            env = dict(
+                os.environ,
+                APT_ARCHIVES=str(archives),
+                RUNNER_TEMP=str(root),
+                APT_BUDGET_SECONDS="720",
+                STUB_RECORD=str(record),
+                PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+            )
+            if skip_update is None:
+                env.pop("APT_SKIP_UPDATE", None)
+            else:
+                env["APT_SKIP_UPDATE"] = skip_update
+            done = subprocess.run(
+                ["bash", str(SCRIPT), "install", "libgtk-3-0"],
+                env=env,
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            return record.read_text(encoding="utf-8").splitlines()
+
+    def test_skip_update_true_reaches_install_without_update(self):
+        calls = self.run_real_install_phase("true")
+        self.assertFalse(
+            any(call == "update" or call.startswith("update ") for call in calls),
+            calls,
+        )
+        installs = [call for call in calls if call.startswith("install ")]
+        self.assertEqual(len(installs), 1, calls)
+        self.assertIn("libgtk-3-0", installs[0])
+
+    def test_unset_or_false_skip_update_updates_before_install(self):
+        for skip_update in (None, "false"):
+            with self.subTest(skip_update=skip_update):
+                calls = self.run_real_install_phase(skip_update)
+                updates = [i for i, call in enumerate(calls) if call == "update" or call.startswith("update ")]
+                installs = [i for i, call in enumerate(calls) if call.startswith("install ")]
+                self.assertEqual(len(updates), 1, calls)
+                self.assertEqual(len(installs), 1, calls)
+                self.assertLess(updates[0], installs[0])
 
 
 if __name__ == "__main__":

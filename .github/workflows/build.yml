@@ -331,15 +331,31 @@ jobs:
             echo "::error::Could not resolve the AppImage dependency closure"
             exit 1
           fi
-          mapfile -t installed < <(
-            printf '%s\n' "$dependency_list" |
-              awk '/^[[:alnum:]][[:alnum:].+:-]*$/ { print $1 }' |
-              while IFS= read -r package; do
-                dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' "$package" 2>/dev/null |
-                  awk '$1 == "ii" { print $2 }' || true
-              done |
-              LC_ALL=C sort -u
-          )
+          candidate_list="$(printf '%s\n' "$dependency_list" | awk '/^[[:alnum:]][[:alnum:].+:-]*$/ { print $1 }')"
+          candidates=()
+          if [ -n "$candidate_list" ]; then
+            mapfile -t candidates <<< "$candidate_list"
+          fi
+          installed=()
+          for package in "${candidates[@]}"; do
+            query_status=0
+            query_output="$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' "$package" 2>/dev/null)" || query_status=$?
+            if [ "$query_status" -eq 1 ]; then
+              continue
+            fi
+            if [ "$query_status" -ne 0 ]; then
+              echo "::error::Could not query installed status of AppImage dependency $package (dpkg-query exited $query_status)"
+              exit 1
+            fi
+            installed_package="$(printf '%s\n' "$query_output" | awk '$1 == "ii" { print $2 }')"
+            if [ -n "$installed_package" ]; then
+              installed+=("$installed_package")
+            fi
+          done
+          if [ "${#installed[@]}" -gt 0 ]; then
+            installed_list="$(printf '%s\n' "${installed[@]}" | LC_ALL=C sort -u)"
+            mapfile -t installed <<< "$installed_list"
+          fi
           upgrades=()
           for package in "${installed[@]}"; do
             installed_version="$(dpkg-query -W -f='${Version}' "$package")"
@@ -1018,7 +1034,7 @@ jobs:
   publish-github-release:
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.linux-validate.result == 'success' }}
     needs: [linux-validate, build-and-release]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     # One tag at a time across all tags: the step that keeps the AppImage
     # sources reads and rewrites the record of the release appimage-sources.
     # queue: max keeps every waiting tag; the default queue holds one, so a

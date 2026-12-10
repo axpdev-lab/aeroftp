@@ -35,22 +35,30 @@ before it is archived: the series is the `VERSION_CODENAME` of the runner
 (`jammy` on CI), its pockets are the series, `<series>-updates` and
 `<series>-security`, and each pocket's `InRelease` is verified with
 `gpgv` against the Ubuntu archive keyring in the one operation that also
-extracts its cleartext. Hashes are read only from that verified cleartext:
-they name each component's `Sources.xz`, whose own SHA-256 and size are
-checked before `xz -dc` decompresses it, and the stanza it carries for the
-exact source and version gives the signed pool directory and the signed
-SHA-256 and size of the `.dsc`. The `.dsc` is downloaded from that
-directory, checked against the stanza, and its Source, Version and file
-list are checked as before; every file it lists comes from the same signed
-directory and is checked against the `.dsc`. When no current index lists
-the pair, Launchpad's `getPublishedSources` supplies only the publication
-metadata (series, pocket and publication window) of the exact pair in the
-primary archive, and the same signed chain is repeated against the Ubuntu
-snapshot archive at a timestamp inside that window, trying later
-timestamps in the window when a snapshot does not answer. Launchpad never
-supplies source bytes or hashes. A verified `InRelease` cleartext and a
-parsed `Sources` index are cached for the run, so several source versions
-in one pocket do not download or verify the same index twice.
+extracts its cleartext. The cleartext is used and cached only after its
+`Suite` is the requested pocket and its `Codename` is the base series.
+Hashes are read only from that verified cleartext: they name each
+component's `Sources.xz` (from its by-hash path when the cleartext says
+`Acquire-By-Hash: yes`), whose own SHA-256 and size are checked before
+`xz -dc` decompresses it, and the stanza it carries for the exact source
+and version gives the signed pool directory and the signed SHA-256 and
+size of the `.dsc`. The `.dsc` is downloaded from that directory, checked
+against the stanza, and its Source, Version and file list are checked as
+before; every file it lists comes from the same signed directory and is
+checked against the `.dsc`. When no current index lists the pair, or a
+signed current index lists it while the current pool no longer serves
+the `.dsc` or a later file it lists (HTTP 404/410), Launchpad's
+`getPublishedSources` supplies only the publication metadata (series,
+pocket and publication window) of the exact pair in the primary archive,
+and the same signed chain is repeated against the Ubuntu snapshot
+archive at a timestamp inside that window, trying later timestamps in
+the window when a snapshot does not answer; a pool file that was served
+is discarded and the exact pair is restarted from a clean staging
+directory, while a checksum mismatch or other integrity failure is
+never retried that way. Launchpad never supplies source bytes or
+hashes. A verified `InRelease` cleartext and a parsed `Sources` index
+are cached for the run, so several source versions in one pocket do not
+download or verify the same index twice.
 
 Usage: archive-appimage-sources.py <folder with this release's AppImage> <AeroFTP version>
 Reads GITHUB_REPOSITORY, GITHUB_REF_NAME and GITHUB_SHA; gh reads GH_TOKEN.
@@ -150,6 +158,10 @@ class Miss(Exception):
     """One link of the signed chain does not list this pair (or could not be
     fetched): the search goes on to the next pocket, component or snapshot
     timestamp, and the reason is named if none of them lists it."""
+
+
+class NotFound(Refused):
+    """The host answered HTTP 404/410 for the file: it has no such file."""
 
 
 def gh(*args: str) -> subprocess.CompletedProcess:
@@ -265,18 +277,40 @@ def fetch(url: str, out: Path, what: str = 'the Ubuntu archive', tries: int = 4)
         if code == '200':
             return
         if code in ('404', '410'):
-            raise Refused(f'{what} has no {url} (HTTP {code})')
+            raise NotFound(f'{what} has no {url} (HTTP {code})')
         if attempt < tries:
             time.sleep(attempt * backoff)
     raise Unavailable(f'{what} did not serve {url} after {tries} tries ({"no answer" if code == "000" else "last HTTP " + code})')
 
 
-def verified_inrelease(root: str, pocket: str) -> str:
+def check_inrelease_identity(text: str, url: str, pocket: str, series: str) -> None:
+    """Refuse a signed InRelease cleartext that is not for this pocket of
+    this series: its `Suite` must be the pocket and its `Codename` the
+    base series. Checked before the cleartext is used or cached, so a
+    correctly signed file for another series or pocket never supplies
+    hashes here."""
+    stanzas = parse_stanzas(text)
+    first = stanzas[0] if stanzas else {}
+    suite = ' '.join(first.get('suite', [])).strip()
+    codename = ' '.join(first.get('codename', [])).strip()
+    if suite != pocket or codename != series:
+        raise Refused(
+            f'the verified InRelease at {url} is signed for Suite {suite!r} Codename {codename!r}, '
+            f'not for pocket {pocket!r} of series {series!r}: refusing to use it'
+        )
+
+
+def verified_inrelease(root: str, pocket: str, series: str = '') -> str:
     """The cleartext of the InRelease of `pocket` under `root`, verified and
-    extracted in one gpgv operation. Cached per run. A fetch failure is a
-    Miss (another pocket or snapshot may still list the pair); a signature
-    that does not verify with the Ubuntu archive keyring refuses at once,
-    naming the InRelease URL."""
+    extracted in one gpgv operation, and checked to be signed for this
+    pocket of `series` (the base series of the pocket when not given).
+    Cached per run only after that check. A fetch failure is a Miss
+    (another pocket or snapshot may still list the pair); a signature
+    that does not verify with the Ubuntu archive keyring, or a signed
+    identity for another pocket or series, refuses at once, naming the
+    InRelease URL."""
+    if not series:
+        series = pocket.removesuffix('-updates').removesuffix('-security')
     key = (root, pocket)
     if key in INRELEASE_CACHE:
         return INRELEASE_CACHE[key]
@@ -302,6 +336,7 @@ def verified_inrelease(root: str, pocket: str) -> str:
                 f'bad or missing signature' + (f' ({detail})' if detail else '')
             )
         text = cleartext.read_text(encoding='utf-8', errors='replace')
+    check_inrelease_identity(text, url, pocket, series)
     INRELEASE_CACHE[key] = text
     return text
 
@@ -328,20 +363,34 @@ def inrelease_hashes(text: str, root: str, pocket: str) -> dict[str, tuple[str, 
     return hashes
 
 
+def acquire_by_hash(text: str) -> bool:
+    """Whether a verified InRelease cleartext advertises Acquire-By-Hash."""
+    stanzas = parse_stanzas(text)
+    if not stanzas:
+        return False
+    return ' '.join(stanzas[0].get('acquire-by-hash', [])).strip().lower() == 'yes'
+
+
 def verified_sources(
-    root: str, pocket: str, component: str, entry: tuple[str, int]
+    root: str, pocket: str, component: str, entry: tuple[str, int], by_hash: bool = False
 ) -> dict[tuple[str, str], dict[str, list[str]] | None]:
     """The stanzas of one component's Sources.xz, downloaded from under
-    dists/<pocket>/, checked against the verified InRelease (SHA-256 and
-    size), decompressed with `xz -dc` and parsed. Cached per run; a stanza
-    pair seen twice maps to None. A transient fetch failure is a Miss; a
-    file the signed InRelease names but the archive does not serve, or a
-    hash or size mismatch against the signed InRelease, refuses at once."""
+    dists/<pocket>/ (from its by-hash path, named by the signed SHA-256,
+    when the verified InRelease advertises Acquire-By-Hash; from the
+    stable path otherwise), checked against the verified InRelease
+    (SHA-256 and size), decompressed with `xz -dc` and parsed. Cached per
+    run; a stanza pair seen twice maps to None. A transient fetch failure
+    is a Miss; a file the signed InRelease names but the archive does not
+    serve, or a hash or size mismatch against the signed InRelease,
+    refuses at once."""
     key = (root, pocket, component)
     if key in SOURCES_CACHE:
         return SOURCES_CACHE[key]
     want_sha, want_size = entry
-    url = f'{root}/dists/{pocket}/{component}/source/Sources.xz'
+    if by_hash:
+        url = f'{root}/dists/{pocket}/{component}/source/by-hash/SHA256/{want_sha}'
+    else:
+        url = f'{root}/dists/{pocket}/{component}/source/Sources.xz'
     xz = shutil.which('xz')
     if xz is None:
         raise Refused(f'xz is not installed: cannot decompress the signed Sources.xz at {url}')
@@ -411,24 +460,27 @@ def signed_stanza(
 
 
 def locate_in_root(
-    root: str, pockets: tuple[str, ...], source: str, version: str
+    root: str, pockets: tuple[str, ...], source: str, version: str, series: str = ''
 ) -> tuple[str, str, str, dict[str, tuple[str, int]]]:
     """The signed (directory, checksums) of the exact pair in one archive
     root: pockets in order, components in order, hashes only from a
-    verified InRelease. Miss names every pocket that did not list it."""
+    verified InRelease signed for that pocket of `series`. Miss names
+    every pocket that did not list it."""
     misses: list[str] = []
     for pocket in pockets:
         try:
-            hashes = inrelease_hashes(verified_inrelease(root, pocket), root, pocket)
+            text = verified_inrelease(root, pocket, series)
+            hashes = inrelease_hashes(text, root, pocket)
         except Miss as e:
             misses.append(str(e))
             continue
+        by_hash = acquire_by_hash(text)
         for component in COMPONENTS:
             entry = hashes.get(f'{component}/source/Sources.xz')
             if entry is None:
                 continue
             try:
-                sources = verified_sources(root, pocket, component, entry)
+                sources = verified_sources(root, pocket, component, entry, by_hash)
             except Miss as e:
                 misses.append(str(e))
                 continue
@@ -507,20 +559,37 @@ def snapshot_timestamps(start: dt.datetime, end: dt.datetime | None) -> list[str
     """UTC timestamps inside a publication window, in the order they are
     tried: a minute after publication, the middle of the window, a minute
     before it was superseded, then closer to publication. A later one can
-    be tried when an earlier snapshot does not verify the pair."""
+    be tried when an earlier snapshot does not verify the pair. Snapshot
+    requests have whole-second precision, so the window is first reduced
+    to whole seconds: the first whole second >= start and the last whole
+    second < end. Only those whole seconds are ever formatted or tried,
+    so a window from 12:00:00.500000Z to 12:00:01.400000Z tries only
+    12:00:01Z, never 12:00:00Z."""
     if end is not None and end <= start:
         return []
-    moments = [start + dt.timedelta(seconds=60)]
+    start = start.astimezone(dt.timezone.utc)
+    floored_start = start.replace(microsecond=0)
+    window_start = floored_start if floored_start == start else floored_start + dt.timedelta(seconds=1)
+    window_end: dt.datetime | None = None
     if end is not None:
-        moments.append(start + (end - start) / 2)
-        moments.append(end - dt.timedelta(seconds=60))
-    moments.append(start + dt.timedelta(seconds=1))
-    moments.append(start)
+        end = end.astimezone(dt.timezone.utc)
+        floored_end = end.replace(microsecond=0)
+        last_whole = floored_end - dt.timedelta(seconds=1) if floored_end == end else floored_end
+        if last_whole < window_start:
+            return []
+        window_end = last_whole + dt.timedelta(seconds=1)
+    moments = [window_start + dt.timedelta(seconds=60)]
+    if window_end is not None:
+        moments.append(window_start + (window_end - window_start) / 2)
+        moments.append(window_end - dt.timedelta(seconds=60))
+    moments.append(window_start + dt.timedelta(seconds=1))
+    moments.append(window_start)
     out: list[str] = []
     for moment in moments:
-        if moment < start or (end is not None and moment >= end):
+        stamp_moment = moment.astimezone(dt.timezone.utc).replace(microsecond=0)
+        if stamp_moment < window_start or (window_end is not None and stamp_moment >= window_end):
             continue
-        stamp = moment.astimezone(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        stamp = stamp_moment.strftime('%Y%m%dT%H%M%SZ')
         if stamp not in out:
             out.append(stamp)
     return out
@@ -547,17 +616,27 @@ def launchpad_entries(source: str, version: str) -> list:
     return entries
 
 
-def resolve_signed_source(source: str, version: str) -> Resolution:
+def resolve_signed_source(
+    source: str, version: str, from_snapshot_only: bool = False, current_note: str = ''
+) -> Resolution:
     """Where the signed chain proves one source version: the current
     archive indexes first, then (only to obtain its publication window
-    from Launchpad) a snapshot timestamp inside that window. Fails naming
-    the exact missing or broken link."""
+    from Launchpad) a snapshot timestamp inside that window. With
+    `from_snapshot_only`, the current indexes are skipped and
+    `current_note` names why (a signed current index whose pool no
+    longer serves a file it names). Fails naming the exact missing or
+    broken link."""
     series = os_series()
-    try:
-        pocket, directory, _component, checksums = locate_in_root(ARCHIVE, pockets_for(series), source, version)
-        return Resolution(ARCHIVE, pocket, None, directory, checksums)
-    except Miss as miss:
-        current = str(miss)
+    if from_snapshot_only:
+        current = current_note
+    else:
+        try:
+            pocket, directory, _component, checksums = locate_in_root(
+                ARCHIVE, pockets_for(series), source, version, series
+            )
+            return Resolution(ARCHIVE, pocket, None, directory, checksums)
+        except Miss as miss:
+            current = str(miss)
     try:
         entries = launchpad_entries(source, version)
     except Refused as e:
@@ -609,7 +688,9 @@ def resolve_signed_source(source: str, version: str) -> Resolution:
         for stamp in stamps:
             root = f'{SNAPSHOT}/{stamp}'
             try:
-                found_pocket, directory, _component, checksums = locate_in_root(root, try_pockets, source, version)
+                found_pocket, directory, _component, checksums = locate_in_root(
+                    root, try_pockets, source, version, series
+                )
             except Miss as e:
                 snapshot_problems.append(f'snapshot {stamp} ({root}/, pocket {pocket}): {e}')
                 continue
@@ -678,11 +759,11 @@ def dsc_files(dsc: str, source: str, version: str) -> list[tuple[str, str, int]]
     return files
 
 
-def archive(source: str, version: str, work: Path) -> Path:
-    """The tar of one source version: its .dsc and every file it lists, from
-    the directory the signed Sources stanza names, each checked against
-    the signed entry or the .dsc that the entry verified."""
-    resolution = resolve_signed_source(source, version)
+def archive_with_resolution(source: str, version: str, work: Path, resolution: Resolution) -> Path:
+    """The tar of one source version under one signed resolution: its .dsc
+    and every file it lists, from the directory the signed Sources stanza
+    names, each checked against the signed entry or the .dsc that the
+    entry verified."""
     label = resolution_label(resolution)
     name = asset_name(source, version)
     folder = work / name[: -len('.tar')]
@@ -736,6 +817,33 @@ def archive(source: str, version: str, work: Path) -> Path:
     shutil.rmtree(folder)
     print(f'archived {source} {version} verified by the archive signature ({label})')
     return tar_path
+
+
+def archive(source: str, version: str, work: Path) -> Path:
+    """The tar of one source version, proved through the signed chain. A
+    signed current index can remain cached while the current pool stops
+    serving its `.dsc` or a later file it lists (HTTP 404/410): then the
+    staging folder is discarded, the exact pair is resolved again
+    through a signed snapshot, and the tar is restarted clean. A
+    checksum mismatch or any other integrity failure is not retried
+    through a snapshot, and a pool file missing under a snapshot
+    resolution is not retried either."""
+    resolution = resolve_signed_source(source, version)
+    try:
+        return archive_with_resolution(source, version, work, resolution)
+    except NotFound as e:
+        if resolution.timestamp is not None:
+            raise
+        shutil.rmtree(work / asset_name(source, version)[: -len('.tar')], ignore_errors=True)
+        (work / asset_name(source, version)).unlink(missing_ok=True)
+        snapshot = resolve_signed_source(
+            source, version, from_snapshot_only=True,
+            current_note=(
+                f'the current index in {resolution.pocket} listed it but its pool does not serve '
+                f'a file it names ({e})'
+            ),
+        )
+        return archive_with_resolution(source, version, work, snapshot)
 
 
 def release_by_tag(repo: str, tag: str) -> dict | None:
