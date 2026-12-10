@@ -18,7 +18,9 @@ Read as text, not PyYAML: PyYAML is not guaranteed on every runner or local
 Python installation (matches test_workflow_checkout_credentials.py convention).
 """
 from pathlib import Path
+import os
 import re
+import subprocess
 import tempfile
 import unittest
 
@@ -326,6 +328,7 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertEqual(upgrade["uses"], "./.github/actions/apt-install")
         self.assertEqual(upgrade["with"].get("cache-prefix"), "apt-tauri-dev")
         self.assertEqual(upgrade["with"].get("only-upgrade"), "true")
+        self.assertEqual(upgrade["with"].get("skip-update"), "true")
         self.assertIn("timeout-minutes: 13", upgrade_raw)
         for raw in (resolver_raw, upgrade_raw):
             self.assertNotIn("continue-on-error: true", raw, "an apt failure must fail the build")
@@ -348,7 +351,7 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             r"\bapt(?:-get)?\s+(?:-[A-Za-z-]+\s+)*(?:upgrade|dist-upgrade|full-upgrade)\b",
             "a full runner upgrade is forbidden",
         )
-        for package in ("libwebkit2gtk-4.1-dev", "libappindicator3-dev", "librsvg2-dev", "librsvg2-common"):
+        for package in ("libwebkit2gtk-4.1-dev", "libappindicator3-dev", "librsvg2-dev", "librsvg2-common", "gstreamer1.0-gl"):
             self.assertIn(package, run, f"the dependency roots must include {package}")
 
     def test_build_workflow_rejects_altered_apt_install_condition(self):
@@ -662,6 +665,67 @@ jobs:
             self.assertIn("serde-98765432", remaining_crates)
             for c in remaining_crates:
                 self.assertFalse(c.startswith("whisper-rs-sys-"))
+
+
+class TestAppImageDependencyResolver(unittest.TestCase):
+    def resolver_run(self):
+        steps = parse_steps((WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8"))
+        run = next(s for s in steps if s["name"] == "Select AppImage dependency upgrades")["run"]
+        return run.split("\n", 1)[1]
+
+    def fixture(self, root):
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        apt_cache = bin_dir / "apt-cache"
+        apt_cache.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "if os.environ.get('FIXTURE_FAIL') == '1' and sys.argv[1] == 'depends':\n"
+            "    sys.exit(100)\n"
+            "if sys.argv[1] == 'depends':\n"
+            "    print('libolder\\nlibequal\\nlibnewer\\nlibuninstalled')\n"
+            "elif sys.argv[1] == 'policy':\n"
+            "    candidates = {'libolder': '1.1', 'libequal': '1.0', 'libnewer': '1.0', 'libuninstalled': '1.1'}\n"
+            "    pkg = sys.argv[-1]\n"
+            "    print(f'{pkg}:\\n  Installed: 0\\n  Candidate: {candidates[pkg]}')\n",
+            encoding="utf-8",
+        )
+        dpkg_query = bin_dir / "dpkg-query"
+        dpkg_query.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "pkg = sys.argv[-1]\n"
+            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1'}\n"
+            "if pkg not in versions:\n"
+            "    sys.exit(1)\n"
+            "if any('${db:Status-Abbrev}' in arg for arg in sys.argv):\n"
+            "    print(f'ii  {pkg}')\n"
+            "elif any('${Version}' in arg for arg in sys.argv):\n"
+            "    print(versions[pkg])\n",
+            encoding="utf-8",
+        )
+        apt_cache.chmod(0o755)
+        dpkg_query.chmod(0o755)
+        output = root / "output"
+        env = dict(os.environ, GITHUB_OUTPUT=str(output), PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
+        return output, env
+
+    def test_exact_output_for_older_equal_newer_and_uninstalled_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output, env = self.fixture(Path(tmp))
+            done = subprocess.run(["bash", "-c", self.resolver_run()], env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libolder\n")
+            self.assertIn("AppImage dependency upgrades: 1 of 3 installed packages", done.stdout)
+
+    def test_dependency_resolution_failure_is_not_hidden(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output, env = self.fixture(Path(tmp))
+            env["FIXTURE_FAIL"] = "1"
+            done = subprocess.run(["bash", "-c", self.resolver_run()], env=env, capture_output=True, text=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("Could not resolve the AppImage dependency closure", done.stdout)
+            self.assertFalse(output.exists() and output.read_text(encoding="utf-8").strip())
 
 
 if __name__ == "__main__":

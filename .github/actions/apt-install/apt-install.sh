@@ -118,7 +118,9 @@ install)
       -o Acquire::https::Timeout=30
       -o DPkg::Lock::Timeout=30
     )
-    apt-get update "${opts[@]}"
+    if [ "${APT_SKIP_UPDATE:-false}" != 'true' ]; then
+      apt-get update "${opts[@]}"
+    fi
     apt-get install -y --no-install-recommends "${opts[@]}" \
       -o Dir::Cache::archives="$APT_ARCHIVES/" \
       -o APT::Keep-Downloaded-Packages=true \
@@ -138,7 +140,7 @@ install)
     attempt=$((attempt + 1))
     echo "::group::apt install attempt ${attempt}/${max_attempts} (up to ${left}s)"
     rc=0
-    sudo --preserve-env=HOME,RUNNER_UID,RUNNER_GID,APT_ARCHIVES \
+    sudo --preserve-env=HOME,RUNNER_UID,RUNNER_GID,APT_ARCHIVES,APT_SKIP_UPDATE \
       timeout --signal=TERM --kill-after="${kill_after}s" "${left}s" \
       bash -euo pipefail -c "$(declare -f run_attempt); run_attempt \"\$@\"" _ "$@" \
       || rc=$?

@@ -325,6 +325,7 @@ jobs:
             librsvg2-2
             librsvg2-common
             libgtk-3-0
+            gstreamer1.0-gl
           )
           if ! dependency_list="$(apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances --no-pre-depends "${roots[@]}")"; then
             echo "::error::Could not resolve the AppImage dependency closure"
@@ -358,6 +359,7 @@ jobs:
           packages: ${{ steps.appimage-upgrades.outputs.packages }}
           cache-prefix: apt-tauri-dev
           only-upgrade: 'true'
+          skip-update: 'true'
 
       - name: Install npm dependencies
         run: npm ci

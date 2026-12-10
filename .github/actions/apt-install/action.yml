@@ -25,6 +25,12 @@ inputs:
       the caller, and refuse dependency resolution that would remove packages.
     required: false
     default: 'false'
+  skip-update:
+    description: >-
+      Reuse the apt indexes refreshed by an earlier invocation instead of
+      running apt-get update again before installation.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -76,6 +82,7 @@ runs:
         APT_BUDGET_SECONDS: ${{ inputs.budget-seconds }}
         APT_PACKAGES: ${{ inputs.packages }}
         APT_ONLY_UPGRADE: ${{ inputs.only-upgrade }}
+        APT_SKIP_UPDATE: ${{ inputs.skip-update }}
       run: |
         read -r -d '' -a pkgs <<< "$APT_PACKAGES" || true
         if [ "$APT_ONLY_UPGRADE" = 'true' ]; then

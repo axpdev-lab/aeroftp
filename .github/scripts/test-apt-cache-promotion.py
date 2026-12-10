@@ -120,6 +120,14 @@ class OnlyUpgradeInput(unittest.TestCase):
         run = re.search(r"^\s*run: \|\n(.*)$", step, re.M | re.S).group(1)
         self.assertNotIn("${{", run)
 
+    def test_skip_update_defaults_off_and_is_forwarded(self):
+        text = (ACTION_DIR / "action.yml").read_text()
+        self.assertRegex(text, r"  skip-update:\n[\s\S]*?    default: 'false'")
+        self.assertIn("APT_SKIP_UPDATE: ${{ inputs.skip-update }}", install_step())
+        script = SCRIPT.read_text()
+        self.assertIn('if [ "${APT_SKIP_UPDATE:-false}" != \'true\' ]; then', script)
+        self.assertIn("APT_ARCHIVES,APT_SKIP_UPDATE", script)
+
 
 if __name__ == "__main__":
     unittest.main()
