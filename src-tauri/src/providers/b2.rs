@@ -2828,9 +2828,9 @@ impl B2Provider {
                     // A server that answers a cursor already followed would
                     // page for ever: stop with an error, not a partial list.
                     if !cursors_seen.insert(next.clone()) {
-                        return Err(ProviderError::ServerError(format!(
-                            "b2_list_unfinished_large_files answered a cursor twice"
-                        )));
+                        return Err(ProviderError::ServerError(
+                            "b2_list_unfinished_large_files answered a cursor twice".to_string(),
+                        ));
                     }
                     // A new cursor on every page never repeats: the page
                     // count ends it.
