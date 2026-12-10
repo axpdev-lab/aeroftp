@@ -406,7 +406,7 @@ PY
 # The stanza for source $2 at version $3 in the decompressed Sources file
 # $1: prints "<Directory>\t<.dsc SHA-256>\t<.dsc size>" taken from its
 # Checksums-Sha256 for the .dsc file $4. Exit 1 when no exact stanza is
-# present, 2 when the stanza is malformed or names an unsafe path.
+# present, 2 when the stanza is malformed, duplicated, or names an unsafe path.
 sources_find() {
     python3 - "$1" "$2" "$3" "$4" <<'PY'
 import re
@@ -450,12 +450,20 @@ try:
 except (OSError, UnicodeError):
     sys.exit(2)
 src, ver, dsc_file = sys.argv[2], sys.argv[3], sys.argv[4]
+matched = None
 for fields in stanzas(text):
     if one(fields, "package") != src or one(fields, "version") != ver:
         continue
+    # A signed Sources index with two exact Package/Version stanzas is
+    # malformed for this pair, even when the first stanza names a .dsc
+    # that verifies: never pick one of the duplicates.
+    if matched is not None:
+        sys.exit(2)
+    matched = fields
     directory = one(fields, "directory")
     if not directory or unsafe_directory(directory):
         sys.exit(2)
+    found = None
     for entry in fields.get("checksums-sha256", []):
         parts = entry.split()
         if len(parts) != 3 or parts[2] != dsc_file:
@@ -463,10 +471,12 @@ for fields in stanzas(text):
         digest, size = parts[0], parts[1]
         if not re.fullmatch(r"[0-9a-fA-F]{64}", digest) or not size.isdigit():
             sys.exit(2)
-        print(f"{directory}\t{digest.lower()}\t{size}")
-        sys.exit(0)
-    sys.exit(2)
-sys.exit(1)
+        found = f"{directory}\t{digest.lower()}\t{size}"
+        break
+    if found is None:
+        sys.exit(2)
+    print(found)
+sys.exit(0 if matched is not None else 1)
 PY
 }
 
@@ -670,7 +680,10 @@ for entry in entries:
             # 12:00:00Z, not 11:59:59Z from halving the inclusive last
             # second.
             candidates.append(effective_start + timedelta(seconds=int((window_end - effective_start).total_seconds()) // 2))
-            candidates.append(last_whole - timedelta(seconds=60))
+            # 60 seconds before the exclusive window end, as the Python
+            # archiver probes (window_end - 60s), not 60 seconds before
+            # the inclusive last whole second.
+            candidates.append(window_end - timedelta(seconds=60))
         candidates.append(effective_start + timedelta(seconds=1))
         candidates.append(effective_start)
     except OverflowError:
@@ -722,6 +735,38 @@ PY
 CHAIN_POCKET=""
 CHAIN_PROBLEM=""
 CHAIN_HARD=0
+# The snapshot base key ("snapshot-<timestamp>") whose decompressed
+# Sources indexes are currently active in ARCHIVE_TMP, empty before the
+# first snapshot and whenever the current archive is being searched.
+ACTIVE_SNAPSHOT_KEY=""
+
+# Bound ARCHIVE_TMP: when advancing to a new snapshot timestamp, delete
+# the decompressed Sources indexes of inactive snapshot roots. The
+# current archive indexes (archive-*) and every index of the active
+# snapshot root (snapshot-<active timestamp>-*) are preserved, so the
+# alternate pockets tried for the active root within the same
+# verify_chain call, and later pairs that reuse the same active
+# timestamp, keep their cached data. Only .sources files are removed;
+# a root revisited later simply downloads and re-verifies its index.
+prune_inactive_snapshot_indexes() {
+    local active_key="$1" cached_file cached_name
+    if [ "$active_key" = "$ACTIVE_SNAPSHOT_KEY" ]; then
+        return 0
+    fi
+    ACTIVE_SNAPSHOT_KEY="$active_key"
+    case "$active_key" in
+        snapshot-*) ;;
+        *) return 0 ;;
+    esac
+    for cached_file in "$ARCHIVE_TMP"/cache/snapshot-*.sources; do
+        [ -e "$cached_file" ] || continue
+        cached_name="$(basename -- "$cached_file")"
+        case "$cached_name" in
+            "$active_key"-*) ;;
+            *) rm -f -- "$cached_file" ;;
+        esac
+    done
+}
 
 # Prove source $3 at version $4 through the signed chain under base $1
 # ("https://archive.ubuntu.com/ubuntu" or one snapshot root), searching the
@@ -749,6 +794,11 @@ verify_chain() {
         CHAIN_HARD=1
         return 2
     fi
+    # Advancing to a new snapshot timestamp prunes the decompressed
+    # indexes of inactive snapshot roots before this root is searched;
+    # the current archive and the active root are preserved (see
+    # prune_inactive_snapshot_indexes).
+    prune_inactive_snapshot_indexes "$base_key"
     local dsc_file="${src}_${srcver#*:}.dsc"
     local first_transient=""
     local pocket comp rel signed_hash signed_size entry st clear_file tmp_in clear_tmp inrelease_url expected_codename
@@ -875,7 +925,7 @@ verify_chain() {
                 continue
             fi
             if [ "$st" -ne 0 ]; then
-                CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $sources_url: the exact stanza is malformed, names an unsafe Directory, or has no signed .dsc checksum"
+                CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $sources_url: the exact stanza is malformed or duplicated, names an unsafe Directory, or has no signed .dsc checksum"
                 CHAIN_HARD=1
                 return 2
             fi
@@ -943,20 +993,39 @@ verify_chain() {
 
 # The verified cache (AEROFTP_DSC_CACHE, optional): one line per source
 # version this script verified live through the signed chain in an earlier
-# run, "<series> <source> <version> <archive|snapshot> <UTC time>". A pair
+# run, "<series> <source> <version> <archive|snapshot> <UTC time in exact
+# YYYY-MM-DDTHH:MM:SSZ form>". A pair
 # is accepted without the network, and the log says it came from the
 # cache, only when the record names the current VERSION_CODENAME series
 # in exactly that form. Only a pair verified live in this run is appended,
 # with the current series, how and when; a pair read from the cache is
 # never written again. Lines in another form, other-series records and
 # legacy api, dsc or pool lines included, are ignored and verify live.
+# True only for an exact UTC timestamp "YYYY-MM-DDTHH:MM:SSZ" naming a
+# real calendar second: the field shape is checked here and the date
+# itself (month, day including leap years, hour, minute, second) with
+# Python. A malformed value is not a cache record, so its pair verifies
+# live instead of being taken from the cache.
+valid_dsc_cache_timestamp() {
+    [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+    python3 - "$1" <<'PY'
+import sys
+from datetime import datetime
+
+try:
+    datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ")
+except ValueError:
+    sys.exit(1)
+PY
+}
+
 DSC_CACHE="${AEROFTP_DSC_CACHE:-}"
 declare -A DSC_CACHED=()
 if [ -n "$DSC_CACHE" ] && [ -f "$DSC_CACHE" ]; then
     while read -r c_series c_src c_ver c_via c_when c_rest; do
         [ -n "$SERIES" ] && [ "$c_series" = "$SERIES" ] || continue
         case "$c_via" in archive | snapshot) ;; *) continue ;; esac
-        [ -n "$c_when" ] && [ -z "$c_rest" ] && DSC_CACHED["$c_src $c_ver"]="$c_via $c_when"
+        [ -z "$c_rest" ] && valid_dsc_cache_timestamp "$c_when" && DSC_CACHED["$c_src $c_ver"]="$c_via $c_when"
     done < "$DSC_CACHE"
 fi
 DSC_LIVE=0
@@ -1014,7 +1083,7 @@ dsc_problem() {
                 # Follow next_collection_link for at most five pages, applying
                 # the same lp_candidates filters and dates to every page and
                 # collecting their candidates in page order.
-                local lp_url="$api_url" lp_next="" lp_page_cand="" lp_page_status=0 lp_fetch_status=0 lp_malformed=0 lp_unusable=0 lp_pages=0
+                local lp_url="$api_url" lp_next="" lp_page_cand="" lp_page_status=0 lp_fetch_status=0 lp_malformed=0 lp_unusable=0 lp_pages=0 lp_capped=0
                 while [ -n "$lp_url" ] && [ "$lp_pages" -lt 5 ]; do
                     lp_pages=$((lp_pages + 1))
                     if [ "$lp_pages" -gt 1 ]; then
@@ -1044,6 +1113,12 @@ $lp_page_cand"
                     if [ "$lp_page_status" -eq 2 ] || [ -z "$lp_next" ] || [ "$lp_next" = "$lp_url" ]; then
                         break
                     fi
+                    # Still another page after the fifth: the search is
+                    # capped, not completed, so a later "no publication"
+                    # verdict must not be claimed for the unseen pages.
+                    if [ "$lp_pages" -ge 5 ]; then
+                        lp_capped=1
+                    fi
                     lp_url="$lp_next"
                 done
                 if [ -n "$cand" ]; then
@@ -1053,6 +1128,8 @@ $lp_page_cand"
                     cand_status=2
                 elif [ "$lp_pages" -gt 1 ] && [ "$lp_fetch_status" -ne 0 ] && [ "$lp_fetch_status" -ne 1 ]; then
                     cand_status=4
+                elif [ "$lp_capped" -eq 1 ]; then
+                    cand_status=5
                 elif [ "$lp_unusable" -eq 1 ]; then
                     cand_status=3
                 else
@@ -1060,6 +1137,9 @@ $lp_page_cand"
                 fi
                 if [ "$cand_status" -eq 4 ]; then
                     problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and Launchpad did not answer (its API $lp_url), so the signed chain cannot be checked: the build stops; run it again when Launchpad answers"
+                    [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
+                elif [ "$cand_status" -eq 5 ]; then
+                    problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and the Launchpad publication search hit the five-page cap (5 pages searched, with another next_collection_link still available at $lp_next, from $api_url), so no in-window signed snapshot candidate could be confirmed from the pages beyond the cap and the build stops"
                     [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
                 elif [ "$cand_status" -eq 1 ]; then
                     if [ -n "$soft_current" ]; then
@@ -1083,6 +1163,10 @@ $lp_page_cand"
                         for pocket_try in "${SERIES_POCKETS[@]}"; do
                             [ "$pocket_try" = "$cand_pocket" ] || try_pockets+=("$pocket_try")
                         done
+                        # Advancing to this snapshot timestamp prunes the
+                        # decompressed indexes of inactive snapshot roots;
+                        # every pocket tried below shares this active root.
+                        prune_inactive_snapshot_indexes "snapshot-$cand_ts"
                         snap_status=0
                         verify_chain "$SNAPSHOT_BASE_PREFIX/$cand_ts" "snapshot-$cand_ts" "$src" "$srcver" "${try_pockets[@]}" || snap_status=$?
                         if [ "$snap_status" -eq 0 ]; then

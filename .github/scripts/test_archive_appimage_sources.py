@@ -872,6 +872,53 @@ class ArchiveAppImageSources(unittest.TestCase):
             r'the signed Sources entry in jammy says \d+ bytes with [0-9a-f]+',
         )
 
+    def test_a_dsc_and_signed_sources_with_the_same_files_name_each_differing_file(self):
+        # Sources and the .dsc list identical filenames, but the signed
+        # entry disagrees on one file's SHA-256 only, another's size
+        # only, and a third's SHA-256 and size. The refusal names each
+        # differing file and which of the two differs for it.
+        files = {
+            'libxi_1.8.orig.tar.gz': b'xi orig',
+            'libxi_1.8-1build1.debian.tar.xz': b'xi debian',
+            'libxi_1.8-1build1.diff.gz': b'xi diff',
+        }
+        self.publish_source('libxi', '2:1.8-1build1', files)
+        entry = self.current_entry('libxi', '2:1.8-1build1')
+        debian_digest, debian_size = entry['checksums']['libxi_1.8-1build1.debian.tar.xz']
+        entry['checksums']['libxi_1.8.orig.tar.gz'] = (sha(b'zz orig'), len(files['libxi_1.8.orig.tar.gz']))
+        entry['checksums']['libxi_1.8-1build1.debian.tar.xz'] = (debian_digest, debian_size + 1)
+        entry['checksums']['libxi_1.8-1build1.diff.gz'] = (
+            sha(b'zz diff!'), len(files['libxi_1.8-1build1.diff.gz']) + 2,
+        )
+        self.refresh_current()
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.refused(
+            result,
+            r'the signed Sources entry for libxi 2:1\.8-1build1 in jammy and its \.dsc disagree: '
+            r'libxi_1\.8-1build1\.debian\.tar\.xz \(size differs\); '
+            r'libxi_1\.8-1build1\.diff\.gz \(SHA-256 and size differ\); '
+            r'libxi_1\.8\.orig\.tar\.gz \(SHA-256 differs\)',
+        )
+        self.assertIn('libxi_1.8.orig.tar.gz (SHA-256 differs)', result.stderr)
+        self.assertIn('libxi_1.8-1build1.debian.tar.xz (size differs)', result.stderr)
+        self.assertIn('libxi_1.8-1build1.diff.gz (SHA-256 and size differ)', result.stderr)
+        self.assertEqual(self.record(), [])
+        # When the filename lists themselves differ, the filename-list
+        # diagnostic is preserved instead.
+        entry['checksums']['extra_1.0.tar.gz'] = (sha(b'extra'), 5)
+        self.refresh_current()
+        result = self.run_script()
+        dsc_name = 'libxi_1.8-1build1.dsc'
+        signed_names = sorted(name for name in entry['checksums'] if name != dsc_name)
+        self.refused(
+            result,
+            r'the signed Sources entry for libxi 2:1\.8-1build1 in jammy and its \.dsc disagree on '
+            r'the files they list: Sources lists ',
+        )
+        self.assertIn(f'Sources lists {signed_names}', result.stderr)
+        self.assertIn(f'the .dsc lists {sorted(files)}', result.stderr)
+
     def test_unsigned_hashes_outside_the_verified_cleartext_supply_nothing(self):
         # A decoy source is properly published, so the signed jammy
         # InRelease exists and lists only its (empty for libxi) main index.
@@ -1510,19 +1557,85 @@ class ArchiveAppImageSources(unittest.TestCase):
         # page's complete snapshot succeeded.
         self.assertIn('https://snapshot.ubuntu.com/ubuntu/20240101T000100Z/dists/jammy-updates/InRelease', fetched)
 
+    def test_a_complete_first_launchpad_page_succeeds_when_the_second_page_never_answers(self):
+        # Page one carries a usable jammy publication whose middle
+        # snapshot timestamp, 20240116T120000Z, lists the pair
+        # completely. Page two (ws.start=1) never answers, so the
+        # bounded fetch fails it after four tries; the candidates
+        # already collected from page one must still be tried, and the
+        # complete page-one snapshot succeeds.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1', series='jammy')
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1', series='jammy',
+            date_published='2024-03-01T00:00:00+00:00',
+            date_superseded='2024-04-01T00:00:00+00:00',
+        )
+        self.hang.write_text('ws.start=1\n')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script(STUB_LAUNCHPAD_PAGE_SIZE='1')
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature '
+            '(jammy-updates, snapshot 20240116T120000Z)',
+            result.stdout,
+        )
+        self.assertEqual([(e['source'], e['version']) for e in self.record()], [('libxi', '2:1.8-1build1')])
+        launchpad_urls = [u for u in self.fetched() if u.startswith('https://api.launchpad.net/')]
+        self.assertEqual(len([u for u in launchpad_urls if 'ws.start=' not in u]), 1)
+        # The followed second page was retried by the bounded fetch.
+        self.assertEqual(len([u for u in launchpad_urls if 'ws.start=1' in u]), 4)
+
+    def test_a_launchpad_pagination_failure_is_named_and_no_followed_link_is_printed(self):
+        # The collected jammy publication's January to February window
+        # has no snapshot listing the pair, and the followed second
+        # page never answers. No collected candidate verifies, so the
+        # refusal must keep the pagination failure context (page,
+        # source, version and the bounded-fetch outcome) while never
+        # printing the followed link, which carries a dummy secret.
+        self.launchpad_publication('libxi', '2:1.8-1build1', series='jammy')
+        secret_link = (
+            'https://api.launchpad.net/1.0/ubuntu/+archive/primary'
+            '?ws.op=getPublishedSources&exact_match=true&source_name=libxi'
+            '&version=2%3A1.8-1build1&ws.start=1&oauth_token=dummy-secret-launchpad-page2'
+        )
+        self.hang.write_text('dummy-secret-launchpad-page2\n')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script(STUB_LAUNCHPAD_MALFORMED_NEXT_LINK=secret_link)
+        self.refused(
+            result,
+            r'Launchpad pagination did not complete '
+            r'\(Launchpad getPublishedSources \(page 2 for libxi 2:1\.8-1build1\) '
+            r'did not serve after 4 tries \(no answer\)\)',
+        )
+        self.assertNotIn('dummy-secret-launchpad-page2', result.stderr)
+        self.assertNotIn(secret_link, result.stderr)
+        self.assertEqual(self.record(), [])
+        launchpad_urls = [u for u in self.fetched() if u.startswith('https://api.launchpad.net/')]
+        self.assertEqual(len([u for u in launchpad_urls if 'dummy-secret-launchpad-page2' in u]), 4)
+
     def test_a_malformed_next_collection_link_is_refused_with_the_page_named(self):
         # The stub serves `https://[` as the first page's
         # next_collection_link: urlsplit raises ValueError for it, which
         # must become the Refused diagnostic naming the source and page,
-        # not a traceback.
+        # not a traceback. The raw link value is never printed, because
+        # it can carry credentials: the dummy secret in this fixture
+        # must not reach stderr.
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
-        result = self.run_script(STUB_LAUNCHPAD_MALFORMED_NEXT_LINK='https://[')
+        result = self.run_script(
+            STUB_LAUNCHPAD_MALFORMED_NEXT_LINK='https://[?oauth_token=dummy-secret-malformed-link',
+        )
         self.refused(
             result,
-            r"the Launchpad getPublishedSources answer at \S+ has a malformed "
-            r"next_collection_link: 'https://\[' \(page 1 for libxi 2:1\.8-1build1\)",
+            r'the Launchpad getPublishedSources answer \(page 1 for libxi 2:1\.8-1build1\) '
+            r'has a malformed next_collection_link',
         )
         self.assertIn('cannot prove libxi 2:1.8-1build1 from the signed Ubuntu archive chain', result.stderr)
+        self.assertNotIn('dummy-secret-malformed-link', result.stderr)
+        self.assertNotIn('https://[', result.stderr)
         self.assertEqual(self.record(), [])
 
     def test_an_explicit_source_series_overrides_the_runner_os_release(self):
@@ -1552,7 +1665,8 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.refused(
             result,
             r'Launchpad getPublishedSources could not supply a publication window '
-            r'\(Launchpad getPublishedSources did not serve \S+ after 4 tries \(no answer\)\)',
+            r'\(Launchpad getPublishedSources \(page 1 for libxi 2:1\.8-1build1\) '
+            r'did not serve after 4 tries \(no answer\)\)',
         )
 
     def test_an_archive_that_never_answers_refuses_naming_the_inrelease_links(self):

@@ -252,7 +252,7 @@ class OnlyUpgradeInput(unittest.TestCase):
         run = str(install_step_parsed().get("run", ""))
         self.assertNotIn("${{", run)
 
-    def run_composite_install(self, only_upgrade, skip_update="true"):
+    def run_composite_install(self, only_upgrade, skip_update="true", packages="libgtk-3-0 libglib2.0-0"):
         step = install_step_parsed()
         run = step.get("run")
         self.assertIsInstance(run, str, "Install apt packages step must carry a run script")
@@ -260,7 +260,7 @@ class OnlyUpgradeInput(unittest.TestCase):
             {
                 "only-upgrade": only_upgrade,
                 "skip-update": skip_update,
-                "packages": "libgtk-3-0 libglib2.0-0",
+                "packages": packages,
                 "budget-seconds": "720",
             }
         )
@@ -284,7 +284,7 @@ class OnlyUpgradeInput(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             return record.read_text(encoding="utf-8")
 
-    def run_real_composite_install(self, only_upgrade, skip_update="true"):
+    def run_real_composite_install(self, only_upgrade, skip_update="true", packages="libgtk-3-0 libglib2.0-0"):
         """The complete composite dispatch against the real helper: the
         install step run script from action.yml, with GITHUB_ACTION_PATH
         at the real action directory and apt-get/dpkg/rm stubbed on PATH,
@@ -296,7 +296,7 @@ class OnlyUpgradeInput(unittest.TestCase):
             {
                 "only-upgrade": only_upgrade,
                 "skip-update": skip_update,
-                "packages": "libgtk-3-0 libglib2.0-0",
+                "packages": packages,
                 "budget-seconds": "720",
             }
         )
@@ -374,6 +374,28 @@ class OnlyUpgradeInput(unittest.TestCase):
                     self.assertNotIn(flag, installs[0], calls)
                 for package in ("libgtk-3-0", "libglib2.0-0"):
                     self.assertEqual(installs[0].split().count(package), 1, calls)
+
+    def test_exact_version_pin_reaches_helper_and_apt_get(self):
+        """The apt-install action receives the resolver pin unchanged.
+
+        A package=candidate token must reach the helper dispatch and the
+        real apt-get call as one exact argument, so apt cannot substitute
+        a different version (for example a PPA build) for the selected
+        official version, and no bare package name may travel alongside it.
+        """
+        pin = "libolder=1.1"
+        self.assertEqual(
+            self.run_composite_install("true", packages=pin),
+            "4|install --no-remove --only-upgrade libolder=1.1|true|true\n",
+        )
+        calls = self.run_real_composite_install("true", packages=pin)
+        installs = [call for call in calls if call.startswith("install ")]
+        self.assertEqual(len(installs), 1, calls)
+        tokens = installs[0].split()
+        self.assertEqual(tokens[-1], pin, calls)
+        self.assertEqual(tokens.count(pin), 1, calls)
+        self.assertNotIn("libolder=1.2", installs[0], calls)
+        self.assertNotIn("libolder", installs[0].replace(pin, ""), calls)
 
     def test_no_apt_get_update_outside_real_helper_install_phase(self):
         """No composite step may run apt-get update; the one update in the

@@ -55,10 +55,15 @@ metadata (series, pocket and publication window) of the exact pair in
 the primary archive: its `next_collection_link` pages are followed, up
 to a bounded number of pages, and every page read within that bound is
 collected before any snapshot is tried, with the exact filtering
-applied across every page read. A usable publication window is not
-proof that its snapshots contain the source, so a recoverable missing
-or transient snapshot failure on one page must not stop a later page
-with a complete signed snapshot from being tried.
+applied across every page read. If a later page cannot be read after
+the bounded fetch retries, the candidates already collected are still
+tried, and the pagination failure is reported when none of them
+verifies; raw page links are never printed, because they can carry
+credentials or other sensitive query values. A usable publication
+window is not proof that its snapshots contain the source, so a
+recoverable missing or transient snapshot failure on one page must
+not stop a later page with a complete signed snapshot from being
+tried.
 The same signed chain is repeated against the
 Ubuntu snapshot archive at a timestamp inside that window, trying later
 timestamps in the window when a snapshot does not answer or does not
@@ -737,55 +742,86 @@ def launchpad_entry_usable(entry, source: str, version: str, series: str) -> boo
     return launchpad_entry_matches(entry, source, version, series) and bool(launchpad_entry_stamps(entry))
 
 
-def launchpad_entries(source: str, version: str, series: str) -> list:
-    """The entries of Launchpad's getPublishedSources for the exact pair:
-    publication metadata only. It is never proof, and no source byte or
-    hash is ever taken from it. The answer is paged by
-    `next_collection_link`: pages are followed verbatim, at most
-    LAUNCHPAD_PAGE_LIMIT of them, and every page within that bound is
-    collected before resolution starts. A usable publication window on
-    an early page is not proof that its snapshots contain the source,
-    so stopping at the first usable page would lose a later page whose
-    snapshot is complete after a recoverable missing or transient
-    snapshot failure. A page that cannot be read, has no
-    list of entries, or carries a malformed or repeated
-    `next_collection_link` refuses as before; needing more than the
-    page limit refuses too rather than truncating in silence, unless a
-    usable entry was already collected within the limit, which keeps
-    that early success available without following further pages."""
+def launchpad_entries(source: str, version: str, series: str) -> tuple[list, str | None]:
+    """(entries, pagination_failure) of Launchpad's getPublishedSources
+    for the exact pair: publication metadata only. It is never proof,
+    and no source byte or hash is ever taken from it. The answer is
+    paged by `next_collection_link`: pages are followed verbatim, at
+    most LAUNCHPAD_PAGE_LIMIT of them, and every page within that bound
+    is collected before resolution starts. A usable publication window
+    on an early page is not proof that its snapshots contain the
+    source, so stopping at the first usable page would lose a later
+    page whose snapshot is complete after a recoverable missing or
+    transient snapshot failure.
+
+    If a later page cannot be read (its fetch fails after the bounded
+    retries, it cannot be parsed, it has no list of entries, or it
+    carries a malformed or repeated `next_collection_link`), or more
+    pages are needed than the page limit allows, the entries already
+    collected are kept and the failure is returned as
+    `pagination_failure`, so a complete snapshot from an earlier page
+    can still succeed; the caller reports that failure when no
+    collected candidate verifies. No failure message here prints a
+    raw `next_collection_link` value or a followed-link URL, because
+    either can carry credentials or sensitive query values: every
+    message keeps only the page number and the source and version."""
     url = (
         f'{LAUNCHPAD_API}&source_name={urllib.parse.quote(source, safe="")}'
         f'&version={urllib.parse.quote(version, safe="")}'
     )
     entries: list = []
-    usable_seen = False
+    pagination_failure: str | None = None
     seen_urls: set[str] = set()
     for page in range(1, LAUNCHPAD_PAGE_LIMIT + 1):
+        context = f'page {page} for {source} {version}'
         if url in seen_urls:
-            raise Refused(f'the Launchpad getPublishedSources answer at {url} repeats a page link')
+            pagination_failure = (
+                f'the Launchpad getPublishedSources answer repeats a page link ({context})'
+            )
+            break
         seen_urls.add(url)
         with tempfile.TemporaryDirectory() as tmp:
             body = Path(tmp) / 'getPublishedSources.json'
-            fetch(url, body, what='Launchpad getPublishedSources')
+            try:
+                fetch(url, body, what='Launchpad getPublishedSources')
+            except Refused as e:
+                # The fetch message names the URL it fetched, which for
+                # a followed page is the raw next_collection_link: keep
+                # only its try count or HTTP code, never the URL.
+                message = str(e)
+                tries = re.search(r'after (\d+) tries \(([^)]*)\)$', message)
+                http = re.search(r'\(HTTP (\d+)\)$', message)
+                if tries:
+                    detail = f'did not serve after {tries.group(1)} tries ({tries.group(2)})'
+                elif http:
+                    detail = f'has no such page (HTTP {http.group(1)})'
+                else:
+                    detail = 'could not be read'
+                pagination_failure = f'Launchpad getPublishedSources ({context}) {detail}'
+                break
             try:
                 data = json.loads(body.read_text(encoding='utf-8', errors='replace'))
                 page_entries = data['entries']
                 next_link = data.get('next_collection_link')
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-                raise Refused(f'the Launchpad getPublishedSources answer at {url} cannot be read: {e}')
+                pagination_failure = (
+                    f'the Launchpad getPublishedSources answer ({context}) cannot be read: {e}'
+                )
+                break
         if not isinstance(page_entries, list):
-            raise Refused(f'the Launchpad getPublishedSources answer at {url} has no list of entries')
+            pagination_failure = (
+                f'the Launchpad getPublishedSources answer ({context}) has no list of entries'
+            )
+            break
         entries.extend(page_entries)
-        usable_seen = usable_seen or any(
-            launchpad_entry_usable(entry, source, version, series) for entry in page_entries
-        )
         if next_link is None:
             break
         if not isinstance(next_link, str) or not next_link.strip():
-            raise Refused(
-                f'the Launchpad getPublishedSources answer at {url} has a malformed '
-                f'next_collection_link: {next_link!r} (page {page} for {source} {version})'
+            pagination_failure = (
+                f'the Launchpad getPublishedSources answer ({context}) has a malformed '
+                'next_collection_link'
             )
+            break
         next_url = next_link.strip()
         try:
             parsed = urllib.parse.urlsplit(next_url)
@@ -793,19 +829,20 @@ def launchpad_entries(source: str, version: str, series: str) -> list:
         except ValueError:
             malformed = True
         if malformed:
-            raise Refused(
-                f'the Launchpad getPublishedSources answer at {url} has a malformed '
-                f'next_collection_link: {next_link!r} (page {page} for {source} {version})'
+            pagination_failure = (
+                f'the Launchpad getPublishedSources answer ({context}) has a malformed '
+                'next_collection_link'
             )
+            break
         if page == LAUNCHPAD_PAGE_LIMIT:
-            if usable_seen:
-                break
-            raise Refused(
-                f'the Launchpad getPublishedSources answer at {url} needs more than '
-                f'{LAUNCHPAD_PAGE_LIMIT} pages to supply a usable publication of {source} {version}'
+            pagination_failure = (
+                f'the Launchpad getPublishedSources answer needs more than '
+                f'{LAUNCHPAD_PAGE_LIMIT} pages to supply a usable publication of '
+                f'{source} {version} ({context})'
             )
+            break
         url = next_url
-    return entries
+    return entries, pagination_failure
 
 
 def iter_signed_resolutions(
@@ -855,14 +892,16 @@ def iter_signed_resolutions(
                 current_lead = 'current signed archive search did not yield a complete source'
                 current_detail = '; '.join(pool_notes)
     current_clause = current_lead + (f' ({current_detail})' if current_detail else '')
-    try:
-        entries = launchpad_entries(source, version, series)
-    except Refused as e:
+    entries, pagination_failure = launchpad_entries(source, version, series)
+    pagination_clause = (
+        f'; Launchpad pagination did not complete ({pagination_failure})' if pagination_failure else ''
+    )
+    if pagination_failure and not entries:
         raise Refused(
             f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
             f'{current_clause}; '
-            f'Launchpad getPublishedSources could not supply a publication window ({e})'
-        ) from e
+            f'Launchpad getPublishedSources could not supply a publication window ({pagination_failure})'
+        )
     matching = [
         entry for entry in entries
         if launchpad_entry_matches(entry, source, version, series)
@@ -872,6 +911,7 @@ def iter_signed_resolutions(
             f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
             f'{current_clause}; Launchpad lists no publication of it '
             f'in the primary archive for series {series} (pocket Release, Updates or Security)'
+            f'{pagination_clause}'
         )
     window_problems: list[str] = []
     snapshot_problems: list[str] = []
@@ -924,11 +964,12 @@ def iter_signed_resolutions(
             f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
             f'{current_clause}; Launchpad lists it in the primary archive '
             f'for series {series}, but {"; ".join(window_problems)}; failing rather than guessing a snapshot time'
+            f'{pagination_clause}'
         )
     raise Refused(
         f'cannot prove {source} {version} through the Ubuntu snapshot archive (the snapshot link of the chain): '
         f'{current_clause}; no snapshot inside the Launchpad publication window verified it '
-        f'({"; ".join(snapshot_problems)})'
+        f'({"; ".join(snapshot_problems)}){pagination_clause}'
     )
 
 
@@ -1014,9 +1055,27 @@ def archive_with_resolution(source: str, version: str, work: Path, resolution: R
     signed_files = {file_name: value for file_name, value in resolution.checksums.items() if file_name != dsc_name}
     dsc_map = {file_name: (want_sha, want_size) for file_name, want_sha, want_size in listed}
     if signed_files != dsc_map:
+        if set(signed_files) != set(dsc_map):
+            raise Refused(
+                f'the signed Sources entry for {source} {version} in {label} and its .dsc disagree on '
+                f'the files they list: Sources lists {sorted(signed_files)}, the .dsc lists {sorted(dsc_map)}'
+            )
+        differing = []
+        for file_name in sorted(signed_files):
+            signed_sha, signed_size = signed_files[file_name]
+            dsc_sha, dsc_size = dsc_map[file_name]
+            if signed_sha == dsc_sha and signed_size == dsc_size:
+                continue
+            if signed_sha != dsc_sha and signed_size != dsc_size:
+                what = 'SHA-256 and size differ'
+            elif signed_sha != dsc_sha:
+                what = 'SHA-256 differs'
+            else:
+                what = 'size differs'
+            differing.append(f'{file_name} ({what})')
         raise Refused(
-            f'the signed Sources entry for {source} {version} in {label} and its .dsc disagree on '
-            f'the files they list: Sources lists {sorted(signed_files)}, the .dsc lists {sorted(dsc_map)}'
+            f'the signed Sources entry for {source} {version} in {label} and its .dsc disagree: '
+            f'{"; ".join(differing)}'
         )
     names = [dsc_name]
     for file_name, want_sha, want_size in listed:

@@ -33,6 +33,7 @@
 candidate_of() {
     local versions="" version="" best="" effective_official=""
     versions="$(
+        set -o pipefail
         LC_ALL=C "${AEROFTP_APT_CACHE:-apt-cache}" policy "$1" 2>/dev/null |
             awk '
                 function flush_block() {

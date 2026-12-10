@@ -250,6 +250,52 @@ def publish_job(parsed, source="build.yml"):
     return jobs["publish-github-release"]
 
 
+def build_release_steps_parsed(parsed, source="build.yml"):
+    """The build-and-release steps of build.yml, read by parsed YAML key."""
+    try:
+        steps = parsed["jobs"]["build-and-release"]["steps"]
+    except (KeyError, TypeError) as exc:
+        raise AssertionError(
+            f"{source} has no build-and-release steps to read by parsed YAML key"
+        ) from exc
+    if not isinstance(steps, list):
+        raise AssertionError(f"{source} build-and-release steps must be a list")
+    return steps
+
+
+def find_parsed_step(steps, name, source="build.yml"):
+    """The single step with the given name, read by parsed YAML key."""
+    found = [
+        step
+        for step in steps
+        if isinstance(step, dict) and step.get("name") == name
+    ]
+    if len(found) != 1:
+        raise AssertionError(
+            f"{source} must declare exactly one step named {name!r}, found {len(found)}"
+        )
+    return found[0]
+
+
+def assert_no_continue_on_error(step, source, step_name):
+    """Reject any parsed continue-on-error value except absent or Boolean false.
+
+    A raw text scan for "continue-on-error: true" misses spellings such as
+    the expression ${{ true }}, a quoted "true" or the integer 1, all of
+    which GitHub evaluates as true at runtime. Checking the parsed value
+    with an identity test against False rejects every other value, while
+    an absent key and a literal false stay allowed.
+    """
+    if not isinstance(step, dict):
+        raise AssertionError(f"{source} step {step_name!r} must be a mapping")
+    if "continue-on-error" in step and step["continue-on-error"] is not False:
+        raise AssertionError(
+            f"{source} step {step_name!r} must not set continue-on-error to "
+            f"{step['continue-on-error']!r}: only an absent key or Boolean "
+            "false is allowed, so an apt failure fails the build"
+        )
+
+
 class TestWorkflowCachePolicy(unittest.TestCase):
     def test_all_workflows_exist_and_readable(self):
         files = get_all_workflow_files()
@@ -432,8 +478,13 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertEqual(upgrade["with"].get("only-upgrade"), "true")
         self.assertEqual(upgrade["with"].get("skip-update"), "true")
         self.assertIn("timeout-minutes: 13", upgrade_raw)
-        for raw in (resolver_raw, upgrade_raw):
-            self.assertNotIn("continue-on-error: true", raw, "an apt failure must fail the build")
+        parsed_steps = build_release_steps_parsed(load_parsed_yaml(content, "build.yml"))
+        for step_name in ("Select AppImage dependency upgrades", "Upgrade AppImage dependency closure"):
+            assert_no_continue_on_error(
+                find_parsed_step(parsed_steps, step_name),
+                "build.yml",
+                step_name,
+            )
 
         self.assertGreater(steps.index(resolver), steps.index(build_apt))
         self.assertGreater(steps.index(upgrade), steps.index(resolver))
@@ -443,6 +494,22 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertLess(steps.index(upgrade), build_idx, "the upgrade must finish before Tauri bundles the AppImage")
 
         run = resolver["run"]
+        self.assertIn("shell: bash", resolver_raw, "the resolver must run under the workflow bash shell")
+        self.assertIn(
+            "set -euo pipefail",
+            run,
+            "the resolver script must keep its own set -euo pipefail line",
+        )
+        self.assertRegex(
+            run,
+            r'upgrades\+=\("\$(?:\{package\}|package)=\$(?:\{candidate\}|candidate)"\)',
+            "the resolver must emit each selected upgrade as an exact package=candidate pin",
+        )
+        self.assertNotRegex(
+            run,
+            r'upgrades\+=\("\$(?:\{package\}|package)"\)',
+            "the resolver must not emit a bare package name without its candidate pin",
+        )
         self.assertIn("export LC_ALL=C", run)
         self.assertIn('if ! dependency_list="$(apt-cache depends --recurse', run)
         self.assertIn("${db:Status-Abbrev}", run)
@@ -517,6 +584,48 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             "${{ steps.appimage-upgrades.outputs.packages }}",
             "a literal packages list must not satisfy the exact-output check",
         )
+
+    def test_appimage_steps_reject_continue_on_error_expression(self):
+        """A parsed continue-on-error of ${{ true }} must be rejected for both
+        AppImage steps: it is a string after parsing, not Boolean false, so
+        a text scan for "continue-on-error: true" would miss it. An absent
+        key and a literal false remain allowed."""
+        template = """
+jobs:
+  build-and-release:
+    steps:
+      - name: STEPNAME
+CONTINUE_LINE
+"""
+        for step_name in ("Select AppImage dependency upgrades", "Upgrade AppImage dependency closure"):
+            with self.subTest(step=step_name, continue_on_error="${{ true }}"):
+                snippet = template.replace("STEPNAME", step_name).replace(
+                    "CONTINUE_LINE", "        continue-on-error: ${{ true }}"
+                )
+                parsed = load_parsed_yaml(snippet, "synthetic build.yml (continue-on-error expression)")
+                step = find_parsed_step(
+                    build_release_steps_parsed(parsed, "synthetic build.yml"),
+                    step_name,
+                    "synthetic build.yml",
+                )
+                with self.assertRaises(AssertionError) as ctx:
+                    assert_no_continue_on_error(step, "synthetic build.yml", step_name)
+                message = str(ctx.exception)
+                self.assertIn("continue-on-error", message)
+                self.assertIn("${{ true }}", message)
+            for label, line in (
+                ("absent", ""),
+                ("boolean false", "        continue-on-error: false"),
+            ):
+                with self.subTest(step=step_name, continue_on_error=label):
+                    snippet = template.replace("STEPNAME", step_name).replace("CONTINUE_LINE", line)
+                    parsed = load_parsed_yaml(snippet, f"synthetic build.yml ({label} continue-on-error)")
+                    step = find_parsed_step(
+                        build_release_steps_parsed(parsed, "synthetic build.yml"),
+                        step_name,
+                        "synthetic build.yml",
+                    )
+                    assert_no_continue_on_error(step, "synthetic build.yml", step_name)
 
     def test_publish_github_release_runs_on_supported_runner_with_jammy_source_series(self):
         content = (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8")
@@ -938,10 +1047,29 @@ class TestAppImageDependencyResolver(unittest.TestCase):
         first_line, _, rest = run.partition("\n")
         if first_line.strip() == "|":
             run = rest
-            first_line, _, rest = run.partition("\n")
-        if first_line.strip() == "set -euo pipefail":
-            return rest
+        # Keep the script's own "set -euo pipefail" line: the workflow runs
+        # this script under bash with fail-fast semantics, so stripping the
+        # line would let the test pass where the workflow would fail.
         return run
+
+    def run_resolver(self, env):
+        """Run the resolver script with the workflow shell semantics.
+
+        The workflow step declares shell: bash, for which GitHub Actions
+        runs the script file as bash --noprofile --norc -eo pipefail. Mirror
+        that invocation (a script file, not bash -c) so a failing pipeline
+        fails here exactly as it fails in the workflow.
+        """
+        with tempfile.TemporaryDirectory() as script_dir:
+            script = Path(script_dir) / "resolver.sh"
+            script.write_text(self.resolver_run(), encoding="utf-8")
+            return subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+                env=env,
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+            )
 
     def fixture(self, root):
         bin_dir = root / "bin"
@@ -957,7 +1085,9 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "elif sys.argv[1] == 'policy':\n"
             "    pkg = sys.argv[-1]\n"
             "    data = {\n"
-            "        'libolder': ('1.0', '1.1', [\n"
+            "        'libolder': ('1.0', '1.2', [\n"
+            "            '     1.2 500',\n"
+            "            '        500 https://ppa.launchpadcontent.net/aeroftp-fixture/ubuntu jammy/main amd64 Packages',\n"
             "            '     1.1 500',\n"
             "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
             "            ' *** 1.0 500',\n"
@@ -1013,8 +1143,23 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "    print(versions[pkg])\n",
             encoding="utf-8",
         )
+        sort_stub = bin_dir / "sort"
+        sort_stub.write_text(
+            "#!/bin/sh\n"
+            "if [ \"${FIXTURE_SORT_FAIL:-}\" = '1' ]; then\n"
+            "  exit 1\n"
+            "fi\n"
+            "for real_sort in /usr/bin/sort /bin/sort /usr/local/bin/sort; do\n"
+            "  if [ -x \"$real_sort\" ]; then\n"
+            "    exec \"$real_sort\" \"$@\"\n"
+            "  fi\n"
+            "done\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
         apt_cache.chmod(0o755)
         dpkg_query.chmod(0o755)
+        sort_stub.chmod(0o755)
         output = root / "output"
         env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_WORKSPACE=str(REPO_ROOT), PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
         return output, env
@@ -1022,28 +1167,50 @@ class TestAppImageDependencyResolver(unittest.TestCase):
     def test_exact_output_for_older_equal_newer_third_party_and_uninstalled_packages(self):
         with tempfile.TemporaryDirectory() as tmp:
             output, env = self.fixture(Path(tmp))
-            done = subprocess.run(["bash", "-c", self.resolver_run()], env=env, cwd=str(REPO_ROOT), capture_output=True, text=True)
+            done = self.run_resolver(env)
             self.assertEqual(done.returncode, 0, done.stderr)
+            # libolder is installed at 1.0. Its effective Candidate of 1.2
+            # is backed only by a PPA row, so the shared parser falls back
+            # to the highest official version, 1.1, and the resolver must
+            # pin exactly that selected official version: a PPA version
+            # cannot replace libolder=1.1 downstream.
             # libthirdparty has installed 1.0 and an effective Candidate of
             # 1.1 backed only by a PPA row; the shared parser falls back to
-            # the official 1.0 row, so it must not be selected for upgrade.
-            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libolder\n")
+            # the official 1.0 row, equal to the installed version, so it
+            # emits no upgrade at all.
+            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libolder=1.1\n")
             self.assertIn("AppImage dependency upgrades: 1 of 4 installed packages", done.stdout)
 
     def test_dependency_resolution_failure_is_not_hidden(self):
         with tempfile.TemporaryDirectory() as tmp:
             output, env = self.fixture(Path(tmp))
             env["FIXTURE_FAIL"] = "1"
-            done = subprocess.run(["bash", "-c", self.resolver_run()], env=env, cwd=str(REPO_ROOT), capture_output=True, text=True)
+            done = self.run_resolver(env)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("Could not resolve the AppImage dependency closure", done.stdout)
             self.assertFalse(output.exists() and output.read_text(encoding="utf-8").strip())
+
+    def test_failing_sort_pipeline_is_not_hidden(self):
+        """The pipeline that sorts the installed list fails (sort exits 1).
+
+        With the preserved set -euo pipefail and the workflow bash
+        invocation, the resolver must exit nonzero and emit no packages
+        output, exactly as it would in the workflow. Stripping the set
+        line, or running under plain bash -c, would hide the failure
+        behind an empty packages output and a zero exit code.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            output, env = self.fixture(Path(tmp))
+            env["FIXTURE_SORT_FAIL"] = "1"
+            done = self.run_resolver(env)
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertFalse(output.exists() and "packages=" in output.read_text(encoding="utf-8"))
 
     def test_dpkg_query_error_stops_resolver_without_packages_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             output, env = self.fixture(Path(tmp))
             env["FIXTURE_DPKG_EXIT_2"] = "1"
-            done = subprocess.run(["bash", "-c", self.resolver_run()], env=env, cwd=str(REPO_ROOT), capture_output=True, text=True)
+            done = self.run_resolver(env)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("Could not query installed status of AppImage dependency", done.stdout)
             self.assertIn("dpkg-query exited 2", done.stdout)

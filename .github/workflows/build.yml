@@ -362,7 +362,7 @@ jobs:
             installed_version="$(dpkg-query -W -f='${Version}' "$package")"
             candidate="$(candidate_of "$package")"
             if [ -n "$candidate" ] && [ "$candidate" != '(none)' ] && dpkg --compare-versions "$installed_version" lt "$candidate"; then
-              upgrades+=("$package")
+              upgrades+=("$package=$candidate")
             fi
           done
           printf 'AppImage dependency upgrades: %s of %s installed packages\n' "${#upgrades[@]}" "${#installed[@]}"

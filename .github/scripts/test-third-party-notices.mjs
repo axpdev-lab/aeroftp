@@ -2482,6 +2482,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
       const malformedEntries = opts.malformedEntries || {};
       const byHashPockets = new Set(opts.acquireByHashPockets || []);
       const byHashMissingPockets = new Set(opts.byHashMissingPockets || []);
+      const duplicateSources = new Set(opts.duplicateSources || []);
       for (const pocket of ['jammy', 'jammy-updates', 'jammy-security']) {
         const fakeLines = [];
         const signedLines = [];
@@ -2502,7 +2503,15 @@ test('AppImage: every bundled library ships the copyright file of the package th
               contents.set(p, Buffer.from(dscContentOf(p)));
             }
           }
-          const xzBuf = execFileSync('xz', ['-c'], { input: sourcesTextOf(inComp, contents), stdio: 'pipe' });
+          let sourcesText = sourcesTextOf(inComp, contents);
+          // duplicateSources repeats a pair's exact stanza a second time
+          // in the signed Sources text, naming the same .dsc: the signed
+          // index itself carries the duplicate.
+          const duplicated = inComp.filter((p) => duplicateSources.has(p.src));
+          if (duplicated.length > 0) {
+            sourcesText += duplicated.map((p) => `\n${sourcesTextOf([p], contents).trimEnd()}`).join('\n') + '\n';
+          }
+          const xzBuf = execFileSync('xz', ['-c'], { input: sourcesText, stdio: 'pipe' });
           const rel = `${comp}/source/Sources.xz`;
           // byHashMissingPockets advertises Acquire-By-Hash but serves no
           // by-hash file: only the canonical Sources.xz carries the signed
@@ -2558,7 +2567,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
       '  if [ -f "$dir/api-flaky" ]; then n="$(cat "$dir/api-flaky")"; if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$dir/api-flaky"; echo 502; exit 0; fi; fi',
       '  q="${url#*&source_name=}"; src="${q%%&*}"; src="${src//%2B/+}"; q="${url#*&version=}"; ver="${q%%&*}"; ver="${ver//%2B/+}"; f="${src}_${ver#*:}.dsc"',
       '  series="$(awk -F= \'/^VERSION_CODENAME=/{print $2}\' "$dir/../os-release")"',
-      '  case "$url" in *page=2*) if [ -f "$dir/lp-$f.page2.json" ]; then cp "$dir/lp-$f.page2.json" "$out"; echo 200; exit 0; fi ;; esac',
+      '  case "$url" in *page=*) pnum="${url##*page=}"; pnum="${pnum%%&*}"; if [ -f "$dir/lp-$f.page$pnum.json" ]; then cp "$dir/lp-$f.page$pnum.json" "$out"; echo 200; exit 0; fi ;; esac',
       '  if [ -f "$dir/lp-$f.json" ]; then cp "$dir/lp-$f.json" "$out"',
       '  elif [ -f "$dir/lp.json" ]; then cp "$dir/lp.json" "$out"',
       '  else printf \'{"entries":[{"source_package_name":"%s","source_package_version":"%s","status":"Superseded","archive_link":"https://api.launchpad.net/1.0/ubuntu/+archive/primary","distro_series_link":"https://api.launchpad.net/1.0/ubuntu/%s","pocket":"Release","component_name":"main","date_published":"2026-01-01T00:00:00+00:00","date_superseded":"2026-06-01T00:00:00+00:00"}]}\' "$src" "$ver" "$series" > "$out"; fi',
@@ -2645,6 +2654,10 @@ test('AppImage: every bundled library ships the copyright file of the package th
       'else',
       '  printf "     %s 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$candidate" "$installed"',
       'fi',
+      // A valid-looking table followed by a nonzero exit: the output is
+      // complete on stdout, but apt-cache policy failed, so none of it
+      // may be used as a candidate.
+      'if [ -f "$dir/apt-cache-fail-after-output-$pkg" ]; then exit 100; fi',
       '',
     ].join('\n'));
     fs.chmodSync(path.join(tmpDir, 'apt-cache-fixture.sh'), 0o755);
@@ -2716,6 +2729,13 @@ test('AppImage: every bundled library ships the copyright file of the package th
     write('no-candidate-libwebkit2gtk-4.1-0', '');
     fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 has no usable Ubuntu archive candidate from apt-cache policy/);
     fs.rmSync(path.join(tmpDir, 'no-candidate-libwebkit2gtk-4.1-0'));
+    // A valid-looking apt-cache policy table followed by a nonzero exit
+    // is rejected whole: awk produced a candidate, but the policy
+    // command failed, so no usable candidate can be named from it.
+    write('apt-cache-fail-after-output-libwebkit2gtk-4.1-0', '');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 has no usable Ubuntu archive candidate from apt-cache policy/);
+    fs.rmSync(path.join(tmpDir, 'apt-cache-fail-after-output-libwebkit2gtk-4.1-0'));
+    run();
     // A Candidate equal to the installed version is used even when backed
     // only by the installed status: APT intentionally holds the package
     // there, so the installed package is current against that Candidate.
@@ -2894,6 +2914,16 @@ test('AppImage: every bundled library ships the copyright file of the package th
     write('dsc/archive/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc', 'Format: 3.0 (quilt)\nSource: foo\nVersion: 2:1.7-0ubuntu1~tampered\n');
     fails(/pool\/universe\/f\/foo\/foo_1\.7-0ubuntu1\.dsc: it does not match the signed SHA-256 and size in .*dists\/jammy-security\/universe\/source\/Sources\.xz/);
     rebuildCurrent();
+    // Unique control: one exact Package/Version stanza per pair in the
+    // signed Sources verifies (the rebuilt current archive above).
+    run();
+    // Two exact Package/Version stanzas for foo in one signed Sources
+    // index reject the pair even though the first stanza's .dsc is the
+    // very file that verifies in the unique control.
+    rebuildCurrent({ duplicateSources: ['foo'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at .*dists\/jammy-security\/universe\/source\/Sources\.xz: the exact stanza is malformed or duplicated/);
+    rebuildCurrent();
+    run();
     // Unsigned text after the signature is never parsed: the signed entry
     // for foo's Sources.xz is omitted and restated only outside the
     // cleartext, naming the very file that is served, and foo still has no
@@ -3074,6 +3104,31 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.page2.json'));
     fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
     rebuildCurrent();
+    // Five-page cap: five pages each carry another next_collection_link
+    // and no candidate, and the sixth page (which would supply one) is
+    // never fetched. The failure names the cap, not a completed search.
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    const lpPageUrl = (n) => `https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&page=${n}`;
+    for (let n = 1; n <= 5; n++) {
+      const pageBody = JSON.stringify({ entries: [], next_collection_link: lpPageUrl(n + 1) });
+      if (n === 1) write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', pageBody);
+      else write(`dsc/lp-foo_1.7-0ubuntu1.dsc.page${n}.json`, pageBody);
+    }
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.page6.json', JSON.stringify({ entries: [snapshotEntry] }));
+    resetFetched();
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is absent from every current signed Ubuntu archive index .*Launchpad publication search hit the five-page cap \(5 pages searched, with another next_collection_link still available/);
+    assert.ok(fetchedNow().includes(lpPageUrl(5)), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().includes(lpPageUrl(6)), fetchedNow().join('\n'));
+    // Completed-search control: a first page with no next link and no
+    // entries is a finished search, so the diagnostic is the completed
+    // no-publication one, not the cap.
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [] }));
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication of it in the primary archive for jammy:/);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    for (let n = 2; n <= 6; n++) fs.rmSync(path.join(tmpDir, `dsc/lp-foo_1.7-0ubuntu1.dsc.page${n}.json`), { force: true });
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
     // A .dsc missing from one signed snapshot likewise allows the next
     // snapshot candidate: the first in-window snapshot names foo but
     // does not serve its .dsc, a later candidate serves the full chain.
@@ -3227,6 +3282,29 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
     fs.rmSync(path.join(tmpDir, `dsc/snapshot/${CLAMPED_MIDPOINT_TS}`), { recursive: true });
     rebuildCurrent();
+    // The late candidate probes 60 seconds before the exclusive window
+    // end, like the Python archiver: for a window ending 01:00:00Z that
+    // is 00:59:00Z, not 00:58:59Z (60 seconds before the inclusive last
+    // whole second). Only the 00:59:00Z snapshot tree is served, so foo
+    // verifies there alone and the 00:58:59Z probe is never made.
+    rebuildCurrent({ exclude: ['foo'] });
+    const LATE_SNAPSHOT_TS = '20260201T005900Z';
+    buildRepo(`dsc/snapshot/${LATE_SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{
+        ...snapshotEntry,
+        date_published: '2026-02-01T00:00:00+00:00',
+        date_superseded: '2026-02-01T01:00:00+00:00',
+      }],
+    }));
+    resetFetched();
+    const fromLateSnapshot = run();
+    assert.match(fromLateSnapshot, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${LATE_SNAPSHOT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${LATE_SNAPSHOT_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes('/20260201T005859Z/')), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${LATE_SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
     // The verified cache: a run appends each pair it verified live through
     // the signed chain, as "<series> <source> <version> archive <UTC>" for
     // the current series (jammy). A later run on the same series takes
@@ -3260,6 +3338,27 @@ test('AppImage: every bundled library ships the copyright file of the package th
     assert.ok(fetchedNow().includes('https://archive.ubuntu.com/ubuntu/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'), fetchedNow().join('\n'));
     assert.match(liveAfterOtherSeries, new RegExp(`^Source versions: 1 verified live, ${archivePairs.length - 1} from the verified cache$`, 'm'));
     assert.ok(fs.readFileSync(cache, 'utf8').trim().split('\n').some((l) => /^jammy foo 2:1\.7-0ubuntu1 archive \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(l)));
+    // Cache timestamps must be exact UTC YYYY-MM-DDTHH:MM:SSZ: every
+    // malformed form below verifies foo live (the other pairs keep
+    // valid records and stay cached), whatever its other fields say.
+    const othersCache = archivePairs.filter((p) => p.src !== 'foo').map((p) => `jammy ${p.src} ${p.ver} archive 2026-12-09T00:00:00Z`);
+    for (const malformedWhen of ['2026-12-09T00:00:00+00:00', '2026-12-09 00:00:00Z', '2026-12-09T00:00:00', '2026-12-09T00:00Z', 'not-a-time', '2026-13-01T00:00:00Z', '2026-02-30T00:00:00Z', '2026-12-09T24:00:00Z']) {
+      write('cache/verified.txt', `${[...othersCache, `jammy foo 2:1.7-0ubuntu1 archive ${malformedWhen}`].join('\n')}\n`);
+      resetFetched();
+      const liveForMalformed = run(withCache);
+      assert.match(liveForMalformed, /^source foo 2:1\.7-0ubuntu1: verified by the archive signature \(jammy-security\)$/m, malformedWhen);
+      assert.doesNotMatch(liveForMalformed, /^source foo 2:1\.7-0ubuntu1: from the verified cache/m, malformedWhen);
+      assert.ok(fetchedNow().includes('https://archive.ubuntu.com/ubuntu/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'), `${malformedWhen}\n${fetchedNow().join('\n')}`);
+      assert.ok(!fetchedNow().some((u) => archivePairs.some((p) => p.src !== 'foo' && u.includes(`/${dscNameOf(p)}`))), `${malformedWhen}\n${fetchedNow().join('\n')}`);
+    }
+    // Valid control: an exact-format record for foo is taken from the
+    // cache with no network at all, as the other valid records are.
+    write('cache/verified.txt', `${[...othersCache, 'jammy foo 2:1.7-0ubuntu1 snapshot 2026-12-09T00:00:00Z'].join('\n')}\n`);
+    resetFetched();
+    const validCacheRun = run(withCache);
+    assert.match(validCacheRun, /^source foo 2:1\.7-0ubuntu1: from the verified cache \(verified by snapshot at 2026-12-09T00:00:00Z\)$/m);
+    assert.deepStrictEqual(fetchedNow(), [], 'no network for exact-format cache records');
+    assert.match(validCacheRun, new RegExp(`^Source versions: 0 verified live, ${archivePairs.length} from the verified cache$`, 'm'));
     fs.rmSync(path.join(tmpDir, 'cache'), { recursive: true });
     run();
     // A folder find cannot read fails the build instead of shipping the
@@ -3278,6 +3377,15 @@ test('AppImage: every bundled library ships the copyright file of the package th
     assert.match(workflow, /\n {10}AEROFTP_VERSION=\$\(jq -r \.version src-tauri\/tauri\.conf\.json\)\n[\s\S]*?\n {10}"\$GITHUB_WORKSPACE\/src-tauri\/scripts\/patch-appimage-lib-fallback\.sh" "\$\(pwd\)"\n[\s\S]*?\n {10}AEROFTP_DSC_CACHE="\$GITHUB_WORKSPACE\/\.appimage-sources-cache\/verified\.txt" "\$GITHUB_WORKSPACE\/src-tauri\/scripts\/bundle-appimage-lib-notices\.sh" "\$\(pwd\)" "\$AEROFTP_VERSION"\n[\s\S]*?appimagetool/);
     // The source is offered in writing, not downloaded or published by the build.
     assert.doesNotMatch(workflow, /download-appimage-lib-sources|apt-get source|lib-sources\.tar|deb-src/);
+    // The resolver emits each upgrade as an exact package=candidate pin,
+    // so apt-install cannot select a newer third-party (PPA) build than
+    // the official version candidate_of selected; a bare package name
+    // would let it. The upgrade step keeps only-upgrade/no-remove
+    // handling and receives exactly this output.
+    assert.match(workflow, /upgrades\+=\("\$package=\$candidate"\)/);
+    assert.doesNotMatch(workflow, /upgrades\+=\("\$package"\)/);
+    assert.match(workflow, /packages: \$\{\{ steps\.appimage-upgrades\.outputs\.packages \}\}/);
+    assert.match(workflow, /only-upgrade: 'true'/);
     assert.ok(!fs.existsSync(path.join(ROOT, 'src-tauri/scripts/download-appimage-lib-sources.sh')));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
