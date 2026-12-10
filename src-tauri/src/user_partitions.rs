@@ -7252,7 +7252,16 @@ fn read_credential_with_fallback_inner(
     // A vault value a failed import sweep could not remove is recorded in
     // the partition: while the record exists the key reads as absent,
     // whatever the value became. A value already gone lifts the record.
-    vault_secret_blocked_read_with(conn, credential_id, read_secret)
+    let value = vault_secret_blocked_read_with(conn, credential_id, read_secret)?;
+    // Second check after the read: it discards the value if a row of
+    // another account appears during the reading.
+    if value.is_some()
+        && muv3_credential_type(credential_id).is_some()
+        && another_account_holds_row(conn, user_id, credential_id)?
+    {
+        return Ok(None);
+    }
+    Ok(value)
 }
 
 /// True if any user can be migrated eagerly right now (device-wrapped, or a
@@ -17647,6 +17656,82 @@ mod tests {
                 .map(|value| value.to_string()),
             Some("orphan-secret".to_string()),
             "a key no account holds a row of is still the legacy owner's"
+        );
+    }
+
+    /// Limited property: in a rowless read, the second check after the vault
+    /// read discards the value if a row of another account appears during
+    /// the reading. The read here runs its first row check with no rows,
+    /// then its vault read lands the other account row and vault value with
+    /// fake values, so the second check must discard the value.
+    #[test]
+    fn a_rowless_read_inside_a_foreign_save_window_drops_the_value_once_the_row_lands() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::a_rowless_read_inside_a_foreign_save_window_drops_the_value_once_the_row_lands",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let mut conn = open_or_init_cli().unwrap();
+        let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+        let owner = active_user_id(&conn).unwrap().unwrap();
+        let other = create_passphrase_less_user(&mut conn, &root, "Other", None, None)
+            .unwrap()
+            .id;
+        clear_user_session();
+        let key = "server_srv1";
+        let inside: std::rc::Rc<RefCell<Vec<Option<String>>>> =
+            std::rc::Rc::new(RefCell::new(Vec::new()));
+        let inside_before = inside.clone();
+        BEFORE_MIRROR.set(Some(Box::new(move || {
+            let store = CredentialStore::from_cache().unwrap();
+            let conn = open_or_init_cli().unwrap();
+            let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+            // This reader's row check runs now, before any row exists; its
+            // vault read runs after the saving account's row and vault value
+            // have both landed (landed here, inside its vault read).
+            let landed = std::cell::Cell::new(false);
+            let read_secret = |read_key: &str| {
+                if !landed.get() {
+                    landed.set(true);
+                    set_user_credential_for(&conn, &root, other, read_key, "server", "b-password")
+                        .unwrap();
+                    store.store(read_key, "b-password").unwrap();
+                }
+                get_optional_secret(&store, read_key)
+            };
+            let progressing =
+                read_credential_owner_aware_inner(&conn, &root, owner, key, &read_secret)
+                    .unwrap()
+                    .map(|value| value.to_string());
+            inside_before.borrow_mut().push(progressing);
+        })));
+        store_credential_for_user_dual(&store, other, key, "b-password").unwrap();
+        BEFORE_MIRROR.set(None);
+
+        let inside = inside.borrow();
+        assert_eq!(
+            inside[0], None,
+            "a read spanning the save drops the value once the row has landed"
+        );
+        drop(inside);
+
+        let read_secret = |read_key: &str| get_optional_secret(&store, read_key);
+        let settled = |user: i64| {
+            read_credential_owner_aware_inner(&conn, &root, user, key, &read_secret)
+                .unwrap()
+                .map(|value| value.to_string())
+        };
+        assert_eq!(
+            settled(owner),
+            None,
+            "once the save completed, the rowless owner never reads the other password"
+        );
+        assert_eq!(
+            settled(other).as_deref(),
+            Some("b-password"),
+            "the saving account reads its own row"
         );
     }
 
