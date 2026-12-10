@@ -9290,7 +9290,10 @@ fn parse_age_filter(s: &str) -> Result<u64, String> {
             s
         ));
     }
-    let secs = n * multiplier as f64;
+    // Round up: a fractional age never shrinks to a smaller one. Rounded
+    // down, `0.5s` or `0.0001h` became 0 ("everything is old enough") and
+    // let `cleanup --force` cancel an upload that had just started.
+    let secs = (n * multiplier as f64).ceil();
     if secs > i64::MAX as f64 {
         return Err(format!("Invalid duration '{}': too large", s));
     }
@@ -104682,6 +104685,25 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         assert_eq!(*listed.lock().unwrap(), ["/root"]);
     }
 
+    /// A fractional `--unfinished-min-age` rounds up: `0.9s` is one second, so
+    /// an upload that has just started is kept. Rounded down it was zero, and
+    /// `cleanup --force` cancelled the upload as soon as it began.
+    #[test]
+    fn cleanup_force_keeps_an_upload_younger_than_a_fractional_threshold() {
+        use ftp_client_gui_lib::providers::AbandonedUpload;
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut remote = listed_remote(&[("/root", &[])], &[]);
+        remote.abandoned = Some(Ok(vec![AbandonedUpload {
+            id: "just-started".to_string(),
+            path: "/root/just-started.bin".to_string(),
+            started_at_millis: Some(now),
+        }]));
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        assert_eq!(run_cleanup(remote, true, "0.9s"), 0);
+        let cancelled = cancels.lock().unwrap().clone();
+        assert!(cancelled.is_empty(), "cancelled {cancelled:?}");
+    }
+
     /// A refused cancel makes the run partial, and the other eligible uploads
     /// are still cancelled.
     #[test]
@@ -104812,6 +104834,10 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
     fn parse_age_filter_refuses_negative_non_finite_and_oversized_ages() {
         assert_eq!(parse_age_filter("2h"), Ok(7200));
         assert_eq!(parse_age_filter("0"), Ok(0));
+        // A fractional age rounds up, never down to a smaller threshold.
+        assert_eq!(parse_age_filter("0.5s"), Ok(1));
+        assert_eq!(parse_age_filter("0.0001h"), Ok(1));
+        assert_eq!(parse_age_filter("1.5s"), Ok(2));
         for bad in ["-1h", "-0.5d", "inf", "NaN", "1e300y"] {
             assert!(parse_age_filter(bad).is_err(), "{bad}");
         }
