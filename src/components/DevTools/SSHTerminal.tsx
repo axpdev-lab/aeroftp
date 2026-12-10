@@ -413,11 +413,6 @@ const SETTINGS_KEY = 'aeroftp-terminal-settings';
 // `config_entries` category of the keystore export, so storing it here
 // makes the terminal font/theme part of the AeroFTP backup automatically.
 const TERMINAL_SETTINGS_VAULT_KEY = 'terminal_settings';
-const SCROLLBACK_KEY = 'aeroftp-terminal-scrollback';
-// L57: Size limits for scrollback persistence to prevent localStorage bloat
-const SCROLLBACK_MAX_PER_TAB = 100 * 1024;  // 100 KB per tab
-const SCROLLBACK_MAX_TOTAL = 500 * 1024;     // 500 KB total across all tabs
-
 interface TerminalSettings {
     themeName: string;
     fontSize: number;
@@ -457,58 +452,6 @@ function saveSettings(s: TerminalSettings) {
     // and write to the vault so the keystore export picks it up.
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(s)); } catch { /* ignore */ }
     void secureStoreAndClean(TERMINAL_SETTINGS_VAULT_KEY, SETTINGS_KEY, s).catch(() => { /* ignore */ });
-}
-
-// Scrollback persistence: save/restore terminal buffer text per tab
-function saveScrollback(tabId: string, xterm: XTerm) {
-    try {
-        const buf = xterm.buffer.active;
-        const lines: string[] = [];
-        for (let i = 0; i < buf.length; i++) {
-            const line = buf.getLine(i);
-            if (line) lines.push(line.translateToString(true));
-        }
-        // Trim trailing empty lines
-        while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
-        if (lines.length === 0) return;
-        let text = lines.join('\n');
-        // L57: Truncate per-tab scrollback if it exceeds the size limit
-        if (text.length > SCROLLBACK_MAX_PER_TAB) {
-            text = text.slice(-SCROLLBACK_MAX_PER_TAB);
-        }
-        const allScrollbacks = JSON.parse(localStorage.getItem(SCROLLBACK_KEY) || '{}');
-        allScrollbacks[tabId] = text;
-        // Keep max 5 tabs worth of scrollback
-        const keys = Object.keys(allScrollbacks);
-        if (keys.length > 5) {
-            delete allScrollbacks[keys[0]];
-        }
-        // L57: Enforce total size limit: evict oldest tabs until under budget
-        let serialized = JSON.stringify(allScrollbacks);
-        const sortedKeys = Object.keys(allScrollbacks);
-        while (serialized.length > SCROLLBACK_MAX_TOTAL && sortedKeys.length > 1) {
-            const oldest = sortedKeys.shift()!;
-            if (oldest === tabId) continue; // Keep the current tab
-            delete allScrollbacks[oldest];
-            serialized = JSON.stringify(allScrollbacks);
-        }
-        localStorage.setItem(SCROLLBACK_KEY, serialized);
-    } catch { /* quota exceeded or other error */ }
-}
-
-function loadScrollback(tabId: string): string | null {
-    try {
-        const allScrollbacks = JSON.parse(localStorage.getItem(SCROLLBACK_KEY) || '{}');
-        return allScrollbacks[tabId] || null;
-    } catch { return null; }
-}
-
-function clearScrollback(tabId: string) {
-    try {
-        const allScrollbacks = JSON.parse(localStorage.getItem(SCROLLBACK_KEY) || '{}');
-        delete allScrollbacks[tabId];
-        localStorage.setItem(SCROLLBACK_KEY, JSON.stringify(allScrollbacks));
-    } catch { /* ignore */ }
 }
 
 // ============ Component ============
@@ -1072,7 +1015,6 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         ptySessionIds.current.delete(tabId);
         const xterm = xtermInstances.current.get(tabId);
         if (xterm) {
-            saveScrollback(tabId, xterm);
             xterm.dispose();
         }
         xtermInstances.current.delete(tabId);
@@ -1089,11 +1031,10 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         });
     }, [activeTabId, disposeTabListeners, disposeXtermHandlers, tabs]);
 
-    // Cleanup on unmount: save scrollback for all tabs
+    // Cleanup on unmount: dispose every tab
     useEffect(() => {
         return () => {
             xtermInstances.current.forEach((xterm, tabId) => {
-                saveScrollback(tabId, xterm);
                 disposeTabListeners(tabId);
                 disposeXtermHandlers(tabId);
                 xterm.dispose();

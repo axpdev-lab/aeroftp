@@ -2,7 +2,6 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it, vi } from 'vitest';
-import type { RemoteFile } from '../types';
 import { splitForFileBatch } from './fileBatchRouting';
 import { file, fixture, pasteCode, type Direction } from './testFixtures/appTransferWiring';
 
