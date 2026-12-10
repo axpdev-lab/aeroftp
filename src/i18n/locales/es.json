@@ -2278,6 +2278,7 @@
             "discoverPuter": "Almacenamiento en la nube Puter vía WebDAV (200 MB gratis, sin tarjeta)",
             "discoverLifetimeCloud": "Almacenamiento LifetimeCloud mediante WebDAV (1 GB gratis, sin tarjeta)",
             "discoverCoritan": "Coritan Object Storage: almacenamiento compatible con S3 en 6 regiones (10 GB gratis, sin tarjeta)",
+            "discoverMurena": "Murena Workspace (1 GB gratis, basado en Nextcloud, EU)",
             "discover4sharedWebdav": "Almacenamiento en la nube 4shared mediante WebDAV",
             "discoverFilenDesktopS3": "Puente local compatible con S3 hacia una instancia de Filen Desktop con sesión iniciada. Puerto predeterminado 1800, se ejecuta en 127.0.0.1 mediante local.s3.filen.io. Direccionamiento de estilo ruta; cada carpeta de nivel superior de tu unidad Filen es un bucket.",
             "discoverFilenDesktopWebdav": "Puente WebDAV local hacia una instancia de Filen Desktop con sesión iniciada. Puerto predeterminado 1900, se ejecuta en 127.0.0.1 mediante local.webdav.filen.io.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Elige \"Pegado desde rclone.conf\" solo si copiaste este valor de un archivo rclone.conf, donde rclone lo guarda ofuscado.",
             "formNotRecorded": "No registrado: este valor se guardó antes de que AeroFTP lo preguntara. Elige cómo se introdujo; un valor que AeroFTP importó desde rclone.conf se guardó como escrito.",
             "secretFormTyped": "Escrito",
-            "secretFormChangeConfirm": "Esto cambia cómo se lee el valor guardado y, por tanto, la clave con la que se abren los archivos: solo la opción correcta los abre. ¿Cambiar esta opción?"
+            "secretFormChangeConfirm": "Esto cambia cómo se lee el valor guardado y, por tanto, la clave con la que se abren los archivos: solo la opción correcta los abre. ¿Cambiar esta opción?",
+            "undecryptedTitle": "Algunas entradas no se descifran",
+            "undecryptedBody": "{count} de {total} entradas de la carpeta cifrada no se descifran: son archivos que no se cifraron o archivos cifrados con otra contraseña. Permanecen ocultas mientras la vista cifrada está activada.",
+            "undecryptedRcloneHint": "Si todas deberían descifrarse, comprueba si la contraseña y la sal se escribieron a mano o se pegaron desde rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Operación en curso",

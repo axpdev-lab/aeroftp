@@ -157,11 +157,11 @@ fn profile_summary_from(matched: &Value) -> ProfileSummary {
             .get("port")
             .and_then(|v| v.as_u64())
             .map(|p| p as u16),
-        initial_path: matched
-            .get("initialPath")
-            .and_then(|v| v.as_str())
-            .unwrap_or("/")
-            .to_string(),
+        // The folder the connection opens, read by the rule the CLI, the MCP
+        // pool and the GUI share (`profile_loader::profile_start_folder`):
+        // a hosted Nextcloud root saved by an older preset, or an old-preset
+        // Jianguoyun `/dav`, is the root, `{username}` is filled.
+        initial_path: crate::profile_loader::profile_start_folder(matched),
         has_stored_session_token: matched
             .get("hasStoredSessionToken")
             .and_then(|v| v.as_bool())
@@ -1740,6 +1740,41 @@ mod tests {
         assert!(!m.contains_key("ignored_arr"));
         assert!(!m.contains_key("ignored_obj"));
         assert!(!m.contains_key("ignored_null"));
+    }
+
+    /// The agent opens the folder the CLI, the MCP pool and the GUI open: a
+    /// hosted Nextcloud root saved by an older preset and an old-preset
+    /// Jianguoyun `/dav` are the root, a bound Jianguoyun profile keeps its
+    /// folder, `{username}` is filled, and no start folder is the root.
+    #[test]
+    fn an_agent_profile_opens_the_start_folder_the_cli_opens() {
+        let start = |profile: serde_json::Value| profile_summary_from(&profile).initial_path;
+        let jianguoyun = serde_json::json!({
+            "id": "j", "name": "j", "protocol": "webdav", "providerId": "jianguoyun",
+            "host": "https://dav.jianguoyun.com/dav", "initialPath": "/dav/"
+        });
+        assert_eq!(start(jianguoyun.clone()), "/");
+        let mut bound = jianguoyun;
+        bound["aeroCryptOverlay"] = serde_json::json!({ "enabled": true });
+        assert_eq!(start(bound), "/dav/");
+        assert_eq!(
+            start(serde_json::json!({
+                "id": "m", "name": "m", "protocol": "webdav", "providerId": "murena",
+                "username": "alice", "initialPath": "/remote.php/dav/files/{username}/"
+            })),
+            "/"
+        );
+        assert_eq!(
+            start(serde_json::json!({
+                "id": "s", "name": "s", "protocol": "sftp", "username": "alice",
+                "initialPath": "/home/{username}/docs"
+            })),
+            "/home/alice/docs"
+        );
+        assert_eq!(
+            start(serde_json::json!({ "id": "n", "name": "n", "protocol": "sftp" })),
+            "/"
+        );
     }
 
     /// The agent path gives a saved FTP profile with no TLS mode the GUI's

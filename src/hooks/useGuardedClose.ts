@@ -85,6 +85,28 @@ const escapeStack: symbol[] = [];
  *  something underneath (the app-wide ESC shortcut, the Settings panel) must
  *  leave the key alone then: it would otherwise take or swallow the ESC meant
  *  for that modal. */
+/** Whether a lock screen (marked `data-focus-lock`) is shown: every modal
+ *  below it leaves Escape and focus alone, wherever focus happens to be (a
+ *  click on the lock backdrop puts it on <body>). */
+export function isLockScreenShown(): boolean {
+  return !!document.querySelector('[data-focus-lock="true"]');
+}
+
+/** Whether a lock screen covers `panel`: one is shown and `panel` is not
+ *  part of it (a lock screen, or a dialog inside one, is not covered). */
+export function isCoveredByLockScreen(panel: Element | null): boolean {
+  return isLockScreenShown() && !panel?.closest('[data-focus-lock="true"]');
+}
+
+/** Whether a key pressed now belongs to a modal other than `panel`: a lock
+ *  screen covers `panel`, or focus sits in another `aria-modal` that neither
+ *  contains `panel` nor is contained by it. */
+export function keyBelongsElsewhere(panel: Element | null): boolean {
+  if (isCoveredByLockScreen(panel)) return true;
+  const owner = document.activeElement?.closest('[aria-modal="true"]');
+  return !!owner && !!panel && owner !== panel && !panel.contains(owner) && !owner.contains(panel);
+}
+
 export function isEscapeClaimed(): boolean {
   return escapeStack.length > 0;
 }
@@ -135,6 +157,9 @@ export function useGuardedClose({ guard, onClose, onAbort, backdrop = 'idle', es
     if (!escape || escapeSuspended || confirmKind) return;
     const handler = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
+      // While a lock screen is shown, a modal it covers must not take the
+      // key: it would close the Inbox or decline an offer the user cannot see.
+      if (isLockScreenShown()) return;
       if (escapeStack[escapeStack.length - 1] !== tokenRef.current) return;
       e.preventDefault();
       requestClose();

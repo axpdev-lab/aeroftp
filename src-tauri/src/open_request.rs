@@ -1269,6 +1269,7 @@ mod tests {
             .iter()
             .map(|name| (*name, std::env::var_os(name)))
             .collect();
+        // SAFETY: set_var and remove_var need that no other thread reads or writes the environment during the call. Callers hold test_env::lock() per this helper's contract, which serializes the tests that take it. Other parallel tests (any reader, or a writer that does not take the lock) are not excluded: an accepted test-only risk, never reached in a release build.
         unsafe {
             for name in names {
                 std::env::remove_var(name);
@@ -1278,6 +1279,7 @@ mod tests {
             }
         }
         let result = run();
+        // SAFETY: as above: the caller's test_env::lock() still serializes the tests that take it; inherited is the snapshot taken before the run. Other parallel tests (any reader, or a writer that does not take the lock) are not excluded: an accepted test-only risk, never reached in a release build.
         unsafe {
             for (name, value) in inherited {
                 match value {
@@ -1627,6 +1629,7 @@ mod tests {
             .iter()
             .map(|name| (*name, std::env::var_os(name)))
             .collect();
+        // SAFETY: set_var and remove_var need that no other thread reads or writes the environment during the call. The _guard taken at the top of this test holds test_env::lock(), which serializes the tests that take it. Other parallel tests (any reader, or a writer that does not take the lock) are not excluded: an accepted test-only risk, never reached in a release build.
         unsafe {
             std::env::set_var("AWS_ACCESS_KEY_ID", "SHELLKEY");
             std::env::set_var("AWS_SECRET_ACCESS_KEY", "shellsecret");
@@ -1645,6 +1648,7 @@ mod tests {
             std::env::var("AWS_ACCESS_KEY_ID").as_deref(),
             Ok("SHELLKEY")
         );
+        // SAFETY: as above: _guard still holds test_env::lock(); inherited is the snapshot taken at the top of this test. Other parallel tests (any reader, or a writer that does not take the lock) are not excluded: an accepted test-only risk, never reached in a release build.
         unsafe {
             for (name, value) in inherited {
                 match value {

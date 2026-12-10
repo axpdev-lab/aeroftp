@@ -2278,6 +2278,7 @@
             "discoverPuter": "Puter-skystorage via WebDAV (200 MB gratis, intet kort)",
             "discoverLifetimeCloud": "LifetimeCloud-lagring via WebDAV (1 GB gratis, intet kort)",
             "discoverCoritan": "Coritan Object Storage: S3-kompatibel lagring i 6 regioner (10 GB gratis, uden kort)",
+            "discoverMurena": "Murena Workspace (1 GB gratis, Nextcloud-baseret, EU)",
             "discover4sharedWebdav": "4shared cloudlager via WebDAV",
             "discoverFilenDesktopS3": "Lokal S3-kompatibel bro til en logget ind Filen Desktop-instans. Standardport 1800, kører på 127.0.0.1 via local.s3.filen.io. Stibaseret adressering; hver mappe på øverste niveau i dit Filen-drev er en bucket.",
             "discoverFilenDesktopWebdav": "Lokal WebDAV-bro til en logget ind Filen Desktop-instans. Standardport 1900, kører på 127.0.0.1 via local.webdav.filen.io.",
@@ -6304,7 +6305,10 @@
             "pastedObscuredHint": "Vælg \"Indsat fra rclone.conf\" kun hvis du har kopieret denne værdi fra en rclone.conf-fil, hvor rclone gemmer den sløret.",
             "formNotRecorded": "Ikke registreret: denne værdi blev gemt, før AeroFTP spurgte. Vælg, hvordan den blev angivet; en værdi, som AeroFTP importerede fra rclone.conf, blev gemt som indtastet.",
             "secretFormTyped": "Indtastet",
-            "secretFormChangeConfirm": "Dette ændrer, hvordan den gemte værdi læses, og dermed den nøgle, filerne åbnes med: kun det rigtige valg åbner dem. Vil du ændre dette valg?"
+            "secretFormChangeConfirm": "Dette ændrer, hvordan den gemte værdi læses, og dermed den nøgle, filerne åbnes med: kun det rigtige valg åbner dem. Vil du ændre dette valg?",
+            "undecryptedTitle": "Nogle poster dekrypteres ikke",
+            "undecryptedBody": "{count} af {total} poster i den krypterede mappe dekrypteres ikke: det er filer, der ikke blev krypteret, eller filer krypteret med en anden adgangskode. De forbliver skjulte, mens den krypterede visning er slået til.",
+            "undecryptedRcloneHint": "Hvis alle skulle dekrypteres, så tjek om adgangskoden og saltet blev skrevet manuelt eller indsat fra rclone.conf."
         },
         "modalGuard": {
             "busyTitle": "Handling i gang",

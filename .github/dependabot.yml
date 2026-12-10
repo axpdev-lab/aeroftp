@@ -201,8 +201,6 @@ updates:
         versions: [">=2.8.0"]
       - dependency-name: "@tauri-apps/plugin-fs"
         versions: [">=2.6.0"]
-      - dependency-name: "@tauri-apps/plugin-log"
-        versions: [">=2.10.0"]
       - dependency-name: "@tauri-apps/plugin-notification"
         versions: [">=2.5.0"]
       - dependency-name: "@tauri-apps/plugin-shell"

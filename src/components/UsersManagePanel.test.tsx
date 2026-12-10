@@ -6,6 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import english from '../i18n/locales/en.json';
 import { UsersManagePanel } from './UsersManagePanel';
+import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
 import { addUser, copyUser, listUsers, renameUser } from '../utils/userPartitions';
 
 const { adminUser } = vi.hoisted(() => ({
@@ -229,4 +230,25 @@ it('forgets discarded drafts when the panel closes', async () => {
     await render(createElement(UsersManagePanel, { isOpen: true, onClose, onChanged: vi.fn() }));
     await flush();
     expect(nameInput().value).toBe('');
+});
+
+it('Enter and Space on the opened panel do not reach the file-manager shortcuts behind it', async () => {
+    // Opened from the user menu over the file manager, the panel takes focus
+    // on itself (Greptile on #1698): Enter opened the selected folder behind
+    // it and Space a preview.
+    const enter = vi.fn();
+    const space = vi.fn();
+    const FileManager = () => {
+        useKeyboardShortcuts({ Enter: enter, Space: space });
+        return null;
+    };
+    await render(createElement('div', {}, createElement(FileManager), createElement(UsersManagePanel, { isOpen: true, onClose: vi.fn(), onChanged: vi.fn() })));
+    await flush();
+    const panel = document.querySelector<HTMLElement>('[aria-labelledby="users-manage-title"]')!;
+    expect(document.activeElement).toBe(panel);
+    for (const key of ['Enter', ' ']) {
+        await act(async () => { panel.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })); });
+    }
+    expect(enter).not.toHaveBeenCalled();
+    expect(space).not.toHaveBeenCalled();
 });

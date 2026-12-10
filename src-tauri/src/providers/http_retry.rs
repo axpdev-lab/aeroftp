@@ -466,8 +466,12 @@ pub(crate) mod refusal {
 
         pub(crate) fn listen(mut self) -> std::net::TcpListener {
             #[cfg(unix)]
+            // SAFETY: self.fd is our owned bound socket from open_socket and
+            // bind_loopback, not yet listening; 128 is a plain backlog value.
             let rc = unsafe { libc::listen(self.fd, 128) };
             #[cfg(windows)]
+            // SAFETY: self.fd is our owned bound socket from open_socket and
+            // bind_loopback, not yet listening; 128 is a plain backlog value.
             let rc = unsafe { libc::listen(self.fd, 128) };
             if rc != 0 {
                 panic!("listen: {}", socket_last_error());
@@ -489,6 +493,8 @@ pub(crate) mod refusal {
                     std::net::TcpListener::from_raw_socket(fd as u64)
                 }
                 #[cfg(target_pointer_width = "32")]
+                // SAFETY: fd is our owned listening socket on this 32-bit target,
+                // and ownership passes to the returned TcpListener.
                 unsafe {
                     std::net::TcpListener::from_raw_socket(fd as u32)
                 }
@@ -498,6 +504,8 @@ pub(crate) mod refusal {
         pub(crate) fn addr(&self) -> std::net::SocketAddr {
             #[cfg(unix)]
             {
+                // SAFETY: libc::sockaddr_in is a plain C struct with no references,
+                // so an all-zero value is valid before getsockname fills it.
                 let mut storage: libc::sockaddr_in = unsafe { std::mem::zeroed() };
                 let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
                 // SAFETY: storage is a writable sockaddr_in and len is its size.
@@ -517,6 +525,8 @@ pub(crate) mod refusal {
             }
             #[cfg(windows)]
             {
+                // SAFETY: libc::sockaddr is a plain C struct with no references or
+                // validity invariants, so an all-zero value is valid.
                 let mut storage: libc::sockaddr = unsafe { std::mem::zeroed() };
                 let mut len = std::mem::size_of::<libc::sockaddr>() as libc::c_int;
                 // SAFETY: storage is a writable sockaddr and len is its size.
@@ -525,6 +535,8 @@ pub(crate) mod refusal {
                     panic!("getsockname: {}", windows_socket_error());
                 }
                 // sockaddr_in is family, then port in network order, then IPv4.
+                // SAFETY: storage is the live sockaddr filled by getsockname
+                // above, and the length is exactly size_of::<libc::sockaddr>().
                 let bytes = unsafe {
                     std::slice::from_raw_parts(
                         &storage as *const libc::sockaddr as *const u8,
@@ -584,6 +596,8 @@ pub(crate) mod refusal {
     fn bind_loopback(fd: RawSock) -> Result<(), std::io::Error> {
         #[cfg(unix)]
         {
+            // SAFETY: libc::sockaddr_in is a plain C struct with no references,
+            // so an all-zero value is valid before its fields are filled below.
             let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
             #[cfg(any(
                 target_os = "macos",
@@ -619,6 +633,8 @@ pub(crate) mod refusal {
             // 127.0.0.1. 127.0.0.0 is not a bindable loopback on Windows.
             bytes[4] = 127;
             bytes[7] = 1;
+            // SAFETY: libc::sockaddr is a plain C struct with no references or
+            // validity invariants, so an all-zero value is valid.
             let mut addr: libc::sockaddr = unsafe { std::mem::zeroed() };
             // SAFETY: sockaddr is 16 bytes. The copy writes family, port 0, 127.0.0.1.
             unsafe {
@@ -628,6 +644,8 @@ pub(crate) mod refusal {
                     bytes.len(),
                 );
             }
+            // SAFETY: fd is our owned socket and addr is a live 16-byte sockaddr
+            // holding 127.0.0.1:0, passed with its exact size.
             let rc = unsafe {
                 libc::bind(
                     fd,
@@ -644,10 +662,14 @@ pub(crate) mod refusal {
 
     fn close_socket(fd: RawSock) {
         #[cfg(unix)]
+        // SAFETY: fd is the owned socket from open_socket; BoundRefusal closes
+        // it only here or in Drop while owned is set.
         unsafe {
             libc::close(fd);
         }
         #[cfg(windows)]
+        // SAFETY: fd is the owned socket from open_socket; BoundRefusal closes
+        // it only here or in Drop while owned is set.
         unsafe {
             closesocket(fd);
         }

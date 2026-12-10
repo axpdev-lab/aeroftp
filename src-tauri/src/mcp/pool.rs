@@ -40,6 +40,9 @@ struct PooledConnection {
     /// What the profile connected to when this connection was opened: one
     /// opened before the profile was edited to another host is not reused.
     identity: Option<String>,
+    /// The crypt overlay's notice when it was wrapped: entries in its folder
+    /// whose names do not decrypt.
+    crypt_notice: Option<String>,
 }
 
 /// Process-wide monotonic anchor used to convert `Instant` to a 64-bit
@@ -143,28 +146,37 @@ impl ConnectionPool {
         // entire MCP/agent remote backend (upload/download/transfer/transfer_tree/
         // mkdir/rename/touch + read/search/hashsum/dedupe/sync_doctor/reconcile,
         // all routed through `McpRemoteBackend::with_provider` -> this pool)
-        // presents plaintext paths and encrypts content. The whole session is
-        // wrapped, so the binding's own `remoteScope` is the anchor: pass an
-        // empty `remote_dir` ('' = whole-remote). Reuses the same
-        // `OverlayUnlockParams` that MCP Compare builds via
+        // presents plaintext paths and encrypts content. The anchor is the
+        // profile's own (`profile_overlay_scope`), as on every surface.
+        // Reuses the same `OverlayUnlockParams` that MCP Compare builds via
         // `resolve_overlay_secrets`. Fail-closed: a bound profile with no usable
         // secret returns Err and the raw provider is never pooled.
-        let connected = match resolve_overlay_secrets(&profile_id, "") {
+        let (connected, crypt_notice) = match resolve_overlay_secrets(&profile_id) {
             Ok(Some((params, password, salt, keyfile_digest))) => {
                 // Tier 1 keyfile second factor: the digest comes resolved
                 // (fail-closed) from resolve_overlay_secrets, so a keyfile
                 // vault is never unlocked password-only.
-                crate::crypt_overlay_provider::wrap_provider_with_overlay_if_bound(
-                    connected,
-                    Some(&params),
-                    &password,
-                    &salt,
-                    keyfile_digest.as_ref(),
-                )
-                .await
-                .map_err(|e| format!("Crypt overlay unlock failed for '{}': {}", server_query, e))?
+                let mut wrapped =
+                    crate::crypt_overlay_provider::wrap_provider_with_overlay_if_bound(
+                        connected,
+                        Some(&params),
+                        &password,
+                        &salt,
+                        keyfile_digest.as_ref(),
+                    )
+                    .await
+                    .map_err(|e| {
+                        format!("Crypt overlay unlock failed for '{}': {}", server_query, e)
+                    })?;
+                // Informational only: the connection is pooled either way.
+                let notice =
+                    crate::crypt_overlay_provider::overlay_undecrypted_note(wrapped.as_mut()).await;
+                if let Some(notice) = notice.as_deref() {
+                    eprintln!("[mcp-pool] {name}: {notice}");
+                }
+                (wrapped, notice)
             }
-            Ok(None) => connected,
+            Ok(None) => (connected, None),
             Err(e) => return Err(e),
         };
 
@@ -179,6 +191,7 @@ impl ConnectionPool {
             auth_deadline,
             requests_served: AtomicU64::new(1),
             identity,
+            crypt_notice,
         };
 
         // Evict oldest if at capacity. Candidates are selected inside the map
@@ -251,6 +264,7 @@ impl ConnectionPool {
             auth_deadline: None,
             requests_served: AtomicU64::new(0),
             identity: None,
+            crypt_notice: None,
         };
         self.connections
             .lock()
@@ -360,6 +374,7 @@ impl ConnectionPool {
                 "idle_secs": idle_secs,
                 "connected_at": entry.connected_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 "requests_served": requests_served,
+                "crypt_notice": entry.crypt_notice,
             }));
         }
         result
@@ -466,10 +481,13 @@ pub type OverlaySecrets = (
 /// AeroCrypt vault with a keyfile may legally have an EMPTY password
 /// (keyfile-only vault), so a missing password with a resolved keyfile digest
 /// unlocks with `""` instead of erroring.
-pub fn resolve_overlay_secrets(
-    server_query: &str,
-    remote_dir: &str,
-) -> Result<Option<OverlaySecrets>, String> {
+///
+/// The anchor is the profile's own (`profile_overlay_scope`): its
+/// `remoteScope`, else its start folder, read by the rule the connect reads
+/// the start folder with. The pool's connect and `check_tree` both use it, as
+/// the GUI and the CLI do; a binding without a folder was read as the whole
+/// remote here, which encrypted the start folder's own name.
+pub fn resolve_overlay_secrets(server_query: &str) -> Result<Option<OverlaySecrets>, String> {
     let store = CredentialStore::from_cache()
         .ok_or_else(|| "Vault not open. Cannot resolve crypt overlay.".to_string())?;
     let profiles = crate::user_partitions::mcp_list_active_server_profiles(&store)?;
@@ -490,12 +508,7 @@ pub fn resolve_overlay_secrets(
         .unwrap_or(serde_json::Value::Null);
     let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let kind = crate::crypt_overlay_provider::overlay_kind(&overlay).to_string();
-    let remote_scope = overlay
-        .get("remoteScope")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| remote_dir.to_string());
+    let remote_scope = crate::crypt_overlay_provider::profile_overlay_scope(profile);
     let filename_encryption = overlay
         .get("filenameEncryption")
         .and_then(|v| v.as_str())
@@ -603,6 +616,13 @@ fn resolve_profile_target(server_query: &str) -> Result<(String, Option<String>)
     Ok((id, profile_identity(matched)))
 }
 
+/// The start folder a saved profile opens, read as the GUI and the CLI read
+/// it, by the rule its overlay anchor is read with
+/// (`profile_loader::profile_start_folder`).
+fn profile_initial_path(profile: &serde_json::Value) -> String {
+    crate::profile_loader::profile_start_folder(profile)
+}
+
 /// Map a saved profile's protocol string to its provider type. Extracted from
 /// `create_provider_from_vault` so the mapping is testable: the resources
 /// surface announces capabilities per provider, and an arm missing here makes
@@ -707,10 +727,8 @@ async fn create_provider_from_vault_with_reader(
         .get("username")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let initial_path = matched
-        .get("initialPath")
-        .and_then(|v| v.as_str())
-        .unwrap_or("/");
+    let initial_path = profile_initial_path(matched);
+    let initial_path = initial_path.as_str();
 
     // Load the credential blob. The GUI stores either a raw password string or a
     // JSON object with {username, password, access_token, ...}. The S3 bucket
@@ -1247,7 +1265,9 @@ mod tests {
         let held = pool
             .insert_for_test("srv_probe", "probe", Box::new(fake))
             .await;
-        assert_eq!(pool.status().await.len(), 1);
+        let status = pool.status().await;
+        assert_eq!(status.len(), 1);
+        assert!(status[0]["crypt_notice"].is_null(), "{status:?}");
         let listed = held.lock().await.list("/").await.unwrap_err();
         assert!(listed.to_string().contains("Connection lost"), "{listed}");
         drop(held);
@@ -1291,6 +1311,76 @@ mod tests {
 
     /// The CLI agent and MCP resolve like the desktop: an id first, then a
     /// name, so a profile named like another's id never stands for it.
+    /// A Felicloud or Murena profile saved with the old preset `basePath`
+    /// opens at the root through MCP, not at the WebDAV root a second time
+    /// below the one its host URL carries; any other start folder is kept.
+    #[test]
+    fn a_legacy_hosted_nextcloud_start_folder_opens_at_the_root() {
+        for id in ["felicloud", "murena"] {
+            let legacy = serde_json::json!({
+                "providerId": id,
+                "username": "alice",
+                "initialPath": "/remote.php/dav/files/alice/",
+            });
+            assert_eq!(profile_initial_path(&legacy), "/", "{id}");
+            let sub = serde_json::json!({
+                "providerId": id,
+                "username": "alice",
+                "initialPath": "/remote.php/dav/files/alice/Documents",
+            });
+            assert_eq!(
+                profile_initial_path(&sub),
+                "/remote.php/dav/files/alice/Documents",
+                "{id}"
+            );
+        }
+        let plain = serde_json::json!({ "providerId": "custom-webdav", "initialPath": "/remote.php/dav/files/alice/", "username": "alice" });
+        assert_eq!(profile_initial_path(&plain), "/remote.php/dav/files/alice/");
+        assert_eq!(profile_initial_path(&serde_json::json!({})), "/");
+        let jianguoyun = |host: &str, initial: &str| {
+            serde_json::json!({
+                "providerId": "jianguoyun",
+                "host": host,
+                "initialPath": initial,
+            })
+        };
+        // The old Jianguoyun preset saved `/dav/` under a server URL already
+        // ending in `/dav`: a plain profile opens at the root, as the CLI and
+        // the GUI open it; a profile with an encrypted folder bound keeps it.
+        let old_host = "https://dav.jianguoyun.com/dav";
+        assert_eq!(profile_initial_path(&jianguoyun(old_host, "/dav/")), "/");
+        let mut bound_old = jianguoyun(old_host, "/dav/");
+        bound_old["aeroCryptOverlay"] = serde_json::json!({ "enabled": true });
+        assert_eq!(profile_initial_path(&bound_old), "/dav/");
+        assert_eq!(
+            profile_initial_path(&jianguoyun(old_host, "/dav/projects")),
+            "/dav/projects"
+        );
+        // Under a server URL without that path, `/dav` is a folder of its own.
+        assert_eq!(
+            profile_initial_path(&jianguoyun("https://dav.jianguoyun.com", "/dav/")),
+            "/dav/"
+        );
+        // A crypt-bound profile opens where a plain one does: its overlay
+        // folder is read by the same rule, so both are the root.
+        let bound = serde_json::json!({
+            "providerId": "murena",
+            "username": "alice",
+            "initialPath": "/remote.php/dav/files/{username}/",
+            "aeroCryptOverlay": { "enabled": true, "kind": "rclone-crypt" },
+        });
+        assert_eq!(profile_initial_path(&bound), "/");
+        assert_eq!(
+            crate::crypt_overlay_provider::profile_overlay_scope(&bound),
+            "/"
+        );
+        // A start folder set but empty stays empty, as the connect reads it.
+        assert_eq!(
+            profile_initial_path(&serde_json::json!({ "initialPath": "" })),
+            ""
+        );
+    }
+
     #[test]
     fn find_unique_profile_takes_an_id_over_a_profile_named_like_it() {
         let profiles = vec![

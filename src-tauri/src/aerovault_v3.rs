@@ -141,6 +141,7 @@ pub(crate) fn process_is_alive(pid: u32) -> bool {
         return false;
     }
     // kill(pid, 0): 0 -> alive; EPERM -> exists but not ours (alive); ESRCH -> dead.
+    // SAFETY: signal 0 is valid and only probes existence; pid is the recorded lock-owner id, guarded non-zero above, and kill takes no pointers.
     let r = unsafe { libc::kill(pid as i32, 0) };
     if r == 0 {
         return true;
@@ -167,6 +168,8 @@ pub(crate) fn process_is_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
+    // SAFETY: the OpenProcess handle is checked non-zero before use and closed after GetExitCodeProcess;
+    // code is a live &mut u32 out-param owned by this block.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle == 0 {
@@ -3136,6 +3139,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("archive.aerozip");
         let fifo = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: fifo is a CString holding the tempdir path, NUL-terminated (CString::new rejects interior NULs) and alive for the call.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
 
         // Keep a rescue writer available so a regression cannot leave a

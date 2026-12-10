@@ -520,6 +520,16 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(mtp_libmtp)',
 ] }
 
+# Every `unsafe` block states, in a `// SAFETY:` comment directly above it, why
+# the callee's preconditions hold at that site. CI runs Clippy with
+# `-D warnings` on this crate with default features on Linux, and with default
+# and no default features on Windows, so a new undocumented block in those
+# builds fails CI. Code compiled only on macOS, only on Linux without the
+# default features, or only when build.rs finds the system libmtp (cfg
+# `mtp_libmtp`, absent on the CI runners) is not linted by CI.
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
 # russh 0.63.1 closes GHSA-47hw-gvq5-r2gm (High, CVSS 7.5, published 2026-08-23),
 # which is a CLIENT-side defect and therefore ours: a hostile or compromised
 # server can fire channel-scoped `Handler` callbacks for channel IDs the client
