@@ -2829,7 +2829,7 @@ impl B2Provider {
                     // page for ever: stop with an error, not a partial list.
                     if !cursors_seen.insert(next.clone()) {
                         return Err(ProviderError::ServerError(format!(
-                            "b2_list_unfinished_large_files answered the cursor {next} twice"
+                            "b2_list_unfinished_large_files answered a cursor twice"
                         )));
                     }
                     // A new cursor on every page never repeats: the page
@@ -8516,7 +8516,9 @@ mod tests {
                     }
                     if uri.path().ends_with("b2_list_unfinished_large_files") {
                         let next_id = match next {
-                            NextCursor::Repeat => serde_json::json!("big-cursor"),
+                            NextCursor::Repeat => {
+                                serde_json::json!("authorization-token-must-not-appear")
+                            }
                             // Fresh cursors stop well past the limit, so a
                             // listing without one ends (and fails its count)
                             // instead of hanging the test.
@@ -9046,7 +9048,9 @@ mod tests {
         let (mut provider, seen) = b2_version_reader_double(NextCursor::Repeat).await;
         let listed = provider.list_abandoned_uploads("/dir").await;
         assert!(
-            matches!(&listed, Err(ProviderError::ServerError(m)) if m.contains("twice")),
+            matches!(&listed, Err(ProviderError::ServerError(m))
+                if m.contains("answered a cursor twice")
+                    && !m.contains("authorization-token-must-not-appear")),
             "{listed:?}"
         );
         let pages = seen
