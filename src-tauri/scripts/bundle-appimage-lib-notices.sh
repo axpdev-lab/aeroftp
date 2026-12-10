@@ -565,7 +565,12 @@ PY
 # $4 in the API answer $1: one "<YYYYMMDDTHHMMSSZ>\t<pocket>" line per
 # candidate snapshot timestamp inside a publication window. A candidate is
 # accepted only for the primary archive, the exact series and a Release,
-# Updates or Security pocket, and never for a Deleted publication. Exit 1
+# Updates or Security pocket. A Deleted publication qualifies only with a
+# usable date_published, and its date_removed ends the window when
+# date_superseded is absent. Candidates are intersected with Ubuntu
+# snapshot coverage, which starts on 1 March 2023: an older window that
+# reaches coverage gets the first covered timestamp inside it, and none is
+# ever emitted outside the publication window. Exit 1
 # when no entry qualifies, 2 when the file is no publication list.
 lp_candidates() {
     python3 - "$1" "$2" "$3" "$4" <<'PY'
@@ -603,7 +608,8 @@ pockets = {
     series + "-updates": series + "-updates",
     series + "-security": series + "-security",
 }
-allowed_status = ("Published", "Pending", "Superseded", "Obsolete")
+allowed_status = ("Published", "Pending", "Superseded", "Obsolete", "Deleted")
+snapshot_coverage_start = datetime(2023, 3, 1, tzinfo=timezone.utc)
 seen = set()
 printed = False
 for entry in entries:
@@ -639,6 +645,12 @@ for entry in entries:
     superseded = parse_dt(raw_superseded) if raw_superseded else None
     if raw_superseded and superseded is None:
         continue
+    if superseded is None:
+        raw_removed = entry.get("date_removed")
+        removed = parse_dt(raw_removed) if raw_removed else None
+        if raw_removed and removed is None:
+            continue
+        superseded = removed
     if superseded is not None and superseded <= published:
         continue
     # Snapshot timestamps name whole seconds, so align the window first:
@@ -665,11 +677,15 @@ for entry in entries:
             candidates.append(last_whole - timedelta(seconds=60))
         candidates.append(first_whole + timedelta(seconds=1))
         candidates.append(first_whole)
+        if first_whole < snapshot_coverage_start and (last_whole is None or snapshot_coverage_start <= last_whole):
+            candidates.insert(0, snapshot_coverage_start)
     except OverflowError:
         continue
     for candidate in candidates:
         candidate = candidate.replace(microsecond=0)
         if candidate < first_whole:
+            continue
+        if candidate < snapshot_coverage_start:
             continue
         if last_whole is not None and candidate > last_whole:
             continue
@@ -984,7 +1000,14 @@ dsc_problem() {
                             snap_ok=1
                             break
                         elif [ "$snap_status" -eq 2 ] && [ "$CHAIN_HARD" -eq 1 ]; then
+                            # A broken signed chain is fatal at once: a bad
+                            # signature, a Suite or Codename mismatch, malformed
+                            # signed data or a hash or size mismatch must not
+                            # fall through to a later snapshot. Only missing
+                            # or transient downloads and a 404 or 410 pool file
+                            # (soft above) may advance to the next candidate.
                             last_chain_hard_problem="$CHAIN_PROBLEM"
+                            break
                         elif [ "$snap_status" -eq 2 ]; then
                             last_chain_problem="$CHAIN_PROBLEM"
                         fi

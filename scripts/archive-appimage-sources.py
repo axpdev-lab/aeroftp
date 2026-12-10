@@ -45,23 +45,31 @@ and version gives the signed pool directory and the signed SHA-256 and
 size of the `.dsc`. The `.dsc` is downloaded from that directory, checked
 against the stanza, and its Source, Version and file list are checked as
 before; every file it lists comes from the same signed directory and is
-checked against the `.dsc`. When no current index lists the pair, or a
-signed current index lists it while the current pool no longer serves
-the `.dsc` or a later file it lists (HTTP 404/410, or another error
-status or no answer after the bounded fetch retries), Launchpad's
-`getPublishedSources` supplies only the publication metadata (series,
-pocket and publication window) of the exact pair in the primary archive,
-and the same signed chain is repeated against the Ubuntu snapshot
-archive at a timestamp inside that window, trying later timestamps in
-the window when a snapshot does not answer or its signed stanza's pool
-does not serve the `.dsc` or a later file it lists (HTTP 404/410, or
-another error status or no answer after the bounded fetch retries); a
-pool file that was served is discarded and the exact pair is restarted
-from a clean staging directory, while a signature, identity, SHA-256 or
-size failure is never retried that way. Launchpad never supplies source bytes or
-hashes. A verified `InRelease` cleartext and a parsed `Sources` index
-are cached for the run, so several source versions in one pocket do not
-download or verify the same index twice.
+checked against the `.dsc`. When no current index lists the pair, or
+every matching signed current directory lists it while its pool no
+longer serves the `.dsc` or a later file it lists (HTTP 404/410, or
+another error status or no answer after the bounded fetch retries),
+Launchpad's `getPublishedSources` supplies only the publication
+metadata (series, pocket and publication window) of the exact pair in
+the primary archive, and the same signed chain is repeated against the
+Ubuntu snapshot archive at a timestamp inside that window, trying later
+timestamps in the window when a snapshot does not answer or does not
+list the pair, or its signed stanza's pool does not serve the `.dsc` or
+a later file it lists (HTTP 404/410, or another error status or no
+answer after the bounded fetch retries); a pool file that was served is
+discarded and the exact pair is restarted from a clean staging
+directory, while a signature, identity, malformed signed data, SHA-256
+or size failure is never retried that way and refuses at once. A
+historical `Deleted` publication supplies a window only with a usable
+`date_published`, with `date_removed` as its end when
+`date_superseded` is absent, and a signed snapshot inside the window is
+still the only proof. Ubuntu snapshot coverage starts on 1 March 2023,
+so an older open window is intersected with that coverage. Launchpad
+never supplies source bytes or hashes. A verified `InRelease` cleartext
+and a parsed `Sources` index are cached for the run while their archive
+root is active, so several source versions in one pocket, and alternate
+directories under one root, do not download or verify the same index
+twice; stale snapshot roots are discarded as the roots advance.
 
 Usage: archive-appimage-sources.py <folder with this release's AppImage> <AeroFTP version>
 Reads GITHUB_REPOSITORY, GITHUB_REF_NAME and GITHUB_SHA; gh reads GH_TOKEN.
@@ -120,6 +128,8 @@ MANIFEST = 'SOURCES.json'
 LIST_IN_APPIMAGE = 'usr/share/doc/BUNDLED-LIBRARIES.txt'
 ARCHIVE = 'https://archive.ubuntu.com/ubuntu'
 SNAPSHOT = 'https://snapshot.ubuntu.com/ubuntu'
+# Snapshots are available for any date and time after 1 March 2023.
+SNAPSHOT_COVERAGE_START = dt.datetime(2023, 3, 1, tzinfo=dt.timezone.utc)
 LAUNCHPAD_API = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true'
 COMPONENTS = ('main', 'universe', 'restricted', 'multiverse')
 POCKET_SUFFIX = {'Release': '', 'Updates': '-updates', 'Security': '-security'}
@@ -129,6 +139,20 @@ POCKET_SUFFIX = {'Release': '', 'Updates': '-updates', 'Security': '-security'}
 # download or verify that index again.
 INRELEASE_CACHE: dict[tuple[str, str], str] = {}
 SOURCES_CACHE: dict[tuple[str, str, str], dict[tuple[str, str], dict[str, list[str]] | None]] = {}
+
+
+def discard_snapshot_caches_except(active_root: str) -> None:
+    """Discard cached snapshot roots other than the active one, in both
+    caches. The current archive root is never discarded here, and the
+    active snapshot root stays cached for its alternate directories, so
+    retention does not grow with every snapshot timestamp tried."""
+    if not active_root.startswith(f'{SNAPSHOT}/'):
+        return
+    for cache in (INRELEASE_CACHE, SOURCES_CACHE):
+        for key in [k for k in cache if k[0].startswith(f'{SNAPSHOT}/') and k[0] != active_root]:
+            del cache[key]
+
+
 Resolution = namedtuple('Resolution', ('root', 'pocket', 'timestamp', 'directory', 'checksums'))
 # Three years, and 30 days of margin, after the last release that bundles it.
 KEEP_AFTER_LAST_RELEASE = dt.timedelta(days=3 * 365 + 1 + 30)
@@ -314,6 +338,7 @@ def verified_inrelease(root: str, pocket: str, series: str = '') -> str:
     InRelease URL."""
     if not series:
         series = pocket.removesuffix('-updates').removesuffix('-security')
+    discard_snapshot_caches_except(root)
     key = (root, pocket)
     if key in INRELEASE_CACHE:
         return INRELEASE_CACHE[key]
@@ -350,7 +375,7 @@ def inrelease_hashes(text: str, root: str, pocket: str) -> dict[str, tuple[str, 
     url = f'{root}/dists/{pocket}/InRelease'
     stanzas = parse_stanzas(text)
     if not stanzas or 'sha256' not in stanzas[0]:
-        raise Miss(f'the verified InRelease at {url} has no SHA256 field')
+        raise Refused(f'the verified InRelease at {url} has no SHA256 field')
     hashes: dict[str, tuple[str, int]] = {}
     for entry in stanzas[0]['sha256']:
         parts = entry.split()
@@ -362,7 +387,7 @@ def inrelease_hashes(text: str, root: str, pocket: str) -> dict[str, tuple[str, 
             raise Refused(f'the verified InRelease at {url} lists {parts[2]} twice')
         hashes[parts[2]] = (parts[0], int(parts[1]))
     if not hashes:
-        raise Miss(f'the verified InRelease at {url} has an empty SHA256 field')
+        raise Refused(f'the verified InRelease at {url} has an empty SHA256 field')
     return hashes
 
 
@@ -386,6 +411,7 @@ def verified_sources(
     is a Miss; a file the signed InRelease names but the archive does not
     serve, or a hash or size mismatch against the signed InRelease,
     refuses at once."""
+    discard_snapshot_caches_except(root)
     key = (root, pocket, component)
     if key in SOURCES_CACHE:
         return SOURCES_CACHE[key]
@@ -462,13 +488,16 @@ def signed_stanza(
     return directory, checksums
 
 
-def locate_in_root(
+def iter_located_in_root(
     root: str, pockets: tuple[str, ...], source: str, version: str, series: str = ''
-) -> tuple[str, str, str, dict[str, tuple[str, int]]]:
-    """The signed (directory, checksums) of the exact pair in one archive
-    root: pockets in order, components in order, hashes only from a
-    verified InRelease signed for that pocket of `series`. Miss names
-    every pocket that did not list it."""
+):
+    """Yield every signed (pocket, directory, component, checksums) of
+    the exact pair in one archive root, in search order: pockets in
+    order, components in order within each pocket, hashes only from a
+    verified InRelease signed for that pocket of `series`. Exhausting
+    the iterator raises Miss naming every pocket that did not list it,
+    even when it yielded a match a caller has set aside; a broken
+    signed link raises Refused at once and is never a Miss."""
     misses: list[str] = []
     for pocket in pockets:
         try:
@@ -478,6 +507,7 @@ def locate_in_root(
             misses.append(str(e))
             continue
         by_hash = acquire_by_hash(text)
+        pocket_matched = False
         for component in COMPONENTS:
             entry = hashes.get(f'{component}/source/Sources.xz')
             if entry is None:
@@ -494,9 +524,20 @@ def locate_in_root(
             if stanza is None:
                 raise Refused(f'the signed Sources index of {pocket} lists {source} {version} twice')
             directory, checksums = signed_stanza(stanza, source, version, label)
-            return pocket, directory, component, checksums
-        misses.append(f'no {source} {version} in the verified {pocket} index')
+            pocket_matched = True
+            yield pocket, directory, component, checksums
+        if not pocket_matched:
+            misses.append(f'no {source} {version} in the verified {pocket} index')
     raise Miss('; '.join(misses) if misses else f'no pocket searched under {root}')
+
+
+def locate_in_root(
+    root: str, pockets: tuple[str, ...], source: str, version: str, series: str = ''
+) -> tuple[str, str, str, dict[str, tuple[str, int]]]:
+    """The first signed match of the exact pair in one archive root.
+    Retained for compatibility: callers that must try every matching
+    directory use iter_located_in_root instead."""
+    return next(iter_located_in_root(root, pockets, source, version, series))
 
 
 def entry_value(entry: dict, *names: str):
@@ -567,7 +608,11 @@ def snapshot_timestamps(start: dt.datetime, end: dt.datetime | None) -> list[str
     to whole seconds: the first whole second >= start and the last whole
     second < end. Only those whole seconds are ever formatted or tried,
     so a window from 12:00:00.500000Z to 12:00:01.400000Z tries only
-    12:00:01Z, never 12:00:00Z."""
+    12:00:01Z, never 12:00:00Z. Ubuntu snapshot coverage starts on
+    1 March 2023, so the candidates are also intersected with that
+    coverage: a window that starts before it is tried from the first
+    covered second inside the window, and no timestamp is ever emitted
+    outside the publication window or before coverage starts."""
     if end is not None and end <= start:
         return []
     start = start.astimezone(dt.timezone.utc)
@@ -581,16 +626,28 @@ def snapshot_timestamps(start: dt.datetime, end: dt.datetime | None) -> list[str
         if last_whole < window_start:
             return []
         window_end = last_whole + dt.timedelta(seconds=1)
-    moments = [window_start + dt.timedelta(seconds=60)]
+    # Intersect with snapshot coverage: for a window that opens before
+    # coverage starts, the candidates are anchored at the first covered
+    # whole second inside the window (so an older open window tries the
+    # first usable covered timestamp, not only publication + 60s). A
+    # window that ends at or before coverage starts has no candidate.
+    effective_start = window_start
+    if effective_start < SNAPSHOT_COVERAGE_START:
+        if window_end is not None and window_end <= SNAPSHOT_COVERAGE_START:
+            return []
+        effective_start = SNAPSHOT_COVERAGE_START
+    moments = [effective_start + dt.timedelta(seconds=60)]
     if window_end is not None:
-        moments.append(window_start + (window_end - window_start) / 2)
+        moments.append(effective_start + (window_end - effective_start) / 2)
         moments.append(window_end - dt.timedelta(seconds=60))
-    moments.append(window_start + dt.timedelta(seconds=1))
-    moments.append(window_start)
+    moments.append(effective_start + dt.timedelta(seconds=1))
+    moments.append(effective_start)
     out: list[str] = []
     for moment in moments:
         stamp_moment = moment.astimezone(dt.timezone.utc).replace(microsecond=0)
-        if stamp_moment < window_start or (window_end is not None and stamp_moment >= window_end):
+        if stamp_moment < window_start or stamp_moment < SNAPSHOT_COVERAGE_START or (
+            window_end is not None and stamp_moment >= window_end
+        ):
             continue
         stamp = stamp_moment.strftime('%Y%m%dT%H%M%SZ')
         if stamp not in out:
@@ -623,38 +680,55 @@ def iter_signed_resolutions(
     source: str, version: str, from_snapshot_only: bool = False, current_note: str = ''
 ):
     """Yield each signed resolution of one source version in the order it
-    is tried: the current archive first, then every signed snapshot the
-    Launchpad publication window of the exact pair supplies. With
-    `from_snapshot_only`, the current indexes are skipped and
+    is tried: every matching signed directory of the current archive
+    first, then, for each Launchpad publication window and each snapshot
+    timestamp in it, every matching signed directory of that snapshot.
+    With `from_snapshot_only`, the current indexes are skipped and
     `current_note` names why (a signed current index whose pool no
-    longer serves a file it names). A caller that tried the current
-    resolution and found its pool missing a file (NotFound), or not
-    serving it after the bounded fetch retries (Unavailable), resumes
-    this generator with `send()` carrying that note, which the failure
-    messages name; any other resume value is ignored. Exhaustion raises
-    Refused naming the exact missing or broken link."""
+    longer serves a file it names). A caller that tried a resolution and
+    found its pool missing a file (NotFound), or not serving it after
+    the bounded fetch retries (Unavailable), resumes this generator
+    with `send()` carrying that note for a current resolution (named in
+    the failure messages), and moves on to the next matching directory
+    or snapshot; any other resume value after a current resolution is
+    treated as that pool note as well. A broken signed link (a bad
+    signature, a wrong Suite or Codename, malformed signed data, or a
+    signed hash or size mismatch) is not a Miss: it raises Refused at
+    once and is never retried with a later directory or snapshot.
+    Exhaustion raises Refused naming the exact missing or broken link."""
     series = os_series()
+    current_lead = 'the current indexes do not list it'
+    current_detail = ''
     if from_snapshot_only:
-        current = current_note
+        current_detail = current_note
+        if current_note:
+            current_lead = 'current signed archive search did not yield a complete source'
     else:
+        pool_notes: list[str] = []
+        found_current = False
         try:
-            pocket, directory, _component, checksums = locate_in_root(
+            for pocket, directory, _component, checksums in iter_located_in_root(
                 ARCHIVE, pockets_for(series), source, version, series
-            )
+            ):
+                found_current = True
+                sent = yield Resolution(ARCHIVE, pocket, None, directory, checksums)
+                pool_notes.append(sent if isinstance(sent, str) and sent else (
+                    f'the current index in {pocket} listed it but its pool does not serve '
+                    'a file it names'
+                ))
         except Miss as miss:
-            current = str(miss)
-        else:
-            sent = yield Resolution(ARCHIVE, pocket, None, directory, checksums)
-            current = sent if isinstance(sent, str) and sent else (
-                f'the current index in {pocket} listed it but its pool does not serve '
-                'a file it names'
-            )
+            if not found_current:
+                current_detail = str(miss)
+            else:
+                current_lead = 'current signed archive search did not yield a complete source'
+                current_detail = '; '.join(pool_notes)
+    current_clause = current_lead + (f' ({current_detail})' if current_detail else '')
     try:
         entries = launchpad_entries(source, version)
     except Refused as e:
         raise Refused(
             f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
-            f'the current indexes do not list it ({current}); '
+            f'{current_clause}; '
             f'Launchpad getPublishedSources could not supply a publication window ({e})'
         ) from e
     matching = []
@@ -665,7 +739,7 @@ def iter_signed_resolutions(
             continue
         if entry_value(entry, 'source_package_version', 'version') != version:
             continue
-        if entry.get('status') not in ('Published', 'Pending', 'Superseded', 'Obsolete'):
+        if entry.get('status') not in ('Published', 'Pending', 'Superseded', 'Obsolete', 'Deleted'):
             continue
         if not entry_in_primary(entry) or entry_series(entry) != series or not entry_pocket(entry, series):
             continue
@@ -673,7 +747,7 @@ def iter_signed_resolutions(
     if not matching:
         raise Refused(
             f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
-            f'the current indexes do not list it ({current}); Launchpad lists no publication of it '
+            f'{current_clause}; Launchpad lists no publication of it '
             f'in the primary archive for series {series} (pocket Release, Updates or Security)'
         )
     window_problems: list[str] = []
@@ -684,9 +758,17 @@ def iter_signed_resolutions(
         pocket = series + POCKET_SUFFIX[pocket_name]
         try:
             start = parse_launchpad_time(entry.get('date_published'))
-            end = parse_launchpad_time(entry.get('date_superseded'))
-            bad_superseded = bool(entry.get('date_superseded')) and end is None
-            stamps = snapshot_timestamps(start, end) if start is not None and not bad_superseded else []
+            # A Deleted publication is accepted only on the same terms as
+            # any other: a usable date_published above, and here
+            # date_removed is its window end when date_superseded is
+            # absent. The signed snapshot inside the window (when a
+            # usable one exists) remains the only proof.
+            raw_end = entry.get('date_superseded')
+            if not raw_end and entry.get('status') == 'Deleted':
+                raw_end = entry.get('date_removed')
+            end = parse_launchpad_time(raw_end)
+            bad_end = bool(raw_end) and end is None
+            stamps = snapshot_timestamps(start, end) if start is not None and not bad_end else []
         except OverflowError:
             # Only this entry's window arithmetic overflows (rounding a
             # fractional second up past the last representable moment,
@@ -696,7 +778,8 @@ def iter_signed_resolutions(
         if not stamps:
             window_problems.append(
                 f'the pocket {pocket_name} entry gives no usable publication window '
-                f'(date_published={entry.get("date_published")!r}, date_superseded={entry.get("date_superseded")!r})'
+                f'(status={entry.get("status")!r}, date_published={entry.get("date_published")!r}, '
+                f'date_superseded={entry.get("date_superseded")!r}, date_removed={entry.get("date_removed")!r})'
             )
             continue
         usable = True
@@ -706,28 +789,35 @@ def iter_signed_resolutions(
         try_pockets = (pocket,) + tuple(p for p in pockets_for(series) if p != pocket)
         for stamp in stamps:
             root = f'{SNAPSHOT}/{stamp}'
+            discard_snapshot_caches_except(root)
             try:
-                found_pocket, directory, _component, checksums = locate_in_root(
+                for found_pocket, directory, _component, checksums in iter_located_in_root(
                     root, try_pockets, source, version, series
-                )
+                ):
+                    # Resuming here means the caller set this directory
+                    # aside for a missing or transient pool file: move on
+                    # to the next matching directory under this same
+                    # snapshot root, whose caches stay active.
+                    yield Resolution(root, found_pocket, stamp, directory, checksums)
             except Miss as e:
                 snapshot_problems.append(f'snapshot {stamp} ({root}/, pocket {pocket}): {e}')
                 continue
-            except Refused as e:
-                # A broken signed link at this timestamp: a later one in
-                # the window may still verify, and is named if none does.
-                snapshot_problems.append(f'snapshot {stamp} ({root}/, pocket {pocket}): {e}')
-                continue
-            yield Resolution(root, found_pocket, stamp, directory, checksums)
+            # A Refused here is a broken signed link at this timestamp
+            # (a bad signature, a wrong Suite or Codename, malformed
+            # signed data, or a signed hash or size mismatch): it is
+            # fatal and propagates at once, never collected while a
+            # later snapshot succeeds. Only a Miss, or a missing or
+            # transient pool file after the bounded fetch retries (the
+            # resume above), advances to another directory or timestamp.
     if not usable:
         raise Refused(
             f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
-            f'the current indexes do not list it ({current}); Launchpad lists it in the primary archive '
+            f'{current_clause}; Launchpad lists it in the primary archive '
             f'for series {series}, but {"; ".join(window_problems)}; failing rather than guessing a snapshot time'
         )
     raise Refused(
         f'cannot prove {source} {version} through the Ubuntu snapshot archive (the snapshot link of the chain): '
-        f'no snapshot inside the Launchpad publication window verified it '
+        f'{current_clause}; no snapshot inside the Launchpad publication window verified it '
         f'({"; ".join(snapshot_problems)})'
     )
 
@@ -860,12 +950,14 @@ def archive(source: str, version: str, work: Path) -> Path:
     `.dsc` or a later file it lists, or does not serve one after the
     bounded fetch retries (HTTP 404/410, or another error status or no
     answer): then the staging folder is discarded, the exact pair moves
-    on to the next signed snapshot resolution inside its publication
-    window, and the tar is restarted clean, until one resolution
-    produces a complete tar. That applies to the current archive (whose
-    pool can stop serving a file its signed index still lists, or fail
-    it transiently after the bounded retries) and to every snapshot
-    resolution in turn. A signature, identity, SHA-256 or size failure
+    on to the next signed resolution (the next matching current
+    directory before Launchpad is asked at all, then the next signed
+    snapshot resolution inside its publication window), and the tar is
+    restarted clean, until one resolution produces a complete tar. That
+    applies to the current archive (whose pool can stop serving a file
+    its signed index still lists, or fail it transiently after the
+    bounded retries) and to every snapshot resolution in turn. A
+    signature, identity, malformed signed data, SHA-256 or size failure
     is not retried through another resolution: it refuses at once."""
     resolutions = iter_signed_resolutions(source, version)
     started = False

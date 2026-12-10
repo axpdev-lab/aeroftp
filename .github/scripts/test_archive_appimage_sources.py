@@ -504,9 +504,9 @@ class ArchiveAppImageSources(unittest.TestCase):
 
     def launchpad_publication(self, source, version, series='jammy', pocket='Updates', status='Superseded',
                               date_published='2024-01-01T00:00:00+00:00', date_superseded='2024-02-01T00:00:00+00:00',
-                              component='main'):
+                              component='main', date_removed=None):
         """One getPublishedSources entry the stub API answers with."""
-        self.launchpad_entries.append({
+        entry = {
             'source_package_name': source,
             'source_package_version': version,
             'status': status,
@@ -516,7 +516,10 @@ class ArchiveAppImageSources(unittest.TestCase):
             'date_superseded': date_superseded,
             'distro_series_link': f'https://api.launchpad.net/1.0/ubuntu/{series}',
             'archive_link': 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
-        })
+        }
+        if date_removed is not None:
+            entry['date_removed'] = date_removed
+        self.launchpad_entries.append(entry)
         self.launchpad_api.write_text(json.dumps(self.launchpad_entries))
 
     def bundle(self, *lines):
@@ -848,6 +851,43 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.assertFalse([u for u in fetched if u.endswith('/dists/jammy/Release')])
         self.assertFalse([u for u in fetched if 'universe/source/Sources.xz' in u])
 
+    def test_a_checksum_in_the_downloaded_inrelease_outside_the_verified_cleartext_is_ignored(self):
+        # A decoy source is properly published, so the signed jammy
+        # InRelease exists and lists only its (empty for libxi) main index.
+        self.publish_source('decoy', '1.0-1', {'decoy_1.0.orig.tar.gz': b'decoy'})
+        # A forged index for libxi, with its pool files, is described by a
+        # checksum appended to the downloaded InRelease file after the
+        # signature armor: outside the cleartext gpgv verifies and
+        # extracts, so it must supply nothing, exactly as a hash in no
+        # verified cleartext at all would supply nothing.
+        directory = self.pool_directory('libxi', 'universe')
+        folder = self.archive / directory
+        folder.mkdir(parents=True)
+        (folder / 'libxi_1.8.orig.tar.gz').write_bytes(b'xi forged')
+        dsc_body = self.dsc_text('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi forged'}).encode()
+        (folder / 'libxi_1.8-1build1.dsc').write_bytes(dsc_body)
+        checksums = {
+            'libxi_1.8.orig.tar.gz': (sha(b'xi forged'), len(b'xi forged')),
+            'libxi_1.8-1build1.dsc': (sha(dsc_body), len(dsc_body)),
+        }
+        stanza = '\n'.join([
+            'Package: libxi', 'Version: 2:1.8-1build1', f'Directory: {directory}', 'Checksums-Sha256:',
+            *[f' {digest} {size} {name}' for name, (digest, size) in sorted(checksums.items())], '',
+        ]) + '\n'
+        forged = self.archive / 'dists/jammy/universe/source'
+        forged.mkdir(parents=True)
+        body = lzma.compress(stanza.encode(), format=lzma.FORMAT_XZ)
+        (forged / 'Sources.xz').write_bytes(body)
+        inrelease = self.archive / 'dists/jammy/InRelease'
+        with inrelease.open('a') as f:
+            f.write(f'\nSHA256:\n {sha(body)} {len(body)} universe/source/Sources.xz\n')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        self.refused(self.run_script(), r'cannot prove libxi 2:1\.8-1build1 from the signed Ubuntu archive chain')
+        fetched = self.fetched()
+        self.assertIn('https://archive.ubuntu.com/ubuntu/dists/jammy/InRelease', fetched)
+        self.assertFalse([u for u in fetched if 'universe/source/Sources.xz' in u])
+        self.assertEqual(self.record(), [])
+
     def test_a_superseded_pair_absent_from_the_current_indexes_succeeds_through_a_signed_snapshot(self):
         # The window is 2024-01-01 to 2024-02-01: the middle timestamp is
         # 2024-01-16T12:00:00Z, and only a snapshot there lists the pair.
@@ -1083,6 +1123,183 @@ class ArchiveAppImageSources(unittest.TestCase):
         stamps = {u.split('/')[4] for u in self.fetched() if u.startswith('https://snapshot.ubuntu.com/')}
         self.assertEqual(stamps, {'20240101T120001Z'})
 
+    def test_an_invalid_first_snapshot_refuses_at_once_without_using_a_later_valid_one(self):
+        # Integrity failures are fatal in snapshot iteration: the first
+        # timestamp tried (one minute after publication) has an InRelease
+        # signed by another key, and the complete later snapshot inside
+        # the window must not be used to paper over it.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig first snapshot'},
+            timestamp='20240101T000100Z', pocket='jammy-updates',
+        )
+        self.refresh_indexes(
+            self.snapshot / '20240101T000100Z',
+            self.snapshot_registries['20240101T000100Z'],
+            signer='bad',
+        )
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig second snapshot'},
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.refused(
+            result,
+            r'InRelease at https://snapshot\.ubuntu\.com/ubuntu/20240101T000100Z/dists/jammy-updates/InRelease '
+            r'did not verify with the Ubuntu archive keyring',
+        )
+        fetched = self.fetched()
+        self.assertIn(
+            'https://snapshot.ubuntu.com/ubuntu/20240101T000100Z/dists/jammy-updates/InRelease',
+            fetched,
+        )
+        self.assertFalse([u for u in fetched if '20240116T120000Z' in u])
+        self.assertEqual(self.record(), [])
+
+    def test_a_second_complete_current_signed_directory_is_tried_before_launchpad(self):
+        # Two signed current directories list the pair. The first
+        # (jammy/main) serves its .dsc and first file but its later file
+        # is gone (404); the second (jammy-updates/universe) is complete.
+        # Launchpad is unavailable, so success can only come from trying
+        # every matching current directory before asking it at all.
+        self.publish_source('libxi', '2:1.8-1build1', {
+            'libxi_1.8.orig.tar.gz': b'xi orig first current',
+            'libxi_1.8-1build1.debian.tar.xz': b'xi debian first current',
+        }, pocket='jammy', component='main')
+        self.pool_file('libxi', 'libxi_1.8-1build1.debian.tar.xz').unlink()
+        self.publish_source('libxi', '2:1.8-1build1', {
+            'libxi_1.8.orig.tar.gz': b'xi orig second current',
+            'libxi_1.8-1build1.debian.tar.xz': b'xi debian second current',
+        }, pocket='jammy-updates', component='universe')
+        self.hang.write_text('api.launchpad.net\n')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature (jammy-updates)',
+            result.stdout,
+        )
+        data = (self.state / 'assets' / 'libxi_1.8-1build1.tar').read_bytes()
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            members = {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
+        entry = self.current_entry('libxi', '2:1.8-1build1', pocket='jammy-updates', component='universe')
+        published = self.archive / entry['directory']
+        self.assertEqual(members, {f'libxi_1.8-1build1/{p.name}': p.read_bytes() for p in published.iterdir()})
+        fetched = self.fetched()
+        self.assertIn(
+            'https://archive.ubuntu.com/ubuntu/pool/main/libx/libxi/libxi_1.8-1build1.debian.tar.xz',
+            fetched,
+        )
+        self.assertIn(
+            'https://archive.ubuntu.com/ubuntu/pool/universe/libx/libxi/libxi_1.8.orig.tar.gz',
+            fetched,
+        )
+        self.assertFalse([u for u in fetched if 'api.launchpad.net' in u])
+
+    def test_a_deleted_publication_recovers_through_a_signed_snapshot_inside_its_removal_window(self):
+        # A historical Deleted publication with a usable date_published
+        # and no date_superseded: date_removed ends the window, and a
+        # signed snapshot at its middle is still the only proof used.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1', status='Deleted',
+            date_published='2024-01-01T00:00:00+00:00', date_superseded=None,
+            date_removed='2024-02-01T00:00:00+00:00',
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature '
+            '(jammy-updates, snapshot 20240116T120000Z)',
+            result.stdout,
+        )
+        self.assertEqual([(e['source'], e['version']) for e in self.record()], [('libxi', '2:1.8-1build1')])
+
+    def test_a_deleted_publication_without_a_publication_date_is_rejected(self):
+        # Deleted is never accepted on date_removed alone: without a
+        # usable date_published there is no window to search, and no
+        # snapshot is asked for, even though one would list the pair.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1', status='Deleted',
+            date_published=None, date_superseded=None,
+            date_removed='2024-02-01T00:00:00+00:00',
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.refused(result, r'no usable publication window')
+        self.assertIn("date_removed='2024-02-01T00:00:00+00:00'", result.stderr)
+        self.assertFalse([u for u in self.fetched() if 'snapshot.ubuntu.com' in u])
+        self.assertEqual(self.record(), [])
+
+    def test_an_open_window_before_snapshot_coverage_is_tried_from_the_first_covered_timestamp(self):
+        # Ubuntu snapshot coverage starts on 1 March 2023. An open
+        # window published in January 2023 must be intersected with that
+        # coverage: the first usable covered timestamp inside the window
+        # (20230301T000000Z) is tried, and no timestamp before coverage
+        # or outside the window is ever emitted.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20230301T000000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1', status='Published',
+            date_published='2023-01-15T00:00:00+00:00', date_superseded=None,
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature '
+            '(jammy-updates, snapshot 20230301T000000Z)',
+            result.stdout,
+        )
+        stamps = [u.split('/')[4] for u in self.fetched() if u.startswith('https://snapshot.ubuntu.com/')]
+        self.assertTrue(stamps)
+        self.assertIn('20230301T000000Z', stamps)
+        for stamp in stamps:
+            moment = dt.datetime.strptime(stamp, '%Y%m%dT%H%M%SZ').replace(tzinfo=dt.timezone.utc)
+            self.assertGreaterEqual(moment, dt.datetime(2023, 3, 1, tzinfo=dt.timezone.utc))
+            self.assertGreaterEqual(moment, dt.datetime(2023, 1, 15, tzinfo=dt.timezone.utc))
+
+    def test_snapshot_cache_retention_keeps_only_the_active_snapshot_root_and_the_current_archive(self):
+        # As snapshot roots advance, stale snapshot roots leave both
+        # caches; the active root (for its alternate directories) and
+        # the current archive root stay.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('archive_appimage_sources_under_test', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        old_root = f'{module.SNAPSHOT}/20240101T000100Z'
+        active_root = f'{module.SNAPSHOT}/20240116T120000Z'
+        module.INRELEASE_CACHE.update({
+            (module.ARCHIVE, 'jammy'): 'current cleartext',
+            (old_root, 'jammy-updates'): 'stale cleartext',
+            (active_root, 'jammy-updates'): 'active cleartext',
+        })
+        module.SOURCES_CACHE.update({
+            (module.ARCHIVE, 'jammy', 'main'): {},
+            (old_root, 'jammy-updates', 'main'): {},
+            (active_root, 'jammy-updates', 'main'): {},
+        })
+        module.discard_snapshot_caches_except(active_root)
+        self.assertEqual(set(module.INRELEASE_CACHE), {
+            (module.ARCHIVE, 'jammy'),
+            (active_root, 'jammy-updates'),
+        })
+        self.assertEqual(set(module.SOURCES_CACHE), {
+            (module.ARCHIVE, 'jammy', 'main'),
+            (active_root, 'jammy-updates', 'main'),
+        })
+
     def test_a_snapshot_that_never_answers_fails_at_the_snapshot_link(self):
         self.publish_snapshot(
             'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
@@ -1284,10 +1501,15 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
         (self.state / 'assets' / 'gtk_3.0_3.24.33-1ubuntu2.tar').unlink()
         self.pool_file('gtk+3.0', 'gtk+3.0_3.24.33-1ubuntu2.dsc').unlink()
+        result = self.run_script(version='9.8.8')
         self.refused(
-            self.run_script(version='9.8.8'),
+            result,
             r'the signed Ubuntu archive \(jammy\) has no .*gtk\+3\.0_3\.24\.33-1ubuntu2\.dsc \(HTTP 404\)',
         )
+        # The index did list it, so the diagnosis is neutral about the
+        # indexes and names the missing pool file instead.
+        self.assertIn('current signed archive search did not yield a complete source', result.stderr)
+        self.assertNotIn('the current indexes do not list it', result.stderr)
         self.assertIn('gtk+3.0', [e['source'] for e in self.record()])
 
     def test_a_tar_the_record_does_not_name_is_deleted_and_other_assets_stay(self):

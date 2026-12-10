@@ -55,12 +55,50 @@ def start_step():
     return match.group(1)
 
 
-def install_step():
-    """The `Install apt packages` step of action.yml, as text."""
-    text = (ACTION_DIR / "action.yml").read_text()
-    match = re.search(r"\n\s+- name: Install apt packages\n(.*?)(?=\n\s*\n|\Z)", text, re.S)
-    assert match, "action.yml has no Install apt packages step"
-    return match.group(1)
+def install_step(text=None):
+    """The `Install apt packages` step of action.yml, as text.
+
+    Stops at the next step at the same indentation, with or without a blank
+    separator, while preserving blank lines inside the `run: |` block.
+    """
+    if text is None:
+        text = (ACTION_DIR / "action.yml").read_text()
+    lines = text.splitlines()
+    start = None
+    indent = None
+    for idx, line in enumerate(lines):
+        match = re.match(r"^([ ]*)- name: Install apt packages[ ]*$", line)
+        if match:
+            start = idx
+            indent = len(match.group(1))
+            break
+    assert start is not None, "action.yml has no Install apt packages step"
+    next_step = " " * indent + "- "
+    collected = []
+    idx = start + 1
+    while idx < len(lines):
+        line = lines[idx]
+        if line.startswith(next_step):
+            break
+        if not line.strip():
+            nxt = idx + 1
+            while nxt < len(lines) and not lines[nxt].strip():
+                nxt += 1
+            if nxt >= len(lines):
+                break
+            following = lines[nxt]
+            if following.startswith(next_step):
+                break
+            if len(following) - len(following.lstrip(" ")) <= indent:
+                break
+            collected.append(line)
+            idx += 1
+            continue
+        if len(line) - len(line.lstrip(" ")) <= indent:
+            break
+        collected.append(line)
+        idx += 1
+    return "\n".join(collected) + ("\n" if collected else "")
 
 
 def action_input(name):
@@ -236,7 +274,10 @@ class OnlyUpgradeInput(unittest.TestCase):
         )
         installs = [call for call in calls if call.startswith("install ")]
         self.assertEqual(len(installs), 1, calls)
-        self.assertIn("libgtk-3-0", installs[0])
+        self.assertEqual(installs[0].split()[-1], "libgtk-3-0")
+        self.assertEqual(installs[0].split().count("libgtk-3-0"), 1)
+        self.assertNotIn("--only-upgrade", installs[0])
+        self.assertNotIn("--no-remove", installs[0])
 
     def test_skip_update_and_only_upgrade_true_reach_install_without_update(self):
         calls = self.run_real_install_phase("true", only_upgrade=True)
@@ -261,6 +302,43 @@ class OnlyUpgradeInput(unittest.TestCase):
                 self.assertLess(updates[0], installs[0])
                 self.assertNotIn("--no-remove", calls[installs[0]])
                 self.assertNotIn("--only-upgrade", calls[installs[0]])
+
+
+class InstallStepExtraction(unittest.TestCase):
+    def test_stops_at_next_step_after_blank_separator(self):
+        text = "\n".join([
+            "    - name: Install apt packages",
+            "      run: |",
+            "        echo one",
+            "",
+            "        echo two",
+            "",
+            "    - name: Hand back apt archives",
+            "      run: finish",
+            "",
+        ])
+        step = install_step(text)
+        self.assertIn("echo one", step)
+        self.assertIn("\n\n        echo two", step)
+        self.assertNotIn("Hand back apt archives", step)
+        self.assertNotIn("finish", step)
+
+    def test_stops_at_next_step_without_blank_separator(self):
+        text = "\n".join([
+            "    - name: Install apt packages",
+            "      run: |",
+            "        echo one",
+            "",
+            "        echo two",
+            "    - name: Hand back apt archives",
+            "      run: finish",
+        ])
+        step = install_step(text)
+        self.assertIn("echo one", step)
+        self.assertIn("\n\n        echo two", step)
+        self.assertNotIn("Hand back apt archives", step)
+        self.assertNotIn("finish", step)
+        self.assertTrue(step.rstrip().endswith("echo two"))
 
 
 if __name__ == "__main__":

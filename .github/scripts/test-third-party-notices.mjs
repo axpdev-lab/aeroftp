@@ -2913,6 +2913,75 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fs.rmSync(path.join(tmpDir, `dsc/snapshot/${NEXT_SNAPSHOT_TS}`), { recursive: true });
     fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
     rebuildCurrent();
+    // A broken signed snapshot chain is fatal at once: the first in-window
+    // snapshot has an InRelease signed with the wrong key, so a later valid
+    // snapshot must not be tried or used.
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair], { wrongPockets: ['jammy-security'] });
+    buildRepo(`dsc/snapshot/${NEXT_SNAPSHOT_TS}`, [fooPair]);
+    const invalidFirstEntry = { ...snapshotEntry, date_published: '2026-02-01T00:00:00+00:00', date_superseded: '2026-02-01T01:00:00+00:00' };
+    const validSecondEntry = { ...snapshotEntry, date_published: '2026-02-02T00:00:00+00:00', date_superseded: '2026-02-02T01:00:00+00:00' };
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [invalidFirstEntry, validSecondEntry] }));
+    resetFetched();
+    fails(/was published .*signed snapshot verified it \(tried https:\/\/snapshot\.ubuntu\.com\/ubuntu\/20260201T000100Z\/\): .*gpgv rejected its signature/);
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes(NEXT_SNAPSHOT_TS)), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${NEXT_SNAPSHOT_TS}`), { recursive: true });
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // A Deleted primary publication recovers its pair only with a usable
+    // publication date: without one it supplies no candidate, and with one
+    // its removal date ends the window that a signed snapshot must fall in.
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    const deletedEntry = {
+      source_package_name: 'foo',
+      source_package_version: '2:1.7-0ubuntu1',
+      status: 'Deleted',
+      archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+      distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+      pocket: 'Security',
+      component_name: 'universe',
+      date_removed: '2026-04-01T00:00:00+00:00',
+    };
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [deletedEntry] }));
+    resetFetched();
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication of it in the primary archive for jammy:/);
+    assert.ok(!fetchedNow().some((u) => u.includes('snapshot.ubuntu.com')), fetchedNow().join('\n'));
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [{ ...deletedEntry, date_published: '2026-02-01T00:00:00+00:00' }] }));
+    resetFetched();
+    const fromDeleted = run();
+    assert.match(fromDeleted, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // An open publication window that starts before snapshot coverage
+    // (1 March 2023) intersects that coverage at its first covered
+    // timestamp, never at a pre-coverage publication plus 60 seconds.
+    rebuildCurrent({ exclude: ['foo'] });
+    const COVERAGE_TS = '20230301T000000Z';
+    buildRepo(`dsc/snapshot/${COVERAGE_TS}`, [fooPair]);
+    const preCoverageEntry = {
+      source_package_name: 'foo',
+      source_package_version: '2:1.7-0ubuntu1',
+      status: 'Published',
+      archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+      distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+      pocket: 'Security',
+      component_name: 'universe',
+      date_published: '2023-02-01T00:00:00+00:00',
+    };
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [preCoverageEntry] }));
+    resetFetched();
+    const fromCoverage = run();
+    assert.match(fromCoverage, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${COVERAGE_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${COVERAGE_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes('/20230201T')), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${COVERAGE_TS}`), { recursive: true });
+    rebuildCurrent();
     // The verified cache: a run appends each pair it verified live through
     // the signed chain, as archive. A later run takes those pairs from it
     // without the network, says so, and writes none of them again. Legacy
