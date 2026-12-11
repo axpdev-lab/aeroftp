@@ -41482,6 +41482,13 @@ async fn cmd_rm(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
+    // `build_filter` drops an age it cannot parse (`.ok()`), so
+    // `rm -rf --max-age=-1d` used to delete every file. Stop here, before
+    // any connection, and delete nothing. `main` refuses the same value.
+    if let Some(error) = invalid_global_filter(cli) {
+        print_error(format, &error, 5);
+        return 5;
+    }
     let (mut provider, initial_path) = match create_and_connect(url, cli, format).await {
         Ok(v) => v,
         Err(code) => return code,
@@ -104827,6 +104834,55 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 cli.exclude_from
             );
         }
+    }
+
+    /// `rm -rf --max-age=-1d` used to reach `build_filter`, where `.ok()`
+    /// dropped the age and the command deleted every older file. The command
+    /// stops first: exit 5, and the tree is not touched.
+    #[test]
+    fn rm_rf_with_an_invalid_max_age_deletes_nothing() {
+        let remote = MemTreeProvider {
+            mutable: true,
+            stat_listed: true,
+            ..MemTreeProvider::tree(&[("old.log", 4)])
+        };
+        let deletes = Arc::clone(&remote.delete_attempts);
+        let code = run_against_remote(remote, || async {
+            let cli = Cli::try_parse_from([
+                "aeroftp",
+                "rm",
+                "-rf",
+                "--max-age=-1d",
+                "memory://bucket",
+                "/root",
+            ])
+            .expect("rm -rf --max-age=-1d parses");
+            assert_eq!(cli.max_age.as_deref(), Some("-1d"));
+            let (url, path, recursive, force, dry_run) = match &cli.command {
+                Commands::Rm {
+                    url,
+                    path,
+                    recursive,
+                    force,
+                    dry_run,
+                } => (url.clone(), path.clone(), *recursive, *force, *dry_run),
+                _ => panic!("rm -rf did not parse as rm"),
+            };
+            assert!(recursive && force && !dry_run);
+            cmd_rm(
+                &url,
+                &path,
+                recursive,
+                force,
+                dry_run,
+                &cli,
+                OutputFormat::Json,
+            )
+            .await
+        });
+        let deleted = deletes.lock().expect("delete log").clone();
+        assert_eq!(code, 5, "{deleted:?}");
+        assert!(deleted.is_empty(), "{deleted:?}");
     }
 
     /// `parse_age_filter` refuses what used to saturate silently.
