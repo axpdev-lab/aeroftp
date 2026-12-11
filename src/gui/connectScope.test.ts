@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 import { expect, it, vi } from 'vitest';
 import { ConnectScope } from './connectScope';
+import { accountChangeGeneration } from '../utils/userPartitions';
 function deferred<T>() {
     let resolve!: (value: T) => void;
     const promise = new Promise<T>(yes => { resolve = yes; });
@@ -36,4 +37,12 @@ it('propagates parent Stop to an account-scoped child without dispatching more w
     const parent = new ConnectScope(); const child = parent.checked(async () => {}); const backend = vi.fn();
     parent.cancel(new Error('Stop'));
     await expect(child.step(backend)).rejects.toThrow('CONNECT_CANCELLED'); expect(backend).not.toHaveBeenCalled();
+});
+
+it('takes the account generation when the connect begins, and its checked child keeps it', () => {
+    // A scope made with no generation takes the current one; a checked child
+    // (the controller's account-checked scope) began with its parent.
+    expect(new ConnectScope().accountAt).toBe(accountChangeGeneration());
+    const parent = new ConnectScope(undefined, undefined, undefined, 7);
+    expect(parent.checked(async () => {}).accountAt).toBe(7);
 });

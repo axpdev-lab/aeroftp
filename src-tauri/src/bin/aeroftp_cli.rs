@@ -14386,6 +14386,8 @@ fn load_active_user_profiles_with_account(
     cli: &Cli,
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
 ) -> Result<(Vec<serde_json::Value>, Option<i64>), String> {
+    #[cfg(test)]
+    tests::PROFILE_LIST_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let target = profile_target(cli, store)?;
     load_profiles_of_with_account(cli, store, &target)
 }
@@ -33008,15 +33010,18 @@ async fn connect_with_base_path(
 > {
     // The saved profile this connect resolved, kept for the Jianguoyun
     // `dav` probe before the provider is built (`settle_before_connect`
-    // below). A synthesized profile is not a saved one and never records an
-    // answer.
+    // below), with the account its list was read under: the answer is
+    // recorded there, whatever account another process makes active
+    // meanwhile. A synthesized profile is not a saved one and never records
+    // an answer.
     let mut saved_profile_for_settle: Option<serde_json::Value> = None;
+    let mut settle_account: Option<i64> = None;
 
     // Check if the selected profile points to an OAuth provider - handle separately
     // Uses the same strict matching as profile_to_provider_config (exact → ID → disambiguated substring)
     if let Some(profile_name) = profile_override {
         if let Ok(store) = open_vault(cli) {
-            if let Ok(profiles) = load_active_user_profiles(cli, &store) {
+            if let Ok((profiles, account)) = load_active_user_profiles_with_account(cli, &store) {
                 {
                     // The same matcher every other `--profile` reader uses:
                     // 1-based index (0 is no profile), exact name, exact id,
@@ -33034,6 +33039,7 @@ async fn connect_with_base_path(
                     if let Some(profile) = matched {
                         if synth_profile.is_none() {
                             saved_profile_for_settle = Some(profile.clone());
+                            settle_account = account;
                         }
                         let metadata = ConnectMetadata::from_profile(&profile);
                         let protocol = profile
@@ -33172,11 +33178,15 @@ async fn connect_with_base_path(
     // to this in-memory copy. The provider is then built on the settled
     // start folder, so its `server_root` opens where the files are; a `cd`
     // after connect could never move that root.
-    if let Some(profile) = saved_profile_for_settle.as_mut() {
+    // A list the legacy blob served (its account unknown, `None`) is not
+    // probed: its answer would have no list of its own to go to.
+    if let (Some(profile), Some(account)) = (saved_profile_for_settle.as_mut(), settle_account) {
         if let Ok(store) = open_vault(cli) {
-            let user_id = scoped_credential_user_id(cli, &store);
             let settled = ftp_client_gui_lib::jianguoyun_dav_folder::settle_before_connect(
-                &config, &store, user_id, profile,
+                &config,
+                &store,
+                Some(account),
+                profile,
             )
             .await;
             // On this path `path` is always the profile's own start folder
@@ -33184,7 +33194,7 @@ async fn connect_with_base_path(
             // types is joined to the returned base by the caller, never read
             // here. So a certain answer moves both the provider root and the
             // base to the settled start.
-            if settled.is_some() {
+            if settled.probed {
                 if let Ok(start) = profile_connect_start(profile) {
                     config.initial_path = Some(start.clone());
                     path = start;
@@ -89543,6 +89553,216 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::a_cli_connect_that_learns_absent_opens_the_account_root",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A WebDAV endpoint at `/dav` whose account has no `dav` folder: `/dav`
+    /// is a collection, both stat forms of `/dav/dav` answer 404.
+    async fn serve_dav_without_a_dav_folder() -> std::net::SocketAddr {
+        let collection = |href: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+            )
+        };
+        let mut script = std::collections::HashMap::new();
+        for path in ["/dav", "/dav/"] {
+            script.insert((path.to_string(), "0".to_string()), collection(path));
+            script.insert((path.to_string(), "1".to_string()), collection(path));
+        }
+        let script = std::sync::Arc::new(script);
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let script = script.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let depth = headers
+                        .get("depth")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    match script.get(&(uri.path().to_string(), depth)) {
+                        Some(body) => {
+                            (axum::http::StatusCode::MULTI_STATUS, body.clone()).into_response()
+                        }
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// A held profile list never holds the CLI connect (review on #1712): the
+    /// probe's answer waits for the list lock on its own thread for at most
+    /// `RECORD_WAIT` before the connect goes on, far below the lock's own
+    /// minute; the answer lands once the lock is released.
+    #[test]
+    fn a_held_profile_list_never_holds_the_cli_connect() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_HELD_LIST_CONNECT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let addr = serve_dav_without_a_dav_folder().await;
+                    let profile = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                        "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        "jianguoyunDavFolder": "present",
+                    });
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        alice,
+                        std::slice::from_ref(&profile),
+                    )
+                    .unwrap();
+                    up::store_credential_for_user(&store, alice, "server_srv_dav", "server", "pw")
+                        .unwrap();
+                    let held =
+                        up::ProfileListLock::acquire_for_path(&up::cli_db_path().unwrap()).unwrap();
+                    let started = std::time::Instant::now();
+                    connect_with_base_path("", &cli, Some("dav"), OutputFormat::Text, false, None)
+                        .await
+                        .unwrap_or_else(|code| panic!("connect failed with exit code {code}"));
+                    let waited = started.elapsed();
+                    assert!(
+                        waited
+                            < ftp_client_gui_lib::jianguoyun_dav_folder::RECORD_WAIT
+                                + std::time::Duration::from_secs(8),
+                        "the connect waited {waited:?} on a held profile list"
+                    );
+                    let field = || {
+                        up::cli_list_server_profiles_for_user(&store, alice).unwrap()[0]
+                            ["jianguoyunDavFolder"]
+                            .clone()
+                    };
+                    assert_eq!(
+                        field(),
+                        "present",
+                        "nothing is written while the lock is held"
+                    );
+                    drop(held);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while field() != "absent" {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the answer never landed"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_held_profile_list_never_holds_the_cli_connect",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The probe's answer goes to the account the profile was read under:
+    /// another process switches the active account from Alice to Bob after
+    /// this command resolved its account, and the answer still lands in
+    /// Alice's profile only; Bob's profile with the same id keeps its own
+    /// (review on #1712).
+    #[test]
+    fn a_cli_dav_answer_lands_in_the_account_its_profile_was_read_from() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DAV_ANSWER_ACCOUNT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::cli_set_active_user(&store, alice).unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let addr = serve_dav_without_a_dav_folder().await;
+                    let profile = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                        "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        "jianguoyunDavFolder": "present",
+                    });
+                    for account in [alice, bob] {
+                        up::cli_replace_server_profiles_for_user(
+                            &store,
+                            account,
+                            std::slice::from_ref(&profile),
+                        )
+                        .unwrap();
+                        up::store_credential_for_user(
+                            &store,
+                            account,
+                            "server_srv_dav",
+                            "server",
+                            "pw",
+                        )
+                        .unwrap();
+                    }
+                    // This command resolves its account (Alice), then another
+                    // process makes Bob active.
+                    assert_eq!(profile_target(&cli, &store).unwrap().id, alice);
+                    up::cli_set_active_user(&store, bob).unwrap();
+                    connect_with_base_path("", &cli, Some("dav"), OutputFormat::Text, false, None)
+                        .await
+                        .unwrap_or_else(|code| panic!("connect failed with exit code {code}"));
+                    let field = |account| {
+                        up::cli_list_server_profiles_for_user(&store, account).unwrap()[0]
+                            ["jianguoyunDavFolder"]
+                            .clone()
+                    };
+                    assert_eq!(
+                        field(alice),
+                        "absent",
+                        "the answer lands in Alice's profile"
+                    );
+                    assert_eq!(field(bob), "present", "Bob's profile is left as it was");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_dav_answer_lands_in_the_account_its_profile_was_read_from",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),

@@ -33,6 +33,12 @@ describe('App Jianguoyun dav probe wiring', () => {
         expect(app.slice(Math.max(0, at - 400), at)).toContain(`const ${endpoint} = connectEndpoint(${params});`);
         expect(block).toContain(`invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: ${endpoint}, connectToken: probeToken })`);
         expect(block).toContain(`endpoint: ${endpoint},`);
+        // The profile read is bound to the account the connect began in: the
+        // saved path's scope took it at the click, the Quick Connect path at
+        // its own start, and the helper reads the generation again after the
+        // list (a switch since cancels the connect).
+        const began = bound === 'qcBound' ? 'accountAtStart' : 'connectScope.accountAt';
+        expect(block).toContain(`account: { before: ${began}, now: accountChangeGeneration },`);
         expect(app.slice(Math.max(0, at - 120), at)).toContain(`${bound} = await`);
         // The attempt is held before the helper and released only on its
         // failure (a connect takes it over otherwise), on both paths.
@@ -52,6 +58,13 @@ describe('App Jianguoyun dav probe wiring', () => {
 // The sequence both connects run, exercised for real: the profile read is
 // blocked until the settle promise resolves, and a certain "present" answer
 // keeps the written `/dav` start folder even before the record lands.
+it('the Quick Connect path takes the account generation when it begins', () => {
+    const start = app.indexOf('  const connectToFtpImpl = async (');
+    const head = app.slice(start, app.indexOf('resolveSavedKeepWritten(', start));
+    expect(head).toContain('const accountAtStart = accountChangeGeneration();');
+    expect(head.indexOf('const accountAtStart')).toBeLessThan(head.indexOf('await '));
+});
+
 describe('resolveSavedKeepWritten as the connects use it', () => {
     const davProfile = {
         id: 'srv_dav', name: 'Dav', host: 'https://dav.jianguoyun.com/dav', port: 443,
@@ -62,7 +75,7 @@ describe('resolveSavedKeepWritten as the connects use it', () => {
         let release!: (answer: boolean | null) => void;
         const settle = vi.fn(() => new Promise<boolean | null>((resolve) => { release = resolve; }));
         const loadProfiles = vi.fn(async () => [davProfile]);
-        const pending = resolveSavedKeepWritten('srv_dav', { settle, loadProfiles, endpoint: connectEndpoint(davProfile) });
+        const pending = resolveSavedKeepWritten('srv_dav', { settle, loadProfiles, endpoint: connectEndpoint(davProfile), account: { before: 2, now: () => 2 } });
         await Promise.resolve();
         expect(loadProfiles).not.toHaveBeenCalled();
         release(true);

@@ -73,6 +73,10 @@ pub fn resource_templates() -> Vec<Value> {
 }
 
 /// Read a resource by URI. Returns `Some((mime, text))` or `None` if not found.
+/// The profile resources read the saved profiles as they are now
+/// ([`current_profiles`]), so a value a connect changed since the server
+/// started (the start folder a Jianguoyun `dav` answer chooses) is the one
+/// reported, never the startup snapshot `profiles`.
 pub async fn read_resource(
     uri: &str,
     profiles: &[Value],
@@ -80,6 +84,12 @@ pub async fn read_resource(
     pool: &ConnectionPool,
 ) -> Option<(String, String)> {
     let mime = "application/json".to_string();
+    let current = if uri.starts_with("aeroftp://profiles") {
+        current_profiles(profiles, super::load_safe_profiles)
+    } else {
+        profiles.to_vec()
+    };
+    let profiles = current.as_slice();
 
     if uri == "aeroftp://profiles" {
         let text = serde_json::to_string_pretty(&json!({
@@ -135,6 +145,16 @@ pub async fn read_resource(
     }
 
     None
+}
+
+/// The saved profiles as `read` gives them now, or the startup `snapshot`
+/// when they cannot be read (a vault closed since): a resource read reports
+/// the profiles as they are, not as they were when the server started.
+fn current_profiles(
+    snapshot: &[Value],
+    read: impl FnOnce() -> Result<Vec<Value>, String>,
+) -> Vec<Value> {
+    read().unwrap_or_else(|_| snapshot.to_vec())
 }
 
 /// Protocol capabilities matrix.
@@ -260,6 +280,65 @@ fn profile_with_transfer_capabilities(profile: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A profile resource reports the start folder the saved profile opens
+    /// at now: read before a Jianguoyun `dav` answer is saved it is the
+    /// account root, read after it the real `dav` folder, though the server
+    /// started (and took its snapshot) before the answer (review on #1712).
+    #[tokio::test]
+    async fn a_profile_resource_reports_the_start_folder_saved_since_startup() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::resources::tests::a_profile_resource_reports_the_start_folder_saved_since_startup",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        let _guard = crate::user_partitions::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic mcp resource fixture").unwrap();
+        CredentialStore::unlock_with_master("synthetic mcp resource fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        let profile = json!({
+            "id": "srv_dav", "name": "dav", "protocol": "webdav", "providerId": "jianguoyun",
+            "host": "https://dav.jianguoyun.com/dav", "username": "a@b.c", "initialPath": "/dav/",
+        });
+        store
+            .store(
+                "config_server_profiles",
+                &serde_json::to_string(&vec![profile.clone()]).unwrap(),
+            )
+            .unwrap();
+        let snapshot = super::super::load_safe_profiles().unwrap();
+        let pool = ConnectionPool::new(1, std::time::Duration::from_secs(60));
+        let start_folder =
+            |text: String| serde_json::from_str::<Value>(&text).unwrap()["startFolder"].clone();
+        let read = || async {
+            read_resource("aeroftp://profiles/srv_dav", &snapshot, &None, &pool)
+                .await
+                .unwrap()
+                .1
+        };
+        assert_eq!(start_folder(read().await), json!("/"));
+        assert_eq!(
+            crate::jianguoyun_dav_folder::record(&store, None, &profile, true),
+            Ok(crate::jianguoyun_dav_folder::Recorded::Written)
+        );
+        assert_eq!(start_folder(read().await), json!("/dav/"));
+        let list = read_resource("aeroftp://profiles", &snapshot, &None, &pool)
+            .await
+            .unwrap()
+            .1;
+        assert_eq!(
+            serde_json::from_str::<Value>(&list).unwrap()["profiles"][0]["startFolder"],
+            json!("/dav/")
+        );
+        // A vault that cannot be read leaves the snapshot.
+        assert_eq!(
+            current_profiles(&snapshot, || Err("closed".to_string())),
+            snapshot
+        );
+        CredentialStore::clear_cache();
+    }
 
     #[test]
     fn capabilities_resource_includes_transfer_limits() {

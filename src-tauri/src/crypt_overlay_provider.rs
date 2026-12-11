@@ -2653,6 +2653,19 @@ pub fn resolve_profile_keyfile_digest(
     )
 }
 
+/// [`resolve_profile_keyfile_digest`] for the account `user_id` (the one a
+/// connection was built under), whichever account is active now.
+pub(crate) fn resolve_profile_keyfile_digest_for(
+    store: &crate::credential_store::CredentialStore,
+    user_id: Option<i64>,
+    profile_id: &str,
+) -> Result<Option<[u8; 32]>, String> {
+    resolve_profile_keyfile_digest_in_scope(
+        &crate::profile_auth::AuthScope { store, user_id },
+        profile_id,
+    )
+}
+
 fn resolve_profile_keyfile_digest_in_scope(
     scope: &crate::profile_auth::AuthScope<'_>,
     profile_id: &str,

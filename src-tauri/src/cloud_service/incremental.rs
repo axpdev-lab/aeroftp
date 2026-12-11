@@ -1303,6 +1303,7 @@ impl CloudService {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            dav_folder: self.dav_folder.as_ref().map(|target| target.opened.clone()),
             history_only_keys: Default::default(),
             read_seq: index.read_seq,
         };

@@ -1,5 +1,6 @@
 import type { ServerProfile } from '../types';
-import { isConnectCancelledError } from './connectCancel';
+import { CONNECT_CANCELLED_MARKER, isConnectCancelledError } from './connectCancel';
+import { loadedWebdavScheme } from './profileSecurity';
 import { expandUsernameInPath } from './usernameTemplate';
 
 /** Hosted Nextcloud presets whose WebDAV root profiles saved as start folder. */
@@ -152,6 +153,16 @@ export interface SavedKeepWrittenDeps {
     /** How long to wait for `settle` before reading it as unknown
      *  (default [`SETTLE_WAIT_LIMIT_MS`]). */
     settleWaitMs?: number;
+    /**
+     * The account the connect belongs to: `before` is
+     * `accountChangeGeneration()` taken when the connect started, `now`
+     * reads it again. The settle and the profile list are the active
+     * account's, so a switch or lock since the connect started (or still
+     * running when it started, an odd generation) would pair the other
+     * account's profile, answer and encrypted-folder binding with this
+     * connect's own parameters: the connect is cancelled instead.
+     */
+    account: { before: number; now: () => number };
 }
 
 /**
@@ -162,33 +173,79 @@ export interface SavedKeepWrittenDeps {
 export const SETTLE_WAIT_LIMIT_MS = 30_000;
 
 /**
- * The endpoint a Jianguoyun `dav` answer is about: server URL, the port the
- * connection uses and user name. Mirrors `jianguoyun_dav_folder::endpoint_of`
- * in Rust, and is what the GUI sends the settle command as
- * `expectedEndpoint`. A URL with a scheme names its own port and the port
- * field is ignored (null); a URL without one is joined to the field, a
- * missing or zero field being the default 443 (`endpoint_port`).
+ * The endpoint a Jianguoyun `dav` answer is about, as a connect's parameters
+ * or a saved profile give it: server URL, port, the WebDAV scheme the connect
+ * uses (`webdavScheme` under every spelling the loader reads) and user name.
+ * The GUI sends it to the settle command as `expectedEndpoint`, where Rust
+ * compares it ([`endpointUrl`]'s twin `jianguoyun_dav_folder::endpoint_url`).
  */
 export interface ConnectEndpoint {
     host: string | null;
     port: number | null;
+    scheme: string | null;
     username: string | null;
 }
 
 /** The [`ConnectEndpoint`] of a connect's parameters or of a saved profile. */
 export const connectEndpoint = (
-    source: { server?: string | null; host?: string | null; port?: number | null; username?: string | null },
-): ConnectEndpoint => {
-    const host = source.server ?? source.host ?? null;
-    return {
-        host,
-        port: host === null || host.includes('://') ? null : (source.port || 443),
-        username: source.username ?? null,
+    source: {
+        server?: string | null;
+        host?: string | null;
+        port?: number | null;
+        username?: string | null;
+        options?: object | null;
+    },
+): ConnectEndpoint => ({
+    host: source.server ?? source.host ?? null,
+    port: source.port ?? null,
+    scheme: loadedWebdavScheme(source.options) ?? null,
+    username: source.username ?? null,
+});
+
+/**
+ * The URL a WebDAV connection to `endpoint` opens, in one canonical
+ * spelling; mirrors `jianguoyun_dav_folder::endpoint_url` in Rust. A server
+ * URL with a scheme names its own scheme (`webdav`/`dav` read as `http`,
+ * `webdavs`/`davs` as `https`) and port, and the separate fields are
+ * ignored; one without takes the scheme field (`http` or `https`, else the
+ * default for the port: `https` for 443, `http` for 80, `auto` for any
+ * other) and the port field, missing or zero being 443. The scheme and the
+ * host name are folded to lower case; a user name, path or query around them
+ * stays as written.
+ */
+export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
+    if (endpoint.host === null) return null;
+    const host = endpoint.host.trim();
+    const split = (rest: string): [string, string] => {
+        const found = rest.search(/[/?#]/);
+        const end = found < 0 ? rest.length : found;
+        const authority = rest.slice(0, end);
+        const nameStart = authority.lastIndexOf('@') + 1;
+        return [authority.slice(0, nameStart) + authority.slice(nameStart).toLowerCase(), rest.slice(end)];
     };
+    const schemeAt = host.indexOf('://');
+    if (schemeAt >= 0) {
+        const written = host.slice(0, schemeAt).toLowerCase();
+        const scheme = ['http', 'webdav', 'dav'].includes(written)
+            ? 'http'
+            : ['https', 'webdavs', 'davs'].includes(written)
+                ? 'https'
+                : written;
+        const [authority, path] = split(host.slice(schemeAt + 3));
+        return `${scheme}://${authority}${path}`;
+    }
+    const port = endpoint.port || 443;
+    const chosen = endpoint.scheme?.toLowerCase();
+    const scheme = chosen === 'http' || chosen === 'https'
+        ? chosen
+        : port === 443 ? 'https' : port === 80 ? 'http' : 'auto';
+    const [authority, path] = split(host);
+    return `${scheme}://${authority}:${port}${path}`;
 };
 
-const sameEndpoint = (a: ConnectEndpoint, b: ConnectEndpoint): boolean =>
-    a.host === b.host && a.port === b.port && a.username === b.username;
+/** Whether two endpoints open the same URL as the same user. */
+export const sameEndpoint = (a: ConnectEndpoint, b: ConnectEndpoint): boolean =>
+    endpointUrl(a) === endpointUrl(b) && a.username === b.username;
 
 /**
  * The keep-written answer for a saved-profile connect: the server is asked
@@ -221,6 +278,9 @@ export const resolveSavedKeepWritten = async (
         })
         .finally(() => clearTimeout(timer));
     const profiles = await deps.loadProfiles().catch(() => null);
+    if (deps.account.before % 2 !== 0 || deps.account.now() !== deps.account.before) {
+        throw new Error(CONNECT_CANCELLED_MARKER);
+    }
     const profile = profiles?.find((p) => p.id === savedServerId);
     if (profile) {
         const stored = sameEndpoint(connectEndpoint(profile), deps.endpoint);
@@ -254,6 +314,20 @@ export const profileStartAndScope = (
 };
 
 /**
+ * [`profileKeepsWrittenStart`] of a saved profile for a connection to
+ * `endpoint`: its stored `jianguoyunDavFolder` answer is read only when the
+ * profile names that endpoint ([`sameEndpoint`]), as the connect reads it
+ * ([`resolveSavedKeepWritten`]); an enabled binding keeps the folder
+ * whatever the endpoint.
+ */
+export const profileKeepsWrittenStartAt = (
+    profile: Pick<ServerProfile, 'aeroCryptOverlay'> & Partial<Pick<ServerProfile, 'jianguoyunDavFolder' | 'host' | 'port' | 'username' | 'options'>>,
+    endpoint: ConnectEndpoint,
+): boolean => profileKeepsWrittenStart(
+    sameEndpoint(connectEndpoint(profile), endpoint) ? profile : { aeroCryptOverlay: profile.aeroCryptOverlay },
+);
+
+/**
  * The folder a used-storage scan of a saved profile starts at: the start
  * folder the connection opens, `/` when that is the root.
  */
@@ -264,3 +338,21 @@ export const profileScanRoot = (
     host: string | null | undefined,
     keepWritten: boolean,
 ): string => startAndScope(resolvedInitialPath, null, providerId, username, host, keepWritten).start || '/';
+
+/**
+ * The folder a used-storage scan of `profile` starts at over the live
+ * connection `live`: the stored `dav` answer counts only when the profile
+ * names the endpoint that connection opened ([`profileKeepsWrittenStartAt`]),
+ * so a connection to another port, scheme or user scans what it opened.
+ */
+export const liveProfileScanRoot = (
+    resolvedInitialPath: string,
+    profile: Parameters<typeof profileKeepsWrittenStartAt>[0] & Partial<Pick<ServerProfile, 'providerId'>>,
+    live: Parameters<typeof connectEndpoint>[0],
+): string => profileScanRoot(
+    resolvedInitialPath,
+    profile.providerId,
+    live.username,
+    profile.host,
+    profileKeepsWrittenStartAt(profile, connectEndpoint(live)),
+);

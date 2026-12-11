@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+import { accountChangeGeneration } from '../utils/userPartitions';
+
 /** Internal lifetime only: never carries a profile, credential or request args. */
 export class ConnectScope {
     private cancellation: Error | undefined;
     private readonly callbacks = new Set<() => void>();
-    constructor(private readonly guard: () => void = () => {}, private readonly check?: () => Promise<void>, readonly brokerId?: string) {}
+    /**
+     * `accountChangeGeneration()` when the connect began (the click, or the
+     * controller's request): a step that reads the active account's data
+     * can tell whether that account is still the one the connect began in.
+     */
+    readonly accountAt: number;
+    constructor(private readonly guard: () => void = () => {}, private readonly check?: () => Promise<void>, readonly brokerId?: string, accountAt?: number) {
+        this.accountAt = accountAt ?? accountChangeGeneration();
+    }
     assert(): void {
         if (this.cancellation) throw this.cancellation;
         this.guard();
@@ -42,7 +52,7 @@ export class ConnectScope {
     }
     /** Share cancellation with the controller while adding an account check. */
     checked(check: () => Promise<void>): ConnectScope {
-        const child = new ConnectScope(() => this.assert(), check, this.brokerId);
+        const child = new ConnectScope(() => this.assert(), check, this.brokerId, this.accountAt);
         const remove = this.onCancel(() => child.cancel(new Error('CONNECT_CANCELLED')));
         // The parent owns this child's lifetime; no credential data is retained.
         child.onCancel(remove);

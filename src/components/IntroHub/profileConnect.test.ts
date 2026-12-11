@@ -22,7 +22,7 @@ vi.mock('../../utils/serverProfileStore', () => ({
     savedProfilesGeneration: () => 0, PROFILES_CHANGED_EVENT: 'aeroftp-profiles-changed',
     SERVERS_IMPORTED_EVENT: 'aeroftp-servers-imported',
 }));
-vi.mock('../../utils/userPartitions', () => ({ getUnlockStatus: async () => ({ ...state.status }), listUsers: async () => [] }));
+vi.mock('../../utils/userPartitions', () => ({ getUnlockStatus: async () => ({ ...state.status }), listUsers: async () => [], accountChangeGeneration: () => 0 }));
 vi.mock('../../utils/favoriteServers', () => ({ loadFavoriteServers: async () => [], saveFavoriteServers: vi.fn() }));
 vi.mock('../../utils/serverGroups', () => ({ loadServerGroups: async () => [], saveServerGroups: vi.fn(), newServerGroupId: vi.fn(), pruneServerFromGroups: vi.fn(), reorderServerGroups: vi.fn() }));
 vi.mock('../../hooks/useActivityLog', () => ({ useActivityLog: () => ({ log: vi.fn() }) }));

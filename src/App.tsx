@@ -586,7 +586,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { connectEndpoint, profileKeepsWrittenStart, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, startAndScope } from './utils/legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, startAndScope } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
 
@@ -4393,7 +4393,7 @@ const App: React.FC = () => {
             // The start folder the connection opens, `/` for a stripped root:
             // falling back to the legacy path scanned the root a second time
             // below itself (`/remote.php/dav/files/<user>/` twice).
-            profileRoot: profileScanRoot(resolved ?? prof.initialPath, prof.providerId, cp.username, prof.host, profileKeepsWrittenStart(prof)),
+            profileRoot: liveProfileScanRoot(resolved ?? prof.initialPath, prof, cp),
           });
         }
         const m = prof.options?.manualTotalBytes;
@@ -9093,6 +9093,9 @@ const App: React.FC = () => {
     // the branches below that swallow a failed listing (rather than throwing out
     // of here) test it before they go on to build the session.
     const connectEpoch = connectAbortEpochRef.current;
+    // The account this connect began in: the saved profile it reads after
+    // the Jianguoyun settle must still be that account's.
+    const accountAtStart = accountChangeGeneration();
     // The connect phase this connect belongs to (`asConnectPhase` began it):
     // one a newer phase overtook during a preflight neither ends the newer
     // connection nor sends its own (`trackedConnect`).
@@ -9545,6 +9548,7 @@ const App: React.FC = () => {
               settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: qcEndpoint, connectToken: probeToken }),
               loadProfiles: () => loadSavedServerProfiles(),
               endpoint: qcEndpoint,
+              account: { before: accountAtStart, now: accountChangeGeneration },
             });
             if (attemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
           } catch (error) {
@@ -22409,6 +22413,7 @@ const App: React.FC = () => {
                           settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: savedEndpoint, connectToken: probeToken }),
                           loadProfiles: () => loadSavedServerProfiles(),
                           endpoint: savedEndpoint,
+                          account: { before: connectScope.accountAt, now: accountChangeGeneration },
                         }));
                         if (attemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
                       } catch (error) {

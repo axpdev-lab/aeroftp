@@ -115,6 +115,10 @@ pub(crate) struct OpenedCloudProvider {
     /// before any folder was placed; `None` for the providers that log in
     /// through an app (OAuth), which have no starting folder to place.
     pub endpoint: Option<String>,
+    /// Where an old-preset Jianguoyun profile opens for this run
+    /// ([`dav_folder_target`]): a baseline made in the other folder is never
+    /// reused. `None` for every other connection.
+    pub dav_folder: Option<crate::sync::DavFolderTarget>,
 }
 
 impl OpenedCloudProvider {
@@ -822,6 +826,27 @@ fn identity_root(profile: &serde_json::Value, remote_folder: &str) -> Result<Str
     })
 }
 
+/// Where a saved profile the Jianguoyun `dav` probe applies to
+/// (`jianguoyun_dav_folder::needs_probe`) opens: the folder its settled
+/// answer opens (`settled_start`, as `profile_root` reads it), and the one it
+/// opened before the probe existed, with no answer stored. `None` for any
+/// other profile, and for one whose start folder cannot be filled (its
+/// connect is refused first).
+fn dav_folder_target(profile: &serde_json::Value) -> Option<crate::sync::DavFolderTarget> {
+    if !crate::jianguoyun_dav_folder::needs_probe(profile) {
+        return None;
+    }
+    let folder = filled_starting_folder(profile).ok()?;
+    let mut unanswered = profile.clone();
+    if let Some(fields) = unanswered.as_object_mut() {
+        fields.remove(crate::jianguoyun_dav_folder::FIELD);
+    }
+    Some(crate::sync::DavFolderTarget {
+        opened: settled_start(profile, &folder),
+        before_probe: settled_start(&unanswered, &folder),
+    })
+}
+
 /// Appended to the identity root of a profile the Jianguoyun `dav` probe
 /// applies to ([`identity_root`]). Never a path: the identity root only
 /// feeds the AeroCloud identity digest.
@@ -1331,6 +1356,7 @@ async fn create_via_factory(
             .and_then(|v| v.as_str())
             .map(str::to_string),
         endpoint: Some(endpoint),
+        dav_folder: profile.as_ref().and_then(dav_folder_target),
     })
 }
 
@@ -1436,6 +1462,7 @@ async fn open_yandex_oauth(
         account: None,
         profile_id: Some(profile_id.to_string()).filter(|id| !id.trim().is_empty()),
         endpoint: None,
+        dav_folder: None,
     })
 }
 
@@ -1544,6 +1571,7 @@ fn opened_oauth(provider: Box<dyn StorageProvider>, app: &OAuthApp) -> OpenedClo
         account: None,
         profile_id: Some(app.profile_id.clone()).filter(|id| !id.trim().is_empty()),
         endpoint: None,
+        dav_folder: None,
     }
 }
 

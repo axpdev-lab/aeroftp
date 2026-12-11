@@ -3376,6 +3376,12 @@ pub struct SyncIndex {
     /// deletions rest on its own receipts, and every older index record none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_identity: Option<String>,
+    /// The folder an old-preset Jianguoyun profile opened, as its `dav`
+    /// probe settled it, for the AeroCloud run that published this index;
+    /// see [`history_serves_dav_folder`]. None for any other profile, and on
+    /// an index written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dav_folder: Option<String>,
     /// File states at time of last sync (key = relative_path)
     pub files: HashMap<String, SyncIndexEntry>,
     /// Remote spelling of a key whose sides differ. Empty when every saved
@@ -3444,10 +3450,61 @@ impl SyncIndex {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            dav_folder: None,
             history_only_keys: Default::default(),
             read_seq: None,
         }
     }
+}
+
+/// Where an old-preset Jianguoyun profile (one the `dav` probe applies to,
+/// `jianguoyun_dav_folder::needs_probe`) opens for one AeroCloud run: the
+/// folder its settled answer opens, and the one it opened before the probe
+/// existed (the account root).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DavFolderTarget {
+    pub opened: String,
+    pub before_probe: String,
+}
+
+/// Whether a history whose run opened `recorded` (its
+/// [`SyncIndex::dav_folder`]) may be the baseline of a run that opens
+/// `current`. The saved `dav` answer moves the folder such a profile opens
+/// between the account root and the real `dav` folder under the same
+/// configured paths and profile id, so a history serves only the folder it
+/// was made in: one recorded serves that folder, one written before the
+/// folder was recorded serves the folder the profile opened then. A run of
+/// any other profile (`current` None) is served as before, except by a
+/// history a probed run made.
+pub fn history_serves_dav_folder(
+    recorded: Option<&str>,
+    current: Option<&DavFolderTarget>,
+) -> bool {
+    match (recorded, current) {
+        (Some(recorded), Some(current)) => recorded == current.opened,
+        (None, Some(current)) => current.opened == current.before_probe,
+        (Some(_), None) => false,
+        (None, None) => true,
+    }
+}
+
+/// [`recovery_only_view`] for a history [`history_serves_dav_folder`] refuses:
+/// the baseline of another folder is never compared with this one's
+/// listing, while an interrupted intent pending on the pair stays fenced.
+pub fn bind_index_to_dav_folder(
+    index: Option<SyncIndex>,
+    current: Option<&DavFolderTarget>,
+) -> Option<SyncIndex> {
+    let index = index?;
+    if history_serves_dav_folder(index.dav_folder.as_deref(), current) {
+        return Some(index);
+    }
+    tracing::info!(
+        "sync index of {} | {} was made in another Jianguoyun folder: compared without history",
+        index.local_path,
+        index.remote_path
+    );
+    recovery_only_view(index)
 }
 
 #[cfg(test)]
@@ -13328,6 +13385,7 @@ mod tests {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            dav_folder: None,
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -13372,6 +13430,7 @@ mod tests {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            dav_folder: None,
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -13490,6 +13549,7 @@ mod tests {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            dav_folder: None,
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -13574,6 +13634,7 @@ mod tests {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            dav_folder: None,
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -13621,6 +13682,7 @@ mod tests {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            dav_folder: None,
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -13756,6 +13818,7 @@ mod tests {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            dav_folder: None,
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -13794,6 +13857,7 @@ mod tests {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            dav_folder: None,
             history_only_keys: Default::default(),
             read_seq: None,
         };

@@ -11686,20 +11686,26 @@ pub(crate) fn read_legacy_server_profiles_blob(
 pub struct SettleEndpoint {
     pub host: Option<String>,
     pub port: Option<u64>,
+    /// The WebDAV scheme the connect uses (`http`, `https`, or none for the
+    /// default), as the GUI sends it in `tls_mode`.
+    #[serde(default)]
+    pub scheme: Option<String>,
     pub username: Option<String>,
 }
 
 impl SettleEndpoint {
-    /// Whether `profile` names this endpoint: the same server URL, port and
-    /// user, compared as written ([`crate::jianguoyun_dav_folder::endpoint_of`]):
-    /// a Quick Connect form edited to another path or port, or a profile
-    /// edited to another server after the form was filled, does not.
+    /// Whether `profile` names this endpoint: the same URL opened and user
+    /// ([`crate::jianguoyun_dav_folder::endpoint_of`]): a Quick Connect form
+    /// edited to another path, scheme or port, or a profile edited to another
+    /// server after the form was filled, does not.
     pub fn describes(&self, profile: &Value) -> bool {
-        let host = self.host.as_deref();
         crate::jianguoyun_dav_folder::endpoint_of(profile)
             == (
-                host,
-                crate::jianguoyun_dav_folder::endpoint_port(host, self.port),
+                crate::jianguoyun_dav_folder::endpoint_url(
+                    self.host.as_deref(),
+                    self.port,
+                    self.scheme.as_deref(),
+                ),
                 self.username.as_deref(),
             )
     }
@@ -11789,8 +11795,9 @@ pub(crate) const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_se
 /// token, at most `wait`: an Escape ends the wait at once, and so does the
 /// limit (as an unknown answer, `Ok(None)`, so the current rule decides),
 /// even while the answer's write waits for the profile-list lock (up to a
-/// minute, on its own thread); the write still finishes in the background,
-/// as the answer is certain. The task is spawned inside the guarded future,
+/// minute, on its own thread); the write goes on on that thread and lands
+/// if the lock frees while the app still runs, as the answer is certain;
+/// otherwise the next connect asks again. The task is spawned inside the guarded future,
 /// so a connect cancelled before it registered (an Escape that arrived
 /// first) never starts the probe at all.
 pub(crate) async fn settle_detached<F>(
@@ -13873,6 +13880,7 @@ mod tests {
         let endpoint = |host: &str, username: &str| super::SettleEndpoint {
             host: Some(host.to_string()),
             port: Some(443),
+            scheme: None,
             username: Some(username.to_string()),
         };
         assert!(
@@ -13888,14 +13896,24 @@ mod tests {
         assert!(!super::SettleEndpoint {
             host: None,
             port: None,
+            scheme: None,
             username: None
         }
         .describes(&profile));
+        // The scheme and the host name are case-insensitive: a connect that
+        // spells them otherwise opens the same URL. The path is not.
+        assert!(
+            endpoint("HTTPS://DAV.Jianguoyun.com/dav", "user@example.test").describes(&profile)
+        );
+        assert!(
+            !endpoint("https://dav.jianguoyun.com/DAV", "user@example.test").describes(&profile)
+        );
         // A URL with a scheme names its own port: the port field does not
         // move the endpoint (the connection ignores it).
         assert!(super::SettleEndpoint {
             host: Some("https://dav.jianguoyun.com/dav".to_string()),
             port: Some(8443),
+            scheme: Some("http".to_string()),
             username: Some("user@example.test".to_string()),
         }
         .describes(&profile));
@@ -13905,13 +13923,22 @@ mod tests {
             "host": "dav.jianguoyun.com/dav",
             "username": "user@example.test",
         });
-        let bare_endpoint = |port: u64| super::SettleEndpoint {
+        let bare_endpoint = |port: u64, scheme: Option<&str>| super::SettleEndpoint {
             host: Some("dav.jianguoyun.com/dav".to_string()),
             port: Some(port),
+            scheme: scheme.map(str::to_string),
             username: Some("user@example.test".to_string()),
         };
-        assert!(bare_endpoint(443).describes(&bare));
-        assert!(!bare_endpoint(8443).describes(&bare));
+        assert!(bare_endpoint(443, None).describes(&bare));
+        assert!(!bare_endpoint(8443, None).describes(&bare));
+        // So does the scheme: the default on 443 is https, so an explicit
+        // https is the same URL and http is another service.
+        assert!(bare_endpoint(443, Some("https")).describes(&bare));
+        assert!(!bare_endpoint(443, Some("http")).describes(&bare));
+        let mut bare_http = bare.clone();
+        bare_http["options"] = serde_json::json!({ "webdavScheme": "http" });
+        assert!(bare_endpoint(443, Some("http")).describes(&bare_http));
+        assert!(!bare_endpoint(443, None).describes(&bare_http));
         // The probe's answer for that profile reaches only a connect to it.
         let same = endpoint("https://dav.jianguoyun.com/dav", "user@example.test");
         let other = endpoint("https://dav.jianguoyun.com/two/dav", "user@example.test");
@@ -15853,6 +15880,19 @@ mod tests {
         replace_server_profiles_for(&mut conn, &root, user.id, &[profile(one)]).unwrap();
         let kept = list_server_profiles_for(&conn, &root, user.id).unwrap();
         assert_eq!(kept[0]["jianguoyunDavFolder"], "present");
+        // An import overwrite of the same target that respells only the
+        // case of the scheme and host name (`profile_import_plan::same_target`
+        // reads it as the same server) keeps the answer through the write.
+        let respelled = crate::profile_import_plan::overwrite_profile(
+            &kept[0],
+            &profile("HTTPS://FILES.example.test/one/dav"),
+        );
+        assert!(crate::profile_import_plan::same_target(
+            &kept[0], &respelled
+        ));
+        replace_server_profiles_for(&mut conn, &root, user.id, &[respelled]).unwrap();
+        let kept = list_server_profiles_for(&conn, &root, user.id).unwrap();
+        assert_eq!(kept[0]["jianguoyunDavFolder"], "present", "{}", kept[0]);
         replace_server_profiles_for(
             &mut conn,
             &root,

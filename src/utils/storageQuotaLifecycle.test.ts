@@ -6,7 +6,7 @@ import app from '../App.tsx?raw';
 import { describe, expect, it, vi } from 'vitest';
 import { shouldPersistUsedScan } from './usedScanPersist';
 import { usedScanRoot } from './protonPaths';
-import { profileKeepsWrittenStart, profileScanRoot } from './legacyStartFolder';
+import { liveProfileScanRoot } from './legacyStartFolder';
 
 // Execute the actual App closures without mounting Monaco/Tauri. Only their
 // surrounding component is omitted; no lifecycle implementation is copied here.
@@ -59,6 +59,10 @@ function fixture(mode: Mode, options: {
   username?: string;
   host?: string;
   cryptBound?: boolean;
+  /** The saved `dav` answer and port, and the port the live connection opened. */
+  davFolder?: 'present' | 'absent';
+  port?: number;
+  livePort?: number;
 } = {}) {
   const holdFirstProfileRead = options.holdFirstProfileRead ?? true;
   let profilesRequested!: () => void;
@@ -69,8 +73,10 @@ function fixture(mode: Mode, options: {
   const profile = { id: 'A', protocol, initialPath: options.initialPath ?? '/A',
     providerId: options.providerId, username: options.username, host: options.host,
     aeroCryptOverlay: options.cryptBound ? { enabled: true, kind: 'rclone-crypt' } : undefined,
+    jianguoyunDavFolder: options.davFolder, port: options.port,
     options: { autoScanUsedOnConnect: true }, lastQuota: options.lastQuota };
   const params = { protocol, savedServerId: 'A', username: options.username,
+    ...(options.livePort === undefined ? {} : { server: options.host, port: options.livePort }),
     providerId: mode === 'InfiniCloud' ? 'infinicloud' : options.providerId,
     options: { ...profile.options, apiKey: 'fixture', infinicloudNode: 'fixture' } };
   // React closures belong to render A; changing the backend does not magically
@@ -120,7 +126,7 @@ function fixture(mode: Mode, options: {
     isMegaCmdQuotaProfile: () => false, setStorageQuota: display,
     scanInFlightRef: { current: false }, usedScanStatus: null, storageQuota: null,
     currentRemotePath: '/A', resolveUsernameTemplate: (path: string) => path,
-    profileKeepsWrittenStart, profileScanRoot, setUsedScanStatus: vi.fn(),
+    liveProfileScanRoot, setUsedScanStatus: vi.fn(),
     notify, activityLog,
     t: (key: string) => key, formatBytes: String, shouldPersistUsedScan, usedScanRoot,
     usedScanBoundKey: () => null, listen: vi.fn(options.listen ?? (async () => vi.fn())),
@@ -439,6 +445,23 @@ describe('App used-storage scan root', () => {
   ] as const)('a Jianguoyun profile on %s saved at %s (crypt %s) scans from %s', async (host, initialPath, cryptBound, root) => {
     const f = fixture('no quota API', { holdFirstProfileRead: false, initialPath,
       providerId: 'jianguoyun', host, cryptBound });
+    await (f.runtime.scan as (options: { automatic: boolean }) => Promise<void>)({ automatic: false });
+    const roots = f.invoke.mock.calls
+      .filter(([command]) => command === 'provider_scan_used')
+      .map(([, args]) => (args as { path: string }).path);
+    expect(roots).toEqual([root]);
+  });
+
+  // A saved "present" is about the endpoint the profile names: a live
+  // connection to the same bare host on another port opened the account root,
+  // so the scan starts there; the saved port scans the real `dav` folder.
+  it.each([
+    [8443, '/dav/'],
+    [443, '/'],
+    [8444, '/'],
+  ] as const)('a Jianguoyun profile with a stored dav folder on port 8443, live on %s, scans from %s', async (livePort, root) => {
+    const f = fixture('no quota API', { holdFirstProfileRead: false, initialPath: '/dav/',
+      providerId: 'jianguoyun', username: 'a@b.c', host: 'dav.jianguoyun.com/dav', davFolder: 'present', port: 8443, livePort });
     await (f.runtime.scan as (options: { automatic: boolean }) => Promise<void>)({ automatic: false });
     const roots = f.invoke.mock.calls
       .filter(([command]) => command === 'provider_scan_used')

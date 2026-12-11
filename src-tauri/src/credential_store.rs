@@ -1985,6 +1985,16 @@ impl CredentialStore {
         })
     }
 
+    /// A second handle on the same open vault, for a write that runs on
+    /// another thread (the Jianguoyun `dav` answer's record): its own key
+    /// copy, wiped when it drops.
+    pub(crate) fn reopen(&self) -> Self {
+        Self {
+            vault_path: self.vault_path.clone(),
+            vault_key: self.vault_key,
+        }
+    }
+
     pub(crate) fn cache_generation() -> u64 {
         VAULT_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
     }

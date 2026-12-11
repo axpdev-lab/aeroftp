@@ -68,6 +68,7 @@ const invoke = vi.fn();
 const notify = { info: vi.fn(), error: vi.fn(), warning: vi.fn() };
 const humanLog = { updateEntry: vi.fn(), log: vi.fn() };
 let calls: { command: string; token?: string; expectedEndpoint?: unknown }[];
+let accountGeneration = 0;
 let pendingSettles: Map<string, ReturnType<typeof deferred<boolean | null>>>;
 
 const flowSource = (block: string) => `async (connectPhase, s) => {
@@ -130,6 +131,11 @@ return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, 
         resolveSavedKeepWritten,
         connectEndpoint,
         ConnectScope,
+        // The account generation: both paths took it when they began (the
+        // saved path's scope at its creation, the Quick Connect path as
+        // `accountAtStart`), here 0, as the real module starts.
+        accountAtStart: 0,
+        accountChangeGeneration: () => accountGeneration,
         startAndScope: () => ({ start: '/' }),
         qcTemplateResolved: '/dav/',
         templateResolved: '/dav/',
@@ -154,6 +160,7 @@ const sent = (command: string) => calls.filter((c) => c.command === command);
 
 beforeEach(() => {
     calls = [];
+    accountGeneration = 0;
     pendingSettles = new Map();
     notify.info.mockReset();
     humanLog.updateEntry.mockReset();
@@ -192,11 +199,27 @@ describe.each(PATHS.map((p, index) => ({ ...p, index })))('$name: one cancellati
         expect(humanLog.updateEntry).toHaveBeenCalledWith('log-1', { status: 'cancelled' });
     });
 
+    it('an account switch while the settle runs cancels the connect, and nothing is sent', async () => {
+        // The settle and the profile list are the active account's: after a
+        // switch they would be another account's, paired with this connect's
+        // own parameters.
+        const { flows, activeConnectTokenRef } = await build();
+        const done = flows[index](1, {
+            settle: async () => { accountGeneration += 2; return true; },
+            loadProfiles: async () => PROFILES,
+            prepare: async () => {},
+        });
+        expect(await done).toBe('cancelled');
+        expect(sent('provider_connect')).toHaveLength(0);
+        expect(activeConnectTokenRef.current).toBeNull();
+        expect(humanLog.updateEntry).toHaveBeenCalledWith('log-1', { status: 'cancelled' });
+    });
+
     it('asks the probe about the endpoint this connect opens', async () => {
         const { flows } = await build();
         await flows[index](1, { settle: async () => true, loadProfiles: async () => PROFILES, prepare: async () => {} });
         expect(sent('settle_saved_jianguoyun_dav_folder')[0].expectedEndpoint)
-            .toEqual({ host: 'https://dav.jianguoyun.com/dav', port: null, username: 'a@b.c' });
+            .toEqual({ host: 'https://dav.jianguoyun.com/dav', port: 443, scheme: null, username: 'a@b.c' });
     });
 
     it('Escape after the probe answered, during the profile read, stops the connect', async () => {
