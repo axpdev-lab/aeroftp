@@ -217,10 +217,18 @@ def load_parsed_yaml(text, source):
     # GitHub Actions reads workflow YAML with YAML 1.2 core-schema
     # booleans: only true/false are Boolean; yes/no/on/off stay strings
     # (PyYAML's YAML 1.1 resolver would convert them, and a string 'yes'
-    # would then slip past the continue-on-error identity checks).
-    resolvers = {key: list(value) for key, value in yaml.SafeLoader.yaml_implicit_resolvers.items()}
-    for first_char in "yYnNoO":
-        resolvers.pop(first_char, None)
+    # would then slip past the continue-on-error identity checks). Only
+    # the boolean resolvers are removed: the null resolver stays, because
+    # `a: null` is null in YAML 1.2 as well (PyYAML keys the 'n'/'N' first
+    # characters with both the bool and the null entries).
+    resolvers = {}
+    for first_char, entries in yaml.SafeLoader.yaml_implicit_resolvers.items():
+        kept = [
+            (tag, regexp) for tag, regexp in entries
+            if not (tag == "tag:yaml.org,2002:bool" and first_char in "yYnNoO")
+        ]
+        if kept:
+            resolvers[first_char] = kept
     StrictSafeLoader.yaml_implicit_resolvers = resolvers
 
     try:
@@ -564,6 +572,7 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         update_block = helper.split("update-official)", 1)[1].split(";;", 1)[0]
         self.assertIn("APT_OFFICIAL_SOURCES_ONLY=true", update_block, "update-official must refuse to run outside official mode")
         self.assertIn("sudo apt-get update --error-on=any", update_block, "the official refresh must require every official source to refresh successfully, not reuse a stale index")
+        self.assertIn("--no-list-cleanup", update_block, "the reduced official list must not let apt erase the cached indexes of unrelated configured sources")
         self.assertIn("-o Dir::Etc::sourcelist=", update_block, "the refresh must read the same generated official source list as the install and repair")
         self.assertIn("-o Dir::Etc::sourceparts=", update_block)
         self.assertIn("official-list-path)", helper, "the helper must expose the generated official list path so the selector reads the same list")
@@ -645,6 +654,7 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         )
         self.assertIn("export LC_ALL=C", run)
         self.assertIn('if ! dependency_list="$(apt-cache "${apt_source_opts[@]}" depends --recurse', run)
+        self.assertNotIn("--no-pre-depends", run, "the closure keeps the Pre-Depends edges, so a bundled library owner reachable only through Pre-Depends still gets its pin")
         self.assertIn("APT_OFFICIAL_SOURCES_ONLY", run, "in the official-only recovery the selection must read the same generated official source list as the refresh, repair and retry")
         self.assertIn("official-list-path", run, "the selector gets the generated official list path from the apt-install helper")
         self.assertIn("AEROFTP_APT_CACHE_OPTS", run, "the selector passes the official source options to the shared apt-cache policy lookup")
@@ -812,6 +822,21 @@ CONTINUE_LINE
                         "synthetic build.yml",
                     )
                     assert_no_continue_on_error(step, "synthetic build.yml", step_name)
+
+    def test_yaml_1_2_core_schema_keeps_null_and_leaves_yes_no_as_strings(self):
+        """The strict loader removes only the YAML 1.1 boolean resolvers:
+        `null`/`~` still parse as None (YAML 1.2 agrees), while yes/no/on/off
+        stay strings so the continue-on-error identity checks still refuse
+        them."""
+        parsed = load_parsed_yaml("a: null\nb: ~\nc: yes\nd: no\ne: on\nf: off\ng: true\nh: false\n", "synthetic")
+        self.assertIsNone(parsed["a"])
+        self.assertIsNone(parsed["b"])
+        self.assertEqual(parsed["c"], "yes")
+        self.assertEqual(parsed["d"], "no")
+        self.assertEqual(parsed["e"], "on")
+        self.assertEqual(parsed["f"], "off")
+        self.assertIs(parsed["g"], True)
+        self.assertIs(parsed["h"], False)
 
     def test_publish_github_release_runs_on_supported_runner_with_jammy_source_series(self):
         content = (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8")
@@ -1255,7 +1280,13 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "if os.environ.get('FIXTURE_FAIL') == '1' and sys.argv[1] == 'depends':\n"
             "    sys.exit(100)\n"
             "if sys.argv[1] == 'depends':\n"
-            "    print('libolder\\nlibequal\\nlibnewer\\nlibthirdparty\\nlibsecurity\\nlibnoeligible\\nlibnegpin\\nlibnegpinrow\\nlibfoo:i386\\nlibuninstalled')\n"
+            "    # libpre models a package reachable only through Pre-Depends:\n"
+            "    # real apt-cache prints it only when --no-pre-depends is absent.\n"
+            "    base = 'libolder\\nlibequal\\nlibnewer\\nlibthirdparty\\nlibsecurity\\nlibnoeligible\\nlibnegpin\\nlibnegpinrow\\nlibfoo:i386\\nlibuninstalled'\n"
+            "    if '--no-pre-depends' in sys.argv:\n"
+            "        print(base)\n"
+            "    else:\n"
+            "        print(base + '\\nlibpre')\n"
             "elif sys.argv[1] == 'policy':\n"
             "    pkg = sys.argv[-1]\n"
             "    data = {\n"
@@ -1325,6 +1356,13 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "            '     1.1 500',\n"
             "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
             "        ]),\n"
+            "        'libpre': ('1.0', '1.1', [\n"
+            "            ' *** 1.1 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
+            "            '     1.0 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
             "    }\n"
             "    installed, candidate, table = data[pkg]\n"
             "    print(f'{pkg}:')\n"
@@ -1344,7 +1382,7 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "if os.environ.get('FIXTURE_DPKG_EXIT_2') == '1':\n"
             "    sys.exit(2)\n"
             "pkg = sys.argv[-1]\n"
-            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1', 'libthirdparty': '1.0', 'libsecurity': '1.0', 'libnoeligible': '1.0', 'libnegpin': '1.0', 'libnegpinrow': '1.0', 'libfoo:i386': '1.0'}\n"
+            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1', 'libthirdparty': '1.0', 'libsecurity': '1.0', 'libnoeligible': '1.0', 'libnegpin': '1.0', 'libnegpinrow': '1.0', 'libfoo:i386': '1.0', 'libpre': '1.0'}\n"
             "if pkg not in versions:\n"
             "    sys.exit(1)\n"
             "if any('${db:Status-Abbrev}' in arg or '${binary:Package}' in arg for arg in sys.argv):\n"
@@ -1407,9 +1445,11 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             # itself is -10, so only the row priority can exclude the
             # version and nothing is emitted.
             # libfoo:i386 is a foreign-architecture package: the pin must
-            # keep the :i386 qualifier end to end.
-            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libfoo:i386=1.1 libolder=1.1 libsecurity=1.1\n")
-            self.assertIn("AppImage dependency upgrades: 3 of 9 installed packages", done.stdout)
+            # keep the :i386 qualifier end to end. libpre is reachable only
+            # through Pre-Depends: the closure keeps those edges, so it is
+            # pinned too (the stub prints it only without --no-pre-depends).
+            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libfoo:i386=1.1 libolder=1.1 libpre=1.1 libsecurity=1.1\n")
+            self.assertIn("AppImage dependency upgrades: 4 of 10 installed packages", done.stdout)
 
     def test_policy_failure_after_valid_output_is_a_package_specific_error(self):
         with tempfile.TemporaryDirectory() as tmp:

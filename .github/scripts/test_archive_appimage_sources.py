@@ -1889,6 +1889,20 @@ class ArchiveAppImageSources(unittest.TestCase):
             '20240101T000001Z',
             '20240101T000000Z',
         ])
+        # No probe later than the present instant is ever emitted, in any
+        # window: a future timestamp is not a fixed snapshot
+        # (snapshot.ubuntu.com serves the latest available state there).
+        # Published two hours ago, +3600s is still in the past and stays,
+        # while +21600s and +86400s are in the future and are dropped.
+        recent = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)).replace(microsecond=0)
+        now = dt.datetime.now(dt.timezone.utc)
+        open_recent = module.snapshot_timestamps(recent, None)
+        for stamp in open_recent:
+            moment = dt.datetime.strptime(stamp, '%Y%m%dT%H%M%SZ').replace(tzinfo=dt.timezone.utc)
+            self.assertLessEqual(moment, now, stamp)
+        self.assertIn((recent + dt.timedelta(seconds=3600)).strftime('%Y%m%dT%H%M%SZ'), open_recent)
+        self.assertNotIn((recent + dt.timedelta(seconds=21600)).strftime('%Y%m%dT%H%M%SZ'), open_recent)
+        self.assertNotIn((recent + dt.timedelta(seconds=86400)).strftime('%Y%m%dT%H%M%SZ'), open_recent)
 
     def test_a_current_signed_index_that_serves_no_sources_is_reported_unread(self):
         # The current jammy InRelease verifies and names Sources.xz, but the

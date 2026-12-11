@@ -598,7 +598,9 @@ PY
 # (measured 2026-12-11 on jammy-updates: the pair appeared between 15
 # minutes and 6 hours after date_published), so its first probe is
 # followed by wider ones, all still inside the open window, matching the
-# Python archiver. Exit 1
+# Python archiver. No candidate later than the present instant is ever
+# emitted, in any window: a future timestamp is not a fixed snapshot
+# (snapshot.ubuntu.com serves the latest available state there). Exit 1
 # when no entry qualifies, 2 when the file is no publication list, 3
 # when a matching publication exists but its dates are missing or
 # unusable, so no candidate can be named for it, and 7 when a matching
@@ -646,6 +648,7 @@ seen = set()
 printed = False
 matching_unusable = False
 matching_dated = False
+now = datetime.now(timezone.utc)
 for entry in entries:
     if not isinstance(entry, dict):
         continue
@@ -766,6 +769,11 @@ for entry in entries:
         if candidate < snapshot_coverage_start:
             continue
         if last_whole is not None and candidate > last_whole:
+            continue
+        if candidate > now:
+            # A future timestamp is not a fixed snapshot:
+            # snapshot.ubuntu.com serves the latest available state at a
+            # future stamp, so only moments up to the present are emitted.
             continue
         stamp = candidate.strftime("%Y%m%dT%H%M%SZ")
         key = (stamp, pocket)

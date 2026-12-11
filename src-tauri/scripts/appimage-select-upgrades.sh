@@ -34,7 +34,10 @@ roots=(
   libgtk-3-0
   gstreamer1.0-gl
 )
-if ! dependency_list="$(apt-cache "${apt_source_opts[@]}" depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances --no-pre-depends "${roots[@]}")"; then
+# The closure keeps the Pre-Depends edges: a bundled library whose
+# owning package is reachable from the roots only through Pre-Depends
+# must still get its pin when a newer official version exists.
+if ! dependency_list="$(apt-cache "${apt_source_opts[@]}" depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances "${roots[@]}")"; then
   echo "::error::Could not resolve the AppImage dependency closure"
   exit 1
 fi

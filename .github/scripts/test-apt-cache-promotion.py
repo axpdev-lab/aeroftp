@@ -856,7 +856,12 @@ class OfficialSubcommands(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(len(calls), 1, calls)
         tokens = calls[0].split()
-        self.assertEqual(tokens[:3], ["update", "--error-on=any", "-o"], calls)
+        self.assertEqual(tokens[:3], ["update", "--error-on=any", "--no-list-cleanup"], calls)
+        self.assertIn(
+            "--no-list-cleanup",
+            calls[0],
+            "the reduced official list must not let apt erase the cached indexes of unrelated sources (APT::Get::List-Cleanup)",
+        )
         self.assertIn(f"Dir::Etc::sourcelist={path}", tokens, calls)
         self.assertIn("Dir::Etc::sourceparts=", tokens, calls)
         self.assertEqual(

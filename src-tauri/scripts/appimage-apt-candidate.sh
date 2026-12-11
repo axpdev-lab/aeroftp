@@ -73,8 +73,9 @@ candidate_of() {
         # AEROFTP_APT_CACHE_OPTS is word-split on purpose: in the
         # official-sources-only recovery it carries the -o source options
         # of the generated official list, so the candidate is read from
-        # exactly the index set the install uses. It is empty otherwise.
-        LC_ALL=C ${AEROFTP_APT_CACHE:-apt-cache} ${AEROFTP_APT_CACHE_OPTS:-} policy "$1" 2>/dev/null |
+        # exactly the index set the install uses. It is empty otherwise;
+        # the AEROFTP_APT_CACHE path itself stays quoted.
+        LC_ALL=C "${AEROFTP_APT_CACHE:-apt-cache}" ${AEROFTP_APT_CACHE_OPTS:-} policy "$1" 2>/dev/null |
             awk -v series="$series" '
                 function flush_block() {
                     # A negative block priority prevents installation

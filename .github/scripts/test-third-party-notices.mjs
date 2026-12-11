@@ -3766,6 +3766,35 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fs.rmSync(path.join(tmpDir, 'worklist'), { force: true });
     rebuildCurrent();
     run();
+    // A future snapshot timestamp is never probed, in any window:
+    // snapshot.ubuntu.com serves the latest available state at a future
+    // stamp, not a fixed point. Published two hours ago, the +1h snapshot
+    // verifies and no fetched snapshot URL lies in the future.
+    const fmtTs = (d) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+    // Whole-second publication, two hours ago: the +3600s probe lands
+    // exactly on recentLagTs, one hour in the past.
+    const recentPub = new Date(Math.floor((Date.now() - 2 * 3600e3) / 1000) * 1000);
+    const recentLagTs = fmtTs(new Date(recentPub.getTime() + 3600e3));
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${recentLagTs}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, status: 'Published', date_published: recentPub.toISOString(), date_superseded: null }],
+    }));
+    resetFetched();
+    const recentRun = run();
+    assert.match(recentRun, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${recentLagTs}\\)$`, 'm'));
+    const nowMs = Date.now();
+    for (const u of fetchedNow()) {
+      const m = u.match(/snapshot\.ubuntu\.com\/ubuntu\/(\d{8}T\d{6}Z)\//);
+      if (m) {
+        const ms = Date.parse(m[1].replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/, '$1-$2-$3T$4:$5:$6Z'));
+        assert.ok(ms <= nowMs, `no future snapshot probe: ${u}`);
+      }
+    }
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${recentLagTs}`), { recursive: true });
+    rebuildCurrent();
+    run();
     // A matching publication whose whole window ends before snapshot
     // coverage (2023-03-01) is reported as such, never as "Launchpad
     // lists no publication".

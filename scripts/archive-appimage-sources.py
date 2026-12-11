@@ -707,8 +707,11 @@ def snapshot_timestamps(start: dt.datetime, end: dt.datetime | None) -> list[str
     snapshot index lags the Launchpad publication record by minutes to
     hours (measured 2026-12-11 on jammy-updates: the pair appeared between
     15 minutes and 6 hours after date_published), so its first probes are
-    followed by wider ones, all still inside the open window. A later one
-    can be tried when an earlier snapshot does not verify the pair. Snapshot
+    followed by wider ones. No probe later than the present instant is
+    ever emitted, in any window: a future timestamp is not a fixed snapshot
+    (snapshot.ubuntu.com serves the latest available state there). A later
+    one can be tried when an earlier snapshot does not verify the pair.
+    Snapshot
     requests have whole-second precision, so the window is first reduced
     to whole seconds: the first whole second >= start and the last whole
     second < end. Only those whole seconds are ever formatted or tried,
@@ -758,11 +761,17 @@ def snapshot_timestamps(start: dt.datetime, end: dt.datetime | None) -> list[str
     moments.append(effective_start + dt.timedelta(seconds=1))
     moments.append(effective_start)
     out: list[str] = []
+    now = dt.datetime.now(dt.timezone.utc)
     for moment in moments:
         stamp_moment = moment.astimezone(dt.timezone.utc).replace(microsecond=0)
         if stamp_moment < window_start or stamp_moment < SNAPSHOT_COVERAGE_START or (
             window_end is not None and stamp_moment >= window_end
         ):
+            continue
+        if stamp_moment > now:
+            # A future timestamp is not a fixed snapshot:
+            # snapshot.ubuntu.com serves the latest available state at a
+            # future stamp, so only moments up to the present are emitted.
             continue
         stamp = stamp_moment.strftime('%Y%m%dT%H%M%SZ')
         if stamp not in out:
