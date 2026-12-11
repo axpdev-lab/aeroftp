@@ -456,18 +456,20 @@ struct Cli {
         long,
         global = true,
         hide_short_help = true,
-        help_heading = "Filter options"
+        help_heading = "Filter options",
+        value_parser = parse_pattern_file
     )]
-    include_from: Option<String>,
+    include_from: Option<PatternFile>,
 
     /// Read exclude patterns from file (one per line, # comments)
     #[arg(
         long,
         global = true,
         hide_short_help = true,
-        help_heading = "Filter options"
+        help_heading = "Filter options",
+        value_parser = parse_pattern_file
     )]
-    exclude_from: Option<String>,
+    exclude_from: Option<PatternFile>,
 
     /// Read file list from file (one path per line). Only listed files are transferred.
     #[arg(
@@ -2679,6 +2681,15 @@ enum Commands {
         /// Files without a known modification time are never deleted. Default: 1h.
         #[arg(long, default_value = "1h")]
         min_age: String,
+        /// Only cancel unfinished large-file uploads at least this old
+        /// (e.g. 30m, 2h, 1d). On Backblaze B2 an upload started with
+        /// b2_start_large_file and never finished keeps billing its parts
+        /// until cancelled; one still running on another machine looks the
+        /// same, so the threshold is deliberately higher than --min-age.
+        /// Uploads without a known start time are reported but never
+        /// cancelled. Default: 24h.
+        #[arg(long, default_value = "24h")]
+        unfinished_min_age: String,
     },
     /// Find duplicate files on a remote by content hash and optionally remove them.
     Dedupe {
@@ -8533,8 +8544,8 @@ fn sync_effective_exclude_patterns(
 ) -> Result<Vec<String>, i32> {
     let mut patterns = exclude.to_vec();
     patterns.extend(cli.exclude_global.iter().cloned());
-    if let Some(path) = &cli.exclude_from {
-        match load_patterns_from_file(path) {
+    if let Some(file) = &cli.exclude_from {
+        match file.lines.clone() {
             Ok(from_file) => patterns.extend(from_file),
             Err(e) => {
                 print_error(format, &e, 5);
@@ -9266,11 +9277,33 @@ fn parse_age_filter(s: &str) -> Result<u64, String> {
         Some(b'y') => (&s[..s.len() - 1], 31536000u64), // 365 days
         _ => (s, 86400u64),                            // default: days
     };
-    num_str
+    let n = num_str
         .trim()
         .parse::<f64>()
-        .map(|n| (n * multiplier as f64) as u64)
-        .map_err(|e| format!("Invalid duration '{}': {}", s, e))
+        .map_err(|e| format!("Invalid duration '{}': {}", s, e))?;
+    // A negative, infinite or NaN age used to saturate to 0 ("everything is
+    // old enough"), which lets a typo make every recent file or unfinished
+    // upload eligible for removal.
+    if !n.is_finite() || n < 0.0 {
+        return Err(format!(
+            "Invalid duration '{}': must be a finite, non-negative number",
+            s
+        ));
+    }
+    // Round up: a fractional age never shrinks to a smaller one. Rounded
+    // down, `0.5s` or `0.0001h` became 0 ("everything is old enough") and
+    // let `cleanup --force` cancel an upload that had just started.
+    let secs = (n * multiplier as f64).ceil();
+    if secs > i64::MAX as f64 {
+        return Err(format!("Invalid duration '{}': too large", s));
+    }
+    Ok(secs as u64)
+}
+
+/// An age from [`parse_age_filter`] as signed seconds, refused instead of
+/// wrapping negative when it does not fit.
+fn age_secs_as_i64(secs: u64) -> Result<i64, String> {
+    i64::try_from(secs).map_err(|_| format!("duration of {secs} seconds is too large"))
 }
 
 /// Parse a human storage size into bytes for the manual quota override
@@ -9407,28 +9440,121 @@ fn load_patterns_from_file(path: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// A `--include-from` / `--exclude-from` file, read when the command line
+/// is parsed, and only then. Every reader (the filter check, `build_filter`,
+/// the sync excludes) takes these lines: reading the file again drained a
+/// pipe (`--include-from /proc/self/fd/0`) on the first read, so the include
+/// list came back empty and `rm -r` selected every file. A file that cannot
+/// be read keeps its error, which the filter check reports with exit 5.
+#[derive(Clone, Debug, PartialEq)]
+struct PatternFile {
+    path: String,
+    lines: Result<Vec<String>, String>,
+}
+
+impl PatternFile {
+    fn read(path: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            lines: load_patterns_from_file(path),
+        }
+    }
+}
+
+fn parse_pattern_file(path: &str) -> Result<PatternFile, String> {
+    Ok(PatternFile::read(path))
+}
+
 /// Build a filter function from CLI global flags.
 /// Returns a closure that takes (name, size, modified_timestamp) and returns true if the entry passes.
 /// Filter predicate: (filename, size_bytes, modified_timestamp_secs) -> passes
 type FilterFn = Box<dyn Fn(&str, u64, Option<u64>) -> bool + Send + Sync>;
+
+/// The first global filter value that does not parse, as a message for the
+/// user. `build_filter` drops a filter it cannot parse, and a dropped age,
+/// size or exclude filter widens what a command touches (`rm -rf
+/// --max-age=-1d` would delete every file), so `main` refuses the run first.
+fn invalid_global_filter(cli: &Cli) -> Option<String> {
+    let ages = [("--min-age", &cli.min_age), ("--max-age", &cli.max_age)];
+    for (flag, value) in ages {
+        if let Some(value) = value {
+            if let Err(e) = parse_age_filter(value) {
+                return Some(format!("invalid {flag} '{value}': {e}"));
+            }
+        }
+    }
+    let sizes = [("--min-size", &cli.min_size), ("--max-size", &cli.max_size)];
+    for (flag, value) in sizes {
+        if let Some(value) = value {
+            if let Err(e) = parse_size_filter(value) {
+                return Some(format!("invalid {flag} '{value}': {e}"));
+            }
+        }
+    }
+    let patterns = [
+        ("--include", &cli.include),
+        ("--exclude-global", &cli.exclude_global),
+    ];
+    for (flag, values) in patterns {
+        for value in values {
+            if let Err(e) = globset::Glob::new(value) {
+                return Some(format!("invalid {flag} pattern '{value}': {e}"));
+            }
+        }
+    }
+    // A pattern file is read the same way `build_filter` reads it: a file
+    // that cannot be read, or a line that is not a glob, would otherwise be
+    // dropped and widen an `rm -r` / `purge` scope the file meant to narrow.
+    let files = [
+        ("--include-from", &cli.include_from),
+        ("--exclude-from", &cli.exclude_from),
+    ];
+    for (flag, file) in files {
+        let Some(PatternFile { path, lines }) = file else {
+            continue;
+        };
+        let lines = match lines {
+            Ok(lines) => lines,
+            Err(e) => return Some(format!("invalid {flag}: {e}")),
+        };
+        // An include list with no pattern builds no include set, and no set
+        // means "everything passes": `rm -r --include-from empty.txt` would
+        // delete the whole tree. An empty exclude list excludes nothing.
+        if flag == "--include-from" && lines.is_empty() && cli.include.is_empty() {
+            return Some(format!(
+                "invalid {flag}: '{path}' holds no pattern, so it would select every file"
+            ));
+        }
+        for value in lines {
+            if let Err(e) = globset::Glob::new(value) {
+                return Some(format!("invalid {flag} pattern '{value}' in '{path}': {e}"));
+            }
+        }
+    }
+    None
+}
 
 fn build_filter(cli: &Cli) -> FilterFn {
     use globset::{Glob, GlobSetBuilder};
 
     // Collect include patterns
     let mut include_patterns = cli.include.clone();
-    if let Some(ref path) = cli.include_from {
-        if let Ok(patterns) = load_patterns_from_file(path) {
-            include_patterns.extend(patterns);
-        }
+    if let Some(PatternFile {
+        lines: Ok(patterns),
+        ..
+    }) = &cli.include_from
+    {
+        include_patterns.extend(patterns.iter().cloned());
     }
 
     // Collect exclude patterns (merge global + per-command)
     let mut exclude_patterns = cli.exclude_global.clone();
-    if let Some(ref path) = cli.exclude_from {
-        if let Ok(patterns) = load_patterns_from_file(path) {
-            exclude_patterns.extend(patterns);
-        }
+    if let Some(PatternFile {
+        lines: Ok(patterns),
+        ..
+    }) = &cli.exclude_from
+    {
+        exclude_patterns.extend(patterns.iter().cloned());
     }
 
     // Build glob sets
@@ -9475,12 +9601,12 @@ fn build_filter(cli: &Cli) -> FilterFn {
         .min_age
         .as_ref()
         .and_then(|s| parse_age_filter(s).ok())
-        .map(|secs| now - secs);
+        .map(|secs| now.saturating_sub(secs));
     let max_age_ts = cli
         .max_age
         .as_ref()
         .and_then(|s| parse_age_filter(s).ok())
-        .map(|secs| now - secs);
+        .map(|secs| now.saturating_sub(secs));
 
     Box::new(move |name: &str, size: u64, modified: Option<u64>| {
         // Include filter: if set, file must match at least one include pattern
@@ -41356,6 +41482,13 @@ async fn cmd_rm(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
+    // `build_filter` drops an age it cannot parse (`.ok()`), so
+    // `rm -rf --max-age=-1d` used to delete every file. Stop here, before
+    // any connection, and delete nothing. `main` refuses the same value.
+    if let Some(error) = invalid_global_filter(cli) {
+        print_error(format, &error, 5);
+        return 5;
+    }
     let (mut provider, initial_path) = match create_and_connect(url, cli, format).await {
         Ok(v) => v,
         Err(code) => return code,
@@ -55367,18 +55500,134 @@ async fn cmd_trash_delete(id: &str, url: &str, cli: &Cli, format: OutputFormat) 
     }
 }
 
+/// Human age of an unfinished upload for the cleanup report: the largest
+/// whole unit ("3d", "26h", "45m", "12s"), or "unknown age" when the
+/// provider did not say when the session started.
+fn abandoned_upload_age_label(started_at_millis: Option<i64>, now_millis: i64) -> String {
+    let Some(started) = started_at_millis else {
+        return "unknown age".to_string();
+    };
+    let age_secs = ((now_millis - started) / 1000).max(0);
+    if age_secs >= 86_400 {
+        format!("{}d", age_secs / 86_400)
+    } else if age_secs >= 3_600 {
+        format!("{}h", age_secs / 3_600)
+    } else if age_secs >= 60 {
+        format!("{}m", age_secs / 60)
+    } else {
+        format!("{}s", age_secs)
+    }
+}
+
+/// The human section listing every unfinished upload the provider reported:
+/// path, age (or "unknown age") and whether the age gate keeps or cancels it.
+fn print_abandoned_uploads(
+    entries: &[(ftp_client_gui_lib::providers::AbandonedUpload, bool)],
+    now_millis: i64,
+    min_age_label: &str,
+) {
+    eprintln!(
+        "\nUnfinished large-file uploads still billing storage ({} found, {} eligible when at least {} old):",
+        entries.len(),
+        entries.iter().filter(|(_, eligible)| *eligible).count(),
+        min_age_label
+    );
+    for (u, eligible) in entries {
+        eprintln!(
+            "  {} ({}, {})",
+            u.path,
+            abandoned_upload_age_label(u.started_at_millis, now_millis),
+            if *eligible { "eligible" } else { "kept" }
+        );
+    }
+}
+
+/// The `abandoned_*` keys of a cleanup JSON report, the same shape the
+/// `aeroftp_cleanup` agent tool emits: counts of every upload found and of
+/// the eligible ones, the threshold applied, one entry per upload, and on a
+/// real run the cancel tallies. Callers add these keys only when the
+/// provider listed uploads at all.
+fn abandoned_uploads_json(
+    entries: &[(ftp_client_gui_lib::providers::AbandonedUpload, bool)],
+    min_age_secs: i64,
+    cancelled: Option<(u32, u32)>,
+) -> serde_json::Value {
+    let files: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|(u, eligible)| {
+            serde_json::json!({
+                "path": u.path,
+                "started_at_millis": u.started_at_millis,
+                "eligible": eligible,
+            })
+        })
+        .collect();
+    let mut out = serde_json::json!({
+        "abandoned_uploads": entries.len(),
+        "abandoned_stale": entries.iter().filter(|(_, eligible)| *eligible).count(),
+        "abandoned_min_age_secs": min_age_secs,
+        "abandoned_files": files,
+    });
+    if let Some((cancelled, cancel_errors)) = cancelled {
+        out.as_object_mut()
+            .expect("abandoned fragment is an object")
+            .insert(
+                "abandoned_cancelled".to_string(),
+                serde_json::json!(cancelled),
+            );
+        out.as_object_mut()
+            .expect("abandoned fragment is an object")
+            .insert(
+                "abandoned_cancel_errors".to_string(),
+                serde_json::json!(cancel_errors),
+            );
+    }
+    out
+}
+
+/// The global selection flags `cleanup` refuses, as the user types them.
+/// A test checks each against the parser, so the message names real flags.
+const CLEANUP_REFUSED_FLAGS: &[&str] = &[
+    "--include",
+    "--exclude-global",
+    "--include-from",
+    "--exclude-from",
+    "--files-from",
+    "--files-from-raw",
+    "--min-size",
+    "--max-size",
+    "--max-age",
+    "--max-depth",
+];
+
+/// Whether a global selection flag `cleanup` cannot apply is set. The global
+/// `--min-age` is left out: clap fills it from cleanup's own `--min-age`
+/// (the orphan staleness threshold), which cleanup does apply.
+fn cleanup_selection_flags(cli: &Cli) -> bool {
+    !cli.include.is_empty()
+        || !cli.exclude_global.is_empty()
+        || cli.include_from.is_some()
+        || cli.exclude_from.is_some()
+        || cli.min_size.is_some()
+        || cli.max_size.is_some()
+        || cli.max_age.is_some()
+        || cli.max_depth.is_some()
+        || files_from_source(cli).is_some()
+}
+
 async fn cmd_cleanup(
     url: &str,
     path: &str,
     force: bool,
     min_age: &str,
+    unfinished_min_age: &str,
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
     // CLEAN-01: parse the staleness threshold up front so an invalid value fails
     // before we connect or delete anything.
-    let min_age_secs = match parse_age_filter(min_age) {
-        Ok(secs) => secs as i64,
+    let min_age_secs = match parse_age_filter(min_age).and_then(age_secs_as_i64) {
+        Ok(secs) => secs,
         Err(e) => {
             print_error(
                 format,
@@ -55388,6 +55637,35 @@ async fn cmd_cleanup(
             return 5;
         }
     };
+    let unfinished_min_age_secs =
+        match parse_age_filter(unfinished_min_age).and_then(age_secs_as_i64) {
+            Ok(secs) => secs,
+            Err(e) => {
+                print_error(
+                    format,
+                    &format!(
+                        "invalid --unfinished-min-age '{}': {}",
+                        unfinished_min_age, e
+                    ),
+                    5,
+                );
+                return 5;
+            }
+        };
+    // Cleanup never applied the global selection flags: it cleaned the whole
+    // path, so `--exclude` meant to protect a folder protected nothing.
+    // Refuse them instead of ignoring them.
+    if cleanup_selection_flags(cli) {
+        print_error(
+            format,
+            &format!(
+                "cleanup does not take {}: narrow the path instead (its own --min-age and --unfinished-min-age set the staleness)",
+                CLEANUP_REFUSED_FLAGS.join(", ")
+            ),
+            5,
+        );
+        return 5;
+    }
 
     let (mut provider, initial_path) = match create_and_connect(url, cli, format).await {
         Ok(v) => v,
@@ -55478,8 +55756,45 @@ async fn cmd_cleanup(
         path.as_str()
     });
 
-    if orphans.is_empty() {
+    // Unfinished large-file uploads still billing parts (Backblaze B2).
+    // `None` means the provider has no such concept and adds no output; a
+    // listing failure counts as one scan error and the run goes partial,
+    // exactly like a folder the walk could not list.
+    let now_millis = chrono::Utc::now().timestamp_millis();
+    let abandoned: Option<Vec<(ftp_client_gui_lib::providers::AbandonedUpload, bool)>> =
+        match provider.list_abandoned_uploads(path).await {
+            Ok(None) => None,
+            Ok(Some(list)) => Some(
+                list.into_iter()
+                    .map(|u| {
+                        let eligible = ftp_client_gui_lib::providers::abandoned_upload_is_stale(
+                            u.started_at_millis,
+                            now_millis,
+                            unfinished_min_age_secs,
+                        );
+                        (u, eligible)
+                    })
+                    .collect(),
+            ),
+            Err(e) => {
+                scan_errors += 1;
+                if exit_code == 0 {
+                    exit_code = provider_error_to_exit_code(&e);
+                }
+                if !quiet {
+                    eprintln!("  Failed to list unfinished uploads: {}", e);
+                }
+                None
+            }
+        };
+
+    // Nothing to report or act on: no orphan, and no unfinished upload (a
+    // provider that lists none, B2 included, ends here with its keys).
+    if orphans.is_empty() && abandoned.as_ref().is_none_or(Vec::is_empty) {
         if !quiet {
+            if abandoned.is_some() {
+                eprintln!("No unfinished large-file uploads found.");
+            }
             if scan_errors == 0 {
                 eprintln!("No orphaned .aerotmp files found.");
             } else {
@@ -55490,7 +55805,7 @@ async fn cmd_cleanup(
             }
         }
         if matches!(format, OutputFormat::Json) {
-            print_json(&serde_json::json!({
+            let mut out = serde_json::json!({
                 "status": if scan_errors == 0 { "ok" } else { "partial" },
                 "cleaned": 0,
                 "bytes_freed": 0,
@@ -55501,7 +55816,15 @@ async fn cmd_cleanup(
                 "skipped_no_mtime": 0,
                 "scan_errors": scan_errors,
                 "delete_errors": 0,
-            }));
+            });
+            if let Some(entries) = &abandoned {
+                let tallies = force.then_some((0, 0));
+                let extra = abandoned_uploads_json(entries, unfinished_min_age_secs, tallies);
+                out.as_object_mut()
+                    .expect("cleanup report is an object")
+                    .extend(extra.as_object().expect("fragment is an object").clone());
+            }
+            print_json(&out);
         }
         let _ = provider.disconnect().await;
         return if scan_errors == 0 {
@@ -55550,14 +55873,17 @@ async fn cmd_cleanup(
                 for (p, s) in &eligible {
                     eprintln!("  {} ({})", p, format_size(*s));
                 }
-                eprintln!("\nUse --force to delete the eligible files (adjust --min-age to change the staleness window).");
+                if let Some(entries) = &abandoned {
+                    print_abandoned_uploads(entries, now_millis, unfinished_min_age);
+                }
+                eprintln!("\nUse --force to delete the eligible files and cancel the eligible unfinished uploads (adjust --min-age and --unfinished-min-age to change the staleness windows).");
             }
             OutputFormat::Json => {
                 let files: Vec<serde_json::Value> = eligible
                     .iter()
                     .map(|(p, s)| serde_json::json!({"path": p, "size": s}))
                     .collect();
-                print_json(&serde_json::json!({
+                let mut out = serde_json::json!({
                     "status": if scan_errors == 0 { "dry_run" } else { "partial" },
                     "dry_run": true,
                     "orphans": orphans.len(),
@@ -55572,7 +55898,14 @@ async fn cmd_cleanup(
                     "scan_errors": scan_errors,
                     "delete_errors": 0,
                     "files": files,
-                }));
+                });
+                if let Some(entries) = &abandoned {
+                    let extra = abandoned_uploads_json(entries, unfinished_min_age_secs, None);
+                    out.as_object_mut()
+                        .expect("cleanup report is an object")
+                        .extend(extra.as_object().expect("fragment is an object").clone());
+                }
+                print_json(&out);
             }
         }
         let _ = provider.disconnect().await;
@@ -55605,7 +55938,34 @@ async fn cmd_cleanup(
         }
     }
 
-    let had_partial_errors = scan_errors > 0 || delete_errors > 0;
+    // Cancel only the unfinished uploads proven stale: an unknown or recent
+    // start time may be a transfer still running on another machine.
+    let mut abandoned_cancelled = 0u32;
+    let mut abandoned_cancel_errors = 0u32;
+    if let Some(entries) = &abandoned {
+        if !quiet {
+            print_abandoned_uploads(entries, now_millis, unfinished_min_age);
+        }
+        for (u, _) in entries.iter().filter(|(_, eligible)| *eligible) {
+            match provider.cancel_abandoned_upload(&u.id).await {
+                Ok(()) => {
+                    abandoned_cancelled += 1;
+                    if !quiet {
+                        eprintln!("  Cancelled unfinished upload {}", u.path);
+                    }
+                }
+                Err(e) => {
+                    abandoned_cancel_errors += 1;
+                    if exit_code == 0 {
+                        exit_code = provider_error_to_exit_code(&e);
+                    }
+                    eprintln!("  Failed to cancel unfinished upload {}: {}", u.path, e);
+                }
+            }
+        }
+    }
+
+    let had_partial_errors = scan_errors > 0 || delete_errors > 0 || abandoned_cancel_errors > 0;
 
     match format {
         OutputFormat::Text => {
@@ -55616,15 +55976,28 @@ async fn cmd_cleanup(
                 skipped_recent,
                 skipped_no_mtime
             );
+            if abandoned.is_some() {
+                eprintln!(
+                    "Cancelled {} unfinished upload(s), {} kept, {} failed to cancel.",
+                    abandoned_cancelled,
+                    abandoned
+                        .as_ref()
+                        .map(|entries| {
+                            entries.iter().filter(|(_, eligible)| !*eligible).count()
+                        })
+                        .unwrap_or(0),
+                    abandoned_cancel_errors
+                );
+            }
             if had_partial_errors {
                 eprintln!(
-                    "Completed with {} scan error(s) and {} delete error(s).",
-                    scan_errors, delete_errors
+                    "Completed with {} scan error(s), {} delete error(s) and {} cancel error(s).",
+                    scan_errors, delete_errors, abandoned_cancel_errors
                 );
             }
         }
         OutputFormat::Json => {
-            print_json(&serde_json::json!({
+            let mut out = serde_json::json!({
                 "status": if had_partial_errors { "partial" } else { "ok" },
                 "cleaned": cleaned,
                 "bytes_freed": bytes_freed,
@@ -55636,7 +56009,18 @@ async fn cmd_cleanup(
                 "truncated": truncated,
                 "scan_errors": scan_errors,
                 "delete_errors": delete_errors,
-            }));
+            });
+            if let Some(entries) = &abandoned {
+                let extra = abandoned_uploads_json(
+                    entries,
+                    unfinished_min_age_secs,
+                    Some((abandoned_cancelled, abandoned_cancel_errors)),
+                );
+                out.as_object_mut()
+                    .expect("cleanup report is an object")
+                    .extend(extra.as_object().expect("fragment is an object").clone());
+            }
+            print_json(&out);
         }
     }
 
@@ -81329,6 +81713,10 @@ async fn main() {
         print_error(format, &error.message(), 2);
         std::process::exit(2);
     }
+    if let Some(error) = invalid_global_filter(&cli) {
+        print_error(format, &error, 5);
+        std::process::exit(5);
+    }
     // The one answer to "JSON or text" for the handlers that take a bool:
     // `--json` in any position, `--machine`, AEROFTP_MACHINE and `--format
     // json`, all folded into `format`. Their subcommands used to declare a
@@ -82322,9 +82710,10 @@ async fn main() {
             path,
             force,
             min_age,
+            unfinished_min_age,
         } => {
             let (u, p) = (url.as_str(), path.as_str());
-            cmd_cleanup(u, p, *force, min_age, &cli, format).await
+            cmd_cleanup(u, p, *force, min_age, unfinished_min_age, &cli, format).await
         }
         Commands::Dedupe {
             url,
@@ -96312,6 +96701,16 @@ mod tests {
         /// relative path is listed under it, as FTP, SFTP and the cloud
         /// providers that keep a current folder resolve one.
         cwd: Option<String>,
+        /// Unfinished uploads `list_abandoned_uploads` answers with: `None`
+        /// is the trait default (no such concept), `Some(Err)` a refused
+        /// listing.
+        abandoned: Option<Result<Vec<ftp_client_gui_lib::providers::AbandonedUpload>, String>>,
+        /// Upload ids whose cancel is refused.
+        abandoned_cancel_refused: std::collections::HashSet<String>,
+        /// Every upload id `cancel_abandoned_upload` was called with.
+        abandoned_cancel_attempts: Arc<Mutex<Vec<String>>>,
+        /// Every folder `list_abandoned_uploads` was asked for.
+        abandoned_listed: Arc<Mutex<Vec<String>>>,
     }
 
     impl MemTreeProvider {
@@ -96357,6 +96756,28 @@ mod tests {
     impl StorageProvider for MemTreeProvider {
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
+        }
+        async fn list_abandoned_uploads(
+            &mut self,
+            path: &str,
+        ) -> Result<Option<Vec<ftp_client_gui_lib::providers::AbandonedUpload>>, ProviderError>
+        {
+            self.abandoned_listed.lock().unwrap().push(path.to_string());
+            match &self.abandoned {
+                None => Ok(None),
+                Some(Ok(list)) => Ok(Some(list.clone())),
+                Some(Err(e)) => Err(ProviderError::PermissionDenied(e.clone())),
+            }
+        }
+        async fn cancel_abandoned_upload(&mut self, id: &str) -> Result<(), ProviderError> {
+            self.abandoned_cancel_attempts
+                .lock()
+                .unwrap()
+                .push(id.to_string());
+            if self.abandoned_cancel_refused.contains(id) {
+                return Err(ProviderError::PermissionDenied(id.to_string()));
+            }
+            Ok(())
         }
         fn provider_type(&self) -> ProviderType {
             self.kind.unwrap_or(ProviderType::Sftp)
@@ -103964,6 +104385,520 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
     }
 
+    /// A remote with an empty `/root` and three unfinished uploads: one two
+    /// days old, one started a minute ago, one with no known start.
+    fn remote_with_abandoned_uploads() -> MemTreeProvider {
+        use ftp_client_gui_lib::providers::AbandonedUpload;
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut remote = listed_remote(&[("/root", &[])], &[]);
+        remote.abandoned = Some(Ok(vec![
+            AbandonedUpload {
+                id: "old".to_string(),
+                path: "/root/old.bin".to_string(),
+                started_at_millis: Some(now - 48 * 3600 * 1000),
+            },
+            AbandonedUpload {
+                id: "recent".to_string(),
+                path: "/root/recent.bin".to_string(),
+                started_at_millis: Some(now - 60 * 1000),
+            },
+            AbandonedUpload {
+                id: "unknown".to_string(),
+                path: "/root/unknown.bin".to_string(),
+                started_at_millis: None,
+            },
+        ]));
+        remote
+    }
+
+    /// The refusal names the flags as the parser knows them: it said
+    /// `--exclude` for the global exclude, whose flag is `--exclude-global`.
+    #[test]
+    fn cleanup_refusal_names_flags_the_parser_knows() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let cmd = Cli::command();
+                for flag in CLEANUP_REFUSED_FLAGS {
+                    let long = flag.strip_prefix("--").expect("a long flag");
+                    let arg = cmd
+                        .get_arguments()
+                        .find(|a| a.get_long() == Some(long))
+                        .unwrap_or_else(|| panic!("{flag} is not a flag"));
+                    assert!(arg.is_global_set(), "{flag} is not global");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// `--include-from` / `--exclude-from` are read once, when the command
+    /// line is parsed, and the check and every reader use those lines. A
+    /// second read drained a pipe on the first, so the include list came back
+    /// empty and `rm -r --include-from /proc/self/fd/0` selected every file.
+    /// The files are deleted right after parsing, as a pipe is drained.
+    #[test]
+    fn a_pattern_file_is_read_once_when_the_command_line_is_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let include = dir.path().join("include.txt");
+        let exclude = dir.path().join("exclude.txt");
+        std::fs::write(&include, "*.log\n").unwrap();
+        std::fs::write(&exclude, "skip.log\n").unwrap();
+        let (include, exclude) = (
+            include.to_string_lossy().into_owned(),
+            exclude.to_string_lossy().into_owned(),
+        );
+        let cli = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn({
+                let (include, exclude) = (include.clone(), exclude.clone());
+                move || {
+                    Cli::try_parse_from([
+                        "aeroftp",
+                        "ls",
+                        "/x",
+                        "--include-from",
+                        &include,
+                        "--exclude-from",
+                        &exclude,
+                    ])
+                    .expect("parses")
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        std::fs::remove_file(&include).unwrap();
+        std::fs::remove_file(&exclude).unwrap();
+
+        assert_eq!(invalid_global_filter(&cli), None);
+        let filter = build_filter(&cli);
+        assert!(filter("a.log", 1, None));
+        assert!(!filter("a.txt", 1, None));
+        assert!(!filter("skip.log", 1, None));
+        let excludes =
+            sync_effective_exclude_patterns(&cli, &[], false, OutputFormat::Text).unwrap();
+        assert_eq!(excludes, vec!["skip.log".to_string()]);
+
+        // Read now that the file is gone: the error is kept for the check.
+        let unreadable = Cli {
+            include_from: Some(PatternFile::read(&include)),
+            ..quiet_cli()
+        };
+        let error = invalid_global_filter(&unreadable).expect("refused");
+        assert!(error.starts_with("invalid --include-from: "), "{error}");
+    }
+
+    /// The case the second read broke: `--include-from` naming a pipe. The
+    /// writer writes once; a second read of the FIFO finds no writer and
+    /// blocks, which the bounded wait below turns into a failure. The piped
+    /// list is followed down to the `rm -r` plan: what it deletes.
+    #[cfg(unix)]
+    #[test]
+    fn an_include_list_from_a_pipe_keeps_its_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("patterns");
+        // The mkfifo tool, not libc::mkfifo: no unsafe block in a test.
+        let made = std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed: {made}");
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || std::fs::write(fifo, "*.log\n").unwrap())
+        };
+        let path = fifo.to_string_lossy().into_owned();
+        let cli = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                Cli::try_parse_from(["aeroftp", "ls", "/x", "--include-from", &path])
+                    .expect("parses")
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        writer.join().unwrap();
+
+        // A reader that opens the FIFO again blocks: give it a bounded wait
+        // and a clear failure instead of a hung test.
+        let (done, verdict) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let filter = build_filter(&cli);
+            // The plan `rm -r --include-from <pipe>` deletes from: the files
+            // the piped list names, and nothing it leaves out.
+            let remote = MemTreeProvider {
+                stat_listed: true,
+                mutable: true,
+                ..MemTreeProvider::tree(&[("a.log", 1), ("a.txt", 1), ("sub/b.log", 1)])
+            };
+            let deletes = Arc::clone(&remote.delete_attempts);
+            let mut provider: Box<dyn StorageProvider> = Box::new(remote);
+            let rm_filter = RmFilter::new(&cli, "/root");
+            let code = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_filtered_rm(
+                    &mut provider,
+                    "/root",
+                    true,
+                    false,
+                    &rm_filter,
+                    &cli,
+                    OutputFormat::Json,
+                ));
+            let mut deleted = deletes.lock().unwrap().clone();
+            deleted.sort();
+            let _ = done.send((
+                invalid_global_filter(&cli),
+                filter("a.log", 1, None),
+                filter("a.txt", 1, None),
+                code,
+                deleted,
+            ));
+        });
+        let (check, log_passes, txt_passes, code, deleted) = verdict
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a reader opened the pipe a second time and blocked");
+        assert_eq!(check, None);
+        assert!(log_passes);
+        assert!(!txt_passes);
+        assert_eq!(deleted, vec!["/root/a.log", "/root/sub/b.log"]);
+        assert_eq!(code, 0, "{deleted:?}");
+    }
+
+    /// `cleanup --min-age` is cleanup's own orphan threshold; clap copies it
+    /// into the global age filter too, so the refusal of global selection
+    /// flags must not fire on it.
+    #[test]
+    fn cleanup_min_age_is_its_own_flag_not_the_global_filter() {
+        // Clap builds the whole command tree: run it on a large stack, like
+        // the other parse tests.
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let cli = Cli::try_parse_from([
+                    "aeroftp",
+                    "cleanup",
+                    "--profile",
+                    "P",
+                    "/x",
+                    "--min-age",
+                    "2h",
+                ])
+                .expect("parses");
+                // Clap fills the global `--min-age` with the same value, so
+                // the refusal below must not count it.
+                assert_eq!(cli.min_age.as_deref(), Some("2h"));
+                assert!(!cleanup_selection_flags(&cli));
+                match &cli.command {
+                    Commands::Cleanup { min_age, .. } => assert_eq!(min_age, "2h"),
+                    _ => panic!("cleanup did not parse as Cleanup"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// `cleanup` refuses the global selection flags it never applied, before
+    /// it lists or cancels anything: an `--exclude` meant to protect a folder
+    /// protected nothing.
+    #[test]
+    fn cleanup_refuses_global_filters_and_cancels_nothing() {
+        let refused = [
+            Cli {
+                exclude_global: vec!["keep*".to_string()],
+                ..quiet_cli()
+            },
+            Cli {
+                include: vec!["*.bin".to_string()],
+                ..quiet_cli()
+            },
+            Cli {
+                max_size: Some("1G".to_string()),
+                ..quiet_cli()
+            },
+            Cli {
+                files_from: Some("/nonexistent/list.txt".to_string()),
+                ..quiet_cli()
+            },
+            Cli {
+                max_depth: Some(1),
+                ..quiet_cli()
+            },
+        ];
+        for cli in refused {
+            let remote = remote_with_abandoned_uploads();
+            let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+            let code = run_against_remote(remote, || async move {
+                cmd_cleanup(
+                    "memory://",
+                    "/root",
+                    true,
+                    "1h",
+                    "24h",
+                    &cli,
+                    OutputFormat::Json,
+                )
+                .await
+            });
+            assert_eq!(code, 5);
+            assert!(cancels.lock().unwrap().is_empty());
+        }
+    }
+
+    fn run_cleanup(remote: MemTreeProvider, force: bool, unfinished_min_age: &str) -> i32 {
+        let unfinished_min_age = unfinished_min_age.to_string();
+        run_against_remote(remote, || async move {
+            cmd_cleanup(
+                "memory://",
+                "/root",
+                force,
+                "1h",
+                &unfinished_min_age,
+                &quiet_cli(),
+                OutputFormat::Json,
+            )
+            .await
+        })
+    }
+
+    /// A dry run reports unfinished uploads and cancels none of them, even
+    /// with no `.aerotmp` orphan to report.
+    #[test]
+    fn cleanup_dry_run_cancels_no_unfinished_upload() {
+        let remote = remote_with_abandoned_uploads();
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        assert_eq!(run_cleanup(remote, false, "24h"), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+    }
+
+    /// With `--force` and no `.aerotmp` orphan, only the upload proven at least
+    /// `--unfinished-min-age` old is cancelled: the recent one and the one
+    /// with no start time may be transfers still running elsewhere.
+    #[test]
+    fn cleanup_force_cancels_only_the_stale_unfinished_upload() {
+        let remote = remote_with_abandoned_uploads();
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        let listed = Arc::clone(&remote.abandoned_listed);
+        assert_eq!(run_cleanup(remote, true, "24h"), 0);
+        assert_eq!(*cancels.lock().unwrap(), ["old"]);
+        // The folder the user named is the one listed, not the root.
+        assert_eq!(*listed.lock().unwrap(), ["/root"]);
+    }
+
+    /// A fractional `--unfinished-min-age` rounds up: `0.9s` is one second, so
+    /// an upload that has just started is kept. Rounded down it was zero, and
+    /// `cleanup --force` cancelled the upload as soon as it began.
+    #[test]
+    fn cleanup_force_keeps_an_upload_younger_than_a_fractional_threshold() {
+        use ftp_client_gui_lib::providers::AbandonedUpload;
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut remote = listed_remote(&[("/root", &[])], &[]);
+        remote.abandoned = Some(Ok(vec![AbandonedUpload {
+            id: "just-started".to_string(),
+            path: "/root/just-started.bin".to_string(),
+            started_at_millis: Some(now),
+        }]));
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        assert_eq!(run_cleanup(remote, true, "0.9s"), 0);
+        let cancelled = cancels.lock().unwrap().clone();
+        assert!(cancelled.is_empty(), "cancelled {cancelled:?}");
+    }
+
+    /// A refused cancel makes the run partial, and the other eligible uploads
+    /// are still cancelled.
+    #[test]
+    fn cleanup_a_refused_cancel_makes_the_run_partial_and_the_rest_still_runs() {
+        let mut remote = remote_with_abandoned_uploads();
+        remote.abandoned_cancel_refused.insert("old".to_string());
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        // A one-second threshold makes "recent" eligible too.
+        assert_eq!(run_cleanup(remote, true, "1s"), 4);
+        assert_eq!(*cancels.lock().unwrap(), ["old", "recent"]);
+    }
+
+    /// A refused listing of unfinished uploads counts as a scan error: the
+    /// run is partial and nothing is cancelled.
+    #[test]
+    fn cleanup_a_refused_unfinished_listing_makes_the_run_partial() {
+        let mut remote = listed_remote(&[("/root", &[])], &[]);
+        remote.abandoned = Some(Err("denied".to_string()));
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        assert_eq!(run_cleanup(remote, true, "24h"), 4);
+        assert!(cancels.lock().unwrap().is_empty());
+    }
+
+    /// A provider that lists no unfinished upload ends like one without the
+    /// concept: clean exit, nothing cancelled.
+    #[test]
+    fn cleanup_with_no_unfinished_upload_exits_clean() {
+        let mut remote = listed_remote(&[("/root", &[])], &[]);
+        remote.abandoned = Some(Ok(Vec::new()));
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        assert_eq!(run_cleanup(remote, true, "24h"), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+    }
+
+    /// An invalid `--unfinished-min-age` (negative, infinite, not a number)
+    /// used to saturate to zero and make every upload eligible. It is now
+    /// refused before any remote call, so nothing is cancelled.
+    #[test]
+    fn cleanup_refuses_an_invalid_unfinished_min_age_and_cancels_nothing() {
+        for age in ["-1h", "inf", "NaN", "abc", "1e300y"] {
+            let remote = remote_with_abandoned_uploads();
+            let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+            assert_eq!(run_cleanup(remote, true, age), 5, "{age}");
+            assert!(cancels.lock().unwrap().is_empty(), "{age}");
+        }
+    }
+
+    /// A global filter that does not parse is refused before any command
+    /// runs: `build_filter` would drop it and widen what the command touches.
+    #[test]
+    fn an_invalid_global_filter_is_refused_not_dropped() {
+        assert_eq!(invalid_global_filter(&test_cli()), None);
+        let valid = Cli {
+            min_age: Some("1h".to_string()),
+            max_age: Some("7d".to_string()),
+            min_size: Some("1K".to_string()),
+            exclude_global: vec!["*.tmp".to_string()],
+            ..test_cli()
+        };
+        assert_eq!(invalid_global_filter(&valid), None);
+        let refused = [
+            Cli {
+                max_age: Some("-1d".to_string()),
+                ..test_cli()
+            },
+            Cli {
+                min_age: Some("abc".to_string()),
+                ..test_cli()
+            },
+            Cli {
+                max_size: Some("lots".to_string()),
+                ..test_cli()
+            },
+            Cli {
+                exclude_global: vec!["[".to_string()],
+                ..test_cli()
+            },
+            Cli {
+                include: vec!["a[".to_string()],
+                ..test_cli()
+            },
+        ];
+        for cli in &refused {
+            assert!(invalid_global_filter(cli).is_some());
+        }
+
+        // Pattern files: a readable file of valid globs passes; a bad line
+        // or an unreadable file is refused, never skipped.
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let good = file("good.txt", "# keep\n*.log\n\nbackup/**\n");
+        let bad = file("bad.txt", "*.log\nbackup[\n");
+        let empty = file("empty.txt", "# nothing here\n\n");
+        let missing = dir.path().join("missing.txt").to_str().unwrap().to_string();
+        let with_files = |include_from: Option<&str>, exclude_from: Option<&str>| Cli {
+            include_from: include_from.map(PatternFile::read),
+            exclude_from: exclude_from.map(PatternFile::read),
+            ..test_cli()
+        };
+        assert_eq!(
+            invalid_global_filter(&with_files(Some(&good), Some(&good))),
+            None
+        );
+        // An empty exclude list excludes nothing, which is safe.
+        assert_eq!(invalid_global_filter(&with_files(None, Some(&empty))), None);
+        for cli in [
+            with_files(None, Some(&bad)),
+            with_files(Some(&bad), None),
+            with_files(None, Some(&missing)),
+            with_files(Some(&missing), None),
+            with_files(Some(&empty), None),
+        ] {
+            assert!(
+                invalid_global_filter(&cli).is_some(),
+                "{:?} {:?}",
+                cli.include_from,
+                cli.exclude_from
+            );
+        }
+    }
+
+    /// `rm -rf --max-age=-1d` used to reach `build_filter`, where `.ok()`
+    /// dropped the age and the command deleted every older file. The command
+    /// stops first: exit 5, and the tree is not touched.
+    #[test]
+    fn rm_rf_with_an_invalid_max_age_deletes_nothing() {
+        let remote = MemTreeProvider {
+            mutable: true,
+            stat_listed: true,
+            ..MemTreeProvider::tree(&[("old.log", 4)])
+        };
+        let deletes = Arc::clone(&remote.delete_attempts);
+        let code = run_against_remote(remote, || async {
+            let cli = Cli::try_parse_from([
+                "aeroftp",
+                "rm",
+                "-rf",
+                "--max-age=-1d",
+                "memory://bucket",
+                "/root",
+            ])
+            .expect("rm -rf --max-age=-1d parses");
+            assert_eq!(cli.max_age.as_deref(), Some("-1d"));
+            let (url, path, recursive, force, dry_run) = match &cli.command {
+                Commands::Rm {
+                    url,
+                    path,
+                    recursive,
+                    force,
+                    dry_run,
+                } => (url.clone(), path.clone(), *recursive, *force, *dry_run),
+                _ => panic!("rm -rf did not parse as rm"),
+            };
+            assert!(recursive && force && !dry_run);
+            cmd_rm(
+                &url,
+                &path,
+                recursive,
+                force,
+                dry_run,
+                &cli,
+                OutputFormat::Json,
+            )
+            .await
+        });
+        let deleted = deletes.lock().expect("delete log").clone();
+        assert_eq!(code, 5, "{deleted:?}");
+        assert!(deleted.is_empty(), "{deleted:?}");
+    }
+
+    /// `parse_age_filter` refuses what used to saturate silently.
+    #[test]
+    fn parse_age_filter_refuses_negative_non_finite_and_oversized_ages() {
+        assert_eq!(parse_age_filter("2h"), Ok(7200));
+        assert_eq!(parse_age_filter("0"), Ok(0));
+        // A fractional age rounds up, never down to a smaller threshold.
+        assert_eq!(parse_age_filter("0.5s"), Ok(1));
+        assert_eq!(parse_age_filter("0.0001h"), Ok(1));
+        assert_eq!(parse_age_filter("1.5s"), Ok(2));
+        for bad in ["-1h", "-0.5d", "inf", "NaN", "1e300y"] {
+            assert!(parse_age_filter(bad).is_err(), "{bad}");
+        }
+    }
+
     /// `cleanup` walked the same root twice on the same listings and deleted
     /// each orphan once per pass; it deletes it once now.
     #[test]
@@ -103994,6 +104929,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 "/root/",
                 true,
                 "1h",
+                "24h",
                 &quiet_cli(),
                 OutputFormat::Json,
             )
@@ -104043,6 +104979,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 "/root",
                 true,
                 "1h",
+                "24h",
                 &quiet_cli(),
                 OutputFormat::Json,
             )
@@ -104081,6 +105018,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 "/root",
                 true,
                 "1h",
+                "24h",
                 &quiet_cli(),
                 OutputFormat::Json,
             )
@@ -104088,6 +105026,70 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         });
         assert_eq!(*deletes.lock().unwrap(), ["/root/x.aerotmp"]);
         assert_eq!(code, 4, "the orphan it refused makes the run partial");
+    }
+
+    /// The cleanup report's age label: the largest whole unit for a known
+    /// start, "unknown age" when the provider did not say.
+    #[test]
+    fn abandoned_upload_age_label_formats_known_and_unknown_ages() {
+        let now = 1_800_000_000_000i64;
+        assert_eq!(abandoned_upload_age_label(None, now), "unknown age");
+        assert_eq!(
+            abandoned_upload_age_label(Some(now - (3 * 86_400 + 5 * 3_600) * 1000), now),
+            "3d"
+        );
+        assert_eq!(
+            abandoned_upload_age_label(Some(now - 26 * 3_600_000), now),
+            "1d"
+        );
+        assert_eq!(
+            abandoned_upload_age_label(Some(now - 20 * 3_600_000), now),
+            "20h"
+        );
+        assert_eq!(
+            abandoned_upload_age_label(Some(now - 45 * 60_000), now),
+            "45m"
+        );
+        assert_eq!(abandoned_upload_age_label(Some(now - 12_000), now), "12s");
+        // A start in the future clamps to zero rather than going negative.
+        assert_eq!(abandoned_upload_age_label(Some(now + 60_000), now), "0s");
+    }
+
+    /// The `abandoned_*` JSON fragment counts every upload and the eligible
+    /// ones, lists one entry per upload, and carries the cancel tallies only
+    /// on a real run.
+    #[test]
+    fn abandoned_uploads_json_reports_counts_entries_and_cancel_tallies() {
+        use ftp_client_gui_lib::providers::AbandonedUpload;
+        let entries = vec![
+            (
+                AbandonedUpload {
+                    id: "a".into(),
+                    path: "/x".into(),
+                    started_at_millis: Some(1),
+                },
+                true,
+            ),
+            (
+                AbandonedUpload {
+                    id: "b".into(),
+                    path: "/y".into(),
+                    started_at_millis: None,
+                },
+                false,
+            ),
+        ];
+        let dry = abandoned_uploads_json(&entries, 86_400, None);
+        assert_eq!(dry["abandoned_uploads"], 2);
+        assert_eq!(dry["abandoned_stale"], 1);
+        assert_eq!(dry["abandoned_min_age_secs"], 86_400);
+        assert_eq!(dry["abandoned_files"][0]["path"], "/x");
+        assert_eq!(dry["abandoned_files"][0]["eligible"], true);
+        assert_eq!(dry["abandoned_files"][1]["eligible"], false);
+        assert!(dry.get("abandoned_cancelled").is_none());
+        let real = abandoned_uploads_json(&entries, 86_400, Some((1, 1)));
+        assert_eq!(real["abandoned_cancelled"], 1);
+        assert_eq!(real["abandoned_cancel_errors"], 1);
     }
 
     /// `rmdirs` followed a folder spelled `/` out of its root, then removed an

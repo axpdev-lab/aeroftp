@@ -1736,13 +1736,14 @@ pub static TOOL_DEFINITIONS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
         entry(|| {
             ToolDef {
             name: "aeroftp_cleanup",
-            description: "Find and optionally remove orphan `.aerotmp` files left by interrupted uploads (proftpd / sftp atomic-write pattern). With `dry_run=true` (default) returns the list of orphan paths and total bytes; with `dry_run=false` deletes them and reports `cleaned`/`bytes_freed`. Hard cap: 100k entries scanned. Mirrors `aeroftp cleanup` from the CLI.",
+            description: "Find and optionally remove orphan `.aerotmp` files left by interrupted uploads (proftpd / sftp atomic-write pattern). With `dry_run=true` (default) returns the list of orphan paths and total bytes; with `dry_run=false` deletes them and reports `cleaned`/`bytes_freed`. Hard cap: 100k entries scanned. On Backblaze B2 it also lists, and with dry_run false cancels, unfinished large-file uploads at least min_age_hours old. Mirrors `aeroftp cleanup` from the CLI.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "server": {"type": "string", "description": "Server name or ID"},
                     "path": {"type": "string", "description": "Remote root directory to scan (default: '/')"},
-                    "dry_run": {"type": "boolean", "description": "List orphans without deleting (default: true)"}
+                    "dry_run": {"type": "boolean", "description": "List orphans without deleting (default: true)"},
+                    "min_age_hours": {"type": "number", "description": "Minimum age in hours of an unfinished large-file upload before cleanup may cancel it (default: 24). Uploads with an unknown start time are reported but never cancelled."}
                 },
                 "required": ["server"],
             }),
@@ -1758,7 +1759,8 @@ pub static TOOL_DEFINITIONS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
                 "properties": {
                     "server": {"type": "string"},
                     "path": {"type": "string"},
-                    "dry_run": {"type": "boolean"}
+                    "dry_run": {"type": "boolean"},
+                    "min_age_hours": {"type": "number"}
                 },
                 "required": ["server"],
             }),

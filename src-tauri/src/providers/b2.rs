@@ -17,9 +17,10 @@ use sha1::{Digest, Sha1};
 use std::time::Duration;
 
 use super::{
-    sanitize_api_error, send_with_retry, FileVersion, HttpRetryConfig, MultipartHandle,
-    ProviderConfig, ProviderError, RemoteEntry, ShareLinkCapabilities, ShareLinkOptions,
-    ShareLinkResult, StorageInfo, StorageProvider, UploadedPart, MAX_DOWNLOAD_TO_BYTES,
+    sanitize_api_error, send_with_retry, AbandonedUpload, FileVersion, HttpRetryConfig,
+    MultipartHandle, ProviderConfig, ProviderError, RemoteEntry, ShareLinkCapabilities,
+    ShareLinkOptions, ShareLinkResult, StorageInfo, StorageProvider, UploadedPart,
+    MAX_DOWNLOAD_TO_BYTES,
 };
 
 const AUTHORIZE_URL: &str = "https://api.backblazeb2.com/b2api/v4/b2_authorize_account";
@@ -39,6 +40,12 @@ const HIDDEN_SCAN_PAGE_SIZE: u32 = 1_000;
 const COPY_PART_MAX_SIZE: u64 = 5 * 1024 * 1024 * 1024; // 5 GB per b2_copy_part call
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024 * 1024 * 1024; // 10 TB practical ceiling
 const DEFAULT_LIST_PAGE: u32 = 1000;
+
+/// The most pages `b2_list_unfinished_large_files` is asked for in one
+/// listing (up to 1000 uploads each). A server that answers a new cursor on
+/// every page never repeats one, so the repeated-cursor guard alone would
+/// page for ever: the listing ends here with an error instead.
+const UNFINISHED_LISTING_MAX_PAGES: usize = 200;
 /// B2 caps `fileName` + `fileInfo` at 7 000 bytes, but only 2 048 on a bucket
 /// with server-side encryption or Object Lock. From 2026-09-14 Backblaze turns
 /// SSE-B2 on by default for new buckets and rolls it out to existing ones, so
@@ -635,8 +642,6 @@ struct UnfinishedFileWire {
     file_name: String,
     #[serde(default)]
     upload_timestamp: Option<i64>,
-    #[serde(default)]
-    content_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -651,11 +656,10 @@ struct ListUnfinishedLargeFilesResponse {
 /// finished. Returned by `B2Provider::list_unfinished_uploads`. Each session
 /// holds onto its uploaded parts and counts toward storage until cancelled.
 #[derive(Debug, Clone)]
-pub struct B2UnfinishedUpload {
-    pub file_id: String,
-    pub file_name: String,
-    pub upload_timestamp_millis: Option<i64>,
-    pub content_type: Option<String>,
+struct B2UnfinishedUpload {
+    file_id: String,
+    file_name: String,
+    upload_timestamp_millis: Option<i64>,
 }
 
 // ─── Provider ───
@@ -2683,6 +2687,7 @@ impl B2Provider {
     /// helper to enumerate abandoned upload sessions.
     async fn list_unfinished_large_files_page(
         &self,
+        name_prefix: Option<&str>,
         start_file_id: Option<&str>,
         max_count: u32,
     ) -> Result<ListUnfinishedLargeFilesResponse, ProviderError> {
@@ -2691,6 +2696,9 @@ impl B2Provider {
             "bucketId": self.bucket_id,
             "maxFileCount": max_count,
         });
+        if let Some(p) = name_prefix {
+            body["namePrefix"] = serde_json::Value::String(p.to_string());
+        }
         if let Some(s) = start_file_id {
             body["startFileId"] = serde_json::Value::String(s.to_string());
         }
@@ -2776,8 +2784,9 @@ impl B2Provider {
     /// Enumerate every unfinished large-file upload in the current bucket.
     /// Walks `b2_list_unfinished_large_files` to exhaustion, with single-shot
     /// reauth on the master token.
-    pub async fn list_unfinished_uploads(
+    async fn list_unfinished_uploads(
         &mut self,
+        name_prefix: Option<&str>,
     ) -> Result<Vec<B2UnfinishedUpload>, ProviderError> {
         if !self.connected {
             return Err(ProviderError::NotConnected);
@@ -2785,16 +2794,21 @@ impl B2Provider {
         let mut out = Vec::new();
         let mut start: Option<String> = None;
         let mut first_call = true;
+        let mut cursors_seen = std::collections::HashSet::new();
         loop {
             let page = match self
-                .list_unfinished_large_files_page(start.as_deref(), DEFAULT_LIST_PAGE)
+                .list_unfinished_large_files_page(name_prefix, start.as_deref(), DEFAULT_LIST_PAGE)
                 .await
             {
                 Ok(r) => r,
                 Err(e) if first_call && is_b2_token_failure(&e) => {
                     if self.maybe_reauth(&e).await {
-                        self.list_unfinished_large_files_page(start.as_deref(), DEFAULT_LIST_PAGE)
-                            .await?
+                        self.list_unfinished_large_files_page(
+                            name_prefix,
+                            start.as_deref(),
+                            DEFAULT_LIST_PAGE,
+                        )
+                        .await?
                     } else {
                         return Err(e);
                     }
@@ -2807,11 +2821,26 @@ impl B2Provider {
                     file_id: f.file_id,
                     file_name: f.file_name,
                     upload_timestamp_millis: f.upload_timestamp,
-                    content_type: f.content_type,
                 });
             }
             match page.next_file_id {
-                Some(next) if !next.is_empty() => start = Some(next),
+                Some(next) if !next.is_empty() => {
+                    // A server that answers a cursor already followed would
+                    // page for ever: stop with an error, not a partial list.
+                    if !cursors_seen.insert(next.clone()) {
+                        return Err(ProviderError::ServerError(
+                            "b2_list_unfinished_large_files answered a cursor twice".to_string(),
+                        ));
+                    }
+                    // A new cursor on every page never repeats: the page
+                    // count ends it.
+                    if cursors_seen.len() >= UNFINISHED_LISTING_MAX_PAGES {
+                        return Err(ProviderError::ServerError(format!(
+                            "b2_list_unfinished_large_files did not end within {UNFINISHED_LISTING_MAX_PAGES} pages: narrow the path to a folder with fewer unfinished uploads"
+                        )));
+                    }
+                    start = Some(next);
+                }
                 _ => break,
             }
         }
@@ -2821,7 +2850,7 @@ impl B2Provider {
     /// Cancel one unfinished large-file upload session, releasing every part
     /// already uploaded for it. Idempotent: a 404 is mapped to NotFound and
     /// surfaced for the caller to handle.
-    pub async fn cancel_unfinished_upload(&mut self, file_id: &str) -> Result<(), ProviderError> {
+    async fn cancel_unfinished_upload(&mut self, file_id: &str) -> Result<(), ProviderError> {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -4017,7 +4046,7 @@ impl StorageProvider for B2Provider {
                     // ever.
                     if !cursors_seen.insert((n.clone(), i.clone())) {
                         return Err(ProviderError::ServerError(format!(
-                            "b2_list_file_versions answered the cursor {n} {i} twice for {abs}"
+                            "b2_list_file_versions answered a cursor twice for {abs}"
                         )));
                     }
                     // A new cursor on every page never repeats: the page
@@ -4498,6 +4527,49 @@ impl StorageProvider for B2Provider {
         // does not name its window would do the same with a success code.
         super::ranged_read_window(resp, offset, len, "b2 range read", path).await
     }
+
+    async fn list_abandoned_uploads(
+        &mut self,
+        path: &str,
+    ) -> Result<Option<Vec<AbandonedUpload>>, ProviderError> {
+        let folder_key = self.b2_key(&self.resolved_path(path));
+        // Ask the server for the folder only: a key restricted to a name
+        // prefix is refused (401) a bucket-wide listing. The local filter
+        // below still drops what is not strictly inside the folder.
+        let prefix = folder_key.trim_end_matches('/');
+        let name_prefix = (!prefix.is_empty()).then(|| format!("{prefix}/"));
+        let uploads = self.list_unfinished_uploads(name_prefix.as_deref()).await?;
+        Ok(Some(
+            uploads
+                .iter()
+                .filter(|u| upload_is_under(&folder_key, &u.file_name))
+                .map(|u| AbandonedUpload {
+                    id: u.file_id.clone(),
+                    path: format!("/{}", u.file_name),
+                    started_at_millis: u.upload_timestamp_millis,
+                })
+                .collect(),
+        ))
+    }
+
+    async fn cancel_abandoned_upload(&mut self, id: &str) -> Result<(), ProviderError> {
+        self.cancel_unfinished_upload(id).await
+    }
+}
+
+/// Whether an unfinished upload's B2 file name sits strictly inside the
+/// folder `folder_key` (already resolved and without a leading `/`). The
+/// empty key is the bucket root and keeps every name. A name keeps only when
+/// what follows the folder key starts with `/`, so folder `a/b` keeps
+/// `a/b/x` and `a/b/c/y` but not sibling prefix `a/bc`, and not `a/b`
+/// itself.
+fn upload_is_under(folder_key: &str, file_name: &str) -> bool {
+    if folder_key.is_empty() {
+        return true;
+    }
+    file_name
+        .strip_prefix(folder_key)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 // ─── Helpers ───
@@ -4788,6 +4860,29 @@ mod tests {
     fn normalize_strips_double_slashes_and_trailing() {
         assert_eq!(normalize_path("/foo//bar/"), "/foo/bar");
         assert_eq!(normalize_path("///a///b///"), "/a/b");
+    }
+
+    /// The unfinished-upload folder filter: the bucket root keeps every
+    /// name, a folder keeps what sits strictly under it, and a sibling that
+    /// merely shares the prefix (`a/bc` for folder `a/b`, or `a/b` itself)
+    /// is not inside it.
+    #[test]
+    fn upload_is_under_scopes_to_the_folder_and_below() {
+        // Root keeps everything, including top-level names.
+        assert!(upload_is_under("", "top.bin"));
+        assert!(upload_is_under("", "a/b/c.bin"));
+
+        // Exact folder: direct children and deeper ones stay.
+        assert!(upload_is_under("a/b", "a/b/x"));
+        assert!(upload_is_under("a/b", "a/b/c/y"));
+        // The folder name itself and a sibling prefix do not.
+        assert!(!upload_is_under("a/b", "a/b"));
+        assert!(!upload_is_under("a/b", "a/bc"));
+        assert!(!upload_is_under("a/b", "a/bc/d"));
+        // Names with spaces are ordinary names.
+        assert!(upload_is_under("a/b", "a/b/my file.bin"));
+        assert!(upload_is_under("my folder", "my folder/x.bin"));
+        assert!(!upload_is_under("my folder", "my folderx/y.bin"));
     }
 
     #[test]
@@ -8387,9 +8482,10 @@ mod tests {
                     };
                     if uri.path().ends_with("b2_list_file_versions") {
                         let (next_name, next_id) = match next {
-                            NextCursor::Repeat => {
-                                (serde_json::json!("v.txt"), serde_json::json!("up-1"))
-                            }
+                            NextCursor::Repeat => (
+                                serde_json::json!("application-key-must-not-appear"),
+                                serde_json::json!("key-id-must-not-appear"),
+                            ),
                             NextCursor::Fresh | NextCursor::FreshLarge => (
                                 serde_json::json!("v.txt"),
                                 serde_json::json!(format!("up-page-{asked}")),
@@ -8415,6 +8511,32 @@ mod tests {
                             } else {
                                 String::new()
                             }
+                        })
+                        .to_string()
+                        .into_response();
+                    }
+                    if uri.path().ends_with("b2_list_unfinished_large_files") {
+                        let next_id = match next {
+                            NextCursor::Repeat => {
+                                serde_json::json!("authorization-token-must-not-appear")
+                            }
+                            // Fresh cursors stop well past the limit, so a
+                            // listing without one ends (and fails its count)
+                            // instead of hanging the test.
+                            NextCursor::Fresh
+                                if asked < 2 * super::UNFINISHED_LISTING_MAX_PAGES =>
+                            {
+                                serde_json::json!(format!("big-page-{asked}"))
+                            }
+                            _ => serde_json::Value::Null,
+                        };
+                        return serde_json::json!({
+                            "files": [
+                                {"fileId": "big-1", "fileName": "dir/a.bin",
+                                 "uploadTimestamp": 1_794_841_500_000u64},
+                                {"fileId": "big-2", "fileName": "dirx/b.bin"}
+                            ],
+                            "nextFileId": next_id
                         })
                         .to_string()
                         .into_response();
@@ -8885,6 +9007,82 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "whole");
     }
 
+    /// Unfinished uploads are listed for the folder asked only (not a
+    /// sibling sharing its prefix), and a server that answers the same
+    /// cursor again ends the listing with an error after the second page
+    /// instead of paging for ever.
+    #[tokio::test]
+    async fn unfinished_uploads_keep_the_folder_and_stop_on_a_repeated_cursor() {
+        let (mut provider, seen) = b2_version_reader_double(NextCursor::End).await;
+        let uploads = provider
+            .list_abandoned_uploads("/dir")
+            .await
+            .unwrap()
+            .expect("B2 lists abandoned uploads");
+        assert_eq!(
+            uploads,
+            [AbandonedUpload {
+                id: "big-1".into(),
+                path: "/dir/a.bin".into(),
+                started_at_millis: Some(1_794_841_500_000),
+            }]
+        );
+        // The listing asks for the folder only, so a key restricted to a
+        // name prefix is not refused; the bucket root asks for everything.
+        let asked = std::mem::take(&mut *seen.lock().unwrap());
+        assert!(
+            asked
+                .iter()
+                .any(|c| c.contains("b2_list_unfinished_large_files")
+                    && c.contains(r#""namePrefix":"dir/""#)),
+            "{asked:?}"
+        );
+        provider.list_abandoned_uploads("/").await.unwrap();
+        let asked = std::mem::take(&mut *seen.lock().unwrap());
+        assert!(
+            asked
+                .iter()
+                .any(|c| c.contains("b2_list_unfinished_large_files") && !c.contains("namePrefix")),
+            "{asked:?}"
+        );
+
+        let (mut provider, seen) = b2_version_reader_double(NextCursor::Repeat).await;
+        let listed = provider.list_abandoned_uploads("/dir").await;
+        assert!(
+            matches!(&listed, Err(ProviderError::ServerError(m))
+                if m.contains("answered a cursor twice")
+                    && !m.contains("authorization-token-must-not-appear")),
+            "{listed:?}"
+        );
+        let pages = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("b2_list_unfinished_large_files"))
+            .count();
+        assert_eq!(pages, 2, "{:?}", seen.lock().unwrap());
+    }
+
+    /// A new cursor on every page never repeats, so the repeated-cursor guard
+    /// does not stop it: the listing ends at the page limit with an error,
+    /// and no page past the limit is asked.
+    #[tokio::test]
+    async fn unfinished_uploads_with_a_new_cursor_on_every_page_end_at_the_page_limit() {
+        let (mut provider, seen) = b2_version_reader_double(NextCursor::Fresh).await;
+        let listed = provider.list_abandoned_uploads("/dir").await;
+        assert!(
+            matches!(&listed, Err(ProviderError::ServerError(m)) if m.contains("did not end within")),
+            "{listed:?}"
+        );
+        let pages = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("b2_list_unfinished_large_files"))
+            .count();
+        assert_eq!(pages, super::UNFINISHED_LISTING_MAX_PAGES);
+    }
+
     /// A listing that answers the same cursor again ends with an error
     /// instead of reading pages for ever; a download by id still goes out,
     /// and a restore is refused: only a listing denied decides nothing.
@@ -8893,7 +9091,10 @@ mod tests {
         let (mut provider, seen) = b2_version_reader_double(NextCursor::Repeat).await;
         let listed = provider.list_versions("/v.txt").await;
         assert!(
-            matches!(&listed, Err(ProviderError::ServerError(m)) if m.contains("twice")),
+            matches!(&listed, Err(ProviderError::ServerError(m))
+                if m.contains("answered a cursor twice for /v.txt")
+                    && !m.contains("application-key-must-not-appear")
+                    && !m.contains("key-id-must-not-appear")),
             "{listed:?}"
         );
         let pages = seen
