@@ -4046,7 +4046,7 @@ impl StorageProvider for B2Provider {
                     // ever.
                     if !cursors_seen.insert((n.clone(), i.clone())) {
                         return Err(ProviderError::ServerError(format!(
-                            "b2_list_file_versions answered the cursor {n} {i} twice for {abs}"
+                            "b2_list_file_versions answered a cursor twice for {abs}"
                         )));
                     }
                     // A new cursor on every page never repeats: the page
@@ -8482,9 +8482,10 @@ mod tests {
                     };
                     if uri.path().ends_with("b2_list_file_versions") {
                         let (next_name, next_id) = match next {
-                            NextCursor::Repeat => {
-                                (serde_json::json!("v.txt"), serde_json::json!("up-1"))
-                            }
+                            NextCursor::Repeat => (
+                                serde_json::json!("application-key-must-not-appear"),
+                                serde_json::json!("key-id-must-not-appear"),
+                            ),
                             NextCursor::Fresh | NextCursor::FreshLarge => (
                                 serde_json::json!("v.txt"),
                                 serde_json::json!(format!("up-page-{asked}")),
@@ -9090,7 +9091,10 @@ mod tests {
         let (mut provider, seen) = b2_version_reader_double(NextCursor::Repeat).await;
         let listed = provider.list_versions("/v.txt").await;
         assert!(
-            matches!(&listed, Err(ProviderError::ServerError(m)) if m.contains("twice")),
+            matches!(&listed, Err(ProviderError::ServerError(m))
+                if m.contains("answered a cursor twice for /v.txt")
+                    && !m.contains("application-key-must-not-appear")
+                    && !m.contains("key-id-must-not-appear")),
             "{listed:?}"
         );
         let pages = seen
