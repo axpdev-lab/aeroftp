@@ -1317,6 +1317,7 @@ dsc_problem() {
             else
                 local cand="" cand_status=0 snap_ok=0
                 local tried="" last_chain_problem="" last_chain_hard_problem=""
+                local new_cand="" c_ts="" c_pk=""
                 # Follow next_collection_link for at most five pages, applying
                 # the same lp_candidates filters and dates to every page and
                 # collecting their candidates in page order. Each page's
@@ -1352,28 +1353,47 @@ dsc_problem() {
                     case "$lp_page_status" in
                         0)
                             if [ -n "$lp_page_cand" ]; then
-                                if [ -n "$cand" ]; then
-                                    cand="$cand
-$lp_page_cand"
-                                else
-                                    cand="$lp_page_cand"
+                                # Deduplicate across pages before trying:
+                                # the same stamp/pocket on two pages is
+                                # verified once, not twice with its retries.
+                                new_cand=""
+                                while IFS=$'\t' read -r c_ts c_pk; do
+                                    [ -n "$c_ts" ] || continue
+                                    # Herestring, not a pipe: under pipefail a
+                                    # grep -q that closes early could fail the
+                                    # pipeline and let a duplicate through.
+                                    if [ -n "$cand" ] && grep -qxF -- "$c_ts	$c_pk" <<< "$cand"; then
+                                        continue
+                                    fi
+                                    if [ -n "$cand" ]; then
+                                        cand="$cand
+$c_ts	$c_pk"
+                                    else
+                                        cand="$c_ts	$c_pk"
+                                    fi
+                                    new_cand="${new_cand:+$new_cand$'\n'}$c_ts	$c_pk"
+                                done <<< "$lp_page_cand"
+                                if [ -n "$new_cand" ]; then
+                                    # Try this page's candidates now, before
+                                    # any later page is fetched.
+                                    try_snapshot_candidates "$new_cand" "$src" "$srcver"
+                                    tried="${tried:+$tried }$TRY_TRIED"
+                                    if [ "$TRY_OK" -eq 1 ]; then
+                                        snap_ok=1
+                                        via="snapshot"
+                                        found_pocket="$FOUND_POCKET"
+                                        found_ts="$FOUND_TS"
+                                        break
+                                    fi
+                                    if [ "$TRY_HARD" -eq 1 ]; then
+                                        last_chain_hard_problem="$TRY_HARD_PROBLEM"
+                                        break
+                                    fi
+                                    # Keep the last nonempty soft problem: a
+                                    # later page with only absent candidates
+                                    # must not erase the real reason.
+                                    [ -n "$TRY_PROBLEM" ] && last_chain_problem="$TRY_PROBLEM"
                                 fi
-                                # Try this page's candidates now, before any
-                                # later page is fetched.
-                                try_snapshot_candidates "$lp_page_cand" "$src" "$srcver"
-                                tried="$tried$TRY_TRIED"
-                                if [ "$TRY_OK" -eq 1 ]; then
-                                    snap_ok=1
-                                    via="snapshot"
-                                    found_pocket="$FOUND_POCKET"
-                                    found_ts="$FOUND_TS"
-                                    break
-                                fi
-                                if [ "$TRY_HARD" -eq 1 ]; then
-                                    last_chain_hard_problem="$TRY_HARD_PROBLEM"
-                                    break
-                                fi
-                                last_chain_problem="$TRY_PROBLEM"
                             fi
                             ;;
                         2)

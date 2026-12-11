@@ -511,7 +511,8 @@ class ArchiveAppImageSources(unittest.TestCase):
 
     def refresh_indexes(self, root, registry, signer='good', wrong_signed_hash_pocket=None,
                         wrong_signed_size_pocket=None, acquire_by_hash_pockets=(),
-                        signed_suite=None, signed_codename=None):
+                        signed_suite=None, signed_codename=None,
+                        repeated_package_sources=(), empty_package_sources=()):
         """Rebuild every Sources.xz and InRelease of one archive root from
         its registry, then clear-sign the InRelease files. The cleartext
         carries the real Ubuntu identity fields: Suite is the pocket and
@@ -533,12 +534,16 @@ class ArchiveAppImageSources(unittest.TestCase):
             for component, stanzas in sorted(components.items()):
                 lines = []
                 for source, version, entry in sorted(stanzas):
+                    # repeated_package_sources adds a second Package line
+                    # (a malformed stanza naming the pair twice);
+                    # empty_package_sources emits an empty Package field.
                     lines += [
-                        f'Package: {source}',
+                        f'Package: {source}' if source not in empty_package_sources else 'Package:',
                         f'Version: {version}',
                         f'Directory: {entry["directory"]}',
                         'Checksums-Sha256:',
                         *[f' {digest} {size} {name}' for name, (digest, size) in sorted(entry['checksums'].items())],
+                        *( [f'Package: other-{source}'] if source in repeated_package_sources else [] ),
                         '',
                     ]
                 sources = root / 'dists' / pocket / component / 'source'
@@ -1760,6 +1765,33 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.refresh_current()
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
         self.refused(self.run_script(), r'lists libxi 2:1\.8-1build1 twice or in a stanza with a repeated field')
+
+    def test_a_signed_sources_stanza_with_a_repeated_package_naming_the_pair_is_refused(self):
+        # A stanza repeating Package but still naming the requested pair
+        # (Package: libxi ... Package: other-libxi) is malformed, exactly
+        # as in the shell verifier: refuse it, never treat it as an ordinary
+        # miss that a later snapshot could verify.
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
+        self.refresh_current(repeated_package_sources={'libxi'})
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        self.refused(self.run_script(), r'lists libxi 2:1\.8-1build1 twice or in a stanza with a repeated field')
+
+    def test_a_signed_sources_stanza_with_an_empty_package_field_is_skipped_cleanly(self):
+        # An empty Package field parses as [] and must be skipped as
+        # before, never an IndexError traceback on a malformed signed
+        # index: the run fails with a readable refusal.
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
+        self.refresh_current(empty_package_sources={'libxi'})
+        self.launchpad_publication('libxi', '2:1.8-1build1')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.refused(result, r'cannot prove libxi 2:1\.8-1build1')
+        self.assertNotIn('Traceback', result.stderr)
 
     def test_date_removed_ends_the_window_of_a_superseded_publication_without_date_superseded(self):
         # Superseded with date_removed but no date_superseded: the window

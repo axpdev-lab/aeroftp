@@ -306,9 +306,15 @@ def parse_stanzas(text: str) -> list[tuple[dict[str, list[str]], bool]]:
         elif ':' in line:
             key, _, value = line.partition(':')
             field = key.strip().lower()
+            # Every value of a repeated top-level field is kept, as the
+            # shell verifier does: the callers refuse the stanza (or map
+            # every pair it names to malformed) instead of letting the
+            # last value win silently.
             if field in current:
                 duplicate = True
-            current[field] = [value.strip()] if value.strip() else []
+                current[field].append(value.strip())
+            else:
+                current[field] = [value.strip()] if value.strip() else []
         else:
             field = None
     if current:
@@ -544,19 +550,23 @@ def verified_sources(
         raise Refused(f'cannot decompress Sources.xz at {url} with xz -dc' + (f': {detail}' if detail else ''))
     parsed: dict[tuple[str, str], dict[str, list[str]] | None] = {}
     for stanza, duplicate in parse_stanzas(done.stdout.decode('utf-8', errors='replace')):
-        package = stanza.get('package', [''])[0].strip()
-        version = stanza.get('version', [''])[0].strip()
-        if not package or not version:
+        # An empty field parses as []: the `or` default keeps it a skip,
+        # never an IndexError on a malformed signed index.
+        packages = [p.strip() for p in (stanza.get('package') or []) if p.strip()]
+        versions = [v.strip() for v in (stanza.get('version') or []) if v.strip()]
+        if not packages or not versions:
             continue
-        pair = (package, version)
         # A stanza with a repeated top-level field (two Package or two
         # Directory lines, say) is malformed, exactly as in the shell
-        # verifier: map the pair to None so the caller refuses it instead
-        # of letting the last value win silently.
-        if pair in parsed or duplicate:
-            parsed[pair] = None
-        else:
-            parsed[pair] = stanza
+        # verifier: map every pair it names to None so the caller refuses
+        # it instead of letting the last value win silently.
+        for package in packages:
+            for version in versions:
+                pair = (package, version)
+                if pair in parsed or duplicate:
+                    parsed[pair] = None
+                else:
+                    parsed[pair] = stanza
     SOURCES_CACHE[key] = parsed
     return parsed
 
