@@ -41,6 +41,21 @@ else
 fi
 state="${RUNNER_TEMP:-/tmp}/apt-install.state"
 
+# The generated official source list: only Jammy, Jammy Updates and Jammy
+# Security, all through the runner mirror list (the same repository identity
+# the first invocation refreshed with skip-update reuse). It always lives in
+# the runner temp directory: an inherited APT_OFFICIAL_SOURCELIST must never
+# redirect this write to (and truncate or chmod) an arbitrary existing file.
+write_official_sourcelist() {
+  official_sourcelist="${RUNNER_TEMP:-/tmp}/apt-official-sources.list"
+  printf '%s\n' \
+    'deb mirror+file:/etc/apt/apt-mirrors.txt jammy main restricted universe multiverse' \
+    'deb mirror+file:/etc/apt/apt-mirrors.txt jammy-updates main restricted universe multiverse' \
+    'deb mirror+file:/etc/apt/apt-mirrors.txt jammy-security main restricted universe multiverse' \
+    > "$official_sourcelist"
+  chmod 644 "$official_sourcelist"
+}
+
 # Names and sizes, partial files included: bytes that landed in partial/ are
 # progress a rerun can resume, so they count as a change worth saving.
 # Through sudo, here and in archive_bytes: apt hands partial/ to `_apt` with
@@ -91,6 +106,21 @@ start)
   output archives "$archives"
   ;;
 
+fix-broken)
+  # Bounded repair of an interrupted upgrade, used only by the AppImage
+  # reselect step: official sources only (the same generated list as the
+  # install phase), the isolated official archive directory, no removals.
+  if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" != 'true' ]; then
+    echo "fix-broken requires APT_OFFICIAL_SOURCES_ONLY=true" >&2
+    exit 2
+  fi
+  write_official_sourcelist
+  sudo apt-get --fix-broken install -y --no-remove \
+    -o Dir::Etc::sourcelist="$official_sourcelist" \
+    -o Dir::Etc::sourceparts= \
+    -o Dir::Cache::archives="$archives/"
+  ;;
+
 install)
   budget="${APT_BUDGET_SECONDS:?APT_BUDGET_SECONDS required}"
   reserve="${APT_SAVE_RESERVE_SECONDS:-60}"
@@ -136,12 +166,7 @@ install)
   official_sourcelist="${RUNNER_TEMP:-/tmp}/apt-official-sources.list"
   official_opts=()
   if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
-    printf '%s\n' \
-      'deb mirror+file:/etc/apt/apt-mirrors.txt jammy main restricted universe multiverse' \
-      'deb mirror+file:/etc/apt/apt-mirrors.txt jammy-updates main restricted universe multiverse' \
-      'deb mirror+file:/etc/apt/apt-mirrors.txt jammy-security main restricted universe multiverse' \
-      > "$official_sourcelist"
-    chmod 644 "$official_sourcelist"
+    write_official_sourcelist
     official_opts=(-o Dir::Etc::sourcelist="$official_sourcelist" -o Dir::Etc::sourceparts=)
   fi
   export APT_OFFICIAL_SOURCELIST="$official_sourcelist"

@@ -214,6 +214,15 @@ def load_parsed_yaml(text, source):
                 seen.append(key)
             return super().construct_mapping(node, deep=deep)
 
+    # GitHub Actions reads workflow YAML with YAML 1.2 core-schema
+    # booleans: only true/false are Boolean; yes/no/on/off stay strings
+    # (PyYAML's YAML 1.1 resolver would convert them, and a string 'yes'
+    # would then slip past the continue-on-error identity checks).
+    resolvers = {key: list(value) for key, value in yaml.SafeLoader.yaml_implicit_resolvers.items()}
+    for first_char in "yYnNoO":
+        resolvers.pop(first_char, None)
+    StrictSafeLoader.yaml_implicit_resolvers = resolvers
+
     try:
         return yaml.load(text, Loader=StrictSafeLoader)
     except yaml.YAMLError as exc:
@@ -542,12 +551,23 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             "matrix.target == 'linux' && steps.appimage-upgrade.outcome == 'failure'",
             "the reselect must run once, only after the upgrade step failed",
         )
-        self.assertIn("sudo apt-get --fix-broken install -y --no-remove", reselect["run"], "the retry must repair an interrupted upgrade against the refreshed official indexes, refusing removals")
-        self.assertIn("sudo dpkg --configure -a", reselect["run"], "the retry must finish a half-configured dpkg before reselecting")
-        self.assertRegex(reselect["run"], r'audit_out="\$\(sudo dpkg --audit\)" \|\|', "the audit's exit status must be checked, not just its output")
-        self.assertIn('if [ -n "$audit_out" ]', reselect["run"], "the retry must stop when dpkg still reports unfinished work after the repair")
-        self.assertIn("sudo apt-get update --error-on=any", reselect["run"], "the retry must require a completely successful index refresh, not reuse a stale index")
-        self.assertIn("appimage-select-upgrades.sh", reselect["run"], "the retry must reselect through the same script")
+        self.assertIn("appimage-reselect-upgrades.sh", reselect["run"], "the retry must run the shared recovery script")
+        # The recovery logic lives in the script the step runs; assert on
+        # that file so the checks follow the code.
+        recovery = (REPO_ROOT / "src-tauri" / "scripts" / "appimage-reselect-upgrades.sh").read_text(encoding="utf-8")
+        self.assertIn("sudo dpkg --configure -a || true", recovery, "a cleanly interrupted unpack is finished first, tolerating failure (apt refuses to run while dpkg is interrupted)")
+        self.assertIn("sudo apt-get update --error-on=any", recovery, "the retry must require a completely successful index refresh, not reuse a stale index")
+        self.assertIn('APT_OFFICIAL_SOURCES_ONLY=true bash "$action_helper" fix-broken', recovery, "the repair must go through the apt-install helper in official mode: same generated source list, isolated -official archive directory")
+        self.assertIn('audit_out="$(sudo dpkg --audit)" ||', recovery, "the audit's exit status must be checked, not just its output")
+        self.assertIn('if [ -n "$audit_out" ]', recovery, "the retry must stop when dpkg still reports unfinished work after the repair")
+        self.assertIn('bash "$select_script"', recovery, "the retry must reselect through the same selector script")
+        # order: tolerant configure, update, repair, strict configure, audit
+        order = [recovery.index("sudo dpkg --configure -a || true"),
+                 recovery.index("sudo apt-get update --error-on=any"),
+                 recovery.index("fix-broken"),
+                 recovery.index('sudo dpkg --configure -a\naudit_out'),
+                 recovery.index('audit_out="$(sudo dpkg --audit)"')]
+        self.assertEqual(order, sorted(order), "recovery order: tolerant configure, refresh, repair, strict configure, audit")
         self.assertEqual(
             retry["if"],
             "matrix.target == 'linux' && steps.appimage-upgrades-reselect.outputs.packages != ''",
@@ -706,6 +726,7 @@ CONTINUE_LINE
             ("absent", ""),
             ("boolean false", "        continue-on-error: false"),
             ("expression", "        continue-on-error: ${{ true }}"),
+            ("yaml-1.1 yes", "        continue-on-error: yes"),
         ):
             with self.subTest(continue_on_error=label):
                 snippet = template.replace("CONTINUE_LINE", line)
@@ -744,10 +765,11 @@ CONTINUE_LINE
             "Refresh indexes and reselect vanished AppImage pins",
             "Retry AppImage dependency upgrade with reselected pins",
         ):
-            with self.subTest(step=step_name, continue_on_error="${{ true }}"):
-                snippet = template.replace("STEPNAME", step_name).replace(
-                    "CONTINUE_LINE", "        continue-on-error: ${{ true }}"
-                )
+            for spelling in ("${{ true }}", "yes", "no"):
+                with self.subTest(step=step_name, continue_on_error=spelling):
+                    snippet = template.replace("STEPNAME", step_name).replace(
+                        "CONTINUE_LINE", f"        continue-on-error: {spelling}"
+                    )
                 parsed = load_parsed_yaml(snippet, "synthetic build.yml (continue-on-error expression)")
                 step = find_parsed_step(
                     build_release_steps_parsed(parsed, "synthetic build.yml"),
@@ -758,7 +780,7 @@ CONTINUE_LINE
                     assert_no_continue_on_error(step, "synthetic build.yml", step_name)
                 message = str(ctx.exception)
                 self.assertIn("continue-on-error", message)
-                self.assertIn("${{ true }}", message)
+                self.assertIn(spelling, message)
             for label, line in (
                 ("absent", ""),
                 ("boolean false", "        continue-on-error: false"),
@@ -1447,6 +1469,97 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             self.assertIn("Could not query installed status of AppImage dependency", done.stdout)
             self.assertIn("dpkg-query exited 2", done.stdout)
             self.assertFalse(output.exists() and "packages=" in output.read_text(encoding="utf-8"))
+
+
+class TestAppImageReselectRecovery(unittest.TestCase):
+    """Behavioral tests for src-tauri/scripts/appimage-reselect-upgrades.sh
+    with stubbed sudo/apt-get/dpkg: the audit exit status, the tolerant
+    first configure, the official-only repair and the selector call."""
+
+    SCRIPT = REPO_ROOT / "src-tauri" / "scripts" / "appimage-reselect-upgrades.sh"
+
+    def run_recovery(self, root, **extra_env):
+        bin_dir = root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        record = root / "calls.log"
+        record.touch()
+        selector = root / "selector.sh"
+        selector.write_text("#!/bin/sh\necho selector-ran >> \"$RECORD\"\n", encoding="utf-8")
+        selector.chmod(0o755)
+        stubs = {
+            "sudo": "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in -*) shift ;; *) break ;; esac; done\nexec \"$@\"\n",
+            "apt-get": "#!/bin/sh\nprintf 'apt-get %s\\n' \"$*\" >> \"$RECORD\"\n",
+            "dpkg": (
+                "#!/bin/sh\n"
+                "printf 'dpkg %s\\n' \"$*\" >> \"$RECORD\"\n"
+                "if [ \"$1\" = '--configure' ] && [ \"${FIXTURE_CONFIGURE_FAIL_FIRST:-0}\" = '1' ]; then\n"
+                "  if ! [ -f \"$ROOT/.configured-once\" ]; then touch \"$ROOT/.configured-once\"; exit 1; fi\n"
+                "fi\n"
+                "if [ \"$1\" = '--audit' ]; then\n"
+                "  if [ \"${FIXTURE_AUDIT_FAIL:-0}\" = '1' ]; then exit 1; fi\n"
+                "  if [ \"${FIXTURE_AUDIT_DIRTY:-0}\" = '1' ]; then echo 'unfinished-package'; exit 0; fi\n"
+                "fi\n"
+                "exit 0\n"
+            ),
+        }
+        for name, body in stubs.items():
+            stub = bin_dir / name
+            stub.write_text(body, encoding="utf-8")
+            stub.chmod(0o755)
+        env = dict(
+            os.environ,
+            PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+            RECORD=str(record),
+            ROOT=str(root),
+            RUNNER_TEMP=str(root),
+            HOME=str(root),
+            AEROFTP_SELECT_SCRIPT=str(selector),
+        )
+        env.update(extra_env)
+        done = subprocess.run(
+            ["bash", str(self.SCRIPT)],
+            env=env,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        return done, record.read_text(encoding="utf-8").splitlines()
+
+    def test_clean_audit_refresh_official_repair_and_reselect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, calls = self.run_recovery(Path(tmp))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("selector-ran", calls)
+            self.assertEqual(calls[0], "dpkg --configure -a")
+            self.assertEqual(calls[1], "apt-get update --error-on=any")
+            repair = next(c for c in calls if c.startswith("apt-get --fix-broken"))
+            self.assertIn("--no-remove", repair)
+            self.assertIn("-o Dir::Etc::sourcelist=", repair)
+            self.assertIn("-o Dir::Etc::sourceparts=", repair)
+            self.assertIn("-o Dir::Cache::archives=", repair)
+            self.assertIn("-official/", repair, "the repair must use the isolated official archive directory")
+            self.assertEqual(calls[-3:], ["dpkg --configure -a", "dpkg --audit", "selector-ran"])
+
+    def test_a_failing_audit_with_empty_output_stops_the_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, calls = self.run_recovery(Path(tmp), FIXTURE_AUDIT_FAIL="1")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("dpkg --audit itself failed", done.stdout + done.stderr)
+            self.assertNotIn("selector-ran", calls)
+
+    def test_a_dirty_audit_stops_the_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, calls = self.run_recovery(Path(tmp), FIXTURE_AUDIT_DIRTY="1")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("still reports unfinished work", done.stdout + done.stderr)
+            self.assertNotIn("selector-ran", calls)
+
+    def test_a_cleanly_interrupted_unpack_is_finished_by_the_first_configure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, calls = self.run_recovery(Path(tmp), FIXTURE_CONFIGURE_FAIL_FIRST="1")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("selector-ran", calls)
+            self.assertEqual(calls.count("dpkg --configure -a"), 2)
 
 
 if __name__ == "__main__":

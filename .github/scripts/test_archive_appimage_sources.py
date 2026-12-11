@@ -377,9 +377,16 @@ class ArchiveAppImageSources(unittest.TestCase):
         real_run = subprocess.run
         real_td = tempfile.TemporaryDirectory
 
+        agent_homes = []
+
         def failing_run(cmd, *args, **kwargs):
             if '--export' in cmd:
                 raise subprocess.CalledProcessError(2, cmd, stderr='forced export failure')
+            if cmd and cmd[0] == 'gpg-connect-agent':
+                agent_homes.append(kwargs.get('env', {}).get('GNUPGHOME'))
+                class _Done:
+                    returncode = 0
+                return _Done()
             return real_run(cmd, *args, **kwargs)
 
         def spy_td(*args, **kwargs):
@@ -391,11 +398,12 @@ class ArchiveAppImageSources(unittest.TestCase):
                 unittest.mock.patch('tempfile.TemporaryDirectory', spy_td):
             with self.assertRaises(subprocess.CalledProcessError):
                 make_signing_fixture(registered.append)
-        self.assertEqual(len(registered), 2, "tmp cleanup and agent kill must be registered before the export")
-        self.assertEqual(len(created), 1)
-        for fn in reversed(registered):
-            fn()
-        self.assertFalse(os.path.exists(created[0]), "the cleanups must release the temporary gnupg home")
+            self.assertEqual(len(registered), 2, "tmp cleanup and agent kill must be registered before the export")
+            self.assertEqual(len(created), 1)
+            for fn in reversed(registered):
+                fn()
+            self.assertFalse(os.path.exists(created[0]), "the cleanups must release the temporary gnupg home")
+            self.assertEqual(agent_homes, [str(Path(created[0]) / 'gnupg')], "the agent kill must target the fixture GNUPGHOME, not the ambient one")
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1700,6 +1708,58 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.assertEqual(len([u for u in launchpad_urls if 'ws.start=' not in u]), 1)
         # The followed second page was retried by the bounded fetch.
         self.assertEqual(len([u for u in launchpad_urls if 'ws.start=1' in u]), 4)
+
+    def test_a_signed_inrelease_with_two_sha256_fields_is_refused(self):
+        # A duplicate top-level SHA256 field must be refused, not silently
+        # resolved to the last one: the shell verifier rejects the same file.
+        self.publish_source('libxi', '2:1.8-1build1', {
+            'libxi_1.8.orig.tar.gz': b'xi orig',
+            'libxi_1.8-1build1.debian.tar.xz': b'xi debian',
+        }, pocket='jammy', component='main')
+        inrelease = self.archive / 'dists' / 'jammy' / 'InRelease'
+        clear_path = self.dir / 'InRelease.jammy.cleartext'
+        # rebuild the cleartext with a second, valid SHA256 section appended
+        done = subprocess.run(
+            ['gpgv', '--keyring', str(self.keyring), '--output', str(clear_path), str(inrelease)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        text = clear_path.read_text(encoding='utf-8')
+        sha_line = next(l for l in text.splitlines() if l.startswith('SHA256:'))
+        doubled = text.replace('\n\n', '\n' + sha_line + '\n\n', 1)
+        doubled_path = self.dir / 'InRelease.jammy.doubled'
+        doubled_path.write_text(doubled, encoding='utf-8')
+        self.sign_inrelease(doubled_path, inrelease, 'good')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.refused(result, r'has 2 SHA256 fields')
+
+    def test_date_removed_ends_the_window_of_a_superseded_publication_without_date_superseded(self):
+        # Superseded with date_removed but no date_superseded: the window
+        # ends at date_removed (as the shell verifier computes it), so a
+        # snapshot after that instant must not be tried for the pair.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {
+                'libxi_1.8.orig.tar.gz': b'xi orig',
+                'libxi_1.8-1build1.debian.tar.xz': b'xi debian',
+            },
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1',
+            date_published='2024-01-01T00:00:00+00:00',
+            date_superseded=None,
+            date_removed='2024-01-10T00:00:00+00:00',
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        # The only signed snapshot (2024-01-16) is past the window end
+        # (2024-01-10), so nothing can verify the pair.
+        self.refused(result, r'cannot prove libxi 2:1\.8-1build1')
+        self.assertNotIn(
+            'https://snapshot.ubuntu.com/ubuntu/20240116T120000Z/dists/jammy-updates/main/source/Sources.xz',
+            self.fetched(),
+        )
 
     def test_a_current_signed_index_that_serves_no_sources_is_reported_unread(self):
         # The current jammy InRelease verifies and names Sources.xz, but the

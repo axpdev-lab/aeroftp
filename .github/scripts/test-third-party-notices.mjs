@@ -2607,7 +2607,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
       '  if [ -f "$dir/lp-flaky" ]; then marker="$(cat "$dir/lp-flaky")"; code=502; if [ "${marker#404:}" != "$marker" ]; then code=404; marker="${marker#404:}"; fi; case "$url" in *"$marker"*) printf "curl: (3) URL rejected: %s\\n" "$url" >&2; echo "$code"; exit 0 ;; esac; fi',
       '  q="${url#*&source_name=}"; src="${q%%&*}"; src="${src//%2B/+}"; q="${url#*&version=}"; ver="${q%%&*}"; ver="${ver//%2B/+}"; f="${src}_${ver#*:}.dsc"',
       '  series="$(awk -F= \'/^VERSION_CODENAME=/{print $2}\' "$dir/../os-release")"',
-      '  case "$url" in *page=*) pnum="${url##*page=}"; pnum="${pnum%%&*}"; if [ -f "$dir/lp-$f.page$pnum.json" ]; then cp "$dir/lp-$f.page$pnum.json" "$out"; echo 200; exit 0; fi ;; esac',
+      '  case "$url" in *ws.start=*) snum="${url##*ws.start=}"; snum="${snum%%&*}"; if [ -f "$dir/lp-$f.page$snum.json" ]; then cp "$dir/lp-$f.page$snum.json" "$out"; echo 200; exit 0; fi ;; esac',
       '  if [ -f "$dir/lp-$f.json" ]; then cp "$dir/lp-$f.json" "$out"',
       '  elif [ -f "$dir/lp.json" ]; then cp "$dir/lp.json" "$out"',
       '  else printf \'{"entries":[{"source_package_name":"%s","source_package_version":"%s","status":"Superseded","archive_link":"https://api.launchpad.net/1.0/ubuntu/+archive/primary","distro_series_link":"https://api.launchpad.net/1.0/ubuntu/%s","pocket":"Release","component_name":"main","date_published":"2026-01-01T00:00:00+00:00","date_superseded":"2026-06-01T00:00:00+00:00"}]}\' "$src" "$ver" "$series" > "$out"; fi',
@@ -3241,7 +3241,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
     // candidate that verifies foo.
     rebuildCurrent({ exclude: ['foo'] });
     buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
-    const pageTwoUrl = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&page=2';
+    const pageTwoUrl = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&ws.start=2';
     write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
       entries: [{ ...snapshotEntry, distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/noble' }],
       next_collection_link: pageTwoUrl,
@@ -3250,7 +3250,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
     resetFetched();
     const fromPageTwo = run();
     assert.match(fromPageTwo, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
-    assert.ok(fetchedNow().some((u) => u.startsWith('https://api.launchpad.net/') && u.includes('source_name=foo') && !u.includes('page=2')), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().some((u) => u.startsWith('https://api.launchpad.net/') && u.includes('source_name=foo') && !u.includes('ws.start=')), fetchedNow().join('\n'));
     assert.ok(fetchedNow().includes(pageTwoUrl), fetchedNow().join('\n'));
     // A malformed second page keeps the malformed-answer diagnostic when
     // neither page supplied a candidate.
@@ -3269,7 +3269,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
     // never fetched. The failure names the cap, not a completed search.
     rebuildCurrent({ exclude: ['foo'] });
     buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
-    const lpPageUrl = (n) => `https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&page=${n}&oauth_token=dummy-secret-lp-cap`;
+    const lpPageUrl = (n) => `https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&ws.start=${n}&oauth_token=dummy-secret-lp-cap`;
     for (let n = 1; n <= 5; n++) {
       const pageBody = JSON.stringify({ entries: [], next_collection_link: lpPageUrl(n + 1) });
       if (n === 1) write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', pageBody);
@@ -3282,9 +3282,12 @@ test('AppImage: every bundled library ships the copyright file of the package th
     const capError = errorText();
     assert.match(capError, /package libfoo1: source foo 2:1\.7-0ubuntu1 is absent from every current signed Ubuntu archive index .*Launchpad publication search hit the five-page cap \(5 pages searched, page 6 was not read\)/);
     assert.doesNotMatch(capError, /dummy-secret-lp-cap/);
-    assert.doesNotMatch(capError, /page=6/);
-    assert.ok(fetchedNow().includes(lpPageUrl(5)), fetchedNow().join('\n'));
-    assert.ok(!fetchedNow().includes(lpPageUrl(6)), fetchedNow().join('\n'));
+    assert.doesNotMatch(capError, /ws\.start=6/);
+    assert.ok(!fetchedNow().some((u) => u.includes('dummy-secret-lp-cap')), fetchedNow().join('\n'));
+    // Fetched page URLs are the rebuilt ones: ws.start=5 was requested
+    // (without the injected credential), ws.start=6 never was.
+    assert.ok(fetchedNow().some((u) => u.includes('ws.start=5')), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes('ws.start=6')), fetchedNow().join('\n'));
     // Completed-search control: a first page with no next link and no
     // entries is a finished search, so the diagnostic is the completed
     // no-publication one, not the cap.
@@ -3302,14 +3305,18 @@ test('AppImage: every bundled library ships the copyright file of the package th
     // malformed next link is never reported as a completed search.
     rebuildCurrent({ exclude: ['foo'] });
     buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
-    const secretPage2Url = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&page=2&oauth_token=dummy-secret-lp-page2';
+    const secretPage2Url = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&ws.start=2&oauth_token=dummy-secret-lp-page2';
     write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry], next_collection_link: secretPage2Url }));
-    write('dsc/lp-flaky', 'dummy-secret-lp-page2');
+    write('dsc/lp-flaky', 'ws.start=2');
     resetFetched();
     const fromCompleteFirstPage = run();
     assert.match(fromCompleteFirstPage, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
     assert.doesNotMatch(fromCompleteFirstPage, /dummy-secret-lp-page2/);
-    assert.strictEqual(fetchedNow().filter((u) => u === secretPage2Url).length, 6, fetchedNow().join('\n'));
+    // The followed link is rebuilt from the endpoint and a validated
+    // ws.start: page 2 is retried six times, and no request carries the
+    // injected credential.
+    assert.strictEqual(fetchedNow().filter((u) => u.includes('ws.start=2')).length, 6, fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes('dummy-secret-lp-page2')), fetchedNow().join('\n'));
     // Same incomplete search, but page one's snapshot no longer
     // verifies: the pagination reason is appended to that failure.
     fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
@@ -3320,7 +3327,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
     // A later page answering 404 with no candidates on page one is an
     // incomplete search, not "Launchpad lists no publication".
     write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [], next_collection_link: secretPage2Url }));
-    write('dsc/lp-flaky', '404:dummy-secret-lp-page2');
+    write('dsc/lp-flaky', '404:ws.start=2');
     const notFoundError = errorText();
     assert.match(notFoundError, /the Launchpad publication search did not complete \(Launchpad page 2 has no such page\)/);
     assert.doesNotMatch(notFoundError, /dummy-secret-lp-page2/);
@@ -3345,12 +3352,17 @@ test('AppImage: every bundled library ships the copyright file of the package th
     // runs with --globoff, and pagination stderr is suppressed while
     // the redacted page-number error remains.
     assert.match(fs.readFileSync(script, 'utf8'), /curl -sSL --globoff/);
-    const bracketPage2Url = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&page=2&oauth_token=dummy-secret-lp-bracket[';
+    const bracketPage2Url = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&ws.start=2&oauth_token=dummy-secret-lp-bracket[';
     write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [], next_collection_link: bracketPage2Url }));
-    write('dsc/lp-flaky', 'dummy-secret-lp-bracket');
+    write('dsc/lp-flaky', 'ws.start=2');
+    resetFetched();
     const bracketError = errorText();
     assert.match(bracketError, /the Launchpad publication search did not complete \(Launchpad page 2 did not answer after its retries\)/);
     assert.doesNotMatch(bracketError, /dummy-secret-lp-bracket/);
+    // The unmatched bracket and the credential are dropped by the
+    // rebuild: no outgoing request carries them.
+    assert.ok(!fetchedNow().some((u) => u.includes('dummy-secret-lp-bracket')), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().some((u) => u.includes('ws.start=2')), fetchedNow().join('\n'));
     fs.rmSync(path.join(tmpDir, 'dsc/lp-flaky'));
     fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
     fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });

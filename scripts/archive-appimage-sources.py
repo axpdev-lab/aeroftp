@@ -428,6 +428,12 @@ def inrelease_hashes(text: str, root: str, pocket: str) -> dict[str, tuple[str, 
     """{path: (sha256, size)} of the SHA256 field of a verified InRelease
     cleartext. Nothing outside that cleartext is ever parsed for hashes."""
     url = f'{root}/dists/{pocket}/InRelease'
+    sha256_fields = sum(
+        1 for line in text.splitlines()
+        if line[:7].lower() == 'sha256:' and (len(line) == 7 or line[7] in ' \t')
+    )
+    if sha256_fields > 1:
+        raise Refused(f'the verified InRelease at {url} has {sha256_fields} SHA256 fields: duplicate field refused')
     stanzas = parse_stanzas(text)
     if not stanzas or 'sha256' not in stanzas[0]:
         raise Refused(f'the verified InRelease at {url} has no SHA256 field')
@@ -777,7 +783,9 @@ def launchpad_entry_stamps(entry: dict) -> list[str]:
     try:
         start = parse_launchpad_time(entry.get('date_published'))
         raw_end = entry.get('date_superseded')
-        if not raw_end and entry.get('status') == 'Deleted':
+        if not raw_end:
+            # date_removed ends the window whenever date_superseded is
+            # absent, whatever the status: the shell verifier does the same.
             raw_end = entry.get('date_removed')
         end = parse_launchpad_time(raw_end)
         bad_end = bool(raw_end) and end is None

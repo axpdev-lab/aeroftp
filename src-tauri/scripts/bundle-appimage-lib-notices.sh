@@ -752,6 +752,28 @@ PY
 # or carrying characters no request target may carry), so the caller
 # can keep pagination failure separate from a completed search. The
 # link itself is never printed by the caller on any failure path.
+# Rebuild a followed Launchpad pagination link from the known endpoint, the
+# original filters and a validated ws.start offset only: an injected query
+# parameter (for example a credential) in a next_collection_link never
+# reaches the fetch. Prints the rebuilt URL, exit 2 when the link carries
+# no usable offset.
+lp_rebuild_next() {
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+import re
+import sys
+import urllib.parse
+
+link, api_url, source, version = sys.argv[1:5]
+parsed = urllib.parse.urlsplit(link)
+query = urllib.parse.parse_qs(parsed.query)
+start = query.get("ws.start", [])
+if len(start) != 1 or not re.fullmatch(r"[1-9][0-9]*", start[0]):
+    sys.exit(2)
+# ':' stays raw in the version, exactly as the initial api_url builds it
+print(f"{api_url}&source_name={urllib.parse.quote(source, safe='')}&version={urllib.parse.quote(version, safe=':')}&ws.start={start[0]}")
+PY
+}
+
 lp_next_link() {
     python3 - "$1" <<'PY'
 import json
@@ -860,9 +882,14 @@ verify_chain() {
             st=0
             fetch_dsc "$inrelease_url" "$tmp_in" || st=$?
             if [ "$st" -eq 1 ]; then
+                # No such page: remove any staged bytes before moving on.
+                rm -f -- "$tmp_in"
                 continue
             fi
             if [ "$st" -ne 0 ]; then
+                # Transient failure may have written partial bytes: remove
+                # them before another root is tried.
+                rm -f -- "$tmp_in"
                 first_transient="${first_transient:-source $src $srcver: the signed Ubuntu archive chain is broken at $inrelease_url: the download did not answer after its retries}"
                 continue
             fi
@@ -1154,7 +1181,7 @@ dsc_problem() {
                 # which can carry credentials), and is reported only
                 # when no collected candidate verifies. A complete
                 # signed snapshot from an earlier page still succeeds.
-                local lp_url="$api_url" lp_next="" lp_page_cand="" lp_page_status=0 lp_fetch_status=0 lp_next_status=0 lp_malformed=0 lp_unusable=0 lp_pages=0 lp_capped=0 lp_next_bad=0 lp_incomplete_reason=""
+                local lp_url="$api_url" lp_next="" lp_rebuilt="" lp_page_cand="" lp_page_status=0 lp_fetch_status=0 lp_next_status=0 lp_malformed=0 lp_unusable=0 lp_pages=0 lp_capped=0 lp_next_bad=0 lp_incomplete_reason=""
                 while [ -n "$lp_url" ] && [ "$lp_pages" -lt 5 ]; do
                     lp_pages=$((lp_pages + 1))
                     if [ "$lp_pages" -gt 1 ]; then
@@ -1203,11 +1230,18 @@ $lp_page_cand"
                         lp_incomplete_reason="page $lp_pages has a malformed next_collection_link"
                         break
                     fi
-                    if [ "$lp_next" = "$lp_url" ]; then
+                    lp_rebuilt=""
+                    lp_rebuilt="$(lp_rebuild_next "$lp_next" "$DSC_API" "$src" "$srcver")" || {
+                        lp_next_bad=1
+                        lp_incomplete_reason="page $lp_pages has a next_collection_link without a valid ws.start"
+                        break
+                    }
+                    if [ "$lp_rebuilt" = "$lp_url" ]; then
                         lp_next_bad=1
                         lp_incomplete_reason="page $lp_pages repeats its next_collection_link"
                         break
                     fi
+                    lp_url="$lp_rebuilt"
                     # Still another page after the fifth: the search is
                     # capped, not completed, so a later "no publication"
                     # verdict must not be claimed for the unseen pages.
@@ -1216,7 +1250,6 @@ $lp_page_cand"
                         lp_incomplete_reason="the search hit the five-page cap after page 5"
                         break
                     fi
-                    lp_url="$lp_next"
                 done
                 if [ -n "$cand" ]; then
                     cand="$(printf '%s\n' "$cand" | awk '!seen[$0]++')"
