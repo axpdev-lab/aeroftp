@@ -2239,6 +2239,222 @@ pub(crate) fn file_locks_unavailable(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::Unsupported
 }
 
+/// How long a publish-lock waiter blocks before it gives up: the publish it
+/// waits on is a vault write and a partition row, seconds at most.
+const PUBLISH_LOCK_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(300)
+} else {
+    std::time::Duration::from_secs(60)
+};
+
+/// Refusal of a reader or writer that waited for [`CredentialPublishLock`] in
+/// vain.
+pub const PUBLISH_LOCK_BUSY: &str =
+    "PUBLISH_LOCK_BUSY: another AeroFTP process is publishing a credential; try again when it finishes";
+
+thread_local! {
+    /// Exclusive `credential-publish.lock` holds of this thread: a read made
+    /// inside a publish (a test hook, the writer's own lookups) must not wait
+    /// on the lock its own thread holds.
+    static PUBLISH_LOCKS_HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Shared holds of this thread. An exclusive try on a second handle blocks
+    /// on them, so a stale record is lifted only after the last one is dropped.
+    static PUBLISH_SHARED_HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn publish_exclusive_held() -> bool {
+    PUBLISH_LOCKS_HELD.with(|held| held.get() > 0)
+}
+
+fn publish_shared_held() -> bool {
+    PUBLISH_SHARED_HELD.with(|held| held.get() > 0)
+}
+
+/// Cross-process lock serializing one credential publish (the vault write of
+/// [`store_vault_then_mirror`] and the partition row its mirror lands) against
+/// the rowless legacy reads that fall back to the vault. A writer takes it
+/// exclusively before the vault value lands; a fallback reader takes it shared
+/// and holds it until its row re-check, so it either sees the publish whole or
+/// not at all. It sits next to the partitions database it guards, resolved like
+/// [`ProfileListLock`]'s: another config directory has its own. On a filesystem
+/// without file locks, or under `NO_FILE_LOCKS_IN_TEST`, the attempt warns and
+/// goes on unlocked: the durable `vault_blocked_secret:` record the writer
+/// stores under the same lock still closes the window for the fallback read.
+pub struct CredentialPublishLock {
+    _file: std::fs::File,
+    exclusive: bool,
+    /// This guard incremented [`PUBLISH_SHARED_HELD`]. The no-file-lock path
+    /// does not: it holds nothing another try can see.
+    shared_counted: bool,
+}
+
+impl CredentialPublishLock {
+    /// The shared side for a reader whose `conn` has the partitions database
+    /// open. An in-memory database has no file to lock, and a thread already
+    /// holding the exclusive side reads through: it is inside the publish.
+    fn acquire_shared(conn: &Connection) -> Result<Option<Self>, String> {
+        match conn.path() {
+            Some(path) if !path.is_empty() => {
+                if publish_exclusive_held() {
+                    return Ok(None);
+                }
+                Self::acquire_within(std::path::Path::new(path), PUBLISH_LOCK_WAIT, false)
+                    .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The shared side resolved from the partitions database path itself, for
+    /// a reader that opens the database only after deciding to.
+    fn acquire_shared_for_path(db_path: &std::path::Path) -> Result<Option<Self>, String> {
+        if publish_exclusive_held() {
+            return Ok(None);
+        }
+        Self::acquire_within(db_path, PUBLISH_LOCK_WAIT, false).map(Some)
+    }
+
+    /// The exclusive side for [`store_vault_then_mirror`]: taken before any
+    /// write, never inside an open SQLite transaction. With no partitions
+    /// database path there is nothing to serialize against and no record to
+    /// store, so the publish goes on unlocked.
+    fn acquire_exclusive() -> Result<Option<Self>, String> {
+        let Ok(db_path) = cli_db_path() else {
+            return Ok(None);
+        };
+        if publish_exclusive_held() {
+            return Ok(None);
+        }
+        Self::acquire_within(&db_path, PUBLISH_LOCK_WAIT, true).map(Some)
+    }
+
+    /// One non-waiting exclusive try. `None` when the lock is busy, the
+    /// filesystem has no file locks, or the lock file cannot be opened: none
+    /// of those proves that a publish is idle.
+    fn try_exclusive_idle(db_path: &std::path::Path) -> Option<Self> {
+        // A shared hold of this thread blocks an exclusive try on a second
+        // handle. Callers lift after they drop that hold.
+        if publish_exclusive_held() || publish_shared_held() {
+            return None;
+        }
+        let file = open_publish_lock(db_path).ok()?;
+        #[cfg(test)]
+        if NO_FILE_LOCKS_IN_TEST.get() {
+            return None;
+        }
+        let attempt = file.try_lock();
+        match attempt {
+            Ok(()) => {
+                PUBLISH_LOCKS_HELD.with(|held| held.set(held.get() + 1));
+                Some(Self {
+                    _file: file,
+                    exclusive: true,
+                    shared_counted: false,
+                })
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Wait up to `wait` for `credential-publish.lock` next to `db_path`,
+    /// shared or exclusive. The path is resolved first, as SQLite resolves the
+    /// one a connection reports, so a data folder reached through a symbolic
+    /// link still has one lock.
+    fn acquire_within(
+        db_path: &std::path::Path,
+        wait: std::time::Duration,
+        exclusive: bool,
+    ) -> Result<Self, String> {
+        let file = open_publish_lock(db_path)?;
+        let try_lock = || {
+            #[cfg(test)]
+            if NO_FILE_LOCKS_IN_TEST.get() {
+                return Err(std::fs::TryLockError::Error(std::io::Error::from(
+                    std::io::ErrorKind::Unsupported,
+                )));
+            }
+            if exclusive {
+                file.try_lock()
+            } else {
+                file.try_lock_shared()
+            }
+        };
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(PUBLISH_LOCK_BUSY.to_string());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                // A filesystem without file locks must not end every read or
+                // save: the record still covers the fallback read.
+                Err(std::fs::TryLockError::Error(e)) if file_locks_unavailable(&e) => {
+                    tracing::warn!(
+                        "Credential publish lock not available on this filesystem: {e}"
+                    );
+                    return Ok(Self {
+                        _file: file,
+                        exclusive: false,
+                        shared_counted: false,
+                    });
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(format!("Take credential publish lock: {e}"))
+                }
+            }
+        }
+        let shared_counted = !exclusive;
+        if exclusive {
+            PUBLISH_LOCKS_HELD.with(|held| held.set(held.get() + 1));
+        } else {
+            PUBLISH_SHARED_HELD.with(|held| held.set(held.get() + 1));
+        }
+        Ok(Self {
+            _file: file,
+            exclusive,
+            shared_counted,
+        })
+    }
+}
+
+/// `credential-publish.lock` beside `db_path`, created when the directory
+/// can be created. The path is canonicalized the same way
+/// [`CredentialPublishLock::acquire_within`] waits on it.
+fn open_publish_lock(db_path: &std::path::Path) -> Result<std::fs::File, String> {
+    let parent = db_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create user partitions dir: {e}"))?;
+    let resolved = std::fs::canonicalize(db_path)
+        .or_else(|_| {
+            std::fs::canonicalize(parent)
+                .map(|dir| dir.join(db_path.file_name().unwrap_or_default()))
+        })
+        .map_err(|e| format!("Resolve user partitions dir: {e}"))?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(resolved.with_file_name("credential-publish.lock"))
+        .map_err(|e| format!("Open credential publish lock: {e}"))
+}
+
+impl Drop for CredentialPublishLock {
+    fn drop(&mut self) {
+        if self.exclusive {
+            PUBLISH_LOCKS_HELD.with(|held| held.set(held.get().saturating_sub(1)));
+        }
+        if self.shared_counted {
+            PUBLISH_SHARED_HELD.with(|held| held.set(held.get().saturating_sub(1)));
+        }
+    }
+}
+
 /// Refusal of a write that reads and compares before it stores, on a filesystem
 /// without file locks.
 pub const NO_FILE_LOCKS: &str =
@@ -3831,8 +4047,13 @@ fn relocate_secret_key_dual(
                 let target_private =
                     vault_copy_is_another_accounts(conn, relocation.target_user_id, new_key)
                         .unwrap_or(true);
-                let in_vault = !target_private
-                    && store.is_some_and(|store| store.store(new_key, &secret).is_ok());
+                // The same publish every vault-then-row write takes: the lock
+                // and the record go down before the value, and the partition
+                // write below is the row it mirrors into.
+                let mut in_vault = !target_private
+                    && store.is_some_and(|store| {
+                        store_vault_then_mirror(store, new_key, &secret, || Ok(())).is_ok()
+                    });
                 // Mirror onto the target partition under its scoped DEK.
                 let root_secret = user_crypto::secret_key_from_bytes(root_key);
                 let in_partition = resolve_user_dek_scoped(
@@ -3852,6 +4073,22 @@ fn relocate_secret_key_dual(
                     )
                 })
                 .is_ok();
+                // A private token's publish record lifts only on its owner's
+                // write. Reaching the vault at all means the target is that
+                // owner ([`vault_copy_is_another_accounts`]), so this publish
+                // is that write, the same lift every owner vault write takes.
+                if in_vault && in_partition && private_token_type(new_key).is_some() {
+                    if let Some(store) = store {
+                        let _ = unblock_vault_secret_after_store(store, new_key, &secret);
+                    }
+                }
+                // A vault copy whose row never landed stands alone again:
+                // lift the record this publish stored so it reads as before.
+                // A landed row lifts it in its own transaction (mirrored
+                // types); a private token keeps its own rule.
+                if in_vault && !in_partition {
+                    in_vault = clear_published_vault_record(conn, new_key, &secret).is_ok();
+                }
                 // A target that is not the secret's legacy owner reads only its
                 // partition, so a vault copy alone would not reach it.
                 let target_reads_vault = nonprofile_secret_owner(conn)
@@ -4106,6 +4343,54 @@ fn set_user_credential_with_dek(
     secret: &str,
 ) -> Result<(), String> {
     let (encrypted_blob, nonce) = user_crypto::encrypt_blob(dek, secret.as_bytes())?;
+    // A `server_*`, `ai_apikey_*` or overlay row landing lifts the publish
+    // record in the same transaction: with a row to read, the vault copy no
+    // longer stands in for a missing one. A private token keeps its own rule,
+    // and only a legacy-owner write lifts its record.
+    let lift_record = muv3_credential_type(credential_id).is_some();
+    if lift_record && conn.is_autocommit() {
+        let tx = rusqlite::Transaction::new_unchecked(
+            conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|e| format!("Begin credential write: {e}"))?;
+        upsert_user_credential_row(
+            &tx,
+            user_id,
+            credential_id,
+            credential_type,
+            &encrypted_blob,
+            &nonce,
+        )?;
+        lift_blocked_vault_record(&tx, credential_id)?;
+        return tx
+            .commit()
+            .map_err(|e| format!("Commit credential write: {e}"));
+    }
+    upsert_user_credential_row(
+        conn,
+        user_id,
+        credential_id,
+        credential_type,
+        &encrypted_blob,
+        &nonce,
+    )?;
+    if lift_record {
+        lift_blocked_vault_record(conn, credential_id)?;
+    }
+    Ok(())
+}
+
+/// The `INSERT ... ON CONFLICT` half of [`set_user_credential_with_dek`], on
+/// whatever transaction or connection the caller holds.
+fn upsert_user_credential_row(
+    conn: &Connection,
+    user_id: i64,
+    credential_id: &str,
+    credential_type: &str,
+    encrypted_blob: &[u8],
+    nonce: &[u8],
+) -> Result<(), String> {
     conn.execute(
         "INSERT INTO user_credentials(
              user_id, credential_id, credential_type, encrypted_blob, nonce,
@@ -4123,11 +4408,22 @@ fn set_user_credential_with_dek(
             credential_id,
             credential_type,
             encrypted_blob,
-            nonce.to_vec(),
+            nonce,
             now_ms()
         ],
     )
     .map_err(|e| format!("Upsert user credential: {e}"))?;
+    Ok(())
+}
+
+/// Drop `credential_id`'s `vault_blocked_secret:` record: a partition row for
+/// it just landed, so the vault copy no longer stands in for a missing row.
+fn lift_blocked_vault_record(conn: &Connection, credential_id: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM global_state WHERE key = ?1",
+        params![blocked_vault_secret_key(credential_id)],
+    )
+    .map_err(|e| format!("Lift vault secret block: {e}"))?;
     Ok(())
 }
 
@@ -5809,9 +6105,9 @@ fn copy_one_credential(
     if exists {
         return Ok(0);
     }
-    // A private token under a live block record is another account's
-    // value: it must not be copied into this partition either.
-    if private_token_type(credential_id).is_some()
+    // A key under a live block record may hold another account's value: it
+    // must not be copied into this partition either.
+    if publication_record_applies(credential_id)
         && blocked_vault_secret(tx, credential_id)?.is_some()
     {
         return Ok(0);
@@ -7097,40 +7393,98 @@ fn unblock_vault_secret(conn: &Connection, key: &str, expected: &str) -> Result<
 }
 
 /// The read rule of a `vault_blocked_secret:` record, shared by every
-/// plaintext return of a vault secret: while the record of a private token
-/// ([`private_token_type`]) exists the key reads as absent, whatever the
-/// value became: a changed digest does not lift the block; only a missing
-/// value or a successful legacy-owner store does. A record whose value is
-/// already gone lifts here. Any other key, and a missing record, reads
-/// through.
+/// plaintext return of a vault secret whose key [`publication_record_applies`]
+/// to. While the record exists the key reads as absent, whatever the value
+/// became. A changed digest does not lift the block. Only a missing value
+/// whose record is idle, or a successful legacy-owner store, does. The vault
+/// value is read first and the record second, so a publish that stored its
+/// record before its value is always seen by a reader that finds both. A
+/// record whose value is already gone lifts here only when this read can take
+/// the exclusive lock without waiting. An in-progress publish holds that
+/// lock from before the record until after the value. A shared hold of this
+/// thread blocks the try, so those readers lift after they drop it. Without
+/// file locks the try proves nothing, so the record stays. Any other key,
+/// and a missing record, reads through.
 fn vault_secret_blocked_read_with(
     conn: &Connection,
     key: &str,
     read_secret: &SecretReader<'_>,
 ) -> Result<Option<Zeroizing<String>>, String> {
-    if private_token_type(key).is_none() {
+    if !publication_record_applies(key) {
         return read_secret(key);
     }
+    let value = read_secret(key)?;
     let Some(recorded) = blocked_vault_secret(conn, key)? else {
-        return read_secret(key);
+        return Ok(value);
     };
-    if read_secret(key)?.is_none() {
-        #[cfg(test)]
-        run_dual_write_hook(&BEFORE_BLOCKED_UNBLOCK);
-        unblock_vault_secret(conn, key, &recorded)?;
+    if value.is_none() {
+        lift_idle_blocked_record(conn, key, &recorded, read_secret)?;
     }
     Ok(None)
 }
 
+/// Drop `key`'s record after a read found the vault empty, and only then.
+///
+/// The record is stored before the vault value, so "record present, value
+/// absent" is also the middle of a publish. Deleting it there lets the value
+/// land with nothing hiding it. The delete runs only while this call holds
+/// the exclusive publish lock taken without waiting, and a second vault read
+/// under that lock is still absent. A held exclusive lock, a shared lock of
+/// this thread, a busy lock, or a filesystem without file locks leaves the
+/// record in place. The next publish replaces a record that stays.
+fn lift_idle_blocked_record(
+    conn: &Connection,
+    key: &str,
+    recorded: &str,
+    read_secret: &SecretReader<'_>,
+) -> Result<(), String> {
+    if publish_exclusive_held() || publish_shared_held() {
+        return Ok(());
+    }
+    let Some(path) = conn.path().filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    let Some(_idle) = CredentialPublishLock::try_exclusive_idle(std::path::Path::new(path)) else {
+        return Ok(());
+    };
+    if read_secret(key)?.is_some() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    run_dual_write_hook(&BEFORE_BLOCKED_UNBLOCK);
+    unblock_vault_secret(conn, key, recorded)
+}
+
+/// Drop `publish`, then lift a stale record of `key` when this thread holds
+/// no publish lock. The owner-aware reader keeps its own shared guard around
+/// the inner fallback, so the inner call leaves the record and the outer one
+/// lifts after its guard drops. The lift takes the exclusive side without
+/// waiting and reads the vault again under that lock.
+fn lift_stale_record_once_idle(
+    publish: Option<CredentialPublishLock>,
+    conn: &Connection,
+    key: &str,
+    read_secret: &SecretReader<'_>,
+) -> Result<(), String> {
+    drop(publish);
+    if publish_shared_held() || publish_exclusive_held() {
+        return Ok(());
+    }
+    let Some(recorded) = blocked_vault_secret(conn, key)? else {
+        return Ok(());
+    };
+    lift_idle_blocked_record(conn, key, &recorded, read_secret)
+}
+
 /// [`vault_secret_blocked_read_with`] for a caller holding no connection:
-/// the partition is opened only for a private token key and only when its
+/// the partition is opened only for a key the record covers and only when its
 /// file exists, so a vault-only read never creates it. A file that exists
 /// but does not open fails the read: the plaintext does not escape.
 pub(crate) fn vault_secret_blocked_read(
     key: &str,
     read_secret: &SecretReader<'_>,
 ) -> Result<Option<Zeroizing<String>>, String> {
-    if private_token_type(key).is_none() || !cli_db_path()?.exists() {
+    if !publication_record_applies(key) || !cli_db_path()?.exists() {
         return read_secret(key);
     }
     let conn = open_or_init_cli()?;
@@ -7142,7 +7496,7 @@ pub(crate) fn vault_secret_blocked_read(
 /// OAuth runtime's in-memory cache): a blocked token reads as absent there
 /// too.
 pub(crate) fn vault_secret_is_blocked(key: &str) -> Result<bool, String> {
-    if private_token_type(key).is_none() || !cli_db_path()?.exists() {
+    if !publication_record_applies(key) || !cli_db_path()?.exists() {
         return Ok(false);
     }
     let conn = open_or_init_cli()?;
@@ -7151,17 +7505,18 @@ pub(crate) fn vault_secret_is_blocked(key: &str) -> Result<bool, String> {
 
 /// Lift `key`'s `vault_blocked_secret:` record after `written` landed in
 /// the vault as the record-owner's fresh value: the vault no longer holds
-/// the foreign token the record hid, so a sign-in that reports success is
-/// not followed by a connect that finds nothing. Only a private token key
-/// with a live record and a vault still holding `written` clears it: a
-/// foreign rewrite landing between the store and this call keeps its
-/// block, as does every non-private key and a missing database.
+/// the foreign value the record hid, so a sign-in that reports success is
+/// not followed by a connect that finds nothing. Only a key the record
+/// covers with a live record and a vault still holding `written` clears it:
+/// a foreign rewrite landing between the store and this call keeps its
+/// block, as does every key outside [`publication_record_applies`] and a
+/// missing database.
 pub(crate) fn unblock_vault_secret_after_store(
     store: &CredentialStore,
     key: &str,
     written: &str,
 ) -> Result<(), String> {
-    if private_token_type(key).is_none() || !cli_db_path()?.exists() {
+    if !publication_record_applies(key) || !cli_db_path()?.exists() {
         return Ok(());
     }
     let conn = open_or_init_cli()?;
@@ -7188,7 +7543,7 @@ pub(crate) fn unblock_vault_secret_after_store(
 /// rollback puts the record back byte for byte. `None` when no record
 /// exists or the key cannot hold one.
 pub(crate) fn blocked_vault_secret_digest(key: &str) -> Result<Option<String>, String> {
-    if private_token_type(key).is_none() || !cli_db_path()?.exists() {
+    if !publication_record_applies(key) || !cli_db_path()?.exists() {
         return Ok(None);
     }
     let conn = open_or_init_cli()?;
@@ -7199,7 +7554,7 @@ pub(crate) fn blocked_vault_secret_digest(key: &str) -> Result<Option<String>, S
 /// recorded it, unless a record is already there: a rollback restores the
 /// block a forward write lifted and never replaces a newer one.
 pub(crate) fn restore_vault_secret_block(key: &str, digest: &str) -> Result<(), String> {
-    if private_token_type(key).is_none() || !cli_db_path()?.exists() {
+    if !publication_record_applies(key) || !cli_db_path()?.exists() {
         return Ok(());
     }
     let conn = open_or_init_cli()?;
@@ -7236,40 +7591,53 @@ fn read_credential_with_fallback_inner(
     credential_id: &str,
     read_secret: &SecretReader<'_>,
 ) -> Result<Option<Zeroizing<String>>, String> {
-    if let Some(value) =
-        read_checked_row_with(conn, root_key, user_id, credential_id, read_secret)?.value()
-    {
-        return Ok(Some(value));
+    // The publish lock's shared side, held until the row re-check below: a
+    // credential publish either finished before this read or waits for it,
+    // so the vault value and the rows are seen at one point in time. The
+    // stale-record lift runs after this guard drops. An exclusive try while
+    // the guard is alive fails on the same thread.
+    let publish = CredentialPublishLock::acquire_shared(conn)?;
+    let outcome = (|| {
+        if let Some(value) =
+            read_checked_row_with(conn, root_key, user_id, credential_id, read_secret)?.value()
+        {
+            return Ok(Some(value));
+        }
+        // Another account's private token lives in its partition alone: the vault
+        // key of that name is the legacy owner's ([`private_token_user`]).
+        if vault_copy_is_another_accounts(conn, user_id, credential_id)? {
+            return Ok(None);
+        }
+        // A key the generic save writes to the vault and to the saving account's
+        // row at once (`muv3_credential_type`): when another account holds a row
+        // of it, the shared copy may be that account's, so it is nobody's
+        // fallback. A key no account holds a row of is still the legacy owner's,
+        // and so is the shared copy of any other key (an OAuth token another
+        // account holds a copy of is still the owner's own).
+        if muv3_credential_type(credential_id).is_some()
+            && another_account_holds_row(conn, user_id, credential_id)?
+        {
+            return Ok(None);
+        }
+        // A vault value a failed import sweep could not remove is recorded in
+        // the partition: while the record exists the key reads as absent,
+        // whatever the value became. A value already gone lifts the record
+        // once this shared guard, and any outer one, is gone.
+        let value = vault_secret_blocked_read_with(conn, credential_id, read_secret)?;
+        // Second check after the read: it discards the value if a row of
+        // another account appears during the reading.
+        if value.is_some()
+            && muv3_credential_type(credential_id).is_some()
+            && another_account_holds_row(conn, user_id, credential_id)?
+        {
+            return Ok(None);
+        }
+        Ok(value)
+    })();
+    if matches!(outcome, Ok(None)) {
+        lift_stale_record_once_idle(publish, conn, credential_id, read_secret)?;
     }
-    // Another account's private token lives in its partition alone: the vault
-    // key of that name is the legacy owner's ([`private_token_user`]).
-    if vault_copy_is_another_accounts(conn, user_id, credential_id)? {
-        return Ok(None);
-    }
-    // A key the generic save writes to the vault and to the saving account's
-    // row at once (`muv3_credential_type`): when another account holds a row
-    // of it, the shared copy may be that account's, so it is nobody's
-    // fallback. A key no account holds a row of is still the legacy owner's,
-    // and so is the shared copy of any other key (an OAuth token another
-    // account holds a copy of is still the owner's own).
-    if muv3_credential_type(credential_id).is_some()
-        && another_account_holds_row(conn, user_id, credential_id)?
-    {
-        return Ok(None);
-    }
-    // A vault value a failed import sweep could not remove is recorded in
-    // the partition: while the record exists the key reads as absent,
-    // whatever the value became. A value already gone lifts the record.
-    let value = vault_secret_blocked_read_with(conn, credential_id, read_secret)?;
-    // Second check after the read: it discards the value if a row of
-    // another account appears during the reading.
-    if value.is_some()
-        && muv3_credential_type(credential_id).is_some()
-        && another_account_holds_row(conn, user_id, credential_id)?
-    {
-        return Ok(None);
-    }
-    Ok(value)
+    outcome
 }
 
 /// True if any user can be migrated eagerly right now (device-wrapped, or a
@@ -7458,6 +7826,16 @@ fn muv3_credential_type(credential_id: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `key`'s vault value can stand in for a missing partition row, so a
+/// `vault_blocked_secret:` record governs its reads and writes: every private
+/// token ([`private_token_type`]) and every key the generic save mirrors
+/// ([`muv3_credential_type`]: `server_*`, `ai_apikey_*`, the four overlay
+/// prefixes). The single predicate every record door shares. A key outside
+/// it never carries a record.
+fn publication_record_applies(key: &str) -> bool {
+    private_token_type(key).is_some() || muv3_credential_type(key).is_some()
+}
+
 /// Remove `credential_id` from `user_id`'s partition, reporting a failure:
 /// a sign-out must not go on while a partition copy it could not remove stays
 /// readable (`unmirror_credential_for_user_best_effort_any` drops the error).
@@ -7635,7 +8013,9 @@ fn mirror_credential_for_user(
 ) -> Result<(), String> {
     let conn = open_or_init_cli()?;
     let Some(kind) = partition_credential_type(&conn, user_id, credential_id, None)? else {
-        return Ok(());
+        // No row will land for this key: the vault copy is all there is, so
+        // this write's publish record lifts.
+        return clear_published_vault_record(&conn, credential_id, secret);
     };
     mirror_into_partition(&conn, store, user_id, credential_id, &kind, secret)
 }
@@ -7655,7 +8035,11 @@ pub(crate) fn mirror_credential_for_user_typed(
     // its row follows the vault copy just written ([`legacy_only_copies`]).
     let user_id = if user_id == LEGACY_ONLY_ACCOUNT {
         match legacy_only_copies(credential_id)? {
-            LegacyOnlyCopies::VaultAlone => return Ok(()),
+            // No account yet: no row will land, so this write's publish
+            // record lifts. The vault copy is all there is.
+            LegacyOnlyCopies::VaultAlone => {
+                return clear_published_vault_record_standalone(credential_id, secret)
+            }
             LegacyOnlyCopies::VaultThenOwnersRow(owner) | LegacyOnlyCopies::OwnersRow(owner) => {
                 owner
             }
@@ -7719,7 +8103,9 @@ fn mirror_into_partition_inner(
         && !partition_row_exists(conn, user_id, credential_id)?
         && nonprofile_secret_owner(conn)? == Some(user_id)
     {
-        return Ok(());
+        // The vault copy is the legacy owner's own and no row will land:
+        // this write's publish record lifts so the next read returns it.
+        return clear_published_vault_record(conn, credential_id, secret);
     }
     Err(format!(
         "{credential_id} reached the vault but not the account store, so the new value may not be the one in use: {refused}"
@@ -7781,9 +8167,15 @@ pub fn resolve_active_credential(
     init_or_migrate_cli(store)?;
     let conn = open_or_init_cli()?;
     match active_user_id(&conn)? {
-        None => vault_secret_blocked_read_with(&conn, credential_id, &|key| {
-            get_optional_secret(store, key)
-        }),
+        None => {
+            let publish = CredentialPublishLock::acquire_shared(&conn)?;
+            let read_secret = |key: &str| get_optional_secret(store, key);
+            let value = vault_secret_blocked_read_with(&conn, credential_id, &read_secret)?;
+            if value.is_none() {
+                lift_stale_record_once_idle(publish, &conn, credential_id, &read_secret)?;
+            }
+            Ok(value)
+        }
         Some(user_id) => read_credential_for_user(&conn, store, user_id, credential_id),
     }
 }
@@ -7841,22 +8233,42 @@ fn read_legacy_only_credential(
     store: &CredentialStore,
     credential_id: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
-    let owner = match legacy_only_copies(credential_id)? {
-        LegacyOnlyCopies::VaultAlone | LegacyOnlyCopies::VaultThenOwnersRow(_) => {
-            return vault_secret_blocked_read(credential_id, &|key| get_optional_secret(store, key))
-        }
-        LegacyOnlyCopies::OwnersRow(owner) => owner,
+    // The publish lock's shared side for whichever copy this read takes: a
+    // credential publish either finished before it or waits for it. With no
+    // resolvable partitions path there is no lock file and no record either.
+    let publish = match cli_db_path() {
+        Ok(path) => CredentialPublishLock::acquire_shared_for_path(&path)?,
+        Err(_) => None,
     };
-    init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
-    let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
     let read_secret = |key: &str| get_optional_secret(store, key);
-    match read_checked_row_with(&conn, &root_key, owner, credential_id, &read_secret)? {
-        CheckedRow::Value(value) => Ok(Some(value)),
-        CheckedRow::Withheld => Ok(None),
-        CheckedRow::Absent if another_account_holds_row(&conn, owner, credential_id)? => Ok(None),
-        CheckedRow::Absent => read_secret(credential_id),
+    let outcome = (|| {
+        let owner = match legacy_only_copies(credential_id)? {
+            LegacyOnlyCopies::VaultAlone | LegacyOnlyCopies::VaultThenOwnersRow(_) => {
+                return vault_secret_blocked_read(credential_id, &read_secret);
+            }
+            LegacyOnlyCopies::OwnersRow(owner) => owner,
+        };
+        init_or_migrate_cli(store)?;
+        let conn = open_or_init_cli()?;
+        let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
+        match read_checked_row_with(&conn, &root_key, owner, credential_id, &read_secret)? {
+            CheckedRow::Value(value) => Ok(Some(value)),
+            CheckedRow::Withheld => Ok(None),
+            CheckedRow::Absent if another_account_holds_row(&conn, owner, credential_id)? => {
+                Ok(None)
+            }
+            CheckedRow::Absent => {
+                vault_secret_blocked_read_with(&conn, credential_id, &read_secret)
+            }
+        }
+    })();
+    if matches!(outcome, Ok(None)) {
+        if cli_db_path().ok().is_some_and(|path| path.exists()) {
+            let conn = open_or_init_cli()?;
+            lift_stale_record_once_idle(publish, &conn, credential_id, &read_secret)?;
+        }
     }
+    outcome
 }
 
 /// Whether an account other than `user_id` has a row of `credential_id`,
@@ -7882,12 +8294,16 @@ pub fn resolve_active_credential_owner_aware(
 ) -> Result<Option<Zeroizing<String>>, String> {
     init_or_migrate_cli(store)?;
     let conn = open_or_init_cli()?;
-    match active_user_id(&conn)? {
-        None => vault_secret_blocked_read_with(&conn, credential_id, &|key| {
-            get_optional_secret(store, key)
-        }),
+    let publish = CredentialPublishLock::acquire_shared(&conn)?;
+    let read_secret = |key: &str| get_optional_secret(store, key);
+    let value = match active_user_id(&conn)? {
+        None => vault_secret_blocked_read_with(&conn, credential_id, &read_secret),
         Some(user_id) => read_credential_for_user_owner_aware(&conn, store, user_id, credential_id),
+    }?;
+    if value.is_none() {
+        lift_stale_record_once_idle(publish, &conn, credential_id, &read_secret)?;
     }
+    Ok(value)
 }
 
 /// [`resolve_active_credential_owner_aware`] for an explicit `user_id`.
@@ -7929,10 +8345,14 @@ pub(crate) fn resolve_owner_aware_checked(
         None => match active_user_id(&conn)? {
             Some(user_id) => user_id,
             None => {
-                return vault_secret_blocked_read_with(&conn, credential_id, &|key| {
-                    get_optional_secret(store, key)
-                })
-                .map(checked)
+                let publish = CredentialPublishLock::acquire_shared(&conn)?;
+                let read_secret = |key: &str| get_optional_secret(store, key);
+                let value =
+                    vault_secret_blocked_read_with(&conn, credential_id, &read_secret)?;
+                if value.is_none() {
+                    lift_stale_record_once_idle(publish, &conn, credential_id, &read_secret)?;
+                }
+                return Ok(checked(value));
             }
         },
     };
@@ -9087,7 +9507,9 @@ fn store_credential_dual_with(
     let user_id = active_user()?;
     let written = store_vault_then_mirror(store, credential_id, secret, || match user_id {
         Some(user_id) => mirror(user_id),
-        None => Ok(()),
+        // No account: no row will land, so this write's record lifts here :
+        // the vault copy is all there is.
+        None => clear_published_vault_record_standalone(credential_id, secret),
     });
     // A private token's vault copy is the legacy owner's: the write lifts
     // its block only when the account it mirrored into is that owner (or
@@ -9101,34 +9523,159 @@ fn store_credential_dual_with(
     written
 }
 
+/// The publish half of [`store_vault_then_mirror`], alive from before the
+/// vault write until the mirror settles: the exclusive
+/// `credential-publish.lock` and, for a key [`publication_record_applies`]
+/// to, the durable `vault_blocked_secret:` record stored before the value
+/// lands. A mirror that lands no row lifts the record explicitly; one that
+/// fails restores it to what it held before.
+struct VaultPublish {
+    _lock: Option<CredentialPublishLock>,
+    record: Option<PublishRecord>,
+}
+
+/// The `vault_blocked_secret:` row one publish stored: the digest the record
+/// held before (`None`: there was none) and the digest of the value this
+/// write published.
+struct PublishRecord {
+    key: String,
+    prior: Option<String>,
+    written: String,
+}
+
+impl VaultPublish {
+    /// Take the exclusive publish lock and store the record, before any vault
+    /// or partition write. The record is written only when the partitions
+    /// database file already exists. It is never created for the record, and
+    /// only for a key the record covers.
+    fn begin(credential_id: &str, secret: &str) -> Result<Self, String> {
+        let mut publish = VaultPublish {
+            _lock: CredentialPublishLock::acquire_exclusive()?,
+            record: None,
+        };
+        publish.store_record(credential_id, secret)?;
+        Ok(publish)
+    }
+
+    fn store_record(&mut self, credential_id: &str, secret: &str) -> Result<(), String> {
+        if !publication_record_applies(credential_id) {
+            return Ok(());
+        }
+        let Ok(db_path) = cli_db_path() else {
+            return Ok(());
+        };
+        if !db_path.exists() {
+            return Ok(());
+        }
+        let conn = open_or_init_cli()?;
+        let prior = blocked_vault_secret(&conn, credential_id)?;
+        block_vault_secret(&conn, credential_id, secret)?;
+        self.record = Some(PublishRecord {
+            key: credential_id.to_string(),
+            prior,
+            written: secret_value_digest(secret),
+        });
+        Ok(())
+    }
+
+    /// After a failed vault write or a failed mirror: lift exactly the record
+    /// this publish stored, then put back the digest it replaced, or leave
+    /// none when there was none, so the restore never invents a record.
+    fn undo_record(&self) -> Result<(), String> {
+        let Some(record) = &self.record else {
+            return Ok(());
+        };
+        let conn = open_or_init_cli()?;
+        unblock_vault_secret(&conn, &record.key, &record.written)?;
+        if let Some(prior) = &record.prior {
+            restore_vault_secret_block(&record.key, prior)?;
+        }
+        Ok(())
+    }
+}
+
 /// Writes `secret` to the vault key `credential_id`, then `mirror`, the
 /// account's half: whole or not at all. A mirror that fails puts the vault key
-/// back as it was ([`undo_vault_write`]), so a save reported as failed never
-/// leaves its value where a reader of the vault finds it.
+/// back as it was ([`undo_vault_write`]) and the publish record with it, so a
+/// save reported as failed never leaves its value where a reader of the vault
+/// finds it. A mirror that lands no row lifts the record itself: the sites
+/// that can succeed without a row ([`clear_published_vault_record`]).
 pub(crate) fn store_vault_then_mirror(
     store: &CredentialStore,
     credential_id: &str,
     secret: &str,
     mirror: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    // The publish lock and the record go down before the vault value: a
+    // rowless legacy reader either waits for the whole publish or finds the
+    // record that hides the value until its row lands. The lock is exclusive
+    // and held until the mirror settles; it is never taken inside a SQLite
+    // transaction.
+    let publish = VaultPublish::begin(credential_id, secret)?;
     #[cfg(test)]
     run_dual_write_hook(&BEFORE_VAULT_WRITE);
     // The value this write replaces, read under the same vault lock: one read
     // before it would be undone over a value another writer stored between.
-    let previous = store
-        .store_returning_previous(credential_id, secret)
-        .map_err(|e| format!("Store credential in vault: {e}"))?;
+    let previous = match store.store_returning_previous(credential_id, secret) {
+        Ok(previous) => previous,
+        Err(e) => {
+            let error = format!("Store credential in vault: {e}");
+            return Err(undo_publish_record(&publish, error));
+        }
+    };
     #[cfg(test)]
     run_dual_write_hook(&BEFORE_MIRROR);
     mirror().map_err(|error| {
-        undo_vault_write(
+        let undone = undo_vault_write(
             store,
             credential_id,
             secret,
             previous.as_deref().map(String::as_str),
             &error,
-        )
+        );
+        undo_publish_record(&publish, undone)
     })
+}
+
+/// `error` plus the outcome of putting the publish record back, for a write
+/// that failed before or inside its mirror.
+fn undo_publish_record(publish: &VaultPublish, error: String) -> String {
+    match publish.undo_record() {
+        Ok(()) => error,
+        Err(record_error) => {
+            format!("{error}; the vault secret block could not be restored: {record_error}")
+        }
+    }
+}
+
+/// Lift the `vault_blocked_secret:` record [`store_vault_then_mirror`] wrote
+/// for `credential_id`/`secret` when its mirror landed no partition row: the
+/// vault copy is all there is, so rowless readers must find it again. Only
+/// the record this write stored is lifted. A different digest, another
+/// writer's, stays.
+fn clear_published_vault_record(
+    conn: &Connection,
+    credential_id: &str,
+    secret: &str,
+) -> Result<(), String> {
+    if !publication_record_applies(credential_id) {
+        return Ok(());
+    }
+    unblock_vault_secret(conn, credential_id, &secret_value_digest(secret))
+}
+
+/// [`clear_published_vault_record`] for a caller holding no connection: the
+/// partition is opened only when the file already exists, so the check never
+/// creates it.
+fn clear_published_vault_record_standalone(
+    credential_id: &str,
+    secret: &str,
+) -> Result<(), String> {
+    if !publication_record_applies(credential_id) || !cli_db_path().is_ok_and(|p| p.exists()) {
+        return Ok(());
+    }
+    let conn = open_or_init_cli()?;
+    clear_published_vault_record(&conn, credential_id, secret)
 }
 
 /// A step a test runs once inside [`store_vault_then_mirror`].
@@ -9137,9 +9684,9 @@ type DualWriteHook = RefCell<Option<Box<dyn FnOnce()>>>;
 
 #[cfg(test)]
 thread_local! {
-    /// Runs once on this thread at the start of the next
-    /// [`store_vault_then_mirror`], before its vault write: another writer
-    /// storing meanwhile.
+    /// Runs once on this thread in the next [`store_vault_then_mirror`],
+    /// after the publish record is stored and before the vault value: another
+    /// writer, or a read of the still-absent value, in between.
     pub(crate) static BEFORE_VAULT_WRITE: DualWriteHook = const { RefCell::new(None) };
     /// Runs once on this thread in the next [`store_vault_then_mirror`],
     /// between its vault write and its mirror.
@@ -9300,7 +9847,7 @@ pub fn store_imported_credential_for_user(
         let conn = open_or_init_cli()?;
         let Some(kind) = partition_credential_type(&conn, user_id, credential_id, credential_type)?
         else {
-            return Ok(());
+            return clear_published_vault_record(&conn, credential_id, secret);
         };
         let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
         set_user_credential_for(&conn, &root_key, user_id, credential_id, &kind, secret)
@@ -9973,6 +10520,24 @@ fn store_active_signed_in_credential_typed_dual(
     store_active_credential_typed_dual_as(store, credential_id, credential_type, secret, true)
 }
 
+/// Vault write when the caller has confirmed there is no active account.
+/// The publish record is stored before the value and lifted again here,
+/// because no row will land. A record left by a crashed publish lifts with
+/// it, so the next read returns the value just saved.
+pub(crate) fn store_vault_without_account(
+    store: &CredentialStore,
+    credential_id: &str,
+    secret: &str,
+) -> Result<(), String> {
+    let written = store_vault_then_mirror(store, credential_id, secret, || {
+        clear_published_vault_record_standalone(credential_id, secret)
+    });
+    if written.is_ok() {
+        unblock_vault_secret_after_store(store, credential_id, secret)?;
+    }
+    written
+}
+
 fn store_active_credential_typed_dual_as(
     store: &CredentialStore,
     credential_id: &str,
@@ -9991,13 +10556,7 @@ fn store_active_credential_typed_dual_as(
             secret,
             signed_in,
         ),
-        None => {
-            let written = store_vault_then_mirror(store, credential_id, secret, || Ok(()));
-            if written.is_ok() {
-                unblock_vault_secret_after_store(store, credential_id, secret)?;
-            }
-            written
-        }
+        None => store_vault_without_account(store, credential_id, secret),
     }
 }
 
@@ -17798,6 +18357,700 @@ mod tests {
             Some("b-password"),
             "the saving account reads its own row"
         );
+    }
+
+    /// Second-process half of the publish-lock proofs: the parent test spawns
+    /// this test binary on this test with `AEROFTP_PUBLISH_LOCK_ROLE` naming
+    /// the role and the rest of the `AEROFTP_PUBLISH_LOCK_*` variables
+    /// carrying its inputs. Without the variable it returns at once.
+    #[test]
+    fn publish_lock_second_process() {
+        let Ok(role) = std::env::var("AEROFTP_PUBLISH_LOCK_ROLE") else {
+            return;
+        };
+        match role.as_str() {
+            "reader" => publish_lock_child_reader(),
+            "writer_crash" => publish_lock_child_writer_crash(),
+            other => panic!("unknown publish-lock child role {other}"),
+        }
+    }
+
+    fn publish_lock_env(name: &str) -> String {
+        std::env::var(format!("AEROFTP_PUBLISH_LOCK_{name}")).expect("publish-lock child env")
+    }
+
+    /// The `reader` role: signal `STARTED`, probe `credential-publish.lock`
+    /// once without blocking into `PROBE`, then read `KEY` as the rowless
+    /// legacy owner `OWNER` and write the outcome to `RESULT`.
+    fn publish_lock_child_reader() {
+        std::fs::write(publish_lock_env("STARTED"), b"reading").unwrap();
+        CredentialStore::clear_cache();
+        CredentialStore::unlock_with_master("synthetic partition fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        init_or_migrate_cli(&store).unwrap();
+        let conn = open_or_init_cli().unwrap();
+        let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+        let owner: i64 = publish_lock_env("OWNER").parse().unwrap();
+        let key = publish_lock_env("KEY");
+        let lock_path = cli_db_path()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("credential-publish.lock");
+        let probe = {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            match file.try_lock_shared() {
+                Ok(()) => "acquired".to_string(),
+                Err(std::fs::TryLockError::WouldBlock) => "wouldblock".to_string(),
+                Err(std::fs::TryLockError::Error(e)) => format!("error:{e}"),
+            }
+        };
+        std::fs::write(publish_lock_env("PROBE"), probe).unwrap();
+        let read_secret = |read_key: &str| get_optional_secret(&store, read_key);
+        let outcome =
+            read_credential_with_fallback_inner(&conn, &root, owner, &key, &read_secret)
+                .map(|value| value.map(|v| v.to_string()));
+        let text = match outcome {
+            Ok(Some(value)) => format!("value:{value}"),
+            Ok(None) => "none".to_string(),
+            Err(e) => format!("err:{e}"),
+        };
+        std::fs::write(publish_lock_env("RESULT"), text).unwrap();
+    }
+
+    /// The `writer_crash` role: publish `KEY`/`SECRET` for `OTHER` and die
+    /// inside the window between the vault write and the mirror, leaving the
+    /// record and the vault value behind with no row.
+    fn publish_lock_child_writer_crash() {
+        CredentialStore::clear_cache();
+        CredentialStore::unlock_with_master("synthetic partition fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        init_or_migrate_cli(&store).unwrap();
+        let other: i64 = publish_lock_env("OTHER").parse().unwrap();
+        let key = publish_lock_env("KEY");
+        let secret = publish_lock_env("SECRET");
+        let marker = publish_lock_env("MARKER");
+        BEFORE_MIRROR.set(Some(Box::new(move || {
+            let _ = std::fs::write(&marker, b"window");
+            std::process::abort();
+        })));
+        let _ = store_credential_for_user_dual(&store, other, &key, &secret);
+    }
+
+    /// Spawn the `publish_lock_second_process` helper in a second process of
+    /// this same isolated fixture.
+    fn spawn_publish_lock_child(role: &str, vars: &[(&str, String)]) -> std::process::Child {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "user_partitions::tests::publish_lock_second_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("AEROFTP_PUBLISH_LOCK_ROLE", role)
+            // stdout stays quiet: the fixture parent counts "1 passed" on its
+            // own capture. stderr stays visible so a child panic is evidence.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit());
+        for (name, value) in vars {
+            command.env(format!("AEROFTP_PUBLISH_LOCK_{name}"), value);
+        }
+        command.spawn().unwrap()
+    }
+
+    /// A rowless legacy read in ANOTHER process inside the publish window
+    /// waits on `credential-publish.lock` and, once the mirror has landed,
+    /// reads the key as absent.
+    #[test]
+    fn a_rowless_read_in_another_process_waits_out_a_foreign_publish() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::a_rowless_read_in_another_process_waits_out_a_foreign_publish",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let mut conn = open_or_init_cli().unwrap();
+        let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+        let owner = active_user_id(&conn).unwrap().unwrap();
+        let other = create_passphrase_less_user(&mut conn, &root, "Other", None, None)
+            .unwrap()
+            .id;
+        clear_user_session();
+        let key = "server_srv_publish_window";
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let probe = dir.path().join("probe");
+        let result = dir.path().join("result");
+        let mut child = spawn_publish_lock_child(
+            "reader",
+            &[
+                ("STARTED", started.to_string_lossy().into_owned()),
+                ("PROBE", probe.to_string_lossy().into_owned()),
+                ("RESULT", result.to_string_lossy().into_owned()),
+                ("OWNER", owner.to_string()),
+                ("KEY", key.to_string()),
+            ],
+        );
+        let started_hook = started.clone();
+        let probe_hook = probe.clone();
+        BEFORE_MIRROR.set(Some(Box::new(move || {
+            // The child writes STARTED before it unlocks the vault and only
+            // then probes. A fixed sleep races that unlock against the 300 ms
+            // test wait: hold the window until the probe itself saw the lock.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !started_hook.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the reader child never started"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&probe_hook) {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        assert_eq!(
+                            text, "wouldblock",
+                            "the reader probed the lock while it was free"
+                        );
+                        break;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the reader child never probed the held lock"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })));
+        store_credential_for_user_dual(&store, other, key, "b-password").unwrap();
+        BEFORE_MIRROR.set(None);
+        let status = child.wait().unwrap();
+        assert!(status.success(), "reader child failed: {status}");
+        assert_eq!(
+            std::fs::read_to_string(&probe).unwrap().trim(),
+            "wouldblock",
+            "the reader found the publish lock held inside the window"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&result).unwrap().trim(),
+            "none",
+            "once the mirror landed, the rowless owner reads the key as absent"
+        );
+    }
+
+    /// A writer killed between the vault write and the mirror leaves the
+    /// record and the value behind: the key stays absent for a reader with
+    /// no row.
+    #[test]
+    fn a_writer_killed_inside_the_publish_window_leaves_the_key_absent() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::a_writer_killed_inside_the_publish_window_leaves_the_key_absent",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let mut conn = open_or_init_cli().unwrap();
+        let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+        let owner = active_user_id(&conn).unwrap().unwrap();
+        let other = create_passphrase_less_user(&mut conn, &root, "Other", None, None)
+            .unwrap()
+            .id;
+        clear_user_session();
+        let key = "server_srv_killed_writer";
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut child = spawn_publish_lock_child(
+            "writer_crash",
+            &[
+                ("OTHER", other.to_string()),
+                ("KEY", key.to_string()),
+                ("SECRET", "b-password".to_string()),
+                ("MARKER", marker.to_string_lossy().into_owned()),
+            ],
+        );
+        let status = child.wait().unwrap();
+        assert!(
+            !status.success(),
+            "the writer child must die inside the window"
+        );
+        assert!(marker.exists(), "the writer reached the window");
+        assert_eq!(store.get(key).unwrap(), "b-password");
+        assert_eq!(
+            blocked_vault_secret_digest(key).unwrap(),
+            Some(secret_value_digest("b-password")),
+            "the publish record survived the crash"
+        );
+        assert!(
+            !partition_row_exists(&conn, other, key).unwrap(),
+            "no row landed for the saving account"
+        );
+        let read_secret = |read_key: &str| get_optional_secret(&store, read_key);
+        assert_eq!(
+            read_credential_with_fallback_inner(&conn, &root, owner, key, &read_secret)
+                .unwrap()
+                .map(|value| value.to_string()),
+            None,
+            "the rowless owner reads the crashed publish's value as absent"
+        );
+    }
+
+    /// Without file locks the publish goes on unlocked, and the fallback read
+    /// still sees the record stored before the vault value: the other
+    /// account's password never reaches the rowless owner.
+    #[test]
+    fn without_file_locks_the_fallback_read_still_sees_the_publish_record() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::without_file_locks_the_fallback_read_still_sees_the_publish_record",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let mut conn = open_or_init_cli().unwrap();
+        let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+        let owner = active_user_id(&conn).unwrap().unwrap();
+        let other = create_passphrase_less_user(&mut conn, &root, "Other", None, None)
+            .unwrap()
+            .id;
+        clear_user_session();
+        let key = "server_srv_no_file_locks";
+        let inside: std::rc::Rc<RefCell<Vec<Option<String>>>> =
+            std::rc::Rc::new(RefCell::new(Vec::new()));
+        let inside_hook = inside.clone();
+        NO_FILE_LOCKS_IN_TEST.set(true);
+        BEFORE_MIRROR.set(Some(Box::new(move || {
+            let store = CredentialStore::from_cache().unwrap();
+            let conn = open_or_init_cli().unwrap();
+            let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+            let read_secret = |read_key: &str| get_optional_secret(&store, read_key);
+            let read = read_credential_with_fallback_inner(&conn, &root, owner, key, &read_secret)
+                .unwrap()
+                .map(|value| value.to_string());
+            inside_hook.borrow_mut().push(read);
+        })));
+        store_credential_for_user_dual(&store, other, key, "b-password").unwrap();
+        BEFORE_MIRROR.set(None);
+        NO_FILE_LOCKS_IN_TEST.set(false);
+
+        assert_eq!(
+            inside.borrow()[0], None,
+            "unlocked, the in-window read still sees the record after the vault value"
+        );
+        let read_secret = |read_key: &str| get_optional_secret(&store, read_key);
+        let settled = |user: i64| {
+            read_credential_with_fallback_inner(&conn, &root, user, key, &read_secret)
+                .unwrap()
+                .map(|value| value.to_string())
+        };
+        assert_eq!(settled(owner), None);
+        assert_eq!(settled(other).as_deref(), Some("b-password"));
+    }
+
+    /// A read in the gap after the record and before the vault value must not
+    /// lift the record. The key had no vault value. The in-window read goes
+    /// through [`vault_secret_blocked_read`], which takes no publish lock.
+    /// Once the value is stored, a fallback read before the row is still absent.
+    #[test]
+    fn a_read_before_the_vault_value_keeps_the_publish_record() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::a_read_before_the_vault_value_keeps_the_publish_record",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let mut conn = open_or_init_cli().unwrap();
+        let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+        let owner = active_user_id(&conn).unwrap().unwrap();
+        let other = create_passphrase_less_user(&mut conn, &root, "Other", None, None)
+            .unwrap()
+            .id;
+        clear_user_session();
+        let key = "server_srv_before_value";
+        let seen: std::rc::Rc<RefCell<Vec<(bool, Option<String>)>>> =
+            std::rc::Rc::new(RefCell::new(Vec::new()));
+        let seen_gap = seen.clone();
+        BEFORE_VAULT_WRITE.set(Some(Box::new(move || {
+            let store = CredentialStore::from_cache().unwrap();
+            let kept = blocked_vault_secret_digest(key).unwrap().is_some();
+            let read = vault_secret_blocked_read(key, &|read_key| {
+                get_optional_secret(&store, read_key)
+            })
+            .unwrap()
+            .map(|value| value.to_string());
+            let still = blocked_vault_secret_digest(key).unwrap().is_some();
+            seen_gap.borrow_mut().push((kept && still, read));
+        })));
+        let seen_mirror = seen.clone();
+        BEFORE_MIRROR.set(Some(Box::new(move || {
+            let store = CredentialStore::from_cache().unwrap();
+            let conn = open_or_init_cli().unwrap();
+            let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+            let read_secret = |read_key: &str| get_optional_secret(&store, read_key);
+            let read = read_credential_with_fallback_inner(&conn, &root, owner, key, &read_secret)
+                .unwrap()
+                .map(|value| value.to_string());
+            let still = blocked_vault_secret_digest(key).unwrap().is_some();
+            seen_mirror.borrow_mut().push((still, read));
+        })));
+        store_credential_for_user_dual(&store, other, key, "b-password").unwrap();
+        BEFORE_VAULT_WRITE.set(None);
+        BEFORE_MIRROR.set(None);
+        let seen = seen.borrow();
+        assert_eq!(
+            seen[0],
+            (true, None),
+            "the gap read leaves the record, and the empty vault stays absent"
+        );
+        assert_eq!(
+            seen[1],
+            (true, None),
+            "after the value lands, the rowless read is still absent and the record remains"
+        );
+    }
+
+    /// Same gap as [`a_read_before_the_vault_value_keeps_the_publish_record`]
+    /// on a filesystem without file locks. The read is the fallback reader.
+    #[test]
+    fn without_file_locks_a_read_before_the_vault_value_keeps_the_publish_record() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::without_file_locks_a_read_before_the_vault_value_keeps_the_publish_record",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let mut conn = open_or_init_cli().unwrap();
+        let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+        let owner = active_user_id(&conn).unwrap().unwrap();
+        let other = create_passphrase_less_user(&mut conn, &root, "Other", None, None)
+            .unwrap()
+            .id;
+        clear_user_session();
+        let key = "server_srv_before_value_nolock";
+        let seen: std::rc::Rc<RefCell<Vec<(bool, Option<String>)>>> =
+            std::rc::Rc::new(RefCell::new(Vec::new()));
+        let seen_gap = seen.clone();
+        NO_FILE_LOCKS_IN_TEST.set(true);
+        BEFORE_VAULT_WRITE.set(Some(Box::new(move || {
+            let store = CredentialStore::from_cache().unwrap();
+            let conn = open_or_init_cli().unwrap();
+            let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+            let read_secret = |read_key: &str| get_optional_secret(&store, read_key);
+            let read = read_credential_with_fallback_inner(&conn, &root, owner, key, &read_secret)
+                .unwrap()
+                .map(|value| value.to_string());
+            let still = blocked_vault_secret_digest(key).unwrap().is_some();
+            seen_gap.borrow_mut().push((still, read));
+        })));
+        let seen_mirror = seen.clone();
+        BEFORE_MIRROR.set(Some(Box::new(move || {
+            let store = CredentialStore::from_cache().unwrap();
+            let conn = open_or_init_cli().unwrap();
+            let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+            let read_secret = |read_key: &str| get_optional_secret(&store, read_key);
+            let read = read_credential_with_fallback_inner(&conn, &root, owner, key, &read_secret)
+                .unwrap()
+                .map(|value| value.to_string());
+            let still = blocked_vault_secret_digest(key).unwrap().is_some();
+            seen_mirror.borrow_mut().push((still, read));
+        })));
+        store_credential_for_user_dual(&store, other, key, "b-password").unwrap();
+        BEFORE_VAULT_WRITE.set(None);
+        BEFORE_MIRROR.set(None);
+        NO_FILE_LOCKS_IN_TEST.set(false);
+        let seen = seen.borrow();
+        assert_eq!(
+            seen[0],
+            (true, None),
+            "without file locks the gap read still leaves the record"
+        );
+        assert_eq!(
+            seen[1],
+            (true, None),
+            "without file locks the value stays hidden until the row lands"
+        );
+    }
+
+    /// A stale publish record with no vault value lifts when the legacy owner
+    /// reads through the outer shared lock, not only through the inner
+    /// fallback. The owner-aware reader holds one shared guard and the
+    /// fallback inside it holds another, so a counter that ignores the outer
+    /// guard would leave the record.
+    #[test]
+    fn an_owner_aware_read_lifts_a_stale_publish_record() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::an_owner_aware_read_lifts_a_stale_publish_record",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let conn = open_or_init_cli().unwrap();
+        let owner = active_user_id(&conn).unwrap().expect("the fixture has an account");
+        assert_eq!(
+            nonprofile_secret_owner(&conn).unwrap(),
+            Some(owner),
+            "the active account is the legacy owner"
+        );
+        let plant = |key: &str| {
+            store.store(key, "stale-value").unwrap();
+            block_vault_secret(&conn, key, "stale-value").unwrap();
+            store.delete(key).unwrap();
+            assert!(
+                blocked_vault_secret(&conn, key).unwrap().is_some(),
+                "{key} record planted"
+            );
+            assert!(
+                get_optional_secret(&store, key).unwrap().is_none(),
+                "{key} vault value is gone"
+            );
+            assert!(
+                !partition_row_exists(&conn, owner, key).unwrap(),
+                "{key} has no row"
+            );
+        };
+        let gone = |key: &str| {
+            assert!(
+                blocked_vault_secret(&conn, key).unwrap().is_none(),
+                "{key} record stays after the read"
+            );
+        };
+
+        let nested = "server_srv_owner_aware_stale";
+        plant(nested);
+        assert!(
+            resolve_active_credential_owner_aware(&store, nested)
+                .unwrap()
+                .is_none()
+        );
+        gone(nested);
+
+        let legacy = "server_srv_legacy_only_stale";
+        plant(legacy);
+        assert!(
+            resolve_credential_for_user(&store, LEGACY_ONLY_ACCOUNT, legacy)
+                .unwrap()
+                .is_none()
+        );
+        gone(legacy);
+
+        conn.execute(
+            "DELETE FROM global_state WHERE key = ?1",
+            params![ACTIVE_USER_KEY],
+        )
+        .unwrap();
+        assert!(get_active_user(&conn).unwrap().is_none());
+
+        let no_account = "server_srv_no_account_stale";
+        plant(no_account);
+        assert!(resolve_active_credential(&store, no_account).unwrap().is_none());
+        gone(no_account);
+
+        let checked = "server_srv_checked_stale";
+        plant(checked);
+        assert!(matches!(
+            resolve_owner_aware_checked(&store, None, checked).unwrap(),
+            CheckedRow::Absent
+        ));
+        gone(checked);
+    }
+
+    /// A legacy-only bridge save is a real save: a record left by a crashed
+    /// publish lifts, on both no-account branches.
+    #[test]
+    fn a_legacy_only_bridge_save_lifts_a_crashed_publish_record() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::a_legacy_only_bridge_save_lifts_a_crashed_publish_record",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let conn = open_or_init_cli().unwrap();
+        conn.execute(
+            "DELETE FROM global_state WHERE key = ?1",
+            params![ACTIVE_USER_KEY],
+        )
+        .unwrap();
+        assert!(get_active_user(&conn).unwrap().is_none());
+        for key in ["server_bridge_crash", "aws_session_token_bridge_crash"] {
+            store.store(key, "crashed-value").unwrap();
+            block_vault_secret(&conn, key, "crashed-value").unwrap();
+            crate::bridge_commands::store_bridge_import_secret_for_user(
+                &store,
+                None,
+                key,
+                "saved-again",
+            )
+            .unwrap();
+            assert!(
+                blocked_vault_secret(&conn, key).unwrap().is_none(),
+                "{key} record stays after the legacy-only save"
+            );
+            let read = vault_secret_blocked_read(key, &|read_key| {
+                get_optional_secret(&store, read_key)
+            })
+            .unwrap();
+            assert_eq!(
+                read.as_ref().map(|value| value.as_str()),
+                Some("saved-again"),
+                "{key}"
+            );
+        }
+    }
+
+    /// A publish that died inside the window leaves record and value but no
+    /// row: the lazy migration of the not-yet-migrated owner must not copy
+    /// that value into its partition.
+    #[test]
+    fn a_crashed_publish_leaves_no_row_for_the_lazy_migration_to_copy() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::a_crashed_publish_leaves_no_row_for_the_lazy_migration_to_copy",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let conn = open_or_init_cli().unwrap();
+        let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+        let owner = active_user_id(&conn).unwrap().unwrap();
+        // The post-crash state a killed writer leaves: the record and the
+        // vault value, no row.
+        let key = "ai_apikey_publish_crash";
+        let secret = "sk-crashed-window";
+        store.store(key, secret).unwrap();
+        block_vault_secret(&conn, key, secret).unwrap();
+        store.store("ai_apikey_clean", "sk-clean").unwrap();
+        conn.execute(
+            "DELETE FROM global_state WHERE key = ?1",
+            params![creds_migrated_key(owner)],
+        )
+        .unwrap();
+        assert!(!is_creds_migrated(&conn, owner).unwrap());
+
+        let migrated = migrate_credentials_for_user(&conn, &store, &root, owner).unwrap();
+        assert!(migrated >= 1, "the lazy pass ran: {migrated}");
+        assert!(
+            !partition_row_exists(&conn, owner, key).unwrap(),
+            "the recorded key is not copied into the owner's partition"
+        );
+        assert!(
+            partition_row_exists(&conn, owner, "ai_apikey_clean").unwrap(),
+            "an unrecorded key of the same pass is copied"
+        );
+        assert!(
+            blocked_vault_secret(&conn, key).unwrap().is_some(),
+            "the record stays until the value's fate is settled"
+        );
+        assert_eq!(store.get(key).unwrap(), secret);
+    }
+
+    /// The legacy owner locked behind its passphrase saves a mirrored key:
+    /// no row can land, so the publish record this write stored lifts and
+    /// the next read returns the vault value.
+    #[test]
+    fn a_locked_legacy_owner_save_lifts_the_publish_record() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::a_locked_legacy_owner_save_lifts_the_publish_record",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let mut conn = open_or_init_cli().unwrap();
+        let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+        let owner = create_user(
+            &mut conn,
+            &root,
+            "LockedOwner",
+            None,
+            None,
+            Some("owner-pass-123"),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO global_state(key, value, updated_at) VALUES (?1, ?2, ?3)",
+            params![LEGACY_OWNER_KEY, owner.id.to_string(), now_ms()],
+        )
+        .unwrap();
+        clear_user_session();
+        let key = "server_srv_locked_owner";
+
+        store_credential_for_user_dual(&store, owner.id, key, "owner-secret").unwrap();
+
+        assert_eq!(store.get(key).unwrap(), "owner-secret");
+        assert!(
+            blocked_vault_secret(&conn, key).unwrap().is_none(),
+            "no row landed, so this write's record lifted"
+        );
+        // A locked partition refuses before its row check, so the read that
+        // proves the lift runs with the owner's session primed again.
+        unlock_user_transient(&conn, &root, owner.id, Some("owner-pass-123")).unwrap();
+        let read_secret = |read_key: &str| get_optional_secret(&store, read_key);
+        assert_eq!(
+            read_credential_with_fallback_inner(&conn, &root, owner.id, key, &read_secret)
+                .unwrap()
+                .map(|value| value.to_string())
+                .as_deref(),
+            Some("owner-secret"),
+            "the next read returns the value the locked owner saved"
+        );
+    }
+
+    /// A mirror refused over a record that was already there restores that
+    /// record on undo: the publish never invents a block nor drops an older one.
+    #[test]
+    fn a_refused_mirror_restores_the_record_it_replaced() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::a_refused_mirror_restores_the_record_it_replaced",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let mut conn = open_or_init_cli().unwrap();
+        let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+        let other = create_passphrase_less_user(&mut conn, &root, "Other", None, None)
+            .unwrap()
+            .id;
+        clear_user_session();
+        let key = "server_srv_prior_record";
+        store.store(key, "old-value").unwrap();
+        block_vault_secret(&conn, key, "old-value").unwrap();
+        let prior = blocked_vault_secret_digest(key).unwrap();
+        assert_eq!(prior, Some(secret_value_digest("old-value")));
+
+        PARTITION_WRITE_REFUSED_THREAD_LOCAL.set(true);
+        let written = store_credential_for_user_dual(&store, other, key, "new-secret");
+        PARTITION_WRITE_REFUSED_THREAD_LOCAL.set(false);
+        assert!(written.is_err(), "the refused mirror fails the save");
+
+        assert_eq!(
+            store.get(key).unwrap(),
+            "old-value",
+            "the vault copy was put back"
+        );
+        assert_eq!(
+            blocked_vault_secret_digest(key).unwrap(),
+            prior,
+            "the record is the one the publish replaced, not a new one"
+        );
+        // A second key with no prior record ends with none at all.
+        let fresh = "server_srv_no_prior_record";
+        PARTITION_WRITE_REFUSED_THREAD_LOCAL.set(true);
+        let written = store_credential_for_user_dual(&store, other, fresh, "new-secret");
+        PARTITION_WRITE_REFUSED_THREAD_LOCAL.set(false);
+        assert!(written.is_err());
+        assert_eq!(blocked_vault_secret_digest(fresh).unwrap(), None);
     }
 
     /// The alignment marker of `user` reset, as a restore that wrote private
