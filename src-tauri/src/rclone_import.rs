@@ -5924,9 +5924,21 @@ pub fn export_rclone(
                 .is_some_and(|p| p.contains(['\r', '\n']))
         };
         let start_broken = path_breaks("initial_path");
+        // The crypt target follows `crypt_export_remote_target`'s precedence:
+        // an imported `rcloneCryptRemote` names it, and the overlay scope is
+        // then unused, so a line break in that scope refuses nothing.
+        let imported_crypt_remote = server
+            .options
+            .as_ref()
+            .and_then(|o| o.get("rcloneCryptRemote"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let crypt_broken = start_broken
-            || path_breaks("rcloneCryptOverlayScope")
-            || path_breaks("rcloneCryptRemote");
+            || match imported_crypt_remote {
+                Some(remote) => remote.contains(['\r', '\n']),
+                None => path_breaks("rcloneCryptOverlayScope"),
+            };
         // INI value safety: clean every free-text field before it is written so
         // a crafted host/username/option can never forge a new [section].
         let server = sanitize_export_server(server);
@@ -12760,6 +12772,18 @@ private_key = k
         let (outcome, conf) =
             export_with_passwords(&servers, &[("nas", "secret")], "sftp-crypt-remote-lf");
         crypt_refused(&outcome, &conf, "nas", "sftp-crypt-remote-lf");
+        // An imported crypt target leaves the overlay scope unused: a line
+        // break there refuses nothing, and the crypt wraps the target.
+        let servers = vec![sftp(crypt(serde_json::json!({
+            "rcloneCryptRemote": "nas:/vault",
+            "rcloneCryptOverlayScope": "/old\nfolder",
+        })))];
+        let (outcome, conf) =
+            export_with_passwords(&servers, &[("nas", "secret")], "sftp-unused-scope-lf");
+        assert!(conf.contains("type = crypt"), "{conf}");
+        assert!(conf.contains("remote = nas:/vault\n"), "{conf}");
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
 
         // The same folders without the line break travel.
         let servers = vec![kdrive_server(
