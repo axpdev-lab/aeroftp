@@ -892,9 +892,7 @@ fn store_bridge_import_secret_for_user_inner(
             // Confirmed legacy-only (the wrapper refused an active account):
             // the shared vault is the token's only home, never a re-resolved
             // active account's partition.
-            None => store
-                .store(key, secret)
-                .map_err(|e| format!("Store credential in vault: {e}")),
+            None => crate::user_partitions::store_vault_without_account(store, key, secret),
         };
     }
     match user_id {
@@ -902,9 +900,7 @@ fn store_bridge_import_secret_for_user_inner(
             crate::user_partitions::store_credential_for_user_dual(store, uid, key, secret)
         }
         // Same legacy-only rule as the token branch above.
-        None => store
-            .store(key, secret)
-            .map_err(|e| format!("Store credential in vault: {e}")),
+        None => crate::user_partitions::store_vault_without_account(store, key, secret),
     }
 }
 

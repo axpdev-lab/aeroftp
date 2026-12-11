@@ -449,6 +449,11 @@ pub struct KeystoreMetadata {
     pub export_date: String,
     pub aeroftp_version: String,
     pub entries_count: u32,
+    /// Vault entries left out of this backup: a publish record was hiding
+    /// the value, or the vault read failed. A non-zero count means the
+    /// backup is partial. Old files omit the field and read as zero.
+    #[serde(default)]
+    pub read_errors: u32,
     pub categories: KeystoreCategories,
 }
 
@@ -1035,10 +1040,18 @@ fn export_keystore_with_store(
     let mut entries: HashMap<String, String> = HashMap::new();
     let mut read_errors: u32 = 0;
     for account in &accounts {
-        // A private token under a live block record is another account's
-        // value: it is omitted like a missing key, never backed up.
+        // A value under a live block record is withheld. It is omitted
+        // like a missing key, never backed up. The record may be a publish
+        // in progress or a sweep that could not remove the value.
         match crate::user_partitions::vault_secret_is_blocked(account) {
-            Ok(true) => continue,
+            Ok(true) => {
+                read_errors = read_errors.saturating_add(1);
+                tracing::warn!(
+                    "Entry for account '{}' is withheld by a block record; omitted from backup",
+                    account
+                );
+                continue;
+            }
             Ok(false) => {}
             Err(error) => {
                 read_errors = read_errors.saturating_add(1);
@@ -1133,6 +1146,7 @@ fn export_keystore_with_store(
         export_date: chrono::Utc::now().to_rfc3339(),
         aeroftp_version: env!("CARGO_PKG_VERSION").to_string(),
         entries_count,
+        read_errors,
         categories,
     };
 
@@ -4503,6 +4517,7 @@ mod tests {
                 export_date: "2026-05-11T00:00:00Z".to_string(),
                 aeroftp_version: "3.7.8".to_string(),
                 entries_count: 0,
+                read_errors: 0,
                 categories: KeystoreCategories {
                     server_credentials: 0,
                     server_profiles: 0,
@@ -4543,6 +4558,7 @@ mod tests {
                 export_date: "2026-05-11T00:00:00Z".to_string(),
                 aeroftp_version: "3.7.8".to_string(),
                 entries_count: 0,
+                read_errors: 0,
                 categories: KeystoreCategories {
                     server_credentials: 0,
                     server_profiles: 0,
@@ -4567,6 +4583,7 @@ mod tests {
             export_date: "2026-05-11T00:00:00Z".to_string(),
             aeroftp_version: "3.7.8".to_string(),
             entries_count: 1,
+            read_errors: 0,
             categories: KeystoreCategories {
                 server_credentials: 1,
                 server_profiles: 0,
@@ -4949,6 +4966,7 @@ mod tests {
                 export_date: "2026-09-23T00:00:00Z".to_string(),
                 aeroftp_version: "4.2.0".to_string(),
                 entries_count: payload.vault_entries.len() as u32,
+                read_errors: 0,
                 categories: count_categories(&[]),
             },
             compression: Some("zstd".to_string()),
@@ -7943,7 +7961,7 @@ mod tests {
         store.store("server_42", "server-pw").unwrap();
 
         let backup = dir.path().join("blocked.aeroftp-keystore");
-        export_keystore_with_store(
+        let metadata = export_keystore_with_store(
             &store,
             PASSWORD_736,
             &backup,
@@ -7953,6 +7971,10 @@ mod tests {
             None,
         )
         .unwrap();
+        assert!(
+            metadata.read_errors >= 1,
+            "a withheld entry is counted as a partial export"
+        );
         let payload = open_backup(PASSWORD_736, &backup, None).unwrap();
         assert!(
             !payload.vault_entries.contains_key(key),
@@ -7961,6 +7983,49 @@ mod tests {
         assert_eq!(
             payload.vault_entries.get("server_42").map(String::as_str),
             Some("server-pw")
+        );
+    }
+
+    /// A `server_*` key that lives only in the vault, with a publication
+    /// record, is omitted and counted. Red if the export still writes the
+    /// password or leaves `read_errors` at zero.
+    #[test]
+    fn a_blocked_server_secret_is_omitted_and_counted() {
+        let _env = crate::test_env::lock();
+        let _guard = crate::user_partitions::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let store = throwaway_store(dir.path(), "vault.db");
+        let key = "server_hidden";
+        let (_root, _cfg) = blocked_partition(&store, dir.path(), &[], key);
+        store.store(key, "still-valid").unwrap();
+        store.store("server_plain", "visible").unwrap();
+
+        let backup = dir.path().join("blocked-server.aeroftp-keystore");
+        let metadata = export_keystore_with_store(
+            &store,
+            PASSWORD_736,
+            &backup,
+            ExportMode::VaultOnly,
+            KeystoreScope::AllUsers,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_ne!(
+            metadata.read_errors, 0,
+            "a withheld server secret makes the export partial"
+        );
+        let payload = open_backup(PASSWORD_736, &backup, None).unwrap();
+        assert!(
+            !payload.vault_entries.contains_key(key),
+            "the blocked server secret is not in the backup"
+        );
+        assert_eq!(
+            payload
+                .vault_entries
+                .get("server_plain")
+                .map(String::as_str),
+            Some("visible")
         );
     }
 
