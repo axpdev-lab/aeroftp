@@ -2365,6 +2365,24 @@ type SyncPreviewStarts = std::collections::HashMap<(String, String, String), Str
 /// than when the call began), or when the last preview of the same sync ran
 /// against another folder: an apply never changes, or deletes in, a folder
 /// its preview did not show.
+/// The local folder of a sync as the filesystem resolves it (symlinks,
+/// `..`, a trailing separator), or as written when it cannot be resolved.
+fn preview_local_key(local_dir: &str) -> String {
+    std::fs::canonicalize(local_dir)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| local_dir.to_string())
+}
+
+/// The remote folder of a sync without empty or `.` segments: `/docs/`,
+/// `docs` and `//docs/.` are one folder under the opened start folder.
+fn preview_remote_key(remote_dir: &str) -> String {
+    let segments: Vec<&str> = remote_dir
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    format!("/{}", segments.join("/"))
+}
+
 fn sync_runs_where_previewed(
     server: &str,
     local_dir: &str,
@@ -2372,10 +2390,14 @@ fn sync_runs_where_previewed(
     dry_run: bool,
     opened: &crate::mcp::pool::OpenedAt,
 ) -> Result<(), String> {
+    // One key per sync, however the call spelled it: the profile the server
+    // name resolved to, the local folder as the filesystem resolves it and
+    // the remote folder without empty or `.` segments. A preview by name and
+    // an apply by id, or `/docs/` and `/docs`, are the same sync.
     let key = (
-        server.to_string(),
-        local_dir.to_string(),
-        remote_dir.to_string(),
+        opened.profile_id.clone(),
+        preview_local_key(local_dir),
+        preview_remote_key(remote_dir),
     );
     let mut previews = SYNC_PREVIEW_STARTS
         .lock()
@@ -2434,6 +2456,7 @@ mod tests {
     fn a_sync_apply_whose_connect_moved_the_folder_is_refused_without_a_preview() {
         use crate::mcp::pool::OpenedAt;
         let at = |folder: &str, moved: bool| OpenedAt {
+            profile_id: "srv_never".to_string(),
             start_folder: folder.to_string(),
             moved_by_this_connect: moved,
         };
@@ -2447,6 +2470,76 @@ mod tests {
             super::sync_runs_where_previewed("moved-preview", "/l", "/", true, &at("/dav/", true)),
             Ok(()),
             "a preview shows the moved folder itself"
+        );
+    }
+
+    /// A preview and an apply of one sync share their record however the
+    /// call spelled it: the server by name or by id (one resolved profile),
+    /// the local folder with a trailing separator, the remote folder with
+    /// doubled or trailing slashes. An apply by id after a preview by name,
+    /// on a folder that moved since without this call moving it, is refused
+    /// (review on #1712); another profile or another folder is another sync.
+    #[test]
+    fn a_sync_preview_and_apply_share_one_record_however_they_are_spelled() {
+        use crate::mcp::pool::OpenedAt;
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().to_string_lossy().into_owned();
+        let at = |profile: &str, folder: &str| OpenedAt {
+            profile_id: profile.to_string(),
+            start_folder: folder.to_string(),
+            moved_by_this_connect: false,
+        };
+        assert_eq!(
+            super::sync_runs_where_previewed(
+                "dav",
+                &local_dir,
+                "/docs/",
+                true,
+                &at("srv_spelled", "/")
+            ),
+            Ok(())
+        );
+        let refused = super::sync_runs_where_previewed(
+            "srv_spelled",
+            &format!("{local_dir}/"),
+            "//docs",
+            false,
+            &at("srv_spelled", "/dav/"),
+        )
+        .unwrap_err();
+        assert!(refused.contains("preview again"), "{refused}");
+        assert_eq!(
+            super::sync_runs_where_previewed(
+                "srv_spelled",
+                &local_dir,
+                "/docs",
+                false,
+                &at("srv_spelled", "/")
+            ),
+            Ok(()),
+            "the folder the preview showed"
+        );
+        assert_eq!(
+            super::sync_runs_where_previewed(
+                "other",
+                &local_dir,
+                "/docs",
+                false,
+                &at("srv_other", "/dav/")
+            ),
+            Ok(()),
+            "another profile is another sync"
+        );
+        assert_eq!(
+            super::sync_runs_where_previewed(
+                "srv_spelled",
+                &local_dir,
+                "/photos",
+                false,
+                &at("srv_spelled", "/dav/")
+            ),
+            Ok(()),
+            "another remote folder is another sync"
         );
     }
 

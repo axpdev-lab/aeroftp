@@ -5757,6 +5757,293 @@ impl NextcloudMultipartHandle {
     }
 }
 
+impl WebDavProvider {
+    /// [`StorageProvider::stat`] for the Jianguoyun `dav` probe: a 404 that
+    /// answered another URL than the one asked (the request was redirected)
+    /// does not show the requested resource missing, so it is a
+    /// `ServerError` here, an unknown answer. Every other caller keeps
+    /// `stat`'s `NotFound`, as `exists` reads it (review on #1712).
+    pub(crate) async fn stat_where_404_answered(
+        &mut self,
+        path: &str,
+    ) -> Result<RemoteEntry, ProviderError> {
+        self.stat_reporting(path, true).await
+    }
+
+    async fn stat_reporting(
+        &mut self,
+        path: &str,
+        redirected_not_found_is_unknown: bool,
+    ) -> Result<RemoteEntry, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+
+        // Issue #264 — single-file mode: return the cached entry. The bridge
+        // would 404 on any path other than the exact file URL.
+        if let Some(ref entry) = self.single_file_mode {
+            return Ok(entry.clone());
+        }
+
+        const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+                <d:propfind xmlns:d="DAV:">
+                    <d:prop>
+                        <d:resourcetype/>
+                        <d:getcontentlength/>
+                        <d:getlastmodified/>
+                        <d:getcontenttype/>
+                        <d:getetag/>
+                    </d:prop>
+                </d:propfind>"#;
+
+        // `stat` is path-type-ambiguous (it is called for both files and
+        // directories). Try the path verbatim first: that is correct for
+        // files, where a trailing slash would instead point at a
+        // non-existent collection. If the server answers `404` or a
+        // redirect-stripped `401` (Apache mod_dav `301`s a slash-less
+        // *collection* to a scheme-downgraded URL that loses the
+        // `Authorization` header: the same class fixed for
+        // `list`/`mkdir`/`rmdir`, see `collection_path`), retry once in the
+        // collection (trailing-slash) form, which is what real directories
+        // need. `name` always derives from the original `path`.
+        let collection_form = Self::collection_path(path);
+        let mut attempts: Vec<&str> = vec![path];
+        if collection_form != path {
+            attempts.push(collection_form.as_str());
+        }
+
+        let mut last_status = StatusCode::NOT_FOUND;
+        let mut authentication_failed = false;
+        let mut refused_redirect = None;
+        // A 404 that answered another URL than the one asked (the request
+        // was redirected) does not show the requested resource missing.
+        let mut redirected_not_found: Option<String> = None;
+        let attempt_count = attempts.len();
+        for (index, attempt) in attempts.into_iter().enumerate() {
+            let sent = self
+                .request(webdav_methods::propfind(), attempt)
+                .header("Depth", "0")
+                .header("Content-Type", "application/xml")
+                .body(PROPFIND_BODY)
+                .send()
+                .await;
+            // The same collection signal arrives as a refused redirect when
+            // the server's `301` leaves HTTPS (see `InsecureRedirect`): the
+            // slash form is the next attempt.
+            let mut response = match sent {
+                Err(e) if refused_collection_redirect(&e) && index + 1 < attempt_count => {
+                    refused_redirect = Some(send_error(e));
+                    continue;
+                }
+                other => other.map_err(send_error)?,
+            };
+
+            // A 401 is ambiguous twice over here: a rotated nonce, or the
+            // slash-stripped redirect the second attempt form exists for.
+            // Settle the rotation first, once, because the collection form
+            // cannot repair a dead nonce; a 401 that survives the replay
+            // still falls through to that second form below.
+            if response.status() == StatusCode::UNAUTHORIZED && self.adopt_rotated_nonce(&response)
+            {
+                response = self
+                    .request(webdav_methods::propfind(), attempt)
+                    .header("Depth", "0")
+                    .header("Content-Type", "application/xml")
+                    .body(PROPFIND_BODY)
+                    .send()
+                    .await
+                    .map_err(send_error)?;
+            }
+
+            match response.status() {
+                StatusCode::OK | StatusCode::MULTI_STATUS => {
+                    // A relative href is relative to where the answer came
+                    // from: after a redirect, the server redirected to.
+                    let answered_from = response.url().to_string();
+                    let xml = response.text().await.map_http_err(body_read_error)?;
+
+                    let props = self.extract_xml_properties(&xml, path)?;
+                    let is_dir = props.contains_key("_is_collection");
+                    let mut metadata = HashMap::new();
+                    // The confirmed type is about the resource the one row
+                    // names: kept only when its href names the path asked for.
+                    if let Some(confirmed) = props.get(RESOURCETYPE_CONFIRMED) {
+                        if props
+                            .get(CONFIRMED_HREF)
+                            .is_some_and(|href| self.href_names(href, &answered_from, path))
+                        {
+                            metadata.insert(RESOURCETYPE_CONFIRMED.to_string(), confirmed.clone());
+                        }
+                    }
+                    let size: u64 = props
+                        .get("getcontentlength")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let modified = props.get("getlastmodified").cloned();
+                    let mime_type = props.get("getcontenttype").cloned();
+
+                    let name = std::path::Path::new(path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.to_string());
+
+                    return Ok(RemoteEntry {
+                        name,
+                        path: path.to_string(),
+                        is_dir,
+                        size,
+                        modified,
+                        permissions: None,
+                        owner: None,
+                        group: None,
+                        is_symlink: false,
+                        link_target: None,
+                        mime_type,
+                        metadata,
+                    });
+                }
+                StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED => {
+                    // Ambiguous: may be a collection that needs the
+                    // trailing-slash form. Fall through to the retry.
+                    authentication_failed |= response.status() == StatusCode::UNAUTHORIZED;
+                    if response.status() == StatusCode::NOT_FOUND
+                        && !answered_the_url_asked(&self.build_url(attempt), response.url())
+                    {
+                        redirected_not_found = Some(response.url().to_string());
+                    }
+                    last_status = response.status();
+                    continue;
+                }
+                status => {
+                    return Err(ProviderError::ServerError(format!(
+                        "PROPFIND failed with status: {}",
+                        status
+                    )));
+                }
+            }
+        }
+
+        if authentication_failed {
+            Err(ProviderError::AuthenticationFailed(format!(
+                "PROPFIND could not verify {path}: an authentication failure was not resolved"
+            )))
+        } else if let Some(error) = refused_redirect {
+            Err(error)
+        } else if let Some(answered) =
+            redirected_not_found.filter(|_| redirected_not_found_is_unknown)
+        {
+            Err(ProviderError::ServerError(format!(
+                "PROPFIND for {path} was redirected to {answered}, which answered 404: the requested resource was not shown missing"
+            )))
+        } else if last_status == StatusCode::NOT_FOUND {
+            Err(ProviderError::NotFound(path.to_string()))
+        } else {
+            Err(ProviderError::ServerError(format!(
+                "PROPFIND failed with status: {}",
+                last_status
+            )))
+        }
+    }
+
+    fn supports_checksum(&self) -> bool {
+        // ownCloud/Nextcloud expose server-side digests via the
+        // `oc:checksums` PROPFIND prop; every other WebDAV server simply
+        // omits it, in which case `checksum()` returns an empty map and
+        // consumers omit / fall back. The probe is a metadata PROPFIND,
+        // never a content download: the server-side-or-omit contract.
+        true
+    }
+
+    async fn checksum(&mut self, path: &str) -> Result<HashMap<String, String>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+
+        const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+                <d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+                    <d:prop>
+                        <oc:checksums/>
+                    </d:prop>
+                </d:propfind>"#;
+
+        // Mirror `stat()`'s file-first / collection-retry: a file must be
+        // requested without a trailing slash, while a slash-less
+        // collection can be 301'd by Apache to a scheme-downgraded URL
+        // that strips auth (see `collection_path`).
+        let collection_form = Self::collection_path(path);
+        let mut attempts: Vec<&str> = vec![path];
+        if collection_form != path {
+            attempts.push(collection_form.as_str());
+        }
+
+        let attempt_count = attempts.len();
+        for (index, attempt) in attempts.into_iter().enumerate() {
+            let sent = self
+                .request(webdav_methods::propfind(), attempt)
+                .header("Depth", "0")
+                .header("Content-Type", "application/xml")
+                .body(PROPFIND_BODY)
+                .send()
+                .await;
+            // Same refused-redirect signal as `stat`.
+            let mut response = match sent {
+                Err(e) if refused_collection_redirect(&e) && index + 1 < attempt_count => continue,
+                other => other.map_err(send_error)?,
+            };
+
+            // Same one-shot rotation repair as `stat`. Without it a nonce that
+            // rotates mid-listing silently degrades every server-side hash to
+            // "not available", which reads as "this server has no checksums"
+            // and sends the reconciler back to downloading whole files.
+            if response.status() == StatusCode::UNAUTHORIZED && self.adopt_rotated_nonce(&response)
+            {
+                response = self
+                    .request(webdav_methods::propfind(), attempt)
+                    .header("Depth", "0")
+                    .header("Content-Type", "application/xml")
+                    .body(PROPFIND_BODY)
+                    .send()
+                    .await
+                    .map_err(send_error)?;
+            }
+
+            match response.status() {
+                StatusCode::OK | StatusCode::MULTI_STATUS => {
+                    let xml = response.text().await.map_http_err(body_read_error)?;
+                    let props = self.extract_xml_properties(&xml, path)?;
+                    return Ok(props
+                        .get("checksum")
+                        .map(|s| parse_oc_checksums(s))
+                        .unwrap_or_default());
+                }
+                // Ambiguous path type: retry in collection form.
+                StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED => continue,
+                // Any other status: the server cannot answer the prop.
+                // Treat as "no server-side hash" (omit) rather than an
+                // error that would fail a listing or trigger a download.
+                _ => return Ok(HashMap::new()),
+            }
+        }
+
+        Ok(HashMap::new())
+    }
+}
+
+/// Whether a response at `answered` came from the URL `asked` itself, not a
+/// redirect: the user name and password are left out on both sides, as the
+/// HTTP client moves the credentials of a configured `user@host` URL into
+/// the `Authorization` header and answers at the URL without them.
+fn answered_the_url_asked(asked: &str, answered: &reqwest::Url) -> bool {
+    let without_userinfo = |url: &reqwest::Url| {
+        let mut url = url.clone();
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url
+    };
+    reqwest::Url::parse(asked)
+        .is_ok_and(|asked| without_userinfo(&asked) == without_userinfo(answered))
+}
+
 #[async_trait]
 impl StorageProvider for WebDavProvider {
     /// A URL that already ends in the files root reads a path under that root
@@ -7000,256 +7287,7 @@ impl StorageProvider for WebDavProvider {
     }
 
     async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
-        if !self.connected {
-            return Err(ProviderError::NotConnected);
-        }
-
-        // Issue #264 — single-file mode: return the cached entry. The bridge
-        // would 404 on any path other than the exact file URL.
-        if let Some(ref entry) = self.single_file_mode {
-            return Ok(entry.clone());
-        }
-
-        const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-                <d:propfind xmlns:d="DAV:">
-                    <d:prop>
-                        <d:resourcetype/>
-                        <d:getcontentlength/>
-                        <d:getlastmodified/>
-                        <d:getcontenttype/>
-                        <d:getetag/>
-                    </d:prop>
-                </d:propfind>"#;
-
-        // `stat` is path-type-ambiguous (it is called for both files and
-        // directories). Try the path verbatim first: that is correct for
-        // files, where a trailing slash would instead point at a
-        // non-existent collection. If the server answers `404` or a
-        // redirect-stripped `401` (Apache mod_dav `301`s a slash-less
-        // *collection* to a scheme-downgraded URL that loses the
-        // `Authorization` header: the same class fixed for
-        // `list`/`mkdir`/`rmdir`, see `collection_path`), retry once in the
-        // collection (trailing-slash) form, which is what real directories
-        // need. `name` always derives from the original `path`.
-        let collection_form = Self::collection_path(path);
-        let mut attempts: Vec<&str> = vec![path];
-        if collection_form != path {
-            attempts.push(collection_form.as_str());
-        }
-
-        let mut last_status = StatusCode::NOT_FOUND;
-        let mut authentication_failed = false;
-        let mut refused_redirect = None;
-        // A 404 that answered another URL than the one asked (the request
-        // was redirected) does not show the requested resource missing.
-        let mut redirected_not_found: Option<String> = None;
-        let attempt_count = attempts.len();
-        for (index, attempt) in attempts.into_iter().enumerate() {
-            let sent = self
-                .request(webdav_methods::propfind(), attempt)
-                .header("Depth", "0")
-                .header("Content-Type", "application/xml")
-                .body(PROPFIND_BODY)
-                .send()
-                .await;
-            // The same collection signal arrives as a refused redirect when
-            // the server's `301` leaves HTTPS (see `InsecureRedirect`): the
-            // slash form is the next attempt.
-            let mut response = match sent {
-                Err(e) if refused_collection_redirect(&e) && index + 1 < attempt_count => {
-                    refused_redirect = Some(send_error(e));
-                    continue;
-                }
-                other => other.map_err(send_error)?,
-            };
-
-            // A 401 is ambiguous twice over here: a rotated nonce, or the
-            // slash-stripped redirect the second attempt form exists for.
-            // Settle the rotation first, once, because the collection form
-            // cannot repair a dead nonce; a 401 that survives the replay
-            // still falls through to that second form below.
-            if response.status() == StatusCode::UNAUTHORIZED && self.adopt_rotated_nonce(&response)
-            {
-                response = self
-                    .request(webdav_methods::propfind(), attempt)
-                    .header("Depth", "0")
-                    .header("Content-Type", "application/xml")
-                    .body(PROPFIND_BODY)
-                    .send()
-                    .await
-                    .map_err(send_error)?;
-            }
-
-            match response.status() {
-                StatusCode::OK | StatusCode::MULTI_STATUS => {
-                    // A relative href is relative to where the answer came
-                    // from: after a redirect, the server redirected to.
-                    let answered_from = response.url().to_string();
-                    let xml = response.text().await.map_http_err(body_read_error)?;
-
-                    let props = self.extract_xml_properties(&xml, path)?;
-                    let is_dir = props.contains_key("_is_collection");
-                    let mut metadata = HashMap::new();
-                    // The confirmed type is about the resource the one row
-                    // names: kept only when its href names the path asked for.
-                    if let Some(confirmed) = props.get(RESOURCETYPE_CONFIRMED) {
-                        if props
-                            .get(CONFIRMED_HREF)
-                            .is_some_and(|href| self.href_names(href, &answered_from, path))
-                        {
-                            metadata.insert(RESOURCETYPE_CONFIRMED.to_string(), confirmed.clone());
-                        }
-                    }
-                    let size: u64 = props
-                        .get("getcontentlength")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                    let modified = props.get("getlastmodified").cloned();
-                    let mime_type = props.get("getcontenttype").cloned();
-
-                    let name = std::path::Path::new(path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.to_string());
-
-                    return Ok(RemoteEntry {
-                        name,
-                        path: path.to_string(),
-                        is_dir,
-                        size,
-                        modified,
-                        permissions: None,
-                        owner: None,
-                        group: None,
-                        is_symlink: false,
-                        link_target: None,
-                        mime_type,
-                        metadata,
-                    });
-                }
-                StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED => {
-                    // Ambiguous: may be a collection that needs the
-                    // trailing-slash form. Fall through to the retry.
-                    authentication_failed |= response.status() == StatusCode::UNAUTHORIZED;
-                    if response.status() == StatusCode::NOT_FOUND
-                        && reqwest::Url::parse(&self.build_url(attempt))
-                            .map_or(true, |asked| &asked != response.url())
-                    {
-                        redirected_not_found = Some(response.url().to_string());
-                    }
-                    last_status = response.status();
-                    continue;
-                }
-                status => {
-                    return Err(ProviderError::ServerError(format!(
-                        "PROPFIND failed with status: {}",
-                        status
-                    )));
-                }
-            }
-        }
-
-        if authentication_failed {
-            Err(ProviderError::AuthenticationFailed(format!(
-                "PROPFIND could not verify {path}: an authentication failure was not resolved"
-            )))
-        } else if let Some(error) = refused_redirect {
-            Err(error)
-        } else if let Some(answered) = redirected_not_found {
-            Err(ProviderError::ServerError(format!(
-                "PROPFIND for {path} was redirected to {answered}, which answered 404: the requested resource was not shown missing"
-            )))
-        } else if last_status == StatusCode::NOT_FOUND {
-            Err(ProviderError::NotFound(path.to_string()))
-        } else {
-            Err(ProviderError::ServerError(format!(
-                "PROPFIND failed with status: {}",
-                last_status
-            )))
-        }
-    }
-
-    fn supports_checksum(&self) -> bool {
-        // ownCloud/Nextcloud expose server-side digests via the
-        // `oc:checksums` PROPFIND prop; every other WebDAV server simply
-        // omits it, in which case `checksum()` returns an empty map and
-        // consumers omit / fall back. The probe is a metadata PROPFIND,
-        // never a content download: the server-side-or-omit contract.
-        true
-    }
-
-    async fn checksum(&mut self, path: &str) -> Result<HashMap<String, String>, ProviderError> {
-        if !self.connected {
-            return Err(ProviderError::NotConnected);
-        }
-
-        const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-                <d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
-                    <d:prop>
-                        <oc:checksums/>
-                    </d:prop>
-                </d:propfind>"#;
-
-        // Mirror `stat()`'s file-first / collection-retry: a file must be
-        // requested without a trailing slash, while a slash-less
-        // collection can be 301'd by Apache to a scheme-downgraded URL
-        // that strips auth (see `collection_path`).
-        let collection_form = Self::collection_path(path);
-        let mut attempts: Vec<&str> = vec![path];
-        if collection_form != path {
-            attempts.push(collection_form.as_str());
-        }
-
-        let attempt_count = attempts.len();
-        for (index, attempt) in attempts.into_iter().enumerate() {
-            let sent = self
-                .request(webdav_methods::propfind(), attempt)
-                .header("Depth", "0")
-                .header("Content-Type", "application/xml")
-                .body(PROPFIND_BODY)
-                .send()
-                .await;
-            // Same refused-redirect signal as `stat`.
-            let mut response = match sent {
-                Err(e) if refused_collection_redirect(&e) && index + 1 < attempt_count => continue,
-                other => other.map_err(send_error)?,
-            };
-
-            // Same one-shot rotation repair as `stat`. Without it a nonce that
-            // rotates mid-listing silently degrades every server-side hash to
-            // "not available", which reads as "this server has no checksums"
-            // and sends the reconciler back to downloading whole files.
-            if response.status() == StatusCode::UNAUTHORIZED && self.adopt_rotated_nonce(&response)
-            {
-                response = self
-                    .request(webdav_methods::propfind(), attempt)
-                    .header("Depth", "0")
-                    .header("Content-Type", "application/xml")
-                    .body(PROPFIND_BODY)
-                    .send()
-                    .await
-                    .map_err(send_error)?;
-            }
-
-            match response.status() {
-                StatusCode::OK | StatusCode::MULTI_STATUS => {
-                    let xml = response.text().await.map_http_err(body_read_error)?;
-                    let props = self.extract_xml_properties(&xml, path)?;
-                    return Ok(props
-                        .get("checksum")
-                        .map(|s| parse_oc_checksums(s))
-                        .unwrap_or_default());
-                }
-                // Ambiguous path type: retry in collection form.
-                StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED => continue,
-                // Any other status: the server cannot answer the prop.
-                // Treat as "no server-side hash" (omit) rather than an
-                // error that would fail a listing or trigger a download.
-                _ => return Ok(HashMap::new()),
-            }
-        }
-
-        Ok(HashMap::new())
+        self.stat_reporting(path, false).await
     }
 
     async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
@@ -12833,6 +12871,72 @@ exit 1
             axum::http::StatusCode::NOT_FOUND
         }));
         assert_eq!(probe_on(direct).await, Some(false));
+    }
+
+    /// The redirect rule is the probe's alone: `stat` and `exists`, which
+    /// every other caller reads, keep a 404 after a redirect as `NotFound`
+    /// and `Ok(false)` (review on #1712). A configured `user@host` URL,
+    /// whose credentials the HTTP client moves out of the URL it answers
+    /// at, is no redirect: its direct 404 is a certain "no folder".
+    #[tokio::test]
+    async fn only_the_probe_reads_a_redirected_not_found_as_unknown() {
+        let redirected =
+            axum::Router::new().fallback(axum::routing::any(|uri: axum::http::Uri| async move {
+                use axum::response::IntoResponse;
+                if uri.path().starts_with("/dav") {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, "/moved-away")],
+                    )
+                        .into_response()
+                } else {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, redirected).await.ok();
+        });
+        let mut provider = WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+        provider.connected = true;
+        assert!(matches!(
+            provider.stat("/dav").await,
+            Err(ProviderError::NotFound(_))
+        ));
+        assert!(!provider.exists("/dav").await.unwrap());
+        assert!(matches!(
+            provider.stat_where_404_answered("/dav").await,
+            Err(ProviderError::ServerError(_))
+        ));
+        server.abort();
+
+        let direct = axum::Router::new().fallback(axum::routing::any(|| async {
+            axum::http::StatusCode::NOT_FOUND
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, direct).await.ok();
+        });
+        let mut provider =
+            WebDavProvider::new(test_config(&format!("http://user:secret@{addr}/"))).unwrap();
+        provider.connected = true;
+        assert_eq!(
+            crate::jianguoyun_dav_folder::probe(&mut provider).await,
+            Some(false)
+        );
+        server.abort();
+
+        let at = |url: &str| reqwest::Url::parse(url).unwrap();
+        assert!(answered_the_url_asked(
+            "http://user:secret@h.test/dav",
+            &at("http://h.test/dav")
+        ));
+        assert!(!answered_the_url_asked(
+            "http://user@h.test/dav",
+            &at("http://h.test/moved-away")
+        ));
     }
 
     #[test]

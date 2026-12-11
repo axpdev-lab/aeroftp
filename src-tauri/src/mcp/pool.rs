@@ -52,6 +52,9 @@ struct PooledConnection {
 /// opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenedAt {
+    /// The id of the saved profile the call resolved to: a server named by
+    /// name, by id or by a homonym's index is one profile.
+    pub profile_id: String,
     /// The folder the connection opened at.
     pub start_folder: String,
     /// True when this call made the connection and its connect (the
@@ -149,6 +152,7 @@ impl ConnectionPool {
                     return Ok((
                         Arc::clone(&entry.provider),
                         OpenedAt {
+                            profile_id: profile_id.clone(),
                             start_folder: entry.start_folder.clone(),
                             moved_by_this_connect: false,
                         },
@@ -172,6 +176,7 @@ impl ConnectionPool {
         let identity = profile_identity(&saved_profile);
         let start_folder = profile_initial_path(&saved_profile);
         let opened = OpenedAt {
+            profile_id: profile_id.clone(),
             moved_by_this_connect: start_folder != saved_start,
             start_folder: start_folder.clone(),
         };

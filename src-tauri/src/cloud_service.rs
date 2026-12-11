@@ -14357,6 +14357,88 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// A watcher plan reads its baseline before any connection, so before
+    /// the Jianguoyun `dav` answer is known: on a connection that opened
+    /// another `dav` folder than the one the baseline was made in, the pass
+    /// is refused with the rescan answer before any provider call, and the
+    /// full scan reads that history as recovery only. A baseline made in the
+    /// folder the connection opened runs (review on #1712).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_plan_is_refused_in_another_dav_folder_than_its_baseline() {
+        with_scratch_index(async {
+            let target = |opened: &str| crate::sync::DavFolderTarget {
+                opened: opened.to_string(),
+                before_probe: "/".to_string(),
+            };
+            for (recorded, opened, runs) in [
+                (None, "/dav/", false),
+                (Some("/dav/"), "/", false),
+                (None, "/", true),
+                (Some("/dav/"), "/dav/", true),
+            ] {
+                let local = tempfile::tempdir().unwrap();
+                let config = aerocloud_config(local.path(), "/docs", "srv_a");
+                let mut baseline = crate::sync::SyncIndex::new(
+                    local.path().to_string_lossy().into_owned(),
+                    "/docs".to_string(),
+                );
+                baseline.profile_id = config.server_profile_id.clone();
+                baseline.dav_folder = recorded.map(str::to_string);
+                crate::sync::save_sync_index(&baseline).unwrap();
+                std::fs::write(local.path().join("new.txt"), b"a").unwrap();
+                let changes = LocalChanges {
+                    paths: vec![local.path().join("new.txt")],
+                    renames: Vec::new(),
+                };
+                let plan = match prepare_incremental(
+                    &config,
+                    &changes,
+                    IncrementalHints { compare_size: true },
+                )
+                .unwrap()
+                {
+                    IncrementalPrep::Work { plan, .. } => plan,
+                    _ => panic!("{recorded:?} -> {opened}: expected a work plan"),
+                };
+                let mut svc = CloudService::new();
+                svc.dav_folder = Some(target(opened));
+                svc.init(config.clone()).await;
+                let mut provider = MemoryProvider::default();
+                let outcome = svc
+                    .perform_incremental_sync_with_provider(&mut provider, plan, None)
+                    .await;
+                if runs {
+                    assert!(
+                        outcome.is_ok(),
+                        "{recorded:?} -> {opened}: {:?}",
+                        outcome.err()
+                    );
+                    assert!(provider.stored.contains_key("/docs/new.txt"));
+                } else {
+                    let err = outcome
+                        .err()
+                        .unwrap_or_else(|| panic!("{recorded:?} -> {opened}: the plan ran"));
+                    assert!(err.contains("another dav folder"), "{err}");
+                    assert!(err.contains("discard plan"), "{err}");
+                    assert!(provider.stat_calls.is_empty() && provider.stored.is_empty());
+                    let kept = crate::sync::load_sync_index_for_profile(
+                        &local.path().to_string_lossy(),
+                        "/docs",
+                        config.server_profile_id.as_deref(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(
+                        kept.dav_folder.as_deref(),
+                        recorded,
+                        "the history is not saved again for the other folder"
+                    );
+                }
+            }
+        });
+    }
+
     /// A hand-set absolute remote folder outside the overlay anchor is
     /// refused the same way: nothing uploads cleartext beside the vault.
     #[test]

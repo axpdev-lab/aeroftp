@@ -57,10 +57,21 @@ pub fn needs_probe(profile: &Value) -> bool {
 /// tells a real folder from a regular file of the same name (a certain "no
 /// folder") only by the type the server confirmed in a 2xx propstat
 /// ([`RESOURCETYPE_CONFIRMED`]): a `resourcetype` in a failed propstat leaves
-/// the type unread, whatever it holds. A `NotFound` is a certain "no folder",
-/// and any other error leaves the stored value as it was.
+/// the type unread, whatever it holds. A `NotFound` of `/dav` itself is a
+/// certain "no folder"; a 404 after a redirect and any other error leave the
+/// stored value as it was.
 pub async fn probe(provider: &mut dyn StorageProvider) -> Option<bool> {
-    match provider.stat("/dav").await {
+    // A WebDAV provider tells a 404 that answered `/dav` itself from one
+    // that answered the target of a redirect (unknown); `stat` itself reads
+    // both as `NotFound`, as its other callers need.
+    let answer = match provider
+        .as_any_mut()
+        .downcast_mut::<crate::providers::webdav::WebDavProvider>()
+    {
+        Some(dav) => dav.stat_where_404_answered("/dav").await,
+        None => provider.stat("/dav").await,
+    };
+    match answer {
         Ok(entry) => match entry
             .metadata
             .get(RESOURCETYPE_CONFIRMED)
