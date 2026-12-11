@@ -1939,7 +1939,12 @@ impl ExportReport for crate::rclone_import::RcloneExportOutcome {
             .into_iter()
             .map(|s| (s.name, s.reason))
             .collect();
-        (self.profiles, refused, Vec::new(), None)
+        let warnings = self
+            .warnings
+            .into_iter()
+            .map(|s| (s.name, s.reason))
+            .collect();
+        (self.profiles, refused, warnings, None)
     }
 }
 

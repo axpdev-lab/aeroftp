@@ -1153,6 +1153,52 @@ fn kdrive_static_token_from_rclone(blob: &str) -> Result<String, String> {
     }
 }
 
+/// Whether rclone's kdrive backend, with its default encoding (`Display`,
+/// `LeftSpace`, `RightSpace`, `InvalidUtf8`), names every folder of `path`
+/// as kDrive does. A name with a space at one end, `.` or `..`, a control
+/// character, or one of the characters rclone encodes those with is written
+/// another way on the wire, so the same path would open another folder in
+/// rclone than in AeroFTP, which looks names up as they are.
+fn kdrive_names_survive_rclone_encoding(path: &str) -> bool {
+    path.split('/').filter(|name| !name.is_empty()).all(|name| {
+        name != "."
+            && name != ".."
+            && !name.starts_with(' ')
+            && !name.ends_with(' ')
+            && !name.chars().any(|c| {
+                c.is_control()
+                    || ('\u{2400}'..='\u{2421}').contains(&c)
+                    || matches!(c, '\u{FF0E}' | '\u{FF0F}' | '\u{201B}' | '\u{FFFD}')
+            })
+    })
+}
+
+/// Refuse a kDrive folder path (a start folder, a crypt's folder) that the
+/// rclone remote `base` would name differently from AeroFTP: one with a name
+/// the default encoding rewrites, or any path under a remote that sets its
+/// own `encoding`, whose rules AeroFTP does not apply.
+fn kdrive_folder_rclone_names_alike(base: Option<&RcloneRemote>, path: &str) -> Result<(), String> {
+    if path.trim_matches('/').is_empty() {
+        return Ok(());
+    }
+    if base
+        .and_then(|remote| remote.get("encoding"))
+        .is_some_and(|encoding| !encoding.trim().is_empty())
+    {
+        return Err(
+            "kdrive remote sets its own encoding, so AeroFTP cannot tell which kDrive folder the path names"
+                .to_string(),
+        );
+    }
+    if !kdrive_names_survive_rclone_encoding(path) {
+        return Err(
+            "kdrive folder has a name rclone's encoding writes another way (a space at one end, '.', '..', or a control or encoding character), so AeroFTP cannot tell which kDrive folder it names"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Whether an rclone kDrive `endpoint` is the default
 /// `https://api.infomaniak.com` (absent, empty or one trailing slash).
 fn kdrive_endpoint_is_default(value: Option<&str>) -> bool {
@@ -2520,7 +2566,7 @@ fn map_alias_remote(
              (root_folder_id), which AeroFTP cannot address by path"
         ));
     }
-    apply_rclone_start_folder(&mut mapped, path);
+    apply_rclone_start_folder(&mut mapped, path, Some(base_remote))?;
     Ok((mapped, base.to_string()))
 }
 
@@ -2545,7 +2591,11 @@ fn sftp_start_folder(path: &str) -> Option<String> {
 /// path under it for S3, the absolute folder for SFTP (`nas:/abs`), and a
 /// path under the URL's collection for WebDAV, whose start folder is a path
 /// on the server. Elsewhere the alias path is under the account root.
-fn apply_rclone_start_folder(mapped: &mut MappedProfile, path: &str) {
+fn apply_rclone_start_folder(
+    mapped: &mut MappedProfile,
+    path: &str,
+    base: Option<&RcloneRemote>,
+) -> Result<(), String> {
     // rclone's sftp reads `nas:docs` from the login folder and `nas:/docs`
     // from the root. AeroFTP opens a start folder without a leading `/` from
     // the root too, so a folder under the login one is written `~/docs`, the
@@ -2558,11 +2608,14 @@ fn apply_rclone_start_folder(mapped: &mut MappedProfile, path: &str) {
         if let Some(start) = sftp_start_folder(path) {
             mapped.initial_path = Some(start);
         }
-        return;
+        return Ok(());
     }
     let rel = path.trim_end().trim_matches('/');
     if rel.is_empty() {
-        return;
+        return Ok(());
+    }
+    if mapped.protocol == "kdrive" {
+        kdrive_folder_rclone_names_alike(base, rel)?;
     }
     let options = mapped
         .options
@@ -2590,6 +2643,7 @@ fn apply_rclone_start_folder(mapped: &mut MappedProfile, path: &str) {
     if !start.is_empty() {
         mapped.initial_path = Some(format!("/{start}"));
     }
+    Ok(())
 }
 
 fn map_crypt_remote(
@@ -2740,7 +2794,7 @@ fn map_crypt_remote(
     // encrypted with the right key and rclone never looked.
     if mapped.protocol == "sftp" {
         let raw = remote_target.split_once(':').map_or("", |(_, path)| path);
-        apply_rclone_start_folder(&mut mapped, raw);
+        apply_rclone_start_folder(&mut mapped, raw, None)?;
         // `nas:` names the login folder too. No start folder opens it, but the
         // scope falls back to the start folder, and an empty scope is the
         // whole remote from the root, where rclone wrote nothing.
@@ -2748,6 +2802,13 @@ fn map_crypt_remote(
             mapped.initial_path = Some("~".to_string());
         }
     } else if crypt_subpath.is_some() {
+        if mapped.protocol == "kdrive" {
+            kdrive_folder_rclone_names_alike(
+                Some(base_remote),
+                crypt_subpath.as_deref().unwrap_or(""),
+            )
+            .map_err(|e| format!("crypt remote wraps '{base_remote_name}': {e}"))?;
+        }
         mapped.initial_path = crypt_subpath;
     }
 
@@ -3761,11 +3822,11 @@ fn import_parsed_sections(
                 },
             )
         } else {
-            map_remote(name, remote, aeroftp_export, source).map(|mut mapped| {
+            map_remote(name, remote, aeroftp_export, source).and_then(|mut mapped| {
                 if let Some(path) = start_of.get(name.as_str()) {
-                    apply_rclone_start_folder(&mut mapped, path);
+                    apply_rclone_start_folder(&mut mapped, path, Some(remote))?;
                 }
-                (mapped, name.clone())
+                Ok((mapped, name.clone()))
             })
         };
 
@@ -5248,6 +5309,7 @@ fn append_crypt_remote_section(
     folder: Option<&str>,
     options: Option<&serde_json::Value>,
     names: &mut RcloneNamespace,
+    kdrive: bool,
 ) -> CryptSection {
     let opts = match options {
         Some(o) if o.get("rcloneCryptEnabled").and_then(|v| v.as_bool()) == Some(true) => o,
@@ -5267,6 +5329,14 @@ fn append_crypt_remote_section(
     if remote.ends_with(char::is_whitespace) {
         return CryptSection::Refused(format!(
             "it would wrap '{remote}', whose name ends in a space, which rclone's config cannot hold"
+        ));
+    }
+    // rclone's kdrive encoding would wrap another folder than the overlay's.
+    if kdrive
+        && !kdrive_names_survive_rclone_encoding(remote.split_once(':').map_or("", |(_, p)| p))
+    {
+        return CryptSection::Refused(format!(
+            "it would wrap '{remote}', a kDrive folder whose name rclone's kdrive encoding writes another way"
         ));
     }
     let requested = sanitize_rclone_remote_name(
@@ -5374,11 +5444,21 @@ pub struct RcloneExportOutcome {
     /// remotes (its own, an alias, a crypt overlay).
     pub profiles: usize,
     pub skipped: Vec<RcloneExportSkip>,
+    /// Profiles exported without part of what they hold, such as a start
+    /// folder rclone cannot address: the remote works, from its root.
+    pub warnings: Vec<RcloneExportSkip>,
 }
 
 impl RcloneExportOutcome {
     fn skip(&mut self, name: &str, reason: &str) {
         self.skipped.push(RcloneExportSkip {
+            name: crate::bridge_shared::sanitize_warning_name(name, "rclone remote"),
+            reason: reason.to_string(),
+        });
+    }
+
+    fn warn(&mut self, name: &str, reason: &str) {
+        self.warnings.push(RcloneExportSkip {
             name: crate::bridge_shared::sanitize_warning_name(name, "rclone remote"),
             reason: reason.to_string(),
         });
@@ -7048,6 +7128,20 @@ pub fn export_rclone(
                         server.name.replace(['\n', '\r'], " "),
                         shown.replace(['\n', '\r'], " ")
                     ));
+                    outcome.warn(
+                        &server.name,
+                        "start folder not exported: rclone's config cannot hold a folder whose name ends in a space, so the remote opens at its root",
+                    );
+                    crypt_folder = Some(alias_path);
+                } else if proto == "kdrive" && !kdrive_names_survive_rclone_encoding(&alias_path) {
+                    notes.push_str(&format!(
+                        "# start-folder alias for '{}' omitted: rclone's kdrive encoding writes one of its folder names another way, so the alias would open another folder\n",
+                        server.name.replace(['\n', '\r'], " "),
+                    ));
+                    outcome.warn(
+                        &server.name,
+                        "start folder not exported: rclone's kdrive encoding writes one of its folder names another way (a space at one end, '.', '..', or a control or encoding character), so the remote opens at the drive root",
+                    );
                     crypt_folder = Some(alias_path);
                 } else {
                     let desired = sanitize_rclone_remote_name(&format!("{remote_name}-path"));
@@ -7084,6 +7178,10 @@ pub fn export_rclone(
                             server.name.replace(['\n', '\r'], " "),
                             desired
                         ));
+                            outcome.warn(
+                                &server.name,
+                                "start folder not exported: no free remote name for its alias, so the remote opens at its root",
+                            );
                             crypt_folder = Some(alias_path);
                         }
                     }
@@ -7200,6 +7298,7 @@ pub fn export_rclone(
             crypt_folder.as_deref(),
             scoped_crypt_options.as_ref().or(options),
             &mut names,
+            proto == "kdrive",
         );
         if let CryptSection::Refused(reason) = &crypt {
             notes.push_str(&format!(
@@ -12412,6 +12511,114 @@ private_key = k
                 .any(|s| s.name == "kd" && s.reason.contains("Infomaniak Manager")),
             "{:?}",
             outcome.skipped
+        );
+    }
+
+    /// A start folder rclone's kdrive encoding would rename (` Docs` is
+    /// `␠Docs` on the wire) is not exported as an alias: the remote stays at
+    /// the drive root and the report says the folder was left out. An
+    /// ordinary folder still travels.
+    #[test]
+    fn kdrive_start_folder_rclone_would_rename_is_reported_not_aliased() {
+        for (path, tag) in [
+            ("/Common documents/ Docs", "kd-lead"),
+            ("/Private/Report ", "kd-trail"),
+            ("/Private/./x", "kd-dot"),
+        ] {
+            let servers = vec![kdrive_server(
+                "kd",
+                Some(serde_json::json!({ "drive_id": "12345", "initial_path": path })),
+            )];
+            let (outcome, conf) =
+                export_with_passwords(&servers, &[("kd", "kdrive-synthetic-token")], tag);
+            assert_eq!(outcome.exported, 1, "{tag}: {conf}");
+            assert!(!conf.contains("type = alias"), "{tag}: {conf}");
+            assert!(conf.contains("omitted"), "{tag}: {conf}");
+            assert_eq!(outcome.warnings.len(), 1, "{tag}: {:?}", outcome.warnings);
+            assert_eq!(outcome.warnings[0].name, "kd", "{tag}");
+        }
+
+        let servers = vec![kdrive_server(
+            "kd",
+            Some(serde_json::json!({ "drive_id": "12345", "initial_path": "/Docs/2026" })),
+        )];
+        let (outcome, conf) =
+            export_with_passwords(&servers, &[("kd", "kdrive-synthetic-token")], "kd-plain");
+        assert!(conf.contains("remote = kd:Docs/2026\n"), "{conf}");
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    }
+
+    /// An alias into a kDrive folder whose name rclone's encoding rewrites
+    /// (`kd:Common/ Docs` opens `␠Docs`, not ` Docs`), or over a remote that
+    /// sets its own `encoding`, is refused instead of opening a folder rclone
+    /// does not open; its sibling with an ordinary name imports.
+    #[test]
+    fn kdrive_alias_into_a_folder_rclone_renames_is_refused() {
+        let base = kdrive_conf(&format!(
+            "drive_id = 12345\nroot_folder_id = 1\ntoken = {KD_TOKEN}\n"
+        ));
+        let conf = format!(
+            "{base}\n[spaced]\ntype = alias\nremote = kd:Common/ Docs\n\n\
+             [plain]\ntype = alias\nremote = kd:Common/Docs\n"
+        );
+        let result = import_text(&conf, "kd-alias-space");
+        assert!(
+            skip_reason(&result, "spaced").contains("encoding"),
+            "{:?}",
+            result.skipped
+        );
+        assert_eq!(
+            imported(&result, "plain").initial_path.as_deref(),
+            Some("/Common/Docs")
+        );
+
+        let encoded = kdrive_conf(&format!(
+            "drive_id = 12345\nroot_folder_id = 1\nencoding = Slash\ntoken = {KD_TOKEN}\n"
+        ));
+        let conf = format!("{encoded}\n[plain]\ntype = alias\nremote = kd:Common/Docs\n");
+        let result = import_text(&conf, "kd-alias-encoding");
+        assert!(
+            skip_reason(&result, "plain").contains("encoding"),
+            "{:?}",
+            result.skipped
+        );
+    }
+
+    /// A crypt overlay over a kDrive folder rclone's encoding renames is not
+    /// written, and a crypt remote over such a folder is not imported: either
+    /// way rclone would encrypt in a folder AeroFTP never reads.
+    #[test]
+    fn kdrive_crypt_over_a_folder_rclone_renames_is_refused_both_ways() {
+        let servers = vec![kdrive_server(
+            "kd",
+            Some(serde_json::json!({
+                "drive_id": "12345",
+                "rcloneCryptEnabled": true,
+                "rcloneCryptOverlayScope": "/ vault",
+                "rcloneCryptPassword": "synthetic-crypt-secret",
+            })),
+        )];
+        let (outcome, conf) =
+            export_with_passwords(&servers, &[("kd", "kdrive-synthetic-token")], "kd-crypt");
+        assert!(!conf.contains("type = crypt"), "{conf}");
+        assert!(
+            outcome
+                .skipped
+                .iter()
+                .any(|s| s.name == "kd" && s.reason.contains("kdrive encoding")),
+            "{:?}",
+            outcome.skipped
+        );
+
+        let base = kdrive_conf(&format!(
+            "drive_id = 12345\nroot_folder_id = 1\ntoken = {KD_TOKEN}\n"
+        ));
+        let conf = format!("{base}\n[sec]\ntype = crypt\nremote = kd:/ Docs/vault\n");
+        let result = import_text(&conf, "kd-crypt-import");
+        assert!(
+            skip_reason(&result, "sec").contains("encoding"),
+            "{:?}",
+            result.skipped
         );
     }
 
