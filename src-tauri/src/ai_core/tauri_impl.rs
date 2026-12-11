@@ -16,7 +16,7 @@ use super::credential_provider::{
 use super::event_sink::{EventSink, ToolProgress};
 use super::remote_backend::{RemoteBackend, StorageQuota};
 use crate::ai_stream::StreamChunk;
-use crate::providers::{ProviderType, RemoteEntry, StorageProvider};
+use crate::providers::{AbandonedUpload, ProviderType, RemoteEntry, StorageProvider};
 use crate::AppState;
 
 // ─── TauriEventSink ────────────────────────────────────────────────────
@@ -325,6 +325,52 @@ impl RemoteBackend for TauriRemoteBackend {
                     .await
                     .map_err(|e| e.to_string())
             }
+        }
+    }
+    async fn list_abandoned_uploads(
+        &self,
+        path: &str,
+    ) -> Result<Option<Vec<AbandonedUpload>>, String> {
+        match self {
+            Self::Active { app } => {
+                let state = Self::active_provider(app);
+                let mut guard = state.lock().await;
+                match guard.as_mut() {
+                    Some(p) => p
+                        .list_abandoned_uploads(path)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    // The legacy ftp_manager path has no such concept.
+                    None => Ok(None),
+                }
+            }
+            Self::Temp { provider } => provider
+                .lock()
+                .await
+                .list_abandoned_uploads(path)
+                .await
+                .map_err(|e| e.to_string()),
+        }
+    }
+    async fn cancel_abandoned_upload(&self, id: &str) -> Result<(), String> {
+        match self {
+            Self::Active { app } => {
+                let state = Self::active_provider(app);
+                let mut guard = state.lock().await;
+                let provider = guard
+                    .as_mut()
+                    .ok_or("No active provider supports abandoned upload cancel")?;
+                provider
+                    .cancel_abandoned_upload(id)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            Self::Temp { provider } => provider
+                .lock()
+                .await
+                .cancel_abandoned_upload(id)
+                .await
+                .map_err(|e| e.to_string()),
         }
     }
     async fn listing_is_authoritative(&self) -> bool {

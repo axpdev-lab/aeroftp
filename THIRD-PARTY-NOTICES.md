@@ -280,7 +280,7 @@ source version and its SHA-256.
 | dyn-clone | 1.0.20 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/dyn-clone) |
 | eax | 0.5.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/AEADs) |
 | ecdsa | 0.16.9 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/signatures/tree/master/ecdsa) |
-| ecdsa | 0.17.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/signatures) |
+| ecdsa | 0.17.1 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/signatures) |
 | ed25519 | 2.2.3 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/signatures/tree/master/ed25519) |
 | ed25519 | 3.0.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/signatures) |
 | ed25519-dalek | 2.2.0 | BSD-3-Clause | [Link](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek) |
@@ -650,7 +650,7 @@ source version and its SHA-256.
 | p384 | 0.13.1 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/elliptic-curves/tree/master/p384) |
 | p384 | 0.14.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/elliptic-curves) |
 | p521 | 0.13.3 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/elliptic-curves/tree/master/p521) |
-| p521 | 0.14.0 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/elliptic-curves) |
+| p521 | 0.14.1 | Apache-2.0 OR MIT | [Link](https://github.com/RustCrypto/elliptic-curves) |
 | page_size | 0.6.0 | MIT/Apache-2.0 | [Link](https://github.com/Elzair/page_size_rs) |
 | pageant | 0.2.5 | Apache-2.0 | [Link](https://github.com/warp-tech/russh) |
 | pango | 0.18.3 | MIT | [Link](https://github.com/gtk-rs/gtk-rs-core) |
@@ -833,14 +833,14 @@ source version and its SHA-256.
 | self_cell | 1.3.0 | Apache-2.0 OR GPL-2.0-only | [Link](https://github.com/Voultapher/self_cell) |
 | semver | 1.0.28 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/semver) |
 | send_wrapper | 0.6.0 | MIT/Apache-2.0 | [Link](https://github.com/thk1/send_wrapper) |
-| serde | 1.0.229 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
+| serde | 1.0.230 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
 | serde-error | 0.1.3 | MIT | [Link](https://github.com/Ekleog/serde-error) |
 | serde-untagged | 0.1.9 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/serde-untagged) |
 | serde-value | 0.7.0 | MIT | [Link](https://github.com/arcnmx/serde-value) |
 | serde_bencode | 0.2.4 | MIT | [Link](https://github.com/toby/serde-bencode) |
 | serde_bytes | 0.11.19 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/bytes) |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
+| serde_derive | 1.0.230 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
 | serde_derive_internals | 0.29.1 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/json) |
 | serde_json_canonicalizer | 0.4.1 | MIT | [Link](https://github.com/evik42/serde-json-canonicalizer) |
@@ -3137,15 +3137,15 @@ limitations under the License.
   - No copyright notice is shipped in the package
 - `send_wrapper@0.6.0` (cargo, file: `LICENSE-MIT.txt`)
   - Copyright 2017 Thomas Keh. (src/lib.rs)
-- `serde@1.0.229` (cargo, file: `LICENSE-MIT`)
+- `serde@1.0.230` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
 - `serde-untagged@0.1.9` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
 - `serde_bytes@0.11.19` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
-- `serde_core@1.0.229` (cargo, file: `LICENSE-MIT`)
+- `serde_core@1.0.230` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
-- `serde_derive@1.0.229` (cargo, file: `LICENSE-MIT`)
+- `serde_derive@1.0.230` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
 - `serde_derive_internals@0.29.1` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
@@ -3411,7 +3411,7 @@ DEALINGS IN THE SOFTWARE.
   - Copyright (c) 2015-2020 the fiat-crypto authors (src/arithmetic/field.rs)
 - `p521@0.13.3` (cargo, file: `LICENSE-APACHE`)
   - Copyright (c) 2015-2020 the fiat-crypto authors (src/arithmetic/field.rs)
-- `p521@0.14.0` (cargo, file: `LICENSE-APACHE`)
+- `p521@0.14.1` (cargo, file: `LICENSE-APACHE`)
   - Copyright (c) 2015-2020 the fiat-crypto authors (src/arithmetic/field.rs)
 - `password-hash@0.5.0` (cargo, file: `LICENSE-APACHE`)
 - `password-hash@0.6.1` (cargo, file: `LICENSE-APACHE`)
@@ -5334,15 +5334,15 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
   - Copyright 2018 Ulf Adams (src/common.rs)
 - `semver@1.0.28` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
-- `serde@1.0.229` (cargo, file: `LICENSE-APACHE`)
+- `serde@1.0.230` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
 - `serde-untagged@0.1.9` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
 - `serde_bytes@0.11.19` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
-- `serde_core@1.0.229` (cargo, file: `LICENSE-APACHE`)
+- `serde_core@1.0.230` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
-- `serde_derive@1.0.229` (cargo, file: `LICENSE-APACHE`)
+- `serde_derive@1.0.230` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
 - `serde_derive_internals@0.29.1` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
@@ -17973,7 +17973,7 @@ have been licensed under extremely permissive terms.
 **Used by component(s):**
 - `dsa@0.6.3` (cargo, file: `LICENSE-APACHE`)
 - `ecdsa@0.16.9` (cargo, file: `LICENSE-APACHE`)
-- `ecdsa@0.17.0` (cargo, file: `LICENSE-APACHE`)
+- `ecdsa@0.17.1` (cargo, file: `LICENSE-APACHE`)
 - `ed25519@2.2.3` (cargo, file: `LICENSE-APACHE`)
 - `ed25519@3.0.0` (cargo, file: `LICENSE-APACHE`)
 - `rfc6979@0.4.0` (cargo, file: `LICENSE-APACHE`)
@@ -18675,7 +18675,7 @@ DEALINGS IN THE SOFTWARE.
 ### Notice Entry 195
 
 **Used by component(s):**
-- `ecdsa@0.17.0` (cargo, file: `LICENSE-MIT`)
+- `ecdsa@0.17.1` (cargo, file: `LICENSE-MIT`)
 - `ed25519@3.0.0` (cargo, file: `LICENSE-MIT`)
 - `rfc6979@0.6.0` (cargo, file: `LICENSE-MIT`)
 - `signature@3.0.0` (cargo, file: `LICENSE-MIT`)
@@ -18828,7 +18828,7 @@ DEALINGS IN THE SOFTWARE.
 **Used by component(s):**
 - `elliptic-curve@0.14.3` (cargo, file: `LICENSE-MIT`)
 - `p256@0.14.0` (cargo, file: `LICENSE-MIT`)
-- `p521@0.14.0` (cargo, file: `LICENSE-MIT`)
+- `p521@0.14.1` (cargo, file: `LICENSE-MIT`)
 - `password-hash@0.6.1` (cargo, file: `LICENSE-MIT`)
 
 ```text

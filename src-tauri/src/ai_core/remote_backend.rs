@@ -8,7 +8,8 @@
 
 use crate::providers::bulk::{BulkTransferItem, BulkTransferOutcome};
 use crate::providers::{
-    FileVersion, ProviderError, ProviderType, RemoteEntry, StorageProvider, TrashEntry,
+    AbandonedUpload, FileVersion, ProviderError, ProviderType, RemoteEntry, StorageProvider,
+    TrashEntry,
 };
 use crate::transfer_dag::TransferCapabilities;
 use async_trait::async_trait;
@@ -219,6 +220,22 @@ pub trait RemoteBackend: Send + Sync {
         _dry_run: bool,
     ) -> Result<(u64, u64), String> {
         Err("trash operations are not available on this backend".to_string())
+    }
+
+    /// Upload sessions the provider started but never finished, still
+    /// billing storage until cancelled. `Ok(None)` means the provider has
+    /// no such concept; `path` scopes the result to that folder and below.
+    async fn list_abandoned_uploads(
+        &self,
+        _path: &str,
+    ) -> Result<Option<Vec<AbandonedUpload>>, String> {
+        Ok(None)
+    }
+
+    /// Cancel one abandoned upload by the `id`
+    /// [`Self::list_abandoned_uploads`] reported.
+    async fn cancel_abandoned_upload(&self, _id: &str) -> Result<(), String> {
+        Err("not supported".to_string())
     }
 }
 

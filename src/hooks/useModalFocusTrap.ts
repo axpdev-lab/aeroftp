@@ -4,12 +4,16 @@
 import { useEffect, type RefObject } from 'react';
 import { isCoveredByLockScreen, keyBelongsElsewhere } from './useGuardedClose';
 
+// Controls with a negative tabindex (the show/hide password eye) are skipped
+// by native Tab, so they must not be the trap's boundary controls either:
+// counting one as "last" leaves a real Tab from the field before it
+// unprevented, and focus walks out of the panel.
 const FOCUSABLE_SELECTOR = [
-    'a[href]',
-    'button:not([disabled])',
-    'input:not([disabled])',
-    'select:not([disabled])',
-    'textarea:not([disabled])',
+    'a[href]:not([tabindex="-1"])',
+    'button:not([disabled]):not([tabindex="-1"])',
+    'input:not([disabled]):not([tabindex="-1"])',
+    'select:not([disabled]):not([tabindex="-1"])',
+    'textarea:not([disabled]):not([tabindex="-1"])',
     '[tabindex]:not([tabindex="-1"])',
 ].join(',');
 
@@ -59,15 +63,24 @@ export function useModalFocusTrap(
             }
             const first = items[0];
             const last = items[items.length - 1];
-            const active = document.activeElement;
+            const active = document.activeElement as HTMLElement | null;
             // Focus on the panel itself (a prompt that opens on its own and
             // takes no action on a stray key) is not on a control yet: Tab
             // goes to the first, Shift+Tab to the last.
             const inside = active !== scope && !!scope?.contains(active);
-            if (event.shiftKey && (active === first || !inside)) {
+            // A skipped control (tabindex=-1, e.g. the password eye) can hold
+            // focus after a click in a webview. Native order can place it after
+            // `last` (or before `first`), and Tab from it would leave the
+            // panel, so it wraps exactly like the boundary control does.
+            const skipped = inside && !!active && !items.includes(active);
+            const afterLast = skipped && !!last && !!active
+                && (last.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+            const beforeFirst = skipped && !!first && !!active
+                && (active.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+            if (event.shiftKey && (active === first || beforeFirst || !inside)) {
                 event.preventDefault();
                 last.focus();
-            } else if (!event.shiftKey && (active === last || !inside)) {
+            } else if (!event.shiftKey && (active === last || afterLast || !inside)) {
                 event.preventDefault();
                 first.focus();
             }
