@@ -2720,6 +2720,11 @@ test('AppImage: every bundled library ships the copyright file of the package th
       // installed version has no official row: there is no official
       // fallback to use, so no archive candidate can be named.
       '  printf "     99.0-1 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/ppa-held-candidate-$pkg" ]; then',
+      // The effective Candidate is the installed version, held by a PPA
+      // pin: its block carries a repository row, so it is NOT official
+      // backing, and the highest official row 99.0-1 is the candidate.
+      '  printf " *** %s 1001\\n        1001 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n     99.0-1 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n" "$installed"',
       'elif [ -f "$dir/ppa-candidate-$pkg" ]; then',
       '  printf "     %s 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n *** %s 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n" "$header_candidate" "$installed"',
       'elif [ -f "$dir/phased-out-installed-candidate-$pkg" ]; then',
@@ -2767,12 +2772,20 @@ test('AppImage: every bundled library ships the copyright file of the package th
       '',
     ].join('\n'));
     fs.chmodSync(path.join(tmpDir, 'apt-cache-fixture.sh'), 0o755);
+    const runEnv = (extra = {}) => ({ ...process.env, GNUPGHOME: gnupgHome, AEROFTP_SOURCE_SERIES: 'jammy', AEROFTP_OS_RELEASE: path.join(tmpDir, 'os-release'), AEROFTP_ARCHIVE_KEYRING: archiveKeyring, AEROFTP_DPKG_ADMINDIR: path.join(tmpDir, 'dpkg'), AEROFTP_LDCONFIG_P: path.join(tmpDir, 'ldcache'), AEROFTP_DOC_ROOT: path.join(tmpDir, 'doc'), AEROFTP_APT_CACHE: path.join(tmpDir, 'apt-cache-fixture.sh'), AEROFTP_DSC_FETCH: path.join(tmpDir, 'fetch-dsc.sh'), AEROFTP_DSC_BACKOFF: '0', AEROFTP_DSC_CACHE: '', ...extra });
     const run = (extra = {}) =>
       execFileSync('bash', [script, path.join(tmpDir, 'app'), '9.8.7'], {
-        env: { ...process.env, GNUPGHOME: gnupgHome, AEROFTP_SOURCE_SERIES: 'jammy', AEROFTP_OS_RELEASE: path.join(tmpDir, 'os-release'), AEROFTP_ARCHIVE_KEYRING: archiveKeyring, AEROFTP_DPKG_ADMINDIR: path.join(tmpDir, 'dpkg'), AEROFTP_LDCONFIG_P: path.join(tmpDir, 'ldcache'), AEROFTP_DOC_ROOT: path.join(tmpDir, 'doc'), AEROFTP_APT_CACHE: path.join(tmpDir, 'apt-cache-fixture.sh'), AEROFTP_DSC_FETCH: path.join(tmpDir, 'fetch-dsc.sh'), AEROFTP_DSC_BACKOFF: '0', AEROFTP_DSC_CACHE: '', ...extra },
+        env: runEnv(extra),
         stdio: 'pipe',
         encoding: 'utf8',
       });
+    // A successful run too must prove no credential leaked on either
+    // stream, so the fallback successes capture stdout and stderr both.
+    const runBoth = (extra = {}) => {
+      const done = spawnSync('bash', [script, path.join(tmpDir, 'app'), '9.8.7'], { env: runEnv(extra), encoding: 'utf8' });
+      assert.equal(done.status, 0, done.stderr);
+      return { stdout: done.stdout, stderr: done.stderr };
+    };
     const fails = (pattern, extra = {}) => assert.throws(() => run(extra), (e) => pattern.test(String(e.stderr)) || assert.fail(String(e.stderr)));
     const errorText = (extra = {}) => {
       try {
@@ -2919,6 +2932,15 @@ test('AppImage: every bundled library ships the copyright file of the package th
     write('status-only-third-party-candidate-libwebkit2gtk-4.1-0', '');
     fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 has no usable Ubuntu archive candidate from apt-cache policy/);
     fs.rmSync(path.join(tmpDir, 'status-only-third-party-candidate-libwebkit2gtk-4.1-0'));
+    run();
+    // The effective Candidate equals the installed version but is held
+    // there by a PPA row (a repository row backs the block), with a
+    // newer official row in the table: a PPA-held version must not pass
+    // as the official candidate, so the official 99.0-1 is used and the
+    // older installed package is rejected.
+    write('ppa-held-candidate-libwebkit2gtk-4.1-0', '');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 is installed at 1\.19-0ubuntu1, older than the Ubuntu archive candidate 99\.0-1; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'ppa-held-candidate-libwebkit2gtk-4.1-0'));
     run();
     // A Backports-only effective Candidate is never selected: beside a
     // supported jammy-updates candidate 1.9, libfoo1 at 1.7 is older
@@ -3358,9 +3380,10 @@ test('AppImage: every bundled library ships the copyright file of the package th
     write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry], next_collection_link: secretPage2Url }));
     write('dsc/lp-flaky', 'ws.start=2');
     resetFetched();
-    const fromCompleteFirstPage = run();
-    assert.match(fromCompleteFirstPage, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
-    assert.doesNotMatch(fromCompleteFirstPage, /dummy-secret-lp-page2/);
+    const fromCompleteFirstPage = runBoth();
+    assert.match(fromCompleteFirstPage.stdout, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    assert.doesNotMatch(fromCompleteFirstPage.stdout, /dummy-secret-lp-page2/);
+    assert.doesNotMatch(fromCompleteFirstPage.stderr, /dummy-secret-lp-page2/);
     // The current page's candidates are tried before the next page is
     // fetched: page 1's snapshot verifies, so page 2 is never requested at
     // all (and no request carries the injected credential).
@@ -3388,9 +3411,10 @@ test('AppImage: every bundled library ships the copyright file of the package th
     buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
     write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry], next_collection_link: malformedLink }));
     fs.rmSync(path.join(tmpDir, 'dsc/lp-flaky'));
-    const fromMalformedLink = run();
-    assert.match(fromMalformedLink, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
-    assert.doesNotMatch(fromMalformedLink, /dummy-secret-lp-malformed/);
+    const fromMalformedLink = runBoth();
+    assert.match(fromMalformedLink.stdout, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    assert.doesNotMatch(fromMalformedLink.stdout, /dummy-secret-lp-malformed/);
+    assert.doesNotMatch(fromMalformedLink.stderr, /dummy-secret-lp-malformed/);
     write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [], next_collection_link: malformedLink }));
     const malformedError = errorText();
     assert.match(malformedError, /the Launchpad publication search did not complete \(Launchpad page 1 has a malformed next_collection_link\)/);

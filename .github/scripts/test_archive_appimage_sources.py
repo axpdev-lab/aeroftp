@@ -1068,6 +1068,43 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.assertFalse([u for u in fetched if 'universe/source/Sources.xz' in u])
         self.assertEqual(self.record(), [])
 
+    def test_duplicated_publication_rows_search_each_snapshot_root_once(self):
+        # Two identical publication rows must not multiply the snapshot
+        # InRelease fetches: each snapshot root is searched once per source
+        # version, however many rows repeat its stamps (the fetched log is
+        # cumulative, so the second run must add exactly the first run's
+        # count, not double it).
+        self.launchpad_publication('libxi', '2:1.8-1build1')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        self.refused(self.run_script(), r'cannot prove libxi 2:1\.8-1build1')
+        single = [u for u in self.fetched() if u.startswith('https://snapshot.ubuntu.com/ubuntu/') and u.endswith('/InRelease')]
+        self.assertTrue(single, self.fetched())
+        self.launchpad_publication('libxi', '2:1.8-1build1')
+        self.refused(self.run_script(), r'cannot prove libxi 2:1\.8-1build1')
+        both = [u for u in self.fetched() if u.startswith('https://snapshot.ubuntu.com/ubuntu/') and u.endswith('/InRelease')]
+        self.assertEqual(len(both), 2 * len(single), 'the duplicated row must not refetch any snapshot root')
+
+    def test_distinct_publication_windows_are_each_searched(self):
+        # Control for the dedup above: two rows with different windows each
+        # search their own stamps, and the snapshot of the second window
+        # verifies the pair.
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1',
+            date_published='2024-01-01T00:00:00+00:00', date_superseded='2024-02-01T00:00:00+00:00',
+        )
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1',
+            date_published='2024-03-01T00:00:00+00:00', date_superseded='2024-04-01T00:00:00+00:00',
+        )
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240316T120000Z', pocket='jammy-updates',
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn('snapshot 20240316T120000Z', result.stdout)
+
     def test_a_superseded_pair_absent_from_the_current_indexes_succeeds_through_a_signed_snapshot(self):
         # The window is 2024-01-01 to 2024-02-01: the middle timestamp is
         # 2024-01-16T12:00:00Z, and only a snapshot there lists the pair.
@@ -2198,6 +2235,7 @@ class ArchiveAppImageSources(unittest.TestCase):
 
         class FakeResponse(io.BytesIO):
             status = 200
+            headers = {}
 
             def __enter__(self):
                 return self
@@ -2227,6 +2265,100 @@ class ArchiveAppImageSources(unittest.TestCase):
                 os.environ['AEROFTP_SRC_BACKOFF'] = previous_backoff
         self.assertEqual(len(calls), 2)
         self.assertEqual(out.read_bytes(), b'body-bytes')
+
+    def test_fetch_retries_a_body_shorter_than_its_content_length(self):
+        # http.client does not raise for a sized read that ends early:
+        # a body shorter than its declared Content-Length is a transport
+        # failure and is retried, never returned as a complete body.
+        spec = importlib.util.spec_from_file_location('archive_appimage_sources_short', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        previous_fetch = os.environ.pop('AEROFTP_SRC_FETCH', None)
+        previous_backoff = os.environ.get('AEROFTP_SRC_BACKOFF')
+        os.environ['AEROFTP_SRC_BACKOFF'] = '0'
+        calls = []
+
+        class FakeResponse(io.BytesIO):
+            status = 200
+
+            def __init__(self, body, headers):
+                super().__init__(body)
+                self.headers = headers
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        real_urlopen = module.urllib.request.urlopen
+
+        def short_then_full_urlopen(url, timeout=30):
+            calls.append(url)
+            if len(calls) == 1:
+                return FakeResponse(b'body', {'Content-Length': '10'})
+            return FakeResponse(b'body-bytes', {'Content-Length': '10'})
+
+        module.urllib.request.urlopen = short_then_full_urlopen
+        try:
+            out = self.dir / 'fetched-short-body'
+            module.fetch('https://archive.ubuntu.com/ubuntu/test-file', out)
+        finally:
+            module.urllib.request.urlopen = real_urlopen
+            if previous_fetch is not None:
+                os.environ['AEROFTP_SRC_FETCH'] = previous_fetch
+            if previous_backoff is None:
+                os.environ.pop('AEROFTP_SRC_BACKOFF', None)
+            else:
+                os.environ['AEROFTP_SRC_BACKOFF'] = previous_backoff
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(out.read_bytes(), b'body-bytes')
+
+    def test_fetch_gives_up_on_a_body_that_stays_short(self):
+        # A body that never reaches its declared Content-Length exhausts
+        # the bounded retries as Unavailable, so the caller moves to the
+        # next signed directory or snapshot like any transport failure.
+        spec = importlib.util.spec_from_file_location('archive_appimage_sources_short2', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        previous_fetch = os.environ.pop('AEROFTP_SRC_FETCH', None)
+        previous_backoff = os.environ.get('AEROFTP_SRC_BACKOFF')
+        os.environ['AEROFTP_SRC_BACKOFF'] = '0'
+        calls = []
+
+        class FakeResponse(io.BytesIO):
+            status = 200
+
+            def __init__(self, body, headers):
+                super().__init__(body)
+                self.headers = headers
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        real_urlopen = module.urllib.request.urlopen
+
+        def always_short_urlopen(url, timeout=30):
+            calls.append(url)
+            return FakeResponse(b'body', {'Content-Length': '10'})
+
+        module.urllib.request.urlopen = always_short_urlopen
+        try:
+            out = self.dir / 'fetched-always-short'
+            with self.assertRaises(module.Unavailable):
+                module.fetch('https://archive.ubuntu.com/ubuntu/test-file', out)
+        finally:
+            module.urllib.request.urlopen = real_urlopen
+            if previous_fetch is not None:
+                os.environ['AEROFTP_SRC_FETCH'] = previous_fetch
+            if previous_backoff is None:
+                os.environ.pop('AEROFTP_SRC_BACKOFF', None)
+            else:
+                os.environ['AEROFTP_SRC_BACKOFF'] = previous_backoff
+        self.assertEqual(len(calls), 4)
 
     def test_an_explicit_source_series_overrides_the_runner_os_release(self):
         # The host os-release says noble, but the explicit production

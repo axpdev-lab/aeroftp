@@ -373,6 +373,10 @@ class OnlyUpgradeInput(unittest.TestCase):
                 "apt-get": "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$STUB_RECORD\"\n",
                 "dpkg": "#!/bin/sh\nexit 0\n",
                 "rm": "#!/bin/sh\nexit 0\n",
+                # A failed attempt ends with pkill -9 -x apt-get/dpkg in the
+                # helper: the fixture must record the signal instead of
+                # sending it to a host process of the same name.
+                "pkill": "#!/bin/sh\nprintf 'pkill %s\\n' \"$*\" >> \"$STUB_RECORD\"\n",
             }
             for name, body in stubs.items():
                 stub = fake_bin / name
@@ -604,6 +608,12 @@ class OnlyUpgradeInput(unittest.TestCase):
         # official source list options.
         update_official_block = script.split("update-official)", 1)[1].split(";;", 1)[0]
         self.assertIn("apt-get update --error-on=any", update_official_block)
+        # The strict refresh runs before every AppImage selection, so it
+        # carries the same retry and timeout options as the install phase:
+        # a transient mirror error is retried before --error-on=any fires.
+        self.assertIn("-o Acquire::Retries=2", update_official_block)
+        self.assertIn("-o Acquire::http::Timeout=30", update_official_block)
+        self.assertIn("-o Acquire::https::Timeout=30", update_official_block)
         self.assertIn("APT_OFFICIAL_SOURCES_ONLY=true", update_official_block)
         self.assertIn("-o Dir::Etc::sourcelist=", update_official_block)
         self.assertIn("-o Dir::Etc::sourceparts=", update_official_block)
@@ -705,6 +715,10 @@ runs:
                 "apt-get": "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$STUB_RECORD\"\n",
                 "dpkg": "#!/bin/sh\nexit 0\n",
                 "rm": "#!/bin/sh\nexit 0\n",
+                # A failed attempt ends with pkill -9 -x apt-get/dpkg in the
+                # helper: the fixture must record the signal instead of
+                # sending it to a host process of the same name.
+                "pkill": "#!/bin/sh\nprintf 'pkill %s\\n' \"$*\" >> \"$STUB_RECORD\"\n",
             }
             for name, body in stubs.items():
                 stub = fake_bin / name
@@ -739,6 +753,72 @@ runs:
             )
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             return record.read_text(encoding="utf-8").splitlines()
+
+    def test_a_failed_attempt_records_cleanup_without_signalling_a_host_process(self):
+        """A failing install attempt ends each attempt with
+        pkill -9 -x apt-get/dpkg in the helper: the fixture stubs pkill,
+        so the cleanup is recorded and no host process of that name is
+        ever signaled by the test."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            archives = root / "archives"
+            archives.mkdir()
+            record = root / "apt-calls.log"
+            record.touch()
+            (root / "apt-install.state").write_text(f"started={int(time.time())}\n")
+            stubs = {
+                "sudo": (
+                    "#!/bin/sh\n"
+                    "while [ \"$#\" -gt 0 ]; do\n"
+                    "  case \"$1\" in\n"
+                    "    -*) shift ;;\n"
+                    "    *) break ;;\n"
+                    "  esac\n"
+                    "done\n"
+                    "exec \"$@\"\n"
+                ),
+                "apt-get": "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$STUB_RECORD\"\nexit 100\n",
+                "dpkg": "#!/bin/sh\nexit 0\n",
+                "rm": "#!/bin/sh\nexit 0\n",
+                "pkill": "#!/bin/sh\nprintf 'pkill %s\\n' \"$*\" >> \"$STUB_RECORD\"\n",
+                # The retry backoff sleeps between attempts; the stub
+                # keeps the test fast.
+                "sleep": "#!/bin/sh\nexit 0\n",
+            }
+            for name, body in stubs.items():
+                stub = fake_bin / name
+                stub.write_text(body, encoding="utf-8")
+                stub.chmod(0o755)
+            env = dict(
+                os.environ,
+                APT_ARCHIVES=str(archives),
+                RUNNER_TEMP=str(root),
+                APT_BUDGET_SECONDS="720",
+                STUB_RECORD=str(record),
+                PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                APT_SKIP_UPDATE="true",
+                APT_ONLY_UPGRADE="false",
+            )
+            env.pop("APT_OFFICIAL_SOURCES_ONLY", None)
+            env.pop("APT_OFFICIAL_SOURCELIST", None)
+            done = subprocess.run(
+                ["bash", str(SCRIPT), "install", "libgtk-3-0"],
+                env=env,
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+            calls = record.read_text(encoding="utf-8").splitlines()
+            pkills = [c for c in calls if c.startswith("pkill ")]
+            self.assertIn("pkill -9 -x apt-get", pkills, calls)
+            self.assertIn("pkill -9 -x dpkg", pkills, calls)
+            installs = [c for c in calls if c.startswith("install ")]
+            # Every attempt records its cleanup: the stub pkill ran once
+            # per attempt, and no real signal was sent.
+            self.assertEqual(len(pkills), 2 * len(installs), calls)
 
     def test_skip_update_true_reaches_install_without_update(self):
         calls = self.run_real_install_phase("true")
@@ -840,6 +920,7 @@ class OfficialSubcommands(unittest.TestCase):
                     "exec \"$@\"\n"
                 ),
                 "apt-get": "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$STUB_RECORD\"\n",
+                "pkill": "#!/bin/sh\nprintf 'pkill %s\\n' \"$*\" >> \"$STUB_RECORD\"\n",
             }
             for name, body in stubs.items():
                 stub = fake_bin / name

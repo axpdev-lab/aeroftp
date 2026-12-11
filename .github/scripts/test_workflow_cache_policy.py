@@ -635,6 +635,15 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             run,
             "the resolver step must delegate to the shared selector script",
         )
+        # A strict refresh of the official indexes must run before the
+        # selector: without --error-on=any a transient index failure exits 0
+        # and the selector would read the retained stale index.
+        self.assertIn("update-official", run)
+        self.assertLess(
+            run.index("update-official"),
+            run.index("appimage-select-upgrades.sh"),
+            "the strict official refresh must run before the selector",
+        )
         # The selection logic lives in the script the step runs, so assert
         # on that file: the checks then follow the code, not a copy of it.
         run = (REPO_ROOT / "src-tauri" / "scripts" / "appimage-select-upgrades.sh").read_text(encoding="utf-8")
@@ -691,6 +700,66 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         )
         for package in ("libwebkit2gtk-4.1-dev", "libappindicator3-dev", "librsvg2-dev", "librsvg2-common", "gstreamer1.0-gl"):
             self.assertIn(package, run, f"the dependency roots must include {package}")
+
+    def test_a_failed_strict_refresh_stops_the_appimage_selection(self):
+        """The selection step refreshes the official indexes strictly
+        (update-official, --error-on=any) before running the selector: a
+        failed refresh must stop the step under the workflow bash
+        (-eo pipefail), so the selector never reads a retained stale index.
+        """
+        content = (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8")
+        steps = parse_steps(content)
+        resolver = next(s for s in steps if s["name"] == "Select AppImage dependency upgrades")
+        run_raw = resolver.get("run")
+        self.assertIsInstance(run_raw, str, "the select step must carry a run script")
+        run_lines = run_raw.splitlines()
+        self.assertEqual(run_lines[0].strip(), "|", "the run block must be a literal block")
+        run = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in run_lines[1:])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            workspace = root / "workspace"
+            # The step resolves the helper and the selector under
+            # GITHUB_WORKSPACE: link the real helper, replace the selector
+            # with a marker.
+            helper_dst = workspace / ".github" / "actions" / "apt-install" / "apt-install.sh"
+            helper_dst.parent.mkdir(parents=True)
+            helper_dst.symlink_to(REPO_ROOT / ".github" / "actions" / "apt-install" / "apt-install.sh")
+            selector_dst = workspace / "src-tauri" / "scripts" / "appimage-select-upgrades.sh"
+            selector_dst.parent.mkdir(parents=True)
+            marker = root / "selector-ran"
+            selector_dst.write_text(f"#!/bin/sh\ntouch '{marker}'\n", encoding="utf-8")
+            selector_dst.chmod(0o755)
+            record = root / "calls.log"
+            record.touch()
+            stubs = {
+                "sudo": "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in -*) shift ;; *) break ;; esac; done\nexec \"$@\"\n",
+                "apt-get": "#!/bin/sh\nprintf 'apt-get %s\\n' \"$*\" >> \"$RECORD\"\nif [ \"$1\" = 'update' ]; then exit 100; fi\n",
+                "pkill": "#!/bin/sh\nexit 0\n",
+            }
+            for name, body in stubs.items():
+                stub = fake_bin / name
+                stub.write_text(body, encoding="utf-8")
+                stub.chmod(0o755)
+            env = dict(
+                os.environ,
+                GITHUB_WORKSPACE=str(workspace),
+                RUNNER_TEMP=str(root),
+                RECORD=str(record),
+                PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+            )
+            done = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", run],
+                env=env,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertFalse(marker.exists(), "the selector must not run when the strict refresh fails")
+            calls = record.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any(c.startswith("apt-get update --error-on=any") for c in calls), calls)
 
     def test_appimage_resolver_renamed_id_is_rejected(self):
         """A resolver renamed away from the id the upgrade step reads must fail."""
@@ -1283,7 +1352,7 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "if sys.argv[1] == 'depends':\n"
             "    # libpre models a package reachable only through Pre-Depends:\n"
             "    # real apt-cache prints it only when --no-pre-depends is absent.\n"
-            "    base = 'libolder\\nlibequal\\nlibnewer\\nlibthirdparty\\nlibsecurity\\nlibnoeligible\\nlibnegpin\\nlibnegpinrow\\nlibfoo:i386\\nlibuninstalled'\n"
+            "    base = 'libolder\\nlibequal\\nlibnewer\\nlibthirdparty\\nlibppaheld\\nlibsecurity\\nlibnoeligible\\nlibnegpin\\nlibnegpinrow\\nlibfoo:i386\\nlibuninstalled'\n"
             "    if '--no-pre-depends' in sys.argv:\n"
             "        print(base)\n"
             "    else:\n"
@@ -1318,6 +1387,13 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "            ' *** 1.0 500',\n"
             "            '        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
             "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libppaheld': ('1.2-1~ppa1', '1.2-1~ppa1', [\n"
+            "            ' *** 1.2-1~ppa1 1001',\n"
+            "            '        1001 https://ppa.launchpadcontent.net/aeroftp-fixture/ubuntu jammy/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "            '     1.5-1 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
             "        ]),\n"
             "        'libsecurity': ('1.0', '1.1', [\n"
             "            '     1.1 500',\n"
@@ -1383,7 +1459,7 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "if os.environ.get('FIXTURE_DPKG_EXIT_2') == '1':\n"
             "    sys.exit(2)\n"
             "pkg = sys.argv[-1]\n"
-            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1', 'libthirdparty': '1.0', 'libsecurity': '1.0', 'libnoeligible': '1.0', 'libnegpin': '1.0', 'libnegpinrow': '1.0', 'libfoo:i386': '1.0', 'libpre': '1.0'}\n"
+            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1', 'libthirdparty': '1.0', 'libppaheld': '1.2-1~ppa1', 'libsecurity': '1.0', 'libnoeligible': '1.0', 'libnegpin': '1.0', 'libnegpinrow': '1.0', 'libfoo:i386': '1.0', 'libpre': '1.0'}\n"
             "if pkg not in versions:\n"
             "    sys.exit(1)\n"
             "if any('${db:Status-Abbrev}' in arg or '${binary:Package}' in arg for arg in sys.argv):\n"
@@ -1449,8 +1525,12 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             # keep the :i386 qualifier end to end. libpre is reachable only
             # through Pre-Depends: the closure keeps those edges, so it is
             # pinned too (the stub prints it only without --no-pre-depends).
-            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libfoo:i386=1.1 libolder=1.1 libpre=1.1 libsecurity=1.1\n")
-            self.assertIn("AppImage dependency upgrades: 4 of 10 installed packages", done.stdout)
+            # libppaheld is installed at 1.2-1~ppa1 and held there as the
+            # effective Candidate by a PPA row: a third-party repo row must
+            # not make it the official candidate, so the parser falls back
+            # to the highest official version 1.5-1 and pins that.
+            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libfoo:i386=1.1 libolder=1.1 libppaheld=1.5-1 libpre=1.1 libsecurity=1.1\n")
+            self.assertIn("AppImage dependency upgrades: 5 of 11 installed packages", done.stdout)
 
     def test_policy_failure_after_valid_output_is_a_package_specific_error(self):
         with tempfile.TemporaryDirectory() as tmp:

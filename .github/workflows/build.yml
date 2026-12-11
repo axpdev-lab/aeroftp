@@ -312,6 +312,11 @@ jobs:
         timeout-minutes: 13
         shell: bash
         run: |
+          # A strict refresh of the official indexes comes first: without
+          # --error-on=any a transient index failure exits 0 and the
+          # selector would read the retained stale index and emit no pin,
+          # while the notices gate would accept the same stale candidate.
+          APT_OFFICIAL_SOURCES_ONLY=true bash "$GITHUB_WORKSPACE/.github/actions/apt-install/apt-install.sh" update-official
           bash "$GITHUB_WORKSPACE/src-tauri/scripts/appimage-select-upgrades.sh"
 
       - name: Upgrade AppImage dependency closure

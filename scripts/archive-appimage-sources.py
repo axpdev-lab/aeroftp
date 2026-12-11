@@ -343,7 +343,17 @@ def fetch(url: str, out: Path, what: str = 'the Ubuntu archive', tries: int = 4)
             try:
                 with urllib.request.urlopen(url, timeout=30) as response, open(out, 'wb') as f:
                     shutil.copyfileobj(response, f)
+                    received = f.tell()
+                    declared = response.headers.get('Content-Length')
                 code = str(response.status)
+                # http.client does not raise for a sized read that ends
+                # early: a body shorter than its declared Content-Length is
+                # a transport failure, retried like one, and never reaches
+                # the signed size and hash checks as if complete. (With
+                # chunked transfer-encoding the header is absent and a
+                # truncated chunk already raises IncompleteRead below.)
+                if code == '200' and declared is not None and declared.strip().isdigit() and int(declared) != received:
+                    code = '000'
             except urllib.error.HTTPError as e:
                 code = str(e.code)
             except http.client.InvalidURL:
@@ -1091,6 +1101,11 @@ def iter_signed_resolutions(
     window_problems: list[str] = []
     snapshot_problems: list[str] = []
     usable = False
+    # Each snapshot root is searched once per source version, however
+    # many publication rows repeat its stamps: a root already searched
+    # (even one that ended in MissUnread) is skipped, so duplicate rows
+    # cannot multiply the InRelease fetches and their backoff sleeps.
+    searched_stamps: set[str] = set()
     for entry in matching:
         pocket_name = entry_pocket(entry, series)
         pocket = series + POCKET_SUFFIX[pocket_name]
@@ -1122,6 +1137,9 @@ def iter_signed_resolutions(
         # the pocket Launchpad published it in tried first.
         try_pockets = (pocket,) + tuple(p for p in pockets_for(series) if p != pocket)
         for stamp in stamps:
+            if stamp in searched_stamps:
+                continue
+            searched_stamps.add(stamp)
             root = f'{SNAPSHOT}/{stamp}'
             discard_snapshot_caches_except(root)
             try:

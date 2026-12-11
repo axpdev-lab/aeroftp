@@ -136,7 +136,13 @@ update-official)
     exit 2
   fi
   write_official_sourcelist
+  # The same retry and timeout options as the install phase: this refresh
+  # now runs before every selection, so a transient mirror error is retried
+  # and only then fails the build via --error-on=any.
   sudo apt-get update --error-on=any --no-list-cleanup \
+    -o Acquire::Retries=2 \
+    -o Acquire::http::Timeout=30 \
+    -o Acquire::https::Timeout=30 \
     -o Dir::Etc::sourcelist="$official_sourcelist" \
     -o Dir::Etc::sourceparts=
   ;;

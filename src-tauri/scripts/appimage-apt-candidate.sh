@@ -17,10 +17,12 @@
 # on the header and on table rows in both orders, "<version> (phased
 # N%) <priority>" and Jammy's non-installed "<version> <priority>
 # (phased N%)". An installed effective official version wins even over
-# a higher official version at a negative priority. When the effective
-# candidate is the installed version it is used even when backed only
-# by dpkg status, because APT intentionally holds the package there.
-# Only when the effective candidate is a different third-party version
+# a higher official version at a negative priority. The effective
+# candidate is used when its block is official-backed, or when it is
+# backed only by the dpkg status row and has no repository row at all
+# (APT intentionally holds an installed package there); a version held
+# as candidate only by a third-party repository is never used.
+# Only when the effective candidate is such a third-party version
 # or otherwise unusable does the search fall back to the highest
 # official Ubuntu version in the Version table.
 #
@@ -94,10 +96,16 @@ candidate_of() {
                     if (block != "" && block != "(none)" && official && !neg) {
                         print block
                     }
-                    if (block != "" && block != "(none)" && !neg && effective != "" && effective != "(none)" && ("v" block) == ("v" effective) && (official || saw_status || (installed != "" && installed != "(none)" && ("v" block) == ("v" installed)))) {
+                    # The effective candidate is official-backed only when its
+                    # block has an official row, or when it is backed only by
+                    # the dpkg status row with NO repository row at all: a
+                    # version installed from a third-party repo and held there
+                    # must not pass as the official candidate.
+                    if (block != "" && block != "(none)" && !neg && effective != "" && effective != "(none)" && ("v" block) == ("v" effective) && (official || (saw_status && !saw_repo))) {
                         effective_official = 1
                     }
                     saw_status = 0
+                    saw_repo = 0
                     neg = 0
                 }
                 /^[ \t]*Installed:/ { installed = $2; next }
@@ -130,6 +138,7 @@ candidate_of() {
                         # the block line alone cannot exclude a version
                         # whose only official row is pinned below zero.
                         if (block != "" && $2 == "/var/lib/dpkg/status") saw_status = 1
+                        if (block != "" && $2 != "/var/lib/dpkg/status") saw_repo = 1
                         row_neg = ($1 + 0 < 0)
                         if (block != "" && !row_neg && $2 == "mirror+file:/etc/apt/apt-mirrors.txt" && eligible_pocket) official = 1
                         if (block != "" && !row_neg && $2 != "/var/lib/dpkg/status" && eligible_pocket) {
