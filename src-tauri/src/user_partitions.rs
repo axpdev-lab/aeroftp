@@ -8184,11 +8184,14 @@ fn mirror_into_partition_inner(
         && !partition_row_exists(conn, user_id, credential_id)?
         && nonprofile_secret_owner(conn)? == Some(user_id)
     {
-        if another_account_holds_row(conn, user_id, credential_id)? {
-            // The fallback will refuse this vault value because of the other
-            // account's row. Reporting success would leave a password the
-            // next connect cannot read. The caller's rollback puts the vault
-            // and the record back.
+        if muv3_credential_type(credential_id).is_some()
+            && another_account_holds_row(conn, user_id, credential_id)?
+        {
+            // The fallback refuses a muv3 vault value when another account
+            // holds the row. Reporting success would leave a password the
+            // next connect cannot read. A private token stays the owner's
+            // own vault copy in that case, so this save is kept. The
+            // caller's rollback puts the vault and the record back.
             return Err(format!(
                 "{credential_id} is withheld: another account holds the row, so the locked save was not kept: {refused}"
             ));
@@ -19323,6 +19326,68 @@ mod tests {
             Some("other-secret")
         );
         assert!(blocked_vault_secret(&conn, key).unwrap().is_none());
+    }
+
+    /// The same key holds two private tokens. The locked legacy owner has no
+    /// row, and another account already has one. The owner's token stays in
+    /// the vault: the reader still returns it, unlike a shared muv3 password.
+    #[test]
+    fn a_locked_owner_token_save_stays_when_another_account_holds_the_key() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::a_locked_owner_token_save_stays_when_another_account_holds_the_key",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let mut conn = open_or_init_cli().unwrap();
+        let root = Zeroizing::new(store.derive_user_partition_wrapping_key());
+        let owner = create_user(
+            &mut conn,
+            &root,
+            "LockedOwner",
+            None,
+            None,
+            Some("owner-pass-123"),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO global_state(key, value, updated_at) VALUES (?1, ?2, ?3)",
+            params![LEGACY_OWNER_KEY, owner.id.to_string(), now_ms()],
+        )
+        .unwrap();
+        let other = create_passphrase_less_user(&mut conn, &root, "Other", None, None).unwrap();
+        let key = "oauth_dropbox_srv_locked_token";
+        set_user_credential_for(&conn, &root, other.id, key, "oauth", "other-token").unwrap();
+        clear_user_session();
+        store.store(key, "previous").unwrap();
+
+        store_credential_for_user_typed_dual(&store, owner.id, key, "oauth", "owner-token")
+            .unwrap();
+
+        assert_eq!(store.get(key).unwrap(), "owner-token");
+        assert!(
+            !partition_row_exists(&conn, owner.id, key).unwrap(),
+            "a locked owner still has no row"
+        );
+        assert_eq!(
+            get_user_credential_for(&conn, &root, other.id, key)
+                .unwrap()
+                .map(|value| value.to_string())
+                .as_deref(),
+            Some("other-token")
+        );
+        assert!(blocked_vault_secret(&conn, key).unwrap().is_none());
+        unlock_user_transient(&conn, &root, owner.id, Some("owner-pass-123")).unwrap();
+        let read_secret = |read_key: &str| get_optional_secret(&store, read_key);
+        assert_eq!(
+            read_credential_with_fallback_inner(&conn, &root, owner.id, key, &read_secret)
+                .unwrap()
+                .map(|value| value.to_string())
+                .as_deref(),
+            Some("owner-token"),
+            "the owner reads the token the locked save kept"
+        );
     }
 
     /// A mirror refused over a record that was already there restores that
