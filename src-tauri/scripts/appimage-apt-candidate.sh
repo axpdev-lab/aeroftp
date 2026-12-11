@@ -35,6 +35,11 @@
 # for the fallback are compared with dpkg semantics and the highest is
 # printed. LC_ALL=C keeps the field name stable.
 #
+# A version block whose own priority is negative is never eligible:
+# apt_preferences(5) gives such a version a priority below 0, which
+# prevents installation, so it must not become a mandatory upgrade pin
+# even when an official archive row backs it.
+#
 # Return status: 0 with no output when the policy lookup succeeded but
 # no eligible version exists, so callers can skip that package and keep
 # other upgrades; nonzero when the apt-cache policy lookup itself
@@ -66,13 +71,17 @@ candidate_of() {
         LC_ALL=C "${AEROFTP_APT_CACHE:-apt-cache}" policy "$1" 2>/dev/null |
             awk -v series="$series" '
                 function flush_block() {
-                    if (block != "" && block != "(none)" && official) {
+                    # A negative block priority prevents installation
+                    # (apt_preferences(5)), so such a version is never
+                    # eligible, even when an official row backs it.
+                    if (block != "" && block != "(none)" && official && !neg) {
                         print block
                     }
-                    if (block != "" && block != "(none)" && effective != "" && effective != "(none)" && ("v" block) == ("v" effective) && (official || saw_status || (installed != "" && installed != "(none)" && ("v" block) == ("v" installed)))) {
+                    if (block != "" && block != "(none)" && !neg && effective != "" && effective != "(none)" && ("v" block) == ("v" effective) && (official || saw_status || (installed != "" && installed != "(none)" && ("v" block) == ("v" installed)))) {
                         effective_official = 1
                     }
                     saw_status = 0
+                    neg = 0
                 }
                 /^[ \t]*Installed:/ { installed = $2; next }
                 /^[ \t]*Candidate:/ { effective = $2; next }
@@ -81,7 +90,7 @@ candidate_of() {
                 {
                     if ($1 == "***") {
                         flush_block()
-                        block = $2; official = 0; next
+                        block = $2; official = 0; neg = ($3 + 0 < 0); next
                     }
                     if (NF >= 2 && $1 ~ /^-?[0-9]+$/ && ($2 ~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\// || $2 == "mirror+file:/etc/apt/apt-mirrors.txt" || $2 ~ /\.(archive|security)\.ubuntu\.com(\/|$)/ || $2 == "/var/lib/dpkg/status")) {
                         # A Packages row names its pocket as the suite
@@ -113,15 +122,15 @@ candidate_of() {
                     }
                     if (NF == 2 && $2 ~ /^-?[0-9]+$/) {
                         flush_block()
-                        block = $1; official = 0; next
+                        block = $1; official = 0; neg = ($2 + 0 < 0); next
                     }
                     if (NF == 4 && $2 == "(phased" && $3 ~ /^[0-9]+%\)$/ && $4 ~ /^-?[0-9]+$/) {
                         flush_block()
-                        block = $1; official = 0; next
+                        block = $1; official = 0; neg = ($4 + 0 < 0); next
                     }
                     if (NF == 4 && $2 ~ /^-?[0-9]+$/ && $3 == "(phased" && $4 ~ /^[0-9]+%\)$/) {
                         flush_block()
-                        block = $1; official = 0; next
+                        block = $1; official = 0; neg = ($2 + 0 < 0); next
                     }
                 }
                 END {

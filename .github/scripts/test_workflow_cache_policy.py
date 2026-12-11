@@ -353,9 +353,15 @@ class TestWorkflowCachePolicy(unittest.TestCase):
 
         self.assertEqual(
             len(apt_steps),
-            3,
-            f"Expected exactly 3 apt-install steps in build.yml, found {len(apt_steps)}",
+            4,
+            f"Expected exactly 4 apt-install steps in build.yml (install, upgrade, reselect retry plus linux-validate), found {len(apt_steps)}",
         )
+        for step in apt_steps:
+            self.assertEqual(
+                step["with"].get("cache-prefix"),
+                "apt-tauri-dev",
+                f"build.yml step '{step['name']}' must use cache-prefix: apt-tauri-dev",
+            )
 
         # First apt-install belongs to linux-validate and is unconditional
         self.assertEqual(
@@ -483,7 +489,10 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             "only the dependency-closure upgrade is isolated to official Jammy sources",
         )
         for other in steps:
-            if "./.github/actions/apt-install" in other["uses"] and other["name"] != "Upgrade AppImage dependency closure":
+            if "./.github/actions/apt-install" in other["uses"] and other["name"] not in (
+                "Upgrade AppImage dependency closure",
+                "Retry AppImage dependency upgrade with reselected pins",
+            ):
                 self.assertNotEqual(other["with"].get("official-sources-only"), "true")
         self.assertIn("timeout-minutes: 13", upgrade_raw)
         parsed_steps = build_release_steps_parsed(load_parsed_yaml(content, "build.yml"))
@@ -501,8 +510,63 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         )
         self.assertLess(steps.index(upgrade), build_idx, "the upgrade must finish before Tauri bundles the AppImage")
 
+        # Bounded refresh-and-reselect retry: exactly one reselect step
+        # gated on the failed upgrade, and one retry action fed by it.
+        self.assertEqual(upgrade["id"], "appimage-upgrade")
+        reselects = [s for s in steps if s["name"] == "Refresh indexes and reselect vanished AppImage pins"]
+        retries = [s for s in steps if s["name"] == "Retry AppImage dependency upgrade with reselected pins"]
+        self.assertEqual(len(reselects), 1)
+        self.assertEqual(len(retries), 1)
+        reselect, retry = reselects[0], retries[0]
+        self.assertEqual(reselect["id"], "appimage-upgrades-reselect")
+        self.assertEqual(
+            reselect["if"],
+            "matrix.target == 'linux' && steps.appimage-upgrade.outcome == 'failure'",
+            "the reselect must run once, only after the upgrade step failed",
+        )
+        self.assertIn("apt-get update", reselect["run"], "the retry must refresh the indexes first")
+        self.assertIn("appimage-select-upgrades.sh", reselect["run"], "the retry must reselect through the same script")
+        self.assertEqual(
+            retry["if"],
+            "matrix.target == 'linux' && steps.appimage-upgrades-reselect.outputs.packages != ''",
+        )
+        self.assertEqual(retry["uses"], "./.github/actions/apt-install")
+        self.assertEqual(
+            retry["with"].get("packages"),
+            "${{ steps.appimage-upgrades-reselect.outputs.packages }}",
+            "the retry action must receive exactly the reselected pins",
+        )
+        self.assertEqual(retry["with"].get("cache-prefix"), "apt-tauri-dev")
+        self.assertEqual(retry["with"].get("only-upgrade"), "true")
+        self.assertEqual(retry["with"].get("skip-update"), "true")
+        self.assertEqual(retry["with"].get("official-sources-only"), "true")
+        self.assertIn("timeout-minutes: 13", "\n".join(retry["raw_lines"]))
+        self.assertLess(steps.index(upgrade), steps.index(reselect))
+        self.assertLess(steps.index(reselect), steps.index(retry))
+        self.assertLess(steps.index(retry), build_idx)
+        parsed_steps = build_release_steps_parsed(load_parsed_yaml(content, "build.yml"))
+        for step_name in (
+            "Select AppImage dependency upgrades",
+            "Upgrade AppImage dependency closure",
+            "Refresh indexes and reselect vanished AppImage pins",
+            "Retry AppImage dependency upgrade with reselected pins",
+        ):
+            assert_no_continue_on_error(
+                find_parsed_step(parsed_steps, step_name),
+                "build.yml",
+                step_name,
+            )
+
         run = resolver["run"]
         self.assertIn("shell: bash", resolver_raw, "the resolver must run under the workflow bash shell")
+        self.assertIn(
+            "appimage-select-upgrades.sh",
+            run,
+            "the resolver step must delegate to the shared selector script",
+        )
+        # The selection logic lives in the script the step runs, so assert
+        # on that file: the checks then follow the code, not a copy of it.
+        run = (REPO_ROOT / "src-tauri" / "scripts" / "appimage-select-upgrades.sh").read_text(encoding="utf-8")
         self.assertIn(
             "set -euo pipefail",
             run,
@@ -521,10 +585,10 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertIn("export LC_ALL=C", run)
         self.assertIn('if ! dependency_list="$(apt-cache depends --recurse', run)
         self.assertIn("${db:Status-Abbrev}", run)
-        self.assertIn(
-            "src-tauri/scripts/appimage-apt-candidate.sh",
+        self.assertRegex(
             run,
-            "the resolver must source the shared apt candidate parser",
+            r'source ".*appimage-apt-candidate\.sh"',
+            "the resolver must source the shared apt candidate parser next to itself",
         )
         self.assertRegex(
             run,
@@ -1051,38 +1115,24 @@ jobs:
 
 
 class TestAppImageDependencyResolver(unittest.TestCase):
-    def resolver_run(self):
-        steps = parse_steps((WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8"))
-        run = next(s for s in steps if s["name"] == "Select AppImage dependency upgrades")["run"]
-        # GitHub expands ${{ github.workspace }} before bash sees the script;
-        # mirror that expansion so the sourced shared parser resolves here.
-        run = re.sub(r"\$\{\{\s*github\.workspace\s*\}\}", str(REPO_ROOT), run)
-        first_line, _, rest = run.partition("\n")
-        if first_line.strip() == "|":
-            run = rest
-        # Keep the script's own "set -euo pipefail" line: the workflow runs
-        # this script under bash with fail-fast semantics, so stripping the
-        # line would let the test pass where the workflow would fail.
-        return run
-
     def run_resolver(self, env):
-        """Run the resolver script with the workflow shell semantics.
+        """Run the shared selector script with the workflow shell semantics.
 
         The workflow step declares shell: bash, for which GitHub Actions
-        runs the script file as bash --noprofile --norc -eo pipefail. Mirror
-        that invocation (a script file, not bash -c) so a failing pipeline
-        fails here exactly as it fails in the workflow.
+        runs the script file as bash --noprofile --norc -eo pipefail. Run
+        the real script file (not a copy) so its BASH_SOURCE-relative
+        source of appimage-apt-candidate.sh resolves, and keep the
+        fail-fast invocation so a failing pipeline fails here exactly as
+        it fails in the workflow.
         """
-        with tempfile.TemporaryDirectory() as script_dir:
-            script = Path(script_dir) / "resolver.sh"
-            script.write_text(self.resolver_run(), encoding="utf-8")
-            return subprocess.run(
-                ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
-                env=env,
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-            )
+        return subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail",
+             str(REPO_ROOT / "src-tauri" / "scripts" / "appimage-select-upgrades.sh")],
+            env=env,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
 
     def fixture(self, root):
         bin_dir = root / "bin"
@@ -1096,7 +1146,7 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "if os.environ.get('FIXTURE_FAIL') == '1' and sys.argv[1] == 'depends':\n"
             "    sys.exit(100)\n"
             "if sys.argv[1] == 'depends':\n"
-            "    print('libolder\\nlibequal\\nlibnewer\\nlibthirdparty\\nlibsecurity\\nlibnoeligible\\nlibuninstalled')\n"
+            "    print('libolder\\nlibequal\\nlibnewer\\nlibthirdparty\\nlibsecurity\\nlibnoeligible\\nlibnegpin\\nlibuninstalled')\n"
             "elif sys.argv[1] == 'policy':\n"
             "    pkg = sys.argv[-1]\n"
             "    data = {\n"
@@ -1141,6 +1191,14 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "            ' *** 1.0 100',\n"
             "            '        100 /var/lib/dpkg/status',\n"
             "        ]),\n"
+            "        'libnegpin': ('1.0', '3.0', [\n"
+            "            '     3.0 500',\n"
+            "            '        500 https://ppa.launchpadcontent.net/aeroftp-fixture/ubuntu jammy/main amd64 Packages',\n"
+            "            '     2.0 -10',\n"
+            "            '        -10 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "            ' *** 1.0 100',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
             "        'libuninstalled': ('(none)', '1.1', [\n"
             "            '     1.1 500',\n"
             "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
@@ -1164,7 +1222,7 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "if os.environ.get('FIXTURE_DPKG_EXIT_2') == '1':\n"
             "    sys.exit(2)\n"
             "pkg = sys.argv[-1]\n"
-            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1', 'libthirdparty': '1.0', 'libsecurity': '1.0', 'libnoeligible': '1.0'}\n"
+            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1', 'libthirdparty': '1.0', 'libsecurity': '1.0', 'libnoeligible': '1.0', 'libnegpin': '1.0'}\n"
             "if pkg not in versions:\n"
             "    sys.exit(1)\n"
             "if any('${db:Status-Abbrev}' in arg for arg in sys.argv):\n"
@@ -1217,8 +1275,12 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             # status-only installed row: a successful lookup with no
             # eligible version returns empty with status zero, so it is
             # skipped while the valid pins above survive.
+            # libnegpin is installed at 1.0 with a third-party effective
+            # Candidate 3.0; its official 2.0 carries priority -10, which
+            # apt_preferences(5) treats as never installable, so the
+            # selector must emit nothing for it, not a mandatory 2.0 pin.
             self.assertEqual(output.read_text(encoding="utf-8"), "packages=libolder=1.1 libsecurity=1.1\n")
-            self.assertIn("AppImage dependency upgrades: 2 of 6 installed packages", done.stdout)
+            self.assertIn("AppImage dependency upgrades: 2 of 7 installed packages", done.stdout)
 
     def test_policy_failure_after_valid_output_is_a_package_specific_error(self):
         with tempfile.TemporaryDirectory() as tmp:

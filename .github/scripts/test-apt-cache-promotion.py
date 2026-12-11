@@ -321,7 +321,6 @@ class OnlyUpgradeInput(unittest.TestCase):
                 os.environ,
                 GITHUB_ACTION_PATH=str(root),
                 RECORD=str(record),
-                APT_OFFICIAL_SOURCELIST=str(root / "apt-official-sources.list"),
             )
             env.update(helper_env)
             done = subprocess.run(["bash", "-c", run], env=env, cwd=root, capture_output=True, text=True)
@@ -382,7 +381,6 @@ class OnlyUpgradeInput(unittest.TestCase):
             env = dict(
                 os.environ,
                 APT_ARCHIVES=str(archives),
-                APT_OFFICIAL_SOURCELIST=str(root / "apt-official-sources.list"),
                 RUNNER_TEMP=str(root),
                 GITHUB_ACTION_PATH=str(ACTION_DIR),
                 GITHUB_OUTPUT=str(root / "output"),
@@ -539,6 +537,12 @@ class OnlyUpgradeInput(unittest.TestCase):
             self.assertNotEqual(sourcelist_path, str(sentinel))
             self.assertNotEqual(Path(sourcelist_path).parent, Path(sentinel_root))
             self.assertTrue(sourcelist_text.startswith("deb mirror+file:/etc/apt/apt-mirrors.txt jammy "))
+            # The helper must never read an inherited APT_OFFICIAL_SOURCELIST:
+            # the generated list always lives under RUNNER_TEMP.
+            script = SCRIPT.read_text(encoding="utf-8")
+            self.assertIn('official_sourcelist="${RUNNER_TEMP:-/tmp}/apt-official-sources.list"', script)
+            self.assertNotIn("APT_OFFICIAL_SOURCELIST:-", script)
+            self.assertIn('export APT_OFFICIAL_SOURCELIST="$official_sourcelist"', script)
             installs = [call for call in direct_calls if call.startswith("install ")]
             self.assertEqual(len(installs), 1, direct_calls)
             self.assertNotIn("Dir::Etc::sourcelist", installs[0], direct_calls)

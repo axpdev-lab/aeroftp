@@ -128,7 +128,12 @@ install)
   # source-list isolation alone cannot stop apt reusing a cached .deb
   # with the same name, version, architecture and size that the
   # unrestricted install downloaded from elsewhere.
-  official_sourcelist="${APT_OFFICIAL_SOURCELIST:-${RUNNER_TEMP:-/tmp}/apt-official-sources.list}"
+  # The generated list always lives in the runner temp directory: an
+  # inherited APT_OFFICIAL_SOURCELIST must never redirect this write to
+  # (and truncate or chmod) an arbitrary existing file. The exported
+  # variable below still carries the generated path to the privileged
+  # attempt through sudo --preserve-env.
+  official_sourcelist="${RUNNER_TEMP:-/tmp}/apt-official-sources.list"
   official_opts=()
   if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
     printf '%s\n' \

@@ -2726,7 +2726,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fs.chmodSync(path.join(tmpDir, 'apt-cache-fixture.sh'), 0o755);
     const run = (extra = {}) =>
       execFileSync('bash', [script, path.join(tmpDir, 'app'), '9.8.7'], {
-        env: { ...process.env, GNUPGHOME: gnupgHome, AEROFTP_OS_RELEASE: path.join(tmpDir, 'os-release'), AEROFTP_ARCHIVE_KEYRING: archiveKeyring, AEROFTP_DPKG_ADMINDIR: path.join(tmpDir, 'dpkg'), AEROFTP_LDCONFIG_P: path.join(tmpDir, 'ldcache'), AEROFTP_DOC_ROOT: path.join(tmpDir, 'doc'), AEROFTP_APT_CACHE: path.join(tmpDir, 'apt-cache-fixture.sh'), AEROFTP_DSC_FETCH: path.join(tmpDir, 'fetch-dsc.sh'), AEROFTP_DSC_BACKOFF: '0', AEROFTP_DSC_CACHE: '', ...extra },
+        env: { ...process.env, GNUPGHOME: gnupgHome, AEROFTP_SOURCE_SERIES: 'jammy', AEROFTP_OS_RELEASE: path.join(tmpDir, 'os-release'), AEROFTP_ARCHIVE_KEYRING: archiveKeyring, AEROFTP_DPKG_ADMINDIR: path.join(tmpDir, 'dpkg'), AEROFTP_LDCONFIG_P: path.join(tmpDir, 'ldcache'), AEROFTP_DOC_ROOT: path.join(tmpDir, 'doc'), AEROFTP_APT_CACHE: path.join(tmpDir, 'apt-cache-fixture.sh'), AEROFTP_DSC_FETCH: path.join(tmpDir, 'fetch-dsc.sh'), AEROFTP_DSC_BACKOFF: '0', AEROFTP_DSC_CACHE: '', ...extra },
         stdio: 'pipe',
         encoding: 'utf8',
       });
@@ -3206,21 +3206,29 @@ test('AppImage: every bundled library ships the copyright file of the package th
     assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`), fetchedNow().join('\n'));
     fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
     rebuildCurrent();
+    // Use the same valid publication and signed snapshot for both the
+    // malformed and the absent-entry cases below.
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry] }));
     // A signed InRelease row for the requested Sources path with an extra
     // field, or with its size field missing, is malformed rather than
     // absent: the signed chain breaks hard at that entry, and no
-    // Launchpad snapshot may rescue the pair.
+    // Launchpad snapshot may rescue the pair, so the failure must happen
+    // without any Launchpad or snapshot fetch.
     for (const malformedMode of ['extra', 'missing']) {
       rebuildCurrent({ malformedEntries: { 'jammy-security/universe': malformedMode } });
+      resetFetched();
       fails(/source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/universe\/source\/Sources\.xz: its entry in the signed InRelease at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/InRelease is malformed/);
+      assert.ok(
+        !fetchedNow().some((u) => u.includes('api.launchpad.net') || u.includes('snapshot.ubuntu.com')),
+        `malformed signed entry must fail without any Launchpad or snapshot fetch: ${fetchedNow().join('\n')}`,
+      );
     }
     rebuildCurrent();
     // A genuinely absent signed entry is not malformed: the current chain
-    // simply does not hold foo there, and the Launchpad snapshot chain
-    // verifies it.
+    // simply does not hold foo there, and the same Launchpad snapshot
+    // chain verifies it.
     rebuildCurrent({ unsignedFake: ['jammy-security/universe'] });
-    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
-    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry] }));
     resetFetched();
     const fromAbsentEntry = run();
     assert.match(fromAbsentEntry, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
@@ -3637,18 +3645,22 @@ test('AppImage: every bundled library ships the copyright file of the package th
     assert.match(workflow, /\n {10}AEROFTP_VERSION=\$\(jq -r \.version src-tauri\/tauri\.conf\.json\)\n[\s\S]*?\n {10}"\$GITHUB_WORKSPACE\/src-tauri\/scripts\/patch-appimage-lib-fallback\.sh" "\$\(pwd\)"\n[\s\S]*?\n {10}AEROFTP_DSC_CACHE="\$GITHUB_WORKSPACE\/\.appimage-sources-cache\/verified\.txt" "\$GITHUB_WORKSPACE\/src-tauri\/scripts\/bundle-appimage-lib-notices\.sh" "\$\(pwd\)" "\$AEROFTP_VERSION"\n[\s\S]*?appimagetool/);
     // The source is offered in writing, not downloaded or published by the build.
     assert.doesNotMatch(workflow, /download-appimage-lib-sources|apt-get source|lib-sources\.tar|deb-src/);
-    // The resolver emits each upgrade as an exact package=candidate pin,
-    // so apt-install cannot select a newer third-party (PPA) build than
-    // the official version candidate_of selected; a bare package name
-    // would let it. The upgrade step keeps only-upgrade/no-remove
-    // handling and receives exactly this output.
-    assert.match(workflow, /upgrades\+=\("\$package=\$candidate"\)/);
-    assert.doesNotMatch(workflow, /upgrades\+=\("\$package"\)/);
+    // The resolver (shared selector script run by both the select and the
+    // reselect-retry step) emits each upgrade as an exact package=candidate
+    // pin, so apt-install cannot select a newer third-party (PPA) build
+    // than the official version candidate_of selected; a bare package
+    // name would let it. The upgrade steps keep only-upgrade/no-remove
+    // handling and receive exactly this output.
+    const selector = fs.readFileSync(path.join(ROOT, 'src-tauri/scripts/appimage-select-upgrades.sh'), 'utf8');
+    assert.match(workflow, /appimage-select-upgrades\.sh/);
+    assert.match(selector, /upgrades\+=\("\$package=\$candidate"\)/);
+    assert.doesNotMatch(selector, /upgrades\+=\("\$package"\)/);
     assert.match(workflow, /packages: \$\{\{ steps\.appimage-upgrades\.outputs\.packages \}\}/);
+    assert.match(workflow, /packages: \$\{\{ steps\.appimage-upgrades-reselect\.outputs\.packages \}\}/);
     assert.match(workflow, /only-upgrade: 'true'/);
-    // Only the upgrade step opts into official-sources isolation, so a
-    // same-version PPA build cannot be selected by the version pin.
-    assert.strictEqual(workflow.split("official-sources-only: 'true'").length - 1, 1);
+    // Only the two upgrade steps opt into official-sources isolation, so
+    // a same-version PPA build cannot be selected by the version pin.
+    assert.strictEqual(workflow.split("official-sources-only: 'true'").length - 1, 2);
     assert.ok(!fs.existsSync(path.join(ROOT, 'src-tauri/scripts/download-appimage-lib-sources.sh')));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
