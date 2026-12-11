@@ -2298,8 +2298,7 @@ impl CredentialPublishLock {
                 if publish_exclusive_held() {
                     return Ok(None);
                 }
-                Self::acquire_within(std::path::Path::new(path), PUBLISH_LOCK_WAIT, false)
-                    .map(Some)
+                Self::acquire_within(std::path::Path::new(path), PUBLISH_LOCK_WAIT, false).map(Some)
             }
             _ => Ok(None),
         }
@@ -2392,9 +2391,7 @@ impl CredentialPublishLock {
                 // A filesystem without file locks must not end every read or
                 // save: the record still covers the fallback read.
                 Err(std::fs::TryLockError::Error(e)) if file_locks_unavailable(&e) => {
-                    tracing::warn!(
-                        "Credential publish lock not available on this filesystem: {e}"
-                    );
+                    tracing::warn!("Credential publish lock not available on this filesystem: {e}");
                     return Ok(Self {
                         _file: file,
                         exclusive: false,
@@ -4349,11 +4346,9 @@ fn set_user_credential_with_dek(
     // and only a legacy-owner write lifts its record.
     let lift_record = muv3_credential_type(credential_id).is_some();
     if lift_record && conn.is_autocommit() {
-        let tx = rusqlite::Transaction::new_unchecked(
-            conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )
-        .map_err(|e| format!("Begin credential write: {e}"))?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("Begin credential write: {e}"))?;
         upsert_user_credential_row(
             &tx,
             user_id,
@@ -8347,8 +8342,7 @@ pub(crate) fn resolve_owner_aware_checked(
             None => {
                 let publish = CredentialPublishLock::acquire_shared(&conn)?;
                 let read_secret = |key: &str| get_optional_secret(store, key);
-                let value =
-                    vault_secret_blocked_read_with(&conn, credential_id, &read_secret)?;
+                let value = vault_secret_blocked_read_with(&conn, credential_id, &read_secret)?;
                 if value.is_none() {
                     lift_stale_record_once_idle(publish, &conn, credential_id, &read_secret)?;
                 }
@@ -18411,9 +18405,8 @@ mod tests {
         };
         std::fs::write(publish_lock_env("PROBE"), probe).unwrap();
         let read_secret = |read_key: &str| get_optional_secret(&store, read_key);
-        let outcome =
-            read_credential_with_fallback_inner(&conn, &root, owner, &key, &read_secret)
-                .map(|value| value.map(|v| v.to_string()));
+        let outcome = read_credential_with_fallback_inner(&conn, &root, owner, &key, &read_secret)
+            .map(|value| value.map(|v| v.to_string()));
         let text = match outcome {
             Ok(Some(value)) => format!("value:{value}"),
             Ok(None) => "none".to_string(),
@@ -18641,7 +18634,8 @@ mod tests {
         NO_FILE_LOCKS_IN_TEST.set(false);
 
         assert_eq!(
-            inside.borrow()[0], None,
+            inside.borrow()[0],
+            None,
             "unlocked, the in-window read still sees the record after the vault value"
         );
         let read_secret = |read_key: &str| get_optional_secret(&store, read_key);
@@ -18681,11 +18675,10 @@ mod tests {
         BEFORE_VAULT_WRITE.set(Some(Box::new(move || {
             let store = CredentialStore::from_cache().unwrap();
             let kept = blocked_vault_secret_digest(key).unwrap().is_some();
-            let read = vault_secret_blocked_read(key, &|read_key| {
-                get_optional_secret(&store, read_key)
-            })
-            .unwrap()
-            .map(|value| value.to_string());
+            let read =
+                vault_secret_blocked_read(key, &|read_key| get_optional_secret(&store, read_key))
+                    .unwrap()
+                    .map(|value| value.to_string());
             let still = blocked_vault_secret_digest(key).unwrap().is_some();
             seen_gap.borrow_mut().push((kept && still, read));
         })));
@@ -18795,7 +18788,9 @@ mod tests {
         let _guard = test_lock();
         let store = isolated_cli_store();
         let conn = open_or_init_cli().unwrap();
-        let owner = active_user_id(&conn).unwrap().expect("the fixture has an account");
+        let owner = active_user_id(&conn)
+            .unwrap()
+            .expect("the fixture has an account");
         assert_eq!(
             nonprofile_secret_owner(&conn).unwrap(),
             Some(owner),
@@ -18827,11 +18822,9 @@ mod tests {
 
         let nested = "server_srv_owner_aware_stale";
         plant(nested);
-        assert!(
-            resolve_active_credential_owner_aware(&store, nested)
-                .unwrap()
-                .is_none()
-        );
+        assert!(resolve_active_credential_owner_aware(&store, nested)
+            .unwrap()
+            .is_none());
         gone(nested);
 
         let legacy = "server_srv_legacy_only_stale";
@@ -18852,7 +18845,9 @@ mod tests {
 
         let no_account = "server_srv_no_account_stale";
         plant(no_account);
-        assert!(resolve_active_credential(&store, no_account).unwrap().is_none());
+        assert!(resolve_active_credential(&store, no_account)
+            .unwrap()
+            .is_none());
         gone(no_account);
 
         let checked = "server_srv_checked_stale";
@@ -18896,10 +18891,9 @@ mod tests {
                 blocked_vault_secret(&conn, key).unwrap().is_none(),
                 "{key} record stays after the legacy-only save"
             );
-            let read = vault_secret_blocked_read(key, &|read_key| {
-                get_optional_secret(&store, read_key)
-            })
-            .unwrap();
+            let read =
+                vault_secret_blocked_read(key, &|read_key| get_optional_secret(&store, read_key))
+                    .unwrap();
             assert_eq!(
                 read.as_ref().map(|value| value.as_str()),
                 Some("saved-again"),
