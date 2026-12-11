@@ -8257,11 +8257,9 @@ fn read_legacy_only_credential(
             }
         }
     })();
-    if matches!(outcome, Ok(None)) {
-        if cli_db_path().ok().is_some_and(|path| path.exists()) {
-            let conn = open_or_init_cli()?;
-            lift_stale_record_once_idle(publish, &conn, credential_id, &read_secret)?;
-        }
+    if matches!(outcome, Ok(None)) && cli_db_path().ok().is_some_and(|path| path.exists()) {
+        let conn = open_or_init_cli()?;
+        lift_stale_record_once_idle(publish, &conn, credential_id, &read_secret)?;
     }
     outcome
 }
@@ -14195,6 +14193,9 @@ mod tests {
     use rusqlite::params;
     use serde_json::json;
 
+    /// Record-present flag and the value a gap read returned.
+    type PublishGapSeen = std::rc::Rc<RefCell<Vec<(bool, Option<String>)>>>;
+
     #[test]
     fn credential_write_user_guard_refuses_a_different_active_account() {
         // Unbound write: always passes.
@@ -18669,8 +18670,7 @@ mod tests {
             .id;
         clear_user_session();
         let key = "server_srv_before_value";
-        let seen: std::rc::Rc<RefCell<Vec<(bool, Option<String>)>>> =
-            std::rc::Rc::new(RefCell::new(Vec::new()));
+        let seen: PublishGapSeen = std::rc::Rc::new(RefCell::new(Vec::new()));
         let seen_gap = seen.clone();
         BEFORE_VAULT_WRITE.set(Some(Box::new(move || {
             let store = CredentialStore::from_cache().unwrap();
@@ -18729,8 +18729,7 @@ mod tests {
             .id;
         clear_user_session();
         let key = "server_srv_before_value_nolock";
-        let seen: std::rc::Rc<RefCell<Vec<(bool, Option<String>)>>> =
-            std::rc::Rc::new(RefCell::new(Vec::new()));
+        let seen: PublishGapSeen = std::rc::Rc::new(RefCell::new(Vec::new()));
         let seen_gap = seen.clone();
         NO_FILE_LOCKS_IN_TEST.set(true);
         BEFORE_VAULT_WRITE.set(Some(Box::new(move || {
