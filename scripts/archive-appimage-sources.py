@@ -204,6 +204,9 @@ class Miss(Exception):
     timestamp, and the reason is named if none of them lists it."""
 
 
+class MissUnread(Miss):
+    """A search that could not be read completely (transient fetch
+    failures), as opposed to a completed search that found no match."""
 class NotFound(Refused):
     """The host answered HTTP 404/410 for the file: it has no such file."""
 
@@ -256,7 +259,8 @@ def os_series() -> str:
         if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', series):
             return series
         raise Refused(
-            f'AEROFTP_SOURCE_SERIES {forced!r} is not a usable Ubuntu series name: '
+            'AEROFTP_SOURCE_SERIES is not a usable Ubuntu series name '
+            '(expected a codename of letters, digits, dot, underscore or dash): '
             'cannot tell which Ubuntu series to search'
         )
     path = os.environ.get('AEROFTP_OS_RELEASE') or '/etc/os-release'
@@ -399,6 +403,8 @@ def verified_inrelease(root: str, pocket: str, series: str = '') -> str:
         signed, cleartext = Path(tmp) / 'InRelease', Path(tmp) / 'InRelease.cleartext'
         try:
             fetch(url, signed)
+        except Unavailable as e:
+            raise MissUnread(str(e)) from e
         except Refused as e:
             raise Miss(str(e)) from e
         done = subprocess.run(
@@ -458,9 +464,11 @@ def verified_sources(
     checked against the verified InRelease (SHA-256 and size, also for
     the canonical fallback), decompressed with `xz -dc` and parsed.
     Cached per run; a stanza pair seen twice maps to None. A transient
-    fetch failure is a Miss; a file the signed InRelease names but the
-    archive does not serve, or a hash or size mismatch against the
-    signed InRelease, refuses at once."""
+    fetch failure is an incomplete read (MissUnread); a file the signed
+    InRelease names but the root does not serve (404/410 on both the
+    by-hash and the canonical URL) is a Miss, so later pockets and
+    snapshots are still tried; a signature failure or a hash or size
+    mismatch of bytes that were served refuses at once."""
     discard_snapshot_caches_except(root)
     key = (root, pocket, component)
     if key in SOURCES_CACHE:
@@ -478,22 +486,26 @@ def verified_sources(
         try:
             fetch(url, path)
         except NotFound as e:
+            # The signed InRelease names this index but the root does not
+            # serve it: a search miss, so later pockets and snapshots are
+            # still tried. Signature, digest and size failures below stay
+            # hard refusals.
             if not by_hash:
-                raise Refused(
+                raise Miss(
                     f'Sources.xz at {url} is named by the signed InRelease for {pocket} but is not served: {e}'
                 ) from e
             url = f'{root}/dists/{pocket}/{component}/source/Sources.xz'
             try:
                 fetch(url, path)
-            except Unavailable as fallback_error:
-                raise Miss(str(fallback_error)) from fallback_error
-            except Refused as fallback_error:
-                raise Refused(
+            except NotFound as fallback_error:
+                raise Miss(
                     f'Sources.xz at {url} is named by the signed InRelease for {pocket} but is not served: '
                     f'{fallback_error}'
                 ) from fallback_error
+            except Unavailable as fallback_error:
+                raise MissUnread(str(fallback_error)) from fallback_error
         except Unavailable as e:
-            raise Miss(str(e)) from e
+            raise MissUnread(str(e)) from e
         except Refused as e:
             raise Refused(
                 f'Sources.xz at {url} is named by the signed InRelease for {pocket} but is not served: {e}'
@@ -560,14 +572,22 @@ def iter_located_in_root(
     the exact pair in one archive root, in search order: pockets in
     order, components in order within each pocket, hashes only from a
     verified InRelease signed for that pocket of `series`. Exhausting
-    the iterator raises Miss naming every pocket that did not list it,
-    even when it yielded a match a caller has set aside; a broken
-    signed link raises Refused at once and is never a Miss."""
+    the iterator raises Miss naming every pocket that did not list it
+    (MissUnread when any pocket could not be read at all), even when it
+    yielded a match a caller has set aside; a broken signed link (bad
+    signature, wrong identity, malformed signed data, hash or size
+    mismatch) raises Refused at once and is never a Miss."""
     misses: list[str] = []
+    unread: list[str] = []
     for pocket in pockets:
+        pocket_unread = False
         try:
             text = verified_inrelease(root, pocket, series)
             hashes = inrelease_hashes(text, root, pocket)
+        except MissUnread as e:
+            unread.append(str(e))
+            pocket_unread = True
+            continue
         except Miss as e:
             misses.append(str(e))
             continue
@@ -579,6 +599,10 @@ def iter_located_in_root(
                 continue
             try:
                 sources = verified_sources(root, pocket, component, entry, by_hash)
+            except MissUnread as e:
+                unread.append(str(e))
+                pocket_unread = True
+                continue
             except Miss as e:
                 misses.append(str(e))
                 continue
@@ -591,9 +615,12 @@ def iter_located_in_root(
             directory, checksums = signed_stanza(stanza, source, version, label)
             pocket_matched = True
             yield pocket, directory, component, checksums
-        if not pocket_matched:
+        if not pocket_matched and not pocket_unread:
             misses.append(f'no {source} {version} in the verified {pocket} index')
-    raise Miss('; '.join(misses) if misses else f'no pocket searched under {root}')
+    details = '; '.join(misses + unread) if (misses or unread) else f'no pocket searched under {root}'
+    if unread:
+        raise MissUnread(details)
+    raise Miss(details)
 
 
 def locate_in_root(
@@ -887,7 +914,22 @@ def launchpad_entries(source: str, version: str, series: str) -> tuple[list, str
                 f'{source} {version} ({context})'
             )
             break
-        url = next_url
+        # Rebuild the next request from the known API endpoint, the
+        # original filters and a validated pagination offset only: a
+        # credential or any other injected query parameter in a followed
+        # link never reaches the fetch boundary.
+        query = urllib.parse.parse_qs(parsed.query)
+        start = query.get('ws.start', [])
+        if len(start) != 1 or not re.fullmatch(r'[1-9][0-9]*', start[0]):
+            pagination_failure = (
+                f'the Launchpad getPublishedSources answer ({context}) has a malformed '
+                'next_collection_link'
+            )
+            break
+        url = (
+            f'{LAUNCHPAD_API}&source_name={urllib.parse.quote(source, safe="")}'
+            f'&version={urllib.parse.quote(version, safe="")}&ws.start={start[0]}'
+        )
     return entries, pagination_failure
 
 
@@ -931,6 +973,13 @@ def iter_signed_resolutions(
                     f'the current index in {pocket} listed it but its pool does not serve '
                     'a file it names'
                 ))
+        except MissUnread as miss:
+            if not found_current:
+                current_lead = 'the current indexes could not be read completely'
+                current_detail = str(miss)
+            else:
+                current_lead = 'current signed archive search did not yield a complete source'
+                current_detail = '; '.join(pool_notes)
         except Miss as miss:
             if not found_current:
                 current_detail = str(miss)
@@ -1011,6 +1060,9 @@ def iter_signed_resolutions(
                     # to the next matching directory under this same
                     # snapshot root, whose caches stay active.
                     yield Resolution(root, found_pocket, stamp, directory, checksums)
+            except MissUnread as e:
+                snapshot_problems.append(f'snapshot {stamp} ({root}/, pocket {pocket}) could not be read completely: {e}')
+                continue
             except Miss as e:
                 snapshot_problems.append(f'snapshot {stamp} ({root}/, pocket {pocket}): {e}')
                 continue

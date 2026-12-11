@@ -313,6 +313,47 @@ SIGNERS = {
 # No class-level skip for gpg, gpgv or xz: the Checks runner supplies them,
 # so their absence must fail visibly here rather than pass by skipping the
 # whole class.
+def make_signing_fixture(add_cleanup):
+    """Create the throwaway gpg home, signing keys and archive keyring.
+
+    `add_cleanup` is the caller's addClassCleanup: both cleanups are
+    registered before the key export, so a failed export (setUpClass
+    raises, unittest never calls tearDownClass) still releases the
+    temporary gnupg home and kills the agent.
+    """
+    gnupg_tmp = tempfile.TemporaryDirectory()
+    add_cleanup(gnupg_tmp.cleanup)
+    gnupg_home = Path(gnupg_tmp.name) / 'gnupg'
+    gnupg_home.mkdir()
+    gnupg_home.chmod(0o700)
+
+    def kill_gpg_agent():
+        subprocess.run(
+            ['gpg-connect-agent', 'killagent', '/bye'], capture_output=True,
+            env={**os.environ, 'GNUPGHOME': str(gnupg_home)},
+        )
+
+    add_cleanup(kill_gpg_agent)
+    for real, email in SIGNERS.values():
+        done = subprocess.run(
+            ['gpg', '--batch', '--pinentry-mode', 'loopback', '--passphrase', '',
+             '--homedir', str(gnupg_home), '--quick-generate-key',
+             f'{real} <{email}>', 'ed25519', 'sign', 'never'],
+            capture_output=True, text=True,
+        )
+        if done.returncode != 0:
+            raise AssertionError(f'cannot generate a throwaway signing key: {done.stderr.strip()}')
+    exported = subprocess.run(
+        ['gpg', '--batch', '--homedir', str(gnupg_home), '--export', SIGNERS['good'][1]],
+        capture_output=True, check=True,
+    )
+    # Only the good key is in the keyring the script is given: an
+    # InRelease signed with the bad key must not verify.
+    keyring = Path(gnupg_tmp.name) / 'ubuntu-archive-keyring.gpg'
+    keyring.write_bytes(exported.stdout)
+    return gnupg_tmp, gnupg_home, keyring
+
+
 class ArchiveAppImageSources(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -322,36 +363,39 @@ class ArchiveAppImageSources(unittest.TestCase):
                 'gpg, gpgv and xz are required to sign and verify the fixture archive; '
                 f'missing: {", ".join(missing)}'
             )
-        cls.gnupg_tmp = tempfile.TemporaryDirectory()
-        cls.gnupg_home = Path(cls.gnupg_tmp.name) / 'gnupg'
-        cls.gnupg_home.mkdir()
-        cls.gnupg_home.chmod(0o700)
-        for real, email in SIGNERS.values():
-            done = subprocess.run(
-                ['gpg', '--batch', '--pinentry-mode', 'loopback', '--passphrase', '',
-                 '--homedir', str(cls.gnupg_home), '--quick-generate-key',
-                 f'{real} <{email}>', 'ed25519', 'sign', 'never'],
-                capture_output=True, text=True,
-            )
-            if done.returncode != 0:
-                cls.tearDownClass()
-                raise AssertionError(f'cannot generate a throwaway signing key: {done.stderr.strip()}')
-        exported = subprocess.run(
-            ['gpg', '--batch', '--homedir', str(cls.gnupg_home), '--export', SIGNERS['good'][1]],
-            capture_output=True, check=True,
-        )
-        # Only the good key is in the keyring the script is given: an
-        # InRelease signed with the bad key must not verify.
-        cls.keyring = Path(cls.gnupg_tmp.name) / 'ubuntu-archive-keyring.gpg'
-        cls.keyring.write_bytes(exported.stdout)
+        cls.gnupg_tmp, cls.gnupg_home, cls.keyring = make_signing_fixture(cls.addClassCleanup)
 
-    @classmethod
-    def tearDownClass(cls):
-        subprocess.run(
-            ['gpg-connect-agent', 'killagent', '/bye'], capture_output=True,
-            env={**os.environ, 'GNUPGHOME': str(cls.gnupg_home)},
-        )
-        cls.gnupg_tmp.cleanup()
+    def test_a_failed_key_export_still_releases_the_fixture(self):
+        # The export is the last fallible step of make_signing_fixture; when
+        # it fails, both cleanups must already be registered, and running
+        # them (LIFO, as addClassCleanup does) must really release the
+        # temporary gnupg home: unittest skips tearDownClass after a failed
+        # setUpClass, so this is the only thing that kills the agent.
+        import unittest.mock
+        registered = []
+        created = []
+        real_run = subprocess.run
+        real_td = tempfile.TemporaryDirectory
+
+        def failing_run(cmd, *args, **kwargs):
+            if '--export' in cmd:
+                raise subprocess.CalledProcessError(2, cmd, stderr='forced export failure')
+            return real_run(cmd, *args, **kwargs)
+
+        def spy_td(*args, **kwargs):
+            td = real_td(*args, **kwargs)
+            created.append(td.name)
+            return td
+
+        with unittest.mock.patch('subprocess.run', failing_run), \
+                unittest.mock.patch('tempfile.TemporaryDirectory', spy_td):
+            with self.assertRaises(subprocess.CalledProcessError):
+                make_signing_fixture(registered.append)
+        self.assertEqual(len(registered), 2, "tmp cleanup and agent kill must be registered before the export")
+        self.assertEqual(len(created), 1)
+        for fn in reversed(registered):
+            fn()
+        self.assertFalse(os.path.exists(created[0]), "the cleanups must release the temporary gnupg home")
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1657,6 +1701,64 @@ class ArchiveAppImageSources(unittest.TestCase):
         # The followed second page was retried by the bounded fetch.
         self.assertEqual(len([u for u in launchpad_urls if 'ws.start=1' in u]), 4)
 
+    def test_an_invalid_series_override_is_refused_without_printing_its_value(self):
+        # A credential-shaped override is rejected by format, and the
+        # error names the variable and the expected shape, never the value.
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script(AEROFTP_SOURCE_SERIES='dummy-secret-series;oauth_token=x')
+        self.refused(result, r'AEROFTP_SOURCE_SERIES is not a usable Ubuntu series name')
+        self.assertNotIn('dummy-secret-series', result.stdout + result.stderr)
+
+    def test_a_signed_snapshot_whose_index_is_not_served_is_a_miss_for_a_later_snapshot(self):
+        # The first in-window snapshot serves a valid signed InRelease
+        # that names Sources.xz, but the file itself answers 404: that is
+        # a search miss, and the complete later snapshot must verify the
+        # pair. Signature, digest and size failures would stay fatal.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {
+                'libxi_1.8.orig.tar.gz': b'xi orig first snapshot',
+                'libxi_1.8-1build1.debian.tar.xz': b'xi debian first snapshot',
+            },
+            timestamp='20240101T000100Z', pocket='jammy-updates',
+        )
+        first_index = self.snapshot / '20240101T000100Z' / 'dists' / 'jammy-updates' / 'main' / 'source'
+        (first_index / 'Sources.xz').unlink()
+        by_hash = first_index / 'by-hash' / 'SHA256'
+        if by_hash.exists():
+            for f in by_hash.iterdir():
+                f.unlink()
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {
+                'libxi_1.8.orig.tar.gz': b'xi orig second snapshot',
+                'libxi_1.8-1build1.debian.tar.xz': b'xi debian second snapshot',
+            },
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature '
+            '(jammy-updates, snapshot 20240116T120000Z)',
+            result.stdout,
+        )
+        fetched = self.fetched()
+        self.assertIn(
+            'https://snapshot.ubuntu.com/ubuntu/20240101T000100Z/dists/jammy-updates/InRelease',
+            fetched,
+        )
+        # The unserved index of the first snapshot was attempted (and
+        # answered 404) before the search moved on.
+        self.assertIn(
+            'https://snapshot.ubuntu.com/ubuntu/20240101T000100Z/dists/jammy-updates/main/source/Sources.xz',
+            fetched,
+        )
+        self.assertIn(
+            'https://snapshot.ubuntu.com/ubuntu/20240116T120000Z/dists/jammy-updates/main/source/Sources.xz',
+            fetched,
+        )
+
     def test_a_launchpad_pagination_failure_is_named_and_no_followed_link_is_printed(self):
         # The collected jammy publication's January to February window
         # has no snapshot listing the pair, and the followed second
@@ -1670,7 +1772,7 @@ class ArchiveAppImageSources(unittest.TestCase):
             '?ws.op=getPublishedSources&exact_match=true&source_name=libxi'
             '&version=2%3A1.8-1build1&ws.start=1&oauth_token=dummy-secret-launchpad-page2'
         )
-        self.hang.write_text('dummy-secret-launchpad-page2\n')
+        self.hang.write_text('ws.start=1\n')
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
         result = self.run_script(STUB_LAUNCHPAD_MALFORMED_NEXT_LINK=secret_link)
         self.refused(
@@ -1683,7 +1785,12 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.assertNotIn(secret_link, result.stderr)
         self.assertEqual(self.record(), [])
         launchpad_urls = [u for u in self.fetched() if u.startswith('https://api.launchpad.net/')]
-        self.assertEqual(len([u for u in launchpad_urls if 'dummy-secret-launchpad-page2' in u]), 4)
+        # The followed link is rebuilt from the known endpoint, the
+        # original filters and a validated offset only: the injected
+        # credential never reaches the fetch boundary, while page 2 is
+        # still retried by the bounded fetch.
+        self.assertEqual(len([u for u in launchpad_urls if 'ws.start=1' in u]), 4)
+        self.assertNotIn('dummy-secret-launchpad-page2', ''.join(launchpad_urls))
 
     def test_a_nonmatching_first_page_with_a_failed_second_page_is_an_incomplete_search(self):
         # Page one carries only a noble publication, which the jammy
@@ -1704,6 +1811,19 @@ class ArchiveAppImageSources(unittest.TestCase):
         )
         self.assertNotIn('Launchpad lists no publication of it', result.stderr)
         self.assertEqual(self.record(), [])
+
+    def test_a_next_link_without_a_valid_ws_start_is_malformed(self):
+        # The next request is rebuilt from the known endpoint plus a
+        # validated ws.start offset only; a link that carries no usable
+        # offset is malformed, whatever else its query holds.
+        self.launchpad_publication('libxi', '2:1.8-1build1', series='jammy')
+        no_start = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=libxi&version=2%3A1.8-1build1&oauth_token=dummy-secret-no-start'
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script(STUB_LAUNCHPAD_MALFORMED_NEXT_LINK=no_start)
+        self.refused(result, r'has a malformed next_collection_link')
+        self.assertNotIn('dummy-secret-no-start', result.stdout + result.stderr)
+        launchpad_urls = [u for u in self.fetched() if u.startswith('https://api.launchpad.net/')]
+        self.assertNotIn('dummy-secret-no-start', ''.join(launchpad_urls))
 
     def test_a_malformed_next_collection_link_is_refused_with_the_page_named(self):
         # The stub serves `https://[` as the first page's
@@ -1909,6 +2029,11 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.refused(result, r'cannot prove gtk\+3\.0 3\.24\.33-1ubuntu2 from the signed Ubuntu archive chain')
         self.assertIn('https://archive.ubuntu.com/ubuntu/dists/jammy/InRelease', result.stderr)
         self.assertRegex(result.stderr, r'Launchpad lists no publication of it in the primary archive for series jammy')
+        # Every current InRelease request timed out: the search was
+        # incomplete, so the diagnostic says the indexes could not be
+        # read completely, not that they do not list the pair.
+        self.assertIn('the current indexes could not be read completely', result.stderr)
+        self.assertNotIn('the current indexes do not list it', result.stderr)
 
     def test_a_kept_pair_is_not_fetched_again(self):
         self.two_sources()

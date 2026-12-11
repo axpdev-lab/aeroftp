@@ -34,12 +34,31 @@ fi
 installed=()
 for package in "${candidates[@]}"; do
   query_status=0
-  query_output="$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' "$package" 2>/dev/null)" || query_status=$?
+  # ${binary:Package} keeps an architecture qualifier end to end: native
+  # Multi-Arch: same packages print libfoo:amd64 and foreign ones
+  # libfoo:i386, so the pin always names exactly what was queried.
+  query_output="$(dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package}\n' "$package" 2>/dev/null)" || query_status=$?
   if [ "$query_status" -eq 1 ]; then
     continue
   fi
   if [ "$query_status" -ne 0 ]; then
     echo "::error::Could not query installed status of AppImage dependency $package (dpkg-query exited $query_status)"
+    exit 1
+  fi
+  # A package dpkg still knows but that is not installed (rc, un, pn)
+  # is skipped as before. An installed package in an incomplete state
+  # (desired action i with a status other than i, or an error flag), on
+  # any line, fails the selection loudly: skipping it silently could
+  # leave a half-upgraded library in the bundle.
+  bad_state="$(printf '%s\n' "$query_output" | awk '
+    {
+      s = $1
+      if (s == "ii") next
+      desired = substr(s, 1, 1); err = substr(s, 2, 1); status = substr(s, 3, 1)
+      if ((desired == "i" && status != "i") || err ~ /[HUFWt]/) print s
+    }')"
+  if [ -n "$bad_state" ]; then
+    echo "::error::AppImage dependency $package is in dpkg state $bad_state, not a complete ii: refusing to select upgrades against a half-configured package"
     exit 1
   fi
   installed_package="$(printf '%s\n' "$query_output" | awk '$1 == "ii" { print $2 }')"

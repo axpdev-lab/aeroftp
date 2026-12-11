@@ -107,9 +107,15 @@ candidate_of() {
                                 if (pocket_parts[1] == series || pocket_parts[1] == series "-updates" || pocket_parts[1] == series "-security") eligible_pocket = 1
                             }
                         }
+                        # A Packages row counts only at a non-negative row
+                        # priority: with rows of mixed priority apt-cache
+                        # shows the block at the highest row priority, so
+                        # the block line alone cannot exclude a version
+                        # whose only official row is pinned below zero.
                         if (block != "" && $2 == "/var/lib/dpkg/status") saw_status = 1
-                        if (block != "" && $2 == "mirror+file:/etc/apt/apt-mirrors.txt" && eligible_pocket) official = 1
-                        if (block != "" && $2 != "/var/lib/dpkg/status" && eligible_pocket) {
+                        row_neg = ($1 + 0 < 0)
+                        if (block != "" && !row_neg && $2 == "mirror+file:/etc/apt/apt-mirrors.txt" && eligible_pocket) official = 1
+                        if (block != "" && !row_neg && $2 != "/var/lib/dpkg/status" && eligible_pocket) {
                             for (i = 1; i <= NF; i++) {
                                 host = $i
                                 sub(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//, "", host)

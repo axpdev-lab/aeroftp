@@ -277,6 +277,20 @@ def find_parsed_step(steps, name, source="build.yml"):
     return found[0]
 
 
+def assert_upgrade_step_recoverable(step, source, step_name):
+    """The first upgrade step must be recoverable (continue-on-error: true)
+    so the reselect step can run on its failed outcome; a blocking first
+    attempt would skip the retry, and a continue-on-error retry would mask
+    a failed recovery."""
+    if not isinstance(step, dict):
+        raise AssertionError(f"{source} step {step_name!r} must be a mapping")
+    if step.get("continue-on-error") is not True:
+        raise AssertionError(
+            f"{source} step {step_name!r} must set continue-on-error: true "
+            f"(got {step.get('continue-on-error')!r}) so a vanished pin can be reselected"
+        )
+
+
 def assert_no_continue_on_error(step, source, step_name):
     """Reject any parsed continue-on-error value except absent or Boolean false.
 
@@ -496,7 +510,11 @@ class TestWorkflowCachePolicy(unittest.TestCase):
                 self.assertNotEqual(other["with"].get("official-sources-only"), "true")
         self.assertIn("timeout-minutes: 13", upgrade_raw)
         parsed_steps = build_release_steps_parsed(load_parsed_yaml(content, "build.yml"))
-        for step_name in ("Select AppImage dependency upgrades", "Upgrade AppImage dependency closure"):
+        for step_name in (
+            "Select AppImage dependency upgrades",
+            "Refresh indexes and reselect vanished AppImage pins",
+            "Retry AppImage dependency upgrade with reselected pins",
+        ):
             assert_no_continue_on_error(
                 find_parsed_step(parsed_steps, step_name),
                 "build.yml",
@@ -524,7 +542,9 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             "matrix.target == 'linux' && steps.appimage-upgrade.outcome == 'failure'",
             "the reselect must run once, only after the upgrade step failed",
         )
-        self.assertIn("apt-get update", reselect["run"], "the retry must refresh the indexes first")
+        self.assertIn("sudo dpkg --configure -a", reselect["run"], "the retry must finish a half-configured dpkg before reselecting")
+        self.assertIn("sudo dpkg --audit", reselect["run"], "the retry must stop when dpkg still has unfinished work after --configure -a")
+        self.assertIn("sudo apt-get update --error-on=any", reselect["run"], "the retry must require a completely successful index refresh, not reuse a stale index")
         self.assertIn("appimage-select-upgrades.sh", reselect["run"], "the retry must reselect through the same script")
         self.assertEqual(
             retry["if"],
@@ -545,9 +565,13 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertLess(steps.index(reselect), steps.index(retry))
         self.assertLess(steps.index(retry), build_idx)
         parsed_steps = build_release_steps_parsed(load_parsed_yaml(content, "build.yml"))
+        # The first upgrade is the only recoverable step: continue-on-error
+        # lets the reselect run on its failed outcome. Every other AppImage
+        # step stays blocking, so a failed retry still fails the build.
+        upgrade_parsed = find_parsed_step(parsed_steps, "Upgrade AppImage dependency closure")
+        assert_upgrade_step_recoverable(upgrade_parsed, "build.yml", "Upgrade AppImage dependency closure")
         for step_name in (
             "Select AppImage dependency upgrades",
-            "Upgrade AppImage dependency closure",
             "Refresh indexes and reselect vanished AppImage pins",
             "Retry AppImage dependency upgrade with reselected pins",
         ):
@@ -585,6 +609,8 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertIn("export LC_ALL=C", run)
         self.assertIn('if ! dependency_list="$(apt-cache depends --recurse', run)
         self.assertIn("${db:Status-Abbrev}", run)
+        self.assertIn("${binary:Package}", run, "the pin must keep the architecture qualifier")
+        self.assertIn('is in dpkg state $bad_state, not a complete ii', run, "an incomplete installed package must fail the selection")
         self.assertRegex(
             run,
             r'source ".*appimage-apt-candidate\.sh"',
@@ -662,6 +688,42 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             "a literal packages list must not satisfy the exact-output check",
         )
 
+    def test_appimage_upgrade_step_must_be_recoverable(self):
+        """The shared check must accept exactly continue-on-error: true and
+        reject an absent key, Boolean false and the ${{ true }} expression,
+        on synthetic steps as well as on build.yml itself."""
+        template = """
+jobs:
+  build-and-release:
+    steps:
+      - name: Upgrade AppImage dependency closure
+CONTINUE_LINE
+"""
+        for label, line in (
+            ("absent", ""),
+            ("boolean false", "        continue-on-error: false"),
+            ("expression", "        continue-on-error: ${{ true }}"),
+        ):
+            with self.subTest(continue_on_error=label):
+                snippet = template.replace("CONTINUE_LINE", line)
+                parsed = load_parsed_yaml(snippet, f"synthetic build.yml (upgrade {label} continue-on-error)")
+                step = find_parsed_step(
+                    build_release_steps_parsed(parsed, "synthetic build.yml"),
+                    "Upgrade AppImage dependency closure",
+                    "synthetic build.yml",
+                )
+                with self.assertRaises(AssertionError) as ctx:
+                    assert_upgrade_step_recoverable(step, "synthetic build.yml", "Upgrade AppImage dependency closure")
+                self.assertIn("continue-on-error", str(ctx.exception))
+        snippet = template.replace("CONTINUE_LINE", "        continue-on-error: true")
+        parsed = load_parsed_yaml(snippet, "synthetic build.yml (upgrade continue-on-error true)")
+        step = find_parsed_step(
+            build_release_steps_parsed(parsed, "synthetic build.yml"),
+            "Upgrade AppImage dependency closure",
+            "synthetic build.yml",
+        )
+        assert_upgrade_step_recoverable(step, "synthetic build.yml", "Upgrade AppImage dependency closure")
+
     def test_appimage_steps_reject_continue_on_error_expression(self):
         """A parsed continue-on-error of ${{ true }} must be rejected for both
         AppImage steps: it is a string after parsing, not Boolean false, so
@@ -674,7 +736,11 @@ jobs:
       - name: STEPNAME
 CONTINUE_LINE
 """
-        for step_name in ("Select AppImage dependency upgrades", "Upgrade AppImage dependency closure"):
+        for step_name in (
+            "Select AppImage dependency upgrades",
+            "Refresh indexes and reselect vanished AppImage pins",
+            "Retry AppImage dependency upgrade with reselected pins",
+        ):
             with self.subTest(step=step_name, continue_on_error="${{ true }}"):
                 snippet = template.replace("STEPNAME", step_name).replace(
                     "CONTINUE_LINE", "        continue-on-error: ${{ true }}"
@@ -1146,7 +1212,7 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "if os.environ.get('FIXTURE_FAIL') == '1' and sys.argv[1] == 'depends':\n"
             "    sys.exit(100)\n"
             "if sys.argv[1] == 'depends':\n"
-            "    print('libolder\\nlibequal\\nlibnewer\\nlibthirdparty\\nlibsecurity\\nlibnoeligible\\nlibnegpin\\nlibuninstalled')\n"
+            "    print('libolder\\nlibequal\\nlibnewer\\nlibthirdparty\\nlibsecurity\\nlibnoeligible\\nlibnegpin\\nlibnegpinrow\\nlibfoo:i386\\nlibuninstalled')\n"
             "elif sys.argv[1] == 'policy':\n"
             "    pkg = sys.argv[-1]\n"
             "    data = {\n"
@@ -1199,6 +1265,19 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "            ' *** 1.0 100',\n"
             "            '        100 /var/lib/dpkg/status',\n"
             "        ]),\n"
+            "        'libnegpinrow': ('1.0', '2.0', [\n"
+            "            '     2.0 500',\n"
+            "            '        -10 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "            '        500 https://ppa.launchpadcontent.net/aeroftp-fixture/ubuntu jammy/main amd64 Packages',\n"
+            "            ' *** 1.0 100',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libfoo:i386': ('1.0', '1.1', [\n"
+            "            '     1.1 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main i386 Packages',\n"
+            "            ' *** 1.0 100',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
             "        'libuninstalled': ('(none)', '1.1', [\n"
             "            '     1.1 500',\n"
             "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
@@ -1222,11 +1301,11 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "if os.environ.get('FIXTURE_DPKG_EXIT_2') == '1':\n"
             "    sys.exit(2)\n"
             "pkg = sys.argv[-1]\n"
-            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1', 'libthirdparty': '1.0', 'libsecurity': '1.0', 'libnoeligible': '1.0', 'libnegpin': '1.0'}\n"
+            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1', 'libthirdparty': '1.0', 'libsecurity': '1.0', 'libnoeligible': '1.0', 'libnegpin': '1.0', 'libnegpinrow': '1.0', 'libfoo:i386': '1.0'}\n"
             "if pkg not in versions:\n"
             "    sys.exit(1)\n"
-            "if any('${db:Status-Abbrev}' in arg for arg in sys.argv):\n"
-            "    print(f'ii  {pkg}')\n"
+            "if any('${db:Status-Abbrev}' in arg or '${binary:Package}' in arg for arg in sys.argv):\n"
+            "    print(f'{os.environ.get(\"FIXTURE_DPKG_STATE\", \"ii\")}  {pkg}')\n"
             "elif any('${Version}' in arg for arg in sys.argv):\n"
             "    print(versions[pkg])\n",
             encoding="utf-8",
@@ -1279,8 +1358,15 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             # Candidate 3.0; its official 2.0 carries priority -10, which
             # apt_preferences(5) treats as never installable, so the
             # selector must emit nothing for it, not a mandatory 2.0 pin.
-            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libolder=1.1 libsecurity=1.1\n")
-            self.assertIn("AppImage dependency upgrades: 2 of 7 installed packages", done.stdout)
+            # libnegpinrow is the real apt-cache shape for a negatively
+            # pinned official row beside a positive PPA row: the block
+            # shows the highest row priority (500) while the official row
+            # itself is -10, so only the row priority can exclude the
+            # version and nothing is emitted.
+            # libfoo:i386 is a foreign-architecture package: the pin must
+            # keep the :i386 qualifier end to end.
+            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libfoo:i386=1.1 libolder=1.1 libsecurity=1.1\n")
+            self.assertIn("AppImage dependency upgrades: 3 of 9 installed packages", done.stdout)
 
     def test_policy_failure_after_valid_output_is_a_package_specific_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1319,6 +1405,35 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             done = self.run_resolver(env)
             self.assertNotEqual(done.returncode, 0, done.stdout)
             self.assertFalse(output.exists() and "packages=" in output.read_text(encoding="utf-8"))
+
+    def test_an_incomplete_installed_state_stops_the_resolver(self):
+        """An installed package in an incomplete dpkg state (half-installed
+        iH, unpacked iU, half-configured iF) must fail the selection loudly
+        instead of being skipped silently: a silent skip could bundle a
+        half-upgraded library.
+        """
+        for state in ("iH", "iU", "iF"):
+            with self.subTest(state=state):
+                with tempfile.TemporaryDirectory() as tmp:
+                    output, env = self.fixture(Path(tmp))
+                    env["FIXTURE_DPKG_STATE"] = state
+                    done = self.run_resolver(env)
+                    self.assertNotEqual(done.returncode, 0, done.stdout)
+                    self.assertIn(f"is in dpkg state {state}, not a complete ii", done.stdout)
+                    self.assertFalse(output.exists() and "packages=" in output.read_text(encoding="utf-8"))
+
+    def test_a_removed_or_unknown_package_is_skipped_not_fatal(self):
+        """dpkg-query exits 0 for packages it still knows that are not
+        installed (rc, un, pn): the dependency closure can contain them, and
+        they must be skipped exactly as before, not fail the build.
+        """
+        for state in ("rc", "un", "pn"):
+            with self.subTest(state=state):
+                with tempfile.TemporaryDirectory() as tmp:
+                    output, env = self.fixture(Path(tmp))
+                    env["FIXTURE_DPKG_STATE"] = state
+                    done = self.run_resolver(env)
+                    self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_dpkg_query_error_stops_resolver_without_packages_output(self):
         with tempfile.TemporaryDirectory() as tmp:
