@@ -788,7 +788,10 @@ impl KDriveProvider {
             .map_err(|e| ProviderError::ConnectionFailed(format!("Build request failed: {}", e)))?;
         send_with_retry(&self.client, request, &HttpRetryConfig::default())
             .await
-            .map_http_err(|e| ProviderError::ConnectionFailed(format!("Request failed: {}", e)))
+            .map_http_err(|e| {
+                // Without the URL: an upload session's token is in its path.
+                ProviderError::ConnectionFailed(format!("Request failed: {}", e.without_url()))
+            })
     }
 
     /// KD-004: Send a POST request with automatic retry on 429/5xx
@@ -808,7 +811,10 @@ impl KDriveProvider {
             .map_err(|e| ProviderError::ConnectionFailed(format!("Build request failed: {}", e)))?;
         send_with_retry(&self.client, request, &HttpRetryConfig::default())
             .await
-            .map_http_err(|e| ProviderError::ConnectionFailed(format!("Request failed: {}", e)))
+            .map_http_err(|e| {
+                // Without the URL: an upload session's token is in its path.
+                ProviderError::ConnectionFailed(format!("Request failed: {}", e.without_url()))
+            })
     }
 
     /// KD-004: Send a DELETE request with automatic retry on 429/5xx
@@ -821,7 +827,10 @@ impl KDriveProvider {
             .map_err(|e| ProviderError::ConnectionFailed(format!("Build request failed: {}", e)))?;
         send_with_retry(&self.client, request, &HttpRetryConfig::default())
             .await
-            .map_http_err(|e| ProviderError::ConnectionFailed(format!("Request failed: {}", e)))
+            .map_http_err(|e| {
+                // Without the URL: an upload session's token is in its path.
+                ProviderError::ConnectionFailed(format!("Request failed: {}", e.without_url()))
+            })
     }
 
     fn api_url_v2(&self, path: &str) -> String {
@@ -2660,6 +2669,10 @@ impl KDriveProvider {
                 "The kDrive chunk upload host is not an HTTPS infomaniak.com address".to_string(),
             ));
         }
+        // A chunk on disk is read twice, once here and once as the request
+        // body: the hash must be in hand to check kDrive's receipt, and
+        // holding the chunk in memory instead would cost up to a whole chunk
+        // of RAM for each one in flight.
         let mut hasher = xxhash_rust::xxh3::Xxh3::new();
         body.digest_with(|bytes| hasher.update(bytes)).await?;
         let sent = kdrive_hex(hasher.digest());
@@ -2694,7 +2707,9 @@ impl KDriveProvider {
             |error| {
                 super::http_send_error(error, |error| {
                     ProviderError::ConnectionFailed(format!(
-                        "Chunk {number} upload request failed: {error}"
+                        "Chunk {number} upload request failed: {}",
+                        // The session token is in the chunk URL's path.
+                        error.without_url()
                     ))
                 })
             },
@@ -2729,21 +2744,34 @@ impl KDriveProvider {
     /// Close `session` once every chunk is in, then compare the hash kDrive
     /// stored with the one the chunks sent make. A file that does not match
     /// is moved to the kDrive trash: `conflict=version` would otherwise keep
-    /// the altered bytes as the file's current version.
+    /// the altered bytes as the file's current version. The trash takes the
+    /// whole file, its earlier versions included (rclone does the same): the
+    /// API has no call that drops one version and keeps the others.
+    ///
+    /// A session that is refused before it closes (receipts that do not
+    /// cover each chunk once, a finish kDrive turns down) is cancelled here,
+    /// so neither caller leaves it open.
     async fn finish_chunk_session(
         &self,
         session: &KDriveChunkSession,
         parts: &[UploadedPart],
     ) -> Result<(), ProviderError> {
+        const FINISH: &str = "The kDrive upload session finish";
         let count = kdrive_chunk_count(session.total, session.part);
-        let each_once_in_order = parts.len() as u64 == count
+        // The transfer graph may hand the receipts in the order the chunks
+        // completed; kDrive assembles the file by chunk number, so they are
+        // read in that order, and each number must appear once.
+        let mut parts = parts.to_vec();
+        parts.sort_by_key(|part| part.part_number);
+        let each_once = parts.len() as u64 == count
             && parts
                 .iter()
                 .enumerate()
                 .all(|(index, part)| u64::from(part.part_number) == index as u64 + 1);
-        if !each_once_in_order {
+        if !each_once {
+            self.drop_chunk_session(session).await;
             return Err(ProviderError::TransferFailed(format!(
-                "kDrive session of {count} chunks: {} receipts, not one per chunk in order",
+                "kDrive session of {count} chunks: {} receipts, not one for each chunk; the session was cancelled",
                 parts.len()
             )));
         }
@@ -2751,26 +2779,57 @@ impl KDriveProvider {
             "/upload/session/{}/finish",
             urlencoding::encode(&session.token)
         ));
-        let resp = self
-            .post_with_retry(&url, "application/json", Vec::new())
-            .await?;
-        let status = resp.status();
-        let text = Self::answer_text(resp).await?;
-        let finished = match Self::answer_data::<SessionFinished>(&text) {
-            Some(finished) if status.is_success() => finished,
-            _ => {
-                return Err(api_failure(
-                    "Upload session finish failed",
-                    Some(status),
-                    &text,
-                ))
+        // Sent once, never retried: a finish kDrive applied whose answer was
+        // lost would meet a closed session the second time, and a written
+        // file would be reported as failed without being compared.
+        let sent = self
+            .client
+            .post(&url)
+            .header(AUTHORIZATION, self.auth_header()?)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Vec::new())
+            .send()
+            .await;
+        let resp = match sent {
+            Ok(resp) => resp,
+            Err(e) => {
+                // Without the URL: the session token is in its path.
+                let error = super::change_send_error(e, FINISH);
+                if !super::was_applied(&error) {
+                    self.drop_chunk_session(session).await;
+                }
+                return Err(error);
             }
+        };
+        let status = resp.status();
+        if let Some(error) = super::gateway_left_unknown(status, FINISH) {
+            return Err(error);
+        }
+        let text = Self::answer_text(resp)
+            .await
+            .map_err(|e| super::sent_change_unconfirmed(e, FINISH))?;
+        if !status.is_success() {
+            self.drop_chunk_session(session).await;
+            return Err(api_failure(
+                "Upload session finish failed",
+                Some(status),
+                &text,
+            ));
+        }
+        let Some(finished) = Self::answer_data::<SessionFinished>(&text) else {
+            return Err(super::applied_unconfirmed(format!(
+                "{FINISH} was accepted ({status}), but its answer names no file: list the folder again before trying again"
+            )));
         };
         let stored = match finished.file.hash {
             Some(hash) => Some(hash),
             None => self.stored_hash(finished.file.id).await,
         };
         let Some((stored, nested)) = stored.as_deref().and_then(kdrive_parse_hash) else {
+            kdrive_log(&format!(
+                "Upload session finished, file {} not compared: kDrive gave no hash AeroFTP can read",
+                finished.file.id
+            ));
             return Ok(());
         };
         let chunk_hashes: Vec<String> = parts.iter().map(|part| part.etag.clone()).collect();
@@ -2779,7 +2838,11 @@ impl KDriveProvider {
         } else if chunk_hashes.len() == 1 {
             chunk_hashes[0].clone()
         } else {
-            // A plain hash for a file of several chunks: nothing to compare.
+            kdrive_log(&format!(
+                "Upload session finished, file {} not compared: a plain hash for {} chunks",
+                finished.file.id,
+                chunk_hashes.len()
+            ));
             return Ok(());
         };
         if expected == stored {
@@ -2797,7 +2860,7 @@ impl KDriveProvider {
             )),
         }
         Err(ProviderError::TransferFailed(format!(
-            "kDrive stored the file with hash {stored}, the chunks sent make {expected}: the file was moved to the kDrive trash"
+            "kDrive stored the file with hash {stored}, the chunks sent make {expected}: the file was moved to the kDrive trash, with its earlier versions"
         )))
     }
 
@@ -2874,6 +2937,9 @@ impl KDriveProvider {
                 Ok((part, len)) => {
                     parts.push(part);
                     sent += len;
+                    // Once per chunk: the count is of bytes kDrive confirmed
+                    // with a matching hash, not of bytes handed to the socket,
+                    // which a failed chunk would have to take back.
                     progress.report(sent);
                 }
                 Err(e) => {
@@ -5230,6 +5296,8 @@ mod tests {
         foreign_host: bool,
         /// Refuse the start as kDrive refuses a write in its root.
         refuse_start: bool,
+        /// Answer the finish with this status instead of closing the session.
+        finish_status: Option<u16>,
     }
 
     /// What the double saw: every request as `METHOD path`, the start's JSON,
@@ -5296,6 +5364,13 @@ mod tests {
                             ok(serde_json::json!({ "hash": format!("xxh3:{hash}") }))
                         }
                         ("POST", "/3/drive/987654/upload/session/tok/finish") => {
+                            if let Some(code) = double.finish_status {
+                                return (
+                                    axum::http::StatusCode::from_u16(code).unwrap(),
+                                    r#"{"result":"error","error":{"code":"session_error","description":"refused"}}"#,
+                                )
+                                    .into_response();
+                            }
                             // kDrive assembles the file by chunk number, whatever
                             // order the chunks arrived in, and a chunk sent again
                             // replaces the earlier one.
@@ -5551,7 +5626,33 @@ mod tests {
             .expect_err("a missing chunk");
         assert!(matches!(err, ProviderError::TransferFailed(_)), "{err:?}");
         assert!(!requests(&log).iter().any(|r| r.ends_with("/finish")));
+        // A session refused before it closes is cancelled, not left open.
+        assert!(requests(&log)
+            .iter()
+            .any(|r| r == "DELETE /2/drive/987654/upload/session/tok"));
+    }
 
+    /// A session of two chunks sent through the graph, `last` first, its
+    /// receipts handed to the finish as `receipts` orders them.
+    async fn graph_session_of_two(
+        double: SessionDouble,
+        receipts: impl FnOnce(UploadedPart, UploadedPart) -> Vec<UploadedPart>,
+    ) -> (
+        Result<(), ProviderError>,
+        std::sync::Arc<std::sync::Mutex<SessionLog>>,
+    ) {
+        let (mut provider, log) = provider_on_kdrive_sessions(double).await;
+        let total = KDRIVE_CHUNK_SIZE + 5;
+        let file = sparse_file(total);
+        let source = file.path().to_str().unwrap();
+        let handle = provider
+            .begin_multipart_upload("/big.bin", total, None, Some(source))
+            .await
+            .expect("begin");
+        let last = provider
+            .upload_part(&handle, 2, vec![0; 5])
+            .await
+            .expect("last chunk");
         let first = provider
             .upload_part_body(
                 &handle,
@@ -5560,10 +5661,121 @@ mod tests {
             )
             .await
             .expect("first chunk");
-        provider
-            .complete_multipart_upload(handle, vec![first, last])
+        let result = provider
+            .complete_multipart_upload(handle, receipts(first, last))
+            .await;
+        (result, log)
+    }
+
+    fn finishes(log: &std::sync::Mutex<SessionLog>) -> usize {
+        requests(log)
+            .iter()
+            .filter(|r| r.ends_with("/finish"))
+            .count()
+    }
+
+    fn cancelled(log: &std::sync::Mutex<SessionLog>) -> bool {
+        requests(log)
+            .iter()
+            .any(|r| r == "DELETE /2/drive/987654/upload/session/tok")
+    }
+
+    #[tokio::test]
+    async fn the_finish_reads_the_receipts_by_chunk_number() {
+        let (result, log) =
+            graph_session_of_two(SessionDouble::default(), |first, last| vec![last, first]).await;
+        result.expect("receipts in completion order");
+        assert_eq!(finishes(&log), 1);
+        assert!(!cancelled(&log));
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_repeated_receipt_cancels_the_session_unfinished() {
+        type Pick = fn(UploadedPart, UploadedPart) -> Vec<UploadedPart>;
+        let cases: [(&str, Pick); 3] = [
+            ("missing", |first, _| vec![first]),
+            ("repeated", |first, _| vec![first.clone(), first]),
+            ("first missing", |_, last| vec![last]),
+        ];
+        for (tag, pick) in cases {
+            let (result, log) = graph_session_of_two(SessionDouble::default(), pick).await;
+            let err = result.expect_err(tag);
+            assert!(
+                matches!(&err, ProviderError::TransferFailed(m) if m.contains("not one for each chunk")),
+                "{tag}: {err:?}"
+            );
+            assert_eq!(finishes(&log), 0, "{tag}");
+            assert!(cancelled(&log), "{tag}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_finish_is_sent_once_and_cancels_the_session() {
+        let double = SessionDouble {
+            finish_status: Some(500),
+            ..SessionDouble::default()
+        };
+        let (result, log) = graph_session_of_two(double, |first, last| vec![first, last]).await;
+        let err = result.expect_err("a refused finish");
+        assert!(!super::super::was_applied(&err), "{err:?}");
+        assert_eq!(finishes(&log), 1, "a 500 on the finish is not sent again");
+        assert!(cancelled(&log));
+    }
+
+    #[tokio::test]
+    async fn a_finish_a_gateway_answered_is_unconfirmed_and_left_alone() {
+        let double = SessionDouble {
+            finish_status: Some(502),
+            ..SessionDouble::default()
+        };
+        let (result, log) = graph_session_of_two(double, |first, last| vec![first, last]).await;
+        let err = result.expect_err("a gateway answer");
+        assert!(super::super::was_applied(&err), "{err:?}");
+        assert_eq!(finishes(&log), 1);
+        // kDrive may have closed the session and written the file: a cancel
+        // could undo what it applied.
+        assert!(!cancelled(&log));
+    }
+
+    /// The session token sits in the path of the chunk, finish and cancel
+    /// URLs; a request that cannot reach the server must not print it.
+    #[tokio::test]
+    async fn a_failed_session_request_keeps_the_token_out_of_its_error() {
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.api_base_override = Some(closed.clone());
+        let token = "SESSIONTOKEN0123456789";
+        let total = KDRIVE_CHUNK_SIZE + 5;
+        let session = KDriveChunkSession {
+            token: token.to_string(),
+            upload_url: closed,
+            part: KDRIVE_CHUNK_SIZE,
+            total,
+        };
+        let chunk = provider
+            .send_chunk(&session, 2, PartBody::owned(vec![0; 5]))
             .await
-            .expect("finish");
+            .expect_err("chunk to a closed port");
+        let parts = [1, 2].map(|part_number| UploadedPart {
+            part_number,
+            etag: "00".to_string(),
+        });
+        let finish = provider
+            .finish_chunk_session(&session, &parts)
+            .await
+            .expect_err("finish to a closed port");
+        let cancel = provider
+            .cancel_chunk_session(&session)
+            .await
+            .expect_err("cancel to a closed port");
+        for (what, err) in [("chunk", chunk), ("finish", finish), ("cancel", cancel)] {
+            let text = format!("{err} {err:?}");
+            assert!(!text.contains(token), "{what}: {text}");
+        }
     }
 
     #[test]
