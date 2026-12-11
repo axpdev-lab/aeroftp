@@ -2268,9 +2268,6 @@ thread_local! {
     /// the SHA-256 of the secret.
     static PUBLISH_TOKEN: std::cell::RefCell<Option<(String, String)>> =
         const { std::cell::RefCell::new(None) };
-    /// The last fallback read on this thread hid a vault value that was
-    /// present, because a publication record covered it.
-    static FALLBACK_WITHHELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn publish_exclusive_held() -> bool {
@@ -2293,14 +2290,6 @@ fn publish_token_for(key: &str) -> Option<String> {
             .as_ref()
             .and_then(|(stored_key, token)| (stored_key == key).then(|| token.clone()))
     })
-}
-
-fn note_fallback_withheld(withheld: bool) {
-    FALLBACK_WITHHELD.with(|flag| flag.set(withheld));
-}
-
-fn fallback_was_withheld() -> bool {
-    FALLBACK_WITHHELD.with(|flag| flag.get())
 }
 
 /// Cross-process lock serializing one credential publish (the vault write of
@@ -4056,12 +4045,25 @@ fn relocate_secret_key_dual(
     if relocation.inserted {
         let secret = match store {
             Some(store) => {
-                read_credential_with_fallback(conn, store, root_key, source_user_id, source_key)
+                let read_secret = |key: &str| get_optional_secret(store, key);
+                read_credential_with_fallback_checked(
+                    conn,
+                    root_key,
+                    source_user_id,
+                    source_key,
+                    &read_secret,
+                )
             }
-            None => get_user_credential_for(conn, root_key, source_user_id, source_key),
+            // No vault on this path. A missing partition row is absent even
+            // when an earlier read on this thread hid some other vault value.
+            None => match get_user_credential_for(conn, root_key, source_user_id, source_key) {
+                Ok(Some(secret)) => Ok(CheckedRow::Value(secret)),
+                Ok(None) => Ok(CheckedRow::Absent),
+                Err(error) => Err(error),
+            },
         };
         match secret {
-            Ok(None)
+            Ok(CheckedRow::Withheld) | Ok(CheckedRow::Absent)
                 if another_account_holds_row(conn, source_user_id, source_key).unwrap_or(true) =>
             {
                 // Another account's row makes this absence ambiguous: report
@@ -4069,18 +4071,18 @@ fn relocate_secret_key_dual(
                 tracing::warn!("Relocate: {source_key} is withheld by another account");
                 copied = false;
             }
-            Ok(None) if fallback_was_withheld() => {
+            Ok(CheckedRow::Withheld) => {
                 // A publication record is hiding a vault value that is still
                 // there. A Move must not delete that source.
                 tracing::warn!("Relocate: {source_key} is withheld by a publish record");
                 copied = false;
             }
-            Ok(None) => {}
+            Ok(CheckedRow::Absent) => {}
             Err(e) => {
                 tracing::warn!("Relocate: {source_key} could not be read: {e}");
                 copied = false;
             }
-            Ok(Some(secret)) => {
+            Ok(CheckedRow::Value(secret)) => {
                 // Vault stays in sync (source of truth + fallback + downgrade safe),
                 // except for a target's private token: the vault key of that
                 // name is the legacy owner's, so the target's row alone holds it.
@@ -7194,10 +7196,12 @@ fn checked_row(
 
 /// The row `key` of `user_id` as a reader may use it ([`read_checked_row`]).
 pub(crate) enum CheckedRow {
-    /// No row.
+    /// No row, or a vault read that found nothing to copy.
     Absent,
     /// A row that may be another account's copy, which reads as absent and
-    /// whose vault key is that account's too ([`checked_row`]).
+    /// whose vault key is that account's too ([`checked_row`]). The guarded
+    /// vault read uses the same variant when a publication record is hiding
+    /// a value that is still there. A relocation must not delete either.
     Withheld,
     Value(Zeroizing<String>),
 }
@@ -7448,26 +7452,38 @@ fn unblock_vault_secret(conn: &Connection, key: &str, expected: &str) -> Result<
 /// thread blocks the try, so those readers lift after they drop it. Without
 /// file locks the try proves nothing, so the record stays. Any other key,
 /// and a missing record, reads through.
+fn vault_secret_blocked_read_checked(
+    conn: &Connection,
+    key: &str,
+    read_secret: &SecretReader<'_>,
+) -> Result<CheckedRow, String> {
+    let as_row = |value: Option<Zeroizing<String>>| match value {
+        Some(value) => CheckedRow::Value(value),
+        None => CheckedRow::Absent,
+    };
+    if !publication_record_applies(key) {
+        return Ok(as_row(read_secret(key)?));
+    }
+    let value = read_secret(key)?;
+    let Some(recorded) = blocked_vault_secret(conn, key)? else {
+        return Ok(as_row(value));
+    };
+    if value.is_some() {
+        // The value is still in the vault. The record is hiding it, which is
+        // not the same as the key being absent.
+        Ok(CheckedRow::Withheld)
+    } else {
+        lift_idle_blocked_record(conn, key, &recorded, read_secret)?;
+        Ok(CheckedRow::Absent)
+    }
+}
+
 fn vault_secret_blocked_read_with(
     conn: &Connection,
     key: &str,
     read_secret: &SecretReader<'_>,
 ) -> Result<Option<Zeroizing<String>>, String> {
-    if !publication_record_applies(key) {
-        return read_secret(key);
-    }
-    let value = read_secret(key)?;
-    let Some(recorded) = blocked_vault_secret(conn, key)? else {
-        return Ok(value);
-    };
-    if value.is_some() {
-        // The value is still in the vault. The record is hiding it, which is
-        // not the same as the key being absent.
-        note_fallback_withheld(true);
-    } else {
-        lift_idle_blocked_record(conn, key, &recorded, read_secret)?;
-    }
-    Ok(None)
+    Ok(vault_secret_blocked_read_checked(conn, key, read_secret)?.value())
 }
 
 /// Drop `key`'s record after a read found the vault empty, and only then.
@@ -7631,13 +7647,17 @@ pub(crate) fn vault_write_is_owner(user_id: Option<i64>) -> bool {
 /// Reader-fallback net (sec 3.3), engine form: prefer the per-user encrypted
 /// store, falling back to the legacy vault only when its per-user row is absent.
 /// A locked partition refuses access; MUV-6 drops the fallback once purged.
-fn read_credential_with_fallback_inner(
+/// [`CheckedRow::Withheld`] is a publication record hiding a vault value that
+/// is still there. [`CheckedRow::Absent`] is a true miss. A row another
+/// account holds is also `Absent` here: the caller that must not delete that
+/// source checks the row itself.
+fn read_credential_with_fallback_checked(
     conn: &Connection,
     root_key: &[u8; 32],
     user_id: i64,
     credential_id: &str,
     read_secret: &SecretReader<'_>,
-) -> Result<Option<Zeroizing<String>>, String> {
+) -> Result<CheckedRow, String> {
     // The publish lock's shared side, held until the row re-check below: a
     // credential publish either finished before this read or waits for it,
     // so the vault value and the rows are seen at one point in time. The
@@ -7648,12 +7668,12 @@ fn read_credential_with_fallback_inner(
         if let Some(value) =
             read_checked_row_with(conn, root_key, user_id, credential_id, read_secret)?.value()
         {
-            return Ok(Some(value));
+            return Ok(CheckedRow::Value(value));
         }
         // Another account's private token lives in its partition alone: the vault
         // key of that name is the legacy owner's ([`private_token_user`]).
         if vault_copy_is_another_accounts(conn, user_id, credential_id)? {
-            return Ok(None);
+            return Ok(CheckedRow::Absent);
         }
         // A key the generic save writes to the vault and to the saving account's
         // row at once (`muv3_credential_type`): when another account holds a row
@@ -7664,27 +7684,41 @@ fn read_credential_with_fallback_inner(
         if muv3_credential_type(credential_id).is_some()
             && another_account_holds_row(conn, user_id, credential_id)?
         {
-            return Ok(None);
+            return Ok(CheckedRow::Absent);
         }
         // A vault value a failed import sweep could not remove is recorded in
         // the partition: while the record exists the key reads as absent,
         // whatever the value became. A value already gone lifts the record
-        // once this shared guard, and any outer one, is gone.
-        let value = vault_secret_blocked_read_with(conn, credential_id, read_secret)?;
+        // once this shared guard, and any outer one, is gone. A value still
+        // there is `Withheld`, not `Absent`.
+        let value = vault_secret_blocked_read_checked(conn, credential_id, read_secret)?;
         // Second check after the read: it discards the value if a row of
         // another account appears during the reading.
-        if value.is_some()
+        if matches!(value, CheckedRow::Value(_))
             && muv3_credential_type(credential_id).is_some()
             && another_account_holds_row(conn, user_id, credential_id)?
         {
-            return Ok(None);
+            return Ok(CheckedRow::Absent);
         }
         Ok(value)
     })();
-    if matches!(outcome, Ok(None)) {
+    if matches!(outcome, Ok(CheckedRow::Absent | CheckedRow::Withheld)) {
         lift_stale_record_once_idle(publish, conn, credential_id, read_secret)?;
     }
     outcome
+}
+
+fn read_credential_with_fallback_inner(
+    conn: &Connection,
+    root_key: &[u8; 32],
+    user_id: i64,
+    credential_id: &str,
+    read_secret: &SecretReader<'_>,
+) -> Result<Option<Zeroizing<String>>, String> {
+    Ok(
+        read_credential_with_fallback_checked(conn, root_key, user_id, credential_id, read_secret)?
+            .value(),
+    )
 }
 
 /// True if any user can be migrated eagerly right now (device-wrapped, or a
@@ -7820,7 +7854,6 @@ pub fn read_credential_with_fallback(
     user_id: i64,
     credential_id: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
-    note_fallback_withheld(false);
     let read_secret = |key: &str| get_optional_secret(store, key);
     read_credential_with_fallback_inner(conn, root_key, user_id, credential_id, &read_secret)
 }
@@ -16021,6 +16054,55 @@ mod tests {
         assert!(get_optional_secret(&store, "server_missing")
             .unwrap()
             .is_none());
+    }
+
+    /// A withheld read must not stick to the thread. The next relocate with
+    /// no store reads the partition row only, so a key that is not there is
+    /// absent and a Move may drop it. Red if a thread-local flag from the
+    /// earlier read reports that missing key as withheld.
+    #[test]
+    fn a_storeless_relocate_after_a_withheld_read_stays_absent() {
+        let _guard = test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let store = throwaway_vault(dir.path());
+        let mut conn = open_or_init_path(dir.path().join("partitions.db")).expect("open");
+        let root = store.derive_user_partition_wrapping_key();
+        migrate_legacy_payloads(&mut conn, Some("[]"), None, &root).expect("seed");
+        let source = nonprofile_secret_owner(&conn).unwrap().unwrap();
+        let target = create_passphrase_less_user(&mut conn, &root, "Target", None, None).unwrap();
+        clear_user_session();
+        store.store("server_hidden", "still-valid").unwrap();
+        block_vault_secret(&conn, "server_hidden", "still-valid").unwrap();
+        let hidden =
+            read_credential_with_fallback(&conn, &store, &root, source, "server_hidden").unwrap();
+        assert!(hidden.is_none(), "the record hides the password");
+        let relocation = ProfileRelocation {
+            source_profile_id: "old".into(),
+            new_profile_id: "new".into(),
+            profile_name: "P".into(),
+            target_user_id: target.id,
+            moved: true,
+            inserted: true,
+            already_present: false,
+            protocol: "sftp".into(),
+            secrets_not_copied: Vec::new(),
+        };
+        let absent = relocate_secret_key_dual(
+            &conn,
+            None,
+            &root,
+            source,
+            &relocation,
+            None,
+            "server_missing",
+            "server_missing_new",
+            "server",
+        );
+        assert!(
+            absent,
+            "a missing key with no store stays absent after a withheld read"
+        );
+        assert_eq!(store.get("server_hidden").unwrap(), "still-valid");
     }
 
     /// The account a relocation compares is read like every other reader reads

@@ -1040,13 +1040,14 @@ fn export_keystore_with_store(
     let mut entries: HashMap<String, String> = HashMap::new();
     let mut read_errors: u32 = 0;
     for account in &accounts {
-        // A private token under a live block record is another account's
-        // value: it is omitted like a missing key, never backed up.
+        // A value under a live block record is withheld. It is omitted
+        // like a missing key, never backed up. The record may be a publish
+        // in progress or a sweep that could not remove the value.
         match crate::user_partitions::vault_secret_is_blocked(account) {
             Ok(true) => {
                 read_errors = read_errors.saturating_add(1);
                 tracing::warn!(
-                    "Entry for account '{}' is being published; omitted from backup",
+                    "Entry for account '{}' is withheld by a block record; omitted from backup",
                     account
                 );
                 continue;
@@ -7982,6 +7983,49 @@ mod tests {
         assert_eq!(
             payload.vault_entries.get("server_42").map(String::as_str),
             Some("server-pw")
+        );
+    }
+
+    /// A `server_*` key that lives only in the vault, with a publication
+    /// record, is omitted and counted. Red if the export still writes the
+    /// password or leaves `read_errors` at zero.
+    #[test]
+    fn a_blocked_server_secret_is_omitted_and_counted() {
+        let _env = crate::test_env::lock();
+        let _guard = crate::user_partitions::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let store = throwaway_store(dir.path(), "vault.db");
+        let key = "server_hidden";
+        let (_root, _cfg) = blocked_partition(&store, dir.path(), &[], key);
+        store.store(key, "still-valid").unwrap();
+        store.store("server_plain", "visible").unwrap();
+
+        let backup = dir.path().join("blocked-server.aeroftp-keystore");
+        let metadata = export_keystore_with_store(
+            &store,
+            PASSWORD_736,
+            &backup,
+            ExportMode::VaultOnly,
+            KeystoreScope::AllUsers,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_ne!(
+            metadata.read_errors, 0,
+            "a withheld server secret makes the export partial"
+        );
+        let payload = open_backup(PASSWORD_736, &backup, None).unwrap();
+        assert!(
+            !payload.vault_entries.contains_key(key),
+            "the blocked server secret is not in the backup"
+        );
+        assert_eq!(
+            payload
+                .vault_entries
+                .get("server_plain")
+                .map(String::as_str),
+            Some("visible")
         );
     }
 
