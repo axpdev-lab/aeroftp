@@ -14673,9 +14673,10 @@ fn change_profiles_in_legacy_blob<R, E>(
     };
     let mut sent = held.clone();
     let result = change(&mut sent)?;
-    // No two profiles of one name in the blob either: the list it holds decides
-    // who had a name first, as the partition does.
-    let (stored, _) = ftp_client_gui_lib::util::profile_name::unique_profile_names(&held, &sent);
+    // Stored as the partition stores a list: no two profiles of one name (the
+    // list the blob holds decides who had a name first), and no `dav` answer
+    // carried over from another endpoint.
+    let (stored, _) = ftp_client_gui_lib::user_partitions::settle_written_profiles(&held, &sent);
     let serialized = serde_json::to_string(&stored)
         .map_err(|e| failed(format!("Failed to serialize profiles: {e}")))?;
     store
@@ -33017,44 +33018,17 @@ async fn connect_with_base_path(
         if let Ok(store) = open_vault(cli) {
             if let Ok(profiles) = load_active_user_profiles(cli, &store) {
                 {
-                    let profile_lower = profile_name.to_lowercase();
+                    // The same matcher every other `--profile` reader uses:
+                    // 1-based index (0 is no profile), exact name, exact id,
+                    // then a unique substring. No match or an ambiguous one
+                    // falls through to `resolve_url_or_profile_with`, which
+                    // reports it.
                     let matched = if let Some(synth) = synth_profile {
                         Some(synth.clone())
-                    } else if let Ok(idx) = profile_name.parse::<usize>() {
-                        profiles.get(idx.saturating_sub(1)).cloned()
                     } else {
-                        // Exact name → exact ID → disambiguated substring (same as profile_to_provider_config)
-                        let exact = profiles.iter().find(|p| {
-                            p.get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_lowercase()
-                                == profile_lower
-                        });
-                        if exact.is_some() {
-                            exact.cloned()
-                        } else {
-                            let by_id = profiles.iter().find(|p| {
-                                p.get("id").and_then(|v| v.as_str()).unwrap_or("") == profile_name
-                            });
-                            if by_id.is_some() {
-                                by_id.cloned()
-                            } else {
-                                let matches: Vec<_> = profiles
-                                    .iter()
-                                    .filter(|p| {
-                                        p.get("name")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_lowercase()
-                                            .contains(&profile_lower)
-                                    })
-                                    .collect();
-                                match matches.len() {
-                                    1 => Some(matches[0].clone()),
-                                    _ => None, // 0 or ambiguous - let profile_to_provider_config handle the error
-                                }
-                            }
+                        match match_profile_by_query(&profiles, profile_name) {
+                            ProfileMatch::One(p) => Some(p.clone()),
+                            ProfileMatch::None | ProfileMatch::Ambiguous(_) => None,
                         }
                     };
                     if let Some(profile) = matched {
@@ -33201,19 +33175,19 @@ async fn connect_with_base_path(
     if let Some(profile) = saved_profile_for_settle.as_mut() {
         if let Ok(store) = open_vault(cli) {
             let user_id = scoped_credential_user_id(cli, &store);
-            // `path` follows the settled start only when it was the profile's
-            // own start folder: a path the user typed stays as typed.
-            let start_before = profile_connect_start(profile).ok();
             let settled = ftp_client_gui_lib::jianguoyun_dav_folder::settle_before_connect(
                 &config, &store, user_id, profile,
             )
             .await;
+            // On this path `path` is always the profile's own start folder
+            // (`profile_value_to_provider_config` returns it): a path the user
+            // types is joined to the returned base by the caller, never read
+            // here. So a certain answer moves both the provider root and the
+            // base to the settled start.
             if settled.is_some() {
                 if let Ok(start) = profile_connect_start(profile) {
                     config.initial_path = Some(start.clone());
-                    if start_before.as_deref() == Some(path.as_str()) {
-                        path = start;
-                    }
+                    path = start;
                 }
             }
         }
@@ -89569,6 +89543,112 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::a_cli_connect_that_learns_absent_opens_the_account_root",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// `--profile 0` names no profile (the index is 1-based): the connect
+    /// refuses it instead of opening the first saved server, which a
+    /// saturating index lookup did on the snapshot path (Greptile on #1712).
+    /// The first profile points at a live WebDAV server, so a connect that
+    /// picked it would succeed; the request counter proves it was never
+    /// contacted.
+    #[test]
+    fn a_cli_connect_of_profile_zero_opens_no_server() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_PROFILE_ZERO_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let counter = hits.clone();
+                    let app = axum::Router::new().fallback(axum::routing::any(
+                        move |uri: axum::http::Uri| {
+                            let counter = counter.clone();
+                            async move {
+                                use axum::response::IntoResponse;
+                                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let href = uri.path().to_string();
+                                (
+                                    axum::http::StatusCode::MULTI_STATUS,
+                                    format!(
+                                        r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                                    ),
+                                )
+                                    .into_response()
+                            }
+                        },
+                    ));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    tokio::spawn(async move {
+                        axum::serve(listener, app).await.ok();
+                    });
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        &[serde_json::json!({
+                            "id": "srv_first", "name": "first", "protocol": "webdav",
+                            "host": format!("http://{addr}/remote"), "port": addr.port(),
+                            "username": "u", "initialPath": "/",
+                        })],
+                    )
+                    .unwrap();
+                    up::store_credential_for_user(&store, user, "server_srv_first", "server", "pw")
+                        .unwrap();
+
+                    // Control: the first profile is reachable by its index.
+                    let opened = connect_with_base_path(
+                        "",
+                        &cli,
+                        Some("1"),
+                        OutputFormat::Text,
+                        false,
+                        None,
+                    )
+                    .await;
+                    assert!(opened.is_ok(), "profile 1 connects");
+                    let control_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
+                    assert!(control_hits > 0, "the control reached the server");
+
+                    let refused = connect_with_base_path(
+                        "",
+                        &cli,
+                        Some("0"),
+                        OutputFormat::Text,
+                        false,
+                        None,
+                    )
+                    .await;
+                    assert!(refused.is_err(), "profile 0 names no profile");
+                    assert_eq!(
+                        hits.load(std::sync::atomic::Ordering::SeqCst),
+                        control_hits,
+                        "profile 0 contacted no server"
+                    );
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_connect_of_profile_zero_opens_no_server",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),

@@ -4,7 +4,7 @@
 import app from '../App.tsx?raw';
 import { describe, expect, it, vi } from 'vitest';
 import type { ServerProfile } from '../types';
-import { resolveSavedKeepWritten } from './legacyStartFolder';
+import { connectEndpoint, resolveSavedKeepWritten } from './legacyStartFolder';
 
 // Both saved-profile connects resolve the keep-written answer through
 // `resolveSavedKeepWritten` (legacyStartFolder.ts): the one-time Jianguoyun
@@ -30,7 +30,7 @@ describe('App Jianguoyun dav probe wiring', () => {
         // One endpoint object, built from this path's own parameters, goes
         // to the probe and to the stored-answer fallback.
         const endpoint = bound === 'qcBound' ? 'qcEndpoint' : 'savedEndpoint';
-        expect(app.slice(Math.max(0, at - 400), at)).toContain(`const ${endpoint} = { host: ${params}.server ?? null, username: ${params}.username ?? null };`);
+        expect(app.slice(Math.max(0, at - 400), at)).toContain(`const ${endpoint} = connectEndpoint(${params});`);
         expect(block).toContain(`invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: ${endpoint}, connectToken: probeToken })`);
         expect(block).toContain(`endpoint: ${endpoint},`);
         expect(app.slice(Math.max(0, at - 120), at)).toContain(`${bound} = await`);
@@ -62,7 +62,7 @@ describe('resolveSavedKeepWritten as the connects use it', () => {
         let release!: (answer: boolean | null) => void;
         const settle = vi.fn(() => new Promise<boolean | null>((resolve) => { release = resolve; }));
         const loadProfiles = vi.fn(async () => [davProfile]);
-        const pending = resolveSavedKeepWritten('srv_dav', { settle, loadProfiles, endpoint: { host: davProfile.host, username: davProfile.username } });
+        const pending = resolveSavedKeepWritten('srv_dav', { settle, loadProfiles, endpoint: connectEndpoint(davProfile) });
         await Promise.resolve();
         expect(loadProfiles).not.toHaveBeenCalled();
         release(true);

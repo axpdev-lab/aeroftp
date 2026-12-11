@@ -799,19 +799,33 @@ fn identity_root(profile: &serde_json::Value, remote_folder: &str) -> Result<Str
     // between `/` and `/dav/`, so the identity names the settled root
     // (`settled_start`, as `profile_root` reads it) and a baseline made for
     // one folder is never planned against the other.
-    let start = if crate::jianguoyun_dav_folder::needs_probe(profile) {
+    let probed = crate::jianguoyun_dav_folder::needs_probe(profile);
+    let start = if probed {
         settled_start(profile, &folder)
     } else {
         folder
     };
-    Ok(
-        if remote_folder_is_root_independent(remote_folder, profile) {
-            placed_root(start.trim(), profile)
-        } else {
-            placed_root(&start, profile)
-        },
-    )
+    let root = if remote_folder_is_root_independent(remote_folder, profile) {
+        placed_root(start.trim(), profile)
+    } else {
+        placed_root(&start, profile)
+    };
+    // Before the probe such a profile opened the account root under the
+    // identity of the written `/dav/`; with a "present" answer it opens the
+    // real `dav` folder, whose plain root would be that same `/dav/`. The
+    // mark keeps every probed identity apart from those earlier ones, so a
+    // baseline made for the account root never plans the `dav` folder.
+    Ok(if probed {
+        format!("{root}{SETTLED_DAV_IDENTITY_MARK}")
+    } else {
+        root
+    })
 }
+
+/// Appended to the identity root of a profile the Jianguoyun `dav` probe
+/// applies to ([`identity_root`]). Never a path: the identity root only
+/// feeds the AeroCloud identity digest.
+const SETTLED_DAV_IDENTITY_MARK: &str = "#jianguoyun-dav-settled";
 
 /// Whether `remote_folder` names a folder the root does not place, as `cd`
 /// resolves it after the root is entered: an absolute path, or on a
@@ -3702,13 +3716,22 @@ mod tests {
             let present = identity_root(&profile(Some("present")), remote).unwrap();
             assert_eq!(unknown, absent, "{remote}: no answer reads as absent");
             assert_ne!(unknown, present, "{remote}: the answer moves the data path");
-            // Each identity is the root `profile_root` opens for that answer.
-            assert_eq!(unknown, profile_root(&profile(None)).unwrap(), "{remote}");
+            // Each identity names the root `profile_root` opens for that
+            // answer, marked as settled.
+            let mark = SETTLED_DAV_IDENTITY_MARK;
+            let root = |answer| profile_root(&profile(answer)).unwrap();
+            assert_eq!(unknown, format!("{}{mark}", root(None)), "{remote}");
             assert_eq!(
                 present,
-                profile_root(&profile(Some("present"))).unwrap(),
+                format!("{}{mark}", root(Some("present"))),
                 "{remote}"
             );
+            // Before the probe the identity was the written `/dav/` while
+            // the data path was the account root: no settled identity is
+            // that one, so an account-root baseline never plans `/dav/`.
+            for settled in [&unknown, &present] {
+                assert_ne!(settled.as_str(), "/dav/", "{remote}");
+            }
         }
     }
 

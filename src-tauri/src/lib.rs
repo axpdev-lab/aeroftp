@@ -32552,7 +32552,7 @@ mod per_profile_vault_keys_tests {
     /// one does.
     #[test]
     fn import_drops_a_jianguoyun_dav_folder_value_that_is_not_an_answer() {
-        let secret = "ghp_SyntheticTokenThatMustNeverReachTheWebview0123";
+        let secret = "backup-password-that-must-never-reach-the-webview";
         let restored = super::restored_import_secrets(&[], &std::collections::HashMap::new());
         for value in [secret, "PRESENT", "", "present "] {
             let server = crate::profile_export::ServerProfileExport {

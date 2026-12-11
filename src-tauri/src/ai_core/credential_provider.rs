@@ -44,6 +44,13 @@ pub struct ServerProfile {
     /// carried by `mcp::load_safe_profiles` as a digest, never the values.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub destination: String,
+    /// The folder a connection to the profile opens at
+    /// ([`crate::profile_loader::profile_start_folder`]), which a stored
+    /// answer the written `initial_path` does not show can move (the
+    /// Jianguoyun `dav` folder). Derived, and carried by
+    /// `mcp::load_safe_profiles`, which drops that answer.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub start_folder: String,
 }
 
 fn default_auth_source() -> crate::profile_auth_state::AuthSource {
@@ -64,6 +71,7 @@ impl ServerProfile {
             self.provider_id,
             self.crypt_overlay,
             self.destination,
+            self.start_folder,
         ])
         .to_string()
     }
@@ -132,7 +140,20 @@ impl ServerProfile {
                 .and_then(|v| v.as_str())
                 .map(String::from)
                 .unwrap_or_else(|| profile_destination(p)),
+            // Always derived: a saved or imported profile never chooses it.
+            start_folder: crate::profile_loader::profile_start_folder(p),
         })
+    }
+
+    /// A [`ServerProfile`] from a record `mcp::safe_profile_record` made:
+    /// that record drops the fields the start folder is derived from and
+    /// carries the derived value as `startFolder`, read here and only here.
+    pub fn from_safe_record(p: &serde_json::Value) -> Option<Self> {
+        let mut profile = Self::from_profile_json(p)?;
+        if let Some(start) = p.get("startFolder").and_then(|v| v.as_str()) {
+            profile.start_folder = start.to_string();
+        }
+        Some(profile)
     }
 }
 

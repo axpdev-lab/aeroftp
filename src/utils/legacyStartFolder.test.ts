@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import appSource from '../App.tsx?raw';
 import cases from '../shared/start-and-scope-cases.json';
 import type { ServerProfile } from '../types';
-import { keepWrittenForConnect, profileKeepsWrittenStart, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, keepWrittenForConnect, profileKeepsWrittenStart, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
 import { CONNECT_CANCELLED_MARKER } from './connectCancel';
 import { profileOverlayScope } from './cryptScope';
 import { aeroCloudBase, profileRoot } from '../components/CloudSetupWizard';
@@ -124,8 +124,8 @@ describe('resolveSavedKeepWritten', () => {
         protocol: 'webdav', providerId: 'jianguoyun', username: 'a@b.c', initialPath: '/dav/',
     } as ServerProfile;
     // The endpoint of davProfile, the one most connects open.
-    const SAME = { host: 'https://dav.jianguoyun.com/dav', username: 'a@b.c' };
-    const resolve = (id: string | undefined, deps: Omit<SavedKeepWrittenDeps, 'endpoint'>, endpoint = SAME) =>
+    const SAME = { host: 'https://dav.jianguoyun.com/dav', port: null, username: 'a@b.c' };
+    const resolve = (id: string | undefined, deps: Omit<SavedKeepWrittenDeps, 'endpoint'>, endpoint: SavedKeepWrittenDeps['endpoint'] = SAME) =>
         resolveSavedKeepWritten(id, { ...deps, endpoint });
 
     it('reads the profiles only after the settle answer lands, and a "present" answer keeps /dav', async () => {
@@ -168,14 +168,18 @@ describe('resolveSavedKeepWritten', () => {
         })).resolves.toBe(false);
     });
 
-    it('keeps a certain answer when the list cannot be read or no longer holds the profile', async () => {
-        // The probe runs only for a profile with no enabled binding, so the
-        // server's answer stands on its own.
+    it('keeps the folder when the list cannot be read, and follows a certain answer for a profile gone from it', async () => {
+        // Without the list an enabled binding cannot be ruled out (one turned
+        // on after the probe read its profile), so even "absent" keeps the
+        // folder as written.
         const unreadable = async () => { throw new Error('vault locked'); };
         await expect(resolve('srv_dav', { settle: async () => false, loadProfiles: unreadable }))
-            .resolves.toBe(false);
+            .resolves.toBe(true);
         await expect(resolve('srv_dav', { settle: async () => true, loadProfiles: unreadable }))
             .resolves.toBe(true);
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: unreadable }))
+            .resolves.toBe(true);
+        // A readable list without the profile: the certain answer decides.
         await expect(resolve('srv_missing', { settle: async () => true, loadProfiles: async () => [davProfile] }))
             .resolves.toBe(true);
         await expect(resolve('srv_missing', { settle: async () => false, loadProfiles: async () => [davProfile] }))
@@ -187,16 +191,41 @@ describe('resolveSavedKeepWritten', () => {
         // connects to /two/dav: with no probe answer (the backend gives none
         // for another endpoint) the stored answer is not used there.
         const stored = { ...davProfile, host: 'https://files.example.test/one/dav', jianguoyunDavFolder: 'present' as const };
-        const other = { host: 'https://files.example.test/two/dav', username: 'a@b.c' };
-        const same = { host: 'https://files.example.test/one/dav', username: 'a@b.c' };
+        const other = { host: 'https://files.example.test/two/dav', port: null, username: 'a@b.c' };
+        const same = { host: 'https://files.example.test/one/dav', port: null, username: 'a@b.c' };
         const loadProfiles = async () => [stored];
         await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, other)).resolves.toBe(false);
         await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, { ...same, username: 'b@c.d' })).resolves.toBe(false);
+        // Without a scheme the port field chooses the service: another port
+        // is another endpoint, and a profile saved with no port is the
+        // connect's default 443.
+        const bare = { ...stored, host: 'files.example.test/one/dav', port: undefined } as unknown as ServerProfile;
+        const bareAt = (port: number) => connectEndpoint({ server: 'files.example.test/one/dav', port, username: 'a@b.c' });
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bare] }, bareAt(443))).resolves.toBe(true);
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bare] }, bareAt(8443))).resolves.toBe(false);
+        // With a scheme the URL names its own port: the field does not move it.
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [{ ...stored, port: 8443 } as ServerProfile] }, same)).resolves.toBe(true);
         // The same endpoint still reads it.
         await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, same)).resolves.toBe(true);
         // An enabled binding keeps the folder whatever the endpoint.
         const bound = { ...stored, aeroCryptOverlay: { enabled: true } } as unknown as ServerProfile;
         await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bound] }, other)).resolves.toBe(true);
+    });
+
+    it('reads a settle that never answers as unknown at the limit, so the connect goes on', async () => {
+        vi.useFakeTimers();
+        try {
+            const stored = { ...davProfile, jianguoyunDavFolder: 'present' as const };
+            const pending = resolve('srv_dav', {
+                settle: () => new Promise<boolean | null>(() => {}),
+                loadProfiles: async () => [stored],
+            });
+            await vi.advanceTimersByTimeAsync(SETTLE_WAIT_LIMIT_MS);
+            // Unknown: the stored answer for this endpoint decides.
+            await expect(pending).resolves.toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('propagates a connect cancellation: the connect must not go on', async () => {

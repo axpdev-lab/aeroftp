@@ -132,8 +132,10 @@ impl ConnectionPool {
 
         // Create new connection, by the id resolved above and only while the
         // profile still connects where it did then.
-        let (provider, name, protocol, auth_deadline, _saved_profile, _saved_user, _settled) =
-            create_provider_from_vault(&profile_id, identity.as_deref()).await?;
+        let (provider, name, protocol, auth_deadline, saved_profile, saved_user, _settled) =
+            create_provider_from_vault(&profile_id, identity.as_deref(), expected).await?;
+        // What this connection opens: the profile as the probe settled it.
+        let identity = profile_identity(&saved_profile);
         let mut connected = provider;
         connected.connect().await.map_err(|e| {
             // Sanitize connection errors to prevent credential leakage to AI clients
@@ -151,7 +153,7 @@ impl ConnectionPool {
         // Reuses the same `OverlayUnlockParams` that MCP Compare builds via
         // `resolve_overlay_secrets`. Fail-closed: a bound profile with no usable
         // secret returns Err and the raw provider is never pooled.
-        let (connected, crypt_notice) = match resolve_overlay_secrets(&profile_id) {
+        let (connected, crypt_notice) = match overlay_secrets_under(&profile_id, saved_user) {
             Ok(Some((params, password, salt, keyfile_digest))) => {
                 // Tier 1 keyfile second factor: the digest comes resolved
                 // (fail-closed) from resolve_overlay_secrets, so a keyfile
@@ -487,6 +489,33 @@ pub type OverlaySecrets = (
 /// the start folder with. The pool's connect and `check_tree` both use it, as
 /// the GUI and the CLI do; a binding without a folder was read as the whole
 /// remote here, which encrypted the start folder's own name.
+/// [`resolve_overlay_secrets`] for a connection built under the account
+/// `captured` (the factory's capture). That read follows the active account,
+/// so its answer is used only when `captured` is still active once it is
+/// read: an account switch while the connection was built (the Jianguoyun
+/// probe can take seconds) or during the read refuses the connection instead
+/// of applying another account's binding, or none, to this account's remote.
+fn overlay_secrets_under(
+    server_query: &str,
+    captured: Option<i64>,
+) -> Result<Option<OverlaySecrets>, String> {
+    let still_active = || -> Result<(), String> {
+        let store = CredentialStore::from_cache()
+            .ok_or_else(|| "Vault not open. Cannot resolve crypt overlay.".to_string())?;
+        let active = crate::user_partitions::cli_get_active_user(&store)?.map(|user| user.id);
+        if active == captured {
+            Ok(())
+        } else {
+            Err(format!(
+                "The active account changed while '{server_query}' was connecting; nothing was done"
+            ))
+        }
+    };
+    let secrets = resolve_overlay_secrets(server_query);
+    still_active()?;
+    secrets
+}
+
 pub fn resolve_overlay_secrets(server_query: &str) -> Result<Option<OverlaySecrets>, String> {
     let store = CredentialStore::from_cache()
         .ok_or_else(|| "Vault not open. Cannot resolve crypt overlay.".to_string())?;
@@ -660,6 +689,7 @@ fn credential_after_strict_check<T>(
 pub(crate) async fn create_provider_from_vault(
     server_query: &str,
     identity: Option<&str>,
+    approved: Option<&str>,
 ) -> Result<
     (
         Box<dyn StorageProvider>,
@@ -675,6 +705,40 @@ pub(crate) async fn create_provider_from_vault(
     create_provider_from_vault_with_reader(
         server_query,
         identity,
+        approved,
+        None,
+        crate::user_partitions::mcp_list_server_profiles,
+        crate::profile_security::strict_profiles_enabled(),
+        vault_profile_password,
+    )
+    .await
+}
+
+/// [`create_provider_from_vault`] under `account`, captured by the caller
+/// before it read the profile (`user_partitions::LEGACY_ONLY_ACCOUNT` for a
+/// caller that began with no account): an account switch since then does
+/// not move the profile read, the credentials or the probe's record to the
+/// account now active.
+pub(crate) async fn create_provider_from_vault_for_account(
+    server_query: &str,
+    account: i64,
+) -> Result<
+    (
+        Box<dyn StorageProvider>,
+        String,
+        String,
+        Option<i64>,
+        serde_json::Value,
+        Option<i64>,
+        Option<bool>,
+    ),
+    String,
+> {
+    create_provider_from_vault_with_reader(
+        server_query,
+        None,
+        None,
+        Some(account),
         crate::user_partitions::mcp_list_server_profiles,
         crate::profile_security::strict_profiles_enabled(),
         vault_profile_password,
@@ -706,6 +770,8 @@ fn vault_profile_password(
 async fn create_provider_from_vault_with_reader(
     server_query: &str,
     identity: Option<&str>,
+    approved: Option<&str>,
+    captured: Option<i64>,
     read_profiles: impl FnOnce(&CredentialStore, Option<i64>) -> Result<Vec<serde_json::Value>, String>,
     strict: bool,
     read_credential: impl FnOnce(&CredentialStore, Option<i64>, &str) -> Result<String, String>,
@@ -729,7 +795,11 @@ async fn create_provider_from_vault_with_reader(
     // runs (the GUI can switch on another thread at any point). The transient
     // env-passphrase unlock done inside `mcp_list_server_profiles` also primes
     // the session so the per-user `server_<id>` row decrypts.
-    let user_id = crate::user_partitions::cli_get_active_user(&store)?.map(|user| user.id);
+    // A caller that captured the account itself passes it (`captured`).
+    let user_id = match captured {
+        Some(account) => Some(account),
+        None => crate::user_partitions::cli_get_active_user(&store)?.map(|user| user.id),
+    };
     let profiles = read_profiles(&store, user_id)?;
 
     let matched = find_unique_profile(&profiles, server_query)?;
@@ -890,6 +960,18 @@ async fn create_provider_from_vault_with_reader(
     .await;
     if settled.is_some() {
         config.initial_path = Some(profile_initial_path(&settled_profile));
+        // The answer can move the start folder an approval saw (its
+        // identity names it): a call approved for one folder is refused
+        // here, before any provider exists. The answer stays recorded, so
+        // the next approval names the folder the connection opens. A call
+        // nobody approved (`approved` None, a read) goes on at the settled
+        // folder; `identity`, the pool's own lookup, only guards an edit
+        // between the two profile reads above.
+        approved_target_unchanged(
+            server_query,
+            approved,
+            profile_identity(&settled_profile).as_deref(),
+        )?;
     }
 
     let provider = ProviderFactory::create(&config)
@@ -943,6 +1025,8 @@ mod tests {
         let read = std::cell::Cell::new(false);
         let refused = create_provider_from_vault_with_reader(
             "lab",
+            None,
+            None,
             None,
             {
                 let profile = profile.clone();
@@ -1023,6 +1107,8 @@ mod tests {
         });
         let result = create_provider_from_vault_with_reader(
             "lab",
+            None,
+            None,
             None,
             {
                 let profile = profile.clone();
@@ -1250,6 +1336,8 @@ mod tests {
         });
         let result = create_provider_from_vault_with_reader(
             "lab-s3",
+            None,
+            None,
             None,
             {
                 let profile = profile.clone();
@@ -1593,6 +1681,37 @@ mod tests {
         Option<String>,
         tempfile::TempDir,
     ) {
+        let (result, stored_field, dir) =
+            connect_jgyun_dav_profile_approved(stored, script, false).await;
+        let (provider, _name, _proto, _deadline, settled_profile, _user, settled) =
+            result.expect("the pool connect must build");
+        (provider, settled_profile, settled, stored_field, dir)
+    }
+
+    /// [`connect_jgyun_dav_profile`] for a call approved (`approved`) against
+    /// the profile as stored before the probe, its build result returned as
+    /// it is.
+    #[allow(clippy::type_complexity)]
+    async fn connect_jgyun_dav_profile_approved(
+        stored: serde_json::Value,
+        script: DavScript,
+        approved: bool,
+    ) -> (
+        Result<
+            (
+                Box<dyn StorageProvider>,
+                String,
+                String,
+                Option<i64>,
+                serde_json::Value,
+                Option<i64>,
+                Option<bool>,
+            ),
+            String,
+        >,
+        Option<String>,
+        tempfile::TempDir,
+    ) {
         let dir = tempfile::TempDir::new().unwrap();
         let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
         let previous_passphrase = std::env::var_os("AEROFTP_USER_PASSPHRASE");
@@ -1620,8 +1739,15 @@ mod tests {
             &[profile.clone()],
         )
         .unwrap();
+        // What an approval taken before the connect saw.
+        // The pool's own lookup identity is always there; an approval only
+        // when the call was approved.
+        let lookup = profile_identity(&profile).unwrap();
+        let approval = approved.then(|| lookup.clone());
         let result = create_provider_from_vault_with_reader(
             "dav",
+            Some(lookup.as_str()),
+            approval.as_deref(),
             None,
             {
                 let profile = profile.clone();
@@ -1630,9 +1756,7 @@ mod tests {
             false,
             |_, _, _| Ok("fixture-secret".to_string()),
         )
-        .await
-        .expect("the pool connect must build");
-        let (provider, _name, _proto, _deadline, settled_profile, _user, settled) = result;
+        .await;
         let stored_field =
             crate::user_partitions::cli_list_server_profiles_for_user(&store, user_id)
                 .unwrap()
@@ -1652,7 +1776,7 @@ mod tests {
             None => std::env::remove_var("AEROFTP_USER_PASSPHRASE"),
         }
         CredentialStore::clear_cache();
-        (provider, settled_profile, settled, stored_field, dir)
+        (result, stored_field, dir)
     }
 
     /// The old-preset Jianguoyun profile the probe tests share: `/dav` start
@@ -1729,6 +1853,33 @@ mod tests {
         assert_eq!(names, ["account-root.txt"], "{names:?}");
     }
 
+    /// A server that answers the `dav` lookup with the row of another
+    /// resource (the account root `/dav/`, a proxy's own row) confirms
+    /// nothing about `dav`: the one row's href must name the path asked
+    /// for, so no answer is recorded and the current rule decides.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_dav_answer_whose_row_names_another_resource_records_nothing() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_dav_answer_whose_row_names_another_resource_records_nothing",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let mut script = dav_connect_answers();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            script.insert(
+                (path.to_string(), "0".to_string()),
+                (207, dav_collection_doc("/dav/")),
+            );
+        }
+        let (_provider, _settled_profile, settled, stored_field, _dir) =
+            connect_jgyun_dav_profile(jgyun_dav_profile(None), script).await;
+        assert_eq!(settled, None);
+        assert_eq!(stored_field, None);
+    }
+
     /// F2/T1/T8 (b): no stored answer, a real `dav` collection: the answer
     /// becomes "present", is stored, and the provider opens `/dav/` exactly
     /// as a reconnect does, so `list("/")` sees the `dav` folder's children.
@@ -1768,12 +1919,69 @@ mod tests {
         assert_eq!(names, ["inside.txt"], "{names:?}");
     }
 
+    /// A call approved while the profile opened at the account root (no
+    /// answer yet) is refused when the probe finds a real `dav` folder and
+    /// moves the start folder to `/dav/`: no provider is built for the
+    /// approved folder's write to land in another one. The answer is
+    /// recorded, so the next approval names `/dav/` (review on #1712).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_dav_answer_that_moves_the_approved_start_folder_refuses_the_call() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_dav_answer_that_moves_the_approved_start_folder_refuses_the_call",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let mut present = dav_connect_answers();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            present.insert(
+                (path.to_string(), "0".to_string()),
+                (207, dav_collection_doc(path)),
+            );
+        }
+        let (result, stored_field, _dir) =
+            connect_jgyun_dav_profile_approved(jgyun_dav_profile(None), present, true).await;
+        let refused = result.err().expect("the moved start folder must refuse");
+        assert!(
+            refused.contains("changed after the call was approved"),
+            "{refused}"
+        );
+        assert_eq!(stored_field.as_deref(), Some("present"));
+    }
+
+    /// The control of the refusal above: an answer that keeps the approved
+    /// start folder (no `dav` folder, the account root) builds the provider.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_dav_answer_that_keeps_the_approved_start_folder_builds() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_dav_answer_that_keeps_the_approved_start_folder_builds",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let mut absent = dav_connect_answers();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            absent.insert((path.to_string(), "0".to_string()), (404, String::new()));
+        }
+        let (result, stored_field, _dir) =
+            connect_jgyun_dav_profile_approved(jgyun_dav_profile(None), absent, true).await;
+        let (_provider, _name, _proto, _deadline, _profile, _user, settled) =
+            result.expect("an answer that keeps the approved folder builds");
+        assert_eq!(settled, Some(false));
+        assert_eq!(stored_field.as_deref(), Some("absent"));
+    }
+
     /// T9: the active account switches after the GUI command's gate read
-    /// (under the first account) and before the probe. Everything after the
-    /// gate runs under the one account the factory captures: the provider is
-    /// built from that account's profile and credentials, and the answer lands
-    /// in that account's profile; the first account's profile with the same
-    /// id is left as it was.
+    /// (under the first account) and before the probe. The factory alone
+    /// captures one account: the provider is built from that account's
+    /// profile and credentials, and the answer lands in that account's
+    /// profile; the first account's profile with the same id is left as it
+    /// was. The GUI command passes the account it captured, so its probe
+    /// stays on the first account.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_switch_after_the_gate_probes_and_records_under_one_account() {
@@ -1843,7 +2051,9 @@ mod tests {
         // The switch lands between the gate and the factory.
         crate::user_partitions::cli_set_active_user(&store, second).unwrap();
         let (_provider, _name, _proto, _deadline, settled_profile, user, settled) =
-            create_provider_from_vault("srv_dav", None).await.unwrap();
+            create_provider_from_vault("srv_dav", None, None)
+                .await
+                .unwrap();
 
         assert_eq!(user, Some(second), "the factory captures one account");
         assert_eq!(settled, Some(true));
@@ -1859,6 +2069,80 @@ mod tests {
         };
         assert_eq!(field(second), Some(serde_json::json!("present")));
         assert_eq!(field(first), None, "the gate's account is not written");
+
+        // The GUI command captures the first account before its gate read:
+        // with the second still active, its probe reads the first account's
+        // profile and records there (review on #1712).
+        let registry = crate::provider_commands::ConnectionCancelRegistry::default();
+        let endpoint = crate::user_partitions::SettleEndpoint {
+            host: Some(format!("http://{addr}/dav")),
+            port: Some(443),
+            username: Some("first@b.c".to_string()),
+        };
+        let answer = crate::user_partitions::settle_saved_under(
+            &store,
+            Some(first),
+            "srv_dav".to_string(),
+            endpoint,
+            &registry,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer, Some(true), "the first account's profile was probed");
+        assert_eq!(field(first), Some(serde_json::json!("present")));
+        CredentialStore::clear_cache();
+    }
+
+    /// The overlay step of a pool connect reads the ACTIVE account's binding
+    /// and secrets: built under the first account, with the second (whose
+    /// same-id profile is crypt-bound) active by then, it refuses instead of
+    /// handing the second account's binding to the first account's remote.
+    /// Under the account it was built for, it reads that account's answer.
+    #[test]
+    fn the_overlay_step_refuses_a_connection_built_under_another_account() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::the_overlay_step_refuses_a_connection_built_under_another_account",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic overlay switch master").unwrap();
+        CredentialStore::unlock_with_master("synthetic overlay switch master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let first = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let second = crate::user_partitions::cli_create_user(&store, "Second", None, None, None)
+            .unwrap()
+            .id;
+        let plain = serde_json::json!({"id": "srv", "name": "srv", "protocol": "webdav",
+            "host": "https://a.example/dav", "username": "a"});
+        let mut bound = plain.clone();
+        bound["aeroCryptOverlay"] = serde_json::json!({"enabled": true, "kind": "aerocrypt"});
+        crate::user_partitions::cli_replace_server_profiles_for_user(&store, first, &[plain])
+            .unwrap();
+        crate::user_partitions::cli_replace_server_profiles_for_user(&store, second, &[bound])
+            .unwrap();
+
+        crate::user_partitions::cli_set_active_user(&store, second).unwrap();
+        let Err(refused) = overlay_secrets_under("srv", Some(first)) else {
+            panic!("a connection built under another account must be refused");
+        };
+        assert!(refused.contains("active account changed"), "{refused}");
+
+        crate::user_partitions::cli_set_active_user(&store, first).unwrap();
+        assert!(matches!(
+            overlay_secrets_under("srv", Some(first)),
+            Ok(None)
+        ));
         CredentialStore::clear_cache();
     }
 

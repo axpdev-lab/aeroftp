@@ -586,7 +586,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { profileKeepsWrittenStart, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, startAndScope } from './utils/legacyStartFolder';
+import { connectEndpoint, profileKeepsWrittenStart, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, startAndScope } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
 
@@ -8326,6 +8326,11 @@ const App: React.FC = () => {
         // A user cancel (Esc) must abort the whole connect, not silently fall
         // through to a connect against the saved endpoint (#360).
         if (isConnectCancelledError(e)) throw e;
+        // The borrowed held attempt was cancelled (the preflight's hard
+        // timeout stops the hung bridge call on that token): the connect that
+        // would take it over cannot run, so this failure is the connect's own
+        // (a timeout stays a timeout, never a cancel).
+        if (heldToken && attemptCancelled(heldToken)) throw e;
         // Bridge not reachable (MEGAcmd missing / not logged in): fall back to
         // the saved endpoint.
       }
@@ -9534,7 +9539,7 @@ const App: React.FC = () => {
           heldProbeToken = probeToken;
           // The endpoint this connect opens: the probe's answer and the
           // stored one are used only when the profile names it.
-          const qcEndpoint = { host: effectiveParams.server ?? null, username: effectiveParams.username ?? null };
+          const qcEndpoint = connectEndpoint(effectiveParams);
           try {
             qcBound = await resolveSavedKeepWritten(effectiveParams.savedServerId, {
               settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: qcEndpoint, connectToken: probeToken }),
@@ -22398,7 +22403,7 @@ const App: React.FC = () => {
                       const probeToken = holdConnectAttempt();
                       savedHeldProbeToken = probeToken;
                       // The endpoint this connect opens, as on the other path.
-                      const savedEndpoint = { host: normalizedParams.server ?? null, username: normalizedParams.username ?? null };
+                      const savedEndpoint = connectEndpoint(normalizedParams);
                       try {
                         savedBound = await connectScope.step(() => resolveSavedKeepWritten(normalizedParams.savedServerId, {
                           settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: savedEndpoint, connectToken: probeToken }),
@@ -22548,7 +22553,14 @@ const App: React.FC = () => {
                     setConnectionParams({ server: '', username: '', password: '' });
                     setQuickConnectDirs({ remoteDir: '', localDir: '' });
                     return 'connected' as const;
-                  } catch (error) { connectScope.assert();
+                  } catch (error) {
+                    // A connect the GUI controller stopped (its scope rethrows
+                    // here) settles its CONNECT row first, so the row is not
+                    // left running; the stop still propagates.
+                    try { connectScope.assert(); } catch (stopped) {
+                      humanLog.updateEntry(logId, { status: 'cancelled' });
+                      throw stopped;
+                    }
                     // W3.1: user-cancelled connect, no error toast (runConnect
                     // already toasted). finally re-enables the form. Still
                     // report 'failed': a bare return reaches performConnect as

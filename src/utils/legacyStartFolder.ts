@@ -142,48 +142,94 @@ export interface SavedKeepWrittenDeps {
     /** The saved profile list, or a rejection when it cannot be read. */
     loadProfiles: () => Promise<readonly ServerProfile[]>;
     /**
-     * The endpoint this connect opens (server URL and user name, as the
-     * connect parameters hold them). The answer stored in the profile is
-     * read only when the profile names this same endpoint: a Quick Connect
-     * form edited to another server path gets no stored answer about another
-     * endpoint, as the probe gives it none (`SettleEndpoint` in Rust).
+     * The endpoint this connect opens ([`connectEndpoint`]). The answer
+     * stored in the profile is read only when the profile names this same
+     * endpoint: a Quick Connect form edited to another server path or port
+     * gets no stored answer about another endpoint, as the probe gives it
+     * none (`SettleEndpoint` in Rust).
      */
-    endpoint: { host: string | null; username: string | null };
+    endpoint: ConnectEndpoint;
+    /** How long to wait for `settle` before reading it as unknown
+     *  (default [`SETTLE_WAIT_LIMIT_MS`]). */
+    settleWaitMs?: number;
 }
+
+/**
+ * The longest a saved connect waits for the `dav` settle command, a backstop
+ * twice the backend's own limit (`user_partitions::SETTLE_WAIT`, 15 s): only
+ * a command that never answers reaches it.
+ */
+export const SETTLE_WAIT_LIMIT_MS = 30_000;
+
+/**
+ * The endpoint a Jianguoyun `dav` answer is about: server URL, the port the
+ * connection uses and user name. Mirrors `jianguoyun_dav_folder::endpoint_of`
+ * in Rust, and is what the GUI sends the settle command as
+ * `expectedEndpoint`. A URL with a scheme names its own port and the port
+ * field is ignored (null); a URL without one is joined to the field, a
+ * missing or zero field being the default 443 (`endpoint_port`).
+ */
+export interface ConnectEndpoint {
+    host: string | null;
+    port: number | null;
+    username: string | null;
+}
+
+/** The [`ConnectEndpoint`] of a connect's parameters or of a saved profile. */
+export const connectEndpoint = (
+    source: { server?: string | null; host?: string | null; port?: number | null; username?: string | null },
+): ConnectEndpoint => {
+    const host = source.server ?? source.host ?? null;
+    return {
+        host,
+        port: host === null || host.includes('://') ? null : (source.port || 443),
+        username: source.username ?? null,
+    };
+};
+
+const sameEndpoint = (a: ConnectEndpoint, b: ConnectEndpoint): boolean =>
+    a.host === b.host && a.port === b.port && a.username === b.username;
 
 /**
  * The keep-written answer for a saved-profile connect: the server is asked
  * once first (its certain answer is recorded and also returned, so it is used
  * even when the record failed), then the profile list is read and
  * [`keepWrittenForConnect`] combines the fresh answer with the stored one. A
- * certain answer stands on its own when the list cannot be read or no longer
- * holds the profile (the probe never runs for a profile with an enabled
- * binding). With no answer, a connect with no saved profile keeps nothing and
- * a list that cannot be read keeps the folder, as the folder is then kept as
- * the profile wrote it. A cancelled settle propagates: the connect must not
- * go on.
+ * list that cannot be read keeps the folder as the profile wrote it, whatever
+ * the answer: a binding enabled after the probe read its profile cannot be
+ * ruled out without the list. A profile no longer in the list follows a
+ * certain answer (it came from a profile the probe rule matched) and keeps
+ * nothing without one. A cancelled settle propagates: the connect must not go
+ * on.
  */
 export const resolveSavedKeepWritten = async (
     savedServerId: string | undefined,
     deps: SavedKeepWrittenDeps,
 ): Promise<boolean> => {
     if (!savedServerId) return false;
-    const answer = await deps.settle(savedServerId).catch((error: unknown) => {
-        if (isConnectCancelledError(error)) throw error;
-        return null;
+    // The backend ends its own wait well before this limit (`SETTLE_WAIT`);
+    // past it the command never answered (a stranded IPC call), so the
+    // answer is unknown and the connect goes on instead of hanging.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), deps.settleWaitMs ?? SETTLE_WAIT_LIMIT_MS);
     });
+    const answer = await Promise.race([deps.settle(savedServerId), limit])
+        .catch((error: unknown) => {
+            if (isConnectCancelledError(error)) throw error;
+            return null;
+        })
+        .finally(() => clearTimeout(timer));
     const profiles = await deps.loadProfiles().catch(() => null);
     const profile = profiles?.find((p) => p.id === savedServerId);
     if (profile) {
-        const sameEndpoint = (profile.host ?? null) === deps.endpoint.host
-            && (profile.username ?? null) === deps.endpoint.username;
-        return keepWrittenForConnect(answer, sameEndpoint ? profile : { aeroCryptOverlay: profile.aeroCryptOverlay });
+        const stored = sameEndpoint(connectEndpoint(profile), deps.endpoint);
+        return keepWrittenForConnect(answer, stored ? profile : { aeroCryptOverlay: profile.aeroCryptOverlay });
     }
-    // A certain answer came from a profile the probe rule matched, and the
-    // rule excludes an enabled binding: it stands when the list cannot be
-    // read or no longer holds the profile.
-    if (answer !== null) return answer;
-    return !profiles;
+    // Unreadable list: the folder as written, as an enabled binding cannot
+    // be ruled out. A profile gone from a readable list: the certain answer.
+    if (!profiles) return true;
+    return answer ?? false;
 };
 
 /**

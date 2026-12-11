@@ -2232,6 +2232,22 @@ impl WebDavProvider {
             .then_some(href)
     }
 
+    /// Whether a PROPFIND row's `href` names `path` on this server: resolved
+    /// against the URL the answer came from as a browser resolves it
+    /// ([`Self::href_of_our_origin`]), of this server's origin, and the same
+    /// decoded segments as the request URL (a trailing slash, the collection
+    /// form, is no segment). Only the request URL: under a server URL with a
+    /// path (`/dav`), the path relative to it (`dav`) is that URL itself, so
+    /// a row for the root would pass for its `dav` child.
+    fn href_names(&self, href: &str, answered_from: &str, path: &str) -> bool {
+        let own = self.build_url(path);
+        let Some(resolved) = Self::href_of_our_origin(href, answered_from, &own) else {
+            return false;
+        };
+        let request_path = Self::dav_path_segments(Self::url_path_component(&own), &[]);
+        Self::dav_path_segments(resolved.as_str(), &request_path) == request_path
+    }
+
     /// The path a PROPFIND href names, as its decoded segments, for an exact
     /// comparison. The scheme and authority of an absolute URL and any query
     /// or fragment are dropped, empty and `.` segments vanish, `..` removes
@@ -5123,13 +5139,6 @@ impl WebDavProvider {
         let mut buf = Vec::new();
         let mut current_tag: Option<String> = None;
         let mut in_resourcetype = false;
-        // Whether `resourcetype` came back in a propstat whose status is 2xx:
-        // a failed propstat (403, 500) carries an empty `resourcetype` that
-        // says nothing about the resource, so "not a collection" is only
-        // known when the server confirmed the property (RESOURCETYPE_CONFIRMED).
-        let mut propstat_has_resourcetype = false;
-        let mut propstat_has_collection = false;
-        let mut propstat_status = String::new();
 
         loop {
             match reader.read_event_into(&mut buf) {
@@ -5137,18 +5146,11 @@ impl WebDavProvider {
                 Ok(Event::Start(ref e)) => {
                     let local = local_name(e.name().as_ref());
                     match local.as_str() {
-                        "propstat" => {
-                            propstat_has_resourcetype = false;
-                            propstat_has_collection = false;
-                            propstat_status.clear();
-                        }
                         "resourcetype" => {
                             in_resourcetype = true;
-                            propstat_has_resourcetype = true;
                         }
                         "collection" if in_resourcetype => {
                             props.insert("_is_collection".to_string(), "true".to_string());
-                            propstat_has_collection = true;
                         }
                         _ => {
                             current_tag = Some(local);
@@ -5159,27 +5161,12 @@ impl WebDavProvider {
                     let local = local_name(e.name().as_ref());
                     if local == "collection" && in_resourcetype {
                         props.insert("_is_collection".to_string(), "true".to_string());
-                        propstat_has_collection = true;
-                    }
-                    if local == "resourcetype" {
-                        propstat_has_resourcetype = true;
                     }
                 }
                 Ok(Event::End(ref e)) => {
                     let local = local_name(e.name().as_ref());
                     if local == "resourcetype" {
                         in_resourcetype = false;
-                    }
-                    if local == "propstat"
-                        && propstat_has_resourcetype
-                        && propstat_status_is_success(&propstat_status)
-                    {
-                        let confirmed = if propstat_has_collection {
-                            CONFIRMED_COLLECTION
-                        } else {
-                            CONFIRMED_FILE
-                        };
-                        props.insert(RESOURCETYPE_CONFIRMED.to_string(), confirmed.to_string());
                     }
                     if current_tag.as_deref() == Some(local.as_str()) {
                         current_tag = None;
@@ -5195,9 +5182,6 @@ impl WebDavProvider {
                 Ok(Event::Text(ref e)) => {
                     if let Some(ref tag) = current_tag {
                         let raw = e.as_ref().to_string();
-                        if tag == "status" {
-                            propstat_status.push_str(&raw);
-                        }
                         if !raw.trim().is_empty() {
                             if tag == "iscollection" && raw.trim() == "1" {
                                 props.insert("_is_collection".to_string(), "true".to_string());
@@ -5234,6 +5218,9 @@ impl WebDavProvider {
             }
             buf.clear();
         }
+        if let Some(confirmed) = confirmed_resourcetype(xml) {
+            props.insert(RESOURCETYPE_CONFIRMED.to_string(), confirmed.to_string());
+        }
         Ok(props)
     }
 }
@@ -5242,7 +5229,10 @@ impl WebDavProvider {
 /// `resourcetype` in a propstat with a 2xx status: [`CONFIRMED_COLLECTION`]
 /// or [`CONFIRMED_FILE`], the type that propstat gave. A `resourcetype` in a
 /// failed propstat (403, 500) leaves it unset, whatever it holds, so the
-/// type is the server's answer and not an unreadable property.
+/// type is the server's answer and not an unreadable property. So does a
+/// document that describes more than one resource (the Depth 0 `stat` asks
+/// about one, so another `response` cannot be told from the requested one)
+/// or whose successful propstats disagree on the type.
 pub const RESOURCETYPE_CONFIRMED: &str = "dav:resourcetype-confirmed";
 /// [`RESOURCETYPE_CONFIRMED`] for a collection.
 pub const CONFIRMED_COLLECTION: &str = "collection";
@@ -5250,6 +5240,109 @@ pub const CONFIRMED_COLLECTION: &str = "collection";
 pub const CONFIRMED_FILE: &str = "file";
 
 /// Whether a propstat `status` line (`HTTP/1.1 200 OK`) reports a 2xx.
+/// The type a Depth 0 PROPFIND answer confirms for the one resource it
+/// describes ([`RESOURCETYPE_CONFIRMED`]), read with namespaces and
+/// structure: a `DAV:resourcetype` that is a property of a `DAV:propstat`
+/// (`multistatus/response/propstat/prop/resourcetype`) whose own
+/// `DAV:status` (a direct child, read whole across text, CDATA and
+/// character references) is 2xx, a collection when it holds a
+/// `DAV:collection`. None when the document describes other than exactly
+/// one `DAV:response`, when no such propstat confirms a type, when the
+/// confirming propstats disagree, or when the XML does not parse: an
+/// extension property that shares the local name, or a status elsewhere,
+/// confirms nothing.
+fn confirmed_resourcetype(xml: &str) -> Option<&'static str> {
+    use quick_xml::name::ResolveResult;
+    use quick_xml::reader::NsReader;
+    const SHAPE: [&str; 5] = [
+        "multistatus",
+        "response",
+        "propstat",
+        "prop",
+        "resourcetype",
+    ];
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    // The open elements, `None` for one outside DAV:.
+    let mut stack: Vec<Option<String>> = Vec::new();
+    let is_at = |stack: &[Option<String>], shape: &[&str]| {
+        stack.len() == shape.len()
+            && stack
+                .iter()
+                .zip(shape)
+                .all(|(open, want)| open.as_deref() == Some(*want))
+    };
+    let mut responses = 0usize;
+    let mut has_type = false;
+    let mut collection = false;
+    let mut status = String::new();
+    let mut confirmations: Vec<&'static str> = Vec::new();
+    loop {
+        let (namespace, event) = reader.read_resolved_event().ok()?;
+        let dav = matches!(namespace, ResolveResult::Bound(ns) if ns.into_inner() == "DAV:");
+        match event {
+            Event::Eof => break,
+            Event::Start(ref element) | Event::Empty(ref element) => {
+                let empty = matches!(event, Event::Empty(_));
+                let local = element.local_name().into_inner().to_string();
+                let open = dav.then_some(local);
+                stack.push(open);
+                if is_at(&stack, &SHAPE[..2]) {
+                    responses += 1;
+                }
+                if is_at(&stack, &SHAPE[..3]) {
+                    has_type = false;
+                    collection = false;
+                    status.clear();
+                }
+                if is_at(&stack, &SHAPE) {
+                    has_type = true;
+                }
+                if stack.len() == SHAPE.len() + 1
+                    && is_at(&stack[..SHAPE.len()], &SHAPE)
+                    && stack
+                        .last()
+                        .is_some_and(|o| o.as_deref() == Some("collection"))
+                {
+                    collection = true;
+                }
+                if empty {
+                    stack.pop();
+                }
+            }
+            Event::End(_) => {
+                if is_at(&stack, &SHAPE[..3]) && has_type && propstat_status_is_success(&status) {
+                    confirmations.push(if collection {
+                        CONFIRMED_COLLECTION
+                    } else {
+                        CONFIRMED_FILE
+                    });
+                }
+                stack.pop();
+            }
+            Event::Text(ref text) if in_status(&stack) => status.push_str(text.as_ref()),
+            Event::CData(ref text) if in_status(&stack) => status.push_str(text.as_ref()),
+            Event::GeneralRef(ref reference) if in_status(&stack) => {
+                status.push_str(&super::xml_text::xml_entity_to_str(reference.as_ref())?);
+            }
+            _ => {}
+        }
+    }
+    let (first, rest) = confirmations.split_first()?;
+    (responses == 1 && rest.iter().all(|other| other == first)).then_some(*first)
+}
+
+/// Whether `stack` is inside the `DAV:status` that is a direct child of a
+/// `DAV:propstat` ([`confirmed_resourcetype`]).
+fn in_status(stack: &[Option<String>]) -> bool {
+    let shape = ["multistatus", "response", "propstat", "status"];
+    stack.len() == shape.len()
+        && stack
+            .iter()
+            .zip(shape)
+            .all(|(open, want)| open.as_deref() == Some(want))
+}
+
 fn propstat_status_is_success(status: &str) -> bool {
     status
         .split_whitespace()
@@ -6955,13 +7048,23 @@ impl StorageProvider for WebDavProvider {
 
             match response.status() {
                 StatusCode::OK | StatusCode::MULTI_STATUS => {
+                    // A relative href is relative to where the answer came
+                    // from: after a redirect, the server redirected to.
+                    let answered_from = response.url().to_string();
                     let xml = response.text().await.map_http_err(body_read_error)?;
 
                     let props = self.extract_xml_properties(&xml, path)?;
                     let is_dir = props.contains_key("_is_collection");
                     let mut metadata = HashMap::new();
+                    // The confirmed type is about the resource the one row
+                    // names: kept only when its href names the path asked for.
                     if let Some(confirmed) = props.get(RESOURCETYPE_CONFIRMED) {
-                        metadata.insert(RESOURCETYPE_CONFIRMED.to_string(), confirmed.clone());
+                        if props
+                            .get("href")
+                            .is_some_and(|href| self.href_names(href, &answered_from, path))
+                        {
+                            metadata.insert(RESOURCETYPE_CONFIRMED.to_string(), confirmed.clone());
+                        }
                     }
                     let size: u64 = props
                         .get("getcontentlength")
@@ -12435,6 +12538,54 @@ exit 1
             Some(CONFIRMED_FILE)
         );
 
+        // A document that describes another resource besides the requested
+        // one (a Depth 0 answer describes one) confirms nothing: the other
+        // `response` cannot be told from the one asked about.
+        let ok_file = r#"<d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#;
+        let ok_dir = r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#;
+        let two_resources = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav</d:href>{ok_file}</d:response><d:response><d:href>/other</d:href>{ok_file}</d:response></d:multistatus>"#
+        );
+        let props = provider
+            .extract_xml_properties(&two_resources, "/dav")
+            .unwrap();
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+        // Only `DAV:resourcetype` is the type: an extension property that
+        // shares the local name, in a successful propstat, confirms nothing.
+        let foreign = r#"<d:multistatus xmlns:d="DAV:" xmlns:x="urn:example"><d:response><d:href>/dav</d:href><d:propstat><d:prop><x:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        let props = provider.extract_xml_properties(foreign, "/dav").unwrap();
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+        // The status is the propstat's own: a 200 elsewhere (the response's,
+        // or one nested in a property) does not make a propstat succeed.
+        let status_elsewhere = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav</d:href><d:propstat><d:prop><d:resourcetype/><d:displayname><d:status>HTTP/1.1 200 OK</d:status></d:displayname></d:prop></d:propstat><d:status>HTTP/1.1 200 OK</d:status></d:response></d:multistatus>"#;
+        let props = provider
+            .extract_xml_properties(status_elsewhere, "/dav")
+            .unwrap();
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+        // The same answer under another DAV: prefix still confirms.
+        let other_prefix = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+        let props = provider
+            .extract_xml_properties(other_prefix, "/dav")
+            .unwrap();
+        assert_eq!(
+            props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+            Some(CONFIRMED_COLLECTION)
+        );
+
+        // Successful propstats that disagree on the type confirm nothing.
+        let props = provider
+            .extract_xml_properties(&doc(&format!("{ok_dir}{ok_file}")), "/dav")
+            .unwrap();
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+        // Two that agree still confirm.
+        let props = provider
+            .extract_xml_properties(&doc(&format!("{ok_file}{ok_file}")), "/dav")
+            .unwrap();
+        assert_eq!(
+            props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+            Some(CONFIRMED_FILE)
+        );
+
         let type_forbidden = doc(
             r#"<d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"#,
         );
@@ -12482,6 +12633,25 @@ exit 1
             props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
             Some(CONFIRMED_FILE)
         );
+        // The status is read whole when it arrives as an expanded reference
+        // or as CDATA, not only as its first text piece; a failed status in
+        // the same forms stays unconfirmed.
+        for (status, confirmed) in [
+            ("HTTP/1.1 2&#48;0 OK", Some(CONFIRMED_COLLECTION)),
+            ("<![CDATA[HTTP/1.1 200 OK]]>", Some(CONFIRMED_COLLECTION)),
+            ("HTTP/1.1 4&#48;3 Forbidden", None),
+            ("<![CDATA[HTTP/1.1 403 Forbidden]]>", None),
+        ] {
+            let body = doc(&format!(
+                r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>{status}</d:status></d:propstat>"#
+            ));
+            let props = provider.extract_xml_properties(&body, "/dav").unwrap();
+            assert_eq!(
+                props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+                confirmed,
+                "{status}"
+            );
+        }
     }
 
     /// The Jianguoyun `dav` probe through a real `stat`: a regular file whose

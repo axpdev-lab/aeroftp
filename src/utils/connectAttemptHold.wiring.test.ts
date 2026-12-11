@@ -21,7 +21,7 @@ import {
     CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
     isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
 } from './connectCancel';
-import { resolveSavedKeepWritten } from './legacyStartFolder';
+import { connectEndpoint, resolveSavedKeepWritten } from './legacyStartFolder';
 
 const slice = (start: string, end: string, include = false): string => {
     const from = app.indexOf(start);
@@ -32,7 +32,7 @@ const slice = (start: string, end: string, include = false): string => {
 // The connect-attempt machinery, from the per-attempt cancel to `runConnect`.
 const MACHINERY = slice(
     '  const cancelConnectAttempt = useCallback(',
-    '  // Esc aborts an in-progress connection.',
+    '  // Esc aborts an in-progress connection (see useEscapeCancelsConnect).',
 );
 // Each saved-connect path, from the probe to its `runConnect` call.
 const PATHS = [
@@ -73,7 +73,7 @@ let pendingSettles: Map<string, ReturnType<typeof deferred<boolean | null>>>;
 const flowSource = (block: string) => `async (connectPhase, s) => {
   const outerInvoke = invoke;
   const invokeForFlow = (command, args) => outerInvoke(command, command === 'settle_saved_jianguoyun_dav_folder' ? { ...args, settle: s.settle } : args);
-  let effectiveParams = { savedServerId: 'srv_dav', providerId: 'jianguoyun', server: 'https://dav.jianguoyun.com/dav', username: 'a@b.c' };
+  let effectiveParams = { savedServerId: 'srv_dav', providerId: 'jianguoyun', server: 'https://dav.jianguoyun.com/dav', port: 443, username: 'a@b.c' };
   const normalizedParams = effectiveParams;
   const connectScope = new ConnectScope();
   const loadSavedServerProfiles = () => s.loadProfiles();
@@ -128,6 +128,7 @@ return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, 
         CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
         isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
         resolveSavedKeepWritten,
+        connectEndpoint,
         ConnectScope,
         startAndScope: () => ({ start: '/' }),
         qcTemplateResolved: '/dav/',
@@ -195,7 +196,7 @@ describe.each(PATHS.map((p, index) => ({ ...p, index })))('$name: one cancellati
         const { flows } = await build();
         await flows[index](1, { settle: async () => true, loadProfiles: async () => PROFILES, prepare: async () => {} });
         expect(sent('settle_saved_jianguoyun_dav_folder')[0].expectedEndpoint)
-            .toEqual({ host: 'https://dav.jianguoyun.com/dav', username: 'a@b.c' });
+            .toEqual({ host: 'https://dav.jianguoyun.com/dav', port: null, username: 'a@b.c' });
     });
 
     it('Escape after the probe answered, during the profile read, stops the connect', async () => {
@@ -343,7 +344,80 @@ describe.each(PAIRS)('older $older, newer $newer: each held attempt has one owne
     });
 });
 
+// The MEGAcmd preflight of `buildProviderParams`, as written.
+const MEGA_PREFLIGHT = slice(
+    "    if (effectiveParams.providerId === 'megacmd-webdav') {",
+    '    // GitHub OAuth mode:',
+);
+
 describe('the MEGAcmd preflight borrows the held attempt', () => {
+    // A saved MEGAcmd connect: the held attempt, the preflight under it, then
+    // the connect that takes it over, on the App's own machinery.
+    const buildMega = async () => {
+        const body = `${MACHINERY}
+return {
+  connect: async (connectScope, megaUrl) => {
+    const heldToken = holdConnectAttempt();
+    try {
+      let effectiveParams = { providerId: 'megacmd-webdav', port: 4443, options: {} };
+      {
+        const invoke = (command, args) => command === 'mega_webdav_url' ? megaUrl() : outerInvoke(command, args);
+${MEGA_PREFLIGHT}
+      }
+      return await runConnect('provider_connect', effectiveParams, connectScope, undefined, heldToken);
+    } finally {
+      releaseHeldAttempt(heldToken);
+    }
+  },
+};`;
+        const { code } = await transformWithOxc(body, 'mega-preflight.ts');
+        const context: Record<string, unknown> = {
+            useCallback: <F,>(f: F) => f,
+            useRef: <V,>(current: V) => ({ current }),
+            useLatestCallback: <F,>(f: F) => f,
+            activeConnectTokenRef: { current: null },
+            connectCancelledRef: { current: false },
+            stillConnectingTimerRef: { current: null },
+            extendHardTimeoutRef: { current: null },
+            remoteConnectPhaseVersionRef: { current: 1 },
+            setStillConnecting: vi.fn(),
+            makeConnectToken: () => 'mega-token',
+            STILL_CONNECTING_DELAY_MS: 8000,
+            CONNECT_HARD_TIMEOUT_MS: 1000,
+            replacingBackend: () => () => undefined,
+            logger: { debug: vi.fn() },
+            humanLog,
+            outerInvoke: invoke, invoke, notify, t: (key: string) => key,
+            CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
+            isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
+        };
+        return new Function(...Object.keys(context), code)(...Object.values(context)) as {
+            connect: (scope: ConnectScope, megaUrl: () => Promise<string>) => Promise<unknown>;
+        };
+    };
+
+    it('a preflight that hits the hard timeout fails the connect as a timeout, never as a cancel', async () => {
+        vi.useFakeTimers();
+        try {
+            const { connect } = await buildMega();
+            const outcome = connect(new ConnectScope(), () => new Promise<string>(() => {}));
+            const settled = outcome.then(() => 'connected', (error: unknown) => error);
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(await settled).toBe('toast.connectTimedOut');
+            expect(sent('provider_connect')).toHaveLength(0);
+            expect(notify.info).not.toHaveBeenCalledWith('toast.connectionCancelled');
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('a preflight that fails on its own falls back to the saved endpoint and connects', async () => {
+        const { connect } = await buildMega();
+        await expect(connect(new ConnectScope(), async () => { throw new Error('MEGAcmd not logged in'); }))
+            .resolves.toEqual({ message: 'ok', warnings: [] });
+        expect(sent('provider_connect')).toHaveLength(1);
+    });
+
     it('passes the held token with keep, so the connect that follows takes over the same attempt', () => {
         const from = app.indexOf('const buildProviderParams = useLatestCallback(');
         const block = app.slice(from, app.indexOf("invoke<string>('mega_webdav_url'", from) + 200);
@@ -364,5 +438,34 @@ describe('a cancelled saved connect settles its CONNECT row', () => {
                       humanLog.updateEntry(logId, { status: 'cancelled' });
                       return 'failed' as const;
                     }`);
+    });
+    // The GUI controller stops a saved connect through its scope: the catch
+    // rethrows at its first assertion, before the cancel branch, so the row
+    // must be settled there. The catch head runs here as App has it, with a
+    // scope stopped during `logConnectionSteps`.
+    it('a saved connect the controller stopped settles its row before the stop propagates', async () => {
+        const start = '                  } catch (error) {\n                    // A connect the GUI controller stopped';
+        const from = app.indexOf(start);
+        const to = app.indexOf('                    // W3.1: user-cancelled connect', from);
+        expect(from, 'saved-connect catch head').toBeGreaterThan(0);
+        const head = app.slice(from + '                  } catch (error) {'.length, to);
+        const body = `export async function run(connectScope, humanLog, logId, stop) {
+            try {
+                await connectScope.step(async () => {
+                    if (stop) connectScope.cancel(new Error('stopped by the controller'));
+                    else throw new Error('provider failed');
+                });
+            } catch (error) {${head} return 'reached the cancel branch'; }
+        }`;
+        const { code } = await transformWithOxc(body, 'saved-catch-head.ts');
+        const run = new Function(code.replace('export async function run', 'return async function run'))() as
+            (scope: ConnectScope, log: { updateEntry: (id: string, patch: unknown) => void }, id: string, stop: boolean) => Promise<string>;
+        const updateEntry = vi.fn();
+        await expect(run(new ConnectScope(), { updateEntry }, 'log-9', true)).rejects.toThrow('stopped by the controller');
+        expect(updateEntry).toHaveBeenCalledWith('log-9', { status: 'cancelled' });
+        // A scope that was not stopped goes on to the cancel branch.
+        const quiet = vi.fn();
+        await expect(run(new ConnectScope(), { updateEntry: quiet }, 'log-10', false)).resolves.toBe('reached the cancel branch');
+        expect(quiet).not.toHaveBeenCalled();
     });
 });

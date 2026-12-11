@@ -17,6 +17,16 @@
       "startIsRoot": true
     },
     {
+      "case": "a Jianguoyun dav answer on another provider's profile (an imported backup) does not keep the hosted Nextcloud root",
+      "providerIds": ["murena", "nextcloud", "felicloud", "felicloud-webdav", "tabdigital", "tabdigital-webdav"],
+      "user": "alice",
+      "initialPath": "/remote.php/dav/files/alice/",
+      "davFolder": "present",
+      "start": "/",
+      "scope": "/",
+      "startIsRoot": true
+    },
+    {
       "case": "hosted Nextcloud root without the trailing slash",
       "providerIds": ["murena"],
       "user": "alice",
