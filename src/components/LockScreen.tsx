@@ -10,6 +10,7 @@ import { useTranslation } from '../i18n';
 import { WindowControls } from './WindowControls';
 import { MODAL_Z } from '../utils/modalLayers';
 import { useLockScreenEscape } from '../hooks/useLockScreenEscape';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import { parseMasterThrottle, throttleNowMs, throttleSecondsLeft } from '../utils/masterUnlockThrottle';
 
 // ============ Lock Screen Background Patterns ============
@@ -117,6 +118,9 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
     // Escape on the unlock form never reaches a dialog the lock covers.
     const rootRef = useRef<HTMLDivElement>(null);
     useLockScreenEscape(rootRef);
+    // Tab wraps inside the lock instead of walking out onto the app behind
+    // it; the mount effect below then puts focus on the password/TOTP field.
+    useModalFocusTrap(rootRef);
 
     // Cryptographic unlock steps: real terms matching the actual vault unlock flow
     const unlockSteps = [
@@ -240,7 +244,8 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
         // legible on top of the lock screen.
         <div
             ref={rootRef}
-            className={`fixed inset-0 ${MODAL_Z.lock} flex items-center justify-center bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900`}
+            tabIndex={-1}
+            className={`fixed inset-0 ${MODAL_Z.lock} flex items-center justify-center bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900 focus:outline-none`}
             role="dialog"
             aria-modal="true"
             aria-label={t('lockScreen.locked')}
