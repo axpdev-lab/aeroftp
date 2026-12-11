@@ -47728,14 +47728,18 @@ fn classify_keystore_error(err: &ftp_client_gui_lib::keystore_export::KeystoreEx
     }
 }
 
+/// `(profile name, reason)` pairs, as an export lists its refusals and its
+/// warnings.
+type ExportNotes = Vec<(String, String)>;
+
 /// The refusals and the warnings an rclone export reports, as the GUI reads
 /// them through `into_export_parts`: `skipped` (profiles this command left
 /// out) plus the exporter's own refusals, and the profiles it exported
 /// without part of what they hold, such as a start folder it left out.
 fn rclone_export_report(
-    mut skipped: Vec<(String, String)>,
+    mut skipped: ExportNotes,
     outcome: &ftp_client_gui_lib::rclone_import::RcloneExportOutcome,
-) -> (Vec<(String, String)>, Vec<(String, String)>) {
+) -> (ExportNotes, ExportNotes) {
     skipped.extend(
         outcome
             .skipped
@@ -73657,8 +73661,10 @@ mod hashsum_digest_tests {
             port: 0,
             username: String::new(),
             protocol: Some("kdrive".into()),
-            initial_path: Some("/Common documents/ Docs".into()),
-            options: Some(serde_json::json!({ "drive_id": "12345" })),
+            options: Some(serde_json::json!({
+                "drive_id": "12345",
+                "initial_path": "/Common documents/ Docs",
+            })),
             provider_id: None,
         };
         let passwords = std::collections::HashMap::from([(
