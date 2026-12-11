@@ -56,8 +56,9 @@ the primary archive: its `next_collection_link` pages are followed, up
 to a bounded number of pages, and every page read within that bound is
 collected before any snapshot is tried, with the exact filtering
 applied across every page read. If a later page cannot be read after
-the bounded fetch retries, the candidates already collected are still
-tried, and the pagination failure is reported when none of them
+the bounded fetch retries, or its link is malformed or its target is
+rejected by the HTTP client, the candidates already collected are
+still tried, and the pagination failure is reported when none of them
 verifies; raw page links are never printed, because they can carry
 credentials or other sensitive query values. A usable publication
 window is not proof that its snapshots contain the source, so a
@@ -121,6 +122,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -326,6 +328,15 @@ def fetch(url: str, out: Path, what: str = 'the Ubuntu archive', tries: int = 4)
                 code = str(response.status)
             except urllib.error.HTTPError as e:
                 code = str(e.code)
+            except (http.client.HTTPException, UnicodeEncodeError, ValueError):
+                # The real HTTP client rejects a malformed request target
+                # (for example a space in the URL) with InvalidURL, whose
+                # message quotes the target: never let it escape or print
+                # a retry with it. One try is enough for a URL that can
+                # never be valid, and the message keeps no URL at all.
+                raise Unavailable(
+                    f'{what} did not serve after {attempt} tries (malformed URL)'
+                ) from None
             except (urllib.error.URLError, OSError):
                 code = '000'
         if code == '200':
@@ -761,9 +772,14 @@ def launchpad_entries(source: str, version: str, series: str) -> tuple[list, str
     collected are kept and the failure is returned as
     `pagination_failure`, so a complete snapshot from an earlier page
     can still succeed; the caller reports that failure when no
-    collected candidate verifies. No failure message here prints a
-    raw `next_collection_link` value or a followed-link URL, because
-    either can carry credentials or sensitive query values: every
+    collected candidate verifies. A link with illegal request-target
+    characters (a space, a control or a non-ASCII character) is
+    rejected before the HTTP client sees it, and a transport URL
+    validation error is caught as the same kind of redacted failure,
+    because the client's message quotes the target. No failure message
+    here prints a raw `next_collection_link` value or a followed-link
+    URL, because either can carry credentials or sensitive query
+    values: every
     message keeps only the page number and the source and version."""
     url = (
         f'{LAUNCHPAD_API}&source_name={urllib.parse.quote(source, safe="")}'
@@ -784,17 +800,27 @@ def launchpad_entries(source: str, version: str, series: str) -> tuple[list, str
             body = Path(tmp) / 'getPublishedSources.json'
             try:
                 fetch(url, body, what='Launchpad getPublishedSources')
+            except (http.client.HTTPException, UnicodeEncodeError, ValueError):
+                # A transport URL validation error quotes the request
+                # target in its message: report only the page, never the
+                # followed link. Kept candidates from earlier pages are
+                # still tried by the caller.
+                pagination_failure = (
+                    f'the Launchpad getPublishedSources answer ({context}) '
+                    'has a malformed request target'
+                )
+                break
             except Refused as e:
                 # The fetch message names the URL it fetched, which for
                 # a followed page is the raw next_collection_link: keep
                 # only its try count or HTTP code, never the URL.
                 message = str(e)
                 tries = re.search(r'after (\d+) tries \(([^)]*)\)$', message)
-                http = re.search(r'\(HTTP (\d+)\)$', message)
+                http_match = re.search(r'\(HTTP (\d+)\)$', message)
                 if tries:
                     detail = f'did not serve after {tries.group(1)} tries ({tries.group(2)})'
-                elif http:
-                    detail = f'has no such page (HTTP {http.group(1)})'
+                elif http_match:
+                    detail = f'has no such page (HTTP {http_match.group(1)})'
                 else:
                     detail = 'could not be read'
                 pagination_failure = f'Launchpad getPublishedSources ({context}) {detail}'
@@ -825,7 +851,17 @@ def launchpad_entries(source: str, version: str, series: str) -> tuple[list, str
         next_url = next_link.strip()
         try:
             parsed = urllib.parse.urlsplit(next_url)
-            malformed = parsed.scheme != 'https' or parsed.netloc != 'api.launchpad.net'
+            # Scheme and host are not enough: a space, a control character
+            # or a non-ASCII byte in the request target passes urlsplit
+            # but the HTTP client rejects it (InvalidURL quotes the whole
+            # target). Reject those characters here, before any client
+            # sees the link; a legitimate page link is percent-encoded
+            # ASCII.
+            malformed = (
+                parsed.scheme != 'https'
+                or parsed.netloc != 'api.launchpad.net'
+                or any(ord(char) <= 32 or ord(char) == 127 or ord(char) > 126 for char in next_url)
+            )
         except ValueError:
             malformed = True
         if malformed:

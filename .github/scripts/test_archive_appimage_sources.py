@@ -25,6 +25,8 @@ unsquashfs when squashfs-tools is installed.
 from pathlib import Path
 import datetime as dt
 import hashlib
+import http.client
+import importlib.util
 import io
 import json
 import lzma
@@ -557,11 +559,16 @@ class ArchiveAppImageSources(unittest.TestCase):
         ))
 
     def run_script(self, version='9.8.7', today='2026-11-20', folder=None, cwd=None, **env):
+        # An inherited AEROFTP_SOURCE_SERIES must not leak into the child:
+        # the fixture publishes only the os-release series (jammy), and a
+        # developer shell exporting noble would otherwise search noble.
+        # Only an explicit per-test **env override may set the series.
+        child_env = {k: v for k, v in os.environ.items() if k != 'AEROFTP_SOURCE_SERIES'}
         return subprocess.run(
             ['python3', str(SCRIPT), folder or str(self.release_dir), version],
             cwd=cwd,
             env={
-                **os.environ,
+                **child_env,
                 'PATH': f'{self.bin}:{os.environ["PATH"]}',
                 'GITHUB_REPOSITORY': REPO,
                 'GITHUB_REF_NAME': f'v{version}',
@@ -1638,6 +1645,78 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.assertNotIn('https://[', result.stderr)
         self.assertEqual(self.record(), [])
 
+    def test_a_space_in_a_later_page_link_is_rejected_before_the_client_and_the_first_page_candidate_still_verifies(self):
+        # Page one carries a usable jammy publication whose middle
+        # snapshot timestamp lists the pair completely, and its
+        # next_collection_link is on the right host but contains an
+        # unescaped space and a dummy secret. The real HTTP client
+        # rejects such a request target with InvalidURL quoting the
+        # whole target, so the link must be rejected before the client
+        # and the complete page-one candidate must still verify, with
+        # no raw query or secret in the output.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1', series='jammy')
+        secret_link = (
+            'https://api.launchpad.net/1.0/ubuntu/+archive/primary'
+            '?ws.op=getPublishedSources&exact_match=true&source_name=libxi'
+            '&version=2%3A1.8-1build1&ws.start=1&oauth_token=dummy-secret-space-link has space'
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script(STUB_LAUNCHPAD_MALFORMED_NEXT_LINK=secret_link)
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature '
+            '(jammy-updates, snapshot 20240116T120000Z)',
+            result.stdout,
+        )
+        self.assertNotIn('dummy-secret-space-link', result.stdout + result.stderr)
+        self.assertNotIn(secret_link, result.stdout + result.stderr)
+        launchpad_urls = [u for u in self.fetched() if u.startswith('https://api.launchpad.net/')]
+        self.assertEqual(len(launchpad_urls), 1)
+        # The real HTTP client does reject this target, before any
+        # network traffic: putrequest validates the request line.
+        connection = http.client.HTTPSConnection('api.launchpad.net', timeout=5)
+        try:
+            with self.assertRaises(http.client.InvalidURL):
+                connection.putrequest(
+                    'GET',
+                    '/1.0/ubuntu/+archive/primary?oauth_token=dummy-secret-space-link has space',
+                )
+        finally:
+            connection.close()
+
+    def test_fetch_turns_a_real_http_client_url_rejection_into_a_redacted_unavailable(self):
+        # Without the stub fetch, fetch() must catch the real HTTP
+        # client's InvalidURL for a space in the target and refuse as
+        # Unavailable with no URL at all in the message, never leaking
+        # the quoted target or the dummy secret.
+        spec = importlib.util.spec_from_file_location('archive_appimage_sources', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        previous_fetch = os.environ.pop('AEROFTP_SRC_FETCH', None)
+        previous_backoff = os.environ.get('AEROFTP_SRC_BACKOFF')
+        os.environ['AEROFTP_SRC_BACKOFF'] = '0'
+        try:
+            with self.assertRaises(module.Unavailable) as caught:
+                module.fetch(
+                    'https://api.launchpad.net/1.0/ubuntu/+archive/primary'
+                    '?oauth_token=dummy-secret-space-link has space',
+                    self.dir / 'body.json',
+                    what='Launchpad getPublishedSources',
+                )
+        finally:
+            if previous_fetch is not None:
+                os.environ['AEROFTP_SRC_FETCH'] = previous_fetch
+            if previous_backoff is None:
+                os.environ.pop('AEROFTP_SRC_BACKOFF', None)
+            else:
+                os.environ['AEROFTP_SRC_BACKOFF'] = previous_backoff
+        self.assertNotIn('dummy-secret-space-link', str(caught.exception))
+        self.assertNotIn('api.launchpad.net', str(caught.exception))
+
     def test_an_explicit_source_series_overrides_the_runner_os_release(self):
         # The host os-release says noble, but the explicit production
         # override AEROFTP_SOURCE_SERIES=jammy wins: the jammy pockets
@@ -1656,6 +1735,35 @@ class ArchiveAppImageSources(unittest.TestCase):
         fetched = self.fetched()
         self.assertIn('https://archive.ubuntu.com/ubuntu/dists/jammy/InRelease', fetched)
         self.assertFalse([u for u in fetched if 'noble' in u])
+
+    def test_an_inherited_source_series_does_not_change_the_jammy_fixture(self):
+        # The fixture's os-release says jammy. An inherited
+        # AEROFTP_SOURCE_SERIES=noble in the test process environment
+        # must be removed before the per-test overrides, so the child
+        # still searches jammy and archives the pair; only an explicit
+        # per-test override changes the series (here to noble, which
+        # the fixture does not publish, so the run refuses).
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        previous = os.environ.get('AEROFTP_SOURCE_SERIES')
+        os.environ['AEROFTP_SOURCE_SERIES'] = 'noble'
+        try:
+            # The explicit per-test override runs first, while nothing
+            # is kept yet: noble changes the series, the fixture has no
+            # noble index, and the run refuses having searched noble.
+            explicit = self.run_script(AEROFTP_SOURCE_SERIES='noble')
+            self.refused(explicit, r'cannot prove libxi 2:1\.8-1build1 from the signed Ubuntu archive chain')
+            self.assertTrue([u for u in self.fetched() if '/dists/noble/InRelease' in u])
+            before = len(self.fetched())
+            inherited = self.run_script()
+        finally:
+            if previous is None:
+                os.environ.pop('AEROFTP_SOURCE_SERIES', None)
+            else:
+                os.environ['AEROFTP_SOURCE_SERIES'] = previous
+        self.ok(inherited)
+        self.assertIn('verified by the archive signature (jammy)', inherited.stdout)
+        self.assertFalse([u for u in self.fetched()[before:] if 'noble' in u])
 
     def test_launchpad_api_that_never_answers_is_named_when_no_current_index_lists_the_pair(self):
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))

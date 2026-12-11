@@ -22,8 +22,12 @@
 # A version counts as official only when its exact Version table block
 # has a Packages entry from an official archive.ubuntu.com or
 # security.ubuntu.com repository, or from the supported runner mirror
-# list row "mirror+file:/etc/apt/apt-mirrors.txt"; every third-party
-# repository entry is excluded, and dpkg status backs only the
+# list row "mirror+file:/etc/apt/apt-mirrors.txt", in a Release, Updates
+# or Security pocket: a "<series>-backports" row is not a supported
+# pocket (neither signed source verifier searches it), so a version
+# backed only by Backports is never selected, while the same version
+# with a Release, Updates or Security row stays eligible. Every
+# third-party repository entry is excluded, and dpkg status backs only the
 # installed version itself. The effective candidate is matched to a
 # table block by string, never by number, so official 1.1 and
 # third-party 1.10 are not the same version. Official versions found
@@ -55,15 +59,25 @@ candidate_of() {
                         block = $2; official = 0; next
                     }
                     if (NF >= 2 && $1 ~ /^-?[0-9]+$/ && ($2 ~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\// || $2 == "mirror+file:/etc/apt/apt-mirrors.txt" || $2 ~ /\.(archive|security)\.ubuntu\.com(\/|$)/ || $2 == "/var/lib/dpkg/status")) {
+                        # A Packages row names its pocket as the token
+                        # before the component ("jammy-backports/main"):
+                        # Backports is not a supported pocket, so such a
+                        # row never backs a version on its own. Another
+                        # row of the same block in Release, Updates or
+                        # Security still makes the version eligible.
+                        backports = 0
+                        for (i = 1; i <= NF; i++) {
+                            if ($i ~ /-backports\//) backports = 1
+                        }
                         if (block != "" && $2 == "/var/lib/dpkg/status") saw_status = 1
-                        if (block != "" && $2 == "mirror+file:/etc/apt/apt-mirrors.txt") official = 1
+                        if (block != "" && $2 == "mirror+file:/etc/apt/apt-mirrors.txt" && !backports) official = 1
                         if (block != "" && $2 != "/var/lib/dpkg/status") {
                             for (i = 1; i <= NF; i++) {
                                 host = $i
                                 sub(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//, "", host)
                                 sub(/\/.*/, "", host)
                                 sub(/:.*/, "", host)
-                                if (host == "archive.ubuntu.com" || host == "security.ubuntu.com" || host ~ /\.(archive|security)\.ubuntu\.com$/) official = 1
+                                if (!backports && (host == "archive.ubuntu.com" || host == "security.ubuntu.com" || host ~ /\.(archive|security)\.ubuntu\.com$/)) official = 1
                             }
                         }
                         next

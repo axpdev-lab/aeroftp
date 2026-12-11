@@ -359,7 +359,8 @@ PY
 # The signed SHA256 entry for relative path $2 in the verified cleartext
 # InRelease $1: prints "<sha256> <size>". Only the cleartext gpgv produced
 # is parsed, never the signed file itself. Exit 1 when the entry is absent,
-# 2 when the signed entry is malformed.
+# 2 when the signed entry is malformed or the exact path is listed twice
+# (the whole SHA256 section is scanned before a row is accepted).
 inrelease_entry() {
     python3 - "$1" "$2" <<'PY'
 import re
@@ -372,6 +373,7 @@ except (OSError, UnicodeError):
     sys.exit(2)
 target = sys.argv[2]
 in_sha256 = False
+found = None
 for line in lines:
     if not in_sha256:
         if line.lower().startswith("sha256:"):
@@ -397,9 +399,15 @@ for line in lines:
         continue
     if not re.fullmatch(r"[0-9a-fA-F]{64}", digest) or not size.isdigit():
         sys.exit(2)
-    print(f"{digest.lower()} {size}")
-    sys.exit(0)
-sys.exit(1)
+    # Scan the whole SHA256 section before accepting the row: a second
+    # row for the exact path is malformed even when this first row
+    # matches the served bytes.
+    if found is not None:
+        sys.exit(2)
+    found = f"{digest.lower()} {size}"
+if found is None:
+    sys.exit(1)
+print(found)
 PY
 }
 
@@ -471,8 +479,12 @@ for fields in stanzas(text):
         digest, size = parts[0], parts[1]
         if not re.fullmatch(r"[0-9a-fA-F]{64}", digest) or not size.isdigit():
             sys.exit(2)
+        # Scan every checksum row before accepting the stanza: a
+        # second row for the same .dsc filename is malformed even
+        # when its digest differs from the first row.
+        if found is not None:
+            sys.exit(2)
         found = f"{directory}\t{digest.lower()}\t{size}"
-        break
     if found is None:
         sys.exit(2)
     print(found)
@@ -708,9 +720,14 @@ sys.exit(0 if printed else 3 if matching_unusable else 1)
 PY
 }
 
-# The next_collection_link of the Launchpad answer in $1, printed when it
-# is a string on the Launchpad API host, else nothing: a malformed answer
-# has no next page to follow and is reported by lp_candidates instead.
+# The next_collection_link of the Launchpad answer in $1. Exit 0 and
+# print the link when it is a string on the Launchpad API host with no
+# whitespace or control characters; exit 1 when the answer has no next
+# page (the link is absent or null, so the search completed); exit 2
+# when a link is present but malformed (not a string, not on that host,
+# or carrying characters no request target may carry), so the caller
+# can keep pagination failure separate from a completed search. The
+# link itself is never printed by the caller on any failure path.
 lp_next_link() {
     python3 - "$1" <<'PY'
 import json
@@ -719,11 +736,18 @@ import sys
 try:
     with open(sys.argv[1], encoding="utf-8") as f:
         data = json.load(f)
-    link = data.get("next_collection_link") if isinstance(data, dict) else None
 except (OSError, ValueError, AttributeError):
-    link = None
-if isinstance(link, str) and link.startswith("https://api.launchpad.net/"):
-    print(link)
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+link = data.get("next_collection_link")
+if link is None:
+    sys.exit(1)
+if not isinstance(link, str) or not link.startswith("https://api.launchpad.net/"):
+    sys.exit(2)
+if any(ord(char) <= 32 or ord(char) == 127 for char in link):
+    sys.exit(2)
+print(link)
 PY
 }
 
@@ -887,6 +911,11 @@ verify_chain() {
                         CHAIN_HARD=1
                         return 2
                     else
+                        # A terminally failed download may have written
+                        # partial bytes: remove them before advancing,
+                        # so they cannot accumulate in the work folder.
+                        # Verified cache entries are never touched here.
+                        rm -f -- "$tmp_xz"
                         first_transient="${first_transient:-source $src $srcver: the signed Ubuntu archive chain is broken at $canonical_url: the download did not answer after its retries}"
                         continue
                     fi
@@ -897,6 +926,11 @@ verify_chain() {
                     return 2
                 fi
                 if [ "$st" -ne 0 ]; then
+                    # Remove any partial bytes a terminally failed
+                    # download wrote before advancing to the next
+                    # component or snapshot (verified cache entries
+                    # are preserved).
+                    rm -f -- "$tmp_xz"
                     first_transient="${first_transient:-source $src $srcver: the signed Ubuntu archive chain is broken at $sources_url: the download did not answer after its retries}"
                     continue
                 fi
@@ -1083,17 +1117,30 @@ dsc_problem() {
                 # Follow next_collection_link for at most five pages, applying
                 # the same lp_candidates filters and dates to every page and
                 # collecting their candidates in page order.
-                local lp_url="$api_url" lp_next="" lp_page_cand="" lp_page_status=0 lp_fetch_status=0 lp_malformed=0 lp_unusable=0 lp_pages=0 lp_capped=0
+                # Pagination failure is tracked apart from candidate and
+                # snapshot resolution: lp_incomplete_reason names the
+                # page and the outcome only (never a followed link,
+                # which can carry credentials), and is reported only
+                # when no collected candidate verifies. A complete
+                # signed snapshot from an earlier page still succeeds.
+                local lp_url="$api_url" lp_next="" lp_page_cand="" lp_page_status=0 lp_fetch_status=0 lp_next_status=0 lp_malformed=0 lp_unusable=0 lp_pages=0 lp_capped=0 lp_next_bad=0 lp_incomplete_reason=""
                 while [ -n "$lp_url" ] && [ "$lp_pages" -lt 5 ]; do
                     lp_pages=$((lp_pages + 1))
                     if [ "$lp_pages" -gt 1 ]; then
                         lp_fetch_status=0
                         fetch_dsc "$lp_url" "$body" 6 || lp_fetch_status=$?
                         if [ "$lp_fetch_status" -ne 0 ]; then
+                            if [ "$lp_fetch_status" -eq 1 ]; then
+                                lp_incomplete_reason="page $lp_pages has no such page"
+                            else
+                                lp_incomplete_reason="page $lp_pages did not answer after its retries"
+                            fi
                             break
                         fi
                     fi
-                    lp_next="$(lp_next_link "$body" 2>/dev/null)" || lp_next=""
+                    lp_next=""
+                    lp_next_status=0
+                    lp_next="$(lp_next_link "$body" 2>/dev/null)" || lp_next_status=$?
                     lp_page_status=0
                     lp_page_cand="$(lp_candidates "$body" "$src" "$srcver" "$SERIES" 2>/dev/null)" || lp_page_status=$?
                     case "$lp_page_status" in
@@ -1107,10 +1154,27 @@ $lp_page_cand"
                                 fi
                             fi
                             ;;
-                        2) lp_malformed=1 ;;
+                        2)
+                            lp_malformed=1
+                            lp_incomplete_reason="page $lp_pages is not a publication list"
+                            ;;
                         3) lp_unusable=1 ;;
                     esac
-                    if [ "$lp_page_status" -eq 2 ] || [ -z "$lp_next" ] || [ "$lp_next" = "$lp_url" ]; then
+                    if [ "$lp_page_status" -eq 2 ]; then
+                        break
+                    fi
+                    if [ "$lp_next_status" -eq 1 ]; then
+                        # No next page: the search completed.
+                        break
+                    fi
+                    if [ "$lp_next_status" -eq 2 ]; then
+                        lp_next_bad=1
+                        lp_incomplete_reason="page $lp_pages has a malformed next_collection_link"
+                        break
+                    fi
+                    if [ "$lp_next" = "$lp_url" ]; then
+                        lp_next_bad=1
+                        lp_incomplete_reason="page $lp_pages repeats its next_collection_link"
                         break
                     fi
                     # Still another page after the fifth: the search is
@@ -1118,6 +1182,8 @@ $lp_page_cand"
                     # verdict must not be claimed for the unseen pages.
                     if [ "$lp_pages" -ge 5 ]; then
                         lp_capped=1
+                        lp_incomplete_reason="the search hit the five-page cap after page 5"
+                        break
                     fi
                     lp_url="$lp_next"
                 done
@@ -1126,20 +1192,27 @@ $lp_page_cand"
                     cand_status=0
                 elif [ "$lp_malformed" -eq 1 ]; then
                     cand_status=2
-                elif [ "$lp_pages" -gt 1 ] && [ "$lp_fetch_status" -ne 0 ] && [ "$lp_fetch_status" -ne 1 ]; then
+                elif [ -n "$lp_incomplete_reason" ] && [ "$lp_fetch_status" -ne 0 ]; then
                     cand_status=4
                 elif [ "$lp_capped" -eq 1 ]; then
                     cand_status=5
+                elif [ "$lp_next_bad" -eq 1 ]; then
+                    cand_status=6
                 elif [ "$lp_unusable" -eq 1 ]; then
                     cand_status=3
                 else
                     cand_status=1
                 fi
                 if [ "$cand_status" -eq 4 ]; then
-                    problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and Launchpad did not answer (its API $lp_url), so the signed chain cannot be checked: the build stops; run it again when Launchpad answers"
+                    # Report the failed page and its outcome only: the
+                    # followed link can carry credentials in its query.
+                    problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and the Launchpad publication search did not complete (Launchpad $lp_incomplete_reason), so the signed chain cannot be checked and no completed search is claimed: the build stops; run it again when Launchpad answers"
                     [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
                 elif [ "$cand_status" -eq 5 ]; then
-                    problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and the Launchpad publication search hit the five-page cap (5 pages searched, with another next_collection_link still available at $lp_next, from $api_url), so no in-window signed snapshot candidate could be confirmed from the pages beyond the cap and the build stops"
+                    problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and the Launchpad publication search hit the five-page cap (5 pages searched, page 6 was not read), so no in-window signed snapshot candidate could be confirmed from the pages beyond the cap and the build stops"
+                    [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
+                elif [ "$cand_status" -eq 6 ]; then
+                    problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and the Launchpad publication search did not complete (Launchpad $lp_incomplete_reason), so the signed chain cannot be checked and no completed search is claimed: the build stops"
                     [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
                 elif [ "$cand_status" -eq 1 ]; then
                     if [ -n "$soft_current" ]; then
@@ -1195,6 +1268,13 @@ $lp_page_cand"
                             problem="source $src $srcver was published in a primary archive publication window for $SERIES, but no in-window signed snapshot verified it (tried $tried): $last_chain_problem"
                         else
                             problem="source $src $srcver was published in a primary archive publication window for $SERIES, but it is absent from every in-window signed snapshot (tried $tried): the signed snapshot chain is broken or absent, so the build stops"
+                        fi
+                        # No collected candidate verified: name the
+                        # incomplete pagination too, when a later page
+                        # was never read. A complete page-one snapshot
+                        # keeps its success above without this reason.
+                        if [ -n "$lp_incomplete_reason" ]; then
+                            problem="$problem; the Launchpad publication search did not complete (Launchpad $lp_incomplete_reason), so later pages were not read"
                         fi
                         [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
                     fi

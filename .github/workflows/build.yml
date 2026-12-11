@@ -377,6 +377,7 @@ jobs:
           cache-prefix: apt-tauri-dev
           only-upgrade: 'true'
           skip-update: 'true'
+          official-sources-only: 'true'
 
       - name: Install npm dependencies
         run: npm ci

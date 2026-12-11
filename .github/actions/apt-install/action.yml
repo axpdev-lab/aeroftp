@@ -34,6 +34,17 @@ inputs:
       running apt-get update again before installation.
     required: false
     default: 'false'
+  official-sources-only:
+    description: >-
+      Restrict the real apt-get install (and its cleanup) to official
+      Jammy sources only, through a dedicated Dir::Etc::sourcelist with
+      Dir::Etc::sourceparts disabled: Release and Updates from the
+      runner mirror list, Security from security.ubuntu.com. A
+      package=version pin alone cannot tell an official build from a
+      same-version third-party (PPA) one, so the AppImage dependency
+      upgrade opts in; every other caller keeps the default sources.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -86,6 +97,7 @@ runs:
         APT_PACKAGES: ${{ inputs.packages }}
         APT_ONLY_UPGRADE: ${{ inputs.only-upgrade }}
         APT_SKIP_UPDATE: ${{ inputs.skip-update }}
+        APT_OFFICIAL_SOURCES_ONLY: ${{ inputs.official-sources-only }}
       run: |
         read -r -d '' -a pkgs <<< "$APT_PACKAGES" || true
         if [ "$APT_ONLY_UPGRADE" = 'true' ]; then

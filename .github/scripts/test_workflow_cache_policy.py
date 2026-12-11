@@ -477,6 +477,14 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertEqual(upgrade["with"].get("cache-prefix"), "apt-tauri-dev")
         self.assertEqual(upgrade["with"].get("only-upgrade"), "true")
         self.assertEqual(upgrade["with"].get("skip-update"), "true")
+        self.assertEqual(
+            upgrade["with"].get("official-sources-only"),
+            "true",
+            "only the dependency-closure upgrade is isolated to official Jammy sources",
+        )
+        for other in steps:
+            if "./.github/actions/apt-install" in other["uses"] and other["name"] != "Upgrade AppImage dependency closure":
+                self.assertNotEqual(other["with"].get("official-sources-only"), "true")
         self.assertIn("timeout-minutes: 13", upgrade_raw)
         parsed_steps = build_release_steps_parsed(load_parsed_yaml(content, "build.yml"))
         for step_name in ("Select AppImage dependency upgrades", "Upgrade AppImage dependency closure"):

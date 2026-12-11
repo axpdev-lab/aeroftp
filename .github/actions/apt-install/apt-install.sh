@@ -99,6 +99,31 @@ install)
   export RUNNER_UID RUNNER_GID APT_ARCHIVES="$archives"
   RUNNER_UID=$(id -u)
   RUNNER_GID=$(id -g)
+  # Official-sources-only mode (APT_OFFICIAL_SOURCES_ONLY=true, only the
+  # AppImage dependency-closure upgrade opts in): a package=version pin
+  # cannot tell an official build from a same-version third-party (PPA)
+  # one, so the real apt-get install runs with a dedicated
+  # Dir::Etc::sourcelist and Dir::Etc::sourceparts disabled. The list
+  # holds only Jammy, Jammy Updates (both through the runner mirror list,
+  # the same repository identity the first invocation refreshed with
+  # skip-update reuse) and Jammy Security from security.ubuntu.com: no
+  # Backports and no PPA can supply the selected version. The file is
+  # written here, as the runner user, and its path travels through sudo
+  # --preserve-env like APT_SKIP_UPDATE; run_attempt rebuilds the same
+  # -o options from it, and the autoclean below uses them too, so no apt
+  # operation in this install path can revert to third-party sources.
+  official_sourcelist="${APT_OFFICIAL_SOURCELIST:-${RUNNER_TEMP:-/tmp}/apt-official-sources.list}"
+  official_opts=()
+  if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
+    printf '%s\n' \
+      'deb mirror+file:/etc/apt/apt-mirrors.txt jammy main restricted universe multiverse' \
+      'deb mirror+file:/etc/apt/apt-mirrors.txt jammy-updates main restricted universe multiverse' \
+      'deb http://security.ubuntu.com/ubuntu jammy-security main restricted universe multiverse' \
+      > "$official_sourcelist"
+    chmod 644 "$official_sourcelist"
+    official_opts=(-o Dir::Etc::sourcelist="$official_sourcelist" -o Dir::Etc::sourceparts=)
+  fi
+  export APT_OFFICIAL_SOURCELIST="$official_sourcelist"
   run_attempt() {
     set -euo pipefail
     # An attempt killed mid-unpack leaves dpkg half-configured, and the next
@@ -118,10 +143,17 @@ install)
       -o Acquire::https::Timeout=30
       -o DPkg::Lock::Timeout=30
     )
-    if [ "${APT_SKIP_UPDATE:-false}" != 'true' ]; then
-      apt-get update "${opts[@]}"
+    local official_opts=()
+    if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
+      official_opts=(
+        -o "Dir::Etc::sourcelist=${APT_OFFICIAL_SOURCELIST:?official sourcelist path required}"
+        -o Dir::Etc::sourceparts=
+      )
     fi
-    apt-get install -y --no-install-recommends "${opts[@]}" \
+    if [ "${APT_SKIP_UPDATE:-false}" != 'true' ]; then
+      apt-get update "${opts[@]}" "${official_opts[@]}"
+    fi
+    apt-get install -y --no-install-recommends "${opts[@]}" "${official_opts[@]}" \
       -o Dir::Cache::archives="$APT_ARCHIVES/" \
       -o APT::Keep-Downloaded-Packages=true \
       "$@"
@@ -140,7 +172,7 @@ install)
     attempt=$((attempt + 1))
     echo "::group::apt install attempt ${attempt}/${max_attempts} (up to ${left}s)"
     rc=0
-    sudo --preserve-env=HOME,RUNNER_UID,RUNNER_GID,APT_ARCHIVES,APT_SKIP_UPDATE \
+    sudo --preserve-env=HOME,RUNNER_UID,RUNNER_GID,APT_ARCHIVES,APT_SKIP_UPDATE,APT_OFFICIAL_SOURCES_ONLY,APT_OFFICIAL_SOURCELIST \
       timeout --signal=TERM --kill-after="${kill_after}s" "${left}s" \
       bash -euo pipefail -c "$(declare -f run_attempt); run_attempt \"\$@\"" _ "$@" \
       || rc=$?
@@ -165,7 +197,7 @@ install)
     # Drop .debs no current index offers any more (superseded versions), so
     # the shared cache holds one copy per package instead of every version
     # since the first save.
-    sudo apt-get autoclean -o Dir::Cache::archives="$archives/" >/dev/null || true
+    sudo apt-get autoclean -o Dir::Cache::archives="$archives/" "${official_opts[@]}" >/dev/null || true
     # Nothing is in flight after a success; a leftover partial would only ride
     # along in every later save.
     sudo find "$archives/partial" -type f -delete || true

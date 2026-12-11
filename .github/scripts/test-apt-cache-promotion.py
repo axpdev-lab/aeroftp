@@ -162,7 +162,7 @@ def helper_env_from_install_step(inputs, env_mapping=None):
         env_mapping = install_step_parsed().get("env")
     if not isinstance(env_mapping, dict):
         raise AssertionError("Install apt packages step in action.yml must carry an env mapping")
-    for required in ("APT_ONLY_UPGRADE", "APT_SKIP_UPDATE"):
+    for required in ("APT_ONLY_UPGRADE", "APT_SKIP_UPDATE", "APT_OFFICIAL_SOURCES_ONLY"):
         if required not in env_mapping:
             raise AssertionError(
                 f"Install apt packages step env in action.yml is missing {required}; "
@@ -252,7 +252,7 @@ class OnlyUpgradeInput(unittest.TestCase):
         run = str(install_step_parsed().get("run", ""))
         self.assertNotIn("${{", run)
 
-    def run_composite_install(self, only_upgrade, skip_update="true", packages="libgtk-3-0 libglib2.0-0"):
+    def run_composite_install(self, only_upgrade, skip_update="true", packages="libgtk-3-0 libglib2.0-0", official_sources_only="false"):
         step = install_step_parsed()
         run = step.get("run")
         self.assertIsInstance(run, str, "Install apt packages step must carry a run script")
@@ -260,6 +260,7 @@ class OnlyUpgradeInput(unittest.TestCase):
             {
                 "only-upgrade": only_upgrade,
                 "skip-update": skip_update,
+                "official-sources-only": official_sources_only,
                 "packages": packages,
                 "budget-seconds": "720",
             }
@@ -270,7 +271,7 @@ class OnlyUpgradeInput(unittest.TestCase):
             recorder = root / "apt-install.sh"
             recorder.write_text(
                 "#!/bin/bash\n"
-                "printf '%s|%s|%s|%s\\n' \"$#\" \"$*\" \"${APT_SKIP_UPDATE:-}\" \"${APT_ONLY_UPGRADE:-}\" > \"$RECORD\"\n",
+                "printf '%s|%s|%s|%s|%s\\n' \"$#\" \"$*\" \"${APT_SKIP_UPDATE:-}\" \"${APT_ONLY_UPGRADE:-}\" \"${APT_OFFICIAL_SOURCES_ONLY:-}\" > \"$RECORD\"\n",
                 encoding="utf-8",
             )
             recorder.chmod(0o755)
@@ -284,11 +285,14 @@ class OnlyUpgradeInput(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             return record.read_text(encoding="utf-8")
 
-    def run_real_composite_install(self, only_upgrade, skip_update="true", packages="libgtk-3-0 libglib2.0-0"):
+    def run_real_composite_install(self, only_upgrade, skip_update="true", packages="libgtk-3-0 libglib2.0-0", official_sources_only="false"):
         """The complete composite dispatch against the real helper: the
         install step run script from action.yml, with GITHUB_ACTION_PATH
         at the real action directory and apt-get/dpkg/rm stubbed on PATH,
-        so the only apt-get calls are the ones the helper itself makes."""
+        so the only apt-get calls are the ones the helper itself makes.
+        Returns (recorded apt-get calls, official sourcelist text or
+        None, sourcelist path): RUNNER_TEMP is the fixture root, where
+        the helper writes the dedicated sourcelist in official mode."""
         step = install_step_parsed()
         run = step.get("run")
         self.assertIsInstance(run, str, "Install apt packages step must carry a run script")
@@ -296,6 +300,7 @@ class OnlyUpgradeInput(unittest.TestCase):
             {
                 "only-upgrade": only_upgrade,
                 "skip-update": skip_update,
+                "official-sources-only": official_sources_only,
                 "packages": packages,
                 "budget-seconds": "720",
             }
@@ -340,16 +345,22 @@ class OnlyUpgradeInput(unittest.TestCase):
             env.update(helper_env)
             done = subprocess.run(["bash", "-c", run], env=env, cwd=root, capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            return record.read_text(encoding="utf-8").splitlines()
+            sourcelist = root / "apt-official-sources.list"
+            text = sourcelist.read_text(encoding="utf-8") if sourcelist.exists() else None
+            return record.read_text(encoding="utf-8").splitlines(), text, str(sourcelist)
 
     def test_upgrade_mode_dispatch_reaches_helper(self):
         self.assertEqual(
             self.run_composite_install("true"),
-            "5|install --no-remove --only-upgrade libgtk-3-0 libglib2.0-0|true|true\n",
+            "5|install --no-remove --only-upgrade libgtk-3-0 libglib2.0-0|true|true|false\n",
         )
         self.assertEqual(
             self.run_composite_install("false"),
-            "3|install libgtk-3-0 libglib2.0-0|true|false\n",
+            "3|install libgtk-3-0 libglib2.0-0|true|false|false\n",
+        )
+        self.assertEqual(
+            self.run_composite_install("true", official_sources_only="true"),
+            "5|install --no-remove --only-upgrade libgtk-3-0 libglib2.0-0|true|true|true\n",
         )
         # The complete composite dispatch through the real helper, with
         # skip-update=true (the cache-miss path: the archives are absent
@@ -361,7 +372,8 @@ class OnlyUpgradeInput(unittest.TestCase):
             ("false", (), ("--no-remove", "--only-upgrade")),
         ):
             with self.subTest(only_upgrade=only_upgrade):
-                calls = self.run_real_composite_install(only_upgrade)
+                calls, sourcelist_text, _ = self.run_real_composite_install(only_upgrade)
+                self.assertIsNone(sourcelist_text, calls)
                 self.assertFalse(
                     any(call == "update" or call.startswith("update ") for call in calls),
                     calls,
@@ -386,9 +398,13 @@ class OnlyUpgradeInput(unittest.TestCase):
         pin = "libolder=1.1"
         self.assertEqual(
             self.run_composite_install("true", packages=pin),
-            "4|install --no-remove --only-upgrade libolder=1.1|true|true\n",
+            "4|install --no-remove --only-upgrade libolder=1.1|true|true|false\n",
         )
-        calls = self.run_real_composite_install("true", packages=pin)
+        calls, sourcelist_text, _ = self.run_real_composite_install("true", packages=pin)
+        self.assertIsNone(sourcelist_text, calls)
+        installs_default = [call for call in calls if call.startswith("install ")]
+        self.assertNotIn("Dir::Etc::sourcelist", installs_default[0], calls)
+        self.assertNotIn("Dir::Etc::sourceparts", installs_default[0], calls)
         installs = [call for call in calls if call.startswith("install ")]
         self.assertEqual(len(installs), 1, calls)
         tokens = installs[0].split()
@@ -396,6 +412,51 @@ class OnlyUpgradeInput(unittest.TestCase):
         self.assertEqual(tokens.count(pin), 1, calls)
         self.assertNotIn("libolder=1.2", installs[0], calls)
         self.assertNotIn("libolder", installs[0].replace(pin, ""), calls)
+
+    def test_official_sources_only_upgrade_is_isolated_to_official_jammy(self):
+        """The opt-in upgrade dispatch isolates provenance to Ubuntu.
+
+        Through the real composite step and the real helper, with a
+        recording apt-get: the install carries the dedicated
+        Dir::Etc::sourcelist and an empty (disabled)
+        Dir::Etc::sourceparts, the exact pin and --no-remove /
+        --only-upgrade survive, no apt-get update runs, the autoclean
+        cleanup carries the same isolation, and the dedicated list
+        holds only Jammy and Jammy Updates via the runner mirror list
+        plus Jammy Security from security.ubuntu.com (no Backports,
+        no PPA or other third-party source can supply the version).
+        The default caller above gets none of these options.
+        """
+        pin = "libolder=1.1"
+        calls, sourcelist_text, sourcelist_path = self.run_real_composite_install(
+            "true", packages=pin, official_sources_only="true"
+        )
+        self.assertFalse(
+            any(call == "update" or call.startswith("update ") for call in calls),
+            calls,
+        )
+        installs = [call for call in calls if call.startswith("install ")]
+        self.assertEqual(len(installs), 1, calls)
+        tokens = installs[0].split()
+        self.assertEqual(tokens[-1], pin, calls)
+        self.assertEqual(tokens.count(pin), 1, calls)
+        self.assertIn("--no-remove", tokens, calls)
+        self.assertIn("--only-upgrade", tokens, calls)
+        self.assertIn(f"Dir::Etc::sourcelist={sourcelist_path}", tokens, calls)
+        self.assertIn("Dir::Etc::sourceparts=", tokens, calls)
+        cleanups = [call for call in calls if call.startswith("autoclean ")]
+        self.assertEqual(len(cleanups), 1, calls)
+        self.assertIn(f"Dir::Etc::sourcelist={sourcelist_path}", cleanups[0], calls)
+        self.assertIn("Dir::Etc::sourceparts=", cleanups[0].split(), calls)
+        self.assertEqual(
+            sourcelist_text,
+            "deb mirror+file:/etc/apt/apt-mirrors.txt jammy main restricted universe multiverse\n"
+            "deb mirror+file:/etc/apt/apt-mirrors.txt jammy-updates main restricted universe multiverse\n"
+            "deb http://security.ubuntu.com/ubuntu jammy-security main restricted universe multiverse\n",
+        )
+        self.assertNotIn("backports", sourcelist_text)
+        self.assertNotIn("ppa", sourcelist_text.lower())
+        self.assertNotIn("launchpadcontent", sourcelist_text)
 
     def test_no_apt_get_update_outside_real_helper_install_phase(self):
         """No composite step may run apt-get update; the one update in the
@@ -444,14 +505,16 @@ runs:
         supplied = {
             "only-upgrade": "true",
             "skip-update": "true",
+            "official-sources-only": "false",
             "packages": "libgtk-3-0",
             "budget-seconds": "720",
         }
-        for missing in ("APT_ONLY_UPGRADE", "APT_SKIP_UPDATE"):
+        for missing in ("APT_ONLY_UPGRADE", "APT_SKIP_UPDATE", "APT_OFFICIAL_SOURCES_ONLY"):
             with self.subTest(missing=missing):
                 env_mapping = {
                     "APT_ONLY_UPGRADE": "${{ inputs.only-upgrade }}",
                     "APT_SKIP_UPDATE": "${{ inputs.skip-update }}",
+                    "APT_OFFICIAL_SOURCES_ONLY": "${{ inputs.official-sources-only }}",
                 }
                 del env_mapping[missing]
                 with self.assertRaises(AssertionError) as ctx:
@@ -466,6 +529,7 @@ runs:
             {
                 "only-upgrade": "false",
                 "skip-update": "true",
+                "official-sources-only": "false",
                 "packages": "libgtk-3-0",
                 "budget-seconds": "720",
             }
@@ -474,7 +538,17 @@ runs:
         self.assertEqual(derived.get("APT_ONLY_UPGRADE"), "false")
         script = SCRIPT.read_text()
         self.assertIn('if [ "${APT_SKIP_UPDATE:-false}" != \'true\' ]; then', script)
-        self.assertIn("APT_ARCHIVES,APT_SKIP_UPDATE", script)
+        self.assertIn("APT_ARCHIVES,APT_SKIP_UPDATE,APT_OFFICIAL_SOURCES_ONLY,APT_OFFICIAL_SOURCELIST", script)
+
+    def test_official_sources_only_defaults_off_and_is_forwarded(self):
+        self.assertIn("default: 'false'", action_input("official-sources-only"))
+        env = install_step_parsed().get("env") or {}
+        self.assertEqual(env.get("APT_OFFICIAL_SOURCES_ONLY"), "${{ inputs.official-sources-only }}")
+        script = SCRIPT.read_text()
+        self.assertIn('if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = \'true\' ]; then', script)
+        self.assertIn("Dir::Etc::sourcelist=", script)
+        self.assertIn("Dir::Etc::sourceparts=", script)
+        self.assertIn("APT_OFFICIAL_SOURCES_ONLY,APT_OFFICIAL_SOURCELIST", script)
 
     def run_real_install_phase(self, skip_update, only_upgrade=False):
         with tempfile.TemporaryDirectory() as tmp:
