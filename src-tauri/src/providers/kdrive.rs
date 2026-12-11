@@ -2822,9 +2822,9 @@ impl KDriveProvider {
             .map_err(|e| super::sent_change_unconfirmed(e, FINISH))?;
         if !status.is_success() {
             self.drop_chunk_session(session).await;
-            // Two copies of one chunk that differ: the same part was read
-            // twice from a local file that changed in between (seen live on
-            // 2026-12-11, kDrive refuses the finish).
+            // Two copies of one chunk that differ (seen live on 2026-12-11,
+            // kDrive refuses the finish): the part was sent again after the
+            // local file changed, or after a first copy arrived altered.
             let error = serde_json::from_str::<serde_json::Value>(&text)
                 .ok()
                 .map(|v| v["error"].clone())
@@ -2834,7 +2834,7 @@ impl KDriveProvider {
                     == Some("Some chunk with the same id do not have the same hash")
             {
                 return Err(ProviderError::TransferFailed(format!(
-                    "The local file changed while it was being sent: a chunk sent again held other bytes, so kDrive refused the upload ({status}) and the session was cancelled; send the file again"
+                    "Two copies of one chunk differed, so kDrive refused the upload ({status}) and the session was cancelled: the local file changed while it was being sent, or an earlier copy arrived altered; send the file again"
                 )));
             }
             return Err(api_failure(
@@ -6152,27 +6152,33 @@ mod tests {
                 .expect("look up the test folder"),
             "{parent} does not exist: create the folder kept for tests first"
         );
-        let run = format!("{parent}/chunk-{stamp}");
-        provider.mkdir(&run).await.expect("make the run folder");
-        eprintln!("live folder: {run}");
+        // Every local file is made before the run folder: from the mkdir to
+        // the cleanup nothing may panic.
         let dir = tempfile::tempdir().unwrap();
-        let mut failures = Vec::new();
-
-        // 1. upload() of three chunks.
+        let local = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
         let big = live_file(
             dir.path(),
             "big.bin",
             2 * KDRIVE_CHUNK_SIZE + 7 * 1024 * 1024 + 3,
             1,
         );
+        let total = KDRIVE_CHUNK_SIZE + 3 * 1024 * 1024;
+        let twice = live_file(dir.path(), "twice.bin", total, 2);
+        let (big_back, twice_back) = (local("big.back"), local("twice.back"));
+        let run = format!("{parent}/chunk-{stamp}");
+        provider.mkdir(&run).await.expect("make the run folder");
+        eprintln!("live folder: {run}");
+        let mut failures = Vec::new();
+
+        // 1. upload() of three chunks.
         let remote = format!("{run}/big.bin");
         match provider.upload(&big, &remote, None).await {
             Ok(()) => {
-                let back = dir.path().join("big.back").to_str().unwrap().to_string();
-                if let Err(e) = provider.download(&remote, &back, None).await {
+                let back = &big_back;
+                if let Err(e) = provider.download(&remote, back, None).await {
                     failures.push(format!("big read back failed: {e}"));
                 }
-                let (sent, read) = (live_digest(&big), live_digest(&back));
+                let (sent, read) = (live_digest(&big), live_digest(back));
                 eprintln!("1 upload(): sent {sent:?}, read back {read:?}");
                 if sent != read {
                     failures.push(format!("1: read back {read:?}, sent {sent:?}"));
@@ -6183,8 +6189,6 @@ mod tests {
 
         // 2a. chunk 1 sent twice with the same bytes, receipts last chunk
         // first: kDrive takes it, and the file read back is the one sent.
-        let total = KDRIVE_CHUNK_SIZE + 3 * 1024 * 1024;
-        let twice = live_file(dir.path(), "twice.bin", total, 2);
         let tail = || PartBody::disk_slice(&twice, KDRIVE_CHUNK_SIZE, total - KDRIVE_CHUNK_SIZE);
         let head = || PartBody::disk_slice(&twice, 0, KDRIVE_CHUNK_SIZE);
         let remote = format!("{run}/twice.bin");
@@ -6202,11 +6206,11 @@ mod tests {
         .await;
         match outcome {
             Ok(()) => {
-                let back = dir.path().join("twice.back").to_str().unwrap().to_string();
-                if let Err(e) = provider.download(&remote, &back, None).await {
+                let back = &twice_back;
+                if let Err(e) = provider.download(&remote, back, None).await {
                     failures.push(format!("twice read back failed: {e}"));
                 }
-                let (sent, read) = (live_digest(&twice), live_digest(&back));
+                let (sent, read) = (live_digest(&twice), live_digest(back));
                 eprintln!("2a same bytes twice: sent {sent:?}, read back {read:?}");
                 if sent != read {
                     failures.push(format!("2a: read back {read:?}, sent {sent:?}"));
