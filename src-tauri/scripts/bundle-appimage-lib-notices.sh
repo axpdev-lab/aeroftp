@@ -711,15 +711,19 @@ for entry in entries:
             matching_unusable = True
             continue
         matching_dated = True
+        # A present but invalid end date (0, false, "", "garbage") is
+        # invalid, not absent: only a truly absent date_superseded falls
+        # back to date_removed. parse_dt returns None for any non-string
+        # and for the empty string.
         raw_superseded = entry.get("date_superseded")
-        superseded = parse_dt(raw_superseded) if raw_superseded else None
-        if raw_superseded and superseded is None:
+        superseded = parse_dt(raw_superseded) if raw_superseded is not None else None
+        if raw_superseded is not None and superseded is None:
             matching_unusable = True
             continue
-        if superseded is None:
+        if raw_superseded is None:
             raw_removed = entry.get("date_removed")
-            removed = parse_dt(raw_removed) if raw_removed else None
-            if raw_removed and removed is None:
+            removed = parse_dt(raw_removed) if raw_removed is not None else None
+            if raw_removed is not None and removed is None:
                 matching_unusable = True
                 continue
             superseded = removed

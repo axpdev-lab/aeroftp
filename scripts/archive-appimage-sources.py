@@ -847,12 +847,15 @@ def launchpad_entry_stamps(entry: dict) -> list[str]:
     try:
         start = parse_launchpad_time(entry.get('date_published'))
         raw_end = entry.get('date_superseded')
-        if not raw_end:
-            # date_removed ends the window whenever date_superseded is
-            # absent, whatever the status: the shell verifier does the same.
+        if raw_end is None:
+            # date_removed ends the window only when date_superseded is
+            # truly absent; a present but invalid value (0, false, "",
+            # "garbage") is invalid, not absent: the shell verifier does
+            # the same. parse_launchpad_time already returns None for any
+            # non-string and for the empty string.
             raw_end = entry.get('date_removed')
         end = parse_launchpad_time(raw_end)
-        bad_end = bool(raw_end) and end is None
+        bad_end = raw_end is not None and end is None
         return snapshot_timestamps(start, end) if start is not None and not bad_end else []
     except OverflowError:
         return []

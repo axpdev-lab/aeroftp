@@ -1830,6 +1830,23 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.refused(result, r'cannot prove libxi 2:1\.8-1build1')
         self.assertNotIn('Traceback', result.stderr)
 
+    def test_a_present_but_invalid_date_superseded_is_invalid_not_absent(self):
+        # date_superseded present but invalid (numeric 0, false, empty
+        # string) must not fall back to date_removed nor open the window:
+        # the window is unusable, exactly as in the shell verifier. Only a
+        # truly absent (null) date_superseded falls back to date_removed
+        # (covered by the test below).
+        for bad in (0, False, ''):
+            with self.subTest(bad=bad):
+                self.launchpad_publication(
+                    'libxi', '2:1.8-1build1',
+                    date_published='2024-01-01T00:00:00+00:00',
+                    date_superseded=bad,
+                    date_removed='2024-06-01T00:00:00+00:00',
+                )
+                self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+                self.refused(self.run_script(), r'date_superseded invalid')
+
     def test_date_removed_ends_the_window_of_a_superseded_publication_without_date_superseded(self):
         # Superseded with date_removed but no date_superseded: the window
         # ends at date_removed (as the shell verifier computes it). The

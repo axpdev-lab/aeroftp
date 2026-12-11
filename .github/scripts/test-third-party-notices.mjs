@@ -3999,6 +3999,17 @@ test('AppImage: every bundled library ships the copyright file of the package th
     assert.match(preCoverage2022Error, /package libfoo1: source foo 2:1\.7-0ubuntu1 has a matching publication in the primary archive for jammy, but every publication window ends before Ubuntu snapshot coverage \(2023-03-01\)/);
     assert.doesNotMatch(preCoverage2022Error, /opens only in the future/);
     assert.ok(!fetchedNow().some((u) => u.includes('snapshot.ubuntu.com')), fetchedNow().join('\n'));
+    // A present but invalid date_superseded (numeric 0) is invalid, not
+    // absent: no window opens and the failure names the unusable date,
+    // neither the future-window nor the coverage message.
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, status: 'Published', date_published: '2026-01-01T00:00:00+00:00', date_superseded: 0 }],
+    }));
+    resetFetched();
+    const invalidEndError = errorText();
+    assert.match(invalidEndError, /no usable publication date/);
+    assert.doesNotMatch(invalidEndError, /opens only in the future|ends before Ubuntu snapshot coverage/);
+    assert.ok(!fetchedNow().some((u) => u.includes('snapshot.ubuntu.com')), fetchedNow().join('\n'));
     fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
     rebuildCurrent();
     run();
