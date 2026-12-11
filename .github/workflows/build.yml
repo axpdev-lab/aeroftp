@@ -360,7 +360,12 @@ jobs:
           upgrades=()
           for package in "${installed[@]}"; do
             installed_version="$(dpkg-query -W -f='${Version}' "$package")"
-            candidate="$(candidate_of "$package")"
+            candidate_status=0
+            candidate="$(candidate_of "$package")" || candidate_status=$?
+            if [ "$candidate_status" -ne 0 ]; then
+              echo "::error::Could not determine the official Ubuntu candidate for AppImage dependency $package (apt-cache policy exited $candidate_status)"
+              exit 1
+            fi
             if [ -n "$candidate" ] && [ "$candidate" != '(none)' ] && dpkg --compare-versions "$installed_version" lt "$candidate"; then
               upgrades+=("$package=$candidate")
             fi

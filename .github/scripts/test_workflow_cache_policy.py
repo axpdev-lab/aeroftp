@@ -531,10 +531,15 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             r'candidate_of\s+"\$package"',
             "the resolver must ask the shared candidate_of for each package candidate",
         )
-        self.assertNotIn(
-            "apt-cache policy",
+        self.assertNotRegex(
             run,
+            r'\$\(\s*apt-cache\s+policy\b|apt-cache\s+policy\s+"\$',
             "the resolver must not keep its inline apt-cache policy Candidate parsing",
+        )
+        self.assertIn("candidate_status", run)
+        self.assertIn(
+            "Could not determine the official Ubuntu candidate for AppImage dependency $package",
+            run,
         )
         self.assertIn('dpkg --compare-versions "$installed_version" lt "$candidate"', run)
         self.assertNotRegex(
@@ -1082,6 +1087,8 @@ class TestAppImageDependencyResolver(unittest.TestCase):
     def fixture(self, root):
         bin_dir = root / "bin"
         bin_dir.mkdir()
+        os_release = root / "os-release"
+        os_release.write_text("VERSION_CODENAME=jammy\n", encoding="utf-8")
         apt_cache = bin_dir / "apt-cache"
         apt_cache.write_text(
             "#!/usr/bin/env python3\n"
@@ -1089,7 +1096,7 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "if os.environ.get('FIXTURE_FAIL') == '1' and sys.argv[1] == 'depends':\n"
             "    sys.exit(100)\n"
             "if sys.argv[1] == 'depends':\n"
-            "    print('libolder\\nlibequal\\nlibnewer\\nlibthirdparty\\nlibuninstalled')\n"
+            "    print('libolder\\nlibequal\\nlibnewer\\nlibthirdparty\\nlibsecurity\\nlibnoeligible\\nlibuninstalled')\n"
             "elif sys.argv[1] == 'policy':\n"
             "    pkg = sys.argv[-1]\n"
             "    data = {\n"
@@ -1121,6 +1128,19 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "            '        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
             "            '        100 /var/lib/dpkg/status',\n"
             "        ]),\n"
+            "        'libsecurity': ('1.0', '1.1', [\n"
+            "            '     1.1 500',\n"
+            "            '        500 mirror+file:/etc/apt/apt-mirrors.txt jammy-security/main amd64 Packages',\n"
+            "            ' *** 1.0 500',\n"
+            "            '        500 mirror+file:/etc/apt/apt-mirrors.txt jammy/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libnoeligible': ('1.0', '1.1', [\n"
+            "            '     1.1 500',\n"
+            "            '        500 https://ppa.launchpadcontent.net/aeroftp-fixture/ubuntu jammy/main amd64 Packages',\n"
+            "            ' *** 1.0 100',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
             "        'libuninstalled': ('(none)', '1.1', [\n"
             "            '     1.1 500',\n"
             "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
@@ -1132,7 +1152,9 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "    print(f'  Candidate: {candidate}')\n"
             "    print('  Version table:')\n"
             "    for row in table:\n"
-            "        print(row)\n",
+            "        print(row)\n"
+            "    if os.environ.get('FIXTURE_POLICY_FAIL_AFTER_OUTPUT') == '1' and pkg == 'libolder':\n"
+            "        sys.exit(100)\n",
             encoding="utf-8",
         )
         dpkg_query = bin_dir / "dpkg-query"
@@ -1142,7 +1164,7 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             "if os.environ.get('FIXTURE_DPKG_EXIT_2') == '1':\n"
             "    sys.exit(2)\n"
             "pkg = sys.argv[-1]\n"
-            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1', 'libthirdparty': '1.0'}\n"
+            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1', 'libthirdparty': '1.0', 'libsecurity': '1.0', 'libnoeligible': '1.0'}\n"
             "if pkg not in versions:\n"
             "    sys.exit(1)\n"
             "if any('${db:Status-Abbrev}' in arg for arg in sys.argv):\n"
@@ -1170,6 +1192,8 @@ class TestAppImageDependencyResolver(unittest.TestCase):
         sort_stub.chmod(0o755)
         output = root / "output"
         env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_WORKSPACE=str(REPO_ROOT), PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
+        env.pop("AEROFTP_SOURCE_SERIES", None)
+        env["AEROFTP_OS_RELEASE"] = str(os_release)
         return output, env
 
     def test_exact_output_for_older_equal_newer_third_party_and_uninstalled_packages(self):
@@ -1186,8 +1210,28 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             # 1.1 backed only by a PPA row; the shared parser falls back to
             # the official 1.0 row, equal to the installed version, so it
             # emits no upgrade at all.
-            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libolder=1.1\n")
-            self.assertIn("AppImage dependency upgrades: 1 of 4 installed packages", done.stdout)
+            # libsecurity is installed at 1.0 and its 1.1 exists only in
+            # jammy-security through the runner mirror list, the same
+            # identity skip-update reuses, so it must be pinned.
+            # libnoeligible has only a third-party candidate and a
+            # status-only installed row: a successful lookup with no
+            # eligible version returns empty with status zero, so it is
+            # skipped while the valid pins above survive.
+            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libolder=1.1 libsecurity=1.1\n")
+            self.assertIn("AppImage dependency upgrades: 2 of 6 installed packages", done.stdout)
+
+    def test_policy_failure_after_valid_output_is_a_package_specific_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output, env = self.fixture(Path(tmp))
+            env["FIXTURE_POLICY_FAIL_AFTER_OUTPUT"] = "1"
+            done = self.run_resolver(env)
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn(
+                "Could not determine the official Ubuntu candidate for AppImage dependency libolder",
+                done.stdout,
+            )
+            self.assertIn("apt-cache policy exited 100", done.stdout)
+            self.assertFalse(output.exists() and "packages=" in output.read_text(encoding="utf-8"))
 
     def test_dependency_resolution_failure_is_not_hidden(self):
         with tempfile.TemporaryDirectory() as tmp:

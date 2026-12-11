@@ -33,6 +33,8 @@ class CachePromotion(unittest.TestCase):
             output = root / "output"
             env = dict(os.environ, APT_ARCHIVES=str(archives), RUNNER_TEMP=str(root),
                        GITHUB_OUTPUT=str(output), PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+            env.pop("APT_OFFICIAL_SOURCES_ONLY", None)
+            env.pop("APT_OFFICIAL_SOURCELIST", None)
             subprocess.run(["bash", str(SCRIPT), "finish"], env=env, check=True)
             return dict(line.split("=", 1) for line in output.read_text().splitlines())
 
@@ -203,7 +205,7 @@ class CachePrefixInput(unittest.TestCase):
         run = re.search(r"^\s*run: (.*)$", step, re.M).group(1)
         self.assertNotIn("${{", run)
 
-    def run_start(self, prefix):
+    def run_start(self, prefix, official="false", apt_archives=None):
         step = start_step()
         run = re.search(r"^\s*run: '(.*)'$", step, re.M).group(1).replace("''", "'")
         with tempfile.TemporaryDirectory() as root:
@@ -213,6 +215,12 @@ class CachePrefixInput(unittest.TestCase):
             env = dict(os.environ, GITHUB_ACTION_PATH=str(ACTION_DIR), RUNNER_TEMP=str(root),
                        GITHUB_OUTPUT=str(output), CACHE_PREFIX=prefix,
                        ImageOS="ubuntu24", RUNNER_ARCH="X64")
+            env.pop("APT_OFFICIAL_SOURCES_ONLY", None)
+            env.pop("APT_OFFICIAL_SOURCELIST", None)
+            env.pop("APT_ARCHIVES", None)
+            env["APT_OFFICIAL_SOURCES_ONLY"] = official
+            if apt_archives is not None:
+                env["APT_ARCHIVES"] = apt_archives
             done = subprocess.run(["bash", "-c", run], env=env, cwd=root,
                                   capture_output=True, text=True)
             canaries = sorted(p.name for p in root.iterdir() if p.name.startswith("CANARY"))
@@ -225,7 +233,11 @@ class CachePrefixInput(unittest.TestCase):
                 code, output, canaries = self.run_start(prefix)
                 self.assertEqual(code, 0)
                 self.assertEqual(canaries, [])
-                self.assertEqual(output, f"prefix={prefix}-ubuntu24-X64-\n")
+                self.assertEqual(
+                    output,
+                    f"prefix={prefix}-ubuntu24-X64-\n"
+                    f"archives={os.environ['HOME']}/apt-archives\n",
+                )
 
     def test_newline_is_rejected_before_any_output(self):
         for prefix in ["apt\nkind=complete", "apt\rkind=complete"]:
@@ -233,6 +245,36 @@ class CachePrefixInput(unittest.TestCase):
                 code, output, _ = self.run_start(prefix)
                 self.assertNotEqual(code, 0)
                 self.assertEqual(output, "")
+
+    def test_official_mode_outputs_isolated_archives_and_cache_prefix(self):
+        code, output, _ = self.run_start("apt-tauri-dev", official="true", apt_archives="/shared/archives")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            output,
+            "prefix=apt-tauri-dev-official-ubuntu24-X64-\n"
+            "archives=/shared/archives-official\n",
+        )
+        code, output, _ = self.run_start("apt-tauri-dev", official="false", apt_archives="/shared/archives")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            output,
+            "prefix=apt-tauri-dev-ubuntu24-X64-\n"
+            "archives=/shared/archives\n",
+        )
+
+    def test_start_and_finish_pass_official_mode_and_cache_paths_use_start_archives(self):
+        steps = load_action_yaml()["runs"]["steps"]
+        by_name = {step["name"]: step for step in steps}
+        for name in ("Start the apt budget clock", "Hand back apt archives"):
+            env = by_name[name].get("env") or {}
+            self.assertEqual(
+                env.get("APT_OFFICIAL_SOURCES_ONLY"),
+                "${{ inputs.official-sources-only }}",
+                name,
+            )
+        text = (ACTION_DIR / "action.yml").read_text(encoding="utf-8")
+        self.assertNotIn("~/apt-archives", text)
+        self.assertEqual(text.count("${{ steps.start.outputs.archives }}"), 6)
 
 
 class OnlyUpgradeInput(unittest.TestCase):
@@ -279,13 +321,14 @@ class OnlyUpgradeInput(unittest.TestCase):
                 os.environ,
                 GITHUB_ACTION_PATH=str(root),
                 RECORD=str(record),
+                APT_OFFICIAL_SOURCELIST=str(root / "apt-official-sources.list"),
             )
             env.update(helper_env)
             done = subprocess.run(["bash", "-c", run], env=env, cwd=root, capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
             return record.read_text(encoding="utf-8")
 
-    def run_real_composite_install(self, only_upgrade, skip_update="true", packages="libgtk-3-0 libglib2.0-0", official_sources_only="false"):
+    def run_real_composite_install(self, only_upgrade, skip_update="true", packages="libgtk-3-0 libglib2.0-0", official_sources_only="false", place_unrestricted_sentinel=False):
         """The complete composite dispatch against the real helper: the
         install step run script from action.yml, with GITHUB_ACTION_PATH
         at the real action directory and apt-get/dpkg/rm stubbed on PATH,
@@ -311,6 +354,9 @@ class OnlyUpgradeInput(unittest.TestCase):
             fake_bin.mkdir()
             archives = root / "archives"
             archives.mkdir()
+            sentinel = archives / "third-party.deb"
+            if place_unrestricted_sentinel:
+                sentinel.write_bytes(b"same-size-different-bytes")
             record = root / "apt-calls.log"
             record.touch()
             (root / "apt-install.state").write_text(f"started={int(time.time())}\n")
@@ -336,6 +382,7 @@ class OnlyUpgradeInput(unittest.TestCase):
             env = dict(
                 os.environ,
                 APT_ARCHIVES=str(archives),
+                APT_OFFICIAL_SOURCELIST=str(root / "apt-official-sources.list"),
                 RUNNER_TEMP=str(root),
                 GITHUB_ACTION_PATH=str(ACTION_DIR),
                 GITHUB_OUTPUT=str(root / "output"),
@@ -345,6 +392,9 @@ class OnlyUpgradeInput(unittest.TestCase):
             env.update(helper_env)
             done = subprocess.run(["bash", "-c", run], env=env, cwd=root, capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            if place_unrestricted_sentinel:
+                self.assertEqual(sentinel.read_bytes(), b"same-size-different-bytes")
+                self.assertFalse((Path(str(archives) + "-official") / "third-party.deb").exists())
             sourcelist = root / "apt-official-sources.list"
             text = sourcelist.read_text(encoding="utf-8") if sourcelist.exists() else None
             return record.read_text(encoding="utf-8").splitlines(), text, str(sourcelist)
@@ -422,14 +472,14 @@ class OnlyUpgradeInput(unittest.TestCase):
         Dir::Etc::sourceparts, the exact pin and --no-remove /
         --only-upgrade survive, no apt-get update runs, the autoclean
         cleanup carries the same isolation, and the dedicated list
-        holds only Jammy and Jammy Updates via the runner mirror list
-        plus Jammy Security from security.ubuntu.com (no Backports,
-        no PPA or other third-party source can supply the version).
-        The default caller above gets none of these options.
+        holds only Jammy, Jammy Updates and Jammy Security, all via the
+        runner mirror list (no Backports, no PPA or other third-party
+        source can supply the version). The default caller above gets
+        none of these options.
         """
         pin = "libolder=1.1"
         calls, sourcelist_text, sourcelist_path = self.run_real_composite_install(
-            "true", packages=pin, official_sources_only="true"
+            "true", packages=pin, official_sources_only="true", place_unrestricted_sentinel=True
         )
         self.assertFalse(
             any(call == "update" or call.startswith("update ") for call in calls),
@@ -448,15 +498,51 @@ class OnlyUpgradeInput(unittest.TestCase):
         self.assertEqual(len(cleanups), 1, calls)
         self.assertIn(f"Dir::Etc::sourcelist={sourcelist_path}", cleanups[0], calls)
         self.assertIn("Dir::Etc::sourceparts=", cleanups[0].split(), calls)
+        fixture_root = Path(sourcelist_path).parent
+        official_archives_token = f"Dir::Cache::archives={fixture_root}/archives-official/"
+        unrestricted_archives_token = f"Dir::Cache::archives={fixture_root}/archives/"
+        self.assertIn(official_archives_token, tokens, calls)
+        self.assertIn(official_archives_token, cleanups[0].split(), calls)
+        self.assertNotIn(unrestricted_archives_token, tokens, calls)
+        self.assertNotIn(unrestricted_archives_token, cleanups[0].split(), calls)
         self.assertEqual(
             sourcelist_text,
             "deb mirror+file:/etc/apt/apt-mirrors.txt jammy main restricted universe multiverse\n"
             "deb mirror+file:/etc/apt/apt-mirrors.txt jammy-updates main restricted universe multiverse\n"
-            "deb http://security.ubuntu.com/ubuntu jammy-security main restricted universe multiverse\n",
+            "deb mirror+file:/etc/apt/apt-mirrors.txt jammy-security main restricted universe multiverse\n",
         )
         self.assertNotIn("backports", sourcelist_text)
         self.assertNotIn("ppa", sourcelist_text.lower())
         self.assertNotIn("launchpadcontent", sourcelist_text)
+
+    def test_inherited_official_overrides_cannot_touch_a_sentinel_sourcelist(self):
+        with tempfile.TemporaryDirectory() as sentinel_root:
+            sentinel = Path(sentinel_root) / "sentinel.list"
+            sentinel.write_text("sentinel\n", encoding="utf-8")
+            sentinel.chmod(0o600)
+            previous = {key: os.environ.get(key) for key in ("APT_OFFICIAL_SOURCES_ONLY", "APT_OFFICIAL_SOURCELIST")}
+            os.environ["APT_OFFICIAL_SOURCES_ONLY"] = "true"
+            os.environ["APT_OFFICIAL_SOURCELIST"] = str(sentinel)
+            try:
+                calls, sourcelist_text, sourcelist_path = self.run_real_composite_install(
+                    "true", packages="libolder=1.1", official_sources_only="true"
+                )
+                direct_calls = self.run_real_install_phase("true")
+            finally:
+                for key, value in previous.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "sentinel\n")
+            self.assertEqual(sentinel.stat().st_mode & 0o777, 0o600)
+            self.assertNotEqual(sourcelist_path, str(sentinel))
+            self.assertNotEqual(Path(sourcelist_path).parent, Path(sentinel_root))
+            self.assertTrue(sourcelist_text.startswith("deb mirror+file:/etc/apt/apt-mirrors.txt jammy "))
+            installs = [call for call in direct_calls if call.startswith("install ")]
+            self.assertEqual(len(installs), 1, direct_calls)
+            self.assertNotIn("Dir::Etc::sourcelist", installs[0], direct_calls)
+            self.assertFalse(any(call.startswith("update") for call in direct_calls), direct_calls)
 
     def test_no_apt_get_update_outside_real_helper_install_phase(self):
         """No composite step may run apt-get update; the one update in the
@@ -587,6 +673,8 @@ runs:
                 STUB_RECORD=str(record),
                 PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
             )
+            env.pop("APT_OFFICIAL_SOURCES_ONLY", None)
+            env.pop("APT_OFFICIAL_SOURCELIST", None)
             if skip_update is None:
                 env.pop("APT_SKIP_UPDATE", None)
             else:

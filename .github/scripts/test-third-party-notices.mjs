@@ -2452,7 +2452,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
       execFileSync('gpg', ['--batch', '--yes', '--pinentry-mode', 'loopback', '--passphrase', '', '--homedir', home, '--clearsign', '--output', outFile, clearFile], { stdio: 'pipe' });
       fs.rmSync(clearFile, { force: true });
     };
-    const sourcesTextOf = (list, contents, duplicateDscFor = new Set()) =>
+    const sourcesTextOf = (list, contents, duplicateDscFor = new Set(), extraFieldDscFor = new Set()) =>
       list
         .map((p) => {
           const dsc = contents?.get(p) ?? Buffer.from(dscContentOf(p));
@@ -2462,6 +2462,12 @@ test('AppImage: every bundled library ships the copyright file of the package th
           if (duplicateDscFor.has(p.src)) {
             const other = Buffer.from('a different .dsc body\n');
             rows.push(` ${digestOf(other)} ${other.length} ${dscNameOf(p)}`);
+          }
+          // extraFieldDscFor adds a malformed second row for the same
+          // .dsc filename, carrying an extra field after the filename.
+          if (extraFieldDscFor.has(p.src)) {
+            const other = Buffer.from('a different .dsc body\n');
+            rows.push(` ${digestOf(other)} ${other.length} ${dscNameOf(p)} extra`);
           }
           return [
             `Package: ${p.src}`,
@@ -2492,9 +2498,13 @@ test('AppImage: every bundled library ships the copyright file of the package th
       const duplicateSources = new Set(opts.duplicateSources || []);
       const duplicateInRelease = new Set(opts.duplicateInRelease || []);
       const duplicateDscChecksums = new Set(opts.duplicateDscChecksums || []);
+      const malformedDscChecksums = new Set(opts.malformedDscChecksums || []);
+      const duplicateInReleaseSection = new Set(opts.duplicateInReleaseSection || []);
+      const duplicateDscVersion = new Set(opts.duplicateDscVersion || []);
       for (const pocket of ['jammy', 'jammy-updates', 'jammy-security']) {
         const fakeLines = [];
         const signedLines = [];
+        const secondSectionLines = [];
         const byHash = byHashPockets.has(pocket);
         const comps = [...new Set(entries.filter((p) => p.pocket === pocket).map((p) => p.comp))];
         for (const comp of comps) {
@@ -2504,15 +2514,16 @@ test('AppImage: every bundled library ships the copyright file of the package th
           const contents = new Map();
           for (const p of inComp) {
             const dscDisk = path.join(tmpDir, baseRel, dirOf(p), dscNameOf(p));
+            const body = dscContentOf(p) + (duplicateDscVersion.has(p.src) ? `Version: ${p.ver}\n` : '');
             if (p.src === 'foo') {
-              signInRelease(dscContentOf(p), dscDisk, gnupgHome);
+              signInRelease(body, dscDisk, gnupgHome);
               contents.set(p, fs.readFileSync(dscDisk));
             } else {
-              write(`${baseRel}/${dirOf(p)}/${dscNameOf(p)}`, dscContentOf(p));
-              contents.set(p, Buffer.from(dscContentOf(p)));
+              write(`${baseRel}/${dirOf(p)}/${dscNameOf(p)}`, body);
+              contents.set(p, Buffer.from(body));
             }
           }
-          let sourcesText = sourcesTextOf(inComp, contents, duplicateDscChecksums);
+          let sourcesText = sourcesTextOf(inComp, contents, duplicateDscChecksums, malformedDscChecksums);
           // duplicateSources repeats a pair's exact stanza a second time
           // in the signed Sources text, naming the same .dsc: the signed
           // index itself carries the duplicate.
@@ -2548,6 +2559,12 @@ test('AppImage: every bundled library ships the copyright file of the package th
           // duplicateInRelease repeats the exact signed row for this
           // Sources.xz path a second time in the same SHA256 section.
           if (duplicateInRelease.has(`${pocket}/${comp}`) && signedLines.includes(line)) signedLines.push(line);
+          // duplicateInReleaseSection adds a second top-level SHA256
+          // section for another path: the duplicate-row guard cannot
+          // accidentally satisfy this independent section guard.
+          if (duplicateInReleaseSection.has(`${pocket}/${comp}`) && signedLines.includes(line)) {
+            secondSectionLines.push(` ${digestOf(Buffer.from(`second section ${pocket} ${comp}`))} 42 ${comp}/source/OtherSources.xz`);
+          }
         }
         const identity = wrongIdentity[pocket] || {};
         const clearText = [
@@ -2561,6 +2578,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
           // After the checksum section, as a real Jammy InRelease can
           // carry it: reading top-level fields must not stop at SHA256.
           ...(byHash ? ['Acquire-By-Hash: yes'] : []),
+          ...(secondSectionLines.length > 0 ? ['SHA256:', ...secondSectionLines] : []),
           '',
         ].join('\n');
         const outFile = path.join(tmpDir, baseRel, `dists/${pocket}/InRelease`);
@@ -2583,9 +2601,10 @@ test('AppImage: every bundled library ships the copyright file of the package th
       '  if [ -f "$dir/api-flaky" ]; then n="$(cat "$dir/api-flaky")"; if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$dir/api-flaky"; echo 502; exit 0; fi; fi',
       // lp-flaky holds a URL substring (optionally prefixed "404:") for
       // a later Launchpad page that never serves: 502 exhausts the
-      // retries, 404 answers no such page. The matched URL itself is
-      // never echoed, only the status fetch_dsc asked for.
-      '  if [ -f "$dir/lp-flaky" ]; then marker="$(cat "$dir/lp-flaky")"; code=502; if [ "${marker#404:}" != "$marker" ]; then code=404; marker="${marker#404:}"; fi; case "$url" in *"$marker"*) echo "$code"; exit 0 ;; esac; fi',
+      // retries, 404 answers no such page. Like curl on a URL globbing
+      // error, the downloader prints the matched URL to stderr; the
+      // script must suppress that raw stderr on the pagination path.
+      '  if [ -f "$dir/lp-flaky" ]; then marker="$(cat "$dir/lp-flaky")"; code=502; if [ "${marker#404:}" != "$marker" ]; then code=404; marker="${marker#404:}"; fi; case "$url" in *"$marker"*) printf "curl: (3) URL rejected: %s\\n" "$url" >&2; echo "$code"; exit 0 ;; esac; fi',
       '  q="${url#*&source_name=}"; src="${q%%&*}"; src="${src//%2B/+}"; q="${url#*&version=}"; ver="${q%%&*}"; ver="${ver//%2B/+}"; f="${src}_${ver#*:}.dsc"',
       '  series="$(awk -F= \'/^VERSION_CODENAME=/{print $2}\' "$dir/../os-release")"',
       '  case "$url" in *page=*) pnum="${url##*page=}"; pnum="${pnum%%&*}"; if [ -f "$dir/lp-$f.page$pnum.json" ]; then cp "$dir/lp-$f.page$pnum.json" "$out"; echo 200; exit 0; fi ;; esac',
@@ -2627,6 +2646,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
       'if [ -f "$dir/status-only-phased-candidate-$pkg" ]; then header_candidate="$installed (phased 10%)"; fi',
       'if [ -f "$dir/status-only-third-party-candidate-$pkg" ]; then header_candidate="99.0-1"; fi',
       'if [ -f "$dir/backports-candidate-$pkg" ] || [ -f "$dir/backports-updates-candidate-$pkg" ]; then header_candidate="99.0-1"; fi',
+      'if [ -f "$dir/proposed-candidate-$pkg" ] || [ -f "$dir/proposed-updates-candidate-$pkg" ]; then header_candidate="99.0-1"; fi',
       'printf "%s:\\n  Installed: %s\\n  Candidate: %s\\n  Version table:\\n" "$pkg" "$installed" "$header_candidate"',
       'if [ -f "$dir/installed-only-candidate-$pkg" ]; then',
       '  printf " *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$candidate"',
@@ -2683,6 +2703,15 @@ test('AppImage: every bundled library ships the copyright file of the package th
       // The same version backed by Backports and by jammy-updates in one
       // block stays eligible through the supported row.
       '  printf "     99.0-1 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-backports/main amd64 Packages\\n        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/proposed-candidate-$pkg" ]; then',
+      // The effective Candidate 99.0-1 is third-party; version 2.0 exists
+      // only in jammy-proposed, a pocket neither signed verifier searches,
+      // so it is not selected: the jammy-updates row 1.9 is the candidate.
+      '  printf "     99.0-1 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n     2.0 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-proposed/main amd64 Packages\\n     1.9 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/proposed-updates-candidate-$pkg" ]; then',
+      // The same version 2.0 backed by jammy-proposed and jammy-updates in
+      // one block stays eligible through the exact Updates suite row.
+      '  printf "     99.0-1 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n     2.0 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-proposed/main amd64 Packages\\n        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
       'elif [ "$candidate" = "$installed" ]; then',
       '  printf " *** %s 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n" "$candidate"',
       'else',
@@ -2860,6 +2889,18 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fails(/fallback\/libfoo\.so\.1: package libfoo1 is installed at 1\.7-0ubuntu1, older than the Ubuntu archive candidate 99\.0-1; upgrade it before bundling/);
     fs.rmSync(path.join(tmpDir, 'backports-updates-candidate-libfoo1'));
     run();
+    // A Proposed-only version is never selected: beside a supported
+    // jammy-updates candidate 1.9, libfoo1 at 1.7 is older than 1.9
+    // (not than the Proposed-only 2.0).
+    write('proposed-candidate-libfoo1', '');
+    fails(/fallback\/libfoo\.so\.1: package libfoo1 is installed at 1\.7-0ubuntu1, older than the Ubuntu archive candidate 1\.9; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'proposed-candidate-libfoo1'));
+    // The same version 2.0 with a jammy-updates row in its block stays
+    // eligible through that exact supported suite row and is selected.
+    write('proposed-updates-candidate-libfoo1', '');
+    fails(/fallback\/libfoo\.so\.1: package libfoo1 is installed at 1\.7-0ubuntu1, older than the Ubuntu archive candidate 2\.0; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'proposed-updates-candidate-libfoo1'));
+    run();
     // A plugin in its own folder that one package installs under that name,
     // but only in another folder: the package is not where it came from.
     write('app/usr/lib/gtk-4.0/immodules/im-xim.so', 'elf');
@@ -2994,6 +3035,45 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at .*dists\/jammy-security\/universe\/source\/Sources\.xz: the exact stanza is malformed or duplicated/);
     rebuildCurrent();
     run();
+    // A malformed checksum row naming the requested .dsc, with an extra
+    // field after a valid row, is rejected instead of skipped.
+    rebuildCurrent({ malformedDscChecksums: ['foo'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at .*dists\/jammy-security\/universe\/source\/Sources\.xz: the exact stanza is malformed or duplicated/);
+    rebuildCurrent();
+    run();
+    // A second top-level SHA256 section in the signed InRelease is
+    // rejected even though the first section matches the served bytes.
+    rebuildCurrent({ duplicateInReleaseSection: ['jammy-security/universe'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/universe\/source\/Sources\.xz: its entry in the signed InRelease at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/InRelease is malformed/);
+    rebuildCurrent();
+    run();
+    // A repeated Version field in the .dsc is rejected even when the
+    // last value matches dpkg exactly.
+    rebuildCurrent({ duplicateDscVersion: ['foo'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at .*foo_1\.7-0ubuntu1\.dsc: it has no Source and Version matching/);
+    rebuildCurrent();
+    run();
+    // A signed Sources.xz the server does not serve is a soft failure:
+    // a decoy restricted index in the Release pocket is deleted, and
+    // pairs in Updates and Security still verify through later pockets.
+    const decoyPair = { src: 'decoy', ver: '1.0-1', comp: 'restricted', pocket: 'jammy' };
+    buildRepo('dsc/archive', [...archivePairs, decoyPair]);
+    fs.rmSync(path.join(tmpDir, 'dsc/archive/dists/jammy/restricted/source/Sources.xz'));
+    resetFetched();
+    run();
+    assert.ok(fetchedNow().includes('https://archive.ubuntu.com/ubuntu/dists/jammy/restricted/source/Sources.xz'), fetchedNow().join('\n'));
+    // The same soft failure when both the by-hash and canonical URLs
+    // return 404 for the signed restricted index.
+    buildRepo('dsc/archive', [...archivePairs, decoyPair], { acquireByHashPockets: ['jammy'] });
+    const decoyByHashDir = path.join(tmpDir, 'dsc/archive/dists/jammy/restricted/source/by-hash/SHA256');
+    for (const name of fs.readdirSync(decoyByHashDir)) fs.rmSync(path.join(decoyByHashDir, name));
+    fs.rmSync(path.join(tmpDir, 'dsc/archive/dists/jammy/restricted/source/Sources.xz'));
+    resetFetched();
+    run();
+    assert.ok(fetchedNow().some((u) => u.includes('/jammy/restricted/source/by-hash/SHA256/')), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes('https://archive.ubuntu.com/ubuntu/dists/jammy/restricted/source/Sources.xz'), fetchedNow().join('\n'));
+    rebuildCurrent();
+    run();
     // Unsigned text after the signature is never parsed: the signed entry
     // for foo's Sources.xz is omitted and restated only outside the
     // cleartext, naming the very file that is served, and foo still has no
@@ -3086,10 +3166,12 @@ test('AppImage: every bundled library ships the copyright file of the package th
         date_superseded: '2026-04-01T00:00:00+00:00',
       }],
     }));
-    // The same publication with no snapshot tree fails clearly, naming the
-    // snapshot root that was tried.
+    // The same publication with no snapshot tree fails clearly, naming
+    // the snapshot roots tried and claiming absence only from those.
     fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
-    fails(new RegExp(`package libfoo1: source foo 2:1\\.7-0ubuntu1 was published .*signed snapshot \\(tried https:\\/\\/snapshot\\.ubuntu\\.com\\/ubuntu\\/${SNAPSHOT_TS}\\/`));
+    const absentFromTried = errorText();
+    assert.match(absentFromTried, new RegExp(`package libfoo1: source foo 2:1\\.7-0ubuntu1 was published .*absent from the snapshots tried \\(tried https:\\/\\/snapshot\\.ubuntu\\.com\\/ubuntu\\/${SNAPSHOT_TS}\\/`));
+    assert.doesNotMatch(absentFromTried, /absent from every in-window signed snapshot/);
     fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
     rebuildCurrent();
     // A Launchpad answer that is no publication list proves nothing: with
@@ -3250,6 +3332,18 @@ test('AppImage: every bundled library ships the copyright file of the package th
     assert.match(malformedError, /the Launchpad publication search did not complete \(Launchpad page 1 has a malformed next_collection_link\)/);
     assert.doesNotMatch(malformedError, /dummy-secret-lp-malformed/);
     assert.doesNotMatch(malformedError, /lists no publication/);
+    // An unmatched bracket in a secret-bearing page-two link: the
+    // downloader prints the URL to stderr (the fetch hook does), curl
+    // runs with --globoff, and pagination stderr is suppressed while
+    // the redacted page-number error remains.
+    assert.match(fs.readFileSync(script, 'utf8'), /curl -sSL --globoff/);
+    const bracketPage2Url = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&page=2&oauth_token=dummy-secret-lp-bracket[';
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [], next_collection_link: bracketPage2Url }));
+    write('dsc/lp-flaky', 'dummy-secret-lp-bracket');
+    const bracketError = errorText();
+    assert.match(bracketError, /the Launchpad publication search did not complete \(Launchpad page 2 did not answer after its retries\)/);
+    assert.doesNotMatch(bracketError, /dummy-secret-lp-bracket/);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-flaky'));
     fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
     fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
     rebuildCurrent();

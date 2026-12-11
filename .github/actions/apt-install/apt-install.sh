@@ -34,7 +34,11 @@
 # on the same thing (issue #124) and was dropped for that reason.
 set -euo pipefail
 
-archives="${APT_ARCHIVES:-$HOME/apt-archives}"
+if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
+  archives="${APT_ARCHIVES:-$HOME/apt-archives}-official"
+else
+  archives="${APT_ARCHIVES:-$HOME/apt-archives}"
+fi
 state="${RUNNER_TEMP:-/tmp}/apt-install.state"
 
 # Names and sizes, partial files included: bytes that landed in partial/ are
@@ -76,7 +80,15 @@ start)
   echo "started=$(date +%s)" > "$state"
   # ImageOS keeps a 24.04 runner from restoring 26.04 archives: different
   # versions, so every one of them would be a miss and dead weight in the save.
-  output prefix "${prefix_name}-${ImageOS:-unknown}-${RUNNER_ARCH:-unknown}-"
+  # Official-only mode gets its own cache namespace too: its archives are
+  # isolated above, and a restored unverified archive from the unrestricted
+  # install must never be reused here.
+  official_component=""
+  if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
+    official_component="official-"
+  fi
+  output prefix "${prefix_name}-${official_component}${ImageOS:-unknown}-${RUNNER_ARCH:-unknown}-"
+  output archives "$archives"
   ;;
 
 install)
@@ -104,21 +116,25 @@ install)
   # cannot tell an official build from a same-version third-party (PPA)
   # one, so the real apt-get install runs with a dedicated
   # Dir::Etc::sourcelist and Dir::Etc::sourceparts disabled. The list
-  # holds only Jammy, Jammy Updates (both through the runner mirror list,
-  # the same repository identity the first invocation refreshed with
-  # skip-update reuse) and Jammy Security from security.ubuntu.com: no
-  # Backports and no PPA can supply the selected version. The file is
+  # holds only Jammy, Jammy Updates and Jammy Security, all through the
+  # runner mirror list (the same repository identity the first invocation
+  # refreshed with skip-update reuse): no Backports and no PPA can supply
+  # the selected version. The file is
   # written here, as the runner user, and its path travels through sudo
   # --preserve-env like APT_SKIP_UPDATE; run_attempt rebuilds the same
   # -o options from it, and the autoclean below uses them too, so no apt
   # operation in this install path can revert to third-party sources.
+  # The archive directory is also isolated (see the top of this file):
+  # source-list isolation alone cannot stop apt reusing a cached .deb
+  # with the same name, version, architecture and size that the
+  # unrestricted install downloaded from elsewhere.
   official_sourcelist="${APT_OFFICIAL_SOURCELIST:-${RUNNER_TEMP:-/tmp}/apt-official-sources.list}"
   official_opts=()
   if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
     printf '%s\n' \
       'deb mirror+file:/etc/apt/apt-mirrors.txt jammy main restricted universe multiverse' \
       'deb mirror+file:/etc/apt/apt-mirrors.txt jammy-updates main restricted universe multiverse' \
-      'deb http://security.ubuntu.com/ubuntu jammy-security main restricted universe multiverse' \
+      'deb mirror+file:/etc/apt/apt-mirrors.txt jammy-security main restricted universe multiverse' \
       > "$official_sourcelist"
     chmod 644 "$official_sourcelist"
     official_opts=(-o Dir::Etc::sourcelist="$official_sourcelist" -o Dir::Etc::sourceparts=)

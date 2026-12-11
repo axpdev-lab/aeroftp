@@ -328,7 +328,7 @@ def fetch(url: str, out: Path, what: str = 'the Ubuntu archive', tries: int = 4)
                 code = str(response.status)
             except urllib.error.HTTPError as e:
                 code = str(e.code)
-            except (http.client.HTTPException, UnicodeEncodeError, ValueError):
+            except http.client.InvalidURL:
                 # The real HTTP client rejects a malformed request target
                 # (for example a space in the URL) with InvalidURL, whose
                 # message quotes the target: never let it escape or print
@@ -337,7 +337,17 @@ def fetch(url: str, out: Path, what: str = 'the Ubuntu archive', tries: int = 4)
                 raise Unavailable(
                     f'{what} did not serve after {attempt} tries (malformed URL)'
                 ) from None
-            except (urllib.error.URLError, OSError):
+            except (UnicodeEncodeError, ValueError):
+                # A URL encoding or validation error can never become
+                # valid on a retry, and its message can quote the target.
+                raise Unavailable(
+                    f'{what} did not serve after {attempt} tries (malformed URL)'
+                ) from None
+            except (http.client.HTTPException, urllib.error.URLError, OSError):
+                # Transient response errors such as RemoteDisconnected
+                # (both an HTTPException and an OSError) go through the
+                # bounded retry below; this handler must stay after the
+                # InvalidURL handler above.
                 code = '000'
         if code == '200':
             return
@@ -943,11 +953,18 @@ def iter_signed_resolutions(
         if launchpad_entry_matches(entry, source, version, series)
     ]
     if not matching:
+        if pagination_failure:
+            raise Refused(
+                f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
+                f'{current_clause}; the Launchpad publication search did not complete '
+                f'({pagination_failure}), so no completed search can claim that no '
+                f'publication of it exists in the primary archive for series {series} '
+                f'(pocket Release, Updates or Security)'
+            )
         raise Refused(
             f'cannot prove {source} {version} from the signed Ubuntu archive chain: '
             f'{current_clause}; Launchpad lists no publication of it '
             f'in the primary archive for series {series} (pocket Release, Updates or Security)'
-            f'{pagination_clause}'
         )
     window_problems: list[str] = []
     snapshot_problems: list[str] = []
@@ -962,10 +979,19 @@ def iter_signed_resolutions(
         # remains the only proof.
         stamps = launchpad_entry_stamps(entry)
         if not stamps:
+            def date_state(field_name: str) -> str:
+                raw = entry.get(field_name)
+                if raw is None or (isinstance(raw, str) and not raw.strip()):
+                    return 'missing'
+                try:
+                    return 'usable' if parse_launchpad_time(raw) is not None else 'invalid'
+                except OverflowError:
+                    return 'invalid'
+
             window_problems.append(
                 f'the pocket {pocket_name} entry gives no usable publication window '
-                f'(status={entry.get("status")!r}, date_published={entry.get("date_published")!r}, '
-                f'date_superseded={entry.get("date_superseded")!r}, date_removed={entry.get("date_removed")!r})'
+                f'(status={entry.get("status")!r}, date_published {date_state("date_published")}, '
+                f'date_superseded {date_state("date_superseded")}, date_removed {date_state("date_removed")})'
             )
             continue
         usable = True
@@ -1051,12 +1077,16 @@ def dsc_files(dsc: str, source: str, version: str) -> list[tuple[str, str, int]]
     if got != (source, version):
         raise Refused(f'the .dsc of {source} {version} is source {got[0] or "?"} {got[1] or "?"}')
     files = []
+    seen_files: set[str] = set()
     for entry in fields.get('checksums-sha256', []):
         parts = entry.split()
         if len(parts) != 3 or not re.fullmatch(r'[0-9a-f]{64}', parts[0]) or not parts[1].isdigit():
             raise Refused(f'cannot read this Checksums-Sha256 line of the .dsc of {source} {version}: {entry!r}')
         if '/' in parts[2] or parts[2] in ('.', '..'):
             raise Refused(f'the .dsc of {source} {version} lists a file outside its folder: {parts[2]!r}')
+        if parts[2] in seen_files:
+            raise Refused(f'the .dsc of {source} {version} lists {parts[2]} twice')
+        seen_files.add(parts[2])
         files.append((parts[2], parts[0], int(parts[1])))
     if not files:
         raise Refused(f'the .dsc of {source} {version} lists no file under Checksums-Sha256')
@@ -1088,6 +1118,9 @@ def archive_with_resolution(source: str, version: str, work: Path, resolution: R
             f'the signed Sources entry in {label} says {signed_dsc[1]} bytes with {signed_dsc[0]}'
         )
     listed = dsc_files((folder / dsc_name).read_text(encoding='utf-8', errors='replace'), source, version)
+    listed_names = [file_name for file_name, _want_sha, _want_size in listed]
+    if len(listed_names) != len(set(listed_names)):
+        raise Refused(f'the .dsc of {source} {version} lists a file twice')
     signed_files = {file_name: value for file_name, value in resolution.checksums.items() if file_name != dsc_name}
     dsc_map = {file_name: (want_sha, want_size) for file_name, want_sha, want_size in listed}
     if signed_files != dsc_map:

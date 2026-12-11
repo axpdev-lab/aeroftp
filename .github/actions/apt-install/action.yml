@@ -38,11 +38,13 @@ inputs:
     description: >-
       Restrict the real apt-get install (and its cleanup) to official
       Jammy sources only, through a dedicated Dir::Etc::sourcelist with
-      Dir::Etc::sourceparts disabled: Release and Updates from the
-      runner mirror list, Security from security.ubuntu.com. A
-      package=version pin alone cannot tell an official build from a
-      same-version third-party (PPA) one, so the AppImage dependency
-      upgrade opts in; every other caller keeps the default sources.
+      Dir::Etc::sourceparts disabled: Release, Updates and Security all
+      from the runner mirror list, with a separate archive directory and
+      cache namespace. A package=version pin alone cannot tell an
+      official build from a same-version third-party (PPA) one, and a
+      cached .deb is not rechecked against the official sources, so the
+      AppImage dependency upgrade opts in; every other caller keeps the
+      default sources.
     required: false
     default: 'false'
 
@@ -56,6 +58,7 @@ runs:
       # script body: an expression is substituted before bash parses the line.
       env:
         CACHE_PREFIX: ${{ inputs.cache-prefix }}
+        APT_OFFICIAL_SOURCES_ONLY: ${{ inputs.official-sources-only }}
       run: '"$GITHUB_ACTION_PATH/apt-install.sh" start "$CACHE_PREFIX"'
 
     # Keys are `<prefix>complete-<fp>` or `<prefix>partial-<fp>` (see finish),
@@ -73,8 +76,8 @@ runs:
         SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
       with:
         path: |
-          ~/apt-archives/*.deb
-          ~/apt-archives/partial/*.deb
+          ${{ steps.start.outputs.archives }}/*.deb
+          ${{ steps.start.outputs.archives }}/partial/*.deb
         key: ${{ steps.start.outputs.prefix }}restore
         restore-keys: ${{ steps.start.outputs.prefix }}complete-
 
@@ -85,8 +88,8 @@ runs:
         SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
       with:
         path: |
-          ~/apt-archives/*.deb
-          ~/apt-archives/partial/*.deb
+          ${{ steps.start.outputs.archives }}/*.deb
+          ${{ steps.start.outputs.archives }}/partial/*.deb
         key: ${{ steps.start.outputs.prefix }}restore
         restore-keys: ${{ steps.start.outputs.prefix }}partial-
 
@@ -114,6 +117,8 @@ runs:
       id: finish
       if: ${{ !cancelled() }}
       shell: bash
+      env:
+        APT_OFFICIAL_SOURCES_ONLY: ${{ inputs.official-sources-only }}
       run: '"$GITHUB_ACTION_PATH/apt-install.sh" finish'
 
     # Best effort: a parallel lane may have saved the same content-addressed
@@ -125,6 +130,6 @@ runs:
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: |
-          ~/apt-archives/*.deb
-          ~/apt-archives/partial/*.deb
+          ${{ steps.start.outputs.archives }}/*.deb
+          ${{ steps.start.outputs.archives }}/partial/*.deb
         key: ${{ steps.start.outputs.prefix }}${{ steps.finish.outputs.kind }}-${{ steps.finish.outputs.fingerprint }}

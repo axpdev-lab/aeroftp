@@ -237,7 +237,7 @@ fetch_dsc() {
         if [ -n "${AEROFTP_DSC_FETCH:-}" ]; then
             code="$("$AEROFTP_DSC_FETCH" "$url" "$out")" || code=000
         else
-            code="$(curl -sSL --connect-timeout 15 --max-time 30 -o "$out" -w '%{http_code}' "$url")" || code=000
+            code="$(curl -sSL --globoff --connect-timeout 15 --max-time 30 -o "$out" -w '%{http_code}' "$url")" || code=000
         fi
         case "$code" in
             200) return 0 ;;
@@ -359,8 +359,9 @@ PY
 # The signed SHA256 entry for relative path $2 in the verified cleartext
 # InRelease $1: prints "<sha256> <size>". Only the cleartext gpgv produced
 # is parsed, never the signed file itself. Exit 1 when the entry is absent,
-# 2 when the signed entry is malformed or the exact path is listed twice
-# (the whole SHA256 section is scanned before a row is accepted).
+# 2 when the signed entry is malformed, the exact path is listed twice, or
+# a second top-level SHA256 section is present (the whole file is scanned
+# for a repeated section before a row is accepted).
 inrelease_entry() {
     python3 - "$1" "$2" <<'PY'
 import re
@@ -373,10 +374,23 @@ except (OSError, UnicodeError):
     sys.exit(2)
 target = sys.argv[2]
 in_sha256 = False
+sha256_sections = 0
+in_second_sha256 = False
 found = None
 for line in lines:
-    if not in_sha256:
+    if not line.strip():
+        in_sha256 = False
+        continue
+    if line[0] not in " \t":
+        # A top-level field: a second SHA256 section is malformed even
+        # when the first section already matched, so scan safely across
+        # later fields instead of stopping at the next one. Continuation
+        # rows of another field are never treated as checksum rows.
         if line.lower().startswith("sha256:"):
+            sha256_sections += 1
+            in_second_sha256 = sha256_sections > 1
+            if in_second_sha256 and found is not None:
+                sys.exit(2)
             in_sha256 = True
             rest = line.split(":", 1)[1].strip()
             if rest:
@@ -384,11 +398,10 @@ for line in lines:
             else:
                 continue
         else:
+            in_sha256 = False
             continue
-    if not line.strip():
-        break
-    if line[0] not in " \t":
-        break
+    if not in_sha256:
+        continue
     parts = line.split()
     if target not in parts:
         continue
@@ -397,6 +410,8 @@ for line in lines:
     digest, size, path = parts
     if path != target:
         continue
+    if in_second_sha256:
+        sys.exit(2)
     if not re.fullmatch(r"[0-9a-fA-F]{64}", digest) or not size.isdigit():
         sys.exit(2)
     # Scan the whole SHA256 section before accepting the row: a second
@@ -474,7 +489,14 @@ for fields in stanzas(text):
     found = None
     for entry in fields.get("checksums-sha256", []):
         parts = entry.split()
-        if len(parts) != 3 or parts[2] != dsc_file:
+        if len(parts) != 3:
+            # A malformed row naming the requested .dsc is rejected even
+            # when another valid row exists: detect the filename before
+            # skipping malformed row shapes.
+            if dsc_file in parts:
+                sys.exit(2)
+            continue
+        if parts[2] != dsc_file:
             continue
         digest, size = parts[0], parts[1]
         if not re.fullmatch(r"[0-9a-fA-F]{64}", digest) or not size.isdigit():
@@ -530,6 +552,8 @@ for line in lines:
     if ":" in line:
         name, value = line.split(":", 1)
         current = name.strip().lower()
+        if current in ("source", "version") and current in fields:
+            sys.exit(2)
         fields[current] = value.strip()
         started = True
     else:
@@ -906,10 +930,14 @@ verify_chain() {
                         sources_url="$canonical_url"
                         st=0
                     elif [ "$canonical_st" -eq 1 ]; then
+                        # Both the by-hash and canonical URLs return
+                        # 404/410: the index is simply not served, so
+                        # record a soft failure and keep searching later
+                        # pockets and the snapshot fallback. Signature,
+                        # digest and size failures below stay hard.
                         rm -f -- "$tmp_xz"
-                        CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $canonical_url: the signed InRelease names it but that file is not served (the by-hash URL $base/dists/$pocket/$comp/source/by-hash/SHA256/$signed_hash is not served either)"
-                        CHAIN_HARD=1
-                        return 2
+                        first_transient="${first_transient:-source $src $srcver: the signed InRelease for $pocket names $canonical_url but that file is not served (the by-hash URL $base/dists/$pocket/$comp/source/by-hash/SHA256/$signed_hash is not served either)}"
+                        continue
                     else
                         # A terminally failed download may have written
                         # partial bytes: remove them before advancing,
@@ -921,9 +949,12 @@ verify_chain() {
                     fi
                 fi
                 if [ "$st" -eq 1 ]; then
-                    CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $sources_url: the signed InRelease names it but that file is not served"
-                    CHAIN_HARD=1
-                    return 2
+                    # The canonical URL returns 404/410 with no by-hash
+                    # URL advertised: not served is a soft failure, so
+                    # later pockets and the snapshot fallback are tried.
+                    rm -f -- "$tmp_xz"
+                    first_transient="${first_transient:-source $src $srcver: the signed InRelease for $pocket names $sources_url but that file is not served}"
+                    continue
                 fi
                 if [ "$st" -ne 0 ]; then
                     # Remove any partial bytes a terminally failed
@@ -1128,7 +1159,7 @@ dsc_problem() {
                     lp_pages=$((lp_pages + 1))
                     if [ "$lp_pages" -gt 1 ]; then
                         lp_fetch_status=0
-                        fetch_dsc "$lp_url" "$body" 6 || lp_fetch_status=$?
+                        fetch_dsc "$lp_url" "$body" 6 2>/dev/null || lp_fetch_status=$?
                         if [ "$lp_fetch_status" -ne 0 ]; then
                             if [ "$lp_fetch_status" -eq 1 ]; then
                                 lp_incomplete_reason="page $lp_pages has no such page"
@@ -1267,7 +1298,7 @@ $lp_page_cand"
                         elif [ -n "$last_chain_problem" ]; then
                             problem="source $src $srcver was published in a primary archive publication window for $SERIES, but no in-window signed snapshot verified it (tried $tried): $last_chain_problem"
                         else
-                            problem="source $src $srcver was published in a primary archive publication window for $SERIES, but it is absent from every in-window signed snapshot (tried $tried): the signed snapshot chain is broken or absent, so the build stops"
+                            problem="source $src $srcver was published in a primary archive publication window for $SERIES, but it is absent from the snapshots tried (tried $tried): the signed snapshot chain is broken or absent, so the build stops"
                         fi
                         # No collected candidate verified: name the
                         # incomplete pagination too, when a later page

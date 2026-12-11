@@ -1344,8 +1344,40 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
         result = self.run_script()
         self.refused(result, r'no usable publication window')
-        self.assertIn("date_removed='2024-02-01T00:00:00+00:00'", result.stderr)
+        self.assertIn('date_published missing', result.stderr)
+        self.assertIn('date_superseded missing', result.stderr)
+        self.assertIn('date_removed usable', result.stderr)
+        self.assertNotIn("date_removed='2024-02-01T00:00:00+00:00'", result.stderr)
         self.assertFalse([u for u in self.fetched() if 'snapshot.ubuntu.com' in u])
+        self.assertEqual(self.record(), [])
+
+    def test_an_invalid_launchpad_date_is_named_without_printing_its_value(self):
+        # A malformed date_published carrying a dummy credential must be
+        # named only as invalid: its raw value never reaches stderr.
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1', status='Published',
+            date_published='not-a-date?oauth_token=dummy-secret-invalid-date',
+            date_superseded='2024-02-01T00:00:00+00:00',
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.refused(result, r'no usable publication window')
+        self.assertIn('date_published invalid', result.stderr)
+        self.assertIn('date_superseded usable', result.stderr)
+        self.assertNotIn('dummy-secret-invalid-date', result.stderr)
+        self.assertEqual(self.record(), [])
+
+    def test_an_overflowing_launchpad_date_is_an_invalid_redacted_value(self):
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1', status='Published',
+            date_published='9999-12-31T23:59:59-01:00',
+            date_superseded=None,
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.refused(result, r'no usable publication window')
+        self.assertIn('date_published invalid', result.stderr)
+        self.assertNotIn('9999-12-31T23:59:59-01:00', result.stderr)
         self.assertEqual(self.record(), [])
 
     def test_an_open_window_before_snapshot_coverage_is_tried_from_the_first_covered_timestamp(self):
@@ -1442,6 +1474,35 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.refused(self.run_script(), r'the \.dsc of libxi 2:1\.8-1build1 is source libxi 2:1\.8-1')
         self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi'}, dsc_source='libxi-other')
         self.refused(self.run_script(), r'the \.dsc of libxi 2:1\.8-1build1 is source libxi-other 2:1\.8-1build1')
+
+    def test_a_dsc_listing_the_same_file_twice_is_rejected_before_the_tar(self):
+        # The authenticated .dsc lists the orig file twice with identical
+        # metadata, and the signed stanza names that .dsc: the duplicate
+        # must still be rejected before any tar is built. Restoring the
+        # single-row .dsc is the retained unique-row success control.
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
+        entry = self.current_entry('libxi', '2:1.8-1build1')
+        dsc_name = 'libxi_1.8-1build1.dsc'
+        dsc_path = self.pool_file('libxi', 'libxi_1.8-1build1.dsc')
+        original_dsc = dsc_path.read_bytes()
+        original_checksum = entry['checksums'][dsc_name]
+        row = f" {sha(b'xi orig')} {len(b'xi orig')} libxi_1.8.orig.tar.gz\n"
+        duplicate_dsc = (
+            'Format: 3.0 (quilt)\nSource: libxi\nVersion: 2:1.8-1build1\nChecksums-Sha256:\n'
+            + row + row
+        ).encode()
+        dsc_path.write_bytes(duplicate_dsc)
+        entry['checksums'][dsc_name] = (sha(duplicate_dsc), len(duplicate_dsc))
+        self.refresh_current()
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.refused(result, r'the \.dsc of libxi 2:1\.8-1build1 lists libxi_1\.8\.orig\.tar\.gz twice')
+        self.assertEqual(self.record(), [])
+        dsc_path.write_bytes(original_dsc)
+        entry['checksums'][dsc_name] = original_checksum
+        self.refresh_current()
+        self.ok(self.run_script())
+        self.assertEqual([(e['source'], e['version']) for e in self.record()], [('libxi', '2:1.8-1build1')])
 
     def test_a_version_no_signed_index_or_launchpad_publication_lists_stops_the_job(self):
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
@@ -1624,6 +1685,26 @@ class ArchiveAppImageSources(unittest.TestCase):
         launchpad_urls = [u for u in self.fetched() if u.startswith('https://api.launchpad.net/')]
         self.assertEqual(len([u for u in launchpad_urls if 'dummy-secret-launchpad-page2' in u]), 4)
 
+    def test_a_nonmatching_first_page_with_a_failed_second_page_is_an_incomplete_search(self):
+        # Page one carries only a noble publication, which the jammy
+        # filter rejects, and page two never answers. The unread page
+        # could contain a jammy publication, so the refusal must report
+        # the incomplete search and must not claim that Launchpad lists
+        # no publication.
+        self.launchpad_publication('libxi', '2:1.8-1build1', series='noble')
+        self.launchpad_publication('libxi', '2:1.8-1build1', series='noble')
+        self.hang.write_text('ws.start=1\n')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script(STUB_LAUNCHPAD_PAGE_SIZE='1')
+        self.refused(
+            result,
+            r'the Launchpad publication search did not complete '
+            r'\(Launchpad getPublishedSources \(page 2 for libxi 2:1\.8-1build1\) '
+            r'did not serve after 4 tries \(no answer\)\)',
+        )
+        self.assertNotIn('Launchpad lists no publication of it', result.stderr)
+        self.assertEqual(self.record(), [])
+
     def test_a_malformed_next_collection_link_is_refused_with_the_page_named(self):
         # The stub serves `https://[` as the first page's
         # next_collection_link: urlsplit raises ValueError for it, which
@@ -1716,6 +1797,50 @@ class ArchiveAppImageSources(unittest.TestCase):
                 os.environ['AEROFTP_SRC_BACKOFF'] = previous_backoff
         self.assertNotIn('dummy-secret-space-link', str(caught.exception))
         self.assertNotIn('api.launchpad.net', str(caught.exception))
+
+    def test_fetch_retries_a_disconnect_then_succeeds(self):
+        # RemoteDisconnected is both an HTTPException and an OSError:
+        # it must go through the bounded retry path, not the one-attempt
+        # malformed-URL failure kept for InvalidURL above.
+        spec = importlib.util.spec_from_file_location('archive_appimage_sources_disconnect', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        previous_fetch = os.environ.pop('AEROFTP_SRC_FETCH', None)
+        previous_backoff = os.environ.get('AEROFTP_SRC_BACKOFF')
+        os.environ['AEROFTP_SRC_BACKOFF'] = '0'
+        calls = []
+
+        class FakeResponse(io.BytesIO):
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        real_urlopen = module.urllib.request.urlopen
+
+        def flaky_urlopen(url, timeout=30):
+            calls.append(url)
+            if len(calls) == 1:
+                raise http.client.RemoteDisconnected('remote disconnected')
+            return FakeResponse(b'body-bytes')
+
+        module.urllib.request.urlopen = flaky_urlopen
+        try:
+            out = self.dir / 'fetched-body'
+            module.fetch('https://archive.ubuntu.com/ubuntu/test-file', out)
+        finally:
+            module.urllib.request.urlopen = real_urlopen
+            if previous_fetch is not None:
+                os.environ['AEROFTP_SRC_FETCH'] = previous_fetch
+            if previous_backoff is None:
+                os.environ.pop('AEROFTP_SRC_BACKOFF', None)
+            else:
+                os.environ['AEROFTP_SRC_BACKOFF'] = previous_backoff
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(out.read_bytes(), b'body-bytes')
 
     def test_an_explicit_source_series_overrides_the_runner_os_release(self):
         # The host os-release says noble, but the explicit production
