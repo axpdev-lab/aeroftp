@@ -2822,6 +2822,21 @@ impl KDriveProvider {
             .map_err(|e| super::sent_change_unconfirmed(e, FINISH))?;
         if !status.is_success() {
             self.drop_chunk_session(session).await;
+            // Two copies of one chunk that differ: the same part was read
+            // twice from a local file that changed in between (seen live on
+            // 2026-12-11, kDrive refuses the finish).
+            let error = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .map(|v| v["error"].clone())
+                .unwrap_or_default();
+            if error["code"].as_str() == Some("upload_error")
+                && error["description"].as_str()
+                    == Some("Some chunk with the same id do not have the same hash")
+            {
+                return Err(ProviderError::TransferFailed(format!(
+                    "The local file changed while it was being sent: a chunk sent again held other bytes, so kDrive refused the upload ({status}) and the session was cancelled; send the file again"
+                )));
+            }
             return Err(api_failure(
                 "Upload session finish failed",
                 Some(status),
@@ -2901,14 +2916,18 @@ impl KDriveProvider {
         if status.is_success() {
             return Ok(());
         }
+        let text = Self::answer_text(resp).await.unwrap_or_default();
         // A session kDrive no longer knows is cancelled already: the finish
         // cancels a session it refuses, and the transfer graph then aborts
-        // the same upload again.
-        if status == reqwest::StatusCode::NOT_FOUND {
+        // the same upload again. kDrive answers that cancel 400
+        // `invalid_upload_token_error` (seen live on 2026-12-11).
+        let code = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v["error"]["code"].as_str().map(str::to_string));
+        if code.as_deref() == Some("invalid_upload_token_error") {
             kdrive_log("Upload session already gone when cancelled");
             return Ok(());
         }
-        let text = Self::answer_text(resp).await.unwrap_or_default();
         Err(api_failure(
             "Upload session cancel failed",
             Some(status),
@@ -5319,6 +5338,8 @@ mod tests {
         finish_status: Option<u16>,
         /// Answer the first finish 429, as kDrive's rate limit does.
         finish_429_once: bool,
+        /// Refuse every cancel with a 400 that is not the gone-session one.
+        refuse_cancel: bool,
     }
 
     /// What the double saw: every request as `METHOD path`, the start's JSON,
@@ -5403,20 +5424,25 @@ mod tests {
                                     .into_response();
                             }
                             // kDrive assembles the file by chunk number, whatever
-                            // order the chunks arrived in, and a chunk sent again
-                            // replaces the earlier one.
-                            let by_number: std::collections::BTreeMap<u64, String> = log
-                                .chunks
-                                .iter()
-                                .map(|(query, _, hash)| {
-                                    let number = query
-                                        .split('&')
-                                        .find_map(|kv| kv.strip_prefix("chunk_number="))
-                                        .and_then(|n| n.parse().ok())
-                                        .expect("chunk_number in the chunk query");
-                                    (number, hash.clone())
-                                })
-                                .collect();
+                            // order the chunks arrived in. A chunk sent again with
+                            // the same bytes is taken; with other bytes the finish
+                            // is refused (seen live on 2026-12-11).
+                            let mut by_number: std::collections::BTreeMap<u64, String> =
+                                std::collections::BTreeMap::new();
+                            for (query, _, hash) in &log.chunks {
+                                let number = query
+                                    .split('&')
+                                    .find_map(|kv| kv.strip_prefix("chunk_number="))
+                                    .and_then(|n| n.parse().ok())
+                                    .expect("chunk_number in the chunk query");
+                                if by_number.insert(number, hash.clone()).is_some_and(|h| &h != hash) {
+                                    return (
+                                        axum::http::StatusCode::BAD_REQUEST,
+                                        r#"{"result":"error","error":{"code":"upload_error","description":"Some chunk with the same id do not have the same hash"}}"#,
+                                    )
+                                        .into_response();
+                                }
+                            }
                             let hashes: Vec<String> = by_number.into_values().collect();
                             let stored = if double.alter_file {
                                 "fedcba9876543210".to_string()
@@ -5428,6 +5454,13 @@ mod tests {
                                 "file": { "id": 77, "hash": format!("N:xxh3:{stored}") }
                             }))
                         }
+                        ("DELETE", "/2/drive/987654/upload/session/tok") if double.refuse_cancel => {
+                            (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                r#"{"result":"error","error":{"code":"upload_error","description":"invalid_upload_token_error"}}"#,
+                            )
+                                .into_response()
+                        }
                         ("DELETE", "/2/drive/987654/upload/session/tok")
                             if log
                                 .requests
@@ -5437,8 +5470,8 @@ mod tests {
                                 > 1 =>
                         {
                             (
-                                axum::http::StatusCode::NOT_FOUND,
-                                r#"{"result":"error","error":{"code":"object_not_found"}}"#,
+                                axum::http::StatusCode::BAD_REQUEST,
+                                r#"{"result":"error","error":{"code":"invalid_upload_token_error","description":"The provided upload token is invalid"}}"#,
                             )
                                 .into_response()
                         }
@@ -5782,6 +5815,89 @@ mod tests {
         assert!(!cancelled(&log));
     }
 
+    /// Chunk 1 sent twice, `again` the bytes of the second copy, then the
+    /// finish with the receipt of the copy sent last.
+    async fn chunk_sent_twice(
+        again: impl FnOnce(&str) -> PartBody,
+    ) -> (
+        Result<(), ProviderError>,
+        std::sync::Arc<std::sync::Mutex<SessionLog>>,
+    ) {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble::default()).await;
+        let total = KDRIVE_CHUNK_SIZE + 5;
+        let file = sparse_file(total);
+        let source = file.path().to_str().unwrap();
+        let handle = provider
+            .begin_multipart_upload("/big.bin", total, None, Some(source))
+            .await
+            .expect("begin");
+        provider
+            .upload_part_body(
+                &handle,
+                1,
+                PartBody::disk_slice(source, 0, KDRIVE_CHUNK_SIZE),
+            )
+            .await
+            .expect("first copy");
+        let first = provider
+            .upload_part_body(&handle, 1, again(source))
+            .await
+            .expect("second copy");
+        let last = provider
+            .upload_part(&handle, 2, vec![0; 5])
+            .await
+            .expect("last chunk");
+        let result = provider
+            .complete_multipart_upload(handle, vec![first, last])
+            .await;
+        (result, log)
+    }
+
+    #[tokio::test]
+    async fn a_chunk_sent_again_with_the_same_bytes_is_taken() {
+        let (result, log) =
+            chunk_sent_twice(|source| PartBody::disk_slice(source, 0, KDRIVE_CHUNK_SIZE)).await;
+        result.expect("the same bytes twice");
+        assert_eq!(finishes(&log), 1);
+        assert!(!cancelled(&log));
+    }
+
+    #[tokio::test]
+    async fn a_chunk_sent_again_with_other_bytes_fails_and_cancels() {
+        let (result, log) =
+            chunk_sent_twice(|_| PartBody::owned(vec![0xAB; KDRIVE_CHUNK_SIZE as usize])).await;
+        let err = result.expect_err("kDrive refuses two copies that differ");
+        assert!(!super::super::was_applied(&err), "{err:?}");
+        assert!(
+            format!("{err}").contains("file changed while it was being sent"),
+            "{err}"
+        );
+        assert_eq!(finishes(&log), 1);
+        assert!(cancelled(&log));
+    }
+
+    /// Only the gone-session code counts as cancelled: another 400, even one
+    /// whose text names that code, stays an error.
+    #[tokio::test]
+    async fn a_cancel_kdrive_refuses_otherwise_is_an_error() {
+        let double = SessionDouble {
+            refuse_cancel: true,
+            ..SessionDouble::default()
+        };
+        let (mut provider, _log) = provider_on_kdrive_sessions(double).await;
+        let total = KDRIVE_CHUNK_SIZE + 5;
+        let file = sparse_file(total);
+        let handle = provider
+            .begin_multipart_upload("/big.bin", total, None, file.path().to_str())
+            .await
+            .expect("begin");
+        let err = provider
+            .abort_multipart_upload(handle)
+            .await
+            .expect_err("a cancel kDrive refused");
+        assert!(format!("{err}").contains("cancel failed"), "{err}");
+    }
+
     #[tokio::test]
     async fn a_finish_kdrive_rate_limits_is_sent_again() {
         let double = SessionDouble {
@@ -5945,5 +6061,221 @@ mod tests {
         ));
         provider.connected = true;
         assert!(provider.clone_for_transfer().is_ok());
+    }
+
+    /// A file of `len` bytes that differ from block to block (`seed` picks
+    /// the sequence), so a chunk out of place changes the file's hash.
+    fn live_file(dir: &std::path::Path, name: &str, len: u64, seed: u64) -> String {
+        use std::io::Write;
+        let path = dir.join(name);
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        let (mut written, mut block) = (0u64, 0u64);
+        while written < len {
+            let mut buf = Vec::with_capacity(1 << 20);
+            while buf.len() < 1 << 20 {
+                let word = xxhash_rust::xxh3::xxh3_64_with_seed(&block.to_le_bytes(), seed);
+                buf.extend_from_slice(&word.to_le_bytes());
+                block += 1;
+            }
+            let n = ((len - written) as usize).min(buf.len());
+            out.write_all(&buf[..n]).unwrap();
+            written += n as u64;
+        }
+        out.flush().unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    /// Length and XXH3 of a local file, `None` when it cannot be read (a
+    /// read back that failed), so the run still reaches its cleanup.
+    fn live_digest(path: &str) -> Option<(u64, u64)> {
+        let bytes = std::fs::read(path).ok()?;
+        Some((bytes.len() as u64, xxhash_rust::xxh3::xxh3_64(&bytes)))
+    }
+
+    /// The upload session against the real kDrive of the saved profile
+    /// `AEROFTP_LIVE_KDRIVE_PROFILE`, in a new folder inside
+    /// `AEROFTP_LIVE_KDRIVE_FOLDER` (an existing folder kept for tests),
+    /// removed at the end, whatever the scenarios gave:
+    /// 1. `upload()` of a file of three chunks, read back byte for byte;
+    /// 2. a chunk sent again with the same bytes, the receipts handed over
+    ///    last chunk first, read back byte for byte; then a chunk sent again
+    ///    with other bytes, which kDrive refuses at the finish, leaving no
+    ///    file;
+    /// 3. a cancel, then a second cancel of the same session.
+    ///
+    /// For the production vault build without debug assertions:
+    /// `cargo test --lib --config 'profile.test.package.aeroftp.debug-assertions=false'
+    /// live_kdrive_chunk_session -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "live: writes to the kDrive of a saved profile"]
+    async fn live_kdrive_chunk_session() {
+        use crate::credential_store::CredentialStore;
+        let name = std::env::var("AEROFTP_LIVE_KDRIVE_PROFILE")
+            .expect("AEROFTP_LIVE_KDRIVE_PROFILE: the saved kDrive profile to use");
+        // The folder kept for tests: the run writes only in a new folder
+        // inside it and removes that folder at the end.
+        let parent = std::env::var("AEROFTP_LIVE_KDRIVE_FOLDER")
+            .expect("AEROFTP_LIVE_KDRIVE_FOLDER: an existing folder kept for tests");
+        assert_eq!(CredentialStore::init().expect("open the vault"), "OK");
+        let store = CredentialStore::from_cache().expect("the vault is open");
+        let profiles = crate::user_partitions::mcp_list_active_server_profiles(&store)
+            .expect("list the saved profiles");
+        let profile = profiles
+            .iter()
+            .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(name.as_str()))
+            .unwrap_or_else(|| panic!("no saved profile named {name}"));
+        let config = crate::cloud_config::CloudConfig {
+            enabled: true,
+            cloud_name: "live kDrive chunks".to_string(),
+            server_profile: name.clone(),
+            server_profile_id: profile
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            protocol_type: "kdrive".to_string(),
+            connection_params: serde_json::json!({}),
+            remote_folder: "/".to_string(),
+            ..crate::cloud_config::CloudConfig::default()
+        };
+        let mut provider = crate::cloud_provider_factory::create_cloud_provider(&config)
+            .await
+            .expect("open the kDrive profile");
+        let provider = &mut *provider;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            provider
+                .exists(&parent)
+                .await
+                .expect("look up the test folder"),
+            "{parent} does not exist: create the folder kept for tests first"
+        );
+        let run = format!("{parent}/chunk-{stamp}");
+        provider.mkdir(&run).await.expect("make the run folder");
+        eprintln!("live folder: {run}");
+        let dir = tempfile::tempdir().unwrap();
+        let mut failures = Vec::new();
+
+        // 1. upload() of three chunks.
+        let big = live_file(
+            dir.path(),
+            "big.bin",
+            2 * KDRIVE_CHUNK_SIZE + 7 * 1024 * 1024 + 3,
+            1,
+        );
+        let remote = format!("{run}/big.bin");
+        match provider.upload(&big, &remote, None).await {
+            Ok(()) => {
+                let back = dir.path().join("big.back").to_str().unwrap().to_string();
+                if let Err(e) = provider.download(&remote, &back, None).await {
+                    failures.push(format!("big read back failed: {e}"));
+                }
+                let (sent, read) = (live_digest(&big), live_digest(&back));
+                eprintln!("1 upload(): sent {sent:?}, read back {read:?}");
+                if sent != read {
+                    failures.push(format!("1: read back {read:?}, sent {sent:?}"));
+                }
+            }
+            Err(e) => failures.push(format!("1: upload failed: {e}")),
+        }
+
+        // 2a. chunk 1 sent twice with the same bytes, receipts last chunk
+        // first: kDrive takes it, and the file read back is the one sent.
+        let total = KDRIVE_CHUNK_SIZE + 3 * 1024 * 1024;
+        let twice = live_file(dir.path(), "twice.bin", total, 2);
+        let tail = || PartBody::disk_slice(&twice, KDRIVE_CHUNK_SIZE, total - KDRIVE_CHUNK_SIZE);
+        let head = || PartBody::disk_slice(&twice, 0, KDRIVE_CHUNK_SIZE);
+        let remote = format!("{run}/twice.bin");
+        let outcome = async {
+            let handle = provider
+                .begin_multipart_upload(&remote, total, None, Some(&twice))
+                .await?;
+            let last = provider.upload_part_body(&handle, 2, tail()).await?;
+            provider.upload_part_body(&handle, 1, head()).await?;
+            let first = provider.upload_part_body(&handle, 1, head()).await?;
+            provider
+                .complete_multipart_upload(handle, vec![last, first])
+                .await
+        }
+        .await;
+        match outcome {
+            Ok(()) => {
+                let back = dir.path().join("twice.back").to_str().unwrap().to_string();
+                if let Err(e) = provider.download(&remote, &back, None).await {
+                    failures.push(format!("twice read back failed: {e}"));
+                }
+                let (sent, read) = (live_digest(&twice), live_digest(&back));
+                eprintln!("2a same bytes twice: sent {sent:?}, read back {read:?}");
+                if sent != read {
+                    failures.push(format!("2a: read back {read:?}, sent {sent:?}"));
+                }
+            }
+            Err(e) => failures.push(format!("2a: same bytes sent twice failed: {e}")),
+        }
+
+        // 2b. chunk 1 sent again with other bytes: kDrive refuses the finish,
+        // the session is cancelled and no file is left.
+        let remote = format!("{run}/other.bin");
+        let outcome = async {
+            let handle = provider
+                .begin_multipart_upload(&remote, total, None, Some(&twice))
+                .await?;
+            provider
+                .upload_part_body(
+                    &handle,
+                    1,
+                    PartBody::owned(vec![0xAB; KDRIVE_CHUNK_SIZE as usize]),
+                )
+                .await?;
+            let first = provider.upload_part_body(&handle, 1, head()).await?;
+            let last = provider.upload_part_body(&handle, 2, tail()).await?;
+            provider
+                .complete_multipart_upload(handle, vec![first, last])
+                .await
+        }
+        .await;
+        match outcome {
+            Err(e)
+                if e.to_string()
+                    .contains("file changed while it was being sent") =>
+            {
+                eprintln!("2b other bytes: refused: {e}")
+            }
+            other => failures.push(format!("2b: other bytes sent twice gave {other:?}")),
+        }
+        match provider.exists(&remote).await {
+            Ok(false) => {}
+            other => failures.push(format!("2b: a refused session left a file: {other:?}")),
+        }
+
+        // 3. a cancel, then a second one.
+        let remote = format!("{run}/cancelled.bin");
+        let outcome = async {
+            let handle = provider
+                .begin_multipart_upload(&remote, KDRIVE_CHUNK_SIZE + 5, None, None)
+                .await?;
+            provider
+                .upload_part_body(&handle, 2, PartBody::owned(vec![7; 5]))
+                .await?;
+            provider.abort_multipart_upload(handle.clone()).await?;
+            eprintln!("3 first cancel: ok");
+            provider.abort_multipart_upload(handle).await
+        }
+        .await;
+        match outcome {
+            Ok(()) => eprintln!("3 second cancel: ok"),
+            Err(e) => failures.push(format!("3: cancel failed: {e}")),
+        }
+        match provider.exists(&remote).await {
+            Ok(false) => {}
+            other => failures.push(format!("3: cancelled upload left a file: {other:?}")),
+        }
+
+        let removed = provider.rmdir_recursive(&run).await;
+        eprintln!("cleanup of {run}: {removed:?}");
+        assert!(failures.is_empty(), "{failures:#?}");
+        removed.expect("remove the run folder");
     }
 }
