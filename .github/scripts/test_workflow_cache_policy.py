@@ -14,15 +14,21 @@ Enforces GitHub Actions cache quota constraints (tracker Requested 76):
    cache save to prevent packaging transient C++ build trees.
 6. All workflow YAML files exist and are readable with valid job structure.
 
-Read as text, not PyYAML: PyYAML is not guaranteed on every runner or local
-Python installation (matches test_workflow_checkout_credentials.py convention).
+Read as text, except the publish-series test, which reads the Linux matrix
+entry, the publish job runner and its AppImage source series by parsed YAML
+key, with a strict loader that rejects duplicate keys, and fails clearly when
+PyYAML is unavailable instead of falling back to key order or regex.
 """
 from pathlib import Path
+import json
+import os
 import re
+import subprocess
 import tempfile
 import unittest
 
 WORKFLOWS_DIR = Path(__file__).resolve().parents[1] / "workflows"
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def unquote(s):
@@ -182,6 +188,146 @@ def parse_steps(workflow_text):
     return steps
 
 
+def load_parsed_yaml(text, source):
+    """Parse YAML with PyYAML, failing clearly when it is unavailable.
+
+    The loader is strict: a duplicate key in any mapping is rejected
+    instead of silently keeping the last value, which would let a second
+    `runs-on` (or any other repeated key) mask the first.
+    """
+    try:
+        import yaml
+    except ImportError as exc:
+        raise AssertionError(
+            f"PyYAML is required to parse {source} by YAML key; "
+            "install PyYAML instead of falling back to key-order or regex parsing"
+        ) from exc
+
+    class StrictSafeLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            seen = []
+            for key_node, _value_node in node.value:
+                key = self.construct_object(key_node, deep=True)
+                if key in seen:
+                    raise yaml.YAMLError(
+                        f"found duplicate key {key!r} at line {key_node.start_mark.line + 1}"
+                    )
+                seen.append(key)
+            return super().construct_mapping(node, deep=deep)
+
+    # GitHub Actions reads workflow YAML with YAML 1.2 core-schema
+    # booleans: only true/false are Boolean; yes/no/on/off stay strings
+    # (PyYAML's YAML 1.1 resolver would convert them, and a string 'yes'
+    # would then slip past the continue-on-error identity checks). Only
+    # the boolean resolvers are removed: the null resolver stays, because
+    # `a: null` is null in YAML 1.2 as well (PyYAML keys the 'n'/'N' first
+    # characters with both the bool and the null entries).
+    resolvers = {}
+    for first_char, entries in yaml.SafeLoader.yaml_implicit_resolvers.items():
+        kept = [
+            (tag, regexp) for tag, regexp in entries
+            if not (tag == "tag:yaml.org,2002:bool" and first_char in "yYnNoO")
+        ]
+        if kept:
+            resolvers[first_char] = kept
+    StrictSafeLoader.yaml_implicit_resolvers = resolvers
+
+    try:
+        return yaml.load(text, Loader=StrictSafeLoader)
+    except yaml.YAMLError as exc:
+        raise AssertionError(f"{source} is not valid YAML: {exc}") from exc
+
+
+def linux_leg_platform(parsed, source="build.yml"):
+    """Platform of the single Linux matrix leg, read by parsed key."""
+    try:
+        include = parsed["jobs"]["build-and-release"]["strategy"]["matrix"]["include"]
+    except (KeyError, TypeError) as exc:
+        raise AssertionError(
+            f"{source} has no build-and-release matrix include to read the Linux leg from"
+        ) from exc
+    if not isinstance(include, list):
+        raise AssertionError(f"{source} build-and-release matrix include must be a list")
+    platforms = [
+        entry.get("platform")
+        for entry in include
+        if isinstance(entry, dict) and entry.get("target") == "linux"
+    ]
+    if len(platforms) != 1:
+        raise AssertionError(
+            f"{source} must declare exactly one Linux matrix leg, found {len(platforms)}"
+        )
+    return platforms[0]
+
+
+def publish_job(parsed, source="build.yml"):
+    """The publish-github-release job, read by parsed YAML key."""
+    jobs = parsed.get("jobs") if isinstance(parsed, dict) else None
+    if not isinstance(jobs, dict) or "publish-github-release" not in jobs:
+        raise AssertionError(f"{source} must declare publish-github-release by parsed YAML key")
+    return jobs["publish-github-release"]
+
+
+def build_release_steps_parsed(parsed, source="build.yml"):
+    """The build-and-release steps of build.yml, read by parsed YAML key."""
+    try:
+        steps = parsed["jobs"]["build-and-release"]["steps"]
+    except (KeyError, TypeError) as exc:
+        raise AssertionError(
+            f"{source} has no build-and-release steps to read by parsed YAML key"
+        ) from exc
+    if not isinstance(steps, list):
+        raise AssertionError(f"{source} build-and-release steps must be a list")
+    return steps
+
+
+def find_parsed_step(steps, name, source="build.yml"):
+    """The single step with the given name, read by parsed YAML key."""
+    found = [
+        step
+        for step in steps
+        if isinstance(step, dict) and step.get("name") == name
+    ]
+    if len(found) != 1:
+        raise AssertionError(
+            f"{source} must declare exactly one step named {name!r}, found {len(found)}"
+        )
+    return found[0]
+
+
+def assert_upgrade_step_recoverable(step, source, step_name):
+    """The first upgrade step must be recoverable (continue-on-error: true)
+    so the reselect step can run on its failed outcome; a blocking first
+    attempt would skip the retry, and a continue-on-error retry would mask
+    a failed recovery."""
+    if not isinstance(step, dict):
+        raise AssertionError(f"{source} step {step_name!r} must be a mapping")
+    if step.get("continue-on-error") is not True:
+        raise AssertionError(
+            f"{source} step {step_name!r} must set continue-on-error: true "
+            f"(got {step.get('continue-on-error')!r}) so a vanished pin can be reselected"
+        )
+
+
+def assert_no_continue_on_error(step, source, step_name):
+    """Reject any parsed continue-on-error value except absent or Boolean false.
+
+    A raw text scan for "continue-on-error: true" misses spellings such as
+    the expression ${{ true }}, a quoted "true" or the integer 1, all of
+    which GitHub evaluates as true at runtime. Checking the parsed value
+    with an identity test against False rejects every other value, while
+    an absent key and a literal false stay allowed.
+    """
+    if not isinstance(step, dict):
+        raise AssertionError(f"{source} step {step_name!r} must be a mapping")
+    if "continue-on-error" in step and step["continue-on-error"] is not False:
+        raise AssertionError(
+            f"{source} step {step_name!r} must not set continue-on-error to "
+            f"{step['continue-on-error']!r}: only an absent key or Boolean "
+            "false is allowed, so an apt failure fails the build"
+        )
+
+
 class TestWorkflowCachePolicy(unittest.TestCase):
     def test_all_workflows_exist_and_readable(self):
         files = get_all_workflow_files()
@@ -239,9 +385,15 @@ class TestWorkflowCachePolicy(unittest.TestCase):
 
         self.assertEqual(
             len(apt_steps),
-            2,
-            f"Expected exactly 2 apt-install steps in build.yml, found {len(apt_steps)}",
+            4,
+            f"Expected exactly 4 apt-install steps in build.yml (install, upgrade, reselect retry plus linux-validate), found {len(apt_steps)}",
         )
+        for step in apt_steps:
+            self.assertEqual(
+                step["with"].get("cache-prefix"),
+                "apt-tauri-dev",
+                f"build.yml step '{step['name']}' must use cache-prefix: apt-tauri-dev",
+            )
 
         # First apt-install belongs to linux-validate and is unconditional
         self.assertEqual(
@@ -294,12 +446,564 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertEqual(len(restores), 1, "build.yml must restore the verified AppImage source versions once")
         self.assertEqual(len(saves), 1, "build.yml must save the verified AppImage source versions once")
         self.assertIn("github.ref == 'refs/heads/main'", saves[0]["if"], "only main may save the verified AppImage source versions")
+        # v3 is the signed-archive-chain cache with the Ubuntu series field:
+        # the v2 entries carry no series, so their proofs cannot be trusted
+        # across series, and the v1 entries were verified by the old unsigned
+        # Launchpad listing, .dsc fetch or pool checks. None of them may be
+        # restored or saved again.
+        self.assertEqual(restores[0]["with"].get("restore-keys"), "appimage-sources-verified-v3-")
+        self.assertTrue(
+            saves[0]["with"].get("key", "").startswith("appimage-sources-verified-v3-"),
+            "the saved AppImage sources cache key must be the v3 signed-chain cache",
+        )
+        self.assertTrue(
+            restores[0]["with"].get("key", "").startswith("appimage-sources-verified-v3-"),
+            "the restored AppImage sources cache key must be the v3 signed-chain cache",
+        )
+        build_yml_text = (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8")
+        self.assertNotIn("appimage-sources-verified-v1", build_yml_text)
+        self.assertNotIn("appimage-sources-verified-v2", build_yml_text)
         self.assertEqual(saves[0]["with"].get("key"), restores[0]["with"].get("key"))
         self.assertIn("github.run_id", saves[0]["with"].get("key", ""), "a cache key is immutable: each save needs the run's own")
         self.assertTrue(
             saves[0]["with"].get("key", "").startswith(restores[0]["with"].get("restore-keys", "?")),
             "restore-keys must be the prefix of the saved key",
         )
+
+    def test_build_release_upgrades_appimage_dependency_closure_after_dependency_install(self):
+        content = (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8")
+        steps = parse_steps(content)
+        build_apt = next(
+            s for s in steps
+            if "./.github/actions/apt-install" in s["uses"] and "patchelf" in s["with"].get("packages", "")
+        )
+        resolvers = [s for s in steps if s["name"] == "Select AppImage dependency upgrades"]
+        upgrades = [s for s in steps if s["name"] == "Upgrade AppImage dependency closure"]
+        self.assertEqual(len(resolvers), 1)
+        self.assertEqual(len(upgrades), 1)
+        resolver, upgrade = resolvers[0], upgrades[0]
+        resolver_raw = "\n".join(resolver["raw_lines"])
+        upgrade_raw = "\n".join(upgrade["raw_lines"])
+
+        referenced_id = re.search(r"steps\.([\w-]+)\.outputs\.packages", upgrade["if"])
+        self.assertIsNotNone(
+            referenced_id,
+            "the upgrade step must read its packages output by step id",
+        )
+        self.assertEqual(referenced_id.group(1), "appimage-upgrades")
+        self.assertEqual(
+            resolver["id"],
+            referenced_id.group(1),
+            "the resolver step id must be exactly the id the upgrade step reads",
+        )
+        self.assertEqual(resolver["id"], "appimage-upgrades")
+
+        self.assertEqual(resolver["if"], "matrix.target == 'linux'")
+        self.assertEqual(resolver["uses"], "", "the resolver must be an uncached run step")
+        self.assertNotIn("actions/cache", resolver_raw)
+        self.assertEqual(
+            upgrade["if"],
+            "matrix.target == 'linux' && steps.appimage-upgrades.outputs.packages != ''",
+        )
+        self.assertEqual(upgrade["uses"], "./.github/actions/apt-install")
+        self.assertEqual(
+            upgrade["with"].get("packages"),
+            "${{ steps.appimage-upgrades.outputs.packages }}",
+            "the upgrade action must receive exactly the resolver step output, "
+            "not a literal package list",
+        )
+        self.assertEqual(upgrade["with"].get("cache-prefix"), "apt-tauri-dev")
+        self.assertEqual(upgrade["with"].get("only-upgrade"), "true")
+        self.assertEqual(upgrade["with"].get("skip-update"), "true")
+        self.assertEqual(
+            upgrade["with"].get("official-sources-only"),
+            "true",
+            "only the dependency-closure upgrade is isolated to official Jammy sources",
+        )
+        for other in steps:
+            if "./.github/actions/apt-install" in other["uses"] and other["name"] not in (
+                "Upgrade AppImage dependency closure",
+                "Retry AppImage dependency upgrade with reselected pins",
+            ):
+                self.assertNotEqual(other["with"].get("official-sources-only"), "true")
+        self.assertIn("timeout-minutes: 13", upgrade_raw)
+        parsed_steps = build_release_steps_parsed(load_parsed_yaml(content, "build.yml"))
+        for step_name in (
+            "Select AppImage dependency upgrades",
+            "Refresh indexes and reselect vanished AppImage pins",
+            "Retry AppImage dependency upgrade with reselected pins",
+        ):
+            assert_no_continue_on_error(
+                find_parsed_step(parsed_steps, step_name),
+                "build.yml",
+                step_name,
+            )
+
+        self.assertGreater(steps.index(resolver), steps.index(build_apt))
+        self.assertGreater(steps.index(upgrade), steps.index(resolver))
+        build_idx = next(
+            i for i, s in enumerate(steps) if s["name"] == "Build Tauri app (Linux with verified packaging helpers)"
+        )
+        self.assertLess(steps.index(upgrade), build_idx, "the upgrade must finish before Tauri bundles the AppImage")
+
+        # Bounded refresh-and-reselect retry: exactly one reselect step
+        # gated on the failed upgrade, and one retry action fed by it.
+        self.assertEqual(upgrade["id"], "appimage-upgrade")
+        reselects = [s for s in steps if s["name"] == "Refresh indexes and reselect vanished AppImage pins"]
+        retries = [s for s in steps if s["name"] == "Retry AppImage dependency upgrade with reselected pins"]
+        self.assertEqual(len(reselects), 1)
+        self.assertEqual(len(retries), 1)
+        reselect, retry = reselects[0], retries[0]
+        self.assertEqual(reselect["id"], "appimage-upgrades-reselect")
+        self.assertEqual(
+            reselect["if"],
+            "matrix.target == 'linux' && steps.appimage-upgrade.outcome == 'failure'",
+            "the reselect must run once, only after the upgrade step failed",
+        )
+        self.assertIn("appimage-reselect-upgrades.sh", reselect["run"], "the retry must run the shared recovery script")
+        # The recovery logic lives in the script the step runs; assert on
+        # that file so the checks follow the code.
+        recovery = (REPO_ROOT / "src-tauri" / "scripts" / "appimage-reselect-upgrades.sh").read_text(encoding="utf-8")
+        self.assertIn("sudo dpkg --configure -a || true", recovery, "a cleanly interrupted unpack is finished first, tolerating failure (apt refuses to run while dpkg is interrupted)")
+        self.assertIn("export APT_OFFICIAL_SOURCES_ONLY=true", recovery, "the whole recovery runs in official mode, selector included")
+        self.assertIn('bash "$action_helper" update-official', recovery, "the retry must refresh only the generated official indexes through the helper, so an unrelated configured repository cannot stop the recovery")
+        self.assertIn('bash "$action_helper" fix-broken', recovery, "the repair must go through the apt-install helper in official mode: same generated source list, isolated -official archive directory")
+        helper = (REPO_ROOT / ".github" / "actions" / "apt-install" / "apt-install.sh").read_text(encoding="utf-8")
+        self.assertIn("update-official)", helper, "the helper must provide the official-only refresh subcommand")
+        update_block = helper.split("update-official)", 1)[1].split(";;", 1)[0]
+        self.assertIn("APT_OFFICIAL_SOURCES_ONLY=true", update_block, "update-official must refuse to run outside official mode")
+        self.assertIn("sudo apt-get update --error-on=any", update_block, "the official refresh must require every official source to refresh successfully, not reuse a stale index")
+        self.assertIn("--no-list-cleanup", update_block, "the reduced official list must not let apt erase the cached indexes of unrelated configured sources")
+        self.assertIn("-o Dir::Etc::sourcelist=", update_block, "the refresh must read the same generated official source list as the install and repair")
+        self.assertIn("-o Dir::Etc::sourceparts=", update_block)
+        self.assertIn("official-list-path)", helper, "the helper must expose the generated official list path so the selector reads the same list")
+        self.assertIn('audit_out="$(sudo dpkg --audit)" ||', recovery, "the audit's exit status must be checked, not just its output")
+        self.assertIn('if [ -n "$audit_out" ]', recovery, "the retry must stop when dpkg still reports unfinished work after the repair")
+        self.assertIn('bash "$select_script"', recovery, "the retry must reselect through the same selector script")
+        # order: tolerant configure, official refresh, repair, strict configure, audit
+        order = [recovery.index("sudo dpkg --configure -a || true"),
+                 recovery.index("update-official"),
+                 recovery.index("fix-broken"),
+                 recovery.index('sudo dpkg --configure -a\naudit_out'),
+                 recovery.index('audit_out="$(sudo dpkg --audit)"')]
+        self.assertEqual(order, sorted(order), "recovery order: tolerant configure, refresh, repair, strict configure, audit")
+        self.assertEqual(
+            retry["if"],
+            "matrix.target == 'linux' && steps.appimage-upgrades-reselect.outputs.packages != ''",
+        )
+        self.assertEqual(retry["uses"], "./.github/actions/apt-install")
+        self.assertEqual(
+            retry["with"].get("packages"),
+            "${{ steps.appimage-upgrades-reselect.outputs.packages }}",
+            "the retry action must receive exactly the reselected pins",
+        )
+        self.assertEqual(retry["with"].get("cache-prefix"), "apt-tauri-dev")
+        self.assertEqual(retry["with"].get("only-upgrade"), "true")
+        self.assertEqual(retry["with"].get("skip-update"), "true")
+        self.assertEqual(retry["with"].get("official-sources-only"), "true")
+        self.assertIn("timeout-minutes: 13", "\n".join(retry["raw_lines"]))
+        self.assertIn("timeout-minutes: 13", "\n".join(reselect["raw_lines"]), "the refresh-and-reselect recovery step must carry its own step deadline, like the apt steps around it, so a stalled recovery fails the build within the budget instead of running to the job limit")
+        self.assertLess(steps.index(upgrade), steps.index(reselect))
+        self.assertLess(steps.index(reselect), steps.index(retry))
+        self.assertLess(steps.index(retry), build_idx)
+        parsed_steps = build_release_steps_parsed(load_parsed_yaml(content, "build.yml"))
+        # The first upgrade is the only recoverable step: continue-on-error
+        # lets the reselect run on its failed outcome. Every other AppImage
+        # step stays blocking, so a failed retry still fails the build.
+        upgrade_parsed = find_parsed_step(parsed_steps, "Upgrade AppImage dependency closure")
+        assert_upgrade_step_recoverable(upgrade_parsed, "build.yml", "Upgrade AppImage dependency closure")
+        for step_name in (
+            "Select AppImage dependency upgrades",
+            "Refresh indexes and reselect vanished AppImage pins",
+            "Retry AppImage dependency upgrade with reselected pins",
+        ):
+            assert_no_continue_on_error(
+                find_parsed_step(parsed_steps, step_name),
+                "build.yml",
+                step_name,
+            )
+
+        run = resolver["run"]
+        self.assertIn("shell: bash", resolver_raw, "the resolver must run under the workflow bash shell")
+        self.assertIn(
+            "timeout-minutes: 13",
+            resolver_raw,
+            "the select step must carry the same step deadline as the apt steps around it",
+        )
+        self.assertIn(
+            "appimage-select-upgrades.sh",
+            run,
+            "the resolver step must delegate to the shared selector script",
+        )
+        # A strict refresh of the official indexes must run before the
+        # selector: without --error-on=any a transient index failure exits 0
+        # and the selector would read the retained stale index.
+        self.assertIn("update-official", run)
+        self.assertLess(
+            run.index("update-official"),
+            run.index("appimage-select-upgrades.sh"),
+            "the strict official refresh must run before the selector",
+        )
+        # The selection logic lives in the script the step runs, so assert
+        # on that file: the checks then follow the code, not a copy of it.
+        run = (REPO_ROOT / "src-tauri" / "scripts" / "appimage-select-upgrades.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "set -euo pipefail",
+            run,
+            "the resolver script must keep its own set -euo pipefail line",
+        )
+        self.assertRegex(
+            run,
+            r'upgrades\+=\("\$(?:\{package\}|package)=\$(?:\{candidate\}|candidate)"\)',
+            "the resolver must emit each selected upgrade as an exact package=candidate pin",
+        )
+        self.assertNotRegex(
+            run,
+            r'upgrades\+=\("\$(?:\{package\}|package)"\)',
+            "the resolver must not emit a bare package name without its candidate pin",
+        )
+        self.assertIn("export LC_ALL=C", run)
+        self.assertIn('if ! dependency_list="$(apt-cache "${apt_source_opts[@]}" depends --recurse', run)
+        self.assertNotIn("--no-pre-depends", run, "the closure keeps the Pre-Depends edges, so a bundled library owner reachable only through Pre-Depends still gets its pin")
+        self.assertIn("APT_OFFICIAL_SOURCES_ONLY", run, "in the official-only recovery the selection must read the same generated official source list as the refresh, repair and retry")
+        self.assertIn("official-list-path", run, "the selector gets the generated official list path from the apt-install helper")
+        self.assertIn('export AEROFTP_APT_OFFICIAL_SOURCELIST="$official_sourcelist"', run, "the selector passes the official source list as one path (space-safe) to the shared apt-cache policy lookup")
+        self.assertIn("${db:Status-Abbrev}", run)
+        self.assertIn("${binary:Package}", run, "the pin must keep the architecture qualifier")
+        self.assertIn('is in dpkg state $bad_state, not a clean installed state', run, "an incomplete installed package must fail the selection")
+        self.assertIn('state = substr(s, 2, 1); err = substr(s, 3, 1)', run, "the check must read package state and error flag from the right Status-Abbrev columns")
+        self.assertRegex(
+            run,
+            r'source ".*appimage-apt-candidate\.sh"',
+            "the resolver must source the shared apt candidate parser next to itself",
+        )
+        self.assertRegex(
+            run,
+            r'candidate_of\s+"\$package"',
+            "the resolver must ask the shared candidate_of for each package candidate",
+        )
+        self.assertNotRegex(
+            run,
+            r'\$\(\s*apt-cache\s+policy\b|apt-cache\s+policy\s+"\$',
+            "the resolver must not keep its inline apt-cache policy Candidate parsing",
+        )
+        self.assertIn("candidate_status", run)
+        self.assertIn(
+            "Could not determine the official Ubuntu candidate for AppImage dependency $package",
+            run,
+        )
+        self.assertIn('dpkg --compare-versions "$installed_version" lt "$candidate"', run)
+        self.assertNotRegex(
+            run,
+            r"\bapt(?:-get)?\s+(?:-[A-Za-z-]+\s+)*(?:upgrade|dist-upgrade|full-upgrade)\b",
+            "a full runner upgrade is forbidden",
+        )
+        for package in ("libwebkit2gtk-4.1-dev", "libappindicator3-dev", "librsvg2-dev", "librsvg2-common", "gstreamer1.0-gl"):
+            self.assertIn(package, run, f"the dependency roots must include {package}")
+
+    def test_a_failed_strict_refresh_stops_the_appimage_selection(self):
+        """The selection step refreshes the official indexes strictly
+        (update-official, --error-on=any) before running the selector: a
+        failed refresh must stop the step under the workflow bash
+        (-eo pipefail), so the selector never reads a retained stale index.
+        """
+        content = (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8")
+        steps = parse_steps(content)
+        resolver = next(s for s in steps if s["name"] == "Select AppImage dependency upgrades")
+        run_raw = resolver.get("run")
+        self.assertIsInstance(run_raw, str, "the select step must carry a run script")
+        run_lines = run_raw.splitlines()
+        self.assertEqual(run_lines[0].strip(), "|", "the run block must be a literal block")
+        run = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in run_lines[1:])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            workspace = root / "workspace"
+            # The step resolves the helper and the selector under
+            # GITHUB_WORKSPACE: link the real helper, replace the selector
+            # with a marker.
+            helper_dst = workspace / ".github" / "actions" / "apt-install" / "apt-install.sh"
+            helper_dst.parent.mkdir(parents=True)
+            helper_dst.symlink_to(REPO_ROOT / ".github" / "actions" / "apt-install" / "apt-install.sh")
+            selector_dst = workspace / "src-tauri" / "scripts" / "appimage-select-upgrades.sh"
+            selector_dst.parent.mkdir(parents=True)
+            marker = root / "selector-ran"
+            selector_dst.write_text(f"#!/bin/sh\ntouch '{marker}'\n", encoding="utf-8")
+            selector_dst.chmod(0o755)
+            record = root / "calls.log"
+            record.touch()
+            stubs = {
+                "sudo": "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in -*) shift ;; *) break ;; esac; done\nexec \"$@\"\n",
+                "apt-get": "#!/bin/sh\nprintf 'apt-get %s\\n' \"$*\" >> \"$RECORD\"\nif [ \"$1\" = 'update' ]; then exit 100; fi\n",
+                "pkill": "#!/bin/sh\nexit 0\n",
+            }
+            for name, body in stubs.items():
+                stub = fake_bin / name
+                stub.write_text(body, encoding="utf-8")
+                stub.chmod(0o755)
+            env = dict(
+                os.environ,
+                GITHUB_WORKSPACE=str(workspace),
+                RUNNER_TEMP=str(root),
+                RECORD=str(record),
+                PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+            )
+            done = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", run],
+                env=env,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertFalse(marker.exists(), "the selector must not run when the strict refresh fails")
+            calls = record.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any(c.startswith("apt-get update --error-on=any") for c in calls), calls)
+
+    def test_appimage_resolver_renamed_id_is_rejected(self):
+        """A resolver renamed away from the id the upgrade step reads must fail."""
+        altered_yaml = """
+- name: Select AppImage dependency upgrades
+  id: renamed-upgrades
+  if: matrix.target == 'linux'
+  shell: bash
+  run: |
+    echo packages=
+- name: Upgrade AppImage dependency closure
+  if: matrix.target == 'linux' && steps.appimage-upgrades.outputs.packages != ''
+  uses: ./.github/actions/apt-install
+  with:
+    packages: ${{ steps.appimage-upgrades.outputs.packages }}
+"""
+        steps = parse_steps(altered_yaml)
+        resolver = next(s for s in steps if s["name"] == "Select AppImage dependency upgrades")
+        upgrade = next(s for s in steps if s["name"] == "Upgrade AppImage dependency closure")
+        referenced = re.search(r"steps\.([\w-]+)\.outputs\.packages", upgrade["if"])
+        self.assertIsNotNone(referenced)
+        self.assertEqual(referenced.group(1), "appimage-upgrades")
+        self.assertNotEqual(
+            resolver["id"],
+            referenced.group(1),
+            "a renamed resolver id must not satisfy the upgrade step id check",
+        )
+
+    def test_appimage_upgrade_literal_packages_list_is_rejected(self):
+        """A literal packages list must not satisfy the upgrade step check:
+        only the resolver step output may feed the upgrade action."""
+        altered_yaml = """
+- name: Upgrade AppImage dependency closure
+  if: matrix.target == 'linux' && steps.appimage-upgrades.outputs.packages != ''
+  uses: ./.github/actions/apt-install
+  with:
+    packages: libgtk-3-0 libglib2.0-0
+    cache-prefix: apt-tauri-dev
+    only-upgrade: 'true'
+    skip-update: 'true'
+"""
+        steps = parse_steps(altered_yaml)
+        upgrade = next(s for s in steps if s["name"] == "Upgrade AppImage dependency closure")
+        self.assertNotEqual(
+            upgrade["with"].get("packages"),
+            "${{ steps.appimage-upgrades.outputs.packages }}",
+            "a literal packages list must not satisfy the exact-output check",
+        )
+
+    def test_appimage_upgrade_step_must_be_recoverable(self):
+        """The shared check must accept exactly continue-on-error: true and
+        reject an absent key, Boolean false and the ${{ true }} expression,
+        on synthetic steps as well as on build.yml itself."""
+        template = """
+jobs:
+  build-and-release:
+    steps:
+      - name: Upgrade AppImage dependency closure
+CONTINUE_LINE
+"""
+        for label, line in (
+            ("absent", ""),
+            ("boolean false", "        continue-on-error: false"),
+            ("expression", "        continue-on-error: ${{ true }}"),
+            ("yaml-1.1 yes", "        continue-on-error: yes"),
+        ):
+            with self.subTest(continue_on_error=label):
+                snippet = template.replace("CONTINUE_LINE", line)
+                parsed = load_parsed_yaml(snippet, f"synthetic build.yml (upgrade {label} continue-on-error)")
+                step = find_parsed_step(
+                    build_release_steps_parsed(parsed, "synthetic build.yml"),
+                    "Upgrade AppImage dependency closure",
+                    "synthetic build.yml",
+                )
+                with self.assertRaises(AssertionError) as ctx:
+                    assert_upgrade_step_recoverable(step, "synthetic build.yml", "Upgrade AppImage dependency closure")
+                self.assertIn("continue-on-error", str(ctx.exception))
+        snippet = template.replace("CONTINUE_LINE", "        continue-on-error: true")
+        parsed = load_parsed_yaml(snippet, "synthetic build.yml (upgrade continue-on-error true)")
+        step = find_parsed_step(
+            build_release_steps_parsed(parsed, "synthetic build.yml"),
+            "Upgrade AppImage dependency closure",
+            "synthetic build.yml",
+        )
+        assert_upgrade_step_recoverable(step, "synthetic build.yml", "Upgrade AppImage dependency closure")
+
+    def test_appimage_steps_reject_continue_on_error_expression(self):
+        """A parsed continue-on-error of ${{ true }} must be rejected for both
+        AppImage steps: it is a string after parsing, not Boolean false, so
+        a text scan for "continue-on-error: true" would miss it. An absent
+        key and a literal false remain allowed."""
+        template = """
+jobs:
+  build-and-release:
+    steps:
+      - name: STEPNAME
+CONTINUE_LINE
+"""
+        for step_name in (
+            "Select AppImage dependency upgrades",
+            "Refresh indexes and reselect vanished AppImage pins",
+            "Retry AppImage dependency upgrade with reselected pins",
+        ):
+            for spelling in ("${{ true }}", "yes", "no"):
+                with self.subTest(step=step_name, continue_on_error=spelling):
+                    snippet = template.replace("STEPNAME", step_name).replace(
+                        "CONTINUE_LINE", f"        continue-on-error: {spelling}"
+                    )
+                parsed = load_parsed_yaml(snippet, "synthetic build.yml (continue-on-error expression)")
+                step = find_parsed_step(
+                    build_release_steps_parsed(parsed, "synthetic build.yml"),
+                    step_name,
+                    "synthetic build.yml",
+                )
+                with self.assertRaises(AssertionError) as ctx:
+                    assert_no_continue_on_error(step, "synthetic build.yml", step_name)
+                message = str(ctx.exception)
+                self.assertIn("continue-on-error", message)
+                self.assertIn(spelling, message)
+            for label, line in (
+                ("absent", ""),
+                ("boolean false", "        continue-on-error: false"),
+            ):
+                with self.subTest(step=step_name, continue_on_error=label):
+                    snippet = template.replace("STEPNAME", step_name).replace("CONTINUE_LINE", line)
+                    parsed = load_parsed_yaml(snippet, f"synthetic build.yml ({label} continue-on-error)")
+                    step = find_parsed_step(
+                        build_release_steps_parsed(parsed, "synthetic build.yml"),
+                        step_name,
+                        "synthetic build.yml",
+                    )
+                    assert_no_continue_on_error(step, "synthetic build.yml", step_name)
+
+    def test_yaml_1_2_core_schema_keeps_null_and_leaves_yes_no_as_strings(self):
+        """The strict loader removes only the YAML 1.1 boolean resolvers:
+        `null`/`~` still parse as None (YAML 1.2 agrees), while yes/no/on/off
+        stay strings so the continue-on-error identity checks still refuse
+        them."""
+        parsed = load_parsed_yaml("a: null\nb: ~\nc: yes\nd: no\ne: on\nf: off\ng: true\nh: false\n", "synthetic")
+        self.assertIsNone(parsed["a"])
+        self.assertIsNone(parsed["b"])
+        self.assertEqual(parsed["c"], "yes")
+        self.assertEqual(parsed["d"], "no")
+        self.assertEqual(parsed["e"], "on")
+        self.assertEqual(parsed["f"], "off")
+        self.assertIs(parsed["g"], True)
+        self.assertIs(parsed["h"], False)
+
+    def test_publish_github_release_runs_on_supported_runner_with_jammy_source_series(self):
+        content = (WORKFLOWS_DIR / "build.yml").read_text(encoding="utf-8")
+        parsed = load_parsed_yaml(content, "build.yml")
+        linux_platform = linux_leg_platform(parsed)
+        self.assertEqual(
+            linux_platform,
+            "ubuntu-22.04",
+            "the Linux AppImage leg must stay on ubuntu-22.04",
+        )
+        publisher = publish_job(parsed)
+        self.assertIsInstance(
+            publisher,
+            dict,
+            "publish-github-release must be a mapping read by parsed YAML key",
+        )
+        self.assertEqual(
+            publisher.get("runs-on"),
+            "ubuntu-latest",
+            "publish-github-release must stay on the supported ubuntu-latest "
+            "runner, not on the retiring Jammy (ubuntu-22.04) runner",
+        )
+        archive_steps = [
+            step
+            for step in publisher.get("steps", [])
+            if isinstance(step, dict) and "archive-appimage-sources.py" in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            len(archive_steps),
+            1,
+            "the publisher must build the AppImage source archive in exactly one step",
+        )
+        archive_env = archive_steps[0].get("env")
+        self.assertIsInstance(
+            archive_env,
+            dict,
+            "the AppImage source archive step must carry an env mapping",
+        )
+        self.assertEqual(
+            archive_env.get("AEROFTP_SOURCE_SERIES"),
+            "jammy",
+            "the publisher no longer runs on the Jammy series, so the source "
+            "archive step must pin AEROFTP_SOURCE_SERIES: jammy explicitly",
+        )
+
+        platform_first = """
+jobs:
+  build-and-release:
+    strategy:
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            target: linux
+          - platform: windows-latest
+            target: windows
+  publish-github-release:
+    runs-on: ubuntu-latest
+"""
+        target_first = """
+jobs:
+  build-and-release:
+    strategy:
+      matrix:
+        include:
+          - target: linux
+            platform: ubuntu-22.04
+          - target: windows
+            platform: windows-latest
+  publish-github-release:
+    runs-on: ubuntu-latest
+"""
+        for label, snippet in (
+            ("platform first", platform_first),
+            ("target first", target_first),
+        ):
+            with self.subTest(matrix_order=label):
+                altered = load_parsed_yaml(snippet, f"synthetic build.yml ({label} matrix order)")
+                self.assertEqual(
+                    linux_leg_platform(altered, "synthetic build.yml"),
+                    "ubuntu-22.04",
+                )
+                self.assertEqual(publish_job(altered).get("runs-on"), "ubuntu-latest")
+
+    def test_strict_yaml_loader_rejects_duplicate_publisher_runs_on(self):
+        """A second runs-on in publish-github-release must fail parsing,
+        not silently override the first."""
+        duplicate_yaml = """
+jobs:
+  publish-github-release:
+    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
+"""
+        with self.assertRaises(AssertionError) as ctx:
+            load_parsed_yaml(duplicate_yaml, "synthetic build.yml (duplicate runs-on)")
+        message = str(ctx.exception)
+        self.assertIn("duplicate", message.lower())
+        self.assertIn("runs-on", message)
 
     def test_build_workflow_rejects_altered_apt_install_condition(self):
         """Regression test: verify that changing the build-and-release condition fails the gate."""
@@ -612,6 +1316,545 @@ jobs:
             self.assertIn("serde-98765432", remaining_crates)
             for c in remaining_crates:
                 self.assertFalse(c.startswith("whisper-rs-sys-"))
+
+
+class TestAppImageDependencyResolver(unittest.TestCase):
+    def run_resolver(self, env):
+        """Run the shared selector script with the workflow shell semantics.
+
+        The workflow step declares shell: bash, for which GitHub Actions
+        runs the script file as bash --noprofile --norc -eo pipefail. Run
+        the real script file (not a copy) so its BASH_SOURCE-relative
+        source of appimage-apt-candidate.sh resolves, and keep the
+        fail-fast invocation so a failing pipeline fails here exactly as
+        it fails in the workflow.
+        """
+        return subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail",
+             str(REPO_ROOT / "src-tauri" / "scripts" / "appimage-select-upgrades.sh")],
+            env=env,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+
+    def fixture(self, root):
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        os_release = root / "os-release"
+        os_release.write_text("VERSION_CODENAME=jammy\n", encoding="utf-8")
+        apt_cache = bin_dir / "apt-cache"
+        apt_cache.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "if os.environ.get('FIXTURE_FAIL') == '1' and sys.argv[1] == 'depends':\n"
+            "    sys.exit(100)\n"
+            "if sys.argv[1] == 'depends':\n"
+            "    # libpre models a package reachable only through Pre-Depends:\n"
+            "    # real apt-cache prints it only when --no-pre-depends is absent.\n"
+            "    base = 'libolder\\nlibequal\\nlibnewer\\nlibthirdparty\\nlibppaheld\\nlibsecurity\\nlibnoeligible\\nlibnegpin\\nlibnegpinrow\\nlibfoo:i386\\nlibuninstalled'\n"
+            "    if '--no-pre-depends' in sys.argv:\n"
+            "        print(base)\n"
+            "    else:\n"
+            "        print(base + '\\nlibpre')\n"
+            "elif sys.argv[1] == 'policy':\n"
+            "    pkg = sys.argv[-1]\n"
+            "    data = {\n"
+            "        'libolder': ('1.0', '1.2', [\n"
+            "            '     1.2 500',\n"
+            "            '        500 https://ppa.launchpadcontent.net/aeroftp-fixture/ubuntu jammy/main amd64 Packages',\n"
+            "            '     1.1 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
+            "            ' *** 1.0 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libequal': ('1.0', '1.0', [\n"
+            "            ' *** 1.0 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libnewer': ('1.1', '1.0', [\n"
+            "            ' *** 1.1 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "            '     1.0 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "        ]),\n"
+            "        'libthirdparty': ('1.0', '1.1', [\n"
+            "            '     1.1 500',\n"
+            "            '        500 https://ppa.launchpadcontent.net/aeroftp-fixture/ubuntu jammy/main amd64 Packages',\n"
+            "            ' *** 1.0 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libppaheld': ('1.2-1~ppa1', '1.2-1~ppa1', [\n"
+            "            ' *** 1.2-1~ppa1 1001',\n"
+            "            '        1001 https://ppa.launchpadcontent.net/aeroftp-fixture/ubuntu jammy/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "            '     1.5-1 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
+            "        ]),\n"
+            "        'libsecurity': ('1.0', '1.1', [\n"
+            "            '     1.1 500',\n"
+            "            '        500 mirror+file:/etc/apt/apt-mirrors.txt jammy-security/main amd64 Packages',\n"
+            "            ' *** 1.0 500',\n"
+            "            '        500 mirror+file:/etc/apt/apt-mirrors.txt jammy/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libnoeligible': ('1.0', '1.1', [\n"
+            "            '     1.1 500',\n"
+            "            '        500 https://ppa.launchpadcontent.net/aeroftp-fixture/ubuntu jammy/main amd64 Packages',\n"
+            "            ' *** 1.0 100',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libnegpin': ('1.0', '3.0', [\n"
+            "            '     3.0 500',\n"
+            "            '        500 https://ppa.launchpadcontent.net/aeroftp-fixture/ubuntu jammy/main amd64 Packages',\n"
+            "            '     2.0 -10',\n"
+            "            '        -10 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "            ' *** 1.0 100',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libnegpinrow': ('1.0', '2.0', [\n"
+            "            '     2.0 500',\n"
+            "            '        -10 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "            '        500 https://ppa.launchpadcontent.net/aeroftp-fixture/ubuntu jammy/main amd64 Packages',\n"
+            "            ' *** 1.0 100',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libfoo:i386': ('1.0', '1.1', [\n"
+            "            '     1.1 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main i386 Packages',\n"
+            "            ' *** 1.0 100',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "        'libuninstalled': ('(none)', '1.1', [\n"
+            "            '     1.1 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
+            "        ]),\n"
+            "        'libpre': ('1.0', '1.1', [\n"
+            "            ' *** 1.1 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages',\n"
+            "            '     1.0 500',\n"
+            "            '        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages',\n"
+            "            '        100 /var/lib/dpkg/status',\n"
+            "        ]),\n"
+            "    }\n"
+            "    installed, candidate, table = data[pkg]\n"
+            "    print(f'{pkg}:')\n"
+            "    print(f'  Installed: {installed}')\n"
+            "    print(f'  Candidate: {candidate}')\n"
+            "    print('  Version table:')\n"
+            "    for row in table:\n"
+            "        print(row)\n"
+            "    if os.environ.get('FIXTURE_POLICY_FAIL_AFTER_OUTPUT') == '1' and pkg == 'libolder':\n"
+            "        sys.exit(100)\n",
+            encoding="utf-8",
+        )
+        dpkg_query = bin_dir / "dpkg-query"
+        dpkg_query.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "if os.environ.get('FIXTURE_DPKG_EXIT_2') == '1':\n"
+            "    sys.exit(2)\n"
+            "pkg = sys.argv[-1]\n"
+            "versions = {'libolder': '1.0', 'libequal': '1.0', 'libnewer': '1.1', 'libthirdparty': '1.0', 'libppaheld': '1.2-1~ppa1', 'libsecurity': '1.0', 'libnoeligible': '1.0', 'libnegpin': '1.0', 'libnegpinrow': '1.0', 'libfoo:i386': '1.0', 'libpre': '1.0'}\n"
+            "if pkg not in versions:\n"
+            "    sys.exit(1)\n"
+            "if any('${db:Status-Abbrev}' in arg or '${binary:Package}' in arg for arg in sys.argv):\n"
+            "    print(f'{os.environ.get(\"FIXTURE_DPKG_STATE\", \"ii\")}  {pkg}')\n"
+            "elif any('${Version}' in arg for arg in sys.argv):\n"
+            "    print(versions[pkg])\n",
+            encoding="utf-8",
+        )
+        sort_stub = bin_dir / "sort"
+        sort_stub.write_text(
+            "#!/bin/sh\n"
+            "if [ \"${FIXTURE_SORT_FAIL:-}\" = '1' ]; then\n"
+            "  exit 1\n"
+            "fi\n"
+            "for real_sort in /usr/bin/sort /bin/sort /usr/local/bin/sort; do\n"
+            "  if [ -x \"$real_sort\" ]; then\n"
+            "    exec \"$real_sort\" \"$@\"\n"
+            "  fi\n"
+            "done\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        apt_cache.chmod(0o755)
+        dpkg_query.chmod(0o755)
+        sort_stub.chmod(0o755)
+        output = root / "output"
+        env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_WORKSPACE=str(REPO_ROOT), PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
+        env.pop("AEROFTP_SOURCE_SERIES", None)
+        env["AEROFTP_OS_RELEASE"] = str(os_release)
+        return output, env
+
+    def test_exact_output_for_older_equal_newer_third_party_and_uninstalled_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output, env = self.fixture(Path(tmp))
+            done = self.run_resolver(env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            # libolder is installed at 1.0. Its effective Candidate of 1.2
+            # is backed only by a PPA row, so the shared parser falls back
+            # to the highest official version, 1.1, and the resolver must
+            # pin exactly that selected official version: a PPA version
+            # cannot replace libolder=1.1 downstream.
+            # libthirdparty has installed 1.0 and an effective Candidate of
+            # 1.1 backed only by a PPA row; the shared parser falls back to
+            # the official 1.0 row, equal to the installed version, so it
+            # emits no upgrade at all.
+            # libsecurity is installed at 1.0 and its 1.1 exists only in
+            # jammy-security through the runner mirror list, the same
+            # identity skip-update reuses, so it must be pinned.
+            # libnoeligible has only a third-party candidate and a
+            # status-only installed row: a successful lookup with no
+            # eligible version returns empty with status zero, so it is
+            # skipped while the valid pins above survive.
+            # libnegpin is installed at 1.0 with a third-party effective
+            # Candidate 3.0; its official 2.0 carries priority -10, which
+            # apt_preferences(5) treats as never installable, so the
+            # selector must emit nothing for it, not a mandatory 2.0 pin.
+            # libnegpinrow is the real apt-cache shape for a negatively
+            # pinned official row beside a positive PPA row: the block
+            # shows the highest row priority (500) while the official row
+            # itself is -10, so only the row priority can exclude the
+            # version and nothing is emitted.
+            # libfoo:i386 is a foreign-architecture package: the pin must
+            # keep the :i386 qualifier end to end. libpre is reachable only
+            # through Pre-Depends: the closure keeps those edges, so it is
+            # pinned too (the stub prints it only without --no-pre-depends).
+            # libppaheld is installed at 1.2-1~ppa1 and held there as the
+            # effective Candidate by a PPA row: a third-party repo row must
+            # not make it the official candidate, so the parser falls back
+            # to the highest official version 1.5-1 and pins that.
+            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libfoo:i386=1.1 libolder=1.1 libppaheld=1.5-1 libpre=1.1 libsecurity=1.1\n")
+            self.assertIn("AppImage dependency upgrades: 5 of 11 installed packages", done.stdout)
+
+    def test_policy_failure_after_valid_output_is_a_package_specific_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output, env = self.fixture(Path(tmp))
+            env["FIXTURE_POLICY_FAIL_AFTER_OUTPUT"] = "1"
+            done = self.run_resolver(env)
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn(
+                "Could not determine the official Ubuntu candidate for AppImage dependency libolder",
+                done.stdout,
+            )
+            self.assertIn("apt-cache policy exited 100", done.stdout)
+            self.assertFalse(output.exists() and "packages=" in output.read_text(encoding="utf-8"))
+
+    def test_dependency_resolution_failure_is_not_hidden(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output, env = self.fixture(Path(tmp))
+            env["FIXTURE_FAIL"] = "1"
+            done = self.run_resolver(env)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("Could not resolve the AppImage dependency closure", done.stdout)
+            self.assertFalse(output.exists() and output.read_text(encoding="utf-8").strip())
+
+    def test_failing_sort_pipeline_is_not_hidden(self):
+        """The pipeline that sorts the installed list fails (sort exits 1).
+
+        With the preserved set -euo pipefail and the workflow bash
+        invocation, the resolver must exit nonzero and emit no packages
+        output, exactly as it would in the workflow. Stripping the set
+        line, or running under plain bash -c, would hide the failure
+        behind an empty packages output and a zero exit code.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            output, env = self.fixture(Path(tmp))
+            env["FIXTURE_SORT_FAIL"] = "1"
+            done = self.run_resolver(env)
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertFalse(output.exists() and "packages=" in output.read_text(encoding="utf-8"))
+
+    def test_an_incomplete_installed_state_stops_the_resolver(self):
+        """An installed package in an incomplete dpkg state (half-installed
+        iH, unpacked iU, half-configured iF) must fail the selection loudly
+        instead of being skipped silently: a silent skip could bundle a
+        half-upgraded library.
+        """
+        for state in ("iH", "iU", "iF", "hUR", "riR"):
+            with self.subTest(state=state):
+                with tempfile.TemporaryDirectory() as tmp:
+                    output, env = self.fixture(Path(tmp))
+                    env["FIXTURE_DPKG_STATE"] = state
+                    done = self.run_resolver(env)
+                    self.assertNotEqual(done.returncode, 0, done.stdout)
+                    self.assertIn(f"is in dpkg state {state}, not a clean installed state", done.stdout)
+                    self.assertFalse(output.exists() and "packages=" in output.read_text(encoding="utf-8"))
+
+    def test_a_removed_or_unknown_package_is_skipped_not_fatal(self):
+        """dpkg-query exits 0 for packages it still knows that are not
+        installed (rc, un, pn): the dependency closure can contain them, and
+        they must be skipped exactly as before, not fail the build.
+        """
+        for state in ("rc", "un", "pn", "hi"):
+            with self.subTest(state=state):
+                with tempfile.TemporaryDirectory() as tmp:
+                    output, env = self.fixture(Path(tmp))
+                    env["FIXTURE_DPKG_STATE"] = state
+                    done = self.run_resolver(env)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_dpkg_query_error_stops_resolver_without_packages_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output, env = self.fixture(Path(tmp))
+            env["FIXTURE_DPKG_EXIT_2"] = "1"
+            done = self.run_resolver(env)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("Could not query installed status of AppImage dependency", done.stdout)
+            self.assertIn("dpkg-query exited 2", done.stdout)
+            self.assertFalse(output.exists() and "packages=" in output.read_text(encoding="utf-8"))
+
+    def test_official_sources_only_selection_reads_the_generated_official_list(self):
+        """In the recovery (APT_OFFICIAL_SOURCES_ONLY=true) the selector must
+        pass the generated official source list options to apt-cache, for the
+        depends closure and for every policy lookup alike, so a selected pin
+        is exactly one the official-only retry install can see.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output, env = self.fixture(root)
+            bin_dir = root / "bin"
+            record = root / "apt-cache-argv.log"
+            apt_cache = bin_dir / "apt-cache"
+            apt_cache.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "with open(os.environ['APT_CACHE_ARGV_LOG'], 'a') as f:\n"
+                "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "args = sys.argv[1:]\n"
+                "while args and args[0] == '-o':\n"
+                "    args = args[2:]\n"
+                "if args and args[0] == 'depends':\n"
+                "    print('libolder')\n"
+                "    print('libsecurity')\n"
+                "    sys.exit(0)\n"
+                "pkg = args[-1]\n"
+                "print(f'{pkg}:')\n"
+                "print('  Installed: 1.0')\n"
+                "print('  Candidate: 1.1')\n"
+                "print('  Version table:')\n"
+                "print(' *** 1.1 500')\n"
+                "print('        500 mirror+file:/etc/apt/apt-mirrors.txt jammy-updates/main amd64 Packages')\n"
+                "print('     1.0 500')\n"
+                "print('        500 mirror+file:/etc/apt/apt-mirrors.txt jammy/main amd64 Packages')\n"
+                "print('        100 /var/lib/dpkg/status')\n",
+                encoding="utf-8",
+            )
+            apt_cache.chmod(0o755)
+            env["APT_OFFICIAL_SOURCES_ONLY"] = "true"
+            env["RUNNER_TEMP"] = str(root)
+            env["APT_CACHE_ARGV_LOG"] = str(record)
+            done = self.run_resolver(env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            argv_lines = record.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(argv_lines)
+            for line in argv_lines:
+                self.assertIn(f"-o Dir::Etc::sourcelist={root}/apt-official-sources.list", line)
+                self.assertIn("-o Dir::Etc::sourceparts=", line)
+            self.assertTrue(any(" depends " in f" {line} " for line in argv_lines), "the closure lookup must carry the official options too")
+            self.assertTrue(any(" policy " in f" {line} " for line in argv_lines))
+            official_list = (root / "apt-official-sources.list").read_text(encoding="utf-8")
+            for pocket in ("jammy ", "jammy-updates ", "jammy-security "):
+                self.assertIn(f"mirror+file:/etc/apt/apt-mirrors.txt {pocket}", official_list)
+            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libolder=1.1 libsecurity=1.1\n")
+
+    def test_official_list_path_with_a_space_stays_one_apt_argument(self):
+        """A RUNNER_TEMP containing a space must not split the generated
+        official source list path: the depends closure and every policy
+        lookup must each receive the full
+        -o Dir::Etc::sourcelist=<path with space> as one argv element
+        (asserted on the recorded argv, not on a space-joined log line).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "runner temp with space"
+            root.mkdir()
+            output, env = self.fixture(root)
+            bin_dir = root / "bin"
+            record = root / "argv.jsonl"
+            apt_cache = bin_dir / "apt-cache"
+            apt_cache.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "with open(os.environ['APT_CACHE_ARGV_LOG'], 'a') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "args = sys.argv[1:]\n"
+                "while args and args[0] == '-o':\n"
+                "    args = args[2:]\n"
+                "if args and args[0] == 'depends':\n"
+                "    print('libolder')\n"
+                "    sys.exit(0)\n"
+                "pkg = args[-1]\n"
+                "print(f'{pkg}:')\n"
+                "print('  Installed: 1.0')\n"
+                "print('  Candidate: 1.1')\n"
+                "print('  Version table:')\n"
+                "print(' *** 1.1 500')\n"
+                "print('        500 mirror+file:/etc/apt/apt-mirrors.txt jammy-updates/main amd64 Packages')\n"
+                "print('     1.0 500')\n"
+                "print('        500 mirror+file:/etc/apt/apt-mirrors.txt jammy/main amd64 Packages')\n"
+                "print('        100 /var/lib/dpkg/status')\n",
+                encoding="utf-8",
+            )
+            apt_cache.chmod(0o755)
+            env["APT_OFFICIAL_SOURCES_ONLY"] = "true"
+            env["RUNNER_TEMP"] = str(root)
+            env["APT_CACHE_ARGV_LOG"] = str(record)
+            done = self.run_resolver(env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            expected_opt = f"Dir::Etc::sourcelist={root}/apt-official-sources.list"
+            self.assertIn(" ", expected_opt)
+            calls = [json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(calls)
+            for argv in calls:
+                self.assertIn(expected_opt, argv, argv)
+                self.assertIn("Dir::Etc::sourceparts=", argv, argv)
+            self.assertTrue(any("depends" in argv for argv in calls), "the closure lookup must carry the official options too")
+            self.assertTrue(any("policy" in argv for argv in calls))
+            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libolder=1.1\n")
+
+
+class TestAppImageReselectRecovery(unittest.TestCase):
+    """Behavioral tests for src-tauri/scripts/appimage-reselect-upgrades.sh
+    with stubbed sudo/apt-get/dpkg: the audit exit status, the tolerant
+    first configure, the official-only repair and the selector call."""
+
+    SCRIPT = REPO_ROOT / "src-tauri" / "scripts" / "appimage-reselect-upgrades.sh"
+
+    def run_recovery(self, root, **extra_env):
+        bin_dir = root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        record = root / "calls.log"
+        record.touch()
+        selector = root / "selector.sh"
+        selector.write_text(
+            "#!/bin/sh\n"
+            "echo selector-ran >> \"$RECORD\"\n"
+            "printf 'selector-official %s\\n' \"${APT_OFFICIAL_SOURCES_ONLY:-}\" >> \"$RECORD\"\n",
+            encoding="utf-8",
+        )
+        selector.chmod(0o755)
+        stubs = {
+            "sudo": "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in -*) shift ;; *) break ;; esac; done\nexec \"$@\"\n",
+            "apt-get": (
+                "#!/bin/sh\n"
+                "printf 'apt-get %s\\n' \"$*\" >> \"$RECORD\"\n"
+                "if [ \"${FIXTURE_UPDATE_FAIL:-0}\" = '1' ] && [ \"$1\" = 'update' ]; then exit 100; fi\n"
+                "if [ \"${FIXTURE_REPAIR_FAIL:-0}\" = '1' ] && [ \"${1:-}\" = '--fix-broken' ]; then exit 100; fi\n"
+            ),
+            "dpkg": (
+                "#!/bin/sh\n"
+                "printf 'dpkg %s\\n' \"$*\" >> \"$RECORD\"\n"
+                "if [ \"$1\" = '--configure' ] && [ \"${FIXTURE_CONFIGURE_FAIL_FIRST:-0}\" = '1' ]; then\n"
+                "  if ! [ -f \"$ROOT/.configured-once\" ]; then touch \"$ROOT/.configured-once\"; exit 1; fi\n"
+                "fi\n"
+                "if [ \"$1\" = '--audit' ]; then\n"
+                "  if [ \"${FIXTURE_AUDIT_FAIL:-0}\" = '1' ]; then exit 1; fi\n"
+                "  if [ \"${FIXTURE_AUDIT_DIRTY:-0}\" = '1' ]; then echo 'unfinished-package'; exit 0; fi\n"
+                "fi\n"
+                "exit 0\n"
+            ),
+        }
+        for name, body in stubs.items():
+            stub = bin_dir / name
+            stub.write_text(body, encoding="utf-8")
+            stub.chmod(0o755)
+        env = dict(
+            os.environ,
+            PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+            RECORD=str(record),
+            ROOT=str(root),
+            RUNNER_TEMP=str(root),
+            HOME=str(root),
+            AEROFTP_SELECT_SCRIPT=str(selector),
+        )
+        env.update(extra_env)
+        done = subprocess.run(
+            ["bash", str(self.SCRIPT)],
+            env=env,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        return done, record.read_text(encoding="utf-8").splitlines()
+
+    def test_clean_audit_refresh_official_repair_and_reselect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, calls = self.run_recovery(Path(tmp))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("selector-ran", calls)
+            self.assertIn("selector-official true", calls, "the recovery must export APT_OFFICIAL_SOURCES_ONLY=true so the selector reads the official list")
+            self.assertEqual(calls[0], "dpkg --configure -a")
+            update = calls[1]
+            self.assertTrue(update.startswith("apt-get update --error-on=any"), update)
+            self.assertIn("-o Dir::Etc::sourcelist=", update, "the refresh must use the generated official source list")
+            self.assertIn("-o Dir::Etc::sourceparts=", update)
+            official_list = (Path(tmp) / "apt-official-sources.list").read_text(encoding="utf-8")
+            for pocket in ("jammy ", "jammy-updates ", "jammy-security "):
+                self.assertIn(f"mirror+file:/etc/apt/apt-mirrors.txt {pocket}", official_list)
+            repair = next(c for c in calls if c.startswith("apt-get --fix-broken"))
+            self.assertIn("--no-remove", repair)
+            self.assertIn("-o Dir::Etc::sourcelist=", repair)
+            self.assertIn("-o Dir::Etc::sourceparts=", repair)
+            self.assertIn("-o Dir::Cache::archives=", repair)
+            self.assertIn("-official/", repair, "the repair must use the isolated official archive directory")
+            self.assertEqual(calls[-4:], ["dpkg --configure -a", "dpkg --audit", "selector-ran", "selector-official true"])
+
+    def test_recovery_publishes_the_official_list_path_for_the_notices_gate(self):
+        """After the official refresh the recovery must append the generated
+        official source list path to GITHUB_ENV as one value, so the later
+        AppImage notices gate validates candidates against exactly the list
+        the retry install used (a space in the path must not split it)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_file = root / "github_env"
+            env_file.touch()
+            done, calls = self.run_recovery(root, GITHUB_ENV=str(env_file))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("selector-ran", calls)
+            lines = env_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines, [f"AEROFTP_APT_OFFICIAL_SOURCELIST={root}/apt-official-sources.list"], lines)
+
+    def test_a_failing_audit_with_empty_output_stops_the_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, calls = self.run_recovery(Path(tmp), FIXTURE_AUDIT_FAIL="1")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("dpkg --audit itself failed", done.stdout + done.stderr)
+            self.assertNotIn("selector-ran", calls)
+
+    def test_a_dirty_audit_stops_the_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, calls = self.run_recovery(Path(tmp), FIXTURE_AUDIT_DIRTY="1")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("still reports unfinished work", done.stdout + done.stderr)
+            self.assertNotIn("selector-ran", calls)
+
+    def test_a_cleanly_interrupted_unpack_is_finished_by_the_first_configure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, calls = self.run_recovery(Path(tmp), FIXTURE_CONFIGURE_FAIL_FIRST="1")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("selector-ran", calls)
+            self.assertEqual(calls.count("dpkg --configure -a"), 2)
+
+    def test_a_failing_official_refresh_stops_before_repair_and_selector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, calls = self.run_recovery(Path(tmp), FIXTURE_UPDATE_FAIL="1")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertTrue(any(c.startswith("apt-get update") for c in calls), calls)
+            self.assertFalse(any("--fix-broken" in c for c in calls), calls)
+            self.assertNotIn("selector-ran", calls)
+
+    def test_a_failing_repair_stops_before_audit_and_selector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, calls = self.run_recovery(Path(tmp), FIXTURE_REPAIR_FAIL="1")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertTrue(any("--fix-broken" in c for c in calls), calls)
+            self.assertNotIn("dpkg --audit", calls)
+            self.assertNotIn("selector-ran", calls)
 
 
 if __name__ == "__main__":

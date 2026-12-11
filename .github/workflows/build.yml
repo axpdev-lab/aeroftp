@@ -306,6 +306,61 @@ jobs:
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libfuse3-dev libacl1-dev libacl1 binutils rpm squashfs-tools
           cache-prefix: apt-tauri-dev
 
+      - name: Select AppImage dependency upgrades
+        id: appimage-upgrades
+        if: matrix.target == 'linux'
+        timeout-minutes: 13
+        shell: bash
+        run: |
+          # A strict refresh of the official indexes comes first: without
+          # --error-on=any a transient index failure exits 0 and the
+          # selector would read the retained stale index and emit no pin,
+          # while the notices gate would accept the same stale candidate.
+          APT_OFFICIAL_SOURCES_ONLY=true bash "$GITHUB_WORKSPACE/.github/actions/apt-install/apt-install.sh" update-official
+          bash "$GITHUB_WORKSPACE/src-tauri/scripts/appimage-select-upgrades.sh"
+
+      - name: Upgrade AppImage dependency closure
+        id: appimage-upgrade
+        if: matrix.target == 'linux' && steps.appimage-upgrades.outputs.packages != ''
+        # Recoverable: a vanished pin must not skip the reselect step below.
+        # The retry step stays blocking, so a failed retry still fails the job.
+        continue-on-error: true
+        timeout-minutes: 13
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ steps.appimage-upgrades.outputs.packages }}
+          cache-prefix: apt-tauri-dev
+          only-upgrade: 'true'
+          skip-update: 'true'
+          official-sources-only: 'true'
+
+      # One bounded retry: when an exact pin vanished from the archive
+      # between selection and download, refresh the official indexes (the
+      # same generated mirror-list sources the install and the retry use),
+      # repair against them only, and reselect, so the retry installs the
+      # new official candidate instead of the dead pin. The step keeps its
+      # own deadline, like the three apt steps around it: a stalled recovery
+      # must fail the Linux build within the intended budget, not run to the
+      # job limit.
+      - name: Refresh indexes and reselect vanished AppImage pins
+        id: appimage-upgrades-reselect
+        if: matrix.target == 'linux' && steps.appimage-upgrade.outcome == 'failure'
+        timeout-minutes: 13
+        shell: bash
+        run: |
+          bash "$GITHUB_WORKSPACE/src-tauri/scripts/appimage-reselect-upgrades.sh"
+
+      - name: Retry AppImage dependency upgrade with reselected pins
+        if: matrix.target == 'linux' && steps.appimage-upgrades-reselect.outputs.packages != ''
+        timeout-minutes: 13
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ steps.appimage-upgrades-reselect.outputs.packages }}
+          cache-prefix: apt-tauri-dev
+          only-upgrade: 'true'
+          skip-update: 'true'
+          official-sources-only: 'true'
+
       - name: Install npm dependencies
         run: npm ci
 
@@ -563,20 +618,24 @@ jobs:
             fi
           done
 
-      # The source versions bundle-appimage-lib-notices.sh verified live in
-      # earlier runs on main (AEROFTP_DSC_CACHE there): a pair already
-      # verified needs no Launchpad, which on 2026-12-09 timed out for hours.
+      # The source versions bundle-appimage-lib-notices.sh verified live
+      # through the signed Ubuntu archive chain in earlier runs on main
+      # (AEROFTP_DSC_CACHE there): a pair already verified needs no network.
       # Every run restores the newest; only main saves, after the AppImage
       # step and even when it failed, since the script appends only pairs it
-      # verified live. actions/cache never overwrites a key, so each save gets
-      # its run's own; bump v1 in both keys to start from an empty cache.
+      # verified live through that signed chain. actions/cache never
+      # overwrites a key, so each save gets its run's own; bump v3 in both
+      # keys to start from an empty cache. The record format now carries the
+      # Ubuntu series, so a v2 proof (no series field) cannot be trusted on
+      # another series. v1 held pairs verified by the old unsigned Launchpad
+      # listing, .dsc fetch or pool checks.
       - name: Restore verified AppImage source versions
         if: matrix.target == 'linux'
         uses: chainguard-actions/actions-cache/restore@46c2783c2418d3de33490be27a0d86c6268bc4fd # v6.1.0
         with:
           path: .appimage-sources-cache
-          key: appimage-sources-verified-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: appimage-sources-verified-v1-
+          key: appimage-sources-verified-v3-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: appimage-sources-verified-v3-
 
       # Fix Tauri AppImage for cross-distro compatibility (issue #90).
       #
@@ -751,7 +810,7 @@ jobs:
         uses: chainguard-actions/actions-cache/save@46c2783c2418d3de33490be27a0d86c6268bc4fd # v6.1.0
         with:
           path: .appimage-sources-cache
-          key: appimage-sources-verified-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: appimage-sources-verified-v3-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Assert Linux ACL packaging contracts
         if: matrix.target == 'linux'
@@ -1037,10 +1096,13 @@ jobs:
           # that it is installed.
           command -v unsquashfs
 
+      # The AppImage was built on Jammy (the ubuntu-22.04 Linux leg); this
+      # job runs on ubuntu-latest, so the series is pinned explicitly.
       - name: Keep the source of the libraries the AppImage bundles
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AEROFTP_SOURCE_SERIES: jammy
         run: python3 scripts/archive-appimage-sources.py release-assets/appimage "${GITHUB_REF_NAME#v}"
 
       - name: Install Cosign
