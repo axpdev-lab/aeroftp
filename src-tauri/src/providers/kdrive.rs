@@ -2745,8 +2745,10 @@ impl KDriveProvider {
     /// stored with the one the chunks sent make. A file that does not match
     /// is moved to the kDrive trash: `conflict=version` would otherwise keep
     /// the altered bytes as the file's current version. The trash takes the
-    /// whole file, its earlier versions included (rclone does the same): the
-    /// API has no call that drops one version and keeps the others.
+    /// whole file, its earlier versions included, as rclone does: AeroFTP
+    /// does not read which version was current before the upload, so it
+    /// does not guess one to restore, and in the trash every version stays
+    /// recoverable.
     ///
     /// A session that is refused before it closes (receipts that do not
     /// cover each chunk once, a finish kDrive turns down) is cancelled here,
@@ -2779,17 +2781,27 @@ impl KDriveProvider {
             "/upload/session/{}/finish",
             urlencoding::encode(&session.token)
         ));
-        // Sent once, never retried: a finish kDrive applied whose answer was
-        // lost would meet a closed session the second time, and a written
-        // file would be reported as failed without being compared.
-        let sent = self
-            .client
-            .post(&url)
-            .header(AUTHORIZATION, self.auth_header()?)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Vec::new())
-            .send()
-            .await;
+        // Sent again only where kDrive certainly did not take it: a refused
+        // connection, which sent nothing, and a 429, an explicit refusal
+        // (after `Retry-After`, paying the shared request toll). Any other
+        // failure may come after kDrive closed the session, and a second
+        // finish would then meet a closed session and report a written file
+        // as failed without comparing it.
+        let auth = self.auth_header()?;
+        let sent = super::http_retry::send_rebuilt_on_connect_failure(
+            || {
+                Ok::<_, reqwest::Error>(
+                    self.client
+                        .post(&url)
+                        .header(AUTHORIZATION, auth.clone())
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Vec::new()),
+                )
+            },
+            &HttpRetryConfig::default(),
+            |e| e,
+        )
+        .await;
         let resp = match sent {
             Ok(resp) => resp,
             Err(e) => {
@@ -2887,6 +2899,13 @@ impl KDriveProvider {
         let resp = self.delete_with_retry(&url).await?;
         let status = resp.status();
         if status.is_success() {
+            return Ok(());
+        }
+        // A session kDrive no longer knows is cancelled already: the finish
+        // cancels a session it refuses, and the transfer graph then aborts
+        // the same upload again.
+        if status == reqwest::StatusCode::NOT_FOUND {
+            kdrive_log("Upload session already gone when cancelled");
             return Ok(());
         }
         let text = Self::answer_text(resp).await.unwrap_or_default();
@@ -5298,6 +5317,8 @@ mod tests {
         refuse_start: bool,
         /// Answer the finish with this status instead of closing the session.
         finish_status: Option<u16>,
+        /// Answer the first finish 429, as kDrive's rate limit does.
+        finish_429_once: bool,
     }
 
     /// What the double saw: every request as `METHOD path`, the start's JSON,
@@ -5364,6 +5385,16 @@ mod tests {
                             ok(serde_json::json!({ "hash": format!("xxh3:{hash}") }))
                         }
                         ("POST", "/3/drive/987654/upload/session/tok/finish") => {
+                            let finishes =
+                                log.requests.iter().filter(|r| r.ends_with("/finish")).count();
+                            if double.finish_429_once && finishes == 1 {
+                                return (
+                                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                                    [("retry-after", "0")],
+                                    r#"{"result":"error","error":{"code":"too_many_requests"}}"#,
+                                )
+                                    .into_response();
+                            }
                             if let Some(code) = double.finish_status {
                                 return (
                                     axum::http::StatusCode::from_u16(code).unwrap(),
@@ -5396,6 +5427,20 @@ mod tests {
                                 "token": "tok",
                                 "file": { "id": 77, "hash": format!("N:xxh3:{stored}") }
                             }))
+                        }
+                        ("DELETE", "/2/drive/987654/upload/session/tok")
+                            if log
+                                .requests
+                                .iter()
+                                .filter(|r| r.as_str() == "DELETE /2/drive/987654/upload/session/tok")
+                                .count()
+                                > 1 =>
+                        {
+                            (
+                                axum::http::StatusCode::NOT_FOUND,
+                                r#"{"result":"error","error":{"code":"object_not_found"}}"#,
+                            )
+                                .into_response()
                         }
                         ("DELETE", "/2/drive/987654/upload/session/tok")
                         | ("DELETE", "/2/drive/987654/files/77") => ok(serde_json::json!(true)),
@@ -5737,14 +5782,51 @@ mod tests {
         assert!(!cancelled(&log));
     }
 
+    #[tokio::test]
+    async fn a_finish_kdrive_rate_limits_is_sent_again() {
+        let double = SessionDouble {
+            finish_429_once: true,
+            ..SessionDouble::default()
+        };
+        let (result, log) = graph_session_of_two(double, |first, last| vec![first, last]).await;
+        result.expect("a 429, then the finish");
+        assert_eq!(finishes(&log), 2);
+        assert!(!cancelled(&log));
+    }
+
+    /// The finish cancels a session it refuses, and the transfer graph then
+    /// aborts the same upload: the second cancel finds no session, which is
+    /// the outcome it asked for.
+    #[tokio::test]
+    async fn a_cancel_of_a_session_already_gone_succeeds() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble::default()).await;
+        let total = KDRIVE_CHUNK_SIZE + 5;
+        let file = sparse_file(total);
+        let handle = provider
+            .begin_multipart_upload("/big.bin", total, None, file.path().to_str())
+            .await
+            .expect("begin");
+        provider
+            .complete_multipart_upload(handle.clone(), Vec::new())
+            .await
+            .expect_err("no receipts");
+        provider
+            .abort_multipart_upload(handle)
+            .await
+            .expect("the session is gone already");
+        let cancels = requests(&log)
+            .iter()
+            .filter(|r| r.as_str() == "DELETE /2/drive/987654/upload/session/tok")
+            .count();
+        assert_eq!(cancels, 2);
+    }
+
     /// The session token sits in the path of the chunk, finish and cancel
     /// URLs; a request that cannot reach the server must not print it.
     #[tokio::test]
     async fn a_failed_session_request_keeps_the_token_out_of_its_error() {
-        let closed = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}", listener.local_addr().unwrap())
-        };
+        let refused = crate::providers::http_retry::refusal::BoundRefusal::bind();
+        let closed = format!("http://{}", refused.addr());
         let mut provider = test_provider();
         provider.connected = true;
         provider.api_base_override = Some(closed.clone());
