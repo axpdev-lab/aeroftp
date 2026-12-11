@@ -5932,8 +5932,9 @@ pub fn export_rclone(
             .as_ref()
             .and_then(|o| o.get("rcloneCryptRemote"))
             .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            // Trimmed only to tell an empty target, as the selector does; the
+            // line break is looked for in the value as saved, edges included.
+            .filter(|s| !s.trim().is_empty());
         let crypt_broken = start_broken
             || match imported_crypt_remote {
                 Some(remote) => remote.contains(['\r', '\n']),
@@ -12772,6 +12773,18 @@ private_key = k
         let (outcome, conf) =
             export_with_passwords(&servers, &[("nas", "secret")], "sftp-crypt-remote-lf");
         crypt_refused(&outcome, &conf, "nas", "sftp-crypt-remote-lf");
+        // A line break at either edge of the target is refused as well,
+        // though the selector would trim it away.
+        for (tag, remote) in [
+            ("sftp-crypt-remote-trailing-lf", "nas:/vault\n"),
+            ("sftp-crypt-remote-leading-crlf", "\r\nnas:/vault"),
+        ] {
+            let servers = vec![sftp(crypt(
+                serde_json::json!({ "rcloneCryptRemote": remote }),
+            ))];
+            let (outcome, conf) = export_with_passwords(&servers, &[("nas", "secret")], tag);
+            crypt_refused(&outcome, &conf, "nas", tag);
+        }
         // An imported crypt target leaves the overlay scope unused: a line
         // break there refuses nothing, and the crypt wraps the target.
         let servers = vec![sftp(crypt(serde_json::json!({
