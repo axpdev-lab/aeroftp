@@ -2349,13 +2349,14 @@ impl crate::sync_core::SyncProgressSink for NotifierSyncSink<'_> {
     }
 }
 
-/// Shared by check_tree and sync_tree; clients cannot turn off the policy.
 /// The folder each standalone `aeroftp_sync_tree` preview ran against, by
-/// (server, local_dir, remote_dir): the apply that follows reads it.
+/// the sync's key ([`sync_runs_where_previewed`]): the apply that follows
+/// reads it.
 static SYNC_PREVIEW_STARTS: std::sync::LazyLock<std::sync::Mutex<SyncPreviewStarts>> =
     std::sync::LazyLock::new(Default::default);
 
-/// (server, local_dir, remote_dir) to the folder that preview ran against.
+/// (resolved profile id, local folder, remote folder) to the folder that
+/// preview ran against.
 type SyncPreviewStarts = std::collections::HashMap<(String, String, String), String>;
 
 /// Whether a standalone `aeroftp_sync_tree` may run where its connection
@@ -2365,24 +2366,6 @@ type SyncPreviewStarts = std::collections::HashMap<(String, String, String), Str
 /// than when the call began), or when the last preview of the same sync ran
 /// against another folder: an apply never changes, or deletes in, a folder
 /// its preview did not show.
-/// The local folder of a sync as the filesystem resolves it (symlinks,
-/// `..`, a trailing separator), or as written when it cannot be resolved.
-fn preview_local_key(local_dir: &str) -> String {
-    std::fs::canonicalize(local_dir)
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| local_dir.to_string())
-}
-
-/// The remote folder of a sync without empty or `.` segments: `/docs/`,
-/// `docs` and `//docs/.` are one folder under the opened start folder.
-fn preview_remote_key(remote_dir: &str) -> String {
-    let segments: Vec<&str> = remote_dir
-        .split('/')
-        .filter(|segment| !segment.is_empty() && *segment != ".")
-        .collect();
-    format!("/{}", segments.join("/"))
-}
-
 fn sync_runs_where_previewed(
     server: &str,
     local_dir: &str,
@@ -2421,6 +2404,25 @@ fn sync_runs_where_previewed(
     }
 }
 
+/// The local folder of a sync as the filesystem resolves it (symlinks,
+/// `..`, a trailing separator), or as written when it cannot be resolved.
+fn preview_local_key(local_dir: &str) -> String {
+    std::fs::canonicalize(local_dir)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| local_dir.to_string())
+}
+
+/// The remote folder of a sync without empty or `.` segments: `/docs/`,
+/// `docs` and `//docs/.` are one folder under the opened start folder.
+fn preview_remote_key(remote_dir: &str) -> String {
+    let segments: Vec<&str> = remote_dir
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    format!("/{}", segments.join("/"))
+}
+
+/// Shared by check_tree and sync_tree; clients cannot turn off the policy.
 fn mcp_local_access(
     root: &str,
 ) -> Result<std::sync::Arc<crate::sync_core::access::LocalAccessScope>, String> {

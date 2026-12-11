@@ -5944,89 +5944,6 @@ impl WebDavProvider {
             )))
         }
     }
-
-    fn supports_checksum(&self) -> bool {
-        // ownCloud/Nextcloud expose server-side digests via the
-        // `oc:checksums` PROPFIND prop; every other WebDAV server simply
-        // omits it, in which case `checksum()` returns an empty map and
-        // consumers omit / fall back. The probe is a metadata PROPFIND,
-        // never a content download: the server-side-or-omit contract.
-        true
-    }
-
-    async fn checksum(&mut self, path: &str) -> Result<HashMap<String, String>, ProviderError> {
-        if !self.connected {
-            return Err(ProviderError::NotConnected);
-        }
-
-        const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-                <d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
-                    <d:prop>
-                        <oc:checksums/>
-                    </d:prop>
-                </d:propfind>"#;
-
-        // Mirror `stat()`'s file-first / collection-retry: a file must be
-        // requested without a trailing slash, while a slash-less
-        // collection can be 301'd by Apache to a scheme-downgraded URL
-        // that strips auth (see `collection_path`).
-        let collection_form = Self::collection_path(path);
-        let mut attempts: Vec<&str> = vec![path];
-        if collection_form != path {
-            attempts.push(collection_form.as_str());
-        }
-
-        let attempt_count = attempts.len();
-        for (index, attempt) in attempts.into_iter().enumerate() {
-            let sent = self
-                .request(webdav_methods::propfind(), attempt)
-                .header("Depth", "0")
-                .header("Content-Type", "application/xml")
-                .body(PROPFIND_BODY)
-                .send()
-                .await;
-            // Same refused-redirect signal as `stat`.
-            let mut response = match sent {
-                Err(e) if refused_collection_redirect(&e) && index + 1 < attempt_count => continue,
-                other => other.map_err(send_error)?,
-            };
-
-            // Same one-shot rotation repair as `stat`. Without it a nonce that
-            // rotates mid-listing silently degrades every server-side hash to
-            // "not available", which reads as "this server has no checksums"
-            // and sends the reconciler back to downloading whole files.
-            if response.status() == StatusCode::UNAUTHORIZED && self.adopt_rotated_nonce(&response)
-            {
-                response = self
-                    .request(webdav_methods::propfind(), attempt)
-                    .header("Depth", "0")
-                    .header("Content-Type", "application/xml")
-                    .body(PROPFIND_BODY)
-                    .send()
-                    .await
-                    .map_err(send_error)?;
-            }
-
-            match response.status() {
-                StatusCode::OK | StatusCode::MULTI_STATUS => {
-                    let xml = response.text().await.map_http_err(body_read_error)?;
-                    let props = self.extract_xml_properties(&xml, path)?;
-                    return Ok(props
-                        .get("checksum")
-                        .map(|s| parse_oc_checksums(s))
-                        .unwrap_or_default());
-                }
-                // Ambiguous path type: retry in collection form.
-                StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED => continue,
-                // Any other status: the server cannot answer the prop.
-                // Treat as "no server-side hash" (omit) rather than an
-                // error that would fail a listing or trigger a download.
-                _ => return Ok(HashMap::new()),
-            }
-        }
-
-        Ok(HashMap::new())
-    }
 }
 
 /// Whether a response at `answered` came from the URL `asked` itself, not a
@@ -7288,6 +7205,89 @@ impl StorageProvider for WebDavProvider {
 
     async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
         self.stat_reporting(path, false).await
+    }
+
+    fn supports_checksum(&self) -> bool {
+        // ownCloud/Nextcloud expose server-side digests via the
+        // `oc:checksums` PROPFIND prop; every other WebDAV server simply
+        // omits it, in which case `checksum()` returns an empty map and
+        // consumers omit / fall back. The probe is a metadata PROPFIND,
+        // never a content download: the server-side-or-omit contract.
+        true
+    }
+
+    async fn checksum(&mut self, path: &str) -> Result<HashMap<String, String>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+
+        const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+                <d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+                    <d:prop>
+                        <oc:checksums/>
+                    </d:prop>
+                </d:propfind>"#;
+
+        // Mirror `stat()`'s file-first / collection-retry: a file must be
+        // requested without a trailing slash, while a slash-less
+        // collection can be 301'd by Apache to a scheme-downgraded URL
+        // that strips auth (see `collection_path`).
+        let collection_form = Self::collection_path(path);
+        let mut attempts: Vec<&str> = vec![path];
+        if collection_form != path {
+            attempts.push(collection_form.as_str());
+        }
+
+        let attempt_count = attempts.len();
+        for (index, attempt) in attempts.into_iter().enumerate() {
+            let sent = self
+                .request(webdav_methods::propfind(), attempt)
+                .header("Depth", "0")
+                .header("Content-Type", "application/xml")
+                .body(PROPFIND_BODY)
+                .send()
+                .await;
+            // Same refused-redirect signal as `stat`.
+            let mut response = match sent {
+                Err(e) if refused_collection_redirect(&e) && index + 1 < attempt_count => continue,
+                other => other.map_err(send_error)?,
+            };
+
+            // Same one-shot rotation repair as `stat`. Without it a nonce that
+            // rotates mid-listing silently degrades every server-side hash to
+            // "not available", which reads as "this server has no checksums"
+            // and sends the reconciler back to downloading whole files.
+            if response.status() == StatusCode::UNAUTHORIZED && self.adopt_rotated_nonce(&response)
+            {
+                response = self
+                    .request(webdav_methods::propfind(), attempt)
+                    .header("Depth", "0")
+                    .header("Content-Type", "application/xml")
+                    .body(PROPFIND_BODY)
+                    .send()
+                    .await
+                    .map_err(send_error)?;
+            }
+
+            match response.status() {
+                StatusCode::OK | StatusCode::MULTI_STATUS => {
+                    let xml = response.text().await.map_http_err(body_read_error)?;
+                    let props = self.extract_xml_properties(&xml, path)?;
+                    return Ok(props
+                        .get("checksum")
+                        .map(|s| parse_oc_checksums(s))
+                        .unwrap_or_default());
+                }
+                // Ambiguous path type: retry in collection form.
+                StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED => continue,
+                // Any other status: the server cannot answer the prop.
+                // Treat as "no server-side hash" (omit) rather than an
+                // error that would fail a listing or trigger a download.
+                _ => return Ok(HashMap::new()),
+            }
+        }
+
+        Ok(HashMap::new())
     }
 
     async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
@@ -13785,6 +13785,88 @@ exit 1
         assert_eq!(t.resolve_root("/aeroftp-utest"), "/aeroftp-utest");
         t.server_root = Some("/".to_string());
         assert_eq!(t.resolve_root("/aeroftp-utest"), "/aeroftp-utest");
+    }
+
+    /// A caller holding WebDAV as a `dyn StorageProvider` (the pool, the
+    /// sync engine) reaches the `oc:checksums` digests: both methods belong
+    /// to the trait implementation, not to an inherent block the trait's
+    /// defaults (`false`, `NotSupported`) would shadow (review on #1712).
+    #[tokio::test]
+    async fn server_checksums_reach_a_caller_through_the_trait() {
+        let app = axum::Router::new().fallback(axum::routing::any(|| async {
+            (
+                axum::http::StatusCode::MULTI_STATUS,
+                r#"<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:response><d:href>/f.txt</d:href><d:propstat><d:prop><oc:checksums><oc:checksum>SHA1:f1d2d2f924e986ac86fdf7b36c94bcdf32beec15</oc:checksum></oc:checksums></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+            )
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let mut provider = WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+        provider.connected = true;
+        let dynamic: &mut dyn StorageProvider = &mut provider;
+        assert!(dynamic.supports_checksum());
+        let digests = dynamic.checksum("/f.txt").await.unwrap();
+        server.abort();
+        assert_eq!(
+            digests.get("sha1").map(String::as_str),
+            Some("f1d2d2f924e986ac86fdf7b36c94bcdf32beec15")
+        );
+    }
+
+    /// The probe reads the redirect rule on the provider the connect builds
+    /// (`ProviderFactory::create`, as `settle_before_connect` does), held as
+    /// a `dyn StorageProvider`: the factory's WebDAV provider is the type the
+    /// probe looks for, so a redirected 404 stays unknown there, and a 404
+    /// from `/dav` itself is a certain "no folder" (review on #1712).
+    #[tokio::test]
+    async fn the_probe_reads_the_redirect_rule_on_the_factory_provider() {
+        async fn probe_on(app: axum::Router) -> Option<bool> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let config = crate::providers::ProviderConfig {
+                name: "dav".into(),
+                provider_type: crate::providers::ProviderType::WebDav,
+                host: format!("http://{addr}/"),
+                port: Some(addr.port()),
+                username: Some("user".into()),
+                password: Some("pass".into()),
+                initial_path: Some("/".into()),
+                extra: Default::default(),
+            };
+            let mut provider = crate::providers::ProviderFactory::create(&config).unwrap();
+            provider
+                .as_any_mut()
+                .downcast_mut::<WebDavProvider>()
+                .expect("the factory builds the WebDAV provider the probe looks for")
+                .connected = true;
+            let answer = crate::jianguoyun_dav_folder::probe(provider.as_mut()).await;
+            server.abort();
+            answer
+        }
+        let redirected =
+            axum::Router::new().fallback(axum::routing::any(|uri: axum::http::Uri| async move {
+                use axum::response::IntoResponse;
+                if uri.path().starts_with("/dav") {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, "/moved-away")],
+                    )
+                        .into_response()
+                } else {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }));
+        assert_eq!(probe_on(redirected).await, None);
+        let direct = axum::Router::new().fallback(axum::routing::any(|| async {
+            axum::http::StatusCode::NOT_FOUND
+        }));
+        assert_eq!(probe_on(direct).await, Some(false));
     }
 
     #[test]

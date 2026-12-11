@@ -15663,6 +15663,155 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// The background incremental cycle reads the `dav` folder its own
+    /// connection opened (review on #1712): an old-preset Jianguoyun profile
+    /// whose stored answer opens the real `dav` folder refuses a watcher plan
+    /// whose baseline the account root made (it records no folder), before
+    /// any upload, and asks for a full scan; a baseline the `dav` folder made
+    /// runs, and the history the pass saves records that folder.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_incremental_cycle_binds_its_baseline_to_the_dav_folder_it_opened() {
+        with_scratch_index(async {
+            type Puts = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>;
+            let puts: Puts = Default::default();
+            let seen = puts.clone();
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+                    let puts = seen.clone();
+                    async move {
+                        use axum::response::IntoResponse;
+                        let path = uri.path().to_string();
+                        match method.as_str() {
+                            "PUT" => {
+                                puts.lock().unwrap().insert(path, body.len());
+                                axum::http::StatusCode::CREATED.into_response()
+                            }
+                            "PROPFIND" => {
+                                let stored = puts.lock().unwrap().get(&path).copied();
+                                let props = match stored {
+                                    Some(len) => format!(
+                                        "<d:resourcetype/><d:getcontentlength>{len}</d:getcontentlength><d:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</d:getlastmodified>"
+                                    ),
+                                    None if path.trim_end_matches('/').ends_with(".txt") => {
+                                        return axum::http::StatusCode::NOT_FOUND.into_response()
+                                    }
+                                    None => "<d:resourcetype><d:collection/></d:resourcetype>".to_string(),
+                                };
+                                (
+                                    axum::http::StatusCode::MULTI_STATUS,
+                                    format!(
+                                        r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{path}</d:href><d:propstat><d:prop>{props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                                    ),
+                                )
+                                    .into_response()
+                            }
+                            "MKCOL" => axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                            _ => axum::http::StatusCode::NO_CONTENT.into_response(),
+                        }
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let (_vault_dir, store, _guard) = open_test_vault();
+            let mut profile = serde_json::json!({
+                "id": "srv_jg", "name": "jg", "providerId": "jianguoyun",
+                "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+            });
+            profile[crate::jianguoyun_dav_folder::FIELD] = serde_json::json!("present");
+            store
+                .store(
+                    "config_server_profiles",
+                    &serde_json::json!([profile]).to_string(),
+                )
+                .unwrap();
+            store.store("server_srv_jg", "pw").unwrap();
+
+            for (recorded, refused) in [(None, true), (Some("/dav/"), false)] {
+                puts.lock().unwrap().clear();
+                let local = tempfile::tempdir().unwrap();
+                let mut config = aerocloud_config(local.path(), "/docs", "srv_jg");
+                config.server_profile = "jg".to_string();
+                config.protocol_type = "webdav".to_string();
+                cloud_config::with_cloud_config_mut(|stored| {
+                    *stored = config.clone();
+                    Ok(())
+                })
+                .unwrap();
+                let mut baseline = crate::sync::SyncIndex::new(
+                    local.path().to_string_lossy().into_owned(),
+                    "/docs".to_string(),
+                );
+                baseline.profile_id = Some("srv_jg".to_string());
+                baseline.dav_folder = recorded.map(str::to_string);
+                crate::sync::save_sync_index(&baseline).unwrap();
+                std::fs::write(local.path().join("new.txt"), b"new").unwrap();
+                let changes = LocalChanges {
+                    paths: vec![local.path().join("new.txt")],
+                    renames: Vec::new(),
+                };
+                let plan = match prepare_incremental_with_store(
+                    &config,
+                    Some(&store),
+                    &changes,
+                    IncrementalHints { compare_size: true },
+                )
+                .unwrap()
+                {
+                    IncrementalPrep::Work { plan, .. } => plan,
+                    _ => panic!("{recorded:?}: expected a work plan"),
+                };
+                let outcome =
+                    run_pair_incremental_cycle(config.clone(), Some(&store), None, plan, false)
+                        .await;
+                let saved = crate::sync::load_sync_index_for_profile(
+                    &local.path().to_string_lossy(),
+                    "/docs",
+                    Some("srv_jg"),
+                )
+                .unwrap()
+                .unwrap();
+                if refused {
+                    let err = outcome
+                        .err()
+                        .expect("a root baseline ran in the dav folder");
+                    assert!(
+                        err.message.contains("another dav folder"),
+                        "{}",
+                        err.message
+                    );
+                    assert!(err.needs_full_scan, "the worker answers with a full scan");
+                    assert!(puts.lock().unwrap().is_empty(), "nothing uploaded");
+                    assert_eq!(
+                        saved.dav_folder, None,
+                        "the root's history is not re-stamped"
+                    );
+                } else {
+                    let report = outcome.unwrap_or_else(|e| panic!("{}", e.message));
+                    assert!(
+                        report.result.errors.is_empty(),
+                        "{:?}",
+                        report.result.errors
+                    );
+                    assert!(
+                        puts.lock()
+                            .unwrap()
+                            .keys()
+                            .any(|path| path.ends_with("/docs/new.txt")),
+                        "{:?}",
+                        puts.lock().unwrap()
+                    );
+                    assert_eq!(saved.dav_folder.as_deref(), Some("/dav/"));
+                }
+            }
+        });
+    }
+
     /// AeroCloud reuses a baseline only in the folder it was made in (review
     /// on #1712): an old-preset Jianguoyun job synced the account root
     /// before the `dav` probe existed (an index that records no folder).

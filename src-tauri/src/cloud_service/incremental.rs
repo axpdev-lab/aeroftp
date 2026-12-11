@@ -1418,6 +1418,10 @@ pub async fn run_pair_incremental_cycle(
     svc.connection_identity = Some(opened.identity);
     svc.connection_endpoint = opened.endpoint;
     svc.connection_account = opened.account;
+    // The Jianguoyun `dav` folder this connection opened: the baseline check
+    // in `execute_incremental`, the history the pass saves and the full scan
+    // a too-large pass falls back to all read it.
+    svc.dav_folder = opened.dav_folder;
     if let Some(handle) = app {
         svc.set_app_handle(handle);
     }
