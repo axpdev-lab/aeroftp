@@ -1835,9 +1835,13 @@ class ArchiveAppImageSources(unittest.TestCase):
         # string) must not fall back to date_removed nor open the window:
         # the window is unusable, exactly as in the shell verifier. Only a
         # truly absent (null) date_superseded falls back to date_removed
-        # (covered by the test below).
+        # (covered by the test below). Each value runs alone: the fixture's
+        # publication rows accumulate, so a shared run could pass on the
+        # first row's message alone.
         for bad in (0, False, ''):
             with self.subTest(bad=bad):
+                self.launchpad_entries.clear()
+                self.launchpad_api.write_text(json.dumps(self.launchpad_entries))
                 self.launchpad_publication(
                     'libxi', '2:1.8-1build1',
                     date_published='2024-01-01T00:00:00+00:00',
@@ -1846,6 +1850,24 @@ class ArchiveAppImageSources(unittest.TestCase):
                 )
                 self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
                 self.refused(self.run_script(), r'date_superseded invalid')
+
+    def test_a_published_row_with_a_truly_absent_end_date_opens_the_window(self):
+        # Control asked by the review: date_superseded really absent (null)
+        # on a Published row keeps the open window, and the signed snapshot
+        # inside it verifies.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240101T001500Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1', status='Published',
+            date_published='2024-01-01T00:00:00+00:00',
+            date_superseded=None, date_removed=None,
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn('snapshot 20240101T001500Z', result.stdout)
 
     def test_date_removed_ends_the_window_of_a_superseded_publication_without_date_superseded(self):
         # Superseded with date_removed but no date_superseded: the window

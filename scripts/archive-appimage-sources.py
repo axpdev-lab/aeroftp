@@ -1121,7 +1121,10 @@ def iter_signed_resolutions(
         if not stamps:
             def date_state(field_name: str) -> str:
                 raw = entry.get(field_name)
-                if raw is None or (isinstance(raw, str) and not raw.strip()):
+                # Only a truly absent (null) field is 'missing': a present
+                # but empty or otherwise unusable value is 'invalid', the
+                # same classification launchpad_entry_stamps applies.
+                if raw is None:
                     return 'missing'
                 try:
                     return 'usable' if parse_launchpad_time(raw) is not None else 'invalid'
