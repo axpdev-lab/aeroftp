@@ -15777,9 +15777,7 @@ pub(crate) mod baseline_tests {
                 .unwrap()
                 .unwrap();
                 if refused {
-                    let err = outcome
-                        .err()
-                        .expect("a root baseline ran in the dav folder");
+                    let err = outcome.expect_err("a root baseline ran in the dav folder");
                     assert!(
                         err.message.contains("another dav folder"),
                         "{}",
