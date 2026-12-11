@@ -8,8 +8,9 @@ keep, or a release it could not read back, must stop the job, never pass.
 
 The stub gh keeps the release in a folder (one file per asset, plus
 release.json), the stub fetch serves a Launchpad laid out as
-<folder>/<source>/<version>/<file>, and the AppImage is never run: a stub
-AppImage is an ELF header followed by a stub squashfs image that names the list
+<folder>/<source>/<version>/<file> and an Ubuntu archive pool laid out as
+<pool>/<component>/<prefix>/<source>/<file>, and the AppImage is never run: a
+stub AppImage is an ELF header followed by a stub squashfs image that names the list
 a test gives it, which the stub unsquashfs extracts at the offset the script
 reads from the ELF header. One test extracts a real squashfs image with the real
 unsquashfs when squashfs-tools is installed.
@@ -134,11 +135,21 @@ sys.exit(2)
 '''
 
 STUB_FETCH = r'''#!/usr/bin/env bash
-url="$1"; out="$2"; dir="$STUB_LAUNCHPAD"
+url="$1"; out="$2"; dir="$STUB_LAUNCHPAD"; pool="$STUB_POOL"
 echo "$url" >> "$dir/../fetched"
-if [ -f "$dir/down" ] && [ "$(cat "$dir/down")" -gt 0 ]; then echo $(( $(cat "$dir/down") - 1 )) > "$dir/down"; echo 502; exit 0; fi
-rest="${url#*+sourcefiles/}"
-if [ -f "$dir/$rest" ]; then cp "$dir/$rest" "$out"; echo 200; else echo 404; fi
+# A hang file holds one substring per line: a URL that contains one answers 000.
+if [ -f "$dir/hang" ] && grep -qFf "$dir/hang" <<< "$url"; then echo 000; exit 0; fi
+case "$url" in
+https://archive.ubuntu.com/ubuntu/pool/*)
+  rest="${url#https://archive.ubuntu.com/ubuntu/pool/}"
+  if [ -f "$pool/$rest" ]; then cp "$pool/$rest" "$out"; echo 200; else echo 404; fi
+  ;;
+*)
+  if [ -f "$dir/down" ] && [ "$(cat "$dir/down")" -gt 0 ]; then echo $(( $(cat "$dir/down") - 1 )) > "$dir/down"; echo 502; exit 0; fi
+  rest="${url#*+sourcefiles/}"
+  if [ -f "$dir/$rest" ]; then cp "$dir/$rest" "$out"; echo 200; else echo 404; fi
+  ;;
+esac
 '''
 
 # unsquashfs as the script runs it: `-no-xattrs -o <offset> -d <folder>
@@ -216,6 +227,8 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.state.mkdir()
         self.launchpad = self.dir / 'launchpad'
         self.launchpad.mkdir()
+        self.pool = self.dir / 'pool'
+        self.pool.mkdir()
         self.bin = self.dir / 'bin'
         self.bin.mkdir()
         for name, body in (('gh', STUB_GH), ('fetch', STUB_FETCH), ('unsquashfs', STUB_UNSQUASHFS)):
@@ -230,12 +243,7 @@ class ArchiveAppImageSources(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def publish_source(self, source, version, files, dsc_source=None, dsc_version=None, signed=False):
-        """A source version on the stub Launchpad: its .dsc lists files {name: bytes}."""
-        folder = self.launchpad / source / version
-        folder.mkdir(parents=True, exist_ok=True)
-        for name, data in files.items():
-            (folder / name).write_bytes(data)
+    def dsc_text(self, source, version, files, dsc_source=None, dsc_version=None, signed=False):
         lines = [
             f'Format: 3.0 (quilt)',
             f'Source: {dsc_source or source}',
@@ -249,7 +257,30 @@ class ArchiveAppImageSources(unittest.TestCase):
                 '-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n' + body
                 + '\n-----BEGIN PGP SIGNATURE-----\nVersion: GnuPG v1\n\niQIcBAEBCgAGBQJ\n-----END PGP SIGNATURE-----\n'
             )
-        (folder / f'{source}_{version.split(":", 1)[-1]}.dsc').write_text(body)
+        return body
+
+    def publish_source(self, source, version, files, dsc_source=None, dsc_version=None, signed=False):
+        """A source version on the stub Launchpad: its .dsc lists files {name: bytes}."""
+        folder = self.launchpad / source / version
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, data in files.items():
+            (folder / name).write_bytes(data)
+        (folder / f'{source}_{version.split(":", 1)[-1]}.dsc').write_text(
+            self.dsc_text(source, version, files, dsc_source, dsc_version, signed)
+        )
+
+    def publish_pool(self, source, version, files, component='universe', dsc_source=None, dsc_version=None, signed=False):
+        """The same source version in the stub Ubuntu archive pool: one folder
+        per source under its component and prefix, the files of every version
+        side by side."""
+        prefix = source[:4] if source.startswith('lib') and len(source) > 3 else source[0]
+        folder = self.pool / component / prefix / source
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, data in files.items():
+            (folder / name).write_bytes(data)
+        (folder / f'{source}_{version.split(":", 1)[-1]}.dsc').write_text(
+            self.dsc_text(source, version, files, dsc_source, dsc_version, signed)
+        )
 
     def bundle(self, *lines):
         self.list.write_text(HEADER + ''.join(
@@ -270,6 +301,7 @@ class ArchiveAppImageSources(unittest.TestCase):
                 'GITHUB_SHA': 'a' * 40,
                 'STUB_STATE': str(self.state),
                 'STUB_LAUNCHPAD': str(self.launchpad),
+                'STUB_POOL': str(self.pool),
                 'STUB_LIST': str(self.list),
                 'AEROFTP_SRC_FETCH': str(self.bin / 'fetch'),
                 'AEROFTP_SRC_BACKOFF': '0',
@@ -295,6 +327,10 @@ class ArchiveAppImageSources(unittest.TestCase):
     def calls(self):
         log = self.state / 'calls.log'
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def fetched(self):
+        log = self.dir / 'fetched'
+        return log.read_text().splitlines() if log.exists() else []
 
     def ok(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -395,18 +431,157 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi'}, dsc_version='2:1.8-1')
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
         self.refused(self.run_script(), r'the \.dsc of libxi 2:1\.8-1build1 is source libxi 2:1\.8-1')
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi'}, dsc_source='libxi-other')
+        self.refused(self.run_script(), r'the \.dsc of libxi 2:1\.8-1build1 is source libxi-other 2:1\.8-1build1')
 
     def test_a_version_launchpad_does_not_have_stops_the_job(self):
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        # The pool has it: a Launchpad 404 still refuses, the pool is not tried.
+        self.publish_pool('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'}, component='main')
         self.refused(self.run_script(), r'Launchpad has no .*/libxi/2:1\.8-1build1/libxi_1\.8-1build1\.dsc \(HTTP 404\)')
+        self.assertFalse([u for u in self.fetched() if 'archive.ubuntu.com' in u])
 
-    def test_launchpad_is_tried_three_times_then_the_job_stops(self):
+    def test_launchpad_that_never_answers_is_tried_four_times_then_the_pool(self):
         self.two_sources()
-        (self.launchpad / 'down').write_text('2')
+        # Three failures, then the fourth try answers.
+        (self.launchpad / 'down').write_text('3')
         self.ok(self.run_script())
         (self.state / 'assets' / 'libxi_1.8-1build1.tar').unlink()
-        (self.launchpad / 'down').write_text('3')
-        self.refused(self.run_script(version='9.8.8'), r'Launchpad did not answer for .* after three tries')
+        (self.launchpad / 'down').write_text('4')
+        # libxi is not in the pool either: the run refuses, asking for a retry.
+        self.refused(self.run_script(version='9.8.8'), r'run the publish again when Launchpad answers')
+        self.assertEqual((self.launchpad / 'down').read_text().strip(), '0', 'four tries on Launchpad before the pool')
+
+    def test_a_new_pair_is_archived_from_the_pool_when_launchpad_gives_no_answer(self):
+        self.two_sources()
+        gtk = {
+            'gtk+3.0_3.24.33.orig.tar.xz': b'gtk orig',
+            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
+        }
+        # gtk+3.0 is in universe only: main answers 404 before it.
+        self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', gtk, component='universe')
+        self.publish_pool('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'}, component='main', signed=True)
+        self.ok(self.run_script())
+        first = {e['asset']: (e['sha256'], e['size']) for e in self.record()}
+        tars = {n: (self.state / 'assets' / n).read_bytes() for n in self.assets() if n.endswith('.tar')}
+        for name in tars:
+            (self.state / 'assets' / name).unlink()
+        (self.launchpad / 'hang').write_text('launchpad.net\n')
+        result = self.run_script(version='9.8.8', today='2026-12-01')
+        self.ok(result)
+        self.assertIn('archived gtk+3.0 3.24.33-1ubuntu2 from the Ubuntu archive pool', result.stdout)
+        self.assertIn('archived libxi 2:1.8-1build1 from the Ubuntu archive pool', result.stdout)
+        # The same files, the same tar bytes, the same sha256 and size the
+        # Launchpad run recorded: the checks do not know the origin.
+        self.assertEqual({e['asset']: (e['sha256'], e['size']) for e in self.record()}, first)
+        for name, data in tars.items():
+            self.assertEqual((self.state / 'assets' / name).read_bytes(), data)
+        fetched = self.fetched()
+        self.assertTrue(any('/pool/main/g/gtk+3.0/' in u for u in fetched))
+        self.assertTrue(any('/pool/universe/g/gtk+3.0/' in u for u in fetched))
+        self.assertTrue(any('/pool/main/libx/libxi/' in u for u in fetched))
+
+    def test_after_launchpad_gives_no_answer_the_rest_of_the_run_uses_the_pool(self):
+        self.two_sources()
+        self.publish_pool('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'}, component='main', signed=True)
+        # Only libxi's Launchpad URLs hang: gtk+3.0 still comes from Launchpad.
+        (self.launchpad / 'hang').write_text('+sourcefiles/libxi/\n')
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn('archived gtk+3.0 3.24.33-1ubuntu2 from Launchpad', result.stdout)
+        self.assertIn('archived libxi 2:1.8-1build1 from the Ubuntu archive pool', result.stdout)
+        fetched = self.fetched()
+        first_pool = next(i for i, u in enumerate(fetched) if 'archive.ubuntu.com' in u)
+        self.assertFalse([u for u in fetched[first_pool:] if 'launchpad.net' in u])
+        # libxi's .dsc was tried on Launchpad before the breaker; its listed
+        # file went straight to the pool.
+        self.assertTrue(any('libxi' in u for u in fetched[:first_pool]))
+        self.assertTrue(any(u.endswith('/libxi_1.8.orig.tar.gz') for u in fetched[first_pool:]))
+
+    def test_a_file_launchpad_does_not_serve_comes_from_the_pool_checked_against_launchpads_dsc(self):
+        self.two_sources()
+        # Launchpad serves the .dsc of gtk+3.0 and hangs on its orig tarball:
+        # that file and the ones after it come from the pool, checked against
+        # the .dsc Launchpad gave.
+        self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', {
+            'gtk+3.0_3.24.33.orig.tar.xz': b'gtk orig',
+            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
+        }, component='main')
+        self.publish_pool('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'}, component='main', signed=True)
+        (self.launchpad / 'hang').write_text('+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33.orig.tar.xz\n')
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn('archived gtk+3.0 3.24.33-1ubuntu2 from Launchpad and the Ubuntu archive pool', result.stdout)
+        fetched = self.fetched()
+        self.assertIn('https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33-1ubuntu2.dsc', fetched)
+        self.assertIn('https://archive.ubuntu.com/ubuntu/pool/main/g/gtk+3.0/gtk+3.0_3.24.33.orig.tar.xz', fetched)
+
+    def test_a_pool_file_that_does_not_match_launchpads_dsc_stops_the_job(self):
+        self.two_sources()
+        self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', {
+            'gtk+3.0_3.24.33.orig.tar.xz': b'tampered',
+            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
+        }, component='main')
+        (self.launchpad / 'hang').write_text('+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33.orig.tar.xz\n')
+        self.refused(self.run_script(), r'gtk\+3\.0_3\.24\.33\.orig\.tar\.xz of gtk\+3\.0 3\.24\.33-1ubuntu2 is 8 bytes')
+        self.assertEqual(self.record(), [])
+
+    def test_a_file_the_pool_lacks_gets_one_more_try_on_launchpad(self):
+        self.two_sources()
+        # gtk+3.0 makes Launchpad look down; libxi is only on Launchpad, which
+        # answers again: it is archived from there, with one try per file.
+        self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', {
+            'gtk+3.0_3.24.33.orig.tar.xz': b'gtk orig',
+            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
+        }, component='main')
+        (self.launchpad / 'hang').write_text('+sourcefiles/gtk+3.0/\n')
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn('archived gtk+3.0 3.24.33-1ubuntu2 from the Ubuntu archive pool', result.stdout)
+        self.assertIn('archived libxi 2:1.8-1build1 from Launchpad', result.stdout)
+        dsc = 'https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/libxi/2:1.8-1build1/libxi_1.8-1build1.dsc'
+        self.assertEqual(self.fetched().count(dsc), 1)
+
+    def test_launchpads_error_status_is_named_when_the_job_stops(self):
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        (self.launchpad / 'down').write_text('1000')
+        result = self.run_script()
+        self.refused(result, r'Launchpad did not serve \S+libxi_1\.8-1build1\.dsc after 4 tries \(last HTTP 502\)')
+        self.assertRegex(result.stderr, r'main: the Ubuntu archive pool has no https://archive\.ubuntu\.com/ubuntu/pool/main/libx/libxi/libxi_1\.8-1build1\.dsc \(HTTP 404\)')
+
+    def test_a_pool_file_that_does_not_match_its_dsc_stops_the_job(self):
+        self.two_sources()
+        self.publish_pool('gtk+3.0', '3.24.33-1ubuntu2', {
+            'gtk+3.0_3.24.33.orig.tar.xz': b'gtk orig',
+            'gtk+3.0_3.24.33-1ubuntu2.debian.tar.xz': b'gtk debian',
+        }, component='universe')
+        (self.launchpad / 'hang').write_text('launchpad.net\n')
+        tampered = self.pool / 'universe' / 'g' / 'gtk+3.0' / 'gtk+3.0_3.24.33.orig.tar.xz'
+        tampered.write_bytes(b'tampered')
+        self.refused(self.run_script(), r'gtk\+3\.0_3\.24\.33\.orig\.tar\.xz of gtk\+3\.0 3\.24\.33-1ubuntu2 is 8 bytes')
+        self.assertEqual(self.record(), [])
+
+    def test_a_pool_dsc_of_another_version_stops_the_job(self):
+        self.publish_pool('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi'}, component='main', dsc_version='2:1.8-1')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        (self.launchpad / 'hang').write_text('launchpad.net\n')
+        self.refused(self.run_script(), r'the \.dsc of libxi 2:1\.8-1build1 is source libxi 2:1\.8-1')
+
+    def test_launchpad_and_the_pool_that_do_not_answer_refuse_the_run(self):
+        self.two_sources()
+        (self.launchpad / 'hang').write_text('launchpad.net\narchive.ubuntu.com\n')
+        result = self.run_script()
+        self.refused(result, r'cannot fetch gtk\+3\.0_3\.24\.33-1ubuntu2\.dsc of gtk\+3\.0 3\.24\.33-1ubuntu2')
+        self.assertRegex(result.stderr, r'launchpad\.net/ubuntu/\+archive/primary/\+sourcefiles/gtk\+3\.0/3\.24\.33-1ubuntu2/gtk\+3\.0_3\.24\.33-1ubuntu2\.dsc')
+        self.assertRegex(result.stderr, r'main: the Ubuntu archive pool did not serve https://archive\.ubuntu\.com/ubuntu/pool/main/g/gtk\+3\.0/gtk\+3\.0_3\.24\.33-1ubuntu2\.dsc after 2 tries \(no answer\)')
+        self.assertIn('run the publish again when Launchpad answers', result.stderr)
+
+    def test_a_kept_pair_is_not_fetched_again(self):
+        self.two_sources()
+        self.ok(self.run_script())
+        fetched = self.fetched()
+        self.ok(self.run_script(version='9.8.8', today='2026-12-01'))
+        self.assertEqual(self.fetched(), fetched)
 
     def test_a_release_it_cannot_read_or_write_stops_the_job(self):
         self.two_sources()

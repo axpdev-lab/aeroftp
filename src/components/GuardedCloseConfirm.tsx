@@ -12,7 +12,7 @@ import React, { useEffect, useRef } from 'react';
 import { AlertTriangle, Loader2 } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { MODAL_Z } from '../utils/modalLayers';
-import type { GuardKind } from '../hooks/useGuardedClose';
+import { keyBelongsElsewhere, type GuardKind } from '../hooks/useGuardedClose';
 
 interface GuardedCloseConfirmProps {
   kind: GuardKind;
@@ -46,6 +46,8 @@ export const GuardedCloseConfirm: React.FC<GuardedCloseConfirmProps> = ({ kind, 
   // Esc keeps working (the safe default); it never confirms the destructive action.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      // Under a lock screen that does not contain it, the keys are the lock's.
+      if (keyBelongsElsewhere(rootRef.current)) return;
       if (e.key === 'Escape') {
         e.stopPropagation();
         onKeep();
