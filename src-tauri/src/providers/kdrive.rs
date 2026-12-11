@@ -5,7 +5,7 @@
 //!
 //! API Base: https://api.infomaniak.com
 //! Rate limit: 60 requests/minute
-//! Upload: direct POST up to 1GB
+//! Upload: one POST up to 64 MiB, an upload session in chunks above it
 //! Pagination: cursor-based (has_more + cursor)
 
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -15,15 +15,17 @@ use crate::providers::HttpResultExt;
 use async_trait::async_trait;
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use secrecy::ExposeSecret;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tracing::info;
 
 use super::{
-    sanitize_api_error, send_with_retry, FileVersion, HttpRetryConfig, KDriveConfig, ProviderError,
-    ProviderType, RemoteEntry, ShareLinkCapabilities, ShareLinkInfo, ShareLinkOptions,
-    ShareLinkResult, StorageInfo, StorageProvider,
+    sanitize_api_error, send_with_retry, FileVersion, HttpRetryConfig, KDriveConfig,
+    MultipartHandle, ProviderError, ProviderTransferExecutorKind, ProviderType, RemoteEntry,
+    ShareLinkCapabilities, ShareLinkInfo, ShareLinkOptions, ShareLinkResult, StorageInfo,
+    StorageProvider, TransferOptimizationHints, UploadedPart,
 };
+use crate::transfer_multipart::PartBody;
 
 const API_BASE: &str = "https://api.infomaniak.com";
 
@@ -35,7 +37,6 @@ fn kdrive_log(msg: &str) {
 
 #[derive(Debug, Deserialize)]
 struct ApiResponse<T> {
-    #[allow(dead_code)]
     result: Option<String>,
     data: Option<T>,
     error: Option<ApiError>,
@@ -312,6 +313,170 @@ struct DirInfo {
 /// M3: Maximum number of cached directory entries to prevent unbounded memory growth.
 const DIR_CACHE_MAX_ENTRIES: usize = 10_000;
 
+// ─── Chunked upload session ─────────────────────────────────────────────
+//
+// The contract is the one rclone v1.76.1 follows (`backend/kdrive/multipart.go`):
+// `POST /3/…/upload/session/start`, each chunk on the `upload_url` the start
+// returns, `POST /3/…/finish` and `DELETE /2/…/upload/session/{token}` on
+// the API host.
+
+/// Smallest chunk the kDrive API accepts, in bytes: decimal, not 1 MiB. The
+/// last chunk of a file may be shorter.
+const KDRIVE_CHUNK_MIN: u64 = 1_000_000;
+/// Largest chunk the kDrive API accepts, in bytes: decimal, not 1 GiB.
+const KDRIVE_CHUNK_MAX: u64 = 1_000_000_000;
+/// Most chunks one upload session may hold.
+const KDRIVE_CHUNK_PARTS_MAX: u64 = 10_000;
+/// The chunk AeroFTP sends, and the largest file one POST carries. rclone
+/// sends 20 MiB; 64 MiB is a quarter of the requests against kDrive's
+/// 60-per-minute budget for the same four lanes.
+const KDRIVE_CHUNK_SIZE: u64 = 64 * 1024 * 1024;
+/// Chunks of one file in flight at once, as rclone sends them.
+const KDRIVE_CHUNK_PARALLEL: u8 = 4;
+
+/// What kDrive transfers can do, the same for a connected provider and for
+/// the default the agent reads before any connection
+/// (`default_transfer_optimization_hints_for_provider`).
+pub(crate) fn kdrive_transfer_hints() -> TransferOptimizationHints {
+    TransferOptimizationHints {
+        supports_multipart: true,
+        // The graph opens a session for a file of at least the threshold;
+        // one POST carries a file of up to one chunk, as `upload()` does.
+        multipart_threshold: KDRIVE_CHUNK_SIZE + 1,
+        multipart_part_size: KDRIVE_CHUNK_SIZE,
+        multipart_max_parallel: KDRIVE_CHUNK_PARALLEL,
+        supports_resume_download: true,
+        ..Default::default()
+    }
+}
+
+/// The chunk size of a session for a file of `total` bytes: the advertised
+/// size, widened until the file fits in 10 000 chunks, which is how the
+/// transfer graph sizes its parts (`transfer_dag/builder.rs`). A size the API
+/// would refuse is an error before any session opens.
+fn kdrive_session_chunk(total: u64) -> Result<u64, ProviderError> {
+    let part = KDRIVE_CHUNK_SIZE.max(total.div_ceil(KDRIVE_CHUNK_PARTS_MAX));
+    if part > KDRIVE_CHUNK_MAX {
+        return Err(ProviderError::TransferFailed(format!(
+            "kDrive cannot take a file of {total} bytes in chunks: it would need chunks of {part} bytes, above the {KDRIVE_CHUNK_MAX} the API accepts"
+        )));
+    }
+    Ok(part)
+}
+
+/// The number of chunks of a session for `total` bytes in chunks of `part`.
+fn kdrive_chunk_count(total: u64, part: u64) -> u64 {
+    total.div_ceil(part).max(1)
+}
+
+/// The length chunk `number` (1-based) has: `part` bytes, the rest of the
+/// file for the last one. An error for a chunk size the API refuses or a
+/// chunk the session does not have.
+fn kdrive_chunk_len(total: u64, number: u32, part: u64) -> Result<u64, ProviderError> {
+    if !(KDRIVE_CHUNK_MIN..=KDRIVE_CHUNK_MAX).contains(&part) {
+        return Err(ProviderError::TransferFailed(format!(
+            "kDrive chunks hold {KDRIVE_CHUNK_MIN} to {KDRIVE_CHUNK_MAX} bytes, not {part}"
+        )));
+    }
+    let count = kdrive_chunk_count(total, part);
+    if number == 0 || u64::from(number) > count {
+        return Err(ProviderError::TransferFailed(format!(
+            "kDrive chunk {number} is not one of the {count} chunks of its session"
+        )));
+    }
+    let offset = (u64::from(number) - 1) * part;
+    Ok(part.min(total - offset))
+}
+
+/// The lowercase hex kDrive writes for an XXH3-64 digest.
+fn kdrive_hex(digest: u64) -> String {
+    format!("{digest:016x}")
+}
+
+/// The hex digest in a kDrive hash (`xxh3:…`, or `N:xxh3:…` for a file sent
+/// in chunks) and whether it is that nested kind. `None` for a value that is
+/// not hex.
+fn kdrive_parse_hash(value: &str) -> Option<(String, bool)> {
+    let (hex, nested) = match value.strip_prefix("N:xxh3:") {
+        Some(rest) => (rest, true),
+        None => (value.strip_prefix("xxh3:").unwrap_or(value), false),
+    };
+    let is_hex =
+        !hex.is_empty() && hex.len() % 2 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    is_hex.then(|| (hex.to_ascii_lowercase(), nested))
+}
+
+/// The hash kDrive keeps for a file sent in chunks: XXH3-64 of the chunks'
+/// lowercase hex digests, joined in chunk order (rclone's `NestedChunkHash`).
+fn kdrive_nested_hash(chunk_hashes: &[String]) -> String {
+    kdrive_hex(xxhash_rust::xxh3::xxh3_64(chunk_hashes.concat().as_bytes()))
+}
+
+/// The local file's modification time in Unix seconds, 0 when unreadable,
+/// as the single POST has always sent it.
+fn kdrive_modified_secs(local_path: &str) -> u64 {
+    std::fs::metadata(local_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// What an upload session needs between its calls, kept as JSON in
+/// `MultipartHandle::upload_id`, whose `Debug` hides it: the token opens the
+/// session. No `Debug` here for the same reason.
+#[derive(Serialize, Deserialize)]
+struct KDriveChunkSession {
+    token: String,
+    upload_url: String,
+    part: u64,
+    total: u64,
+}
+
+impl KDriveChunkSession {
+    fn encode(&self) -> String {
+        serde_json::to_string(self).expect("KDriveChunkSession is always serializable")
+    }
+
+    fn decode(upload_id: &str) -> Result<Self, ProviderError> {
+        serde_json::from_str(upload_id)
+            .map_err(|_| ProviderError::Other("Not a kDrive upload session handle".to_string()))
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionStarted {
+    token: String,
+    upload_url: String,
+}
+
+#[derive(Deserialize)]
+struct ChunkReceived {
+    #[serde(default)]
+    hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SessionFinished {
+    file: FinishedFile,
+}
+
+#[derive(Deserialize)]
+struct FinishedFile {
+    id: i64,
+    #[serde(default)]
+    hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FileHash {
+    hash: Option<String>,
+}
+
+/// Cloned for a transfer worker: the token is static, so a clone signs its
+/// requests as the provider does.
+#[derive(Clone)]
 pub struct KDriveProvider {
     config: KDriveConfig,
     client: reqwest::Client,
@@ -1417,12 +1582,21 @@ impl StorageProvider for KDriveProvider {
         let progress = super::upload_progress::UploadProgress::new(on_progress, file_size);
         progress.start();
 
-        let last_modified = std::fs::metadata(local_path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let last_modified = kdrive_modified_secs(local_path);
+
+        if file_size > KDRIVE_CHUNK_SIZE {
+            return self
+                .upload_in_chunks(
+                    local_path,
+                    parent_id,
+                    parent_path,
+                    filename,
+                    file_size,
+                    last_modified,
+                    &progress,
+                )
+                .await;
+        }
 
         let base_url = self.api_url_v3("/upload");
         let url =
@@ -2278,11 +2452,441 @@ impl StorageProvider for KDriveProvider {
 
     // ─── KD-010: Trash management via kDrive trash API ────────────────
 
-    fn transfer_optimization_hints(&self) -> super::TransferOptimizationHints {
-        super::TransferOptimizationHints {
-            supports_resume_download: true,
-            ..Default::default()
+    fn transfer_optimization_hints(&self) -> TransferOptimizationHints {
+        kdrive_transfer_hints()
+    }
+
+    fn transfer_executor_kind(&self) -> ProviderTransferExecutorKind {
+        ProviderTransferExecutorKind::HttpClonePool
+    }
+
+    fn transfer_executor_max_sessions(&self) -> u16 {
+        u16::from(KDRIVE_CHUNK_PARALLEL)
+    }
+
+    fn clone_for_transfer(&self) -> Result<Box<dyn StorageProvider>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
         }
+        Ok(Box::new(self.clone()))
+    }
+
+    async fn begin_multipart_upload(
+        &mut self,
+        remote_path: &str,
+        total_size: u64,
+        _content_type: Option<&str>,
+        local_source_path: Option<&str>,
+    ) -> Result<MultipartHandle, ProviderError> {
+        let resolved = self.resolve_path(remote_path);
+        let (parent_path, filename) = Self::split_path(&resolved);
+        // Exact, as `upload()`: `conflict=version` in a folder of another
+        // case would add a version to a file the caller never named.
+        let parent_id = self.resolve_folder_id_exact(parent_path).await?;
+        let last_modified = match local_source_path {
+            Some(path) => kdrive_modified_secs(path),
+            None => chrono::Utc::now().timestamp().max(0) as u64,
+        };
+        let session = self
+            .start_chunk_session(parent_id, parent_path, filename, total_size, last_modified)
+            .await?;
+        Ok(MultipartHandle {
+            upload_id: session.encode(),
+            remote_path: remote_path.to_string(),
+        })
+    }
+
+    // A chunk is one POST of known length, hashed from the source on its own
+    // pass, so the body streams one bounded window at a time.
+    fn multipart_streams_part_body(&self) -> bool {
+        true
+    }
+
+    async fn upload_part(
+        &mut self,
+        handle: &MultipartHandle,
+        part_number: u32,
+        data: Vec<u8>,
+    ) -> Result<UploadedPart, ProviderError> {
+        self.upload_part_body(handle, part_number, PartBody::owned(data))
+            .await
+    }
+
+    async fn upload_part_body(
+        &mut self,
+        handle: &MultipartHandle,
+        part_number: u32,
+        body: PartBody,
+    ) -> Result<UploadedPart, ProviderError> {
+        let session = KDriveChunkSession::decode(&handle.upload_id)?;
+        self.send_chunk(&session, part_number, body).await
+    }
+
+    async fn complete_multipart_upload(
+        &mut self,
+        handle: MultipartHandle,
+        parts: Vec<UploadedPart>,
+    ) -> Result<(), ProviderError> {
+        let session = KDriveChunkSession::decode(&handle.upload_id)?;
+        self.finish_chunk_session(&session, &parts).await
+    }
+
+    async fn abort_multipart_upload(
+        &mut self,
+        handle: MultipartHandle,
+    ) -> Result<(), ProviderError> {
+        let session = KDriveChunkSession::decode(&handle.upload_id)?;
+        self.cancel_chunk_session(&session).await
+    }
+}
+
+// =============================================================================
+// kDrive chunked upload session
+// =============================================================================
+
+impl KDriveProvider {
+    /// Whether chunks may go to `upload_url`: every chunk carries the API
+    /// token, so only HTTPS on an Infomaniak host, with no user part.
+    fn chunk_host_allowed(&self, upload_url: &str) -> bool {
+        #[cfg(test)]
+        if let Some(base) = &self.api_base_override {
+            if upload_url == base || upload_url.starts_with(&format!("{base}/")) {
+                return true;
+            }
+        }
+        let Ok(url) = reqwest::Url::parse(upload_url) else {
+            return false;
+        };
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some_and(|host| {
+                let host = host.to_ascii_lowercase();
+                host == "infomaniak.com" || host.ends_with(".infomaniak.com")
+            })
+    }
+
+    /// Read a kDrive answer whole, as text.
+    async fn answer_text(resp: reqwest::Response) -> Result<String, ProviderError> {
+        resp.text()
+            .await
+            .map_http_err(|e| ProviderError::ServerError(format!("Read kDrive answer failed: {e}")))
+    }
+
+    /// The `data` of a successful kDrive answer, `None` when the body is not
+    /// that answer or says `"result": "error"`.
+    fn answer_data<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+        serde_json::from_str::<ApiResponse<T>>(text)
+            .ok()
+            .filter(|r| r.result.as_deref() != Some("error") && r.error.is_none())
+            .and_then(|r| r.data)
+    }
+
+    /// Open a session for `file_name` in the folder `parent_id` (at
+    /// `parent_path`), for `total` bytes dated `last_modified`, with the same
+    /// `conflict=version` as the single POST.
+    async fn start_chunk_session(
+        &self,
+        parent_id: i64,
+        parent_path: &str,
+        file_name: &str,
+        total: u64,
+        last_modified: u64,
+    ) -> Result<KDriveChunkSession, ProviderError> {
+        let part = kdrive_session_chunk(total)?;
+        let request = serde_json::json!({
+            "conflict": "version",
+            "directory_id": parent_id.to_string(),
+            "file_name": file_name,
+            "last_modified_at": last_modified.to_string(),
+            "total_chunks": kdrive_chunk_count(total, part),
+            "total_size": total,
+        });
+        let url = self.api_url_v3("/upload/session/start");
+        let resp = self
+            .post_with_retry(&url, "application/json", request.to_string().into_bytes())
+            .await?;
+        let status = resp.status();
+        let text = Self::answer_text(resp).await?;
+        let started = match Self::answer_data::<SessionStarted>(&text) {
+            Some(started) if status.is_success() => started,
+            _ => {
+                return Err(explain_root_refusal(
+                    api_failure("Upload session start failed", Some(status), &text),
+                    parent_path,
+                ))
+            }
+        };
+        let session = KDriveChunkSession {
+            token: started.token,
+            upload_url: started.upload_url.trim_end_matches('/').to_string(),
+            part,
+            total,
+        };
+        if !self.chunk_host_allowed(&session.upload_url) {
+            self.drop_chunk_session(&session).await;
+            return Err(ProviderError::TransferFailed(
+                "kDrive named a chunk upload host that is not an HTTPS infomaniak.com address; no chunk was sent there".to_string(),
+            ));
+        }
+        kdrive_log(&format!(
+            "Upload session for {} ({} bytes, {} chunks of {})",
+            file_name,
+            total,
+            kdrive_chunk_count(total, part),
+            part
+        ));
+        Ok(session)
+    }
+
+    /// Send chunk `number` of `session`. Its XXH3 is computed from the source
+    /// and compared with the one kDrive reports for the bytes it received: a
+    /// difference is an error, never retried as a network failure.
+    async fn send_chunk(
+        &self,
+        session: &KDriveChunkSession,
+        number: u32,
+        body: PartBody,
+    ) -> Result<UploadedPart, ProviderError> {
+        let len = kdrive_chunk_len(session.total, number, session.part)?;
+        if body.len() != len {
+            return Err(ProviderError::TransferFailed(format!(
+                "kDrive chunk {number} holds {} bytes, its session expects {len}",
+                body.len()
+            )));
+        }
+        if !self.chunk_host_allowed(&session.upload_url) {
+            return Err(ProviderError::TransferFailed(
+                "The kDrive chunk upload host is not an HTTPS infomaniak.com address".to_string(),
+            ));
+        }
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        body.digest_with(|bytes| hasher.update(bytes)).await?;
+        let sent = kdrive_hex(hasher.digest());
+
+        let url = format!(
+            "{}/3/drive/{}/upload/session/{}/chunk?chunk_number={number}&chunk_size={len}&with=hash",
+            session.upload_url,
+            self.config.drive_id,
+            urlencoding::encode(&session.token),
+        );
+        let auth = self.auth_header()?;
+        let client = self.client.clone();
+        let resp = super::http_retry::send_rebuilt_async(
+            || {
+                let body = body.clone();
+                let auth = auth.clone();
+                let client = client.clone();
+                let url = url.clone();
+                async move {
+                    Ok::<_, ProviderError>(
+                        client
+                            .post(&url)
+                            .header(AUTHORIZATION, auth)
+                            .header(CONTENT_TYPE, "application/octet-stream")
+                            // A known length: kDrive refuses chunked encoding.
+                            .header(reqwest::header::CONTENT_LENGTH, len.to_string())
+                            .body(body.into_reqwest_body()),
+                    )
+                }
+            },
+            &HttpRetryConfig::default(),
+            |error| {
+                super::http_send_error(error, |error| {
+                    ProviderError::ConnectionFailed(format!(
+                        "Chunk {number} upload request failed: {error}"
+                    ))
+                })
+            },
+            true,
+        )
+        .await?;
+        let status = resp.status();
+        let text = Self::answer_text(resp).await?;
+        let received = match Self::answer_data::<ChunkReceived>(&text) {
+            Some(received) if status.is_success() => received,
+            _ => {
+                return Err(api_failure(
+                    &format!("Chunk {number} upload failed"),
+                    Some(status),
+                    &text,
+                ))
+            }
+        };
+        if let Some((read, _)) = received.hash.as_deref().and_then(kdrive_parse_hash) {
+            if read != sent {
+                return Err(ProviderError::TransferFailed(format!(
+                    "kDrive received chunk {number} altered: AeroFTP sent XXH3 {sent}, kDrive read {read}"
+                )));
+            }
+        }
+        Ok(UploadedPart {
+            part_number: number,
+            etag: sent,
+        })
+    }
+
+    /// Close `session` once every chunk is in, then compare the hash kDrive
+    /// stored with the one the chunks sent make. A file that does not match
+    /// is moved to the kDrive trash: `conflict=version` would otherwise keep
+    /// the altered bytes as the file's current version.
+    async fn finish_chunk_session(
+        &self,
+        session: &KDriveChunkSession,
+        parts: &[UploadedPart],
+    ) -> Result<(), ProviderError> {
+        let count = kdrive_chunk_count(session.total, session.part);
+        let each_once_in_order = parts.len() as u64 == count
+            && parts
+                .iter()
+                .enumerate()
+                .all(|(index, part)| u64::from(part.part_number) == index as u64 + 1);
+        if !each_once_in_order {
+            return Err(ProviderError::TransferFailed(format!(
+                "kDrive session of {count} chunks: {} receipts, not one per chunk in order",
+                parts.len()
+            )));
+        }
+        let url = self.api_url_v3(&format!(
+            "/upload/session/{}/finish",
+            urlencoding::encode(&session.token)
+        ));
+        let resp = self
+            .post_with_retry(&url, "application/json", Vec::new())
+            .await?;
+        let status = resp.status();
+        let text = Self::answer_text(resp).await?;
+        let finished = match Self::answer_data::<SessionFinished>(&text) {
+            Some(finished) if status.is_success() => finished,
+            _ => {
+                return Err(api_failure(
+                    "Upload session finish failed",
+                    Some(status),
+                    &text,
+                ))
+            }
+        };
+        let stored = match finished.file.hash {
+            Some(hash) => Some(hash),
+            None => self.stored_hash(finished.file.id).await,
+        };
+        let Some((stored, nested)) = stored.as_deref().and_then(kdrive_parse_hash) else {
+            return Ok(());
+        };
+        let chunk_hashes: Vec<String> = parts.iter().map(|part| part.etag.clone()).collect();
+        let expected = if nested {
+            kdrive_nested_hash(&chunk_hashes)
+        } else if chunk_hashes.len() == 1 {
+            chunk_hashes[0].clone()
+        } else {
+            // A plain hash for a file of several chunks: nothing to compare.
+            return Ok(());
+        };
+        if expected == stored {
+            return Ok(());
+        }
+        let trash = self.api_url_v2(&format!("/files/{}", finished.file.id));
+        match self.delete_with_retry(&trash).await {
+            Ok(resp) if resp.status().is_success() => {}
+            Ok(resp) => kdrive_log(&format!(
+                "Moving the altered upload to the trash failed ({})",
+                resp.status()
+            )),
+            Err(e) => kdrive_log(&format!(
+                "Moving the altered upload to the trash failed: {e}"
+            )),
+        }
+        Err(ProviderError::TransferFailed(format!(
+            "kDrive stored the file with hash {stored}, the chunks sent make {expected}: the file was moved to the kDrive trash"
+        )))
+    }
+
+    /// The hash kDrive keeps for file `file_id`, `None` when it cannot say.
+    async fn stored_hash(&self, file_id: i64) -> Option<String> {
+        let url = self.api_url_v2(&format!("/files/{file_id}/hash"));
+        let resp = self.get_with_retry(&url).await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let text = Self::answer_text(resp).await.ok()?;
+        Self::answer_data::<FileHash>(&text).and_then(|data| data.hash)
+    }
+
+    /// Cancel `session` (v2, as the API has it).
+    async fn cancel_chunk_session(
+        &self,
+        session: &KDriveChunkSession,
+    ) -> Result<(), ProviderError> {
+        let url = self.api_url_v2(&format!(
+            "/upload/session/{}",
+            urlencoding::encode(&session.token)
+        ));
+        let resp = self.delete_with_retry(&url).await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = Self::answer_text(resp).await.unwrap_or_default();
+        Err(api_failure(
+            "Upload session cancel failed",
+            Some(status),
+            &text,
+        ))
+    }
+
+    /// Cancel `session` after another error, which stays the one reported.
+    async fn drop_chunk_session(&self, session: &KDriveChunkSession) {
+        if let Err(e) = self.cancel_chunk_session(session).await {
+            kdrive_log(&format!("Upload session left open after an error: {e}"));
+        }
+    }
+
+    /// `upload()` of a file larger than one chunk: the session the transfer
+    /// graph drives, one chunk after another, cancelled when a chunk fails.
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_in_chunks(
+        &self,
+        local_path: &str,
+        parent_id: i64,
+        parent_path: &str,
+        file_name: &str,
+        total: u64,
+        last_modified: u64,
+        progress: &super::upload_progress::UploadProgress,
+    ) -> Result<(), ProviderError> {
+        let session = self
+            .start_chunk_session(parent_id, parent_path, file_name, total, last_modified)
+            .await?;
+        let count = kdrive_chunk_count(total, session.part);
+        let mut parts = Vec::with_capacity(count as usize);
+        let mut sent = 0u64;
+        for number in 1..=count as u32 {
+            let chunk = match kdrive_chunk_len(total, number, session.part) {
+                Ok(len) => {
+                    let body = PartBody::disk_slice(local_path, sent, len);
+                    self.send_chunk(&session, number, body)
+                        .await
+                        .map(|part| (part, len))
+                }
+                Err(e) => Err(e),
+            };
+            match chunk {
+                Ok((part, len)) => {
+                    parts.push(part);
+                    sent += len;
+                    progress.report(sent);
+                }
+                Err(e) => {
+                    self.drop_chunk_session(&session).await;
+                    return Err(e);
+                }
+            }
+        }
+        self.finish_chunk_session(&session, &parts).await?;
+        // 100 percent only after kDrive has closed the session.
+        progress.complete();
+        kdrive_log(&format!("Uploaded {} in {} chunks", file_name, count));
+        Ok(())
     }
 }
 
@@ -4611,5 +5215,441 @@ mod tests {
         let versions = super::versions_in_dialog_order(listed, &file, 11, false);
         let ids: Vec<&str> = versions.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, ["11:current", "11:4", "11:3"]);
+    }
+
+    // ─── Chunked upload session ──────────────────────────────────────────
+
+    /// How the upload-session double answers.
+    #[derive(Clone, Copy, Default)]
+    struct SessionDouble {
+        /// Report a chunk hash other than that of the bytes received.
+        alter_chunk: bool,
+        /// Report a stored file hash other than the one the chunks make.
+        alter_file: bool,
+        /// Name an upload host outside Infomaniak for the chunks.
+        foreign_host: bool,
+        /// Refuse the start as kDrive refuses a write in its root.
+        refuse_start: bool,
+    }
+
+    /// What the double saw: every request as `METHOD path`, the start's JSON,
+    /// and each chunk's query, length and XXH3.
+    #[derive(Default)]
+    struct SessionLog {
+        requests: Vec<String>,
+        start: Option<serde_json::Value>,
+        chunks: Vec<(String, u64, String)>,
+    }
+
+    async fn provider_on_kdrive_sessions(
+        double: SessionDouble,
+    ) -> (KDriveProvider, std::sync::Arc<std::sync::Mutex<SessionLog>>) {
+        use axum::response::IntoResponse;
+        use std::sync::{Arc, Mutex};
+        let log: Arc<Mutex<SessionLog>> = Arc::default();
+        let seen = Arc::clone(&log);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let upload_url = if double.foreign_host {
+            "https://upload.example.com".to_string()
+        } else {
+            base.clone()
+        };
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |req: axum::extract::Request| {
+                let seen = Arc::clone(&seen);
+                let upload_url = upload_url.clone();
+                async move {
+                    let method = req.method().to_string();
+                    let path = req.uri().path().to_string();
+                    let query = req.uri().query().unwrap_or_default().to_string();
+                    let body = axum::body::to_bytes(req.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let mut log = seen.lock().unwrap();
+                    log.requests.push(format!("{method} {path}"));
+                    let ok = |data: serde_json::Value| {
+                        axum::Json(serde_json::json!({ "result": "success", "data": data }))
+                            .into_response()
+                    };
+                    match (method.as_str(), path.as_str()) {
+                        ("POST", "/3/drive/987654/upload") => {
+                            ok(serde_json::json!({ "id": 5, "name": "small.bin" }))
+                        }
+                        ("POST", "/3/drive/987654/upload/session/start") => {
+                            log.start = serde_json::from_slice(&body).ok();
+                            if double.refuse_start {
+                                return (
+                                    axum::http::StatusCode::BAD_REQUEST,
+                                    r#"{"result":"error","error":{"code":"upload_destination_not_writable_error","description":"not writable"}}"#,
+                                )
+                                    .into_response();
+                            }
+                            ok(serde_json::json!({ "token": "tok", "upload_url": upload_url }))
+                        }
+                        ("POST", "/3/drive/987654/upload/session/tok/chunk") => {
+                            let mut hash = kdrive_hex(xxhash_rust::xxh3::xxh3_64(&body));
+                            log.chunks.push((query, body.len() as u64, hash.clone()));
+                            if double.alter_chunk {
+                                hash = "0123456789abcdef".to_string();
+                            }
+                            ok(serde_json::json!({ "hash": format!("xxh3:{hash}") }))
+                        }
+                        ("POST", "/3/drive/987654/upload/session/tok/finish") => {
+                            // kDrive assembles the file by chunk number, whatever
+                            // order the chunks arrived in, and a chunk sent again
+                            // replaces the earlier one.
+                            let by_number: std::collections::BTreeMap<u64, String> = log
+                                .chunks
+                                .iter()
+                                .map(|(query, _, hash)| {
+                                    let number = query
+                                        .split('&')
+                                        .find_map(|kv| kv.strip_prefix("chunk_number="))
+                                        .and_then(|n| n.parse().ok())
+                                        .expect("chunk_number in the chunk query");
+                                    (number, hash.clone())
+                                })
+                                .collect();
+                            let hashes: Vec<String> = by_number.into_values().collect();
+                            let stored = if double.alter_file {
+                                "fedcba9876543210".to_string()
+                            } else {
+                                kdrive_nested_hash(&hashes)
+                            };
+                            ok(serde_json::json!({
+                                "token": "tok",
+                                "file": { "id": 77, "hash": format!("N:xxh3:{stored}") }
+                            }))
+                        }
+                        ("DELETE", "/2/drive/987654/upload/session/tok")
+                        | ("DELETE", "/2/drive/987654/files/77") => ok(serde_json::json!(true)),
+                        _ => (axum::http::StatusCode::NOT_FOUND, "{}").into_response(),
+                    }
+                }
+            },
+        ));
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.api_base_override = Some(base);
+        (provider, log)
+    }
+
+    /// A sparse local file of `len` bytes.
+    fn sparse_file(len: u64) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(len).unwrap();
+        file
+    }
+
+    fn requests(log: &std::sync::Mutex<SessionLog>) -> Vec<String> {
+        log.lock().unwrap().requests.clone()
+    }
+
+    #[tokio::test]
+    async fn a_file_of_one_chunk_is_one_post() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble::default()).await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE);
+        provider
+            .upload(file.path().to_str().unwrap(), "/small.bin", None)
+            .await
+            .expect("one POST");
+        assert_eq!(requests(&log), ["POST /3/drive/987654/upload"]);
+    }
+
+    #[tokio::test]
+    async fn a_file_past_one_chunk_goes_through_a_session() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble::default()).await;
+        let total = KDRIVE_CHUNK_SIZE + 5;
+        let file = sparse_file(total);
+        let updates: std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>> = Default::default();
+        let recorded = std::sync::Arc::clone(&updates);
+        provider
+            .upload(
+                file.path().to_str().unwrap(),
+                "/big.bin",
+                Some(Box::new(move |sent, of| {
+                    recorded.lock().unwrap().push((sent, of))
+                })),
+            )
+            .await
+            .expect("session upload");
+
+        assert_eq!(
+            requests(&log),
+            [
+                "POST /3/drive/987654/upload/session/start",
+                "POST /3/drive/987654/upload/session/tok/chunk",
+                "POST /3/drive/987654/upload/session/tok/chunk",
+                "POST /3/drive/987654/upload/session/tok/finish",
+            ]
+        );
+        let log = log.lock().unwrap();
+        let start = log.start.as_ref().expect("start body");
+        assert_eq!(start["conflict"], "version");
+        assert_eq!(start["directory_id"], "1");
+        assert_eq!(start["file_name"], "big.bin");
+        assert_eq!(start["total_chunks"], 2);
+        assert_eq!(start["total_size"], total);
+        let chunks: Vec<(&str, u64)> = log.chunks.iter().map(|c| (c.0.as_str(), c.1)).collect();
+        assert_eq!(
+            chunks,
+            [
+                (
+                    "chunk_number=1&chunk_size=67108864&with=hash",
+                    KDRIVE_CHUNK_SIZE
+                ),
+                ("chunk_number=2&chunk_size=5&with=hash", 5),
+            ]
+        );
+        let updates = updates.lock().unwrap();
+        assert!(updates.contains(&(KDRIVE_CHUNK_SIZE, total)), "{updates:?}");
+        assert_eq!(updates.last(), Some(&(total, total)));
+    }
+
+    #[tokio::test]
+    async fn a_chunk_kdrive_read_altered_cancels_the_session() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            alter_chunk: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let err = provider
+            .upload(file.path().to_str().unwrap(), "/big.bin", None)
+            .await
+            .expect_err("an altered chunk is an error");
+        assert!(
+            matches!(err, ProviderError::TransferFailed(ref m) if m.contains("altered")),
+            "{err:?}"
+        );
+        assert_eq!(
+            requests(&log),
+            [
+                "POST /3/drive/987654/upload/session/start",
+                "POST /3/drive/987654/upload/session/tok/chunk",
+                "DELETE /2/drive/987654/upload/session/tok",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chunk_host_outside_infomaniak_gets_no_chunk() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            foreign_host: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let err = provider
+            .upload(file.path().to_str().unwrap(), "/big.bin", None)
+            .await
+            .expect_err("a foreign host is refused");
+        assert!(matches!(err, ProviderError::TransferFailed(_)), "{err:?}");
+        assert_eq!(
+            requests(&log),
+            [
+                "POST /3/drive/987654/upload/session/start",
+                "DELETE /2/drive/987654/upload/session/tok",
+            ]
+        );
+    }
+
+    #[test]
+    fn chunks_go_only_to_an_https_infomaniak_host() {
+        let provider = test_provider();
+        for allowed in [
+            "https://upload.infomaniak.com",
+            "https://kdrive-upload-01.infomaniak.com:443",
+            "https://infomaniak.com",
+        ] {
+            assert!(provider.chunk_host_allowed(allowed), "{allowed}");
+        }
+        for refused in [
+            "http://upload.infomaniak.com",
+            "https://infomaniak.com.example.net",
+            "https://evilinfomaniak.com",
+            "https://user@upload.infomaniak.com",
+            "not a url",
+        ] {
+            assert!(!provider.chunk_host_allowed(refused), "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_file_that_does_not_match_its_chunks_goes_to_the_trash() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            alter_file: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let err = provider
+            .upload(file.path().to_str().unwrap(), "/big.bin", None)
+            .await
+            .expect_err("a mismatched file is an error");
+        assert!(
+            matches!(err, ProviderError::TransferFailed(ref m) if m.contains("trash")),
+            "{err:?}"
+        );
+        assert_eq!(
+            requests(&log).last().map(String::as_str),
+            Some("DELETE /2/drive/987654/files/77")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_start_in_the_root_says_where_to_write_and_opens_nothing() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            refuse_start: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let err = provider
+            .upload(file.path().to_str().unwrap(), "/big.bin", None)
+            .await
+            .expect_err("the root refuses");
+        assert!(
+            matches!(err, ProviderError::PermissionDenied(ref m) if m.contains("kDrive root is not writable")),
+            "{err:?}"
+        );
+        assert_eq!(
+            requests(&log),
+            ["POST /3/drive/987654/upload/session/start"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_graph_session_checks_each_chunk_before_the_network() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble::default()).await;
+        let total = KDRIVE_CHUNK_SIZE + 5;
+        let file = sparse_file(total);
+        let source = file.path().to_str().unwrap();
+        let handle = provider
+            .begin_multipart_upload("/big.bin", total, None, Some(source))
+            .await
+            .expect("begin");
+        assert!(format!("{handle:?}").contains("<redacted>"));
+
+        for (number, len) in [(2, 4), (3, 5), (0, 5)] {
+            provider
+                .upload_part(&handle, number, vec![0; len])
+                .await
+                .expect_err("a chunk the session does not expect");
+        }
+        assert!(log.lock().unwrap().chunks.is_empty());
+
+        let last = provider
+            .upload_part(&handle, 2, vec![0; 5])
+            .await
+            .expect("last chunk");
+        let err = provider
+            .complete_multipart_upload(handle.clone(), vec![last.clone()])
+            .await
+            .expect_err("a missing chunk");
+        assert!(matches!(err, ProviderError::TransferFailed(_)), "{err:?}");
+        assert!(!requests(&log).iter().any(|r| r.ends_with("/finish")));
+
+        let first = provider
+            .upload_part_body(
+                &handle,
+                1,
+                PartBody::disk_slice(source, 0, KDRIVE_CHUNK_SIZE),
+            )
+            .await
+            .expect("first chunk");
+        provider
+            .complete_multipart_upload(handle, vec![first, last])
+            .await
+            .expect("finish");
+    }
+
+    #[test]
+    fn chunk_sizes_follow_the_api_and_the_graph() {
+        use crate::transfer_dag::{TransferCapabilities, TransferDirection, TransferGraphProfile};
+        let total = KDRIVE_CHUNK_SIZE + 5;
+        assert_eq!(
+            kdrive_chunk_len(total, 1, KDRIVE_CHUNK_SIZE).unwrap(),
+            KDRIVE_CHUNK_SIZE
+        );
+        assert_eq!(kdrive_chunk_len(total, 2, KDRIVE_CHUNK_SIZE).unwrap(), 5);
+        assert!(kdrive_chunk_len(total, 0, KDRIVE_CHUNK_SIZE).is_err());
+        assert!(kdrive_chunk_len(total, 3, KDRIVE_CHUNK_SIZE).is_err());
+        assert!(kdrive_chunk_len(total, 1, KDRIVE_CHUNK_MIN - 1).is_err());
+        assert!(kdrive_chunk_len(total, 1, KDRIVE_CHUNK_MAX + 1).is_err());
+        assert!(kdrive_session_chunk(KDRIVE_CHUNK_MAX * KDRIVE_CHUNK_PARTS_MAX + 1).is_err());
+
+        let caps = TransferCapabilities::from_provider_hints(
+            ProviderType::KDrive,
+            &kdrive_transfer_hints(),
+            true,
+        );
+        for size in [
+            KDRIVE_CHUNK_SIZE + 1,
+            KDRIVE_CHUNK_SIZE * 3,
+            KDRIVE_CHUNK_SIZE * KDRIVE_CHUNK_PARTS_MAX,
+            KDRIVE_CHUNK_SIZE * KDRIVE_CHUNK_PARTS_MAX + 1,
+            1000 * 1024 * 1024 * 1024,
+        ] {
+            let graph = TransferGraphProfile::resolve(TransferDirection::Upload, &caps, size);
+            let part = kdrive_session_chunk(size).unwrap();
+            assert_eq!(graph.preferred_chunk_size, part, "{size}");
+            assert_eq!(
+                graph.upload_parts as u64,
+                kdrive_chunk_count(size, part),
+                "{size}"
+            );
+        }
+        let one_chunk =
+            TransferGraphProfile::resolve(TransferDirection::Upload, &caps, KDRIVE_CHUNK_SIZE);
+        assert_eq!(one_chunk.upload_parts, 1);
+    }
+
+    #[test]
+    fn the_agent_default_and_a_provider_advertise_the_same_chunks() {
+        let default = crate::agent_session::default_transfer_optimization_hints_for_provider(
+            ProviderType::KDrive,
+        );
+        let live = test_provider().transfer_optimization_hints();
+        assert!(default.supports_multipart && live.supports_multipart);
+        assert_eq!(default.multipart_threshold, live.multipart_threshold);
+        assert_eq!(default.multipart_part_size, live.multipart_part_size);
+        assert_eq!(default.multipart_max_parallel, live.multipart_max_parallel);
+        assert!(!live.supports_resume_upload && !live.supports_server_checksum);
+    }
+
+    #[test]
+    fn kdrive_hashes_are_read_as_rclone_reads_them() {
+        assert_eq!(
+            kdrive_hex(xxhash_rust::xxh3::xxh3_64(b"")),
+            "2d06800538d394c2"
+        );
+        assert_eq!(
+            kdrive_parse_hash("N:xxh3:ABcd"),
+            Some(("abcd".to_string(), true))
+        );
+        assert_eq!(
+            kdrive_parse_hash("xxh3:12"),
+            Some(("12".to_string(), false))
+        );
+        assert_eq!(kdrive_parse_hash("xxh3:"), None);
+        assert_eq!(kdrive_parse_hash("xyz"), None);
+        assert_eq!(
+            kdrive_nested_hash(&["ab".to_string(), "cd".to_string()]),
+            kdrive_hex(xxhash_rust::xxh3::xxh3_64(b"abcd"))
+        );
+    }
+
+    #[test]
+    fn a_transfer_worker_needs_a_connection() {
+        let mut provider = test_provider();
+        assert!(matches!(
+            provider.clone_for_transfer(),
+            Err(ProviderError::NotConnected)
+        ));
+        provider.connected = true;
+        assert!(provider.clone_for_transfer().is_ok());
     }
 }

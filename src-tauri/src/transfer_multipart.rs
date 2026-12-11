@@ -549,6 +549,7 @@ fn disk_slice_window_stream(
 /// Both variants are **replayable** (owned re-sends its buffer; disk re-opens
 /// and re-seeks), so there is deliberately no one-shot variant and no provider
 /// can claim a retry-by-reread it cannot honour.
+#[derive(Clone)]
 pub enum PartBody {
     Owned(Vec<u8>),
     DiskSlice(DiskSlicePart),
@@ -591,6 +592,41 @@ impl PartBody {
         match self {
             PartBody::Owned(data) => Ok(data),
             PartBody::DiskSlice(slice) => slice.read_to_vec().await,
+        }
+    }
+
+    /// Hand every byte of the part to `update`, in order, one bounded window
+    /// at a time for a disk slice: a digest of the part without holding it
+    /// whole. A slice the file no longer fills is an error, not a short digest.
+    pub async fn digest_with(&self, mut update: impl FnMut(&[u8])) -> Result<(), ProviderError> {
+        match self {
+            PartBody::Owned(data) => {
+                update(data);
+                Ok(())
+            }
+            PartBody::DiskSlice(slice) => {
+                let mut reader = slice.open_reader().await.map_err(ProviderError::IoError)?;
+                let mut window = vec![0u8; PART_STREAM_WINDOW_BYTES];
+                let mut seen = 0u64;
+                loop {
+                    let read = reader
+                        .read(&mut window)
+                        .await
+                        .map_err(ProviderError::IoError)?;
+                    if read == 0 {
+                        break;
+                    }
+                    seen += read as u64;
+                    update(&window[..read]);
+                }
+                if seen != slice.len() {
+                    return Err(ProviderError::IoError(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("part holds {seen} of its {} bytes", slice.len()),
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 
