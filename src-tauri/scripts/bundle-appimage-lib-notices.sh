@@ -358,10 +358,12 @@ PY
 
 # The signed SHA256 entry for relative path $2 in the verified cleartext
 # InRelease $1: prints "<sha256> <size>". Only the cleartext gpgv produced
-# is parsed, never the signed file itself. Exit 1 when the entry is absent,
-# 2 when the signed entry is malformed, the exact path is listed twice, or
-# a second top-level SHA256 section is present (the whole file is scanned
-# for a repeated section before a row is accepted).
+# is parsed, never the signed file itself. Exit 1 when the entry is absent
+# from the single nonempty SHA256 section (an ordinary miss, eligible for
+# fallback), 2 when the signed entry is malformed, the exact path is listed
+# twice, or the file does not carry exactly one nonempty top-level SHA256
+# section (the whole file is scanned for a repeated or empty section before
+# a row is accepted).
 inrelease_entry() {
     python3 - "$1" "$2" <<'PY'
 import re
@@ -375,21 +377,20 @@ except (OSError, UnicodeError):
 target = sys.argv[2]
 in_sha256 = False
 sha256_sections = 0
-in_second_sha256 = False
+sha256_rows = 0
 found = None
 for line in lines:
     if not line.strip():
         in_sha256 = False
         continue
     if line[0] not in " \t":
-        # A top-level field: a second SHA256 section is malformed even
-        # when the first section already matched, so scan safely across
+        # A top-level field: a second SHA256 section makes the signed file
+        # malformed whether or not it repeats a row, so scan safely across
         # later fields instead of stopping at the next one. Continuation
         # rows of another field are never treated as checksum rows.
         if line.lower().startswith("sha256:"):
             sha256_sections += 1
-            in_second_sha256 = sha256_sections > 1
-            if in_second_sha256 and found is not None:
+            if sha256_sections > 1:
                 sys.exit(2)
             in_sha256 = True
             rest = line.split(":", 1)[1].strip()
@@ -403,6 +404,7 @@ for line in lines:
     if not in_sha256:
         continue
     parts = line.split()
+    sha256_rows += 1
     if target not in parts:
         continue
     if len(parts) != 3:
@@ -410,8 +412,6 @@ for line in lines:
     digest, size, path = parts
     if path != target:
         continue
-    if in_second_sha256:
-        sys.exit(2)
     if not re.fullmatch(r"[0-9a-fA-F]{64}", digest) or not size.isdigit():
         sys.exit(2)
     # Scan the whole SHA256 section before accepting the row: a second
@@ -420,6 +420,11 @@ for line in lines:
     if found is not None:
         sys.exit(2)
     found = f"{digest.lower()} {size}"
+# Exactly one nonempty SHA256 section is required before an ordinary miss
+# is reported: no section, an empty one or a repeated one is malformed
+# signed metadata and stops the build rather than looking like a miss.
+if sha256_sections != 1 or sha256_rows == 0:
+    sys.exit(2)
 if found is None:
     sys.exit(1)
 print(found)
@@ -429,7 +434,8 @@ PY
 # The stanza for source $2 at version $3 in the decompressed Sources file
 # $1: prints "<Directory>\t<.dsc SHA-256>\t<.dsc size>" taken from its
 # Checksums-Sha256 for the .dsc file $4. Exit 1 when no exact stanza is
-# present, 2 when the stanza is malformed, duplicated, or names an unsafe path.
+# present, 2 when the stanza is malformed, duplicated, repeats a field,
+# carries any malformed checksum row, or names an unsafe path.
 sources_find() {
     python3 - "$1" "$2" "$3" "$4" <<'PY'
 import re
@@ -438,19 +444,26 @@ import sys
 def stanzas(text):
     fields = {}
     current = None
+    duplicate = False
     def flush():
         if fields:
-            yield {k: list(v) for k, v in fields.items()}
+            yield {k: list(v) for k, v in fields.items()}, duplicate
     for line in text.splitlines():
         if not line.strip():
             yield from flush()
             fields = {}
             current = None
+            duplicate = False
         elif line[0] in " \t" and current is not None:
             fields[current].append(line.strip())
         elif ":" in line:
             name, value = line.split(":", 1)
             current = name.strip().lower()
+            if current in fields:
+                # Debian control syntax permits only one instance of a
+                # field per stanza: a second top-level field with the
+                # same name makes the stanza malformed.
+                duplicate = True
             fields[current] = [value.strip()] if value.strip() else []
         else:
             current = None
@@ -474,39 +487,43 @@ except (OSError, UnicodeError):
     sys.exit(2)
 src, ver, dsc_file = sys.argv[2], sys.argv[3], sys.argv[4]
 matched = None
-for fields in stanzas(text):
+for fields, duplicate in stanzas(text):
     if one(fields, "package") != src or one(fields, "version") != ver:
         continue
     # A signed Sources index with two exact Package/Version stanzas is
     # malformed for this pair, even when the first stanza names a .dsc
-    # that verifies: never pick one of the duplicates.
-    if matched is not None:
+    # that verifies: never pick one of the duplicates. A matching
+    # stanza with a repeated field (two Directory lines, say) is
+    # malformed the same way: never let the last one win silently.
+    if matched is not None or duplicate:
         sys.exit(2)
     matched = fields
     directory = one(fields, "directory")
     if not directory or unsafe_directory(directory):
         sys.exit(2)
     found = None
+    listed = set()
     for entry in fields.get("checksums-sha256", []):
         parts = entry.split()
-        if len(parts) != 3:
-            # A malformed row naming the requested .dsc is rejected even
-            # when another valid row exists: detect the filename before
-            # skipping malformed row shapes.
-            if dsc_file in parts:
-                sys.exit(2)
-            continue
+        # Every checksum row is validated before the .dsc row is
+        # selected, as the release archiver does with the same signed
+        # stanza: one malformed or unsafe row, or one filename listed
+        # twice, makes the signed stanza malformed.
+        if (
+            len(parts) != 3
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", parts[0])
+            or not parts[1].isdigit()
+            or "/" in parts[2]
+            or parts[2] in (".", "..")
+            or "\\" in parts[2]
+        ):
+            sys.exit(2)
+        if parts[2] in listed:
+            sys.exit(2)
+        listed.add(parts[2])
         if parts[2] != dsc_file:
             continue
-        digest, size = parts[0], parts[1]
-        if not re.fullmatch(r"[0-9a-fA-F]{64}", digest) or not size.isdigit():
-            sys.exit(2)
-        # Scan every checksum row before accepting the stanza: a
-        # second row for the same .dsc filename is malformed even
-        # when its digest differs from the first row.
-        if found is not None:
-            sys.exit(2)
-        found = f"{directory}\t{digest.lower()}\t{size}"
+        found = f"{directory}\t{parts[0].lower()}\t{parts[1]}"
     if found is None:
         sys.exit(2)
     print(found)
@@ -575,10 +592,18 @@ PY
 # date_superseded is absent. Candidates are intersected with Ubuntu
 # snapshot coverage, which starts on 1 March 2023: an older window that
 # reaches coverage gets the first covered timestamp inside it, and none is
-# ever emitted outside the publication window. Exit 1
-# when no entry qualifies, 2 when the file is no publication list, and 3
+# ever emitted outside the publication window. An open window (no
+# superseding instant) has no middle to probe, and the signed snapshot
+# index lags the Launchpad publication record by minutes to hours
+# (measured 2026-12-11 on jammy-updates: the pair appeared between 15
+# minutes and 6 hours after date_published), so its first probe is
+# followed by wider ones, all still inside the open window, matching the
+# Python archiver. Exit 1
+# when no entry qualifies, 2 when the file is no publication list, 3
 # when a matching publication exists but its dates are missing or
-# unusable, so no candidate can be named for it.
+# unusable, so no candidate can be named for it, and 7 when a matching
+# publication has usable dates but every window ends before snapshot
+# coverage, so the publication exists yet no signed snapshot can verify it.
 lp_candidates() {
     python3 - "$1" "$2" "$3" "$4" <<'PY'
 import json
@@ -620,6 +645,7 @@ snapshot_coverage_start = datetime(2023, 3, 1, tzinfo=timezone.utc)
 seen = set()
 printed = False
 matching_unusable = False
+matching_dated = False
 for entry in entries:
     if not isinstance(entry, dict):
         continue
@@ -658,6 +684,7 @@ for entry in entries:
         if published is None:
             matching_unusable = True
             continue
+        matching_dated = True
         raw_superseded = entry.get("date_superseded")
         superseded = parse_dt(raw_superseded) if raw_superseded else None
         if raw_superseded and superseded is None:
@@ -720,6 +747,13 @@ for entry in entries:
             # archiver probes (window_end - 60s), not 60 seconds before
             # the inclusive last whole second.
             candidates.append(window_end - timedelta(seconds=60))
+        else:
+            # An open window has no end to probe near, and the signed
+            # snapshot index lags the publication record by minutes to
+            # hours, so the probes widen while staying inside the open
+            # window, as the Python archiver computes them.
+            for seconds in (900, 3600, 21600, 86400):
+                candidates.append(effective_start + timedelta(seconds=seconds))
         candidates.append(effective_start + timedelta(seconds=1))
         candidates.append(effective_start)
     except OverflowError:
@@ -740,7 +774,7 @@ for entry in entries:
         seen.add(key)
         print(f"{stamp}\t{pocket}")
         printed = True
-sys.exit(0 if printed else 3 if matching_unusable else 1)
+sys.exit(0 if printed else 3 if matching_unusable else 7 if matching_dated else 1)
 PY
 }
 
@@ -1038,12 +1072,17 @@ verify_chain() {
                 # above and below, but this pair stays eligible for the
                 # Launchpad window and a complete signed snapshot, and a
                 # snapshot missing the .dsc likewise leaves the next
-                # snapshot candidate to try. Keep searching this chain,
-                # then report it as a soft failure.
+                # snapshot candidate to try. The error body stays behind
+                # no longer: remove it before another root is tried.
+                rm -f -- "$tmp_dsc"
                 first_transient="${first_transient:-source $src $srcver: $dsc_url is named by the signed Sources at $sources_url but is not served there, so that signed chain cannot verify it}"
                 continue
             fi
             if [ "$st" -ne 0 ]; then
+                # A terminally failed download may have written a partial
+                # body: remove it before another root is tried, so failed
+                # .dsc bodies cannot accumulate in the work folder.
+                rm -f -- "$tmp_dsc"
                 first_transient="${first_transient:-source $src $srcver: the signed Ubuntu archive chain is broken at $dsc_url: the download did not answer after its retries}"
                 continue
             fi
@@ -1158,6 +1197,15 @@ dsc_problem() {
             if [ "$st" -eq 2 ]; then
                 soft_current="$CHAIN_PROBLEM"
             fi
+            # When the current signed chain listed the pair but could not
+            # verify it, the failure lead says that instead of claiming
+            # the indexes do not list the pair at all.
+            local absent_lead
+            if [ -n "$soft_current" ]; then
+                absent_lead="the current signed chain did not verify source $src $srcver ($soft_current)"
+            else
+                absent_lead="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]})"
+            fi
             local body="$ARCHIVE_TMP/work/lp-$(sanitize_key "$src-$srcver").json"
             local api_status=0
             fetch_dsc "$api_url" "$body" 6 || api_status=$?
@@ -1168,8 +1216,7 @@ dsc_problem() {
                     problem="source $src $srcver is not in the Ubuntu archive (Launchpad has no publication of it in the primary archive: $api_url): a PPA, another repository, or a version the archive does not have"
                 fi
             elif [ "$api_status" -ne 0 ]; then
-                problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and Launchpad did not answer (its API $api_url), so the signed chain cannot be checked: the build stops; run it again when Launchpad answers"
-                [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
+                problem="$absent_lead, and Launchpad did not answer (its API $api_url), so the signed chain cannot be checked: the build stops; run it again when Launchpad answers"
             else
                 local cand="" cand_status=0
                 # Follow next_collection_link for at most five pages, applying
@@ -1181,7 +1228,7 @@ dsc_problem() {
                 # which can carry credentials), and is reported only
                 # when no collected candidate verifies. A complete
                 # signed snapshot from an earlier page still succeeds.
-                local lp_url="$api_url" lp_next="" lp_rebuilt="" lp_page_cand="" lp_page_status=0 lp_fetch_status=0 lp_next_status=0 lp_malformed=0 lp_unusable=0 lp_pages=0 lp_capped=0 lp_next_bad=0 lp_incomplete_reason=""
+                local lp_url="$api_url" lp_next="" lp_rebuilt="" lp_page_cand="" lp_page_status=0 lp_fetch_status=0 lp_next_status=0 lp_malformed=0 lp_unusable=0 lp_outside=0 lp_pages=0 lp_capped=0 lp_next_bad=0 lp_incomplete_reason=""
                 while [ -n "$lp_url" ] && [ "$lp_pages" -lt 5 ]; do
                     lp_pages=$((lp_pages + 1))
                     if [ "$lp_pages" -gt 1 ]; then
@@ -1217,6 +1264,7 @@ $lp_page_cand"
                             lp_incomplete_reason="page $lp_pages is not a publication list"
                             ;;
                         3) lp_unusable=1 ;;
+                        7) lp_outside=1 ;;
                     esac
                     if [ "$lp_page_status" -eq 2 ]; then
                         break
@@ -1264,20 +1312,19 @@ $lp_page_cand"
                     cand_status=6
                 elif [ "$lp_unusable" -eq 1 ]; then
                     cand_status=3
+                elif [ "$lp_outside" -eq 1 ]; then
+                    cand_status=7
                 else
                     cand_status=1
                 fi
                 if [ "$cand_status" -eq 4 ]; then
                     # Report the failed page and its outcome only: the
                     # followed link can carry credentials in its query.
-                    problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and the Launchpad publication search did not complete (Launchpad $lp_incomplete_reason), so the signed chain cannot be checked and no completed search is claimed: the build stops; run it again when Launchpad answers"
-                    [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
+                    problem="$absent_lead, and the Launchpad publication search did not complete (Launchpad $lp_incomplete_reason), so the signed chain cannot be checked and no completed search is claimed: the build stops; run it again when Launchpad answers"
                 elif [ "$cand_status" -eq 5 ]; then
-                    problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and the Launchpad publication search hit the five-page cap (5 pages searched, page 6 was not read), so no in-window signed snapshot candidate could be confirmed from the pages beyond the cap and the build stops"
-                    [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
+                    problem="$absent_lead, and the Launchpad publication search hit the five-page cap (5 pages searched, page 6 was not read), so no in-window signed snapshot candidate could be confirmed from the pages beyond the cap and the build stops"
                 elif [ "$cand_status" -eq 6 ]; then
-                    problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and the Launchpad publication search did not complete (Launchpad $lp_incomplete_reason), so the signed chain cannot be checked and no completed search is claimed: the build stops"
-                    [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
+                    problem="$absent_lead, and the Launchpad publication search did not complete (Launchpad $lp_incomplete_reason), so the signed chain cannot be checked and no completed search is claimed: the build stops"
                 elif [ "$cand_status" -eq 1 ]; then
                     if [ -n "$soft_current" ]; then
                         problem="$soft_current; Launchpad supplied no fallback candidate for it ($api_url)"
@@ -1287,9 +1334,11 @@ $lp_page_cand"
                 elif [ "$cand_status" -eq 3 ]; then
                     problem="source $src $srcver has a matching publication in the primary archive for $SERIES but no usable publication date: its missing or unusable date_published, date_superseded or date_removed in the Launchpad answer at $api_url names no in-window signed snapshot, so the signed chain cannot be checked and the build stops"
                     [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
-                elif [ "$cand_status" -ne 0 ]; then
-                    problem="source $src $srcver is absent from every current signed Ubuntu archive index (${SERIES_POCKETS[*]}), and the Launchpad answer at $api_url is not a publication list, so the signed chain cannot be checked"
+                elif [ "$cand_status" -eq 7 ]; then
+                    problem="source $src $srcver has a matching publication in the primary archive for $SERIES, but every publication window ends before Ubuntu snapshot coverage (2023-03-01), so no signed snapshot can verify it ($api_url)"
                     [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
+                elif [ "$cand_status" -ne 0 ]; then
+                    problem="$absent_lead, and the Launchpad answer at $api_url is not a publication list, so the signed chain cannot be checked"
                 else
                     local tried="" last_chain_problem="" last_chain_hard_problem="" snap_ok=0 cand_ts="" cand_pocket="" snap_status=0 pocket_try=""
                     local try_pockets=()

@@ -702,8 +702,13 @@ def parse_launchpad_time(value) -> dt.datetime | None:
 def snapshot_timestamps(start: dt.datetime, end: dt.datetime | None) -> list[str]:
     """UTC timestamps inside a publication window, in the order they are
     tried: a minute after publication, the middle of the window, a minute
-    before it was superseded, then closer to publication. A later one can
-    be tried when an earlier snapshot does not verify the pair. Snapshot
+    before it was superseded, then closer to publication. An open window
+    (no superseding instant) has no middle to probe, and the signed
+    snapshot index lags the Launchpad publication record by minutes to
+    hours (measured 2026-12-11 on jammy-updates: the pair appeared between
+    15 minutes and 6 hours after date_published), so its first probes are
+    followed by wider ones, all still inside the open window. A later one
+    can be tried when an earlier snapshot does not verify the pair. Snapshot
     requests have whole-second precision, so the window is first reduced
     to whole seconds: the first whole second >= start and the last whole
     second < end. Only those whole seconds are ever formatted or tried,
@@ -744,6 +749,12 @@ def snapshot_timestamps(start: dt.datetime, end: dt.datetime | None) -> list[str
     if window_end is not None:
         moments.append(effective_start + (window_end - effective_start) / 2)
         moments.append(window_end - dt.timedelta(seconds=60))
+    else:
+        # An open window has no end to probe near, and the signed snapshot
+        # index lags the publication record by minutes to hours, so the
+        # probes widen while staying inside the open window.
+        for seconds in (900, 3600, 21600, 86400):
+            moments.append(effective_start + dt.timedelta(seconds=seconds))
     moments.append(effective_start + dt.timedelta(seconds=1))
     moments.append(effective_start)
     out: list[str] = []
@@ -879,7 +890,10 @@ def launchpad_entries(source: str, version: str, series: str) -> tuple[list, str
                 data = json.loads(body.read_text(encoding='utf-8', errors='replace'))
                 page_entries = data['entries']
                 next_link = data.get('next_collection_link')
-            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
+                # A page nested beyond the parser's recursion limit is an
+                # unreadable page like any other: the entries collected
+                # from earlier pages are kept and tried by the caller.
                 pagination_failure = (
                     f'the Launchpad getPublishedSources answer ({context}) cannot be read: {e}'
                 )
@@ -991,8 +1005,11 @@ def iter_signed_resolutions(
                 current_lead = 'the current indexes could not be read completely'
                 current_detail = str(miss)
             else:
+                # A pool failure on an earlier current index and an
+                # unreadable later one are both kept: either could have
+                # hidden another copy, so the final refusal names both.
                 current_lead = 'current signed archive search did not yield a complete source'
-                current_detail = '; '.join(pool_notes)
+                current_detail = '; '.join(pool_notes + [str(miss)])
         except Miss as miss:
             if not found_current:
                 current_detail = str(miss)

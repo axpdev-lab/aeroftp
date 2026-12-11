@@ -309,6 +309,7 @@ jobs:
       - name: Select AppImage dependency upgrades
         id: appimage-upgrades
         if: matrix.target == 'linux'
+        timeout-minutes: 13
         shell: bash
         run: |
           bash "$GITHUB_WORKSPACE/src-tauri/scripts/appimage-select-upgrades.sh"
@@ -329,13 +330,17 @@ jobs:
           official-sources-only: 'true'
 
       # One bounded retry: when an exact pin vanished from the archive
-      # between selection and download, refresh the runner indexes (on
-      # the Jammy image the configured sources are the mirror list, the
-      # same identity skip-update reuses) and reselect, so the retry
-      # installs the new official candidate instead of the dead pin.
+      # between selection and download, refresh the official indexes (the
+      # same generated mirror-list sources the install and the retry use),
+      # repair against them only, and reselect, so the retry installs the
+      # new official candidate instead of the dead pin. The step keeps its
+      # own deadline, like the three apt steps around it: a stalled recovery
+      # must fail the Linux build within the intended budget, not run to the
+      # job limit.
       - name: Refresh indexes and reselect vanished AppImage pins
         id: appimage-upgrades-reselect
         if: matrix.target == 'linux' && steps.appimage-upgrade.outcome == 'failure'
+        timeout-minutes: 13
         shell: bash
         run: |
           bash "$GITHUB_WORKSPACE/src-tauri/scripts/appimage-reselect-upgrades.sh"

@@ -549,8 +549,9 @@ class OnlyUpgradeInput(unittest.TestCase):
             self.assertFalse(any(call.startswith("update") for call in direct_calls), direct_calls)
 
     def test_no_apt_get_update_outside_real_helper_install_phase(self):
-        """No composite step may run apt-get update; the one update in the
-        helper lives in its install phase, behind the skip-update guard."""
+        """No composite step may run apt-get update; the helper's updates
+        live in its install phase (behind the skip-update guard) and in the
+        official-only update-official subcommand (behind its own guard)."""
         action = load_action_yaml()
         steps = action["runs"]["steps"]
         for step in steps:
@@ -563,10 +564,21 @@ class OnlyUpgradeInput(unittest.TestCase):
         script = SCRIPT.read_text(encoding="utf-8")
         lines = script.splitlines()
         update_lines = [idx for idx, line in enumerate(lines) if "apt-get update" in line]
-        self.assertEqual(len(update_lines), 1, lines)
-        self.assertIn("APT_SKIP_UPDATE", lines[update_lines[0] - 1], lines)
-        self.assertLess(script.index("\ninstall)"), script.index("apt-get update"))
-        self.assertLess(script.index("apt-get update"), script.index("\nfinish)"))
+        self.assertEqual(len(update_lines), 2, lines)
+        install_block = script.split("\ninstall)", 1)[1].split("\nfinish)", 1)[0]
+        install_updates = [line for line in install_block.splitlines() if "apt-get update" in line]
+        self.assertEqual(len(install_updates), 1, install_block)
+        install_idx = lines.index(install_updates[0])
+        self.assertIn("APT_SKIP_UPDATE", lines[install_idx - 1], lines)
+        # The second update is the official-only refresh subcommand, guarded by
+        # its own APT_OFFICIAL_SOURCES_ONLY check and carrying the generated
+        # official source list options.
+        update_official_block = script.split("update-official)", 1)[1].split(";;", 1)[0]
+        self.assertIn("apt-get update --error-on=any", update_official_block)
+        self.assertIn("APT_OFFICIAL_SOURCES_ONLY=true", update_official_block)
+        self.assertIn("-o Dir::Etc::sourcelist=", update_official_block)
+        self.assertIn("-o Dir::Etc::sourceparts=", update_official_block)
+        self.assertEqual(update_official_block.count("apt-get update"), 1, "update-official holds exactly one update line")
 
     def test_strict_yaml_loader_rejects_duplicate_install_step_env_mapping(self):
         """A second env entry in the install step must fail parsing, not
@@ -772,6 +784,95 @@ class InstallStepExtraction(unittest.TestCase):
         self.assertNotIn("Hand back apt archives", step)
         self.assertNotIn("finish", step)
         self.assertTrue(step.rstrip().endswith("echo two"))
+
+
+class OfficialSubcommands(unittest.TestCase):
+    """The official-only subcommands of the helper used by the AppImage
+    reselect step: update-official refreshes only the generated official
+    indexes, official-list-path exposes that list to the selector, and both
+    fix-broken and update-official refuse to run outside official mode."""
+
+    def run_subcommand(self, subcommand, official):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            record = root / "apt-calls.log"
+            record.touch()
+            stubs = {
+                "sudo": (
+                    "#!/bin/sh\n"
+                    "while [ \"$#\" -gt 0 ]; do\n"
+                    "  case \"$1\" in\n"
+                    "    -*) shift ;;\n"
+                    "    *) break ;;\n"
+                    "  esac\n"
+                    "done\n"
+                    "exec \"$@\"\n"
+                ),
+                "apt-get": "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$STUB_RECORD\"\n",
+            }
+            for name, body in stubs.items():
+                stub = fake_bin / name
+                stub.write_text(body, encoding="utf-8")
+                stub.chmod(0o755)
+            env = dict(
+                os.environ,
+                RUNNER_TEMP=str(root),
+                STUB_RECORD=str(record),
+                PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+            )
+            env.pop("APT_OFFICIAL_SOURCES_ONLY", None)
+            env.pop("APT_OFFICIAL_SOURCELIST", None)
+            if official:
+                env["APT_OFFICIAL_SOURCES_ONLY"] = "true"
+            done = subprocess.run(
+                ["bash", str(SCRIPT), subcommand],
+                env=env,
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            sourcelist = root / "apt-official-sources.list"
+            text = sourcelist.read_text(encoding="utf-8") if sourcelist.exists() else None
+            return done, record.read_text(encoding="utf-8").splitlines(), text, str(sourcelist)
+
+    def test_update_official_requires_official_mode(self):
+        done, calls, text, _ = self.run_subcommand("update-official", official=False)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("update-official requires APT_OFFICIAL_SOURCES_ONLY=true", done.stderr)
+        self.assertEqual(calls, [], "no apt-get may run outside official mode")
+        self.assertIsNone(text, "no sourcelist may be written outside official mode")
+
+    def test_fix_broken_requires_official_mode(self):
+        done, calls, text, _ = self.run_subcommand("fix-broken", official=False)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("fix-broken requires APT_OFFICIAL_SOURCES_ONLY=true", done.stderr)
+        self.assertEqual(calls, [])
+        self.assertIsNone(text)
+
+    def test_update_official_refreshes_only_the_generated_official_list(self):
+        done, calls, text, path = self.run_subcommand("update-official", official=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(len(calls), 1, calls)
+        tokens = calls[0].split()
+        self.assertEqual(tokens[:3], ["update", "--error-on=any", "-o"], calls)
+        self.assertIn(f"Dir::Etc::sourcelist={path}", tokens, calls)
+        self.assertIn("Dir::Etc::sourceparts=", tokens, calls)
+        self.assertEqual(
+            text,
+            "deb mirror+file:/etc/apt/apt-mirrors.txt jammy main restricted universe multiverse\n"
+            "deb mirror+file:/etc/apt/apt-mirrors.txt jammy-updates main restricted universe multiverse\n"
+            "deb mirror+file:/etc/apt/apt-mirrors.txt jammy-security main restricted universe multiverse\n",
+        )
+
+    def test_official_list_path_writes_and_prints_the_generated_list(self):
+        done, calls, text, path = self.run_subcommand("official-list-path", official=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(done.stdout.strip(), path)
+        self.assertTrue(path.endswith("/apt-official-sources.list"), "the generated list always lives under RUNNER_TEMP")
+        self.assertEqual(calls, [], "printing the list path must not run apt")
+        self.assertIn("jammy-security", text)
 
 
 if __name__ == "__main__":

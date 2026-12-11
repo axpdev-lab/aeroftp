@@ -4,7 +4,9 @@
 # apt-cache policy with exactly the same official and phasing rules.
 # Source this file and call candidate_of <package>; it prints the
 # version to be current against, or nothing when apt-cache cannot
-# provide one. AEROFTP_APT_CACHE replaces apt-cache in the tests.
+# provide one. AEROFTP_APT_CACHE replaces apt-cache in the tests, and
+# AEROFTP_APT_CACHE_OPTS adds its options (the official source list in the
+# AppImage recovery), also in the tests.
 #
 # The effective "Candidate:" header is used when it has official Ubuntu
 # backing, even when it is the installed version or is phased: phased
@@ -68,7 +70,11 @@ candidate_of() {
     fi
     versions="$(
         set -o pipefail
-        LC_ALL=C "${AEROFTP_APT_CACHE:-apt-cache}" policy "$1" 2>/dev/null |
+        # AEROFTP_APT_CACHE_OPTS is word-split on purpose: in the
+        # official-sources-only recovery it carries the -o source options
+        # of the generated official list, so the candidate is read from
+        # exactly the index set the install uses. It is empty otherwise.
+        LC_ALL=C ${AEROFTP_APT_CACHE:-apt-cache} ${AEROFTP_APT_CACHE_OPTS:-} policy "$1" 2>/dev/null |
             awk -v series="$series" '
                 function flush_block() {
                     # A negative block priority prevents installation

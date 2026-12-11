@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Bounded recovery for a failed AppImage dependency upgrade, run by the
 # "Refresh indexes and reselect vanished AppImage pins" step: finish an
-# interrupted dpkg, refresh every index successfully, repair against the
+# interrupted dpkg, refresh the official indexes, repair against the
 # refreshed official sources only (isolated archive directory, no
 # removals), require a clean dpkg audit, then reselect the pins with the
-# same selector the first attempt used.
+# same selector the first attempt used. Refresh, selection, repair and
+# retry all read the same generated official source list, so a pin the
+# selector sees is exactly one the retry install can see, and an
+# unrelated configured repository cannot stop the recovery.
 set -euo pipefail
 export LC_ALL=C
+export APT_OFFICIAL_SOURCES_ONLY=true
 here="$(dirname "${BASH_SOURCE[0]}")"
 action_helper="$here/../../.github/actions/apt-install/apt-install.sh"
 select_script="${AEROFTP_SELECT_SCRIPT:-$here/appimage-select-upgrades.sh}"
@@ -16,15 +20,17 @@ select_script="${AEROFTP_SELECT_SCRIPT:-$here/appimage-select-upgrades.sh}"
 #    dependency this first configure fails, so it must not stop the step.
 sudo dpkg --configure -a || true
 
-# 2. Refresh the runner indexes; every source must refresh successfully, so
-#    a stale index cannot reproduce the same vanished pin.
-sudo apt-get update --error-on=any
+# 2. Refresh the official indexes; every official source must refresh
+#    successfully, so a stale index cannot reproduce the same vanished
+#    pin. Only the generated official list is refreshed; unrelated
+#    configured repositories are not consulted and cannot fail the step.
+bash "$action_helper" update-official
 
 # 3. Bounded repair of an interrupted upgrade against the refreshed
 #    official sources only, through the same helper the install path uses
 #    (same generated source list, isolated -official archive directory),
 #    refusing removals.
-APT_OFFICIAL_SOURCES_ONLY=true bash "$action_helper" fix-broken
+bash "$action_helper" fix-broken
 
 # 4. Finish configuration strictly, then require a clean audit: the audit's
 #    exit status is checked in its own assignment, not only its output.
@@ -38,5 +44,6 @@ if [ -n "$audit_out" ]; then
   exit 1
 fi
 
-# 5. Reselect the pins with the same selector the first attempt used.
+# 5. Reselect the pins with the same selector the first attempt used,
+#    reading the same official source list the repair and the retry use.
 bash "$select_script"

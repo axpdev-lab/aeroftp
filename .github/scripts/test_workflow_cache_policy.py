@@ -556,14 +556,23 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         # that file so the checks follow the code.
         recovery = (REPO_ROOT / "src-tauri" / "scripts" / "appimage-reselect-upgrades.sh").read_text(encoding="utf-8")
         self.assertIn("sudo dpkg --configure -a || true", recovery, "a cleanly interrupted unpack is finished first, tolerating failure (apt refuses to run while dpkg is interrupted)")
-        self.assertIn("sudo apt-get update --error-on=any", recovery, "the retry must require a completely successful index refresh, not reuse a stale index")
-        self.assertIn('APT_OFFICIAL_SOURCES_ONLY=true bash "$action_helper" fix-broken', recovery, "the repair must go through the apt-install helper in official mode: same generated source list, isolated -official archive directory")
+        self.assertIn("export APT_OFFICIAL_SOURCES_ONLY=true", recovery, "the whole recovery runs in official mode, selector included")
+        self.assertIn('bash "$action_helper" update-official', recovery, "the retry must refresh only the generated official indexes through the helper, so an unrelated configured repository cannot stop the recovery")
+        self.assertIn('bash "$action_helper" fix-broken', recovery, "the repair must go through the apt-install helper in official mode: same generated source list, isolated -official archive directory")
+        helper = (REPO_ROOT / ".github" / "actions" / "apt-install" / "apt-install.sh").read_text(encoding="utf-8")
+        self.assertIn("update-official)", helper, "the helper must provide the official-only refresh subcommand")
+        update_block = helper.split("update-official)", 1)[1].split(";;", 1)[0]
+        self.assertIn("APT_OFFICIAL_SOURCES_ONLY=true", update_block, "update-official must refuse to run outside official mode")
+        self.assertIn("sudo apt-get update --error-on=any", update_block, "the official refresh must require every official source to refresh successfully, not reuse a stale index")
+        self.assertIn("-o Dir::Etc::sourcelist=", update_block, "the refresh must read the same generated official source list as the install and repair")
+        self.assertIn("-o Dir::Etc::sourceparts=", update_block)
+        self.assertIn("official-list-path)", helper, "the helper must expose the generated official list path so the selector reads the same list")
         self.assertIn('audit_out="$(sudo dpkg --audit)" ||', recovery, "the audit's exit status must be checked, not just its output")
         self.assertIn('if [ -n "$audit_out" ]', recovery, "the retry must stop when dpkg still reports unfinished work after the repair")
         self.assertIn('bash "$select_script"', recovery, "the retry must reselect through the same selector script")
-        # order: tolerant configure, update, repair, strict configure, audit
+        # order: tolerant configure, official refresh, repair, strict configure, audit
         order = [recovery.index("sudo dpkg --configure -a || true"),
-                 recovery.index("sudo apt-get update --error-on=any"),
+                 recovery.index("update-official"),
                  recovery.index("fix-broken"),
                  recovery.index('sudo dpkg --configure -a\naudit_out'),
                  recovery.index('audit_out="$(sudo dpkg --audit)"')]
@@ -583,6 +592,7 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertEqual(retry["with"].get("skip-update"), "true")
         self.assertEqual(retry["with"].get("official-sources-only"), "true")
         self.assertIn("timeout-minutes: 13", "\n".join(retry["raw_lines"]))
+        self.assertIn("timeout-minutes: 13", "\n".join(reselect["raw_lines"]), "the refresh-and-reselect recovery step must carry its own step deadline, like the apt steps around it, so a stalled recovery fails the build within the budget instead of running to the job limit")
         self.assertLess(steps.index(upgrade), steps.index(reselect))
         self.assertLess(steps.index(reselect), steps.index(retry))
         self.assertLess(steps.index(retry), build_idx)
@@ -605,6 +615,11 @@ class TestWorkflowCachePolicy(unittest.TestCase):
 
         run = resolver["run"]
         self.assertIn("shell: bash", resolver_raw, "the resolver must run under the workflow bash shell")
+        self.assertIn(
+            "timeout-minutes: 13",
+            resolver_raw,
+            "the select step must carry the same step deadline as the apt steps around it",
+        )
         self.assertIn(
             "appimage-select-upgrades.sh",
             run,
@@ -629,7 +644,10 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             "the resolver must not emit a bare package name without its candidate pin",
         )
         self.assertIn("export LC_ALL=C", run)
-        self.assertIn('if ! dependency_list="$(apt-cache depends --recurse', run)
+        self.assertIn('if ! dependency_list="$(apt-cache "${apt_source_opts[@]}" depends --recurse', run)
+        self.assertIn("APT_OFFICIAL_SOURCES_ONLY", run, "in the official-only recovery the selection must read the same generated official source list as the refresh, repair and retry")
+        self.assertIn("official-list-path", run, "the selector gets the generated official list path from the apt-install helper")
+        self.assertIn("AEROFTP_APT_CACHE_OPTS", run, "the selector passes the official source options to the shared apt-cache policy lookup")
         self.assertIn("${db:Status-Abbrev}", run)
         self.assertIn("${binary:Package}", run, "the pin must keep the architecture qualifier")
         self.assertIn('is in dpkg state $bad_state, not a clean installed state', run, "an incomplete installed package must fail the selection")
@@ -1470,6 +1488,60 @@ class TestAppImageDependencyResolver(unittest.TestCase):
             self.assertIn("dpkg-query exited 2", done.stdout)
             self.assertFalse(output.exists() and "packages=" in output.read_text(encoding="utf-8"))
 
+    def test_official_sources_only_selection_reads_the_generated_official_list(self):
+        """In the recovery (APT_OFFICIAL_SOURCES_ONLY=true) the selector must
+        pass the generated official source list options to apt-cache, for the
+        depends closure and for every policy lookup alike, so a selected pin
+        is exactly one the official-only retry install can see.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output, env = self.fixture(root)
+            bin_dir = root / "bin"
+            record = root / "apt-cache-argv.log"
+            apt_cache = bin_dir / "apt-cache"
+            apt_cache.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "with open(os.environ['APT_CACHE_ARGV_LOG'], 'a') as f:\n"
+                "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "args = sys.argv[1:]\n"
+                "while args and args[0] == '-o':\n"
+                "    args = args[2:]\n"
+                "if args and args[0] == 'depends':\n"
+                "    print('libolder')\n"
+                "    print('libsecurity')\n"
+                "    sys.exit(0)\n"
+                "pkg = args[-1]\n"
+                "print(f'{pkg}:')\n"
+                "print('  Installed: 1.0')\n"
+                "print('  Candidate: 1.1')\n"
+                "print('  Version table:')\n"
+                "print(' *** 1.1 500')\n"
+                "print('        500 mirror+file:/etc/apt/apt-mirrors.txt jammy-updates/main amd64 Packages')\n"
+                "print('     1.0 500')\n"
+                "print('        500 mirror+file:/etc/apt/apt-mirrors.txt jammy/main amd64 Packages')\n"
+                "print('        100 /var/lib/dpkg/status')\n",
+                encoding="utf-8",
+            )
+            apt_cache.chmod(0o755)
+            env["APT_OFFICIAL_SOURCES_ONLY"] = "true"
+            env["RUNNER_TEMP"] = str(root)
+            env["APT_CACHE_ARGV_LOG"] = str(record)
+            done = self.run_resolver(env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            argv_lines = record.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(argv_lines)
+            for line in argv_lines:
+                self.assertIn(f"-o Dir::Etc::sourcelist={root}/apt-official-sources.list", line)
+                self.assertIn("-o Dir::Etc::sourceparts=", line)
+            self.assertTrue(any(" depends " in f" {line} " for line in argv_lines), "the closure lookup must carry the official options too")
+            self.assertTrue(any(" policy " in f" {line} " for line in argv_lines))
+            official_list = (root / "apt-official-sources.list").read_text(encoding="utf-8")
+            for pocket in ("jammy ", "jammy-updates ", "jammy-security "):
+                self.assertIn(f"mirror+file:/etc/apt/apt-mirrors.txt {pocket}", official_list)
+            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libolder=1.1 libsecurity=1.1\n")
+
 
 class TestAppImageReselectRecovery(unittest.TestCase):
     """Behavioral tests for src-tauri/scripts/appimage-reselect-upgrades.sh
@@ -1484,7 +1556,12 @@ class TestAppImageReselectRecovery(unittest.TestCase):
         record = root / "calls.log"
         record.touch()
         selector = root / "selector.sh"
-        selector.write_text("#!/bin/sh\necho selector-ran >> \"$RECORD\"\n", encoding="utf-8")
+        selector.write_text(
+            "#!/bin/sh\n"
+            "echo selector-ran >> \"$RECORD\"\n"
+            "printf 'selector-official %s\\n' \"${APT_OFFICIAL_SOURCES_ONLY:-}\" >> \"$RECORD\"\n",
+            encoding="utf-8",
+        )
         selector.chmod(0o755)
         stubs = {
             "sudo": "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in -*) shift ;; *) break ;; esac; done\nexec \"$@\"\n",
@@ -1530,15 +1607,22 @@ class TestAppImageReselectRecovery(unittest.TestCase):
             done, calls = self.run_recovery(Path(tmp))
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn("selector-ran", calls)
+            self.assertIn("selector-official true", calls, "the recovery must export APT_OFFICIAL_SOURCES_ONLY=true so the selector reads the official list")
             self.assertEqual(calls[0], "dpkg --configure -a")
-            self.assertEqual(calls[1], "apt-get update --error-on=any")
+            update = calls[1]
+            self.assertTrue(update.startswith("apt-get update --error-on=any"), update)
+            self.assertIn("-o Dir::Etc::sourcelist=", update, "the refresh must use the generated official source list")
+            self.assertIn("-o Dir::Etc::sourceparts=", update)
+            official_list = (Path(tmp) / "apt-official-sources.list").read_text(encoding="utf-8")
+            for pocket in ("jammy ", "jammy-updates ", "jammy-security "):
+                self.assertIn(f"mirror+file:/etc/apt/apt-mirrors.txt {pocket}", official_list)
             repair = next(c for c in calls if c.startswith("apt-get --fix-broken"))
             self.assertIn("--no-remove", repair)
             self.assertIn("-o Dir::Etc::sourcelist=", repair)
             self.assertIn("-o Dir::Etc::sourceparts=", repair)
             self.assertIn("-o Dir::Cache::archives=", repair)
             self.assertIn("-official/", repair, "the repair must use the isolated official archive directory")
-            self.assertEqual(calls[-3:], ["dpkg --configure -a", "dpkg --audit", "selector-ran"])
+            self.assertEqual(calls[-4:], ["dpkg --configure -a", "dpkg --audit", "selector-ran", "selector-official true"])
 
     def test_a_failing_audit_with_empty_output_stops_the_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:

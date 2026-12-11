@@ -213,6 +213,17 @@ elif url.startswith('https://api.launchpad.net/'):
         start = 0
     if start < 0:
         start = 0
+    # STUB_LAUNCHPAD_RAW_PAGE serves the named file verbatim on every page
+    # after the first (ws.start >= 1), so an unreadable later page can be
+    # simulated, for example a document nested beyond json's limit.
+    raw_page = os.environ.get('STUB_LAUNCHPAD_RAW_PAGE', '')
+    if raw_page and os.path.isfile(raw_page) and start > 0:
+        parent = os.path.dirname(out)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        shutil.copyfile(raw_page, out)
+        print('200')
+        sys.exit(0)
     page_entries = chosen[start:start + page_size] if page_size > 0 else chosen[start:]
     answer = {'total_size': len(chosen), 'entries': page_entries}
     if page_size > 0 and start + page_size < len(chosen):
@@ -383,10 +394,11 @@ class ArchiveAppImageSources(unittest.TestCase):
             if '--export' in cmd:
                 raise subprocess.CalledProcessError(2, cmd, stderr='forced export failure')
             if cmd and cmd[0] == 'gpg-connect-agent':
+                # Record the target home, then let the real shutdown run:
+                # removing the temporary home alone does not prove the
+                # agent stopped.
                 agent_homes.append(kwargs.get('env', {}).get('GNUPGHOME'))
-                class _Done:
-                    returncode = 0
-                return _Done()
+                return real_run(cmd, *args, **kwargs)
             return real_run(cmd, *args, **kwargs)
 
         def spy_td(*args, **kwargs):
@@ -396,12 +408,15 @@ class ArchiveAppImageSources(unittest.TestCase):
 
         with unittest.mock.patch('subprocess.run', failing_run), \
                 unittest.mock.patch('tempfile.TemporaryDirectory', spy_td):
-            with self.assertRaises(subprocess.CalledProcessError):
-                make_signing_fixture(registered.append)
-            self.assertEqual(len(registered), 2, "tmp cleanup and agent kill must be registered before the export")
-            self.assertEqual(len(created), 1)
-            for fn in reversed(registered):
-                fn()
+            try:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    make_signing_fixture(registered.append)
+                self.assertEqual(len(registered), 2, "tmp cleanup and agent kill must be registered before the export")
+                self.assertEqual(len(created), 1)
+            finally:
+                # The cleanups run even when an assertion above fails.
+                for fn in reversed(registered):
+                    fn()
             self.assertFalse(os.path.exists(created[0]), "the cleanups must release the temporary gnupg home")
             self.assertEqual(agent_homes, [str(Path(created[0]) / 'gnupg')], "the agent kill must target the fixture GNUPGHOME, not the ambient one")
 
@@ -1736,30 +1751,144 @@ class ArchiveAppImageSources(unittest.TestCase):
 
     def test_date_removed_ends_the_window_of_a_superseded_publication_without_date_superseded(self):
         # Superseded with date_removed but no date_superseded: the window
-        # ends at date_removed (as the shell verifier computes it), so a
-        # snapshot after that instant must not be tried for the pair.
+        # ends at date_removed (as the shell verifier computes it). The
+        # signed snapshot sits 60 seconds after publication, exactly where
+        # an open window would probe it, and date_removed is 30 seconds
+        # after publication: with the removal date the resolver must refuse
+        # without fetching that snapshot; without the removal date the same
+        # fixture must resolve through it.
+        snapshot_ts = '20240101T000100Z'
         self.publish_snapshot(
             'libxi', '2:1.8-1build1', {
                 'libxi_1.8.orig.tar.gz': b'xi orig',
                 'libxi_1.8-1build1.debian.tar.xz': b'xi debian',
             },
-            timestamp='20240116T120000Z', pocket='jammy-updates',
+            timestamp=snapshot_ts, pocket='jammy-updates',
         )
         self.launchpad_publication(
             'libxi', '2:1.8-1build1',
             date_published='2024-01-01T00:00:00+00:00',
             date_superseded=None,
-            date_removed='2024-01-10T00:00:00+00:00',
+            date_removed='2024-01-01T00:00:30+00:00',
         )
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
         result = self.run_script()
-        # The only signed snapshot (2024-01-16) is past the window end
-        # (2024-01-10), so nothing can verify the pair.
+        # The only signed snapshot (00:01:00Z) is past the window end
+        # (00:00:30Z), so nothing can verify the pair, and that snapshot is
+        # never fetched.
         self.refused(result, r'cannot prove libxi 2:1\.8-1build1')
         self.assertNotIn(
-            'https://snapshot.ubuntu.com/ubuntu/20240116T120000Z/dists/jammy-updates/main/source/Sources.xz',
+            f'https://snapshot.ubuntu.com/ubuntu/{snapshot_ts}/dists/jammy-updates/main/source/Sources.xz',
             self.fetched(),
         )
+        # Control: the same fixture without date_removed opens the window,
+        # the +60s probe finds the snapshot, and the pair verifies, so the
+        # refusal above came from the removal date alone.
+        del self.launchpad_entries[-1]['date_removed']
+        self.launchpad_api.write_text(json.dumps(self.launchpad_entries))
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn(f'snapshot {snapshot_ts}', result.stdout)
+
+    def test_an_unread_current_index_is_kept_alongside_a_pool_failure_in_the_refusal(self):
+        # The current jammy index lists the pair but its pool does not serve
+        # the .dsc (HTTP 404), and the current jammy-updates index cannot be
+        # read at all (its signed InRelease names a Sources.xz that is not
+        # served). The final refusal must keep both details: either could
+        # have hidden another copy of the pair.
+        self.publish_source('libxi', '2:1.8-1build1', {
+            'libxi_1.8.orig.tar.gz': b'xi orig',
+            'libxi_1.8-1build1.debian.tar.xz': b'xi debian',
+        }, pocket='jammy', component='main')
+        self.publish_source('libxi', '2:1.8-1build1', {
+            'libxi_1.8.orig.tar.gz': b'xi orig updates',
+        }, pocket='jammy-updates', component='main')
+        self.pool_file('libxi', 'libxi_1.8-1build1.dsc').unlink()
+        (self.archive / 'dists' / 'jammy-updates' / 'main' / 'source' / 'Sources.xz').unlink()
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.refused(result, r'cannot prove libxi 2:1\.8-1build1')
+        self.assertIn('current signed archive search did not yield a complete source', result.stderr)
+        self.assertIn('listed it but its pool does not serve', result.stderr)
+        self.assertIn('is named by the signed InRelease for jammy-updates but is not served', result.stderr)
+        self.assertNotIn('the current indexes do not list it', result.stderr)
+
+    def test_a_page_nested_beyond_the_parser_limit_is_an_unreadable_page_and_page_one_still_verifies(self):
+        # json.loads raises RecursionError on a page nested beyond its
+        # recursion limit: that is an unreadable page like any other. Page
+        # one carries the pair with a bounded window whose midpoint snapshot
+        # lists it completely, and its next link pages to a page two that is
+        # that over-nested document: the entries collected from page one are
+        # kept and the page-one candidate still verifies the pair.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240116T120000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication('libxi', '2:1.8-1build1')
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1', pocket='Release', status='Published',
+            date_published='2024-01-01T00:00:00+00:00', date_superseded=None,
+        )
+        deep = self.dir / 'deep-page.json'
+        deep.write_text('[' * 100000 + ']' * 100000, encoding='utf-8')
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script(
+            STUB_LAUNCHPAD_PAGE_SIZE='1',
+            STUB_LAUNCHPAD_RAW_PAGE=str(deep),
+        )
+        self.ok(result)
+        self.assertIn(
+            'archived libxi 2:1.8-1build1 verified by the archive signature '
+            '(jammy-updates, snapshot 20240116T120000Z)',
+            result.stdout,
+        )
+        self.assertNotIn('RecursionError', result.stderr)
+
+    def test_an_open_window_finds_a_snapshot_index_that_lags_publication_by_an_hour(self):
+        # Measured live on 2026-12-11: a still-Published jammy-updates pair
+        # appears in the signed snapshot index only hours after
+        # date_published (15 minutes to 6 hours across the probed packages), so
+        # the open-window probes must reach well past +60 seconds.
+        self.publish_snapshot(
+            'libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'},
+            timestamp='20240101T010000Z', pocket='jammy-updates',
+        )
+        self.launchpad_publication(
+            'libxi', '2:1.8-1build1', status='Published',
+            date_published='2024-01-01T00:00:00+00:00', date_superseded=None,
+        )
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.ok(result)
+        self.assertIn('snapshot 20240101T010000Z', result.stdout)
+
+    def test_snapshot_timestamps_of_open_and_bounded_windows(self):
+        # Unit-level pin of the probe sets: an open window probes +60s, then
+        # +15min, +1h, +6h and +1day, then +1s and +0s, all inside the open
+        # window; a bounded window keeps its +60s, midpoint, end-60s, +1s, +0s
+        # probes and gains nothing extra.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('archive_appimage_sources_under_test', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        start = dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc)
+        self.assertEqual(module.snapshot_timestamps(start, None), [
+            '20240101T000100Z',
+            '20240101T001500Z',
+            '20240101T010000Z',
+            '20240101T060000Z',
+            '20240102T000000Z',
+            '20240101T000001Z',
+            '20240101T000000Z',
+        ])
+        bounded = module.snapshot_timestamps(start, dt.datetime(2024, 2, 1, tzinfo=dt.timezone.utc))
+        self.assertEqual(bounded, [
+            '20240101T000100Z',
+            '20240116T120000Z',
+            '20240131T235900Z',
+            '20240101T000001Z',
+            '20240101T000000Z',
+        ])
 
     def test_a_current_signed_index_that_serves_no_sources_is_reported_unread(self):
         # The current jammy InRelease verifies and names Sources.xz, but the

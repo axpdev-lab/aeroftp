@@ -4,10 +4,22 @@
 # the `packages` output. build.yml runs this in the "Select AppImage
 # dependency upgrades" step and, after a failed upgrade, once more in
 # the bounded refresh-and-reselect retry, so both steps share exactly
-# the same selection logic.
+# the same selection logic; in the retry APT_OFFICIAL_SOURCES_ONLY=true
+# makes the selection read the same generated official source list as the
+# refresh, the repair and the retry install.
 set -euo pipefail
 export LC_ALL=C
-source "$(dirname "${BASH_SOURCE[0]}")/appimage-apt-candidate.sh"
+here="$(dirname "${BASH_SOURCE[0]}")"
+source "$here/appimage-apt-candidate.sh"
+# In the official-sources-only recovery the selection reads the same
+# generated official source list as the refresh, the repair and the
+# retry install, so a selected pin is exactly one the retry can see.
+apt_source_opts=()
+if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
+  official_sourcelist="$(bash "$here/../../.github/actions/apt-install/apt-install.sh" official-list-path)"
+  apt_source_opts=(-o "Dir::Etc::sourcelist=$official_sourcelist" -o Dir::Etc::sourceparts=)
+  export AEROFTP_APT_CACHE_OPTS="${apt_source_opts[*]}"
+fi
 roots=(
   libwebkit2gtk-4.1-dev
   libappindicator3-dev
@@ -22,7 +34,7 @@ roots=(
   libgtk-3-0
   gstreamer1.0-gl
 )
-if ! dependency_list="$(apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances --no-pre-depends "${roots[@]}")"; then
+if ! dependency_list="$(apt-cache "${apt_source_opts[@]}" depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances --no-pre-depends "${roots[@]}")"; then
   echo "::error::Could not resolve the AppImage dependency closure"
   exit 1
 fi

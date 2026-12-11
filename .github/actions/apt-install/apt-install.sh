@@ -121,6 +121,32 @@ fix-broken)
     -o Dir::Cache::archives="$archives/"
   ;;
 
+update-official)
+  # Refresh only the official Jammy indexes through the same generated
+  # source list the install and fix-broken phases use, so an unrelated
+  # configured repository that fails cannot stop the recovery: refresh,
+  # selection, repair and retry all read the same official index set.
+  # Unrelated cached indexes are left alone. Every official source must
+  # refresh successfully, so a stale index cannot reproduce the same
+  # vanished pin.
+  if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" != 'true' ]; then
+    echo "update-official requires APT_OFFICIAL_SOURCES_ONLY=true" >&2
+    exit 2
+  fi
+  write_official_sourcelist
+  sudo apt-get update --error-on=any \
+    -o Dir::Etc::sourcelist="$official_sourcelist" \
+    -o Dir::Etc::sourceparts=
+  ;;
+
+official-list-path)
+  # Write the generated official source list and print its path, so the
+  # AppImage reselect step can let the selector read exactly the list the
+  # refresh, repair and retry install use.
+  write_official_sourcelist
+  printf '%s\n' "$official_sourcelist"
+  ;;
+
 install)
   budget="${APT_BUDGET_SECONDS:?APT_BUDGET_SECONDS required}"
   reserve="${APT_SAVE_RESERVE_SECONDS:-60}"

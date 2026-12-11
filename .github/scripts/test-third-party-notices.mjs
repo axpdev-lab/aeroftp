@@ -2452,8 +2452,10 @@ test('AppImage: every bundled library ships the copyright file of the package th
       execFileSync('gpg', ['--batch', '--yes', '--pinentry-mode', 'loopback', '--passphrase', '', '--homedir', home, '--clearsign', '--output', outFile, clearFile], { stdio: 'pipe' });
       fs.rmSync(clearFile, { force: true });
     };
-    const sourcesTextOf = (list, contents, duplicateDscFor = new Set(), extraFieldDscFor = new Set()) =>
-      list
+    const sourcesTextOf = (list, contents, duplicateDscFor = new Set(), extraFieldDscFor = new Set(), rowMods = {}) => {
+      const badRowFor = rowMods.badChecksumRowFor || new Set();
+      const dupFieldFor = rowMods.duplicateFieldFor || new Set();
+      return list
         .map((p) => {
           const dsc = contents?.get(p) ?? Buffer.from(dscContentOf(p));
           const rows = [` ${digestOf(dsc)} ${dsc.length} ${dscNameOf(p)}`];
@@ -2469,16 +2471,25 @@ test('AppImage: every bundled library ships the copyright file of the package th
             const other = Buffer.from('a different .dsc body\n');
             rows.push(` ${digestOf(other)} ${other.length} ${dscNameOf(p)} extra`);
           }
+          // badChecksumRowFor adds a tarball row with a non-hex digest:
+          // every checksum row is validated, not only the .dsc row.
+          if (badRowFor.has(p.src)) {
+            rows.push(` nothex 12 ${p.src}_1.7.orig.tar.gz`);
+          }
           return [
             `Package: ${p.src}`,
             `Version: ${p.ver}`,
             'Architecture: any',
             `Directory: ${dirOf(p)}`,
+            // duplicateFieldFor repeats the Directory field in the same
+            // stanza: one instance per field is the only valid form.
+            ...(dupFieldFor.has(p.src) ? [`Directory: ${dirOf(p)}-second`] : []),
             'Checksums-Sha256:',
             ...rows,
           ].join('\n');
         })
         .join('\n\n') + '\n';
+    };
     // Rebuild one signed repo tree (dsc/archive, or dsc/snapshot/<ts>) from
     // the given pairs. wrongPockets signs that pocket's InRelease with the
     // wrong key; unsignedFake holds "<pocket>/<component>" keys whose signed
@@ -2501,6 +2512,10 @@ test('AppImage: every bundled library ships the copyright file of the package th
       const malformedDscChecksums = new Set(opts.malformedDscChecksums || []);
       const duplicateInReleaseSection = new Set(opts.duplicateInReleaseSection || []);
       const duplicateDscVersion = new Set(opts.duplicateDscVersion || []);
+      const badChecksumRowFor = new Set(opts.badChecksumRowFor || []);
+      const duplicateFieldFor = new Set(opts.duplicateFieldFor || []);
+      const omitSha256 = new Set(opts.omitSha256 || []);
+      const rowMods = { badChecksumRowFor: badChecksumRowFor, duplicateFieldFor: duplicateFieldFor };
       for (const pocket of ['jammy', 'jammy-updates', 'jammy-security']) {
         const fakeLines = [];
         const signedLines = [];
@@ -2523,7 +2538,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
               contents.set(p, Buffer.from(body));
             }
           }
-          let sourcesText = sourcesTextOf(inComp, contents, duplicateDscChecksums, malformedDscChecksums);
+          let sourcesText = sourcesTextOf(inComp, contents, duplicateDscChecksums, malformedDscChecksums, rowMods);
           // duplicateSources repeats a pair's exact stanza a second time
           // in the signed Sources text, naming the same .dsc: the signed
           // index itself carries the duplicate.
@@ -2566,6 +2581,15 @@ test('AppImage: every bundled library ships the copyright file of the package th
             secondSectionLines.push(` ${digestOf(Buffer.from(`second section ${pocket} ${comp}`))} 42 ${comp}/source/OtherSources.xz`);
           }
         }
+        // A pocket with no fixture entries still gets a signed, nonempty
+        // SHA256 section: the parser refuses a missing or empty section as
+        // malformed signed metadata, while a real InRelease always lists its
+        // components. The row names a binary index, a path the verifier
+        // never queries (only source/Sources.xz paths are looked up), so it
+        // keeps the section valid without ever matching.
+        if (signedLines.length === 0 && !omitSha256.has(pocket)) {
+          signedLines.push(` ${digestOf(Buffer.from(`empty ${pocket}`))} 42 main/binary-amd64/Packages.xz`);
+        }
         const identity = wrongIdentity[pocket] || {};
         const clearText = [
           'Origin: Ubuntu',
@@ -2573,8 +2597,9 @@ test('AppImage: every bundled library ships the copyright file of the package th
           `Suite: ${identity.suite ?? pocket}`,
           `Codename: ${identity.codename ?? 'jammy'}`,
           'Components: main universe restricted multiverse',
-          'SHA256:',
-          ...signedLines,
+          // omitSha256 drops the whole SHA256 section from the signed
+          // cleartext: a missing section is malformed signed metadata.
+          ...(omitSha256.has(pocket) ? [] : ['SHA256:', ...signedLines]),
           // After the checksum section, as a real Jammy InRelease can
           // carry it: reading top-level fields must not stop at SHA256.
           ...(byHash ? ['Acquire-By-Hash: yes'] : []),
@@ -2595,7 +2620,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
       // Record the Sources.xz partials present in the work folder at
       // fetch time, so a later snapshot fetch can prove an earlier
       // failed download left nothing behind.
-      'printf "%s|%s\\n" "$url" "$(find "$(dirname "$out")" -maxdepth 1 -name "*.xz.tmp" -printf "%f " 2>/dev/null)" >> "$dir/../worklist"',
+      'printf "%s|%s\\n" "$url" "$(find "$(dirname "$out")" -maxdepth 1 \\( -name "*.xz.tmp" -o -name "dsc-*.tmp" \\) -printf "%f " 2>/dev/null)" >> "$dir/../worklist"',
       'case "$url" in',
       'https://api.launchpad.net/*)',
       '  if [ -f "$dir/api-flaky" ]; then n="$(cat "$dir/api-flaky")"; if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$dir/api-flaky"; echo 502; exit 0; fi; fi',
@@ -3043,8 +3068,10 @@ test('AppImage: every bundled library ships the copyright file of the package th
     run();
     // A second top-level SHA256 section in the signed InRelease is
     // rejected even though the first section matches the served bytes.
+    // The whole file is scanned, so the malformed verdict can name any
+    // component of that pocket, not only the one whose row matched.
     rebuildCurrent({ duplicateInReleaseSection: ['jammy-security/universe'] });
-    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/universe\/source\/Sources\.xz: its entry in the signed InRelease at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/InRelease is malformed/);
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/[a-z]+\/source\/Sources\.xz: its entry in the signed InRelease at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/InRelease is malformed/);
     rebuildCurrent();
     run();
     // A repeated Version field in the .dsc is rejected even when the
@@ -3650,6 +3677,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
         fails(/could not list every library under/);
       } finally {
         fs.chmodSync(path.join(tmpDir, 'app/usr/lib/locked'), 0o755);
+        fs.rmSync(path.join(tmpDir, 'app/usr/lib/locked/libx.so'), { force: true });
       }
     }
     // The release workflow runs it on the AppDir it packs.
@@ -3674,6 +3702,92 @@ test('AppImage: every bundled library ships the copyright file of the package th
     // a same-version PPA build cannot be selected by the version pin.
     assert.strictEqual(workflow.split("official-sources-only: 'true'").length - 1, 2);
     assert.ok(!fs.existsSync(path.join(ROOT, 'src-tauri/scripts/download-appimage-lib-sources.sh')));
+    // A signed InRelease without any SHA256 section is malformed signed
+    // metadata and stops the build, not an ordinary miss eligible for
+    // fallback to another pocket or snapshot.
+    rebuildCurrent({ omitSha256: ['jammy-security'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/[a-z]+\/source\/Sources\.xz: its entry in the signed InRelease at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/InRelease is malformed/);
+    rebuildCurrent();
+    run();
+    // A checksum row with an invalid digest anywhere in the matching
+    // stanza is fatal, as in the release archiver: not only the .dsc row
+    // is validated.
+    rebuildCurrent({ badChecksumRowFor: ['foo'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at .*dists\/jammy-security\/universe\/source\/Sources\.xz: the exact stanza is malformed or duplicated/);
+    rebuildCurrent();
+    run();
+    // A repeated field in the matching stanza (two Directory lines) is
+    // malformed even when the .dsc row would verify.
+    rebuildCurrent({ duplicateFieldFor: ['foo'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at .*dists\/jammy-security\/universe\/source\/Sources\.xz: the exact stanza is malformed or duplicated/);
+    rebuildCurrent();
+    run();
+    // When the current signed chain listed the pair but its pool does not
+    // serve the .dsc, a Launchpad outage must say the chain did not verify
+    // the pair, not that the indexes do not list it.
+    fs.rmSync(path.join(tmpDir, 'dsc/archive/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'));
+    write('dsc/api-flaky', '99');
+    resetFetched();
+    const softThenDown = errorText();
+    assert.match(softThenDown, /the current signed chain did not verify source foo 2:1\.7-0ubuntu1/);
+    assert.doesNotMatch(softThenDown, /absent from every current signed Ubuntu archive index/);
+    assert.match(softThenDown, /is named by the signed Sources .* but is not served there/);
+    assert.match(softThenDown, /Launchpad did not answer/);
+    fs.rmSync(path.join(tmpDir, 'dsc/api-flaky'));
+    rebuildCurrent();
+    run();
+    // A failed .dsc download (404) on the first in-window snapshot leaves
+    // no body in the work folder before the next root is tried, and an open
+    // publication window probes wider than +60s after publication:
+    // measured live on 2026-12-11, the signed snapshot index lists a
+    // still-Published jammy pair only 15 minutes to 6 hours after
+    // date_published, so the +1h snapshot must verify the pair.
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`));
+    const LAG_TS = '20260201T010000Z';
+    buildRepo(`dsc/snapshot/${LAG_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, status: 'Published', date_published: '2026-02-01T00:00:00+00:00', date_superseded: null }],
+    }));
+    resetFetched();
+    fs.rmSync(path.join(tmpDir, 'worklist'), { force: true });
+    const afterFailedDsc = run();
+    assert.match(afterFailedDsc, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${LAG_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${LAG_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`), fetchedNow().join('\n'));
+    for (const line of worklistNow()) {
+      const leftovers = line.split('|')[1] || '';
+      assert.ok(!leftovers.includes('dsc-'), `no failed .dsc body left behind: ${line}`);
+    }
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${LAG_TS}`), { recursive: true });
+    fs.rmSync(path.join(tmpDir, 'worklist'), { force: true });
+    rebuildCurrent();
+    run();
+    // A matching publication whose whole window ends before snapshot
+    // coverage (2023-03-01) is reported as such, never as "Launchpad
+    // lists no publication".
+    rebuildCurrent({ exclude: ['foo'] });
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, date_published: '2023-02-01T00:00:00+00:00', date_superseded: '2023-02-02T00:00:00+00:00' }],
+    }));
+    resetFetched();
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 has a matching publication in the primary archive for jammy, but every publication window ends before Ubuntu snapshot coverage \(2023-03-01\)/);
+    // Control: an open window that straddles coverage verifies at the
+    // first covered timestamp inside the window.
+    buildRepo('dsc/snapshot/20230301T000000Z', [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, status: 'Published', date_published: '2023-01-15T00:00:00+00:00', date_superseded: null }],
+    }));
+    resetFetched();
+    const straddle = run();
+    assert.match(straddle, /^source foo 2:1\.7-0ubuntu1: verified by the archive signature \(jammy-security, snapshot 20230301T000000Z\)$/m);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, 'dsc/snapshot/20230301T000000Z'), { recursive: true });
+    rebuildCurrent();
+    run();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
