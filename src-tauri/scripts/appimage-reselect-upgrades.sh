@@ -26,6 +26,15 @@ sudo dpkg --configure -a || true
 #    configured repositories are not consulted and cannot fail the step.
 bash "$action_helper" update-official
 
+# The AppImage notices gate later in this job must validate against the
+# same official list the recovery used, so a pin the retry installed is
+# never rejected by a candidate read from the full source list. The path
+# travels as one value: a space in RUNNER_TEMP must not split it.
+if [ -n "${GITHUB_ENV:-}" ]; then
+  printf 'AEROFTP_APT_OFFICIAL_SOURCELIST=%s\n' \
+    "$(bash "$action_helper" official-list-path)" >> "$GITHUB_ENV"
+fi
+
 # 3. Bounded repair of an interrupted upgrade against the refreshed
 #    official sources only, through the same helper the install path uses
 #    (same generated source list, isolated -official archive directory),

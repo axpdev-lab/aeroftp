@@ -225,7 +225,13 @@ install)
       )
     fi
     if [ "${APT_SKIP_UPDATE:-false}" != 'true' ]; then
-      apt-get update "${opts[@]}" "${official_opts[@]}"
+      if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
+        # As in update-official: refreshing the reduced list must not erase
+        # the cached indexes of the unrelated configured sources.
+        apt-get update --no-list-cleanup "${opts[@]}" "${official_opts[@]}"
+      else
+        apt-get update "${opts[@]}"
+      fi
     fi
     apt-get install -y --no-install-recommends "${opts[@]}" "${official_opts[@]}" \
       -o Dir::Cache::archives="$APT_ARCHIVES/" \

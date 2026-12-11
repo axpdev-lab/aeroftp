@@ -20,6 +20,7 @@ key, with a strict loader that rejects duplicate keys, and fails clearly when
 PyYAML is unavailable instead of falling back to key order or regex.
 """
 from pathlib import Path
+import json
 import os
 import re
 import subprocess
@@ -657,7 +658,7 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertNotIn("--no-pre-depends", run, "the closure keeps the Pre-Depends edges, so a bundled library owner reachable only through Pre-Depends still gets its pin")
         self.assertIn("APT_OFFICIAL_SOURCES_ONLY", run, "in the official-only recovery the selection must read the same generated official source list as the refresh, repair and retry")
         self.assertIn("official-list-path", run, "the selector gets the generated official list path from the apt-install helper")
-        self.assertIn("AEROFTP_APT_CACHE_OPTS", run, "the selector passes the official source options to the shared apt-cache policy lookup")
+        self.assertIn('export AEROFTP_APT_OFFICIAL_SOURCELIST="$official_sourcelist"', run, "the selector passes the official source list as one path (space-safe) to the shared apt-cache policy lookup")
         self.assertIn("${db:Status-Abbrev}", run)
         self.assertIn("${binary:Package}", run, "the pin must keep the architecture qualifier")
         self.assertIn('is in dpkg state $bad_state, not a clean installed state', run, "an incomplete installed package must fail the selection")
@@ -1582,6 +1583,60 @@ class TestAppImageDependencyResolver(unittest.TestCase):
                 self.assertIn(f"mirror+file:/etc/apt/apt-mirrors.txt {pocket}", official_list)
             self.assertEqual(output.read_text(encoding="utf-8"), "packages=libolder=1.1 libsecurity=1.1\n")
 
+    def test_official_list_path_with_a_space_stays_one_apt_argument(self):
+        """A RUNNER_TEMP containing a space must not split the generated
+        official source list path: the depends closure and every policy
+        lookup must each receive the full
+        -o Dir::Etc::sourcelist=<path with space> as one argv element
+        (asserted on the recorded argv, not on a space-joined log line).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "runner temp with space"
+            root.mkdir()
+            output, env = self.fixture(root)
+            bin_dir = root / "bin"
+            record = root / "argv.jsonl"
+            apt_cache = bin_dir / "apt-cache"
+            apt_cache.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "with open(os.environ['APT_CACHE_ARGV_LOG'], 'a') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "args = sys.argv[1:]\n"
+                "while args and args[0] == '-o':\n"
+                "    args = args[2:]\n"
+                "if args and args[0] == 'depends':\n"
+                "    print('libolder')\n"
+                "    sys.exit(0)\n"
+                "pkg = args[-1]\n"
+                "print(f'{pkg}:')\n"
+                "print('  Installed: 1.0')\n"
+                "print('  Candidate: 1.1')\n"
+                "print('  Version table:')\n"
+                "print(' *** 1.1 500')\n"
+                "print('        500 mirror+file:/etc/apt/apt-mirrors.txt jammy-updates/main amd64 Packages')\n"
+                "print('     1.0 500')\n"
+                "print('        500 mirror+file:/etc/apt/apt-mirrors.txt jammy/main amd64 Packages')\n"
+                "print('        100 /var/lib/dpkg/status')\n",
+                encoding="utf-8",
+            )
+            apt_cache.chmod(0o755)
+            env["APT_OFFICIAL_SOURCES_ONLY"] = "true"
+            env["RUNNER_TEMP"] = str(root)
+            env["APT_CACHE_ARGV_LOG"] = str(record)
+            done = self.run_resolver(env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            expected_opt = f"Dir::Etc::sourcelist={root}/apt-official-sources.list"
+            self.assertIn(" ", expected_opt)
+            calls = [json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(calls)
+            for argv in calls:
+                self.assertIn(expected_opt, argv, argv)
+                self.assertIn("Dir::Etc::sourceparts=", argv, argv)
+            self.assertTrue(any("depends" in argv for argv in calls), "the closure lookup must carry the official options too")
+            self.assertTrue(any("policy" in argv for argv in calls))
+            self.assertEqual(output.read_text(encoding="utf-8"), "packages=libolder=1.1\n")
+
 
 class TestAppImageReselectRecovery(unittest.TestCase):
     """Behavioral tests for src-tauri/scripts/appimage-reselect-upgrades.sh
@@ -1668,6 +1723,21 @@ class TestAppImageReselectRecovery(unittest.TestCase):
             self.assertIn("-o Dir::Cache::archives=", repair)
             self.assertIn("-official/", repair, "the repair must use the isolated official archive directory")
             self.assertEqual(calls[-4:], ["dpkg --configure -a", "dpkg --audit", "selector-ran", "selector-official true"])
+
+    def test_recovery_publishes_the_official_list_path_for_the_notices_gate(self):
+        """After the official refresh the recovery must append the generated
+        official source list path to GITHUB_ENV as one value, so the later
+        AppImage notices gate validates candidates against exactly the list
+        the retry install used (a space in the path must not split it)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_file = root / "github_env"
+            env_file.touch()
+            done, calls = self.run_recovery(root, GITHUB_ENV=str(env_file))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("selector-ran", calls)
+            lines = env_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines, [f"AEROFTP_APT_OFFICIAL_SOURCELIST={root}/apt-official-sources.list"], lines)
 
     def test_a_failing_audit_with_empty_output_stops_the_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:

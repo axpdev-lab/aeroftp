@@ -513,6 +513,25 @@ class OnlyUpgradeInput(unittest.TestCase):
         self.assertNotIn("ppa", sourcelist_text.lower())
         self.assertNotIn("launchpadcontent", sourcelist_text)
 
+    def test_official_refresh_keeps_unrelated_apt_indexes(self):
+        """An official-sources-only install that also refreshes must pass
+        --no-list-cleanup to apt-get update, exactly as update-official
+        does, so the reduced list cannot erase the cached indexes of the
+        unrelated configured sources; the unrestricted refresh keeps the
+        default list cleanup."""
+        calls, _, _ = self.run_real_composite_install(
+            "true", skip_update="false", packages="libolder=1.1", official_sources_only="true"
+        )
+        updates = [call for call in calls if call.startswith("update ")]
+        self.assertEqual(len(updates), 1, calls)
+        self.assertIn("--no-list-cleanup", updates[0].split(), calls)
+        calls, _, _ = self.run_real_composite_install(
+            "true", skip_update="false", packages="libolder=1.1", official_sources_only="false"
+        )
+        updates = [call for call in calls if call.startswith("update ")]
+        self.assertEqual(len(updates), 1, calls)
+        self.assertNotIn("--no-list-cleanup", updates[0].split(), calls)
+
     def test_inherited_official_overrides_cannot_touch_a_sentinel_sourcelist(self):
         with tempfile.TemporaryDirectory() as sentinel_root:
             sentinel = Path(sentinel_root) / "sentinel.list"
@@ -564,12 +583,22 @@ class OnlyUpgradeInput(unittest.TestCase):
         script = SCRIPT.read_text(encoding="utf-8")
         lines = script.splitlines()
         update_lines = [idx for idx, line in enumerate(lines) if "apt-get update" in line]
-        self.assertEqual(len(update_lines), 2, lines)
+        self.assertEqual(len(update_lines), 3, lines)
         install_block = script.split("\ninstall)", 1)[1].split("\nfinish)", 1)[0]
-        install_updates = [line for line in install_block.splitlines() if "apt-get update" in line]
-        self.assertEqual(len(install_updates), 1, install_block)
-        install_idx = lines.index(install_updates[0])
-        self.assertIn("APT_SKIP_UPDATE", lines[install_idx - 1], lines)
+        install_lines = install_block.splitlines()
+        install_updates = [line for line in install_lines if "apt-get update" in line]
+        self.assertEqual(len(install_updates), 2, install_block)
+        # Both install-phase updates sit behind the same skip-update guard.
+        guard_idx = next(i for i, line in enumerate(install_lines) if "APT_SKIP_UPDATE" in line)
+        update_idxs = [i for i, line in enumerate(install_lines) if "apt-get update" in line]
+        self.assertTrue(all(i > guard_idx for i in update_idxs), install_block)
+        # The official-sources-only refresh carries --no-list-cleanup so the
+        # reduced list cannot erase unrelated cached indexes; the unrestricted
+        # refresh keeps apt's default list cleanup.
+        self.assertIn("--no-list-cleanup", install_updates[0], install_block)
+        self.assertIn("official_opts", install_updates[0], install_block)
+        self.assertNotIn("--no-list-cleanup", install_updates[1], install_block)
+        self.assertNotIn("official_opts", install_updates[1], install_block)
         # The second update is the official-only refresh subcommand, guarded by
         # its own APT_OFFICIAL_SOURCES_ONLY check and carrying the generated
         # official source list options.

@@ -18,7 +18,9 @@ apt_source_opts=()
 if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
   official_sourcelist="$(bash "$here/../../.github/actions/apt-install/apt-install.sh" official-list-path)"
   apt_source_opts=(-o "Dir::Etc::sourcelist=$official_sourcelist" -o Dir::Etc::sourceparts=)
-  export AEROFTP_APT_CACHE_OPTS="${apt_source_opts[*]}"
+  # One path, not a joined option string: a space in RUNNER_TEMP must not
+  # split the list path for the policy lookups in candidate_of.
+  export AEROFTP_APT_OFFICIAL_SOURCELIST="$official_sourcelist"
 fi
 roots=(
   libwebkit2gtk-4.1-dev

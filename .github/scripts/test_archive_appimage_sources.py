@@ -1747,7 +1747,19 @@ class ArchiveAppImageSources(unittest.TestCase):
         self.sign_inrelease(doubled_path, inrelease, 'good')
         self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
         result = self.run_script()
-        self.refused(result, r'has 2 SHA256 fields')
+        self.refused(result, r'has 2 SHA256 fields|repeats a top-level field')
+
+    def test_a_signed_sources_stanza_with_a_repeated_directory_is_refused(self):
+        # A signed Sources stanza repeating a top-level field (two
+        # Directory lines for the exact pair, say) is malformed: the
+        # archiver must refuse it, never let the second value win, even
+        # when files at that directory would match the signed checksums.
+        self.publish_source('libxi', '2:1.8-1build1', {'libxi_1.8.orig.tar.gz': b'xi orig'})
+        entry = self.current_entry('libxi', '2:1.8-1build1')
+        entry['directory'] = f'{entry["directory"]}\nDirectory: pool/main/libx/libxi-other'
+        self.refresh_current()
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        self.refused(self.run_script(), r'lists libxi 2:1\.8-1build1 twice or in a stanza with a repeated field')
 
     def test_date_removed_ends_the_window_of_a_superseded_publication_without_date_superseded(self):
         # Superseded with date_removed but no date_superseded: the window

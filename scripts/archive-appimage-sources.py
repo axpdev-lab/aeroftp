@@ -284,28 +284,35 @@ def pockets_for(series: str) -> tuple[str, ...]:
     return (series, f'{series}-updates', f'{series}-security')
 
 
-def parse_stanzas(text: str) -> list[dict[str, list[str]]]:
-    """Deb822 stanzas of `text`: field names lowercased, continuation lines
-    joined to their field. Used only for the verified InRelease cleartext
-    and for a Sources index whose hash the cleartext signed."""
-    stanzas: list[dict[str, list[str]]] = []
+def parse_stanzas(text: str) -> list[tuple[dict[str, list[str]], bool]]:
+    """Deb822 stanzas of `text` as (fields, duplicate) pairs: field names
+    lowercased, continuation lines joined to their field. `duplicate` is
+    True when any top-level field repeats in the stanza, which Debian
+    control syntax does not permit: the callers refuse such a stanza
+    instead of letting the last value win silently. Used only for the
+    verified InRelease cleartext and for a Sources index whose hash the
+    cleartext signed."""
+    stanzas: list[tuple[dict[str, list[str]], bool]] = []
     current: dict[str, list[str]] = {}
+    duplicate = False
     field: str | None = None
     for line in text.splitlines():
         if not line.strip():
             if current:
-                stanzas.append(current)
-            current, field = {}, None
+                stanzas.append((current, duplicate))
+            current, field, duplicate = {}, None, False
         elif line[0] in ' \t' and field:
             current[field].append(line.strip())
         elif ':' in line:
             key, _, value = line.partition(':')
             field = key.strip().lower()
+            if field in current:
+                duplicate = True
             current[field] = [value.strip()] if value.strip() else []
         else:
             field = None
     if current:
-        stanzas.append(current)
+        stanzas.append((current, duplicate))
     return stanzas
 
 
@@ -370,7 +377,12 @@ def check_inrelease_identity(text: str, url: str, pocket: str, series: str) -> N
     correctly signed file for another series or pocket never supplies
     hashes here."""
     stanzas = parse_stanzas(text)
-    first = stanzas[0] if stanzas else {}
+    first = stanzas[0][0] if stanzas else {}
+    if stanzas and stanzas[0][1]:
+        raise Refused(
+            f'the verified InRelease at {url} repeats a top-level field in its signed stanza: '
+            f'a valid signature does not make a duplicated field valid'
+        )
     suite = ' '.join(first.get('suite', [])).strip()
     codename = ' '.join(first.get('codename', [])).strip()
     if suite != pocket or codename != series:
@@ -435,10 +447,12 @@ def inrelease_hashes(text: str, root: str, pocket: str) -> dict[str, tuple[str, 
     if sha256_fields > 1:
         raise Refused(f'the verified InRelease at {url} has {sha256_fields} SHA256 fields: duplicate field refused')
     stanzas = parse_stanzas(text)
-    if not stanzas or 'sha256' not in stanzas[0]:
+    if not stanzas or 'sha256' not in stanzas[0][0]:
         raise Refused(f'the verified InRelease at {url} has no SHA256 field')
+    if stanzas[0][1]:
+        raise Refused(f'the verified InRelease at {url} repeats a top-level field in its signed stanza')
     hashes: dict[str, tuple[str, int]] = {}
-    for entry in stanzas[0]['sha256']:
+    for entry in stanzas[0][0]['sha256']:
         parts = entry.split()
         if len(parts) != 3 or not re.fullmatch(r'[0-9a-f]{64}', parts[0]) or not parts[1].isdigit():
             raise Refused(f'cannot read this SHA256 line of the verified InRelease at {url}: {entry!r}')
@@ -457,7 +471,7 @@ def acquire_by_hash(text: str) -> bool:
     stanzas = parse_stanzas(text)
     if not stanzas:
         return False
-    return ' '.join(stanzas[0].get('acquire-by-hash', [])).strip().lower() == 'yes'
+    return ' '.join(stanzas[0][0].get('acquire-by-hash', [])).strip().lower() == 'yes'
 
 
 def verified_sources(
@@ -529,10 +543,20 @@ def verified_sources(
         detail = ' '.join(done.stderr.decode('utf-8', errors='replace').split())
         raise Refused(f'cannot decompress Sources.xz at {url} with xz -dc' + (f': {detail}' if detail else ''))
     parsed: dict[tuple[str, str], dict[str, list[str]] | None] = {}
-    for stanza in parse_stanzas(done.stdout.decode('utf-8', errors='replace')):
-        pair = (' '.join(stanza.get('package', [])).strip(), ' '.join(stanza.get('version', [])).strip())
-        if pair[0] and pair[1]:
-            parsed[pair] = None if pair in parsed else stanza
+    for stanza, duplicate in parse_stanzas(done.stdout.decode('utf-8', errors='replace')):
+        package = stanza.get('package', [''])[0].strip()
+        version = stanza.get('version', [''])[0].strip()
+        if not package or not version:
+            continue
+        pair = (package, version)
+        # A stanza with a repeated top-level field (two Package or two
+        # Directory lines, say) is malformed, exactly as in the shell
+        # verifier: map the pair to None so the caller refuses it instead
+        # of letting the last value win silently.
+        if pair in parsed or duplicate:
+            parsed[pair] = None
+        else:
+            parsed[pair] = stanza
     SOURCES_CACHE[key] = parsed
     return parsed
 
@@ -619,7 +643,7 @@ def iter_located_in_root(
             stanza = sources[(source, version)]
             label = pocket if root == ARCHIVE else f'{pocket} at {root}'
             if stanza is None:
-                raise Refused(f'the signed Sources index of {pocket} lists {source} {version} twice')
+                raise Refused(f'the signed Sources index of {pocket} lists {source} {version} twice or in a stanza with a repeated field')
             directory, checksums = signed_stanza(stanza, source, version, label)
             pocket_matched = True
             yield pocket, directory, component, checksums

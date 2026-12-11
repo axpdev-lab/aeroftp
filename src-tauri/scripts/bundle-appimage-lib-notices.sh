@@ -312,6 +312,7 @@ for suffix in ("-updates", "-security"):
         codename = pocket[: -len(suffix)]
         break
 fields = {}
+seen_identity = set()
 try:
     with open(sys.argv[1], encoding="utf-8", errors="strict") as f:
         lines = f.read().splitlines()
@@ -324,7 +325,15 @@ for line in lines:
         continue
     if ":" in line:
         name, value = line.split(":", 1)
-        fields[name.strip().lower()] = value.strip()
+        key = name.strip().lower()
+        # Debian control syntax permits only one instance of each field
+        # per stanza: a signed InRelease repeating Suite or Codename is
+        # malformed, and a valid signature does not make it valid.
+        if key in ("suite", "codename"):
+            if key in seen_identity:
+                sys.exit(2)
+            seen_identity.add(key)
+        fields[key] = value.strip()
 sys.exit(0 if fields.get("suite") == pocket and fields.get("codename") == codename else 1)
 PY
 }
@@ -462,9 +471,13 @@ def stanzas(text):
             if current in fields:
                 # Debian control syntax permits only one instance of a
                 # field per stanza: a second top-level field with the
-                # same name makes the stanza malformed.
+                # same name makes the stanza malformed. Every value is
+                # kept anyway, so the identity check below can still see
+                # that this malformed stanza names the requested pair.
                 duplicate = True
-            fields[current] = [value.strip()] if value.strip() else []
+                fields[current].append(value.strip())
+            else:
+                fields[current] = [value.strip()] if value.strip() else []
         else:
             current = None
     yield from flush()
@@ -488,7 +501,10 @@ except (OSError, UnicodeError):
 src, ver, dsc_file = sys.argv[2], sys.argv[3], sys.argv[4]
 matched = None
 for fields, duplicate in stanzas(text):
-    if one(fields, "package") != src or one(fields, "version") != ver:
+    # Match on any identity value, not only the last: a malformed stanza
+    # that repeats Package but still names the requested pair must be
+    # rejected below, not skipped here as an ordinary miss.
+    if src not in (fields.get("package") or []) or ver not in (fields.get("version") or []):
         continue
     # A signed Sources index with two exact Package/Version stanzas is
     # malformed for this pair, even when the first stanza names a .dsc
@@ -603,9 +619,11 @@ PY
 # (snapshot.ubuntu.com serves the latest available state there). Exit 1
 # when no entry qualifies, 2 when the file is no publication list, 3
 # when a matching publication exists but its dates are missing or
-# unusable, so no candidate can be named for it, and 7 when a matching
-# publication has usable dates but every window ends before snapshot
-# coverage, so the publication exists yet no signed snapshot can verify it.
+# unusable, so no candidate can be named for it, 7 when a matching
+# publication has usable dates but its window ends before snapshot
+# coverage, so the publication exists yet no signed snapshot can verify
+# it, and 8 when a matching publication's window opens only in the
+# future, so no snapshot candidate can be named for it yet.
 lp_candidates() {
     python3 - "$1" "$2" "$3" "$4" <<'PY'
 import json
@@ -631,7 +649,10 @@ try:
         entries = json.load(f)["entries"]
     if not isinstance(entries, list):
         raise TypeError("entries is not a list")
-except (OSError, ValueError, KeyError, TypeError, AttributeError):
+# RecursionError: a response nested past Python's JSON limit is an
+# unreadable page (exit 2), exactly as in the release archiver, never a
+# "no matching publication" (exit 1).
+except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
     sys.exit(2)
 src, ver, series = sys.argv[2], sys.argv[3], sys.argv[4]
 pockets = {
@@ -648,6 +669,8 @@ seen = set()
 printed = False
 matching_unusable = False
 matching_dated = False
+matching_outside = False
+matching_future = False
 now = datetime.now(timezone.utc)
 for entry in entries:
     if not isinstance(entry, dict):
@@ -724,6 +747,15 @@ for entry in entries:
                 matching_unusable = True
                 continue
             window_end = last_whole + timedelta(seconds=1)
+        # A window that ends before snapshot coverage cannot be verified
+        # by any signed snapshot (exit 7); a window that opens only in
+        # the future cannot either (exit 8), and the two must not share
+        # a status: the future-time guard below discards every candidate
+        # of such a window.
+        if last_whole is not None and last_whole < snapshot_coverage_start:
+            matching_outside = True
+        if first_whole > now:
+            matching_future = True
         # Clamp the start to snapshot coverage before every offset, as
         # the Python archiver does: a bounded window that opens before
         # 1 March 2023 but ends inside coverage computes its midpoint
@@ -782,7 +814,7 @@ for entry in entries:
         seen.add(key)
         print(f"{stamp}\t{pocket}")
         printed = True
-sys.exit(0 if printed else 3 if matching_unusable else 7 if matching_dated else 1)
+sys.exit(0 if printed else 3 if matching_unusable else 8 if matching_future else 7 if matching_outside else 3 if matching_dated else 1)
 PY
 }
 
@@ -824,7 +856,8 @@ import sys
 try:
     with open(sys.argv[1], encoding="utf-8") as f:
         data = json.load(f)
-except (OSError, ValueError, AttributeError):
+# RecursionError: an unreadable page is exit 2, never "no next page" (1).
+except (OSError, ValueError, AttributeError, RecursionError):
     sys.exit(2)
 if not isinstance(data, dict):
     sys.exit(2)
@@ -926,6 +959,12 @@ verify_chain() {
             if [ "$st" -eq 1 ]; then
                 # No such page: remove any staged bytes before moving on.
                 rm -f -- "$tmp_in"
+                # A pocket whose InRelease is not served was not read at
+                # all: record it as a soft failure, so a later "absent"
+                # verdict can say the pocket was unread, not verified
+                # empty. A complete later pocket or snapshot still
+                # succeeds above.
+                first_transient="${first_transient:-source $src $srcver: the signed Ubuntu archive chain did not read $inrelease_url: that InRelease is not served}"
                 continue
             fi
             if [ "$st" -ne 0 ]; then
@@ -947,9 +986,15 @@ verify_chain() {
                 *-updates) expected_codename="${expected_codename%-updates}" ;;
                 *-security) expected_codename="${expected_codename%-security}" ;;
             esac
-            if ! inrelease_identity "$clear_tmp" "$pocket"; then
+            identity_status=0
+            inrelease_identity "$clear_tmp" "$pocket" || identity_status=$?
+            if [ "$identity_status" -ne 0 ]; then
                 rm -f -- "$tmp_in" "$clear_tmp"
-                CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $inrelease_url: its signed Suite and Codename do not match the requested pocket $pocket and series $expected_codename"
+                if [ "$identity_status" -eq 2 ]; then
+                    CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $inrelease_url: its signed InRelease repeats a Suite or Codename field"
+                else
+                    CHAIN_PROBLEM="source $src $srcver: the signed Ubuntu archive chain is broken at $inrelease_url: its signed Suite and Codename do not match the requested pocket $pocket and series $expected_codename"
+                fi
                 CHAIN_HARD=1
                 return 2
             fi
@@ -1170,6 +1215,50 @@ fi
 DSC_LIVE=0
 DSC_FROM_CACHE=0
 
+# Try the snapshot candidates in $1 (newline-separated "stamp<TAB>pocket"
+# lines) for source $2 version $3, in order. Sets TRY_OK=1 with
+# FOUND_POCKET/FOUND_TS when one verifies, TRY_HARD=1 with
+# TRY_HARD_PROBLEM when the signed chain is broken at once (which must
+# stop any later candidate), and otherwise TRY_TRIED (the roots tried)
+# and TRY_PROBLEM (the last soft chain problem).
+try_snapshot_candidates() {
+    TRY_OK=0 TRY_HARD=0 TRY_TRIED="" TRY_PROBLEM="" FOUND_POCKET="" FOUND_TS=""
+    local cand_ts="" cand_pocket="" snap_status=0 pocket_try=""
+    local try_pockets=()
+    while IFS=$'\t' read -r cand_ts cand_pocket; do
+        [ -n "$cand_ts" ] || continue
+        TRY_TRIED="${TRY_TRIED:+$TRY_TRIED }$SNAPSHOT_BASE_PREFIX/$cand_ts/"
+        try_pockets=("$cand_pocket")
+        for pocket_try in "${SERIES_POCKETS[@]}"; do
+            [ "$pocket_try" = "$cand_pocket" ] || try_pockets+=("$pocket_try")
+        done
+        # Advancing to this snapshot timestamp prunes the decompressed
+        # indexes of inactive snapshot roots; every pocket tried below
+        # shares this active root.
+        prune_inactive_snapshot_indexes "snapshot-$cand_ts"
+        snap_status=0
+        verify_chain "$SNAPSHOT_BASE_PREFIX/$cand_ts" "snapshot-$cand_ts" "$2" "$3" "${try_pockets[@]}" || snap_status=$?
+        if [ "$snap_status" -eq 0 ]; then
+            TRY_OK=1
+            FOUND_POCKET="$CHAIN_POCKET"
+            FOUND_TS="$cand_ts"
+            return 0
+        elif [ "$snap_status" -eq 2 ] && [ "$CHAIN_HARD" -eq 1 ]; then
+            # A broken signed chain is fatal at once: a bad signature, a
+            # Suite or Codename mismatch, malformed signed data or a hash
+            # or size mismatch must not fall through to a later snapshot.
+            # Only missing or transient downloads and a 404 or 410 pool
+            # file (soft) may advance to the next candidate.
+            TRY_HARD=1
+            TRY_HARD_PROBLEM="$CHAIN_PROBLEM"
+            return 0
+        elif [ "$snap_status" -eq 2 ]; then
+            TRY_PROBLEM="$CHAIN_PROBLEM"
+        fi
+    done <<< "$1"
+    return 0
+}
+
 # Sets DSC_PROBLEM: empty when the source version is verified through the
 # signed Ubuntu archive chain, else why not, naming the failed chain link.
 # Each source version is checked once (in this shell, not a subshell, so
@@ -1226,17 +1315,21 @@ dsc_problem() {
             elif [ "$api_status" -ne 0 ]; then
                 problem="$absent_lead, and Launchpad did not answer (its API $api_url), so the signed chain cannot be checked: the build stops; run it again when Launchpad answers"
             else
-                local cand="" cand_status=0
+                local cand="" cand_status=0 snap_ok=0
+                local tried="" last_chain_problem="" last_chain_hard_problem=""
                 # Follow next_collection_link for at most five pages, applying
                 # the same lp_candidates filters and dates to every page and
-                # collecting their candidates in page order.
+                # collecting their candidates in page order. Each page's
+                # candidates are tried before the next page is fetched, so a
+                # complete signed snapshot from an earlier page never waits
+                # for the retries of a page it does not need.
                 # Pagination failure is tracked apart from candidate and
                 # snapshot resolution: lp_incomplete_reason names the
                 # page and the outcome only (never a followed link,
                 # which can carry credentials), and is reported only
                 # when no collected candidate verifies. A complete
                 # signed snapshot from an earlier page still succeeds.
-                local lp_url="$api_url" lp_next="" lp_rebuilt="" lp_page_cand="" lp_page_status=0 lp_fetch_status=0 lp_next_status=0 lp_malformed=0 lp_unusable=0 lp_outside=0 lp_pages=0 lp_capped=0 lp_next_bad=0 lp_incomplete_reason=""
+                local lp_url="$api_url" lp_next="" lp_rebuilt="" lp_page_cand="" lp_page_status=0 lp_fetch_status=0 lp_next_status=0 lp_malformed=0 lp_unusable=0 lp_outside=0 lp_future=0 lp_pages=0 lp_capped=0 lp_next_bad=0 lp_incomplete_reason=""
                 while [ -n "$lp_url" ] && [ "$lp_pages" -lt 5 ]; do
                     lp_pages=$((lp_pages + 1))
                     if [ "$lp_pages" -gt 1 ]; then
@@ -1265,6 +1358,22 @@ $lp_page_cand"
                                 else
                                     cand="$lp_page_cand"
                                 fi
+                                # Try this page's candidates now, before any
+                                # later page is fetched.
+                                try_snapshot_candidates "$lp_page_cand" "$src" "$srcver"
+                                tried="$tried$TRY_TRIED"
+                                if [ "$TRY_OK" -eq 1 ]; then
+                                    snap_ok=1
+                                    via="snapshot"
+                                    found_pocket="$FOUND_POCKET"
+                                    found_ts="$FOUND_TS"
+                                    break
+                                fi
+                                if [ "$TRY_HARD" -eq 1 ]; then
+                                    last_chain_hard_problem="$TRY_HARD_PROBLEM"
+                                    break
+                                fi
+                                last_chain_problem="$TRY_PROBLEM"
                             fi
                             ;;
                         2)
@@ -1273,6 +1382,7 @@ $lp_page_cand"
                             ;;
                         3) lp_unusable=1 ;;
                         7) lp_outside=1 ;;
+                        8) lp_future=1 ;;
                     esac
                     if [ "$lp_page_status" -eq 2 ]; then
                         break
@@ -1320,6 +1430,8 @@ $lp_page_cand"
                     cand_status=6
                 elif [ "$lp_unusable" -eq 1 ]; then
                     cand_status=3
+                elif [ "$lp_future" -eq 1 ]; then
+                    cand_status=8
                 elif [ "$lp_outside" -eq 1 ]; then
                     cand_status=7
                 else
@@ -1345,60 +1457,29 @@ $lp_page_cand"
                 elif [ "$cand_status" -eq 7 ]; then
                     problem="source $src $srcver has a matching publication in the primary archive for $SERIES, but every publication window ends before Ubuntu snapshot coverage (2023-03-01), so no signed snapshot can verify it ($api_url)"
                     [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
+                elif [ "$cand_status" -eq 8 ]; then
+                    problem="source $src $srcver has a matching publication in the primary archive for $SERIES, but its publication window opens only in the future, so no signed snapshot can verify it yet ($api_url)"
+                    [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
                 elif [ "$cand_status" -ne 0 ]; then
                     problem="$absent_lead, and the Launchpad answer at $api_url is not a publication list, so the signed chain cannot be checked"
-                else
-                    local tried="" last_chain_problem="" last_chain_hard_problem="" snap_ok=0 cand_ts="" cand_pocket="" snap_status=0 pocket_try=""
-                    local try_pockets=()
-                    while IFS=$'\t' read -r cand_ts cand_pocket; do
-                        [ -n "$cand_ts" ] || continue
-                        tried="${tried:+$tried }$SNAPSHOT_BASE_PREFIX/$cand_ts/"
-                        try_pockets=("$cand_pocket")
-                        for pocket_try in "${SERIES_POCKETS[@]}"; do
-                            [ "$pocket_try" = "$cand_pocket" ] || try_pockets+=("$pocket_try")
-                        done
-                        # Advancing to this snapshot timestamp prunes the
-                        # decompressed indexes of inactive snapshot roots;
-                        # every pocket tried below shares this active root.
-                        prune_inactive_snapshot_indexes "snapshot-$cand_ts"
-                        snap_status=0
-                        verify_chain "$SNAPSHOT_BASE_PREFIX/$cand_ts" "snapshot-$cand_ts" "$src" "$srcver" "${try_pockets[@]}" || snap_status=$?
-                        if [ "$snap_status" -eq 0 ]; then
-                            via="snapshot"
-                            found_pocket="$CHAIN_POCKET"
-                            found_ts="$cand_ts"
-                            snap_ok=1
-                            break
-                        elif [ "$snap_status" -eq 2 ] && [ "$CHAIN_HARD" -eq 1 ]; then
-                            # A broken signed chain is fatal at once: a bad
-                            # signature, a Suite or Codename mismatch, malformed
-                            # signed data or a hash or size mismatch must not
-                            # fall through to a later snapshot. Only missing
-                            # or transient downloads and a 404 or 410 pool file
-                            # (soft above) may advance to the next candidate.
-                            last_chain_hard_problem="$CHAIN_PROBLEM"
-                            break
-                        elif [ "$snap_status" -eq 2 ]; then
-                            last_chain_problem="$CHAIN_PROBLEM"
-                        fi
-                    done <<< "$cand"
-                    if [ "$snap_ok" -ne 1 ]; then
-                        if [ -n "$last_chain_hard_problem" ]; then
-                            problem="source $src $srcver was published in a primary archive publication window for $SERIES, but no in-window signed snapshot verified it (tried $tried): $last_chain_hard_problem"
-                        elif [ -n "$last_chain_problem" ]; then
-                            problem="source $src $srcver was published in a primary archive publication window for $SERIES, but no in-window signed snapshot verified it (tried $tried): $last_chain_problem"
-                        else
-                            problem="source $src $srcver was published in a primary archive publication window for $SERIES, but it is absent from the snapshots tried (tried $tried): the signed snapshot chain is broken or absent, so the build stops"
-                        fi
-                        # No collected candidate verified: name the
-                        # incomplete pagination too, when a later page
-                        # was never read. A complete page-one snapshot
-                        # keeps its success above without this reason.
-                        if [ -n "$lp_incomplete_reason" ]; then
-                            problem="$problem; the Launchpad publication search did not complete (Launchpad $lp_incomplete_reason), so later pages were not read"
-                        fi
-                        [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
+                elif [ "$snap_ok" -ne 1 ]; then
+                    # Every collected candidate was already tried inside the
+                    # pagination loop, before any later page was fetched.
+                    if [ -n "$last_chain_hard_problem" ]; then
+                        problem="source $src $srcver was published in a primary archive publication window for $SERIES, but no in-window signed snapshot verified it (tried $tried): $last_chain_hard_problem"
+                    elif [ -n "$last_chain_problem" ]; then
+                        problem="source $src $srcver was published in a primary archive publication window for $SERIES, but no in-window signed snapshot verified it (tried $tried): $last_chain_problem"
+                    else
+                        problem="source $src $srcver was published in a primary archive publication window for $SERIES, but it is absent from the snapshots tried (tried $tried): the signed snapshot chain is broken or absent, so the build stops"
                     fi
+                    # No collected candidate verified: name the incomplete
+                    # pagination too, when a later page was never read. A
+                    # complete page-one snapshot keeps its success above
+                    # without this reason.
+                    if [ -n "$lp_incomplete_reason" ]; then
+                        problem="$problem; the Launchpad publication search did not complete (Launchpad $lp_incomplete_reason), so later pages were not read"
+                    fi
+                    [ -n "$soft_current" ] && problem="$problem; the current chain already failed at $soft_current"
                 fi
             fi
             rm -f -- "$body"
