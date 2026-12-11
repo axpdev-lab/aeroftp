@@ -44909,12 +44909,7 @@ async fn cmd_export_rclone(
             // root folder is unknown, a crypt name already taken).
             let mut skipped = collected.skipped.clone();
             skipped.extend(unreadable.iter().cloned());
-            skipped.extend(
-                outcome
-                    .skipped
-                    .iter()
-                    .map(|s| (s.name.clone(), s.reason.clone())),
-            );
+            let (skipped, warnings) = rclone_export_report(skipped, &outcome);
             if outcome.exported == 0 {
                 // Nothing usable was written. This used to print a success
                 // envelope and exit 0, while the adjacent "nothing selected"
@@ -44929,7 +44924,7 @@ async fn cmd_export_rclone(
                 outcome.exported,
                 &target_path,
                 &skipped,
-                &[],
+                &warnings,
             );
             0
         }
@@ -47731,6 +47726,28 @@ fn classify_keystore_error(err: &ftp_client_gui_lib::keystore_export::KeystoreEx
         // useful, so they say nothing rather than something false.
         E::Serialization(_) | E::Encryption(_) => 99,
     }
+}
+
+/// The refusals and the warnings an rclone export reports, as the GUI reads
+/// them through `into_export_parts`: `skipped` (profiles this command left
+/// out) plus the exporter's own refusals, and the profiles it exported
+/// without part of what they hold, such as a start folder it left out.
+fn rclone_export_report(
+    mut skipped: Vec<(String, String)>,
+    outcome: &ftp_client_gui_lib::rclone_import::RcloneExportOutcome,
+) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    skipped.extend(
+        outcome
+            .skipped
+            .iter()
+            .map(|s| (s.name.clone(), s.reason.clone())),
+    );
+    let warnings = outcome
+        .warnings
+        .iter()
+        .map(|s| (s.name.clone(), s.reason.clone()))
+        .collect();
+    (skipped, warnings)
 }
 
 fn emit_empty_export(json: bool, skipped: &[(String, String)]) {
@@ -73623,6 +73640,43 @@ mod hashsum_digest_tests {
             vault[&format!("aerocrypt_overlay_salt_{}", server.id)],
             "hD1lB5uyIChoDFqhaHOsUg"
         );
+    }
+
+    /// `export rclone` reports a start folder the exporter left out as a
+    /// warning, in the text and in the JSON, not as a clean export: before,
+    /// the CLI passed no warnings at all while the GUI listed them.
+    #[test]
+    fn rclone_export_reports_an_omitted_start_folder_as_a_warning() {
+        use ftp_client_gui_lib::rclone_import::{export_rclone, RcloneExportServer};
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("rclone.conf");
+        let server = RcloneExportServer {
+            id: "kd-id".into(),
+            name: "kd".into(),
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            protocol: Some("kdrive".into()),
+            initial_path: Some("/Common documents/ Docs".into()),
+            options: Some(serde_json::json!({ "drive_id": "12345" })),
+            provider_id: None,
+        };
+        let passwords = std::collections::HashMap::from([(
+            "kd-id".to_string(),
+            "kdrive-synthetic-token".to_string(),
+        )]);
+        let outcome = export_rclone(&[server], &passwords, &conf).unwrap();
+        let (skipped, warnings) =
+            rclone_export_report(vec![("other".into(), "not selected".into())], &outcome);
+        assert_eq!(
+            skipped,
+            vec![("other".to_string(), "not selected".to_string())]
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].0, "kd");
+        assert!(warnings[0].1.contains("kdrive encoding"), "{warnings:?}");
+        let json = format_export_success_json(outcome.profiles, &conf, &skipped, &warnings);
+        assert_eq!(json["warnings"][0][0], "kd", "{json}");
     }
 
     /// `import rclone --apply` keeps an imported Filen CLI API key out of the

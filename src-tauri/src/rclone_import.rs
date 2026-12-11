@@ -1158,13 +1158,21 @@ fn kdrive_static_token_from_rclone(blob: &str) -> Result<String, String> {
 /// as kDrive does. A name with a space at one end, `.` or `..`, a control
 /// character, or one of the characters rclone encodes those with is written
 /// another way on the wire, so the same path would open another folder in
-/// rclone than in AeroFTP, which looks names up as they are.
+/// rclone than in AeroFTP, which looks names up as they are. So does a name
+/// not in Unicode NFC (rclone normalizes it first, kdrive.go:277 and :403),
+/// and one holding a backslash, a separator to AeroFTP's provider only.
 fn kdrive_names_survive_rclone_encoding(path: &str) -> bool {
     path.split('/').filter(|name| !name.is_empty()).all(|name| {
         name != "."
             && name != ".."
             && !name.starts_with(' ')
             && !name.ends_with(' ')
+            // rclone normalizes every name to NFC before it asks kDrive for
+            // it; AeroFTP compares names as they are.
+            && unicode_normalization::is_nfc(name)
+            // AeroFTP's kDrive provider reads `\` as a separator, rclone's
+            // as part of the name.
+            && !name.contains('\\')
             && !name.chars().any(|c| {
                 c.is_control()
                     || ('\u{2400}'..='\u{2421}').contains(&c)
@@ -1192,7 +1200,7 @@ fn kdrive_folder_rclone_names_alike(base: Option<&RcloneRemote>, path: &str) -> 
     }
     if !kdrive_names_survive_rclone_encoding(path) {
         return Err(
-            "kdrive folder has a name rclone's encoding writes another way (a space at one end, '.', '..', or a control or encoding character), so AeroFTP cannot tell which kDrive folder it names"
+            "kdrive folder has a name rclone's encoding writes another way (a space at one end, '.', '..', a backslash, a name not in Unicode NFC, or a control or encoding character), so AeroFTP cannot tell which kDrive folder it names"
                 .to_string(),
         );
     }
@@ -5309,7 +5317,6 @@ fn append_crypt_remote_section(
     folder: Option<&str>,
     options: Option<&serde_json::Value>,
     names: &mut RcloneNamespace,
-    kdrive: bool,
 ) -> CryptSection {
     let opts = match options {
         Some(o) if o.get("rcloneCryptEnabled").and_then(|v| v.as_bool()) == Some(true) => o,
@@ -5329,14 +5336,6 @@ fn append_crypt_remote_section(
     if remote.ends_with(char::is_whitespace) {
         return CryptSection::Refused(format!(
             "it would wrap '{remote}', whose name ends in a space, which rclone's config cannot hold"
-        ));
-    }
-    // rclone's kdrive encoding would wrap another folder than the overlay's.
-    if kdrive
-        && !kdrive_names_survive_rclone_encoding(remote.split_once(':').map_or("", |(_, p)| p))
-    {
-        return CryptSection::Refused(format!(
-            "it would wrap '{remote}', a kDrive folder whose name rclone's kdrive encoding writes another way"
         ));
     }
     let requested = sanitize_rclone_remote_name(
@@ -7140,7 +7139,7 @@ pub fn export_rclone(
                     ));
                     outcome.warn(
                         &server.name,
-                        "start folder not exported: rclone's kdrive encoding writes one of its folder names another way (a space at one end, '.', '..', or a control or encoding character), so the remote opens at the drive root",
+                        "start folder not exported: rclone's kdrive encoding writes one of its folder names another way (a space at one end, '.', '..', a backslash, a name not in Unicode NFC, or a control or encoding character), so the remote opens at the drive root",
                     );
                     crypt_folder = Some(alias_path);
                 } else {
@@ -7284,22 +7283,45 @@ pub fn export_rclone(
             }
         }
         let mut crypt_section = String::new();
-        let crypt = append_crypt_remote_section(
-            &mut crypt_section,
-            &crypt_base,
-            &remote_name,
-            crypt_base_root.as_deref().map(|root| {
-                if crypt_root_is_folder {
-                    AliasRoot::Folder(root)
-                } else {
-                    AliasRoot::Bucket(root)
-                }
-            }),
-            crypt_folder.as_deref(),
-            scoped_crypt_options.as_ref().or(options),
-            &mut names,
-            proto == "kdrive",
-        );
+        let crypt_root = crypt_base_root.as_deref().map(|root| {
+            if crypt_root_is_folder {
+                AliasRoot::Folder(root)
+            } else {
+                AliasRoot::Bucket(root)
+            }
+        });
+        let crypt_options = scoped_crypt_options.as_ref().or(options);
+        // rclone's kdrive encoding would wrap another folder than the
+        // overlay's: the overlay is not written.
+        let kdrive_crypt_target = crypt_options
+            .filter(|_| proto == "kdrive")
+            .filter(|o| o.get("rcloneCryptEnabled").and_then(|v| v.as_bool()) == Some(true))
+            .map(|o| {
+                crypt_export_remote_target(
+                    &crypt_base,
+                    &remote_name,
+                    crypt_root,
+                    crypt_folder.as_deref(),
+                    o,
+                )
+            })
+            .filter(|remote| {
+                !kdrive_names_survive_rclone_encoding(remote.split_once(':').map_or("", |(_, p)| p))
+            });
+        let crypt = match kdrive_crypt_target {
+            Some(remote) => CryptSection::Refused(format!(
+                "it would wrap '{remote}', a kDrive folder whose name rclone's kdrive encoding writes another way"
+            )),
+            None => append_crypt_remote_section(
+                &mut crypt_section,
+                &crypt_base,
+                &remote_name,
+                crypt_root,
+                crypt_folder.as_deref(),
+                crypt_options,
+                &mut names,
+            ),
+        };
         if let CryptSection::Refused(reason) = &crypt {
             notes.push_str(&format!(
                 "# crypt overlay for '{}' not written: {}\n",
@@ -12520,10 +12542,14 @@ private_key = k
     /// ordinary folder still travels.
     #[test]
     fn kdrive_start_folder_rclone_would_rename_is_reported_not_aliased() {
-        for (path, tag) in [
-            ("/Common documents/ Docs", "kd-lead"),
-            ("/Private/Report ", "kd-trail"),
-            ("/Private/./x", "kd-dot"),
+        // The trailing space meets the older "ends in a space" branch first;
+        // the others only the kDrive one.
+        for (path, tag, reason) in [
+            ("/Common documents/ Docs", "kd-lead", "kdrive encoding"),
+            ("/Private/Report ", "kd-trail", "ends in a space"),
+            ("/Private/./x", "kd-dot", "kdrive encoding"),
+            ("/Cafe\u{301}", "kd-nfd", "kdrive encoding"),
+            ("/Common\\Docs", "kd-backslash", "kdrive encoding"),
         ] {
             let servers = vec![kdrive_server(
                 "kd",
@@ -12536,6 +12562,11 @@ private_key = k
             assert!(conf.contains("omitted"), "{tag}: {conf}");
             assert_eq!(outcome.warnings.len(), 1, "{tag}: {:?}", outcome.warnings);
             assert_eq!(outcome.warnings[0].name, "kd", "{tag}");
+            assert!(
+                outcome.warnings[0].reason.contains(reason),
+                "{tag}: {:?}",
+                outcome.warnings
+            );
         }
 
         let servers = vec![kdrive_server(
@@ -12559,14 +12590,18 @@ private_key = k
         ));
         let conf = format!(
             "{base}\n[spaced]\ntype = alias\nremote = kd:Common/ Docs\n\n\
+             [nfd]\ntype = alias\nremote = kd:Cafe\u{301}\n\n\
+             [backslash]\ntype = alias\nremote = kd:Common\\Docs\n\n\
              [plain]\ntype = alias\nremote = kd:Common/Docs\n"
         );
         let result = import_text(&conf, "kd-alias-space");
-        assert!(
-            skip_reason(&result, "spaced").contains("encoding"),
-            "{:?}",
-            result.skipped
-        );
+        for refused in ["spaced", "nfd", "backslash"] {
+            assert!(
+                skip_reason(&result, refused).contains("encoding"),
+                "{refused}: {:?}",
+                result.skipped
+            );
+        }
         assert_eq!(
             imported(&result, "plain").initial_path.as_deref(),
             Some("/Common/Docs")

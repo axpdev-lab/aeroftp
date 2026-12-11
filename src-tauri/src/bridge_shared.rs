@@ -1952,6 +1952,31 @@ impl ExportReport for crate::rclone_import::RcloneExportOutcome {
 mod tests {
     use super::*;
 
+    /// The rclone export's warnings reach both surfaces: dropped here, the
+    /// GUI and `export bridge` reported an omitted start folder as a clean
+    /// export.
+    #[test]
+    fn an_rclone_export_hands_its_warnings_to_the_surfaces() {
+        let skip = |name: &str, reason: &str| crate::rclone_import::RcloneExportSkip {
+            name: name.into(),
+            reason: reason.into(),
+        };
+        let outcome = crate::rclone_import::RcloneExportOutcome {
+            exported: 2,
+            profiles: 1,
+            skipped: vec![skip("gh", "not an rclone backend")],
+            warnings: vec![skip("kd", "start folder not exported")],
+        };
+        let (profiles, refused, warnings, path) = outcome.into_export_parts();
+        assert_eq!(profiles, 1);
+        assert_eq!(refused, vec![("gh".into(), "not an rclone backend".into())]);
+        assert_eq!(
+            warnings,
+            vec![("kd".into(), "start folder not exported".into())]
+        );
+        assert!(path.is_none());
+    }
+
     #[test]
     fn an_endpoint_refusal_never_quotes_the_address() {
         for raw in [
