@@ -821,6 +821,7 @@ pub(crate) const RCLONE_BRIDGE_BACKENDS: &[RcloneBridgeBackend] = &[
     backend("b2", "Backblaze B2"),
     backend("opendrive", "OpenDrive"),
     backend("drime", "Drime"),
+    backend("kdrive", "kDrive"),
     backend("cloudinary", "Cloudinary"),
     backend("imagekit", "ImageKit"),
     backend("protondrive", "Proton Drive"),
@@ -1040,6 +1041,7 @@ const RCLONE_CONSUMED_KEYS: &[(&str, &[&str])] = &[
     ("b2", &["account", "bucket", "key"]),
     ("opendrive", &["password", "username"]),
     ("drime", &["access_token", "root_folder_id", "workspace_id"]),
+    ("kdrive", &["drive_id", "root_folder_id", "token"]),
     (
         "cloudinary",
         &["api_key", "api_secret", "cloud_name", "upload_prefix"],
@@ -1093,6 +1095,74 @@ fn failed_consumed_fields<'a>(
         .collect();
     fields.sort_unstable();
     fields
+}
+
+/// Infomaniak kDrive's API host and the `root_folder_id` of the whole user
+/// root; rclone defaults a missing or empty one to the Private folder.
+const KDRIVE_API_HOST: &str = "api.infomaniak.com";
+const KDRIVE_ROOT_FOLDER_ID: &str = "1";
+
+/// The one refusal for a kDrive `token` blob that is not the static Bearer
+/// token AeroFTP stores: fixed text, so it never quotes the token.
+const KDRIVE_TOKEN_INVALID: &str =
+    "kdrive remote token must be a static Bearer token without a refresh_token \
+     or a real expiry; use an API token from Infomaniak Manager \
+     (Developer > API Tokens)";
+
+/// A kDrive drive ID as written: nonempty ASCII decimal digits.
+fn kdrive_is_ascii_decimal(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A static Bearer token as AeroFTP holds and writes it: nonempty ASCII
+/// graphic bytes only, so it survives an rclone config line unchanged.
+fn kdrive_is_static_bearer_token(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// The fields rclone's kdrive backend decodes from its `token` JSON.
+/// Serde refuses extra fields and duplicate JSON keys, which Go would
+/// otherwise accept.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KdriveTokenBlob {
+    access_token: String,
+    token_type: Option<String>,
+    expiry: Option<String>,
+}
+
+/// The access token of an rclone kDrive `token` blob: `token_type` absent,
+/// null, empty (Go's oauth2 reads an empty type as Bearer) or Bearer in any
+/// case, and `expiry` absent, null or Go's zero time. Anything else is
+/// refused with [`KDRIVE_TOKEN_INVALID`].
+fn kdrive_static_token_from_rclone(blob: &str) -> Result<String, String> {
+    let token: KdriveTokenBlob =
+        serde_json::from_str(blob).map_err(|_| KDRIVE_TOKEN_INVALID.to_string())?;
+    let bearer = token
+        .token_type
+        .as_deref()
+        .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("bearer"));
+    let no_expiry = token
+        .expiry
+        .as_deref()
+        .is_none_or(|e| matches!(e, "0001-01-01T00:00:00Z" | "0001-01-01T00:00:00.000Z"));
+    if bearer && no_expiry && kdrive_is_static_bearer_token(&token.access_token) {
+        Ok(token.access_token)
+    } else {
+        Err(KDRIVE_TOKEN_INVALID.to_string())
+    }
+}
+
+/// Whether an rclone kDrive `endpoint` is the default
+/// `https://api.infomaniak.com` (absent, empty or one trailing slash).
+fn kdrive_endpoint_is_default(value: Option<&str>) -> bool {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => true,
+        Some(endpoint) => endpoint
+            .strip_suffix('/')
+            .unwrap_or(endpoint)
+            .eq_ignore_ascii_case("https://api.infomaniak.com"),
+    }
 }
 
 /// Convert a single rclone or template section to an AeroFTP profile.
@@ -2004,6 +2074,55 @@ fn map_remote(
                 username: "api-token".to_string(),
                 password: Some(token),
                 options: None,
+                initial_path: None,
+                oauth_token: None,
+                jotta_refresh: None,
+                proton_session: None,
+                credential_warning: None,
+            })
+        }
+
+        // ---- kDrive ----
+        // `token` holds only a static API token (a Bearer access_token with
+        // no refresh_token and no real expiry). AeroFTP opens root ID 1.
+        // rclone defaults to Private with the ID omitted.
+        "kdrive" => {
+            let drive_id = get_str("drive_id")
+                .map(str::trim)
+                .filter(|v| kdrive_is_ascii_decimal(v))
+                .ok_or_else(|| {
+                    "kdrive remote has no valid drive_id: a numeric Infomaniak drive ID is required"
+                        .to_string()
+                })?;
+            if !kdrive_endpoint_is_default(get_str("endpoint")) {
+                return Err(
+                    "kdrive remote sets a non-default endpoint; AeroFTP calls api.infomaniak.com only"
+                        .to_string(),
+                );
+            }
+            if get_str("root_folder_id").map(str::trim).unwrap_or("") != KDRIVE_ROOT_FOLDER_ID {
+                return Err(
+                    "kdrive remote is not rooted at root_folder_id = 1: without it rclone opens \
+                     the Private folder, while AeroFTP opens the whole drive root, so the \
+                     profile would open different content than the remote names"
+                        .to_string(),
+                );
+            }
+            let token = kdrive_static_token_from_rclone(get_str("token").unwrap_or(""))?;
+            Ok(MappedProfile {
+                protocol: "kdrive".to_string(),
+                provider_id: Some("kdrive".to_string()),
+                host: KDRIVE_API_HOST.to_string(),
+                port: 443,
+                username: "api-token".to_string(),
+                password: Some(token),
+                // `bucket` repeats `drive_id`: the GUI's connect path reads
+                // the bucket field as the drive ID while the CLI, MCP and
+                // agent paths read `drive_id`.
+                options: Some(serde_json::json!({
+                    "drive_id": drive_id,
+                    "bucket": drive_id,
+                })),
                 initial_path: None,
                 oauth_token: None,
                 jotta_refresh: None,
@@ -4686,6 +4805,69 @@ fn crypt_export_remote_target(
     }
 }
 
+/// The drive ID and static API token an exported kDrive remote is written
+/// from, validated before the profile's section name is claimed.
+struct KdriveExportCredentials<'a> {
+    drive_id: String,
+    token: &'a str,
+}
+
+/// Validate a kDrive profile for export from the profile as stored, before
+/// [`sanitize_export_server`] strips anything from it. The drive ID is read
+/// through `apply_profile_options`, the normalization the connect paths
+/// run: the GUI form writes it as `bucket` and newer profiles as
+/// `drive_id`; a numeric `bucket` counts only when `drive_id` is absent,
+/// and two spellings that disagree are refused rather than picking the
+/// drive a GUI or a CLI profile would reach. The token must already be the
+/// static Bearer token AeroFTP sends; it is never cleaned into another.
+fn kdrive_export_credentials<'a>(
+    server: &RcloneExportServer,
+    password: Option<&'a str>,
+) -> Result<KdriveExportCredentials<'a>, String> {
+    let profile = serde_json::json!({
+        "protocol": server.protocol,
+        "providerId": server.provider_id,
+        "options": server.options,
+    });
+    let mut extra: HashMap<String, String> = HashMap::new();
+    crate::profile_loader::apply_profile_options(&mut extra, &profile);
+    let field = |key: &str| {
+        extra
+            .get(key)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let (drive_id, bucket) = (field("drive_id"), field("bucket"));
+    if let (Some(drive), Some(bucket)) = (drive_id, bucket) {
+        if drive != bucket {
+            return Err(
+                "kdrive profile's drive_id and bucket name different drives; align them before \
+                 export"
+                    .to_string(),
+            );
+        }
+    }
+    let drive_id = drive_id
+        .or(bucket)
+        .filter(|drive_id| kdrive_is_ascii_decimal(drive_id))
+        .ok_or_else(|| {
+            "kdrive profile has no numeric drive_id in its options, which rclone's kdrive \
+             backend needs as `drive_id`"
+                .to_string()
+        })?;
+    let token = password
+        .filter(|token| kdrive_is_static_bearer_token(token))
+        .ok_or_else(|| {
+            "kdrive profile has no usable static API token: use an API token from Infomaniak \
+             Manager (Developer > API Tokens)"
+                .to_string()
+        })?;
+    Ok(KdriveExportCredentials {
+        drive_id: drive_id.to_string(),
+        token,
+    })
+}
+
 /// Cloudinary's account name. The app's form keeps it in `options.bucket`;
 /// a profile keyed by hand may carry it as the host instead, which is how
 /// the provider reads it too (`provider_commands.rs` and the CLI's profile
@@ -5641,6 +5823,15 @@ pub fn export_rclone(
     let mut names = RcloneNamespace::new(servers);
 
     for server in servers {
+        // A kDrive profile is validated as stored, before the sanitizer
+        // below strips CR/LF: a drive ID or token carrying a line break is
+        // refused, not cleaned, before this profile claims a section name.
+        let kdrive_credentials = (server.protocol.as_deref() == Some("kdrive")).then(|| {
+            kdrive_export_credentials(
+                server,
+                crate::bridge_shared::export_secret(passwords, &server.id),
+            )
+        });
         // INI value safety: clean every free-text field before it is written so
         // a crafted host/username/option can never forge a new [section].
         let server = sanitize_export_server(server);
@@ -5659,6 +5850,15 @@ pub fn export_rclone(
                 &server.name,
                 "profile name has no characters rclone accepts in a remote name",
             );
+            continue;
+        }
+
+        if let Some(Err(reason)) = &kdrive_credentials {
+            output.push_str(&format!(
+                "# skipped profile '{}': {}\n\n",
+                sanitized, reason
+            ));
+            outcome.skip(&server.name, reason);
             continue;
         }
 
@@ -6737,6 +6937,28 @@ pub fn export_rclone(
                     body.push_str(&format!("access_token = {}\n", ini_value(pw)));
                 }
             }
+            "kdrive" => {
+                // The static API token preflighted above, written as
+                // rclone's `token` blob with no expiry: valid without a
+                // refresh (Go's zero time), so nothing is fabricated. The
+                // remote stays rooted at the drive root; a start folder
+                // travels as its own alias below.
+                let credentials = kdrive_credentials
+                    .as_ref()
+                    .and_then(|credentials| credentials.as_ref().ok())
+                    .expect("kdrive credentials validated");
+                body.push_str("type = kdrive\n");
+                body.push_str(&format!(
+                    "drive_id = {}\n",
+                    ini_value(&credentials.drive_id)
+                ));
+                body.push_str(&format!("root_folder_id = {}\n", KDRIVE_ROOT_FOLDER_ID));
+                let token = serde_json::json!({
+                    "access_token": credentials.token,
+                    "token_type": "Bearer",
+                });
+                body.push_str(&format!("token = {}\n", ini_value(&token.to_string())));
+            }
             "cloudinary" => {
                 body.push_str("type = cloudinary\n");
                 if let Some(cloud_name) = cloudinary_cloud_name(server) {
@@ -6773,11 +6995,12 @@ pub fn export_rclone(
             }
         }
 
-        // A path-rooted profile (sftp/ftp/webdav) that starts in a sub-folder:
-        // rclone has no "start here" key for these backends, so the folder is
-        // carried as an `alias` remote, exactly like a pinned S3 bucket. The
-        // alias name is generated, so it yields to every real profile name.
-        if matches!(proto, "sftp" | "ftp" | "ftps" | "webdav") {
+        // A path-rooted profile (sftp/ftp/webdav/kdrive) that starts in a
+        // sub-folder: rclone has no "start here" key for these backends, so
+        // the folder is carried as an `alias` remote, exactly like a pinned
+        // S3 bucket. The alias name is generated, so it yields to every real
+        // profile name; for kDrive it opens the folder under the drive root.
+        if matches!(proto, "sftp" | "ftp" | "ftps" | "webdav" | "kdrive") {
             // `/` is the root only for sftp, whose remote opens the login
             // folder; ftp and webdav remotes already open at `/`.
             if let Some(path) = options
@@ -7627,10 +7850,21 @@ mod tests {
                 }
                 "cloudinary" => Some(serde_json::json!({ "bucket": "demo-cloud" })),
                 "imagekit" => Some(serde_json::json!({ "imagekit_public_key": "public_x" })),
+                "kdrive" => Some(serde_json::json!({ "drive_id": "12345" })),
                 _ => None,
             };
             let servers = vec![export_server("remote", proto, options)];
-            let (outcome, conf) = export_to_string(&servers, &format!("gate-{proto}"));
+            // kDrive's vault secret is its static API token, which the
+            // no-password helper cannot supply.
+            let (outcome, conf) = if *proto == "kdrive" {
+                export_with_passwords(
+                    &servers,
+                    &[("remote", "synthetic-kdrive-token")],
+                    &format!("gate-{proto}"),
+                )
+            } else {
+                export_to_string(&servers, &format!("gate-{proto}"))
+            };
 
             assert_eq!(
                 outcome.exported, 1,
@@ -11913,6 +12147,302 @@ private_key = k
         };
         assert!(reason("cl").contains("cloud name"), "{}", reason("cl"));
         assert!(reason("ik").contains("public key"), "{}", reason("ik"));
+    }
+
+    fn kdrive_server(name: &str, options: Option<serde_json::Value>) -> RcloneExportServer {
+        api_key_server(name, "kdrive", "api.infomaniak.com", "api-token", options)
+    }
+
+    const KD_TOKEN: &str = r#"{"access_token":"kdrive-synthetic-token"}"#;
+
+    /// A `[kd]` rclone kDrive section; `body` carries drive_id,
+    /// root_folder_id and token.
+    fn kdrive_conf(body: &str) -> String {
+        format!("[kd]\ntype = kdrive\n{body}")
+    }
+
+    /// The reason `kd` was skipped for, with no profile imported.
+    fn kdrive_skip_reason(conf: &str, tag: &str) -> String {
+        let result = import_text(conf, tag);
+        assert!(result.servers.is_empty(), "{tag}");
+        skip_reason(&result, "kd").to_string()
+    }
+
+    /// Export writes the static Bearer token blob and the whole-root
+    /// `root_folder_id`; the import reads back one profile whose options
+    /// carry the drive ID under both keys the GUI (`bucket`) and the CLI
+    /// (`drive_id`) connect paths read.
+    #[test]
+    fn kdrive_round_trip() {
+        let servers = vec![kdrive_server(
+            "kd",
+            Some(serde_json::json!({ "drive_id": "12345" })),
+        )];
+        let (outcome, conf) =
+            export_with_passwords(&servers, &[("kd", "kdrive-synthetic-token")], "kdrive-rt");
+        assert_eq!(outcome.exported, 1, "{conf}");
+        assert!(
+            conf.contains(
+                "[kd]\ntype = kdrive\ndrive_id = 12345\nroot_folder_id = 1\n\
+                 token = {\"access_token\":\"kdrive-synthetic-token\",\"token_type\":\"Bearer\"}\n"
+            ),
+            "{conf}"
+        );
+
+        let result = import_text(&conf, "kdrive-rt");
+        let kd = imported(&result, "kd");
+        assert_eq!(kd.protocol.as_deref(), Some("kdrive"));
+        assert_eq!(kd.credential.as_deref(), Some("kdrive-synthetic-token"));
+        assert_eq!(
+            kd.options,
+            Some(serde_json::json!({ "drive_id": "12345", "bucket": "12345" }))
+        );
+        assert_eq!(kd.initial_path, None);
+    }
+
+    /// Only the static Bearer shape parses: `token_type` absent, null,
+    /// empty or Bearer in any case, and `expiry` absent, null or Go's zero
+    /// time. OAuth blobs, unknown or duplicated fields, mixed-case keys,
+    /// malformed JSON and non-graphic tokens are refused with one fixed
+    /// reason that quotes nothing.
+    #[test]
+    fn kdrive_import_token_forms() {
+        for token in [
+            KD_TOKEN,
+            r#"{"access_token":"kdrive-synthetic-token","token_type":"bearer"}"#,
+            r#"{"access_token":"kdrive-synthetic-token","token_type":null,"expiry":null}"#,
+            r#"{"access_token":"kdrive-synthetic-token","token_type":""}"#,
+            r#"{"access_token":"kdrive-synthetic-token","expiry":"0001-01-01T00:00:00Z"}"#,
+        ] {
+            assert_eq!(
+                kdrive_static_token_from_rclone(token).ok().as_deref(),
+                Some("kdrive-synthetic-token"),
+                "{token}"
+            );
+        }
+        for token in [
+            r#"{"access_token":"s3cr3t","refresh_token":"r"}"#,
+            r#"{"access_token":"s3cr3t","refresh_token":null}"#,
+            r#"{"access_token":"s3cr3t","refresh_token":""}"#,
+            r#"{"access_token":"s3cr3t","expiry":"2030-01-01T00:00:00Z"}"#,
+            r#"{"access_token":"s3cr3t","expiry":null,"expiry":"2030-01-01T00:00:00Z"}"#,
+            "not-json-s3cr3t",
+            r#"{"token_type":"Bearer"}"#,
+            r#"{"access_token":"s3cr3t","token_type":"MAC"}"#,
+            r#"{"Access_Token":"s3cr3t"}"#,
+            r#"{"access_token":"s3cr3t","id_token":"i"}"#,
+            r#"{"access_token":"s3cr3t secret"}"#,
+            "",
+        ] {
+            let reason = kdrive_static_token_from_rclone(token).unwrap_err();
+            assert!(reason.contains("Infomaniak Manager"), "{token}: {reason}");
+            assert!(!reason.contains("s3cr3t"), "{token}: {reason}");
+        }
+        // The refusal reaches the import report for a real section, and a
+        // missing token line is refused the same way.
+        for (tag, body) in [
+            (
+                "oauth",
+                format!(
+                    "drive_id = 12345\nroot_folder_id = 1\ntoken = {token}\n",
+                    token = r#"{"access_token":"s3cr3t","refresh_token":"r"}"#
+                ),
+            ),
+            ("none", "drive_id = 12345\nroot_folder_id = 1\n".to_string()),
+        ] {
+            let reason = kdrive_skip_reason(&kdrive_conf(&body), &format!("kd-token-{tag}"));
+            assert!(reason.contains("Infomaniak Manager"), "{tag}: {reason}");
+            assert!(!reason.contains("s3cr3t"), "{tag}: {reason}");
+        }
+    }
+
+    /// Only the whole-drive root, the default endpoint and a numeric drive
+    /// ID import: rclone's Private/other roots open different content, and
+    /// a non-default endpoint or non-decimal drive ID is refused before it
+    /// can reach a URL.
+    #[test]
+    fn kdrive_import_rejects_scope_endpoint_and_drive_id() {
+        for (tag, drive, root, extra, needle) in [
+            (
+                "endpoint",
+                "12345",
+                "1",
+                "endpoint = https://example.test\n",
+                "endpoint",
+            ),
+            (
+                "endpoint-http",
+                "12345",
+                "1",
+                "endpoint = http://api.infomaniak.com\n",
+                "endpoint",
+            ),
+            ("root-private", "12345", "Private", "", "root_folder_id = 1"),
+            ("root-two", "12345", "2", "", "root_folder_id = 1"),
+            ("drive-alpha", "12a3-secret-marker", "1", "", "drive_id"),
+            ("drive-traversal", "../1", "1", "", "drive_id"),
+        ] {
+            let conf = kdrive_conf(&format!(
+                "drive_id = {drive}\nroot_folder_id = {root}\n{extra}token = {KD_TOKEN}\n"
+            ));
+            let reason = kdrive_skip_reason(&conf, &format!("kd-scope-{tag}"));
+            assert!(reason.contains(needle), "{tag}: {reason}");
+            assert!(!reason.contains("secret-marker"), "{tag}: {reason}");
+        }
+        // A missing key is the same refusal as the wrong value.
+        for (tag, body, needle) in [
+            (
+                "root-missing",
+                format!("drive_id = 12345\ntoken = {KD_TOKEN}\n"),
+                "root_folder_id = 1",
+            ),
+            (
+                "drive-missing",
+                format!("root_folder_id = 1\ntoken = {KD_TOKEN}\n"),
+                "drive_id",
+            ),
+        ] {
+            let reason = kdrive_skip_reason(&kdrive_conf(&body), &format!("kd-scope-{tag}"));
+            assert!(reason.contains(needle), "{tag}: {reason}");
+        }
+    }
+
+    /// Export reads the drive ID through the option normalization the
+    /// connect paths use: `drive_id` (string, number or camelCase) and the
+    /// GUI's legacy `bucket`, the latter only when `drive_id` is absent and
+    /// refused when the two disagree. Missing credentials, a missing or
+    /// non-numeric drive and a token that is not ASCII graphic skip the
+    /// profile before it claims a section name.
+    #[test]
+    fn kdrive_export_drive_id_forms_and_skips() {
+        let servers = |options: serde_json::Value| vec![kdrive_server("kd", Some(options))];
+        let skip_reason = |options: serde_json::Value, passwords: &[(&str, &str)], tag: &str| {
+            let (outcome, conf) = export_with_passwords(&servers(options), passwords, tag);
+            assert_eq!(outcome.exported, 0, "{tag}: {conf}");
+            assert_eq!(outcome.skipped.len(), 1, "{tag}: {:?}", outcome.skipped);
+            outcome.skipped[0].reason.clone()
+        };
+        let tok = vec![("kd", "kdrive-synthetic-token")];
+        for (tag, options, line) in [
+            (
+                "string",
+                serde_json::json!({ "drive_id": "12345" }),
+                "drive_id = 12345\n",
+            ),
+            (
+                "numeric",
+                serde_json::json!({ "drive_id": 12345 }),
+                "drive_id = 12345\n",
+            ),
+            (
+                "camelcase",
+                serde_json::json!({ "driveId": "678" }),
+                "drive_id = 678\n",
+            ),
+            (
+                "bucket-legacy",
+                serde_json::json!({ "bucket": "12345" }),
+                "drive_id = 12345\n",
+            ),
+            (
+                "both-same",
+                serde_json::json!({ "drive_id": "12345", "bucket": "12345" }),
+                "drive_id = 12345\n",
+            ),
+        ] {
+            let (outcome, conf) =
+                export_with_passwords(&servers(options), &tok, &format!("kd-export-{tag}"));
+            assert_eq!(outcome.exported, 1, "{tag}: {conf}");
+            assert!(conf.contains(line), "{tag}: {conf}");
+        }
+
+        for (tag, options, passwords, needle) in [
+            (
+                "conflict",
+                serde_json::json!({ "drive_id": "1", "bucket": "2" }),
+                tok.clone(),
+                "different drives",
+            ),
+            (
+                "no-token",
+                serde_json::json!({ "drive_id": "12345" }),
+                Vec::new(),
+                "Infomaniak Manager",
+            ),
+            (
+                "bad-drive",
+                serde_json::json!({ "drive_id": "12a3-secret-marker" }),
+                tok.clone(),
+                "drive_id",
+            ),
+            (
+                "spaced-token",
+                serde_json::json!({ "drive_id": "12345" }),
+                vec![("kd", "has space secret")],
+                "Infomaniak Manager",
+            ),
+        ] {
+            let reason = skip_reason(options, &passwords, &format!("kd-skip-{tag}"));
+            assert!(reason.contains(needle), "{tag}: {reason}");
+            assert!(
+                !reason.contains("secret-marker") && !reason.contains("has space secret"),
+                "{tag}: {reason}"
+            );
+        }
+
+        // A token carrying a line break next to a good profile: the good
+        // remote is written, the dirty one is not, and nothing it carried
+        // becomes a section of its own.
+        let dirty = vec![
+            kdrive_server("kd", Some(serde_json::json!({ "drive_id": "12345" }))),
+            export_server("plain", "ftp", None),
+        ];
+        let (outcome, conf) = export_with_passwords(
+            &dirty,
+            &[("kd", "abc-secret-marker\n[evil]\ntype = local")],
+            "kd-dirty-token",
+        );
+        assert_eq!(outcome.exported, 1, "{conf}");
+        assert!(conf.contains("[plain]\ntype = ftp"), "{conf}");
+        assert!(!conf.contains("[evil]") && !conf.contains("abc-secret-marker"));
+        assert!(
+            outcome
+                .skipped
+                .iter()
+                .any(|s| s.name == "kd" && s.reason.contains("Infomaniak Manager")),
+            "{:?}",
+            outcome.skipped
+        );
+    }
+
+    /// A start folder travels as a generated `<name>-path` alias over the
+    /// root remote; the import folds it back, so one profile opens in the
+    /// folder and the base remote stays at the drive root.
+    #[test]
+    fn kdrive_start_path_alias_folds_back() {
+        let servers = vec![kdrive_server(
+            "kd",
+            Some(serde_json::json!({
+                "drive_id": "12345",
+                "initial_path": "/Docs/2026",
+            })),
+        )];
+        let (outcome, conf) =
+            export_with_passwords(&servers, &[("kd", "kdrive-synthetic-token")], "kd-alias");
+        assert_eq!(outcome.exported, 2, "{conf}");
+        assert!(conf.contains("root_folder_id = 1\n"), "{conf}");
+        assert!(conf.contains("remote = kd:Docs/2026\n"), "{conf}");
+
+        let result = import_text(&conf, "kd-alias");
+        assert_eq!(
+            result.servers.len(),
+            1,
+            "the generated alias folds into its base profile"
+        );
+        let kd = imported(&result, "kd");
+        assert_eq!(kd.protocol.as_deref(), Some("kdrive"));
+        assert_eq!(kd.initial_path.as_deref(), Some("/Docs/2026"));
+        assert_eq!(kd.credential.as_deref(), Some("kdrive-synthetic-token"));
     }
 
     #[test]
@@ -17331,6 +17861,7 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
                 }
                 "cloudinary" => serde_json::json!({ "bucket": "demo-cloud" }),
                 "imagekit" => serde_json::json!({ "imagekit_public_key": "public_x" }),
+                "kdrive" => serde_json::json!({ "drive_id": "12345" }),
                 "s3" => serde_json::json!({ "bucket": "media" }),
                 _ => serde_json::json!({}),
             }

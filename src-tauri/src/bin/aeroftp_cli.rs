@@ -4795,7 +4795,8 @@ const EXPORT_PROFILES_HELP: &str = "Comma-separated profiles to export, each sel
 enum ExportCommands {
     /// Export profiles to rclone.conf format: FTP/FTPS, SFTP, WebDAV, S3,
     /// MEGA, Filen, Internxt, Azure, Swift, Koofr, OpenDrive, Backblaze B2,
-    /// Drime, Cloudinary, ImageKit, Jottacloud, and the OAuth providers
+    /// Drime, kDrive (rclone 1.76.0 or newer, API token), Cloudinary,
+    /// ImageKit, Jottacloud, and the OAuth providers
     /// (Google Drive, Dropbox, OneDrive, Box, pCloud, Yandex Disk, Zoho
     /// WorkDrive) with their token and the client ID that minted it. An
     /// Internxt remote needs one `rclone config reconnect "<remote>:"` before

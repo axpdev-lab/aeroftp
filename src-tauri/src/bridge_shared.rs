@@ -1194,7 +1194,10 @@ pub fn bridge_supported_protocols(src: &str) -> &'static [&'static str] {
         // remote is usable. Zoho also carries `region` and `root_folder_id`.
         // Drime, Cloudinary and ImageKit export the API keys AeroFTP signs
         // with (ImageKit only when the profile also holds the public key rclone
-        // requires). Proton Drive exports the native client's session as
+        // requires). kDrive exports its static API token as rclone's `token`
+        // blob with `drive_id` and `root_folder_id = 1`; a profile without a
+        // numeric drive ID or a usable static token is skipped by the exporter
+        // with the reason. Proton Drive exports the native client's session as
         // rclone's cached login (`client_*`); a CLI profile or one not signed
         // in is skipped by the exporter with the reason. FileLu has an rclone
         // backend that needs a secret the vault does not hold:
@@ -1226,6 +1229,7 @@ pub fn bridge_supported_protocols(src: &str) -> &'static [&'static str] {
             "yandexdisk",
             "zohoworkdrive",
             "drime",
+            "kdrive",
             "cloudinary",
             "imagekit",
             "proton",
