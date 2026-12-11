@@ -1565,7 +1565,12 @@ class TestAppImageReselectRecovery(unittest.TestCase):
         selector.chmod(0o755)
         stubs = {
             "sudo": "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in -*) shift ;; *) break ;; esac; done\nexec \"$@\"\n",
-            "apt-get": "#!/bin/sh\nprintf 'apt-get %s\\n' \"$*\" >> \"$RECORD\"\n",
+            "apt-get": (
+                "#!/bin/sh\n"
+                "printf 'apt-get %s\\n' \"$*\" >> \"$RECORD\"\n"
+                "if [ \"${FIXTURE_UPDATE_FAIL:-0}\" = '1' ] && [ \"$1\" = 'update' ]; then exit 100; fi\n"
+                "if [ \"${FIXTURE_REPAIR_FAIL:-0}\" = '1' ] && [ \"${1:-}\" = '--fix-broken' ]; then exit 100; fi\n"
+            ),
             "dpkg": (
                 "#!/bin/sh\n"
                 "printf 'dpkg %s\\n' \"$*\" >> \"$RECORD\"\n"
@@ -1644,6 +1649,22 @@ class TestAppImageReselectRecovery(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn("selector-ran", calls)
             self.assertEqual(calls.count("dpkg --configure -a"), 2)
+
+    def test_a_failing_official_refresh_stops_before_repair_and_selector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, calls = self.run_recovery(Path(tmp), FIXTURE_UPDATE_FAIL="1")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertTrue(any(c.startswith("apt-get update") for c in calls), calls)
+            self.assertFalse(any("--fix-broken" in c for c in calls), calls)
+            self.assertNotIn("selector-ran", calls)
+
+    def test_a_failing_repair_stops_before_audit_and_selector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, calls = self.run_recovery(Path(tmp), FIXTURE_REPAIR_FAIL="1")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertTrue(any("--fix-broken" in c for c in calls), calls)
+            self.assertNotIn("dpkg --audit", calls)
+            self.assertNotIn("selector-ran", calls)
 
 
 if __name__ == "__main__":
