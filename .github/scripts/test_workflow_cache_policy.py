@@ -542,8 +542,10 @@ class TestWorkflowCachePolicy(unittest.TestCase):
             "matrix.target == 'linux' && steps.appimage-upgrade.outcome == 'failure'",
             "the reselect must run once, only after the upgrade step failed",
         )
+        self.assertIn("sudo apt-get --fix-broken install -y --no-remove", reselect["run"], "the retry must repair an interrupted upgrade against the refreshed official indexes, refusing removals")
         self.assertIn("sudo dpkg --configure -a", reselect["run"], "the retry must finish a half-configured dpkg before reselecting")
-        self.assertIn("sudo dpkg --audit", reselect["run"], "the retry must stop when dpkg still has unfinished work after --configure -a")
+        self.assertRegex(reselect["run"], r'audit_out="\$\(sudo dpkg --audit\)" \|\|', "the audit's exit status must be checked, not just its output")
+        self.assertIn('if [ -n "$audit_out" ]', reselect["run"], "the retry must stop when dpkg still reports unfinished work after the repair")
         self.assertIn("sudo apt-get update --error-on=any", reselect["run"], "the retry must require a completely successful index refresh, not reuse a stale index")
         self.assertIn("appimage-select-upgrades.sh", reselect["run"], "the retry must reselect through the same script")
         self.assertEqual(
@@ -610,7 +612,8 @@ class TestWorkflowCachePolicy(unittest.TestCase):
         self.assertIn('if ! dependency_list="$(apt-cache depends --recurse', run)
         self.assertIn("${db:Status-Abbrev}", run)
         self.assertIn("${binary:Package}", run, "the pin must keep the architecture qualifier")
-        self.assertIn('is in dpkg state $bad_state, not a complete ii', run, "an incomplete installed package must fail the selection")
+        self.assertIn('is in dpkg state $bad_state, not a clean installed state', run, "an incomplete installed package must fail the selection")
+        self.assertIn('state = substr(s, 2, 1); err = substr(s, 3, 1)', run, "the check must read package state and error flag from the right Status-Abbrev columns")
         self.assertRegex(
             run,
             r'source ".*appimage-apt-candidate\.sh"',
@@ -1412,14 +1415,14 @@ class TestAppImageDependencyResolver(unittest.TestCase):
         instead of being skipped silently: a silent skip could bundle a
         half-upgraded library.
         """
-        for state in ("iH", "iU", "iF"):
+        for state in ("iH", "iU", "iF", "hUR", "riR"):
             with self.subTest(state=state):
                 with tempfile.TemporaryDirectory() as tmp:
                     output, env = self.fixture(Path(tmp))
                     env["FIXTURE_DPKG_STATE"] = state
                     done = self.run_resolver(env)
                     self.assertNotEqual(done.returncode, 0, done.stdout)
-                    self.assertIn(f"is in dpkg state {state}, not a complete ii", done.stdout)
+                    self.assertIn(f"is in dpkg state {state}, not a clean installed state", done.stdout)
                     self.assertFalse(output.exists() and "packages=" in output.read_text(encoding="utf-8"))
 
     def test_a_removed_or_unknown_package_is_skipped_not_fatal(self):
@@ -1427,7 +1430,7 @@ class TestAppImageDependencyResolver(unittest.TestCase):
         installed (rc, un, pn): the dependency closure can contain them, and
         they must be skipped exactly as before, not fail the build.
         """
-        for state in ("rc", "un", "pn"):
+        for state in ("rc", "un", "pn", "hi"):
             with self.subTest(state=state):
                 with tempfile.TemporaryDirectory() as tmp:
                     output, env = self.fixture(Path(tmp))

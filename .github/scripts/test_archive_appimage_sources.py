@@ -1701,6 +1701,25 @@ class ArchiveAppImageSources(unittest.TestCase):
         # The followed second page was retried by the bounded fetch.
         self.assertEqual(len([u for u in launchpad_urls if 'ws.start=1' in u]), 4)
 
+    def test_a_current_signed_index_that_serves_no_sources_is_reported_unread(self):
+        # The current jammy InRelease verifies and names Sources.xz, but the
+        # file answers 404 on every URL: the index was never read, so the
+        # refusal must report an incomplete current search, not claim the
+        # indexes do not list the pair. Signature, digest and size failures
+        # stay fatal.
+        self.publish_source('libxi', '2:1.8-1build1', {
+            'libxi_1.8.orig.tar.gz': b'xi orig',
+            'libxi_1.8-1build1.debian.tar.xz': b'xi debian',
+        }, pocket='jammy', component='main')
+        index = self.archive / 'dists' / 'jammy' / 'main' / 'source'
+        (index / 'Sources.xz').unlink()
+        self.bundle(('fallback/libXi.so.6', 'libxi6', 'libxi', '2:1.8-1build1'))
+        result = self.run_script()
+        self.refused(result, r'cannot prove libxi 2:1\.8-1build1 from the signed Ubuntu archive chain')
+        self.assertIn('the current indexes could not be read completely', result.stderr)
+        self.assertNotIn('the current indexes do not list it', result.stderr)
+        self.assertIn('is named by the signed InRelease', result.stderr)
+
     def test_an_invalid_series_override_is_refused_without_printing_its_value(self):
         # A credential-shaped override is rejected by format, and the
         # error names the variable and the expected shape, never the value.

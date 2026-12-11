@@ -50,15 +50,20 @@ for package in "${candidates[@]}"; do
   # (desired action i with a status other than i, or an error flag), on
   # any line, fails the selection loudly: skipping it silently could
   # leave a half-upgraded library in the bundle.
+  # ${db:Status-Abbrev} is want, package state, error flag (dpkg-query(1)):
+  # a row is fine only when the package state is i (installed) and the
+  # error flag is not R (reinstreq); an incomplete state (U unpacked, F
+  # half-configured, H half-installed, W/t triggers) or a reinstreq flag
+  # fails on any line, whatever the desired action.
   bad_state="$(printf '%s\n' "$query_output" | awk '
     {
       s = $1
-      if (s == "ii") next
-      desired = substr(s, 1, 1); err = substr(s, 2, 1); status = substr(s, 3, 1)
-      if ((desired == "i" && status != "i") || err ~ /[HUFWt]/) print s
+      state = substr(s, 2, 1); err = substr(s, 3, 1)
+      if (state == "i" && err != "R") next
+      if (state ~ /[UFHWt]/ || err == "R") print s
     }')"
   if [ -n "$bad_state" ]; then
-    echo "::error::AppImage dependency $package is in dpkg state $bad_state, not a complete ii: refusing to select upgrades against a half-configured package"
+    echo "::error::AppImage dependency $package is in dpkg state $bad_state, not a clean installed state: refusing to select upgrades against a half-configured package"
     exit 1
   fi
   installed_package="$(printf '%s\n' "$query_output" | awk '$1 == "ii" { print $2 }')"

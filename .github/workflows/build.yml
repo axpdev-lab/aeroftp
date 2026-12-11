@@ -344,12 +344,19 @@ jobs:
           # before reselecting. Then require a completely successful
           # refresh: with a stale index still in place the reselect could
           # emit the same vanished pin again.
+          sudo apt-get update --error-on=any
+          # Bounded repair of an interrupted upgrade against the refreshed
+          # official indexes, refusing removals; then finish configuration.
+          sudo apt-get --fix-broken install -y --no-remove
           sudo dpkg --configure -a
-          if [ -n "$(sudo dpkg --audit)" ]; then
-            echo "::error::dpkg still reports unfinished work after --configure -a; refusing to reselect against a half-configured package set"
+          audit_out="$(sudo dpkg --audit)" || {
+            echo "::error::dpkg --audit itself failed; refusing to reselect against a half-configured package set"
+            exit 1
+          }
+          if [ -n "$audit_out" ]; then
+            echo "::error::dpkg still reports unfinished work after the repair: $audit_out"
             exit 1
           fi
-          sudo apt-get update --error-on=any
           bash "$GITHUB_WORKSPACE/src-tauri/scripts/appimage-select-upgrades.sh"
 
       - name: Retry AppImage dependency upgrade with reselected pins

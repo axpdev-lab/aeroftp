@@ -52,9 +52,10 @@ longer serves the `.dsc` or a later file it lists (HTTP 404/410, or
 another error status or no answer after the bounded fetch retries),
 Launchpad's `getPublishedSources` supplies only the publication
 metadata (series, pocket and publication window) of the exact pair in
-the primary archive: its `next_collection_link` pages are followed, up
-to a bounded number of pages, and every page read within that bound is
-collected before any snapshot is tried, with the exact filtering
+the primary archive: its `next_collection_link` pages are followed (each
+next request rebuilt from the known endpoint plus a validated ws.start
+offset, never verbatim), up to a bounded number of pages, and every page
+read within that bound is collected before any snapshot is tried, with the exact filtering
 applied across every page read. If a later page cannot be read after
 the bounded fetch retries, or its link is malformed or its target is
 rejected by the HTTP client, the candidates already collected are
@@ -464,11 +465,11 @@ def verified_sources(
     checked against the verified InRelease (SHA-256 and size, also for
     the canonical fallback), decompressed with `xz -dc` and parsed.
     Cached per run; a stanza pair seen twice maps to None. A transient
-    fetch failure is an incomplete read (MissUnread); a file the signed
-    InRelease names but the root does not serve (404/410 on both the
-    by-hash and the canonical URL) is a Miss, so later pockets and
-    snapshots are still tried; a signature failure or a hash or size
-    mismatch of bytes that were served refuses at once."""
+    fetch failure, or a file the signed InRelease names but the root
+    does not serve (404/410 on both the by-hash and the canonical URL),
+    is an incomplete read (MissUnread), so later pockets and snapshots are
+    still tried; a signature failure or a hash or size mismatch of bytes
+    that were served refuses at once."""
     discard_snapshot_caches_except(root)
     key = (root, pocket, component)
     if key in SOURCES_CACHE:
@@ -486,19 +487,20 @@ def verified_sources(
         try:
             fetch(url, path)
         except NotFound as e:
-            # The signed InRelease names this index but the root does not
-            # serve it: a search miss, so later pockets and snapshots are
-            # still tried. Signature, digest and size failures below stay
-            # hard refusals.
+            # The signed InRelease names this index but the root serves
+            # neither URL: the index was never read, so this is an
+            # incomplete read, not a verified absence; later pockets and
+            # snapshots are still tried. Signature, digest and size failures
+            # below stay hard refusals.
             if not by_hash:
-                raise Miss(
+                raise MissUnread(
                     f'Sources.xz at {url} is named by the signed InRelease for {pocket} but is not served: {e}'
                 ) from e
             url = f'{root}/dists/{pocket}/{component}/source/Sources.xz'
             try:
                 fetch(url, path)
             except NotFound as fallback_error:
-                raise Miss(
+                raise MissUnread(
                     f'Sources.xz at {url} is named by the signed InRelease for {pocket} but is not served: '
                     f'{fallback_error}'
                 ) from fallback_error
@@ -794,9 +796,12 @@ def launchpad_entries(source: str, version: str, series: str) -> tuple[list, str
     """(entries, pagination_failure) of Launchpad's getPublishedSources
     for the exact pair: publication metadata only. It is never proof,
     and no source byte or hash is ever taken from it. The answer is
-    paged by `next_collection_link`: pages are followed verbatim, at
-    most LAUNCHPAD_PAGE_LIMIT of them, and every page within that bound
-    is collected before resolution starts. A usable publication window
+    paged by `next_collection_link`, at most LAUNCHPAD_PAGE_LIMIT of
+    them, and every page within that bound is collected before resolution
+    starts. A followed link is never requested verbatim: each next
+    request is rebuilt from the known API endpoint, the original filters
+    and a validated ws.start offset only, so an injected query parameter
+    (for example a credential) in a link never reaches the fetch. A usable publication window
     on an early page is not proof that its snapshots contain the
     source, so stopping at the first usable page would lose a later
     page whose snapshot is complete after a recoverable missing or
