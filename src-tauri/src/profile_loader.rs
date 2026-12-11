@@ -740,11 +740,17 @@ pub fn saved_credential_profile<'a>(
 }
 
 /// The username and secret of a saved profile's `server_{id}` credential,
-/// read through `read` and parsed as every other reader of that entry does
-/// ([`parse_server_credential`]). `Ok(None)` when the profile has none saved
+/// read through `read`. `Ok(None)` when the profile has none saved
 /// (key auth, anonymous). A read that fails is an error: the caller declared
 /// the password to be the saved one, so going on without it would only fail
 /// later with a wrong reason.
+///
+/// A structured record is parsed like every other reader
+/// ([`parse_server_credential`]). A JSON string is not. The form stores the
+/// characters the user typed, and a writer that JSON-encodes a secret stores
+/// the same bytes, so the two cannot be told apart. This is the form's
+/// reconnect: the characters stay, quotes included. The other readers still
+/// decode a JSON string.
 pub fn saved_profile_credential<F>(
     profile_id: &str,
     profile_username: &str,
@@ -756,7 +762,20 @@ where
     let raw = read(&format!("server_{profile_id}"))?;
     Ok(raw
         .filter(|raw| !raw.is_empty())
-        .map(|raw| parse_server_credential(&raw, profile_username)))
+        .map(|raw| parse_saved_form_credential(&raw, profile_username)))
+}
+
+/// The form's reconnect of one stored `server_{id}` value. A JSON string is
+/// the typed password, quotes included. Anything else goes through
+/// [`parse_server_credential`].
+fn parse_saved_form_credential(raw: &str, profile_username: &str) -> (String, String) {
+    let json_string = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .is_some_and(|value| value.is_string());
+    if json_string {
+        return (profile_username.to_string(), raw.to_string());
+    }
+    parse_server_credential(raw, profile_username)
 }
 
 /// The Filen API key of a saved profile (`filen_api_key_{id}`), for a connect
@@ -1244,8 +1263,8 @@ mod tests {
         );
     }
 
-    /// The saved credential is read under the profile's own key and parsed
-    /// as the other readers parse it; a failed read is an error.
+    /// The saved credential is read under the profile's own key. A structured
+    /// record is parsed as the other readers parse it. A failed read is an error.
     #[test]
     fn a_saved_credential_is_parsed_like_every_reader_and_fails_closed() {
         let mut asked = Vec::new();
@@ -1360,11 +1379,13 @@ mod tests {
     }
 
     /// A password the form stored raw reaches a saved reconnect unchanged,
-    /// even when the raw text parses as JSON: a number stays its digits and
-    /// an object with no credential field is not a structured record.
+    /// even when the raw text parses as JSON: a number stays its digits, an
+    /// object with no credential field is not a structured record, and a
+    /// password typed with its quotes stays quoted. The other readers still
+    /// decode that quoted text, which is how a JSON-encoding writer is read.
     #[test]
     fn a_raw_password_that_parses_as_json_is_the_password_itself() {
-        for raw in ["12345", r#"{"notasecret":1}"#] {
+        for raw in ["12345", r#"{"notasecret":1}"#, r#""secret""#, r#""a\"b""#] {
             let saved = saved_profile_credential("srv_1", "alice", |key| {
                 assert_eq!(key, "server_srv_1");
                 Ok(Some(raw.to_string()))
@@ -1376,6 +1397,16 @@ mod tests {
                 "the stored raw password {raw} must reconnect unchanged"
             );
         }
+        assert_eq!(
+            parse_server_credential(r#""secret""#, "alice"),
+            ("alice".to_string(), "secret".to_string()),
+            "a JSON-encoding reader still decodes a quoted string"
+        );
+        assert_eq!(
+            parse_server_credential(r#""a\"b""#, "alice"),
+            ("alice".to_string(), "a\"b".to_string()),
+            "a JSON-encoding reader still decodes an escaped quote"
+        );
     }
     use serde_json::json;
 
