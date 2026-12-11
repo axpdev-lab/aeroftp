@@ -5911,6 +5911,22 @@ pub fn export_rclone(
                 crate::bridge_shared::export_secret(passwords, &server.id),
             )
         });
+        // A line break is part of a kDrive name to rclone and to AeroFTP's
+        // provider alike; the sanitizer below drops it, which would name
+        // another folder, so it is read here, on the profile as stored.
+        let kdrive_path_breaks = |key: &str| {
+            server.protocol.as_deref() == Some("kdrive")
+                && server
+                    .options
+                    .as_ref()
+                    .and_then(|o| o.get(key))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|p| p.contains(['\r', '\n']))
+        };
+        let kdrive_start_broken = kdrive_path_breaks("initial_path");
+        let kdrive_crypt_broken = kdrive_start_broken
+            || kdrive_path_breaks("rcloneCryptOverlayScope")
+            || kdrive_path_breaks("rcloneCryptRemote");
         // INI value safety: clean every free-text field before it is written so
         // a crafted host/username/option can never forge a new [section].
         let server = sanitize_export_server(server);
@@ -7132,7 +7148,9 @@ pub fn export_rclone(
                         "start folder not exported: rclone's config cannot hold a folder whose name ends in a space, so the remote opens at its root",
                     );
                     crypt_folder = Some(alias_path);
-                } else if proto == "kdrive" && !kdrive_names_survive_rclone_encoding(&alias_path) {
+                } else if proto == "kdrive"
+                    && (kdrive_start_broken || !kdrive_names_survive_rclone_encoding(&alias_path))
+                {
                     notes.push_str(&format!(
                         "# start-folder alias for '{}' omitted: rclone's kdrive encoding writes one of its folder names another way, so the alias would open another folder\n",
                         server.name.replace(['\n', '\r'], " "),
@@ -7306,7 +7324,10 @@ pub fn export_rclone(
                 )
             })
             .filter(|remote| {
-                !kdrive_names_survive_rclone_encoding(remote.split_once(':').map_or("", |(_, p)| p))
+                kdrive_crypt_broken
+                    || !kdrive_names_survive_rclone_encoding(
+                        remote.split_once(':').map_or("", |(_, p)| p),
+                    )
             });
         let crypt = match kdrive_crypt_target {
             Some(remote) => CryptSection::Refused(format!(
@@ -12617,6 +12638,61 @@ private_key = k
             "{:?}",
             result.skipped
         );
+    }
+
+    /// A kDrive start folder or crypt folder with a line break is checked
+    /// as stored, before the INI sanitizer strips it.
+    #[test]
+    fn kdrive_paths_with_a_line_break_are_checked_before_the_sanitizer() {
+        // Stripped first, `/Common/A\nB` became `Common/AB`, another folder,
+        // and its alias was written without a warning.
+        for (path, tag) in [("/Common/A\nB", "kd-lf"), ("/Common/A\r\nB", "kd-crlf")] {
+            let servers = vec![kdrive_server(
+                "kd",
+                Some(serde_json::json!({ "drive_id": "12345", "initial_path": path })),
+            )];
+            let (outcome, conf) =
+                export_with_passwords(&servers, &[("kd", "kdrive-synthetic-token")], tag);
+            assert!(!conf.contains("type = alias"), "{tag}: {conf}");
+            assert!(!conf.contains("Common/AB"), "{tag}: {conf}");
+            assert_eq!(outcome.warnings.len(), 1, "{tag}: {:?}", outcome.warnings);
+            assert!(
+                outcome.warnings[0].reason.contains("kdrive encoding"),
+                "{tag}: {:?}",
+                outcome.warnings
+            );
+        }
+
+        let servers = vec![kdrive_server(
+            "kd",
+            Some(serde_json::json!({
+                "drive_id": "12345",
+                "rcloneCryptEnabled": true,
+                "rcloneCryptOverlayScope": "/va\nult",
+                "rcloneCryptPassword": "synthetic-crypt-secret",
+            })),
+        )];
+        let (outcome, conf) =
+            export_with_passwords(&servers, &[("kd", "kdrive-synthetic-token")], "kd-crypt-lf");
+        assert!(!conf.contains("type = crypt"), "{conf}");
+        assert!(
+            outcome
+                .skipped
+                .iter()
+                .any(|s| s.name == "kd" && s.reason.contains("kdrive encoding")),
+            "{:?}",
+            outcome.skipped
+        );
+
+        // The same folder without the line break travels.
+        let servers = vec![kdrive_server(
+            "kd",
+            Some(serde_json::json!({ "drive_id": "12345", "initial_path": "/Common/AB" })),
+        )];
+        let (outcome, conf) =
+            export_with_passwords(&servers, &[("kd", "kdrive-synthetic-token")], "kd-ab");
+        assert!(conf.contains("remote = kd:Common/AB\n"), "{conf}");
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
     }
 
     /// A crypt overlay over a kDrive folder rclone's encoding renames is not

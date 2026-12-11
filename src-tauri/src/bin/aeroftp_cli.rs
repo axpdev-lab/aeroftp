@@ -44909,22 +44909,22 @@ async fn cmd_export_rclone(
             // root folder is unknown, a crypt name already taken).
             let mut skipped = collected.skipped.clone();
             skipped.extend(unreadable.iter().cloned());
-            let (skipped, warnings) = rclone_export_report(skipped, &outcome);
+            let report = rclone_export_report(skipped, &outcome);
             if outcome.exported == 0 {
                 // Nothing usable was written. This used to print a success
                 // envelope and exit 0, while the adjacent "nothing selected"
                 // case exits 4: identical outcome for the operator, opposite
                 // contract for anything scripted on top of it.
-                emit_empty_export(json, &skipped);
+                emit_empty_export(json, &report.skipped);
                 return 4;
             }
             emit_export_success(
                 json,
                 "rclone.conf",
-                outcome.exported,
+                report.profiles,
                 &target_path,
-                &skipped,
-                &warnings,
+                &report.skipped,
+                &report.warnings,
             );
             0
         }
@@ -47732,14 +47732,23 @@ fn classify_keystore_error(err: &ftp_client_gui_lib::keystore_export::KeystoreEx
 /// warnings.
 type ExportNotes = Vec<(String, String)>;
 
-/// The refusals and the warnings an rclone export reports, as the GUI reads
-/// them through `into_export_parts`: `skipped` (profiles this command left
-/// out) plus the exporter's own refusals, and the profiles it exported
-/// without part of what they hold, such as a start folder it left out.
+/// What `export rclone` reports, as the GUI reads it through
+/// `into_export_parts`.
+struct RcloneExportReport {
+    /// Profiles written: one profile can write three remotes (its own, a
+    /// start-folder alias, a crypt overlay), and the operator counts profiles.
+    profiles: usize,
+    /// Profiles this command left out, plus the exporter's own refusals.
+    skipped: ExportNotes,
+    /// Profiles exported without part of what they hold, such as a start
+    /// folder the exporter left out.
+    warnings: ExportNotes,
+}
+
 fn rclone_export_report(
     mut skipped: ExportNotes,
     outcome: &ftp_client_gui_lib::rclone_import::RcloneExportOutcome,
-) -> (ExportNotes, ExportNotes) {
+) -> RcloneExportReport {
     skipped.extend(
         outcome
             .skipped
@@ -47751,7 +47760,11 @@ fn rclone_export_report(
         .iter()
         .map(|s| (s.name.clone(), s.reason.clone()))
         .collect();
-    (skipped, warnings)
+    RcloneExportReport {
+        profiles: outcome.profiles,
+        skipped,
+        warnings,
+    }
 }
 
 fn emit_empty_export(json: bool, skipped: &[(String, String)]) {
@@ -73654,7 +73667,7 @@ mod hashsum_digest_tests {
         use ftp_client_gui_lib::rclone_import::{export_rclone, RcloneExportServer};
         let dir = tempfile::tempdir().unwrap();
         let conf = dir.path().join("rclone.conf");
-        let server = RcloneExportServer {
+        let kdrive = |path: &str| RcloneExportServer {
             id: "kd-id".into(),
             name: "kd".into(),
             host: String::new(),
@@ -73663,7 +73676,7 @@ mod hashsum_digest_tests {
             protocol: Some("kdrive".into()),
             options: Some(serde_json::json!({
                 "drive_id": "12345",
-                "initial_path": "/Common documents/ Docs",
+                "initial_path": path,
             })),
             provider_id: None,
         };
@@ -73671,18 +73684,34 @@ mod hashsum_digest_tests {
             "kd-id".to_string(),
             "kdrive-synthetic-token".to_string(),
         )]);
-        let outcome = export_rclone(&[server], &passwords, &conf).unwrap();
-        let (skipped, warnings) =
-            rclone_export_report(vec![("other".into(), "not selected".into())], &outcome);
+
+        let outcome =
+            export_rclone(&[kdrive("/Common documents/ Docs")], &passwords, &conf).unwrap();
+        let report = rclone_export_report(vec![("other".into(), "not selected".into())], &outcome);
         assert_eq!(
-            skipped,
+            report.skipped,
             vec![("other".to_string(), "not selected".to_string())]
         );
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert_eq!(warnings[0].0, "kd");
-        assert!(warnings[0].1.contains("kdrive encoding"), "{warnings:?}");
-        let json = format_export_success_json(outcome.profiles, &conf, &skipped, &warnings);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert_eq!(report.warnings[0].0, "kd");
+        assert!(
+            report.warnings[0].1.contains("kdrive encoding"),
+            "{:?}",
+            report.warnings
+        );
+        let json =
+            format_export_success_json(report.profiles, &conf, &report.skipped, &report.warnings);
         assert_eq!(json["warnings"][0][0], "kd", "{json}");
+        assert_eq!(json["exported"], 1, "{json}");
+
+        // A start folder that travels writes two remotes (the drive and its
+        // alias) for one profile: the operator is told one profile.
+        let outcome =
+            export_rclone(&[kdrive("/Common documents/Docs")], &passwords, &conf).unwrap();
+        assert_eq!(outcome.exported, 2);
+        let report = rclone_export_report(Vec::new(), &outcome);
+        assert_eq!(report.profiles, 1);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     }
 
     /// `import rclone --apply` keeps an imported Filen CLI API key out of the
