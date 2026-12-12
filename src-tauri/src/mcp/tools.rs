@@ -2404,6 +2404,13 @@ static SYNC_PREVIEW_STARTS: std::sync::LazyLock<std::sync::Mutex<SyncPreviewStar
 pub(crate) static BETWEEN_STALE_MARK_AND_RECORD: std::sync::Mutex<Option<ArmedBarrier>> =
     std::sync::Mutex::new(None);
 
+/// Test signal of [`sync_runs_where_previewed`]: runs once right before the
+/// check takes the preview map lock, so a test knows the check reached it
+/// (review on #1712, comment 4900507431). Armed for one profile id.
+#[cfg(test)]
+pub(crate) static BEFORE_PREVIEW_MAP_LOCK: std::sync::Mutex<Option<ArmedBarrier>> =
+    std::sync::Mutex::new(None);
+
 /// A test barrier armed for one profile id.
 #[cfg(test)]
 pub(crate) type ArmedBarrier = (String, Box<dyn FnOnce() + Send>);
@@ -2495,6 +2502,20 @@ fn sync_runs_where_previewed(
         preview_local_key(local_dir),
         preview_remote_key(remote_dir),
     );
+    #[cfg(test)]
+    {
+        let mut armed = BEFORE_PREVIEW_MAP_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let hook = match armed.as_ref() {
+            Some((profile, _)) if *profile == opened.profile_id => armed.take(),
+            _ => None,
+        };
+        drop(armed);
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
     let previews = SYNC_PREVIEW_STARTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2664,6 +2685,24 @@ fn record_sync_preview(
         },
     );
     Ok(())
+}
+
+/// [`record_sync_preview`] for the pool's handler tests, which publish a
+/// replacement preview while an apply runs through the handler.
+#[cfg(all(test, unix))]
+pub(crate) fn record_sync_preview_in_test(
+    scanned: &str,
+    local_dir: &str,
+    remote_dir: &str,
+    opened: &crate::mcp::pool::OpenedAt,
+) -> Result<(), String> {
+    record_sync_preview(scanned, local_dir, remote_dir, opened)
+}
+
+/// [`preview_local_key`] for the same tests.
+#[cfg(all(test, unix))]
+pub(crate) fn preview_local_key_in_test(local_dir: &str) -> String {
+    preview_local_key(local_dir)
 }
 
 /// The local folder of a sync as the filesystem resolves it (symlinks,
@@ -2940,52 +2979,9 @@ mod tests {
             Ok(())
         );
 
-        // The replacement publishes atomically (review on #1712): L/child is
-        // stale again, and an apply of it at `/` runs on another thread
-        // while the replacement preview at `/dav/` sits between removing the
-        // mark and inserting its record. The apply waits for the record and
-        // is then refused by its start folder; it never finds the sync
-        // unrecorded and runs.
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(root.path().join("A"), &link).unwrap();
-        let scanned = super::preview_local_key(&through_link);
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(root.path().join("B"), &link).unwrap();
-        super::record_sync_preview(&scanned, &through_link, "/", &at("/dav/")).unwrap_err();
-        let (apply_path, apply_at) = (through_link.clone(), at("/"));
-        let apply = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let (apply_slot, waited) = (
-            apply.clone(),
-            std::sync::Arc::new(std::sync::Mutex::new(None)),
-        );
-        let waited_slot = waited.clone();
-        *super::BETWEEN_STALE_MARK_AND_RECORD.lock().unwrap() = Some((
-            "srv_link".to_string(),
-            Box::new(move || {
-                let worker = std::thread::spawn(move || {
-                    super::sync_runs_where_previewed("srv_link", &apply_path, "/", false, &apply_at)
-                });
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                *waited_slot.lock().unwrap() = Some(!worker.is_finished());
-                *apply_slot.lock().unwrap() = Some(worker);
-            }),
-        ));
-        let scanned = super::preview_local_key(&through_link);
-        super::record_sync_preview(&scanned, &through_link, "/", &at("/dav/")).unwrap();
-        assert_eq!(
-            *waited.lock().unwrap(),
-            Some(true),
-            "the apply waited for the publication"
-        );
-        let refused = apply
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap()
-            .join()
-            .unwrap()
-            .unwrap_err();
-        assert!(refused.contains("opening at '/dav/'"), "{refused}");
+        // The replacement of a stale preview publishes atomically, its apply
+        // through the handler arriving at the preview map lock meanwhile:
+        // `mcp::pool::tests::an_apply_during_a_replacement_publication_waits_for_its_record`.
     }
 
     /// A preview and an apply of one sync share their record however the

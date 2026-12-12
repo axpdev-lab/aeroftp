@@ -3215,6 +3215,184 @@ mod tests {
         CredentialStore::clear_cache();
     }
 
+    /// Review on #1712 (comment 4900507431), with the apply through the real
+    /// `aeroftp_sync_tree` handler: a replacement preview clears the stale
+    /// mark of its arguments and publishes its record under one hold of the
+    /// preview map, so an apply that arrives in between waits for the record.
+    /// L/child is previewed while L moves from A to B (its arguments are
+    /// marked stale), then L points at C, whose folder has no record. The
+    /// replacement preview of L/child at `/dav/` (C/child) stops between
+    /// clearing the mark and inserting its record; an apply of L/child, whose
+    /// connection opens the account root `/`, reaches the preview map lock
+    /// meanwhile. It does not finish while the publisher holds the map, and
+    /// once the record is in it is refused by that record, the other root,
+    /// with nothing written. Were the map released between the two steps,
+    /// the apply would find neither the mark nor a record of C/child and run.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_apply_during_a_replacement_publication_waits_for_its_record() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::an_apply_during_a_replacement_publication_waits_for_its_record",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        // The probe of the real `dav` folder stays inconclusive: every
+        // connection of the handler opens the account root `/`.
+        let case = sync_preview_case().await;
+        let root = tempfile::TempDir::new().unwrap();
+        for side in ["A/child", "B/child", "C/child"] {
+            std::fs::create_dir_all(root.path().join(side)).unwrap();
+            std::fs::write(root.path().join(side).join("kept.txt"), b"local").unwrap();
+        }
+        let link = root.path().join("L");
+        let point_link_at = |target: &str| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(root.path().join(target), &link).unwrap();
+        };
+        point_link_at("A");
+        let through_link = link.join("child").to_string_lossy().into_owned();
+        let c_child = root.path().join("C/child").to_string_lossy().into_owned();
+        let pool = case.pool.clone();
+        let limiter = std::sync::Arc::new(crate::mcp::security::RateLimiter::new());
+        let sync = |dry_run: bool| {
+            serde_json::json!({
+                "server": "srv_dav",
+                "local_dir": through_link,
+                "remote_dir": "/",
+                "direction": "upload",
+                "delete_orphans": true,
+                "dry_run": dry_run,
+            })
+        };
+        let recorded =
+            |local: &str| crate::mcp::tools::recorded_preview_start("srv_dav", local, "/");
+
+        // L/child is previewed while L moves from A to B: its arguments are
+        // marked stale.
+        let (retarget_link, retarget_to) = (link.clone(), root.path().join("B"));
+        *crate::mcp::tools::AFTER_SYNC_FINISHED.lock().unwrap() = Some(Box::new(move || {
+            std::fs::remove_file(&retarget_link).unwrap();
+            std::os::unix::fs::symlink(&retarget_to, &retarget_link).unwrap();
+        }));
+        let (value, is_error) =
+            crate::mcp::tools::execute_tool("aeroftp_sync_tree", &sync(true), &pool, &limiter, None)
+                .await;
+        assert!(!is_error, "{value}");
+        assert_eq!(
+            value["preview_applicable"],
+            serde_json::json!(false),
+            "{value}"
+        );
+        // L now points at C: no record of C/child, only the stale mark of
+        // the arguments.
+        point_link_at("C");
+        assert_eq!(recorded(&c_child), None);
+
+        // The replacement preview of L/child records `/dav/`, another root
+        // than the one the apply's connection opens.
+        let store = CredentialStore::from_cache().unwrap();
+        let user = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .unwrap()
+            .id;
+        let saved = crate::user_partitions::cli_list_server_profiles_for_user(&store, user)
+            .unwrap()
+            .into_iter()
+            .find(|p| p["id"] == "srv_dav")
+            .unwrap();
+        let replacement = OpenedAt {
+            profile_id: "srv_dav".to_string(),
+            start_folder: "/dav/".to_string(),
+            moved_by_this_connect: false,
+            endpoint: crate::jianguoyun_dav_folder::endpoint_of(&saved).0,
+            login: VaultLogin(Some("a@b.c".to_string())),
+            anonymous: false,
+        };
+
+        let before = dav_writes();
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let apply_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let early_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (apply_out, early_out) = (apply_slot.clone(), early_slot.clone());
+        let (apply_pool, apply_limiter, apply_args) = (pool.clone(), limiter.clone(), sync(false));
+        let runtime = tokio::runtime::Handle::current();
+        *crate::mcp::tools::BETWEEN_STALE_MARK_AND_RECORD
+            .lock()
+            .unwrap() = Some((
+            "srv_dav".to_string(),
+            Box::new(move || {
+                // The publisher holds the preview map here, the stale mark
+                // already cleared and the record not yet in.
+                *crate::mcp::tools::BEFORE_PREVIEW_MAP_LOCK.lock().unwrap() = Some((
+                    "srv_dav".to_string(),
+                    Box::new(move || {
+                        let _ = arrived_tx.send(());
+                    }),
+                ));
+                let apply = runtime.spawn(async move {
+                    let result = crate::mcp::tools::execute_tool(
+                        "aeroftp_sync_tree",
+                        &apply_args,
+                        &apply_pool,
+                        &apply_limiter,
+                        None,
+                    )
+                    .await;
+                    let _ = done_tx.send(());
+                    result
+                });
+                arrived_rx
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .expect("the apply never reached the preview map lock");
+                // Held at the lock: it cannot finish while the map is held.
+                *early_out.lock().unwrap() = Some(
+                    done_rx
+                        .recv_timeout(std::time::Duration::from_millis(500))
+                        .is_ok(),
+                );
+                *apply_out.lock().unwrap() = Some(apply);
+            }),
+        ));
+        let scanned_link = through_link.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::mcp::tools::record_sync_preview_in_test(
+                &crate::mcp::tools::preview_local_key_in_test(&scanned_link),
+                &scanned_link,
+                "/",
+                &replacement,
+            )
+        })
+        .await
+        .unwrap()
+        .expect("the replacement preview publishes");
+        let apply = apply_slot.lock().unwrap().take().expect("the apply ran");
+        let (refused, refused_error) = apply.await.unwrap();
+        assert!(refused_error, "{refused}");
+        assert!(
+            refused.to_string().contains("opening at '/dav/'")
+                && refused.to_string().contains("it opens at '/' now")
+                && refused.to_string().contains("preview again"),
+            "refused by the replacement's record, the other root: {refused}"
+        );
+        assert_eq!(
+            dav_writes(),
+            before,
+            "nothing was synced: {:?}",
+            DAV_SERVED.lock().unwrap()
+        );
+        assert_eq!(
+            *early_slot.lock().unwrap(),
+            Some(false),
+            "the apply finished while the publisher held the preview map"
+        );
+        assert_eq!(recorded(&c_child).as_deref(), Some("/dav/"));
+        CredentialStore::clear_cache();
+    }
+
     /// Review on #1712 (comment 4900143291): the preview's identity is
     /// checked before the connection sends anything, so the crypt overlay of
     /// a refused apply never runs. The profile binds a headed AeroCrypt
