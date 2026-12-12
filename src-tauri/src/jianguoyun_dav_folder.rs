@@ -122,14 +122,28 @@ pub fn endpoint_of(profile: &Value) -> (Option<String>, Option<&str>) {
     let mut options = std::collections::HashMap::new();
     crate::profile_loader::apply_profile_options(&mut options, profile);
     let username = profile.get("username").and_then(Value::as_str);
-    (
+    let host = filled_host(profile.get("host").and_then(Value::as_str), username);
+    let url = host.and_then(|host| {
+        // The host and port are read exactly as the connection reads them:
+        // the port field is embedded into the server string only when the
+        // host carries no `:` of its own, and `parse_server_field` parses
+        // the pair back out (`cloud_provider_factory::profile_creds`), so a
+        // port already written inside the host is not appended a second time
+        // and a port written behind the path is read as the connection
+        // reads it.
+        let server = match profile.get("port").and_then(Value::as_u64) {
+            Some(port) if !host.is_empty() && !host.contains(':') => format!("{host}:{port}"),
+            _ => host,
+        };
+        let (parsed_host, embedded_port) =
+            crate::cloud_provider_factory::parse_server_field(&server);
         endpoint_url(
-            filled_host(profile.get("host").and_then(Value::as_str), username).as_deref(),
-            profile.get("port").and_then(Value::as_u64),
+            Some(parsed_host.as_str()),
+            embedded_port.map(u64::from),
             options.get("tls_mode").map(String::as_str),
-        ),
-        username,
-    )
+        )
+    });
+    (url, username)
 }
 
 /// A server URL with its `{username}` template filled the way the client
@@ -183,24 +197,55 @@ fn without_default_port(authority: &str, scheme: &str) -> String {
     }
 }
 
+/// Splits an authority into its host part and the port written inside it,
+/// if any. The port belongs to the host name: after the last `@` of any user
+/// info, and after the `]` of an IPv6 literal. An unbracketed IPv6 literal
+/// ends in what only looks like a port and is not split.
+fn split_authority_port(authority: &str) -> (String, Option<u64>) {
+    let at = authority.rfind('@').map_or(0, |i| i + 1);
+    let (prefix, hostport) = authority.split_at(at);
+    let colon = if hostport.starts_with('[') {
+        hostport
+            .find(']')
+            .and_then(|close| hostport[close + 1..].starts_with(':').then_some(close + 1))
+    } else {
+        hostport.rfind(':')
+    };
+    let Some(colon) = colon else {
+        return (authority.to_string(), None);
+    };
+    let port_text = &hostport[colon + 1..];
+    let bare = &hostport[..colon];
+    let splittable = !port_text.is_empty()
+        && port_text.bytes().all(|b| b.is_ascii_digit())
+        && !(bare.contains(':') && !bare.starts_with('['));
+    match (splittable, port_text.parse::<u64>()) {
+        (true, Ok(port)) => (format!("{prefix}{bare}"), Some(port)),
+        _ => (authority.to_string(), None),
+    }
+}
+
 /// The URL a WebDAV connection opens, in one canonical spelling, as
 /// `WebDavConfig::from_provider_config` composes it: a server URL with a
 /// scheme names its own scheme (`webdav`/`dav` read as `http`,
 /// `webdavs`/`davs` as `https`) and port, and the separate fields are
 /// ignored; a URL without one takes the scheme `scheme` names (`http` or
-/// `https`, else the default for the port: `https` for 443, `http` for 80,
-/// `auto` for any other, which the connect resolves from the host) and the
-/// port field, a missing or zero field being the default 443 the Jianguoyun
-/// preset uses. The scheme and the host name are case-insensitive and are
-/// folded; a user name, path or query around them can be case-sensitive and
-/// stays as written (`profile_import_plan::same_target` reads a host the
-/// same way). So an edit of the scheme, the port or the server names
-/// another endpoint, and a change of case in the host name does not. A
-/// port equal to the resolved scheme's default (`443` on `https`, `80` on
-/// `http`) is not spelled out, in either spelling of the server URL, so
-/// `https://host/dav`, `https://host:443/dav` and a bare `host/dav` on
-/// port 443 with `https` are one endpoint; `:8443` stays distinct.
-/// `connectEndpoint` in `src/utils/legacyStartFolder.ts` is its GUI twin.
+/// `https`), else the default for the port (`https` for 443, `http` for 80),
+/// else the scheme the WebDAV provider resolves for `auto` from the host
+/// (`http` for a local or Filen host, `https` for everything else, exactly
+/// as `WebDavConfig::from_provider_config` decides), and the port, a port
+/// written inside the host winning over the separate field and a missing or
+/// zero field being the default 443 the Jianguoyun preset uses. The scheme
+/// and the host name are case-insensitive and are folded; a user name, path
+/// or query around them can be case-sensitive and stays as written
+/// (`profile_import_plan::same_target` reads a host the same way). So an edit
+/// of the scheme, the port or the server names another endpoint, and a
+/// change of case in the host name does not. A port equal to the resolved
+/// scheme's default (`443` on `https`, `80` on `http`) is not spelled out, in
+/// either spelling of the server URL, so `https://host/dav`,
+/// `https://host:443/dav` and a bare `host/dav` on port 443 with `https` are
+/// one endpoint; `:8443` stays distinct. `connectEndpoint` in
+/// `src/utils/legacyStartFolder.ts` is its GUI twin.
 pub fn endpoint_url(host: Option<&str>, port: Option<u64>, scheme: Option<&str>) -> Option<String> {
     let host = host?.trim();
     // `[scheme://]authority[/path...]`, the authority folded only in its
@@ -234,16 +279,27 @@ pub fn endpoint_url(host: Option<&str>, port: Option<u64>, scheme: Option<&str>)
         let authority = without_default_port(&authority, &scheme);
         return Some(format!("{scheme}://{authority}{path}"));
     }
-    let port = port.filter(|p| *p != 0).unwrap_or(443);
+    let (authority, path) = split(host);
+    // A port written inside the authority wins over the port argument, as
+    // the connection reads the pair (`parse_server_field` on the server
+    // string): the argument is only embedded when the host carries no port
+    // of its own.
+    let (authority, embedded_port) = split_authority_port(&authority);
+    let port = embedded_port.or(port.filter(|p| *p != 0)).unwrap_or(443);
+    // The scheme a schemeless host gets is the one the WebDAV provider
+    // resolves (`WebDavConfig::from_provider_config`): an explicit
+    // `http`/`https` wins, the default port picks its own scheme, and any
+    // other port resolves from the host, `http` for a local or Filen host,
+    // `https` for everything else. Spelling `auto` here would read one
+    // endpoint as two when the provider resolves it.
     let scheme = match scheme.map(str::to_ascii_lowercase).as_deref() {
         Some("http") => "http",
         Some("https") => "https",
         _ if port == 443 => "https",
         _ if port == 80 => "http",
-        _ => "auto",
+        _ if crate::providers::WebDavConfig::is_local_or_filen_host(host) => "http",
+        _ => "https",
     };
-    let (authority, path) = split(host);
-    let authority = without_default_port(&authority, scheme);
     // The same suppression `WebDavConfig` applies: the default port of the
     // resolved scheme is not spelled out, so `host` + 443 + https and
     // `https://host` are one endpoint.
@@ -254,16 +310,28 @@ pub fn endpoint_url(host: Option<&str>, port: Option<u64>, scheme: Option<&str>)
     Some(format!("{scheme}://{authority}{port_suffix}{path}"))
 }
 
+/// Transient marker `profile_import_plan` sets on a profile an overwrite
+/// import gave its own `dav` answer to: [`forget_moved_answers`] reads it and
+/// removes it, so it never reaches the stored list. It tells an answer the
+/// imported file states apart from the one the stored profile carried over,
+/// which a moved endpoint must drop.
+pub const STATED_FIELD: &str = "jianguoyunDavFolderStatedByImport";
+
 /// Drops an answer a profile carried over from another endpoint. A write that
 /// moves a saved profile to another server URL, scheme, port or user (a GUI or
 /// CLI edit)
 /// keeps every field it does not touch, this one included, so an answer about
 /// the old endpoint would be read for the new one when the next probe gives
 /// none. A profile whose endpoint changed keeps only an answer that differs
-/// from the one it had (an imported backup's own answer); the same answer is
-/// the old one carried over, and the next connect asks again.
+/// from the one it had, or one the imported file states for it
+/// ([`STATED_FIELD`]); the same unstated answer is the old one carried over,
+/// and the next connect asks again.
 pub fn forget_moved_answers(previous: &[Value], profiles: &mut [Value]) {
     for profile in profiles.iter_mut() {
+        // The import marker is read here and never persists.
+        let stated = profile
+            .as_object_mut()
+            .is_some_and(|object| object.remove(STATED_FIELD) == Some(Value::Bool(true)));
         let Some(id) = profile.get("id").and_then(Value::as_str) else {
             continue;
         };
@@ -276,9 +344,10 @@ pub fn forget_moved_answers(previous: &[Value], profiles: &mut [Value]) {
         if endpoint_of(before) == endpoint_of(profile) && anonymous(before) == anonymous(profile) {
             continue;
         }
-        let carried = profile
-            .get(FIELD)
-            .is_some_and(|answer| before.get(FIELD) == Some(answer));
+        let carried = !stated
+            && profile
+                .get(FIELD)
+                .is_some_and(|answer| before.get(FIELD) == Some(answer));
         if carried {
             if let Some(object) = profile.as_object_mut() {
                 object.remove(FIELD);
@@ -333,13 +402,12 @@ fn keep_generations(previous: &[Value], profiles: &mut [Value]) {
                 step.borrow().as_ref().is_some_and(|(recorded_id, step)| {
                     id == Some(recorded_id.as_str())
                         && written == Some(*step)
-                        && *step == stored.unwrap_or(0) + 1
+                        && *step == stored.unwrap_or(0).saturating_add(1)
                 })
             });
         let generation = match (stored, written) {
             _ if recorded => written,
-            (Some(stored), Some(written)) if written > stored => Some(written),
-            (stored, _) if changed => Some(stored.unwrap_or(0) + 1),
+            (stored, _) if changed => Some(stored.unwrap_or(0).saturating_add(1)),
             (stored, _) => stored,
         };
         if let Some(object) = profile.as_object_mut() {
@@ -501,7 +569,7 @@ pub fn record(
             return false;
         }
         apply(profile, present);
-        let step = stored.unwrap_or(0) + 1;
+        let step = stored.unwrap_or(0).saturating_add(1);
         profile[GENERATION] = Value::from(step);
         RECORDING.with(|recording| *recording.borrow_mut() = Some((profile_id.to_string(), step)));
         outcome = Recorded::Written;
@@ -1242,6 +1310,118 @@ mod tests {
         let mut fresh = vec![serde_json::json!({"id": "new", "host": two, FIELD: "present"})];
         forget_moved_answers(&before, &mut fresh);
         assert_eq!(fresh[0][FIELD], "present");
+    }
+
+    /// A port written inside the host is not appended a second time: a
+    /// profile can keep the port both in `host` (`dav...:8443/dav`) and in
+    /// `port`, and the connection parses the host with `parse_server_field`
+    /// (`cloud_provider_factory::profile_creds`), so the stored answer
+    /// still matches the endpoint the connection opens. A real port
+    /// override still names another endpoint and drops the answer.
+    #[test]
+    fn a_port_written_in_the_host_is_one_endpoint() {
+        let profile = candidate(serde_json::json!({
+            "host": "dav.jianguoyun.com:8443/dav",
+            "port": 8443,
+            "options": { "webdavScheme": "https" },
+            FIELD: "present",
+        }));
+        assert_eq!(
+            endpoint_of(&profile).0.as_deref(),
+            Some("https://dav.jianguoyun.com:8443/dav")
+        );
+        // The connection: `parse_server_field` strips the embedded port, and
+        // the port field is not embedded because the host carries a `:`.
+        let config = |port: u16| ProviderConfig {
+            name: "dav".into(),
+            provider_type: crate::providers::ProviderType::WebDav,
+            host: "dav.jianguoyun.com/dav".into(),
+            port: Some(port),
+            username: Some("a@b.c".into()),
+            password: None,
+            initial_path: Some("/".into()),
+            extra: [("tls_mode".to_string(), "https".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        assert!(answers_for_config(&profile, &config(8443)));
+        assert!(!answers_for_config(&profile, &config(9443)));
+        // Through the write: a real port override drops the answer, the same
+        // port in both spellings keeps it.
+        let mut kept = vec![profile.clone()];
+        forget_moved_answers(&[profile.clone()], &mut kept);
+        assert_eq!(kept[0][FIELD], "present");
+        let mut moved = vec![candidate(serde_json::json!({
+            "host": "dav.jianguoyun.com:9443/dav", "port": 9443,
+            "options": { "webdavScheme": "https" }, FIELD: "present",
+        }))];
+        forget_moved_answers(&[profile.clone()], &mut moved);
+        assert!(moved[0].get(FIELD).is_none(), "{}", moved[0]);
+    }
+
+    /// A saved host without scheme on a non-default port already opens
+    /// HTTPS (the WebDAV provider resolves `auto` to `https` for a public
+    /// host), so an explicit `https` is the same endpoint and keeps the
+    /// answer; an override that really changes the scheme drops it.
+    #[test]
+    fn an_inferred_https_endpoint_is_not_another_endpoint_under_explicit_https() {
+        let profile = candidate(serde_json::json!({
+            "host": "dav.example.org/dav", "port": 8443, FIELD: "present",
+        }));
+        let config = |tls_mode: Option<&str>| {
+            let mut extra = std::collections::HashMap::new();
+            if let Some(mode) = tls_mode {
+                extra.insert("tls_mode".to_string(), mode.to_string());
+            }
+            ProviderConfig {
+                name: "dav".into(),
+                provider_type: crate::providers::ProviderType::WebDav,
+                host: "dav.example.org/dav".into(),
+                port: Some(8443),
+                username: Some("a@b.c".into()),
+                password: None,
+                initial_path: Some("/".into()),
+                extra,
+            }
+        };
+        assert_eq!(
+            endpoint_of(&profile).0.as_deref(),
+            Some("https://dav.example.org:8443/dav")
+        );
+        // Inferred (no tls_mode) and explicit https are one endpoint.
+        assert!(answers_for_config(&profile, &config(None)));
+        assert!(answers_for_config(&profile, &config(Some("https"))));
+        assert!(forget_foreign_answer(&config(None), &mut profile.clone()).is_none());
+        assert!(forget_foreign_answer(&config(Some("https")), &mut profile.clone()).is_none());
+        // An override that really changes the scheme drops the answer.
+        assert!(!answers_for_config(&profile, &config(Some("http"))));
+        let mut read = profile.clone();
+        let foreign =
+            forget_foreign_answer(&config(Some("http")), &mut read).expect("another scheme");
+        assert!(foreign.ignored_foreign_answer);
+        assert!(read.get(FIELD).is_none());
+        // A local host resolves `auto` to http the same way the provider
+        // does, and the comparison follows it.
+        let local = candidate(serde_json::json!({
+            "host": "127.0.0.1:1900/dav", "port": 1900, FIELD: "present",
+        }));
+        assert_eq!(
+            endpoint_of(&local).0.as_deref(),
+            Some("http://127.0.0.1:1900/dav")
+        );
+        let local_config = ProviderConfig {
+            name: "dav".into(),
+            provider_type: crate::providers::ProviderType::WebDav,
+            host: "127.0.0.1/dav".into(),
+            port: Some(1900),
+            username: Some("a@b.c".into()),
+            password: None,
+            initial_path: Some("/".into()),
+            extra: std::collections::HashMap::new(),
+        };
+        assert!(answers_for_config(&local, &local_config));
+        let mut read = local.clone();
+        assert!(forget_foreign_answer(&local_config, &mut read).is_none());
     }
 
     #[test]
@@ -2065,6 +2245,75 @@ mod tests {
             Ok(Recorded::Superseded(Some(true)))
         );
         assert_eq!(stored(), (Value::from("present"), Value::from(1)));
+        CredentialStore::clear_cache();
+    }
+
+    /// A list writer's higher counter is not trusted: an import carrying
+    /// 1000, or u64::MAX, over a stored 1 leaves the stored counter at 1,
+    /// while `record`'s own step still moves it on after that. The
+    /// counter's increment saturates instead of overflowing at u64::MAX.
+    #[test]
+    fn a_list_writer_cannot_raise_the_stored_generation() {
+        let before = vec![candidate(
+            serde_json::json!({ FIELD: "present", GENERATION: 1 }),
+        )];
+        for sent in [1000u64, u64::MAX] {
+            let mut written = vec![candidate(
+                serde_json::json!({ FIELD: "present", GENERATION: sent }),
+            )];
+            forget_moved_answers(&before, &mut written);
+            assert_eq!(written[0][GENERATION], Value::from(1), "sent {sent}");
+        }
+        // `record`'s own step (RECORDING) still wins after the import: a
+        // probe that read the profile at counter 1 records and moves it to 2.
+        let mut written = vec![candidate(
+            serde_json::json!({ FIELD: "present", GENERATION: 2 }),
+        )];
+        RECORDING.with(|step| *step.borrow_mut() = Some(("srv_probe".to_string(), 2)));
+        forget_moved_answers(&before, &mut written);
+        RECORDING.with(|step| step.borrow_mut().take());
+        assert_eq!(written[0][GENERATION], Value::from(2));
+        // The recorded comparison saturates at u64::MAX instead of
+        // overflowing.
+        let maxed = vec![candidate(
+            serde_json::json!({ FIELD: "present", GENERATION: u64::MAX }),
+        )];
+        let mut written = vec![candidate(
+            serde_json::json!({ FIELD: "absent", GENERATION: u64::MAX }),
+        )];
+        RECORDING.with(|step| *step.borrow_mut() = Some(("srv_probe".to_string(), u64::MAX)));
+        forget_moved_answers(&maxed, &mut written);
+        RECORDING.with(|step| step.borrow_mut().take());
+        assert_eq!(written[0][FIELD], Value::from("absent"));
+        assert_eq!(written[0][GENERATION], Value::from(u64::MAX));
+    }
+
+    /// The increment saturates at u64::MAX instead of overflowing: a
+    /// profile whose stored counter is u64::MAX still records an answer.
+    #[test]
+    fn a_record_at_the_max_generation_does_not_overflow() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "jianguoyun_dav_folder::tests::a_record_at_the_max_generation_does_not_overflow",
+        ) {
+            return;
+        }
+        let _guard = users::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic dav max fixture").unwrap();
+        CredentialStore::unlock_with_master("synthetic dav max fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        let profile = candidate(serde_json::json!({ FIELD: "present", GENERATION: u64::MAX }));
+        store
+            .store(
+                "config_server_profiles",
+                &serde_json::to_string(&vec![profile.clone()]).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(record(&store, None, &profile, false), Ok(Recorded::Written));
+        let raw = store.get("config_server_profiles").unwrap();
+        let profiles: Vec<Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(profiles[0][FIELD], Value::from("absent"));
+        assert_eq!(profiles[0][GENERATION], Value::from(u64::MAX));
         CredentialStore::clear_cache();
     }
 
