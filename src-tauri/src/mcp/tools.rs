@@ -1744,9 +1744,17 @@ pub async fn execute_tool(
                     // failed (errors, or paths the scan could not see) leaves
                     // the previous record untouched, so an apply stays bound
                     // to the last completed preview, never to a folder no
-                    // completed preview showed.
+                    // completed preview showed. A preview whose local folder
+                    // moved during the scan publishes nothing; the caller is
+                    // told so below, and a later apply on the moved-to folder
+                    // finds no record and is refused.
+                    let mut preview_published = false;
+                    let mut preview_notice: Option<String> = None;
                     if dry_run && report.errors.is_empty() && report.unseen_paths.is_empty() {
-                        record_sync_preview(&local_key, &local_dir, &remote_dir, &opened);
+                        match record_sync_preview(&local_key, &local_dir, &remote_dir, &opened) {
+                            Ok(()) => preview_published = true,
+                            Err(notice) => preview_notice = Some(notice),
+                        }
                     }
                     // Uniform error envelope: `errors: [{message, path?, operation?}]`.
                     // Also expose a lightweight `error` scalar for back-compat with
@@ -1978,6 +1986,16 @@ pub async fn execute_tool(
                     // to keep a response inside the MCP size limit, and two
                     // lists of a thousand paths each would defeat it.
                     if let Value::Object(map) = &mut payload {
+                        if dry_run {
+                            // Whether this dry run published a preview an
+                            // apply can be bound to: false when the scan was
+                            // unusable or the local folder moved during it,
+                            // with the reason in `preview_notice`.
+                            map.insert("preview_applicable".into(), Value::Bool(preview_published));
+                            if let Some(notice) = &preview_notice {
+                                map.insert("preview_notice".into(), notice.clone().into());
+                            }
+                        }
                         map.extend(sync_boundaries_json(&report, summary_only));
                         map.insert(
                             "download_segments".into(),
@@ -2378,9 +2396,8 @@ impl crate::sync_core::SyncProgressSink for NotifierSyncSink<'_> {
     }
 }
 
-/// The folder each standalone `aeroftp_sync_tree` preview ran against, by
-/// the sync's key ([`sync_runs_where_previewed`]): the apply that follows
-/// reads it.
+/// Where each standalone `aeroftp_sync_tree` preview ran, by the sync's key
+/// ([`sync_runs_where_previewed`]): the apply that follows reads it.
 static SYNC_PREVIEW_STARTS: std::sync::LazyLock<std::sync::Mutex<SyncPreviewStarts>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -2409,20 +2426,41 @@ pub(crate) fn recorded_preview_start(
             preview_local_key(local_dir),
             preview_remote_key(remote_dir),
         ))
-        .cloned()
+        .filter(|record| record.applicable)
+        .map(|record| record.start_folder.clone())
 }
 
-/// (resolved profile id, local folder, remote folder) to the folder that
-/// preview ran against.
-type SyncPreviewStarts = std::collections::HashMap<(String, String, String), String>;
+/// (resolved profile id, local folder, remote folder) to where that preview
+/// ran: the start folder and the remote identity (endpoint and
+/// authentication mode) of the connection that scanned it.
+type SyncPreviewStarts = std::collections::HashMap<(String, String, String), SyncPreviewWhere>;
+
+/// Where a completed preview ran: the folder its connection opened at, on
+/// which endpoint, authenticated or anonymously. An apply is bound to all
+/// of it: the same folder on another endpoint, or seen anonymously, is
+/// another tree whose files the preview never showed. `applicable` is false
+/// for the mark a preview leaves when its local folder moved during the
+/// scan: the caller was shown a plan no folder of this key matches, so the
+/// apply of this sync waits for a new completed preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncPreviewWhere {
+    start_folder: String,
+    endpoint: Option<String>,
+    anonymous: bool,
+    applicable: bool,
+}
 
 /// Whether a standalone `aeroftp_sync_tree` may run where its connection
-/// opened (`opened`). A preview records the folder it ran against. An apply
-/// is refused, before any change, when its own connect moved the folder (the
+/// opened (`opened`). A preview records where it ran: the folder, the
+/// endpoint and the authentication mode of its connection. An apply is
+/// refused, before any change, when its own connect moved the folder (the
 /// Jianguoyun `dav` answer: the same `remote_dir` now names another folder
-/// than when the call began), or when the last preview of the same sync ran
-/// against another folder: an apply never changes, or deletes in, a folder
-/// its preview did not show.
+/// than when the call began), when the last preview of this sync was not
+/// applicable (its local folder moved during the scan), or when the last
+/// preview ran against another folder or another remote identity: an apply
+/// never changes, or deletes in, a tree its preview did not show. An apply
+/// of a sync never previewed runs as it always did: a preview is the
+/// caller's choice, not a requirement of the tool.
 fn sync_runs_where_previewed(
     server: &str,
     local_dir: &str,
@@ -2443,7 +2481,7 @@ fn sync_runs_where_previewed(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if dry_run {
-        // A preview records its folder only when it completes
+        // A preview records where it ran only when it completes
         // (`record_sync_preview`, called by the handler after a usable dry
         // run): recording here, before the scan, would let a timed-out
         // replacement preview rebind the apply to a folder no completed
@@ -2457,32 +2495,71 @@ fn sync_runs_where_previewed(
         ));
     }
     match previews.get(&key) {
-        Some(previewed) if *previewed != opened.start_folder => Err(format!(
-            "The preview of this sync ran with '{server}' opening at '{previewed}', it opens at '{}' now, so remote_dir '{remote_dir}' names another folder. Nothing was synced: preview again (dry_run=true), then apply.",
-            opened.start_folder
+        None => Ok(()),
+        Some(previewed) if !previewed.applicable => Err(format!(
+            "No completed preview of this sync is on record: the last preview of '{local_dir}' ran while its local folder moved, so the plan it returned matches no folder. Nothing was synced: preview again (dry_run=true), then apply."
         )),
-        _ => Ok(()),
+        Some(previewed) if previewed.start_folder != opened.start_folder => Err(format!(
+            "The preview of this sync ran with '{server}' opening at '{}', it opens at '{}' now, so remote_dir '{remote_dir}' names another folder. Nothing was synced: preview again (dry_run=true), then apply.",
+            previewed.start_folder, opened.start_folder
+        )),
+        Some(previewed)
+            if previewed.endpoint != opened.endpoint || previewed.anonymous != opened.anonymous =>
+        {
+            let mode = |anonymous: bool| if anonymous { "anonymous" } else { "authenticated" };
+            Err(format!(
+                "The preview of this sync ran against '{}' as {}, this connection opens '{}' as {}, so remote_dir '{remote_dir}' names another tree. Nothing was synced: preview again (dry_run=true), then apply.",
+                previewed.endpoint.as_deref().unwrap_or("(unknown endpoint)"),
+                mode(previewed.anonymous),
+                opened.endpoint.as_deref().unwrap_or("(unknown endpoint)"),
+                mode(opened.anonymous),
+            ))
+        }
+        Some(_) => Ok(()),
     }
 }
 
-/// Record the folder a completed dry run previewed, under the same key
+/// Record where a completed dry run previewed, under the same key
 /// [`sync_runs_where_previewed`] reads for the apply. Called by the sync
 /// handler only after `sync_tree_core` returned a usable report (no errors,
 /// nothing unseen): a timed-out or failed dry run publishes nothing and the
 /// previous record stands. `scanned` is the local key resolved before the
 /// scan (review on #1712): an ancestor link retargeted meanwhile would move
 /// the record onto another folder's sync, whose apply would then pass its
-/// folder check with a folder its own preview never showed. Such a preview
-/// publishes nothing.
+/// check with a tree its own preview never showed. Such a preview publishes
+/// no completed record and is reported to the caller as not applicable; it
+/// marks the folder the path resolves to now as not applicable, so a later
+/// apply there, which the caller would read as the apply of this plan, is
+/// refused until a new preview completes (review on #1712). The folder it
+/// scanned keeps its earlier record: the plan does describe that folder.
 fn record_sync_preview(
     scanned: &str,
     local_dir: &str,
     remote_dir: &str,
     opened: &crate::mcp::pool::OpenedAt,
-) {
+) -> Result<(), String> {
     if preview_local_key(local_dir) != scanned {
+        let notice = format!(
+            "The local folder '{local_dir}' moved during the scan, so this preview is not applicable to it and no preview was recorded for an apply: preview again (dry_run=true) on the folder as it resolves now."
+        );
         tracing::info!("sync preview not recorded: its local folder moved during the scan");
-        return;
+        let mut previews = SYNC_PREVIEW_STARTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        previews.insert(
+            (
+                opened.profile_id.clone(),
+                preview_local_key(local_dir),
+                preview_remote_key(remote_dir),
+            ),
+            SyncPreviewWhere {
+                start_folder: opened.start_folder.clone(),
+                endpoint: opened.endpoint.clone(),
+                anonymous: opened.anonymous,
+                applicable: false,
+            },
+        );
+        return Err(notice);
     }
     let key = (
         opened.profile_id.clone(),
@@ -2492,7 +2569,16 @@ fn record_sync_preview(
     SYNC_PREVIEW_STARTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(key, opened.start_folder.clone());
+        .insert(
+            key,
+            SyncPreviewWhere {
+                start_folder: opened.start_folder.clone(),
+                endpoint: opened.endpoint.clone(),
+                anonymous: opened.anonymous,
+                applicable: true,
+            },
+        );
+    Ok(())
 }
 
 /// The local folder of a sync as the filesystem resolves it (symlinks,
@@ -2544,7 +2630,8 @@ mod tests {
     /// A standalone sync apply with no preview recorded is still refused when
     /// its own connect moved where the server opens: `remote_dir` then names
     /// another folder than when the call began. An apply whose connect moved
-    /// nothing, and a preview, run.
+    /// nothing runs as it always did (a preview is the caller's choice), an
+    /// apply where a completed preview ran runs, and a preview always runs.
     #[test]
     fn a_sync_apply_whose_connect_moved_the_folder_is_refused_without_a_preview() {
         use crate::mcp::pool::OpenedAt;
@@ -2552,18 +2639,74 @@ mod tests {
             profile_id: "srv_never".to_string(),
             start_folder: folder.to_string(),
             moved_by_this_connect: moved,
+            endpoint: Some("https://dav.example.test/dav".to_string()),
+            anonymous: false,
         };
         let check = |dry_run, opened: &OpenedAt| {
             super::sync_runs_where_previewed("never-previewed", "/l", "/", dry_run, opened)
         };
-        let refused = check(false, &at("/dav/", true)).unwrap_err();
-        assert!(refused.contains("preview again"), "{refused}");
         assert_eq!(check(false, &at("/dav/", false)), Ok(()));
+        let refused = check(false, &at("/dav/", true)).unwrap_err();
+        assert!(refused.contains("while this call connected"), "{refused}");
+        // A completed preview records where it ran; the apply there runs.
+        super::record_sync_preview("/l", "/l", "/", &at("/", false)).unwrap();
+        assert_eq!(check(false, &at("/", false)), Ok(()));
         assert_eq!(
             super::sync_runs_where_previewed("moved-preview", "/l", "/", true, &at("/dav/", true)),
             Ok(()),
             "a preview shows the moved folder itself"
         );
+    }
+
+    /// The preview record is bound to the remote identity of the preview's
+    /// connection, not only to its start folder: an authenticated preview at
+    /// `/` is not an anonymous view of `/`, and another endpoint's `/` is
+    /// another tree (review on #1712, comment 4899232727). The unchanged
+    /// identity still applies.
+    #[test]
+    fn a_sync_apply_is_bound_to_the_previews_endpoint_and_auth_mode() {
+        use crate::mcp::pool::OpenedAt;
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().to_string_lossy().into_owned();
+        let at = |folder: &str, endpoint: Option<&str>, anonymous: bool| OpenedAt {
+            profile_id: "srv_identity".to_string(),
+            start_folder: folder.to_string(),
+            moved_by_this_connect: false,
+            endpoint: endpoint.map(str::to_string),
+            anonymous,
+        };
+        let endpoint = "https://dav.example.test/dav";
+        super::record_sync_preview(
+            &super::preview_local_key(&local_dir),
+            &local_dir,
+            "/",
+            &at("/", Some(endpoint), false),
+        )
+        .unwrap();
+        assert_eq!(
+            super::sync_runs_where_previewed(
+                "srv_identity",
+                &local_dir,
+                "/",
+                false,
+                &at("/", Some(endpoint), false)
+            ),
+            Ok(()),
+            "the unchanged identity still applies"
+        );
+        for opened in [
+            at("/", Some(endpoint), true),
+            at("/", Some("https://other.example.test/dav"), false),
+            at("/", None, false),
+        ] {
+            let refused =
+                super::sync_runs_where_previewed("srv_identity", &local_dir, "/", false, &opened)
+                    .unwrap_err();
+            assert!(
+                refused.contains("another tree") && refused.contains("preview again"),
+                "{refused}"
+            );
+        }
     }
 
     /// Review on #1712 (I4363): a preview publishes under the local folder
@@ -2588,8 +2731,11 @@ mod tests {
             profile_id: "srv_link".to_string(),
             start_folder: folder.to_string(),
             moved_by_this_connect: false,
+            endpoint: Some("https://dav.example.test/dav".to_string()),
+            anonymous: false,
         };
-        super::record_sync_preview(&super::preview_local_key(&b_child), &b_child, "/", &at("/"));
+        super::record_sync_preview(&super::preview_local_key(&b_child), &b_child, "/", &at("/"))
+            .unwrap();
 
         // The preview of L/child resolved before its scan: A/child.
         let scanned = super::preview_local_key(&through_link);
@@ -2597,12 +2743,24 @@ mod tests {
         // L is retargeted to B during the final notification.
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(root.path().join("B"), &link).unwrap();
-        super::record_sync_preview(&scanned, &through_link, "/", &at("/dav/"));
+        let notice =
+            super::record_sync_preview(&scanned, &through_link, "/", &at("/dav/")).unwrap_err();
+        assert!(notice.contains("not applicable"), "{notice}");
 
-        let refused =
-            super::sync_runs_where_previewed("srv_link", &b_child, "/", false, &at("/dav/"))
-                .unwrap_err();
-        assert!(refused.contains("preview again"), "{refused}");
+        // The folder the path resolves to now is marked not applicable: its
+        // apply would be read as the apply of the plan just returned, which
+        // describes another folder, so it waits for a new completed preview,
+        // wherever it connects. Its earlier completed record is replaced.
+        for start in ["/dav/", "/"] {
+            let refused =
+                super::sync_runs_where_previewed("srv_link", &b_child, "/", false, &at(start))
+                    .unwrap_err();
+            assert!(
+                refused.contains("No completed preview") && refused.contains("preview again"),
+                "B/child at {start}: {refused}"
+            );
+        }
+        // The folder it scanned gets no record from it.
         let a_child = root.path().join("A/child").to_string_lossy().into_owned();
         assert!(super::SYNC_PREVIEW_STARTS
             .lock()
@@ -2615,7 +2773,7 @@ mod tests {
             .is_none());
         // Control: a link left alone publishes under the folder it scanned.
         let scanned = super::preview_local_key(&through_link);
-        super::record_sync_preview(&scanned, &through_link, "/", &at("/dav/"));
+        super::record_sync_preview(&scanned, &through_link, "/", &at("/dav/")).unwrap();
         assert_eq!(
             super::sync_runs_where_previewed("srv_link", &b_child, "/", false, &at("/dav/")),
             Ok(())
@@ -2637,6 +2795,8 @@ mod tests {
             profile_id: profile.to_string(),
             start_folder: folder.to_string(),
             moved_by_this_connect: false,
+            endpoint: Some("https://dav.example.test/dav".to_string()),
+            anonymous: false,
         };
         assert_eq!(
             super::sync_runs_where_previewed(
@@ -2656,7 +2816,8 @@ mod tests {
             &local_dir,
             "/docs/",
             &at("srv_spelled", "/"),
-        );
+        )
+        .unwrap();
         let refused = super::sync_runs_where_previewed(
             "srv_spelled",
             &format!("{local_dir}/"),
@@ -2698,6 +2859,16 @@ mod tests {
             Ok(()),
             "the folder the preview showed"
         );
+        // Another profile is another sync: it needs its own completed
+        // preview, and with one recorded at the folder it opens, its apply
+        // runs there.
+        super::record_sync_preview(
+            &super::preview_local_key(&local_dir),
+            &local_dir,
+            "/docs",
+            &at("srv_other", "/dav/"),
+        )
+        .unwrap();
         assert_eq!(
             super::sync_runs_where_previewed(
                 "other",
@@ -2709,6 +2880,22 @@ mod tests {
             Ok(()),
             "another profile is another sync"
         );
+        assert!(super::sync_runs_where_previewed(
+            "srv_other",
+            &local_dir,
+            "/docs",
+            false,
+            &at("srv_other", "/")
+        )
+        .is_err());
+        // Another remote folder is another sync too.
+        super::record_sync_preview(
+            &super::preview_local_key(&local_dir),
+            &local_dir,
+            "/photos",
+            &at("srv_spelled", "/dav/"),
+        )
+        .unwrap();
         assert_eq!(
             super::sync_runs_where_previewed(
                 "srv_spelled",
