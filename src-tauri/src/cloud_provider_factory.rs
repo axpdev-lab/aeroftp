@@ -30,7 +30,22 @@ use tracing::info;
 /// - `"hostname/webdav/path"` → `("hostname/webdav/path", None)`
 /// - `"hostname/webdav/path:80"` → `("hostname/webdav/path", Some(80))` (CloudPanel bug)
 /// - `"hostname:80/webdav/path"` → `("hostname/webdav/path", Some(80))` (correct format)
+///
+/// An HTTP URL (`http[s]://`, `[web]dav[s]://`) is returned as written: its
+/// port belongs to its authority, and the slashes after the scheme are not a
+/// path, so `https://host:8443` is not split into `https://host` and a port
+/// the WebDAV builder would then ignore for a host that carries its own
+/// scheme (review on #1712). The S3 builder reads the port of such a URL
+/// first too, so it opens the same endpoint either way.
 pub(crate) fn parse_server_field(server: &str) -> (String, Option<u16>) {
+    if let Some((scheme, _)) = server.split_once("://") {
+        if matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "webdav" | "webdavs" | "dav" | "davs"
+        ) {
+            return (server.to_string(), None);
+        }
+    }
     // A3-07: Handle IPv6 addresses in bracket notation: [::1]:22, [2001:db8::1]
     if server.starts_with('[') {
         if let Some(bracket_end) = server.find(']') {
@@ -3097,6 +3112,22 @@ mod tests {
         assert!(unknown.identity.is_none());
         assert!(opened_oauth(unknown.provider, &oauth).identity.is_none());
         server.abort();
+    }
+
+    /// A full URL keeps its port inside its authority: the WebDAV builder
+    /// ignores a separate port for a host that carries its own scheme, so a
+    /// split here would connect `https://host:8443` to port 443 (review on
+    /// #1712).
+    #[test]
+    fn test_parse_server_field_full_url_keeps_its_port() {
+        for server in [
+            "https://files.example:8443",
+            "https://files.example:8443/dav",
+            "http://[::1]:8080/dav",
+            "davs://files.example:8443/dav",
+        ] {
+            assert_eq!(parse_server_field(server), (server.to_string(), None));
+        }
     }
 
     #[test]

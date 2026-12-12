@@ -1318,6 +1318,33 @@ mod tests {
     /// (`cloud_provider_factory::profile_creds`), so the stored answer
     /// still matches the endpoint the connection opens. A real port
     /// override still names another endpoint and drops the answer.
+    /// The endpoint spelling is shared with the GUI (`endpointUrl` in
+    /// src/utils/legacyStartFolder.ts): both read one case table, so a full
+    /// URL keeps its own port on both sides and `https://host:8443` and
+    /// `https://host:9443` stay two endpoints (review on #1712, 4899232709).
+    #[test]
+    fn the_endpoint_spelling_matches_the_shared_case_table() {
+        let table: Value =
+            serde_json::from_str(include_str!("../../src/shared/endpoint-cases.json")).unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(cases.len() > 10);
+        for case in cases {
+            let mut profile = serde_json::json!({
+                "host": case["server"],
+                "port": case["port"],
+                "username": "a@b.c",
+            });
+            if let Some(scheme) = case.get("scheme") {
+                profile["options"] = serde_json::json!({ "webdavScheme": scheme });
+            }
+            assert_eq!(
+                endpoint_of(&profile).0.as_deref(),
+                case["url"].as_str(),
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn a_port_written_in_the_host_is_one_endpoint() {
         let profile = candidate(serde_json::json!({

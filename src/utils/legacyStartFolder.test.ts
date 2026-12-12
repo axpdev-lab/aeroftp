@@ -3,6 +3,7 @@ import { transformWithOxc } from 'vite';
 import appSource from '../App.tsx?raw';
 import cases from '../shared/start-and-scope-cases.json';
 import localHostCases from '../shared/local-host-cases.json';
+import endpointCases from '../shared/endpoint-cases.json';
 import type { ServerProfile } from '../types';
 import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, releaseTabScanCapture, restoreTabScanCapture, scanCaptureAfterReconnect, sameEndpoint, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
 import { usedScanRoot } from './protonPaths';
@@ -667,5 +668,18 @@ describe('endpointUrl scheme resolution', () => {
         expect(at('dav.example.org/dav', 8443)).not.toBe(at('dav.example.org/dav', 8443, 'http'));
         expect(at('192.168.1.20/dav', 5006)).toBe('http://192.168.1.20:5006/dav');
         expect(at('192.168.1.20/dav', 5006)).toBe(at('192.168.1.20/dav', 5006, 'http'));
+    });
+});
+
+describe('endpointUrl on the shared endpoint table', () => {
+    // One table for Rust `endpoint_of` and this spelling: a port written in
+    // the host wins over the port field and is spelled once, and a full URL
+    // keeps its own port (review on #1712, 4899232709).
+    it('spells every case as the Rust side does', () => {
+        expect(endpointCases.cases.length).toBeGreaterThan(10);
+        for (const c of endpointCases.cases) {
+            const options = 'scheme' in c ? { webdavScheme: c.scheme } : {};
+            expect(endpointUrl(connectEndpoint({ server: c.server, port: c.port, username: 'a@b.c', options })), c.server).toBe(c.url);
+        }
     });
 });

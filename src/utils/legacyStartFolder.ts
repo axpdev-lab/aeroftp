@@ -295,6 +295,27 @@ export const isLocalOrFilenHost = (host: string): boolean => {
         || isPrivateIpv4(name);
 };
 
+/** The port written inside an authority (`[user@]host:port`), split off as
+ *  `split_authority_port` does in Rust: only an all-digit port after the last
+ *  colon of a name or after a bracketed IPv6 literal. */
+const splitAuthorityPort = (authority: string): [string, number | null] => {
+    const at = authority.lastIndexOf('@') + 1;
+    const prefix = authority.slice(0, at);
+    const hostport = authority.slice(at);
+    let colon = -1;
+    if (hostport.startsWith('[')) {
+        const close = hostport.indexOf(']');
+        if (close >= 0 && hostport[close + 1] === ':') colon = close + 1;
+    } else {
+        colon = hostport.lastIndexOf(':');
+    }
+    if (colon < 0) return [authority, null];
+    const portText = hostport.slice(colon + 1);
+    const bare = hostport.slice(0, colon);
+    if (!/^[0-9]+$/.test(portText) || (bare.includes(':') && !bare.startsWith('['))) return [authority, null];
+    return [prefix + bare, Number(portText)];
+};
+
 export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     if (endpoint.host === null) return null;
     const host = endpoint.host.trim();
@@ -324,17 +345,21 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
         const [authority, path] = split(host.slice(schemeAt + 3));
         return `${scheme}://${withoutDefaultPort(authority, scheme)}${path}`;
     }
-    const port = endpoint.port || 443;
+    // A port written inside the authority wins over the port field, as the
+    // connection reads the pair (`parse_server_field` in Rust): the field is
+    // only embedded when the host carries no port of its own, so
+    // `host:8443/dav` with the field 8443 is one port, not two.
+    const [writtenAuthority, writtenPath] = split(host);
+    const [authority, embeddedPort] = splitAuthorityPort(writtenAuthority);
+    const port = embeddedPort ?? (endpoint.port || 443);
     const chosen = endpoint.scheme?.toLowerCase();
     const scheme = chosen === 'http' || chosen === 'https'
         ? chosen
         : port === 443 ? 'https' : port === 80 ? 'http' : isLocalOrFilenHost(host) ? 'http' : 'https';
-    const [authority, path] = split(host);
-    const bare = withoutDefaultPort(authority, scheme);
     const portSuffix = (scheme === 'https' && port === 443) || (scheme === 'http' && port === 80)
         ? ''
         : `:${port}`;
-    return `${scheme}://${bare}${portSuffix}${path}`;
+    return `${scheme}://${authority}${portSuffix}${writtenPath}`;
 };
 
 /** Whether two endpoints open the same URL as the same user, in the same
