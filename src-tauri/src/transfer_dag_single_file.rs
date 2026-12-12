@@ -237,6 +237,10 @@ impl DurableMultipartCheckpoint {
         self.record.finish_started
     }
 
+    fn is_committed(&self) -> bool {
+        self.record.is_committed()
+    }
+
     #[cfg(test)]
     fn store_dir(&self) -> std::path::PathBuf {
         self.store.directory().to_path_buf()
@@ -291,11 +295,13 @@ fn observe_source(path: &str) -> crate::transfer_dag::ObservedSource {
                 .ok()
                 .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|stamp| stamp.as_nanos()),
+            file_id: crate::transfer_dag::local_file_id(&meta),
         },
         Err(_) => crate::transfer_dag::ObservedSource {
             exists: false,
             size: 0,
             modified_unix_nanos: None,
+            file_id: None,
         },
     }
 }
@@ -1280,6 +1286,7 @@ pub async fn execute_single_file_dag_with(
                 .ok()
                 .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|stamp| stamp.as_nanos()),
+            file_id: crate::transfer_dag::local_file_id(&source_meta),
         };
         let destination = crate::transfer_dag::CheckpointDestinationIdentity {
             provider: format!("{:?}", aimd_provider_type.expect("provider resolved")),
@@ -1839,6 +1846,11 @@ pub async fn execute_single_file_dag_with(
                                         if let Some(progress) = part_progress.as_ref() {
                                             progress.committed();
                                         }
+                                        // A test cancels from that callback.
+                                        // The yield lets the graph see Stop
+                                        // before this node reports success.
+                                        #[cfg(test)]
+                                        tokio::task::yield_now().await;
                                         NodeOutcome::Completed
                                     }
                                     Err(error) => {
@@ -2030,6 +2042,7 @@ pub async fn execute_single_file_dag_with(
                         && on_failure == MultipartFailure::Abort
                         && abort_open_session(multipart_state.as_deref(), &provider).await;
                     let mut checkpoint = checkpoint.lock().expect("checkpoint mutex poisoned");
+                    let committed = checkpoint.is_committed();
                     // The graph cancel drops the finish node before it can
                     // record an error. The flag then means finish was already
                     // sent, so an unknown outcome must not look like a plain
@@ -2038,7 +2051,9 @@ pub async fn execute_single_file_dag_with(
                     let outcome_is_unknown = failure.as_ref().is_none_or(|error| {
                         finish_outcome_is_unknown(error) && !crate::providers::was_applied(error)
                     });
-                    if finish_started && outcome_is_unknown {
+                    // A commit that already landed is not an unknown finish.
+                    // The marker stays; it is not cleared to change the message.
+                    if finish_started && outcome_is_unknown && !committed {
                         failure = Some(crate::providers::applied_unconfirmed(
                             "the finish was in flight when the transfer stopped: refresh the destination and check whether the file exists before trying again"
                                 .to_string(),
@@ -4957,6 +4972,128 @@ mod tests {
             "the provider session is finalized only after the durable verified fact"
         );
         assert!(!*multipart_aborted.lock().unwrap());
+    }
+
+    /// Replacing the path between parts, keeping size and modification time,
+    /// must not finish: the commit checks the file identity, not only those
+    /// two facts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replaced_path_between_parts_is_not_committed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("source.bin");
+        std::fs::write(&local, b"0123456789abcdefghij").expect("write source");
+        let mtime = std::fs::metadata(&local)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+        let replaced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&replaced);
+        let path = local.clone();
+        let multipart_completed = Arc::new(StdMutex::new(false));
+        let mock = SlowMockProvider::new(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+        )
+        .with_multipart_state(
+            Arc::clone(&multipart_completed),
+            Arc::new(StdMutex::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let arc: SharedProvider = Arc::new(Mutex::new(Some(
+            Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+        )));
+        let caps = TransferCapabilities {
+            multipart_upload: Capability::Supported,
+            preferred_chunk_size: Some(10),
+            multipart_threshold: 0,
+            max_chunk_slots: Some(1),
+            ..TransferCapabilities::default()
+        };
+        let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20);
+        let res = execute_single_file_dag(
+            &built,
+            arc,
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            Some(Box::new(move |sent, total| {
+                if sent > 0 && sent < total && !flag.swap(true, Ordering::SeqCst) {
+                    let replacement = path.with_extension("replacement");
+                    std::fs::write(&replacement, b"ABCDEFGHIJabcdefghij").expect("replace");
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&replacement)
+                        .expect("open")
+                        .set_modified(mtime)
+                        .expect("mtime");
+                    std::fs::rename(&replacement, &path).expect("rename");
+                }
+            })),
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(CancellationToken::new()),
+            test_checkpoint_store(dir.path()),
+        )
+        .await;
+        let err = res.expect_err("a replaced file is not committed");
+        assert!(err.to_string().contains("replaced"), "{err:?}");
+        assert!(replaced.load(Ordering::SeqCst));
+        assert!(!*multipart_completed.lock().unwrap());
+    }
+
+    /// Stop from the commit progress, after the durable commit, is not told
+    /// to check whether the file exists.
+    #[tokio::test]
+    async fn a_stop_on_the_commit_progress_is_not_an_unknown_finish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("source.bin");
+        std::fs::write(&local, b"0123456789abcdefghij").expect("write source");
+        let mock = SlowMockProvider::new(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+        )
+        .with_multipart_state(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let arc: SharedProvider = Arc::new(Mutex::new(Some(
+            Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+        )));
+        let caps = TransferCapabilities {
+            multipart_upload: Capability::Supported,
+            preferred_chunk_size: Some(10),
+            multipart_threshold: 0,
+            max_chunk_slots: Some(1),
+            ..TransferCapabilities::default()
+        };
+        let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20);
+        let cancel = CancellationToken::new();
+        let cancel_from_progress = cancel.clone();
+        let res = execute_single_file_dag(
+            &built,
+            arc,
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            Some(Box::new(move |sent, total| {
+                if sent == total {
+                    cancel_from_progress.cancel();
+                }
+            })),
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(cancel),
+            test_checkpoint_store(dir.path()),
+        )
+        .await;
+        let err = res.expect_err("stop after the commit progress");
+        let text = err.to_string();
+        assert!(!text.contains("check whether the file exists"), "{text}");
+        assert!(!text.contains("Applied, not confirmed"), "{text}");
     }
 
     /// Run a native-multipart upload of `on_disk` bytes declared as

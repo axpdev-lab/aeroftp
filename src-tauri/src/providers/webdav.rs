@@ -3261,7 +3261,7 @@ impl WebDavProvider {
         }
         let part_len = body.len();
         let source = match body {
-            PartBody::Owned(data) => Replay::Owned(bytes::Bytes::from(data)),
+            PartBody::Owned(data) => Replay::Owned(data),
             PartBody::DiskSlice(slice) => Replay::DiskSlice(slice),
         };
         let config = HttpRetryConfig::default();

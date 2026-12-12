@@ -551,14 +551,15 @@ fn disk_slice_window_stream(
 /// can claim a retry-by-reread it cannot honour.
 #[derive(Clone)]
 pub enum PartBody {
-    Owned(Vec<u8>),
+    /// One shared buffer. A retry clones the handle, not the bytes.
+    Owned(bytes::Bytes),
     DiskSlice(DiskSlicePart),
 }
 
 impl PartBody {
     /// Wrap an already-read, owned buffer (compat path).
     pub fn owned(data: Vec<u8>) -> Self {
-        PartBody::Owned(data)
+        PartBody::Owned(bytes::Bytes::from(data))
     }
 
     /// Name a disk slice to stream without reading it yet.
@@ -590,7 +591,7 @@ impl PartBody {
     /// its existing owned-buffer `upload_part` behaviour byte for byte.
     pub async fn into_owned_bytes(self) -> Result<Vec<u8>, ProviderError> {
         match self {
-            PartBody::Owned(data) => Ok(data),
+            PartBody::Owned(data) => Ok(data.to_vec()),
             PartBody::DiskSlice(slice) => slice.read_to_vec().await,
         }
     }
@@ -637,7 +638,7 @@ impl PartBody {
     pub fn into_reqwest_body(self) -> reqwest::Body {
         use crate::transfer_dag::throttle;
         match self {
-            PartBody::Owned(data) => throttle::owned_body(
+            PartBody::Owned(data) => throttle::owned_body_bytes(
                 data,
                 crate::transfer_dag::governor::TransferDirection::Upload,
             ),
@@ -903,5 +904,17 @@ mod tests {
             owned.into_owned_bytes().await.unwrap(),
             disk.into_owned_bytes().await.unwrap()
         );
+    }
+
+    #[test]
+    fn an_owned_part_clone_shares_one_buffer() {
+        let body = PartBody::owned(vec![1, 2, 3, 4]);
+        let copy = body.clone();
+        match (&body, &copy) {
+            (PartBody::Owned(original), PartBody::Owned(cloned)) => {
+                assert_eq!(original.as_ptr(), cloned.as_ptr());
+            }
+            _ => panic!("owned part"),
+        }
     }
 }

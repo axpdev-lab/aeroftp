@@ -17,9 +17,10 @@
 //! path, which reads each file's parts at their offsets concurrently, and the
 //! uploads a provider runs by itself use this one.
 //!
-//! Declared limit: a rewrite that keeps both the size and the modification time
-//! (a file system with coarse timestamps, or a writer that restores the time)
-//! is not detected.
+//! A rewrite that keeps the size and the modification time is still refused
+//! when the file's identity (device and inode, or volume and file index)
+//! changed. A rewrite of the same file that restores both facts and keeps
+//! the same identity is not detected.
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
@@ -39,6 +40,7 @@ pub struct UploadSource {
     path: String,
     size: u64,
     modified: Option<SystemTime>,
+    file_id: Option<(u64, u64)>,
 }
 
 impl UploadSource {
@@ -51,6 +53,7 @@ impl UploadSource {
             path: local_path.to_string(),
             size: meta.len(),
             modified: meta.modified().ok(),
+            file_id: crate::transfer_dag::local_file_id(&meta),
         })
     }
 
@@ -92,6 +95,13 @@ impl UploadSource {
         }
         if now.modified().ok() != self.modified {
             return Err(self.changed(scope, "its modification time moved"));
+        }
+        if let (Some(recorded), Some(seen)) =
+            (self.file_id, crate::transfer_dag::local_file_id(&now))
+        {
+            if recorded != seen {
+                return Err(self.changed(scope, "it was replaced by another file"));
+            }
         }
         Ok(())
     }

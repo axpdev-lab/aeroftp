@@ -149,9 +149,14 @@ pub fn transfer_failure_from_transfer_error(error: &TransferError) -> TransferFa
     // signal for a string that was classified before the kind existed, so a
     // different sentence cannot turn this into "Transfer failed".
     let mut kind = transfer_failure_kind_from_error_kind(error.kind);
-    if error
-        .message
-        .contains(crate::providers::APPLIED_UNCONFIRMED)
+    // A typed error kind (such as NotFound or PermissionDenied) is never
+    // overridden by text scanning, even if a path contains the marker. Only
+    // untyped/legacy errors (Unknown/RemoteIo) carrying a legacy envelope are
+    // reclassified here.
+    if matches!(
+        error.kind,
+        TransferErrorKind::Unknown | TransferErrorKind::RemoteIo
+    ) && is_legacy_unconfirmed_envelope(&error.message)
     {
         kind = TransferFailureKind::SessionUnconfirmed;
     }
@@ -204,6 +209,18 @@ fn transfer_error_kind_from_failure_kind(kind: TransferFailureKind) -> TransferE
         TransferFailureKind::SessionUnconfirmed => TransferErrorKind::SessionUnconfirmed,
         TransferFailureKind::Unknown => TransferErrorKind::Unknown,
     }
+}
+
+/// The marker opens the message, or a clause after ": ". A path such as
+/// `/Applied, not confirmed:.txt` contains the words and does not.
+fn is_legacy_unconfirmed_envelope(message: &str) -> bool {
+    let marker = crate::providers::APPLIED_UNCONFIRMED;
+    if message.starts_with(marker) {
+        return true;
+    }
+    message
+        .match_indices(marker)
+        .any(|(at, _)| message[..at].ends_with(": "))
 }
 
 fn transfer_failure_kind_from_error_kind(kind: TransferErrorKind) -> TransferFailureKind {
@@ -514,6 +531,23 @@ mod tests {
         assert_eq!(back.kind, super::TransferFailureKind::SessionUnconfirmed);
         assert_eq!(back.message, sentence);
         assert!(!back.retryable);
+
+        let named = crate::transfer_dag::TransferError::new(
+            crate::transfer_dag::TransferErrorKind::NotFound,
+            format!("/{}txt", crate::providers::APPLIED_UNCONFIRMED),
+        );
+        let kept = super::transfer_failure_from_transfer_error(&named);
+        assert_eq!(kept.kind, super::TransferFailureKind::NotFound);
+
+        let prefixed_not_found = crate::transfer_dag::TransferError::new(
+            crate::transfer_dag::TransferErrorKind::NotFound,
+            format!(
+                "Not found: {} foo.txt",
+                crate::providers::APPLIED_UNCONFIRMED
+            ),
+        );
+        let kept_prefixed = super::transfer_failure_from_transfer_error(&prefixed_not_found);
+        assert_eq!(kept_prefixed.kind, super::TransferFailureKind::NotFound);
     }
 
     use super::*;

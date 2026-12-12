@@ -53,6 +53,11 @@ pub struct CheckpointSourceIdentity {
     pub local_path: String,
     pub size: u64,
     pub modified_unix_nanos: Option<u128>,
+    /// Device and inode, or volume and file index. Absent on a record
+    /// written before this field. A later file at the same path with the
+    /// same size and modification time still has a different id.
+    #[serde(default)]
+    pub file_id: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +114,22 @@ pub struct ObservedSource {
     pub exists: bool,
     pub size: u64,
     pub modified_unix_nanos: Option<u128>,
+    pub file_id: Option<(u64, u64)>,
+}
+
+/// Identity of the file `meta` describes: Unix device and inode when the
+/// platform exposes it stably on `Metadata`.
+pub fn local_file_id(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +269,11 @@ impl MultipartCheckpoint {
         ) {
             if recorded != seen {
                 return Err("source modification time changed during transfer".to_string());
+            }
+        }
+        if let (Some(recorded), Some(seen)) = (self.source.file_id, observed.file_id) {
+            if recorded != seen {
+                return Err("source file was replaced during transfer".to_string());
             }
         }
         Ok(())
@@ -922,6 +948,7 @@ mod tests {
             local_path: "/tmp/source.bin".into(),
             size: 10,
             modified_unix_nanos: Some(7),
+            file_id: None,
         }
     }
     fn destination() -> CheckpointDestinationIdentity {
@@ -1084,6 +1111,7 @@ mod tests {
             exists: true,
             size: 10,
             modified_unix_nanos: Some(7),
+            file_id: None,
         };
         assert!(record.verify_against_source(&matching).is_ok());
 
@@ -1091,20 +1119,32 @@ mod tests {
             exists: true,
             size: 11,
             modified_unix_nanos: Some(7),
+            file_id: None,
         };
         assert!(record.verify_against_source(&grew).is_err());
         let vanished = ObservedSource {
             exists: false,
             size: 10,
             modified_unix_nanos: Some(7),
+            file_id: None,
         };
         assert!(record.verify_against_source(&vanished).is_err());
         let retouched = ObservedSource {
             exists: true,
             size: 10,
             modified_unix_nanos: Some(9),
+            file_id: None,
+        };
+        let replaced = ObservedSource {
+            exists: true,
+            size: 10,
+            modified_unix_nanos: Some(7),
+            file_id: Some((1, 2)),
         };
         assert!(record.verify_against_source(&retouched).is_err());
+        let mut identified = record.clone();
+        identified.source.file_id = Some((1, 1));
+        assert!(identified.verify_against_source(&replaced).is_err());
 
         // The record is still only PayloadComplete, so commit remains blocked.
         assert_eq!(record.status, CheckpointStatus::PayloadComplete);
