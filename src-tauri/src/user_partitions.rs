@@ -11846,8 +11846,21 @@ pub fn init_or_migrate_cli(store: &CredentialStore) -> Result<MigrationReport, S
     // Same cascade as the GUI path (`init_or_migrate`): bring an existing
     // database forward (v2 -> v3 -> v4) before falling through to the
     // legacy-payload migration that a v1/fresh database needs.
+    // A store reopened for a deferred write (a Jianguoyun answer) is bound to
+    // the vault session it was made in, which can end between any two steps
+    // of a migration pass: it runs neither pass, so nothing it does after
+    // the vault locks writes a partition row or deletes a legacy secret
+    // (review on #1712). The eager pass is best effort and runs at the next
+    // open of an unbound store; a database still waiting for its legacy
+    // migration is refused, since only an unbound store may run that.
+    let bound = store.is_bound_to_session();
     let report = if apply_pending_upgrades(&mut conn)? {
         already_migrated_report()
+    } else if bound {
+        return Err(
+            "the profile database is not migrated yet; a deferred write does not migrate it"
+                .to_string(),
+        );
     } else {
         let profiles = store.get("config_server_profiles").ok();
         let settings = store
@@ -11865,7 +11878,9 @@ pub fn init_or_migrate_cli(store: &CredentialStore) -> Result<MigrationReport, S
         result?
     };
     // MUV-2: eager credential copy for device-wrapped users (no-op once done).
-    run_eager_credential_migration_cli(&conn, store);
+    if !bound {
+        run_eager_credential_migration_cli(&conn, store);
+    }
     Ok(report)
 }
 

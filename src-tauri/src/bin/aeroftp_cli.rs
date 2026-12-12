@@ -7653,6 +7653,14 @@ fn invalid_usage_exit(message: &str) -> ! {
     std::process::exit(5);
 }
 
+/// [`invalid_usage_exit`]'s message and code, returned instead of ending the
+/// process where the caller already hands a code back (the connect path, so a
+/// test can drive it in-process). The process still exits with 5 from `main`.
+fn usage_error_code(message: &str) -> i32 {
+    eprintln!("Error: {message}");
+    5
+}
+
 fn expand_aliases(args: &[String], config: &CliConfigFile) -> Result<Vec<String>, String> {
     let mut expanded = args.to_vec();
     let mut seen = std::collections::HashSet::new();
@@ -33322,6 +33330,23 @@ async fn connect_with_base_path(
     let metadata = ConnectMetadata::from_config(&config);
     let url_target = config.extra.get("url_target").cloned();
 
+    // R21/G4: resolve and validate the download tuning before any network
+    // I/O, the Jianguoyun `dav` settle below included, so an invalid
+    // --multi-thread-cutoff is a usage error (exit 5) that sends no request
+    // and changes nothing in the saved profile, not a connection error. The
+    // setter application stays in the post-connect block. `config` names the
+    // provider the factory is about to build, so its type is the one the
+    // built provider reports.
+    let is_sftp = config.provider_type == ProviderType::Sftp;
+    let sftp_tuning = match resolve_cli_sftp_download_tuning(cli, is_sftp) {
+        Ok(tuning) => tuning,
+        Err(error) => return Err(usage_error_code(&error)),
+    };
+    let (effective_mt_streams, mt_cutoff) = match resolve_cli_download_tuning(cli, sftp_tuning) {
+        Ok(tuning) => tuning,
+        Err(error) => return Err(usage_error_code(&error)),
+    };
+
     // Jianguoyun `dav` probe, before the real provider exists: a saved
     // profile that matches the old-preset rule gets a short-lived connection
     // at the account root that asks the server whether a real top-level `dav`
@@ -33376,16 +33401,6 @@ async fn connect_with_base_path(
     // KE-B2: Google Drive non-AIMD knobs (no-op for non-Drive). Same
     // OAuth-early-return caveat as KE-B3.
     apply_google_drive_runtime_knobs(&mut provider, cli);
-
-    // R21/G4: resolve and validate the download tuning before any network
-    // I/O, so an invalid --multi-thread-cutoff fails here as a usage error
-    // (exit 5), not as a connection error. The setter application stays in
-    // the post-connect block below.
-    let is_sftp = provider.provider_type() == ProviderType::Sftp;
-    let sftp_tuning = resolve_cli_sftp_download_tuning(cli, is_sftp)
-        .unwrap_or_else(|error| invalid_usage_exit(&error));
-    let (effective_mt_streams, mt_cutoff) = resolve_cli_download_tuning(cli, sftp_tuning)
-        .unwrap_or_else(|error| invalid_usage_exit(&error));
 
     if let Err(e) = provider.connect().await {
         let code = provider_error_to_exit_code(&e);
@@ -33446,8 +33461,9 @@ async fn connect_with_base_path(
     // Apply --multi-thread-streams / --multi-thread-cutoff (U-13).
     // Only forward to the provider when the user actually asked for >1 stream,
     // so providers that override `set_multi_thread_download` see the disabled
-    // state as a no-op. The values were resolved and validated before
-    // connect() above; an invalid cutoff never reaches this point.
+    // state as a no-op. The values were resolved and validated before any
+    // network I/O (the Jianguoyun settle included); an invalid cutoff never
+    // reaches this point.
     //
     // KE-A1: when the provider is SFTP and `--sftp-concurrency` is set,
     // it OVERRIDES `--multi-thread-streams` for that one transfer.
@@ -90011,6 +90027,153 @@ mod tests {
         addr
     }
 
+    /// [`serve_dav_without_a_dav_folder`] that counts every request it
+    /// receives, so a test can assert that a command sent none.
+    async fn serve_dav_counting_requests(
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::net::SocketAddr {
+        let collection = |href: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+            )
+        };
+        let mut script = std::collections::HashMap::new();
+        for path in ["/dav", "/dav/"] {
+            script.insert((path.to_string(), "0".to_string()), collection(path));
+            script.insert((path.to_string(), "1".to_string()), collection(path));
+        }
+        let script = std::sync::Arc::new(script);
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let script = script.clone();
+                let requests = requests.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let depth = headers
+                        .get("depth")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    match script.get(&(uri.path().to_string(), depth)) {
+                        Some(body) => {
+                            (axum::http::StatusCode::MULTI_STATUS, body.clone()).into_response()
+                        }
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// R21/G4 (review on #1712): the download tuning is validated before the
+    /// Jianguoyun `dav` settle, so an invalid --multi-thread-cutoff is a usage
+    /// error that sends no request and leaves the saved answer as it was. A
+    /// valid cutoff still settles and records the certain answer.
+    #[test]
+    fn an_invalid_cutoff_is_refused_before_the_dav_settle() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_INVALID_CUTOFF_SETTLE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let addr = serve_dav_counting_requests(requests.clone()).await;
+                    let profile = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                        "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        "jianguoyunDavFolder": "present",
+                    });
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        std::slice::from_ref(&profile),
+                    )
+                    .unwrap();
+                    up::store_credential_for_user(&store, user, "server_srv_dav", "server", "pw")
+                        .unwrap();
+                    let field = || {
+                        up::cli_list_server_profiles_for_user(&store, user).unwrap()[0]
+                            ["jianguoyunDavFolder"]
+                            .clone()
+                    };
+                    assert_eq!(field(), "present");
+
+                    // Invalid cutoff: refused as a usage error before any
+                    // request, and the saved answer is untouched.
+                    let mut bad = test_cli();
+                    bad.multi_thread_cutoff = Some("abc".to_string());
+                    let refused = connect_with_base_path(
+                        "",
+                        &bad,
+                        Some("dav"),
+                        OutputFormat::Text,
+                        false,
+                        None,
+                    )
+                    .await;
+                    assert_eq!(refused.err(), Some(5), "the cutoff is a usage error");
+                    assert_eq!(
+                        requests.load(std::sync::atomic::Ordering::SeqCst),
+                        0,
+                        "no DAV request was sent"
+                    );
+                    assert_eq!(field(), "present", "the saved answer is unchanged");
+
+                    // Valid cutoff: the settle asks the server and records the
+                    // certain "absent" answer of this endpoint.
+                    let mut good = test_cli();
+                    good.multi_thread_cutoff = Some("1M".to_string());
+                    let (_provider, base, _, _) = connect_with_base_path(
+                        "",
+                        &good,
+                        Some("dav"),
+                        OutputFormat::Text,
+                        false,
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|code| panic!("connect failed with exit code {code}"));
+                    assert!(
+                        requests.load(std::sync::atomic::Ordering::SeqCst) > 0,
+                        "the settle asked the server"
+                    );
+                    assert_eq!(base, "/", "the base follows the settled start folder");
+                    assert_eq!(field(), "absent", "the settle recorded its answer");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::an_invalid_cutoff_is_refused_before_the_dav_settle",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
     /// A held profile list never holds the CLI connect (review on #1712): the
     /// probe's answer waits for the list lock on its own thread for at most
     /// `RECORD_WAIT` before the connect goes on, far below the lock's own
@@ -90182,12 +90345,20 @@ mod tests {
 
     /// A WebDAV endpoint whose root is `base` and whose account has a real
     /// `dav` folder: `base` and `base/dav` are collections in both stat
-    /// forms, every other path answers 404.
+    /// forms, every other path answers 404. Each listing names its own child,
+    /// so a test can tell which of the two folders the provider is rooted at.
     async fn serve_dav_with_a_dav_folder(base: &'static str) -> std::net::SocketAddr {
-        let collection = |href: &str| {
-            format!(
-                r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
-            )
+        let collection = |href: &str, child: Option<&str>| {
+            let mut doc = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+            );
+            if let Some(child) = child {
+                doc.push_str(&format!(
+                    r#"<d:response><d:href>{href}{child}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                ));
+            }
+            doc.push_str("</d:multistatus>");
+            doc
         };
         let mut script = std::collections::HashMap::new();
         for path in [
@@ -90196,9 +90367,24 @@ mod tests {
             format!("{base}/dav"),
             format!("{base}/dav/"),
         ] {
-            for depth in ["0", "1"] {
-                script.insert((path.clone(), depth.to_string()), collection(&path));
-            }
+            let folder = if path.ends_with('/') {
+                path.clone()
+            } else {
+                format!("{path}/")
+            };
+            script.insert((path.clone(), "0".to_string()), collection(&path, None));
+            // The account root holds `account-root.txt`, the settled `dav`
+            // folder holds `dav-folder.txt`: a provider left on the account
+            // root when discovery learns "present" lists the wrong one.
+            let child = if path.trim_end_matches('/') == base.trim_end_matches('/') {
+                "account-root.txt"
+            } else {
+                "dav-folder.txt"
+            };
+            script.insert(
+                (path.clone(), "1".to_string()),
+                collection(&folder, Some(child)),
+            );
         }
         let script = std::sync::Arc::new(script);
         let app = axum::Router::new().fallback(axum::routing::any(
@@ -90270,7 +90456,7 @@ mod tests {
                     .unwrap();
                     up::store_credential_for_user(&store, user, "server_srv_dav", "server", "pw")
                         .unwrap();
-                    let (_provider, base, _, _) = connect_with_base_path(
+                    let (mut provider, base, _, _) = connect_with_base_path(
                         "",
                         &cli,
                         Some("dav"),
@@ -90281,6 +90467,22 @@ mod tests {
                     .await
                     .unwrap_or_else(|code| panic!("connect failed with exit code {code}"));
                     assert_eq!(base, "/dav/", "the real dav folder is the base");
+                    // The listing must be the one the settled `dav` folder
+                    // answers, not the account root of the same endpoint: a
+                    // regression that moves the base and leaves the provider
+                    // rooted at "/" shows `account-root.txt` here.
+                    let names: Vec<String> = provider
+                        .list("/")
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|entry| entry.name)
+                        .collect();
+                    assert_eq!(
+                        names,
+                        ["dav-folder.txt"],
+                        "the listing comes from /alice/dav/dav/"
+                    );
                     let field = up::cli_list_server_profiles_for_user(&store, user).unwrap()[0]
                         ["jianguoyunDavFolder"]
                         .clone();
