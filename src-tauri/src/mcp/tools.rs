@@ -2401,6 +2401,18 @@ impl crate::sync_core::SyncProgressSink for NotifierSyncSink<'_> {
 static SYNC_PREVIEW_STARTS: std::sync::LazyLock<std::sync::Mutex<SyncPreviewStarts>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Test barrier of [`record_sync_preview`]: runs once between the removal
+/// of a stale mark and the insert of the replacement record, where an apply
+/// on another thread must not find the sync unrecorded (review on #1712).
+/// Armed for one profile id, so a parallel test's preview never takes it.
+#[cfg(test)]
+pub(crate) static BETWEEN_STALE_MARK_AND_RECORD: std::sync::Mutex<Option<ArmedBarrier>> =
+    std::sync::Mutex::new(None);
+
+/// A test barrier armed for one profile id.
+#[cfg(test)]
+pub(crate) type ArmedBarrier = (String, Box<dyn FnOnce() + Send>);
+
 /// The syncs, by the local folder as the call wrote it ([`preview_request_key`])
 /// rather than as it resolves, whose last preview was not applicable because
 /// that folder moved during its scan. The caller reads the next apply of the
@@ -2583,6 +2595,11 @@ fn record_sync_preview(
             "The local folder '{local_dir}' moved during the scan, so this preview is not applicable to it and no preview was recorded for an apply: preview again (dry_run=true) on the folder as it resolves now."
         );
         tracing::info!("sync preview not recorded: its local folder moved during the scan");
+        // The preview map is held across both marks, in the order the apply
+        // takes the two locks, so an apply sees both or neither.
+        let mut previews = SYNC_PREVIEW_STARTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         STALE_PREVIEW_REQUESTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2591,9 +2608,6 @@ fn record_sync_preview(
                 preview_request_key(local_dir),
                 preview_remote_key(remote_dir),
             ));
-        let mut previews = SYNC_PREVIEW_STARTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         previews.insert(
             (
                 opened.profile_id.clone(),
@@ -2610,7 +2624,18 @@ fn record_sync_preview(
         );
         return Err(notice);
     }
-    // A completed preview of these arguments replaces a stale one.
+    let key = (
+        opened.profile_id.clone(),
+        scanned.to_string(),
+        preview_remote_key(remote_dir),
+    );
+    // A completed preview of these arguments replaces a stale one. The
+    // preview map is held across the removal of the stale mark and the
+    // insert of the record, in the order the apply takes the two locks: an
+    // apply sees the mark or the record, never neither (review on #1712).
+    let mut previews = SYNC_PREVIEW_STARTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     STALE_PREVIEW_REQUESTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2619,24 +2644,30 @@ fn record_sync_preview(
             preview_request_key(local_dir),
             preview_remote_key(remote_dir),
         ));
-    let key = (
-        opened.profile_id.clone(),
-        scanned.to_string(),
-        preview_remote_key(remote_dir),
+    #[cfg(test)]
+    {
+        let mut armed = BETWEEN_STALE_MARK_AND_RECORD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let hook = match armed.as_ref() {
+            Some((profile, _)) if *profile == opened.profile_id => armed.take(),
+            _ => None,
+        };
+        drop(armed);
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
+    previews.insert(
+        key,
+        SyncPreviewWhere {
+            start_folder: opened.start_folder.clone(),
+            endpoint: opened.endpoint.clone(),
+            login: opened.login.clone(),
+            anonymous: opened.anonymous,
+            applicable: true,
+        },
     );
-    SYNC_PREVIEW_STARTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(
-            key,
-            SyncPreviewWhere {
-                start_folder: opened.start_folder.clone(),
-                endpoint: opened.endpoint.clone(),
-                login: opened.login.clone(),
-                anonymous: opened.anonymous,
-                applicable: true,
-            },
-        );
     Ok(())
 }
 
@@ -2913,6 +2944,53 @@ mod tests {
             super::sync_runs_where_previewed("srv_link", &through_link, "/", false, &at("/dav/")),
             Ok(())
         );
+
+        // The replacement publishes atomically (review on #1712): L/child is
+        // stale again, and an apply of it at `/` runs on another thread
+        // while the replacement preview at `/dav/` sits between removing the
+        // mark and inserting its record. The apply waits for the record and
+        // is then refused by its start folder; it never finds the sync
+        // unrecorded and runs.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(root.path().join("A"), &link).unwrap();
+        let scanned = super::preview_local_key(&through_link);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(root.path().join("B"), &link).unwrap();
+        super::record_sync_preview(&scanned, &through_link, "/", &at("/dav/")).unwrap_err();
+        let (apply_path, apply_at) = (through_link.clone(), at("/"));
+        let apply = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (apply_slot, waited) = (
+            apply.clone(),
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
+        );
+        let waited_slot = waited.clone();
+        *super::BETWEEN_STALE_MARK_AND_RECORD.lock().unwrap() = Some((
+            "srv_link".to_string(),
+            Box::new(move || {
+                let worker = std::thread::spawn(move || {
+                    super::sync_runs_where_previewed("srv_link", &apply_path, "/", false, &apply_at)
+                });
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                *waited_slot.lock().unwrap() = Some(!worker.is_finished());
+                *apply_slot.lock().unwrap() = Some(worker);
+            }),
+        ));
+        let scanned = super::preview_local_key(&through_link);
+        super::record_sync_preview(&scanned, &through_link, "/", &at("/dav/")).unwrap();
+        assert_eq!(
+            *waited.lock().unwrap(),
+            Some(true),
+            "the apply waited for the publication"
+        );
+        let refused = apply
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap_err();
+        assert!(refused.contains("opening at '/dav/'"), "{refused}");
     }
 
     /// A preview and an apply of one sync share their record however the
