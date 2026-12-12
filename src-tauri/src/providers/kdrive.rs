@@ -580,9 +580,26 @@ pub struct KDriveProvider {
     /// Production paths never set it.
     #[cfg(test)]
     api_base_override: Option<String>,
+    /// Test-only stand-in for the request-limiter wait before the finish is
+    /// built: `.0` is notified when the finish reaches it, `.1` releases it.
+    #[cfg(test)]
+    pre_finish_gate: Option<std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
 }
 
 impl KDriveProvider {
+    /// A transfer session of its own. The finish state is per upload, so it is
+    /// not shared with the instance it came from: with one shared flag, a
+    /// concurrent upload on a sibling session reset it to `false` at its start
+    /// while this session's finish was in flight, and a drop then sent DELETE
+    /// for a session kDrive may already have closed onto the file. The cancel
+    /// tasks stay shared, so `disconnect` on any of them still waits for all.
+    fn transfer_clone(&self) -> Self {
+        let mut clone = self.clone();
+        clone.finish_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        clone.batch_finish_dispatched = std::sync::Arc::new(std::sync::Mutex::new(None));
+        clone
+    }
+
     /// Build the provider and its HTTP client, with the limits of [`crate::providers::http_limits`].
     /// Nothing is sent until the first request.
     pub fn new(config: KDriveConfig) -> Self {
@@ -602,6 +619,8 @@ impl KDriveProvider {
             dir_cache: HashMap::new(),
             #[cfg(test)]
             api_base_override: None,
+            #[cfg(test)]
+            pre_finish_gate: None,
         }
     }
 
@@ -2591,7 +2610,7 @@ impl StorageProvider for KDriveProvider {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
-        Ok(Box::new(self.clone()))
+        Ok(Box::new(self.transfer_clone()))
     }
 
     async fn begin_multipart_upload(
@@ -2996,6 +3015,13 @@ impl KDriveProvider {
         // finish would then meet a closed session and report a written file
         // as failed without comparing it.
         let auth = self.auth_header()?;
+        // Where the limiter waits in production: before the builder runs, so
+        // before anything marks the finish as dispatched.
+        #[cfg(test)]
+        if let Some(gate) = &self.pre_finish_gate {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
         let finish_in_flight = std::sync::Arc::clone(&self.finish_in_flight);
         let batch_finish_dispatched = std::sync::Arc::clone(&self.batch_finish_dispatched);
         let sent = super::http_retry::send_rebuilt_on_connect_failure(
@@ -6603,6 +6629,13 @@ mod tests {
             provider.finish_was_in_flight(),
             "finish_was_in_flight must be true after drop during finish"
         );
+        // A dropped guard's cancel runs on its own task: `disconnect` waits
+        // for every one, so the check below sees any DELETE it would send.
+        provider
+            .clone()
+            .disconnect()
+            .await
+            .expect("disconnect waits for cancels");
         assert!(
             !requests(&log).iter().any(|r| r.contains("DELETE")),
             "dropping during finish must not send DELETE: {:?}",
@@ -6790,8 +6823,30 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn batch_kdrive_cancel_and_drop_during_finish_do_not_abort() {
+    /// File errors a batch reported, by message.
+    #[derive(Default)]
+    struct FileErrors(std::sync::Mutex<Vec<String>>);
+
+    impl crate::transfer_event_sink::TransferEventSink for FileErrors {
+        fn emit_transfer_event(&self, event: crate::TransferEvent) {
+            if event.event_type == "file_error" {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(event.message.unwrap_or_default());
+            }
+        }
+    }
+
+    /// One two-chunk kDrive file through the real `ProviderUploadExecutor`
+    /// and `execute_batch_dag`, on its own task.
+    fn spawn_kdrive_batch(
+        provider: KDriveProvider,
+        cancel_token: tokio_util::sync::CancellationToken,
+        errors: std::sync::Arc<FileErrors>,
+        local_path: String,
+        file_size: u64,
+    ) -> tokio::task::JoinHandle<crate::transfer_domain::TransferBatchResult> {
         use crate::provider_transfer_executor::{
             ProviderExecutorSessionModel, ProviderUploadExecutor,
         };
@@ -6799,55 +6854,35 @@ mod tests {
         use crate::transfer_domain::{
             default_transfer_max_backlog, TransferBatchConfig, TransferDirection, TransferEntry,
         };
-        use crate::transfer_event_sink::{NoopTransferSink, TransferEventSink};
+        use crate::transfer_event_sink::TransferEventSink;
         use crate::transfer_orchestrator::TransferBatch;
         use crate::transfer_settings::{ResolvedDownloadSegments, ResolvedTransferSettings};
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
-        use tokio::sync::Mutex;
 
-        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
-        let local_path = file.path().to_str().unwrap().to_string();
-        let file_size = KDRIVE_CHUNK_SIZE + 5;
-        let runtime_settings = ResolvedTransferSettings {
-            requested_max_concurrent: 1,
-            max_concurrent: 1,
-            retry_count: 0,
-            timeout_seconds: 30,
-            download_segments: ResolvedDownloadSegments::explicit(1),
-            sftp_download_preset: None,
-        };
-
-        // Subcase 1: hard-stop cancellation during finish through real ProviderUploadExecutor.
-        let (provider_cancel, log_cancel) = provider_on_kdrive_sessions(SessionDouble {
-            stall_finish: true,
-            ..Default::default()
-        })
-        .await;
-        let caps_cancel = provider_cancel.transfer_capabilities();
-        let (finish_seen, release_finish) = {
-            let guard = log_cancel.lock().unwrap();
-            (
-                Arc::clone(&guard.finish_seen),
-                Arc::clone(&guard.release_finish),
-            )
-        };
-        let cancel_token = tokio_util::sync::CancellationToken::new();
-        let sink_cancel: Arc<dyn TransferEventSink> = Arc::new(NoopTransferSink);
-        let exec_cancel = Arc::new(ProviderUploadExecutor::new(
-            Arc::clone(&sink_cancel),
-            Arc::new(Mutex::new(Some(
-                Box::new(provider_cancel) as Box<dyn StorageProvider>
+        let caps = provider.transfer_capabilities();
+        let sink: Arc<dyn TransferEventSink> = errors;
+        let executor = Arc::new(ProviderUploadExecutor::new(
+            Arc::clone(&sink),
+            Arc::new(tokio::sync::Mutex::new(Some(
+                Box::new(provider) as Box<dyn StorageProvider>
             ))),
-            runtime_settings.clone(),
+            ResolvedTransferSettings {
+                requested_max_concurrent: 1,
+                max_concurrent: 1,
+                retry_count: 0,
+                timeout_seconds: 30,
+                download_segments: ResolvedDownloadSegments::explicit(1),
+                sftp_download_preset: None,
+            },
             None,
-            cancel_token.clone(),
+            cancel_token,
             ProviderExecutorSessionModel::locked(Some(ProviderType::KDrive)),
-            caps_cancel,
+            caps,
         ));
-        let batch_cancel = TransferBatch {
-            id: "kdrive-cancel".to_string(),
-            display_name: "kDrive cancel".to_string(),
+        let batch = TransferBatch {
+            id: "kdrive-batch".to_string(),
+            display_name: "kDrive batch".to_string(),
             direction: TransferDirection::Upload,
             config: TransferBatchConfig {
                 max_concurrent: 1,
@@ -6857,80 +6892,7 @@ mod tests {
                 schedule: Default::default(),
             },
             entries: vec![TransferEntry {
-                id: "ecancel".to_string(),
-                display_name: "big.bin".to_string(),
-                local_path: local_path.clone(),
-                remote_path: "/big.bin".to_string(),
-                size: file_size,
-                modified: None,
-            }],
-        };
-        let batch_handle = tokio::spawn(async move {
-            execute_batch_dag(
-                sink_cancel,
-                batch_cancel,
-                exec_cancel,
-                Arc::new(AtomicBool::new(false)),
-                None,
-            )
-            .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(10), finish_seen.notified())
-            .await
-            .expect("finish reached fixture");
-        cancel_token.cancel();
-        let res = tokio::time::timeout(std::time::Duration::from_secs(10), batch_handle)
-            .await
-            .expect("batch finished after cancel")
-            .expect("batch task");
-        assert_eq!(res.failed, 1);
-        assert!(
-            !requests(&log_cancel).iter().any(|r| r.contains("DELETE")),
-            "cancelling during finish must not send DELETE: {:?}",
-            requests(&log_cancel)
-        );
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(5), release_finish.wait()).await;
-
-        // Subcase 2: dropping the batch task while finish is in flight must not send DELETE.
-        let (provider_drop, log_drop) = provider_on_kdrive_sessions(SessionDouble {
-            stall_finish: true,
-            ..Default::default()
-        })
-        .await;
-        let caps_drop = provider_drop.transfer_capabilities();
-        let (drop_seen, release_drop) = {
-            let guard = log_drop.lock().unwrap();
-            (
-                Arc::clone(&guard.finish_seen),
-                Arc::clone(&guard.release_finish),
-            )
-        };
-        let sink_drop: Arc<dyn TransferEventSink> = Arc::new(NoopTransferSink);
-        let exec_drop = Arc::new(ProviderUploadExecutor::new(
-            Arc::clone(&sink_drop),
-            Arc::new(Mutex::new(Some(
-                Box::new(provider_drop) as Box<dyn StorageProvider>
-            ))),
-            runtime_settings,
-            None,
-            tokio_util::sync::CancellationToken::new(),
-            ProviderExecutorSessionModel::locked(Some(ProviderType::KDrive)),
-            caps_drop,
-        ));
-        let batch_drop = TransferBatch {
-            id: "kdrive-drop".to_string(),
-            display_name: "kDrive drop".to_string(),
-            direction: TransferDirection::Upload,
-            config: TransferBatchConfig {
-                max_concurrent: 1,
-                max_retries: 0,
-                timeout_ms: 30_000,
-                max_backlog: default_transfer_max_backlog(),
-                schedule: Default::default(),
-            },
-            entries: vec![TransferEntry {
-                id: "edrop".to_string(),
+                id: "e1".to_string(),
                 display_name: "big.bin".to_string(),
                 local_path,
                 remote_path: "/big.bin".to_string(),
@@ -6938,28 +6900,233 @@ mod tests {
                 modified: None,
             }],
         };
-        let drop_handle = tokio::spawn(async move {
+        tokio::spawn(async move {
             execute_batch_dag(
-                sink_drop,
-                batch_drop,
-                exec_drop,
+                sink,
+                batch,
+                executor,
                 Arc::new(AtomicBool::new(false)),
                 None,
             )
             .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(10), drop_seen.notified())
+        })
+    }
+
+    /// Watch the request log for `window`, returning as soon as a DELETE
+    /// shows up. An abort is spawned the moment its guard drops, so a window
+    /// this long is far more than the fixture needs; the pre-dispatch cases
+    /// below are the control that shows a DELETE does arrive within it.
+    async fn delete_within(
+        log: &std::sync::Mutex<SessionLog>,
+        window: std::time::Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            if requests(log).iter().any(|r| r.contains("DELETE")) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    const ABORT_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn batch_kdrive_cancel_and_drop_during_finish_do_not_abort() {
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let local_path = file.path().to_str().unwrap().to_string();
+        let file_size = KDRIVE_CHUNK_SIZE + 5;
+
+        // Hard stop while the finish is on the wire: no DELETE, and the user
+        // is told to check the destination, not that the upload was cancelled.
+        let (provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            stall_finish: true,
+            ..Default::default()
+        })
+        .await;
+        let (finish_seen, release_finish) = {
+            let guard = log.lock().unwrap();
+            (
+                std::sync::Arc::clone(&guard.finish_seen),
+                std::sync::Arc::clone(&guard.release_finish),
+            )
+        };
+        let cancel_token = tokio_util::sync::CancellationToken::new();
+        let errors = std::sync::Arc::new(FileErrors::default());
+        let batch = spawn_kdrive_batch(
+            provider,
+            cancel_token.clone(),
+            std::sync::Arc::clone(&errors),
+            local_path.clone(),
+            file_size,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), finish_seen.notified())
+            .await
+            .expect("finish reached fixture");
+        cancel_token.cancel();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), batch)
+            .await
+            .expect("batch finished after cancel")
+            .expect("batch task");
+        assert_eq!(res.failed, 1);
+        assert!(
+            !delete_within(&log, ABORT_WINDOW).await,
+            "cancelling during finish must not send DELETE: {:?}",
+            requests(&log)
+        );
+        let unconfirmed = crate::transfer_domain::user_facing_transfer_failure_message(
+            &crate::transfer_domain::TransferFailureKind::SessionUnconfirmed,
+        );
+        assert_eq!(
+            errors.0.lock().unwrap().as_slice(),
+            [unconfirmed.to_string()],
+            "a stop during finish must report the unconfirmed finish"
+        );
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), release_finish.wait()).await;
+
+        // The batch task destroyed while the finish is on the wire: the abort
+        // guard must not schedule a DELETE either.
+        let (provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            stall_finish: true,
+            ..Default::default()
+        })
+        .await;
+        let (finish_seen, release_finish) = {
+            let guard = log.lock().unwrap();
+            (
+                std::sync::Arc::clone(&guard.finish_seen),
+                std::sync::Arc::clone(&guard.release_finish),
+            )
+        };
+        let batch = spawn_kdrive_batch(
+            provider,
+            tokio_util::sync::CancellationToken::new(),
+            std::sync::Arc::new(FileErrors::default()),
+            local_path,
+            file_size,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), finish_seen.notified())
             .await
             .expect("finish reached fixture for drop");
-        drop_handle.abort();
-        let _ = drop_handle.await;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        batch.abort();
+        let _ = batch.await;
         assert!(
-            !requests(&log_drop).iter().any(|r| r.contains("DELETE")),
+            !delete_within(&log, ABORT_WINDOW).await,
             "dropping batch during finish must not send DELETE: {:?}",
-            requests(&log_drop)
+            requests(&log)
         );
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), release_drop.wait()).await;
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), release_finish.wait()).await;
+    }
+
+    /// The other half of the property: before the finish is built (where the
+    /// request limiter waits), a stop or a destroyed task still aborts the
+    /// session, and no finish is ever sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn batch_kdrive_cancel_and_drop_before_finish_dispatch_still_abort() {
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let local_path = file.path().to_str().unwrap().to_string();
+        let file_size = KDRIVE_CHUNK_SIZE + 5;
+
+        for destroy in [false, true] {
+            let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble::default()).await;
+            let gate =
+                std::sync::Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+            provider.pre_finish_gate = Some(std::sync::Arc::clone(&gate));
+            let cancel_token = tokio_util::sync::CancellationToken::new();
+            let errors = std::sync::Arc::new(FileErrors::default());
+            let batch = spawn_kdrive_batch(
+                provider,
+                cancel_token.clone(),
+                std::sync::Arc::clone(&errors),
+                local_path.clone(),
+                file_size,
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(10), gate.0.notified())
+                .await
+                .expect("finish reached the pre-dispatch wait");
+            if destroy {
+                batch.abort();
+                let _ = batch.await;
+            } else {
+                cancel_token.cancel();
+                let res = tokio::time::timeout(std::time::Duration::from_secs(10), batch)
+                    .await
+                    .expect("batch finished after cancel")
+                    .expect("batch task");
+                assert_eq!(res.failed, 1);
+                let reported = errors.0.lock().unwrap().clone();
+                assert_eq!(
+                    reported,
+                    [crate::transfer_multipart::cancelled_failure().message],
+                    "a stop before dispatch is a plain cancellation"
+                );
+            }
+            assert!(
+                delete_within(&log, ABORT_WINDOW).await,
+                "a session stopped before its finish must be aborted (destroy={destroy}): {:?}",
+                requests(&log)
+            );
+            assert!(
+                !requests(&log).iter().any(|r| r.ends_with("/finish")),
+                "no finish may be sent once stopped (destroy={destroy}): {:?}",
+                requests(&log)
+            );
+        }
+    }
+
+    /// Transfer sessions do not share finish state. A sibling upload resets
+    /// its own flag at its start; with one flag for every clone, that reset
+    /// let a drop during this session's finish send DELETE.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sibling_upload_cannot_clear_a_finish_in_flight() {
+        let (primary, log) = provider_on_kdrive_sessions(SessionDouble {
+            stall_finish: true,
+            ..Default::default()
+        })
+        .await;
+        let (finish_seen, release_finish) = {
+            let guard = log.lock().unwrap();
+            (
+                std::sync::Arc::clone(&guard.finish_seen),
+                std::sync::Arc::clone(&guard.release_finish),
+            )
+        };
+        let mut first = primary.clone_for_transfer().expect("first session");
+        let mut sibling = primary.clone_for_transfer().expect("second session");
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let path = file.path().to_str().unwrap().to_string();
+        let upload = tokio::spawn(async move {
+            let _ = first.upload(&path, "/big.bin", None).await;
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), finish_seen.notified())
+            .await
+            .expect("finish reached fixture");
+        // The sibling's upload resets its finish state first thing, then fails
+        // on a source that does not exist.
+        let missing = file.path().with_extension("missing");
+        assert!(sibling
+            .upload(missing.to_str().unwrap(), "/other.bin", None)
+            .await
+            .is_err());
+        upload.abort();
+        let _ = upload.await;
+        let mut primary = primary;
+        primary
+            .disconnect()
+            .await
+            .expect("disconnect waits for cancels");
+        assert!(
+            !requests(&log).iter().any(|r| r.contains("DELETE")),
+            "a sibling must not expose a finish in flight to a DELETE: {:?}",
+            requests(&log)
+        );
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), release_finish.wait()).await;
     }
 
     #[tokio::test]

@@ -42,9 +42,9 @@ pub use builder::{
 };
 pub use capabilities::{Capability, TransferCapabilities};
 pub use checkpoint::{
-    local_file_id, CheckpointDestinationIdentity, CheckpointLayout, CheckpointOpen,
-    CheckpointPartReceipt, CheckpointSourceIdentity, CheckpointStatus, MultipartCheckpoint,
-    ObservedSource, TransferCheckpointStore, CHECKPOINT_SCHEMA_VERSION,
+    held_file_id, local_file_id, open_file_id, CheckpointDestinationIdentity, CheckpointLayout,
+    CheckpointOpen, CheckpointPartReceipt, CheckpointSourceIdentity, CheckpointStatus,
+    MultipartCheckpoint, ObservedSource, TransferCheckpointStore, CHECKPOINT_SCHEMA_VERSION,
 };
 pub use error::{FailureScope, RetryDirective, TransferError, TransferErrorKind};
 pub use executor::{

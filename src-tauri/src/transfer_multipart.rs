@@ -461,6 +461,10 @@ pub struct DiskSlicePart {
     path: Arc<PathBuf>,
     offset: u64,
     len: u64,
+    /// The identity of the file the upload observed before its first read
+    /// (see [`crate::transfer_dag::open_file_id`]). When set, every open of
+    /// this slice is refused unless the handle is that same file.
+    pinned_id: Option<(u64, u64)>,
 }
 
 impl DiskSlicePart {
@@ -470,7 +474,20 @@ impl DiskSlicePart {
             path: Arc::new(path.into()),
             offset,
             len,
+            pinned_id: None,
         }
+    }
+
+    /// Tie every read of this slice to the file identity the upload observed.
+    ///
+    /// The slice is opened by path on each read, and a provider may read one
+    /// part twice (a hash pass, then the send). Checking the identity only
+    /// before the commit misses a pathname swapped to another file and back
+    /// between two parts: both ends then match while some parts came from the
+    /// other file. Checking the handle right after each open does not.
+    pub fn pinned_to(mut self, file_id: Option<(u64, u64)>) -> Self {
+        self.pinned_id = file_id;
+        self
     }
 
     /// Exact byte length of the slice (known without reading it).
@@ -486,13 +503,35 @@ impl DiskSlicePart {
     /// Read the whole slice into an owned buffer (materialize). Used by the
     /// compat path for providers that must own the whole part.
     pub async fn read_to_vec(&self) -> Result<Vec<u8>, ProviderError> {
-        read_chunk(&self.path.to_string_lossy(), self.offset, self.len).await
+        let mut reader = self.open_reader().await.map_err(ProviderError::IoError)?;
+        let len = usize::try_from(self.len).map_err(|_| {
+            ProviderError::TransferFailed(format!(
+                "part of {} bytes does not fit in memory",
+                self.len
+            ))
+        })?;
+        let mut data = vec![0u8; len];
+        reader
+            .read_exact(&mut data)
+            .await
+            .map_err(ProviderError::IoError)?;
+        Ok(data)
     }
 
     /// A fresh bounded reader over the slice: opens the file and seeks to the
     /// part offset. Replayable, because each call re-opens from scratch.
     async fn open_reader(&self) -> std::io::Result<tokio::io::Take<tokio::fs::File>> {
         let mut file = tokio::fs::File::open(self.path.as_ref()).await?;
+        if let Some(expected) = self.pinned_id {
+            let seen = crate::transfer_dag::open_file_id(&file).await?;
+            if seen != Some(expected) {
+                return Err(std::io::Error::other(format!(
+                    "{} {} (it was replaced by another file); nothing was committed",
+                    self.path.display(),
+                    crate::providers::upload_source::UPLOAD_SOURCE_CHANGED_MARKER
+                )));
+            }
+        }
         file.seek(SeekFrom::Start(self.offset)).await?;
         Ok(file.take(self.len))
     }
@@ -565,6 +604,17 @@ impl PartBody {
     /// Name a disk slice to stream without reading it yet.
     pub fn disk_slice(path: impl Into<PathBuf>, offset: u64, len: u64) -> Self {
         PartBody::DiskSlice(DiskSlicePart::new(path, offset, len))
+    }
+
+    /// A disk slice whose every read is refused unless the opened file is the
+    /// one with `file_id` ([`DiskSlicePart::pinned_to`]).
+    pub fn pinned_disk_slice(
+        path: impl Into<PathBuf>,
+        offset: u64,
+        len: u64,
+        file_id: Option<(u64, u64)>,
+    ) -> Self {
+        PartBody::DiskSlice(DiskSlicePart::new(path, offset, len).pinned_to(file_id))
     }
 
     /// Exact byte length of the part (known for both variants without reading).
@@ -886,6 +936,57 @@ mod tests {
             1,
             "one streamed part flows through a single reused window"
         );
+    }
+
+    /// A pinned slice reads only the file it was pinned to. Swapped to another
+    /// file of the same length at the same path, every way a part is read
+    /// (whole, the hash pass, the streamed send) is refused; with the original
+    /// back, the same slice reads again. The pin follows the file, not the
+    /// path, which is what lets it see a swap that a check at both ends cannot.
+    #[tokio::test]
+    async fn a_pinned_slice_refuses_every_read_of_another_file() {
+        use futures_util::StreamExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("part.bin");
+        let aside = dir.path().join("part.original");
+        tokio::fs::write(&path, b"0123456789").await.expect("write");
+        let opened = tokio::fs::File::open(&path).await.expect("open");
+        let id = crate::transfer_dag::open_file_id(&opened)
+            .await
+            .expect("identity");
+        drop(opened);
+        assert!(id.is_some() || cfg!(not(any(unix, windows))));
+        let slice = DiskSlicePart::new(path.clone(), 2, 5).pinned_to(id);
+        assert_eq!(slice.read_to_vec().await.expect("own file"), b"23456");
+
+        std::fs::rename(&path, &aside).expect("set the original aside");
+        std::fs::write(&path, b"ABCDEFGHIJ").expect("other file");
+
+        let whole = slice.read_to_vec().await.expect_err("whole read refused");
+        assert!(
+            whole
+                .to_string()
+                .contains(crate::providers::upload_source::UPLOAD_SOURCE_CHANGED_MARKER),
+            "{whole}"
+        );
+        let body = PartBody::DiskSlice(slice.clone());
+        assert!(
+            body.digest_with(|_| {}).await.is_err(),
+            "the hash pass is refused"
+        );
+        let pool = Arc::new(PartBufferPool::new(1, PART_STREAM_WINDOW_BYTES));
+        let mut stream = Box::pin(disk_slice_window_stream(slice.clone(), pool.acquire()));
+        assert!(
+            matches!(stream.next().await, Some(Err(_))),
+            "the streamed send is refused"
+        );
+        drop(stream);
+
+        #[cfg(windows)]
+        std::fs::remove_file(&path).expect("remove the other file");
+        std::fs::rename(&aside, &path).expect("restore the original");
+        assert_eq!(slice.read_to_vec().await.expect("original back"), b"23456");
     }
 
     #[tokio::test]

@@ -1683,7 +1683,15 @@ where
             &entry,
             &handle,
             part_number,
-            crate::transfer_multipart::PartBody::disk_slice(entry.local_path.clone(), offset, len),
+            // Every read of the part is tied to the file observed before the
+            // first one, not only the commit check: a path swapped away and
+            // back between two parts would otherwise pass that check.
+            crate::transfer_multipart::PartBody::pinned_disk_slice(
+                entry.local_path.clone(),
+                offset,
+                len,
+                runtime.source.file_id(),
+            ),
         )
         .await
     {
@@ -2054,6 +2062,8 @@ mod tests {
         Abort,
     }
 
+    type PartHook = StdMutex<Option<Box<dyn FnMut(u32) + Send>>>;
+
     /// Scripted whole-file executor with optional multipart wire log.
     struct MockExecutor {
         fail: HashSet<String>,
@@ -2104,6 +2114,9 @@ mod tests {
         /// (the concurrency tests rendezvous here; a serialized scheduler
         /// deadlocks the barrier and the test's timeout fails).
         rendezvous: Option<Arc<Barrier>>,
+        /// Run with each part number once its body has been read, before the
+        /// part is recorded: a test changes the source between parts here.
+        part_hook: PartHook,
         /// Every file error the batch reported, in order.
         file_errors: StdMutex<Vec<TransferFailure>>,
     }
@@ -2146,6 +2159,7 @@ mod tests {
                 cancelled: AtomicBool::new(false),
                 metered_attempts: StdMutex::new(std::collections::HashMap::new()),
                 rendezvous: None,
+                part_hook: StdMutex::new(None),
             }
         }
 
@@ -2366,6 +2380,9 @@ mod tests {
                         false,
                     ));
                 }
+            }
+            if let Some(hook) = self.part_hook.lock().unwrap().as_mut() {
+                hook(part_number);
             }
             let now = self.part_in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
             self.part_peak.fetch_max(now, AtomicOrdering::SeqCst);
@@ -4049,6 +4066,71 @@ mod tests {
     async fn multipart_hard_cancel_after_begin_still_aborts_the_file() {
         let (result, executor) = run_multipart_with_stop_on_first_part(1, 4, true).await;
         assert_eq!(result.completed, 0, "{result:?}");
+        assert_eq!(executor.complete_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(executor.abort_calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    /// Swap `path` to another file of the same length and time, keeping the
+    /// original aside, or put the original back. Both ends of the swap leave
+    /// size, time and identity of the original, which is the case a check at
+    /// the commit alone cannot see.
+    fn swap_source(path: &std::path::Path, to_other: bool) {
+        let aside = path.with_extension("original");
+        if to_other {
+            let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+            let len = std::fs::metadata(path).unwrap().len() as usize;
+            std::fs::rename(path, &aside).expect("set the original aside");
+            std::fs::write(path, vec![0xEEu8; len]).expect("write the other file");
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        } else {
+            #[cfg(windows)]
+            std::fs::remove_file(path).expect("remove the other file");
+            std::fs::rename(&aside, path).expect("restore the original");
+        }
+    }
+
+    /// A path swapped to another file after the first part and restored
+    /// after the second must not commit a mixture: every part read is pinned
+    /// to the file observed before the first, so the second part is refused
+    /// at its read and is never sent.
+    #[tokio::test]
+    async fn multipart_batch_refuses_a_part_read_from_a_swapped_path() {
+        let chunk = 8u64;
+        let file_size = 24u64;
+        let (_dir, path) = write_temp_file(file_size as usize);
+        let mut mock = MockExecutor::new(4)
+            .with_capabilities(multipart_caps(1, chunk))
+            .with_multipart_wire();
+        let hook_path = path.clone();
+        mock.part_hook = StdMutex::new(Some(Box::new(move |part| match part {
+            1 => swap_source(&hook_path, true),
+            2 => swap_source(&hook_path, false),
+            _ => {}
+        })));
+        let executor = Arc::new(mock);
+        let result = execute_batch_dag(
+            Arc::new(CountingSink::default()) as Arc<dyn TransferEventSink>,
+            upload_batch(
+                vec![entry_with_local("swap", file_size, path.to_str().unwrap())],
+                1,
+            ),
+            Arc::clone(&executor),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        assert_eq!(result.completed, 0, "{result:?}");
+        assert_eq!(result.failed, 1, "{result:?}");
+        assert_eq!(
+            executor.part_calls.load(AtomicOrdering::SeqCst),
+            1,
+            "the part read from the other file is refused before it is sent"
+        );
         assert_eq!(executor.complete_calls.load(AtomicOrdering::SeqCst), 0);
         assert_eq!(executor.abort_calls.load(AtomicOrdering::SeqCst), 1);
     }

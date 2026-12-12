@@ -286,8 +286,13 @@ pub enum MultipartFailure {
 /// reported as a non-existent source so verification fails closed rather than
 /// silently skipping the check.
 fn observe_source(path: &str) -> crate::transfer_dag::ObservedSource {
-    match std::fs::metadata(path) {
-        Ok(meta) => crate::transfer_dag::ObservedSource {
+    // One handle for every fact, as at the checkpoint's creation.
+    let opened = std::fs::File::open(path).and_then(|file| {
+        let meta = file.metadata()?;
+        Ok((meta, crate::transfer_dag::held_file_id(&file)))
+    });
+    match opened {
+        Ok((meta, file_id)) => crate::transfer_dag::ObservedSource {
             exists: true,
             size: meta.len(),
             modified_unix_nanos: meta
@@ -295,7 +300,7 @@ fn observe_source(path: &str) -> crate::transfer_dag::ObservedSource {
                 .ok()
                 .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|stamp| stamp.as_nanos()),
-            file_id: crate::transfer_dag::local_file_id(std::path::Path::new(path), &meta),
+            file_id,
         },
         Err(_) => crate::transfer_dag::ObservedSource {
             exists: false,
@@ -1277,7 +1282,21 @@ pub async fn execute_single_file_dag_with(
             .enumerate()
             .map(|(idx, node_id)| (*node_id, (idx + 1) as u32))
             .collect();
-        let source_meta = std::fs::metadata(&local_path).map_err(ProviderError::IoError)?;
+        // Size, time and identity from one open handle, so they describe one
+        // file even if the path is swapped while they are read.
+        let source_file = std::fs::File::open(&local_path).map_err(ProviderError::IoError)?;
+        let source_meta = source_file.metadata().map_err(ProviderError::IoError)?;
+        let source_id = crate::transfer_dag::held_file_id(&source_file);
+        drop(source_file);
+        // Every part read is pinned to this identity: without one the reads
+        // cannot be tied to the file observed here, so refuse, as the batch
+        // path's `UploadSource::observe` does.
+        #[cfg(any(unix, windows))]
+        if source_id.is_none() {
+            return Err(ProviderError::IoError(std::io::Error::other(format!(
+                "Cannot establish local file identity for '{local_path}'"
+            ))));
+        }
         let source = crate::transfer_dag::CheckpointSourceIdentity {
             local_path: local_path.clone(),
             size: source_meta.len(),
@@ -1286,10 +1305,7 @@ pub async fn execute_single_file_dag_with(
                 .ok()
                 .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|stamp| stamp.as_nanos()),
-            file_id: crate::transfer_dag::local_file_id(
-                std::path::Path::new(&local_path),
-                &source_meta,
-            ),
+            file_id: source_id,
         };
         let destination = crate::transfer_dag::CheckpointDestinationIdentity {
             provider: format!("{:?}", aimd_provider_type.expect("provider resolved")),
@@ -1370,6 +1386,16 @@ pub async fn execute_single_file_dag_with(
     } else {
         (None, None)
     };
+    // The identity every part read is pinned to: the one the durable record
+    // holds, which a resumed record also carries (filled in when absent).
+    let pinned_source_id: Option<(u64, u64)> = durable_checkpoint.as_ref().and_then(|checkpoint| {
+        checkpoint
+            .lock()
+            .expect("checkpoint mutex poisoned")
+            .record
+            .source
+            .file_id
+    });
     // A fanned-out upload reports through the parts, not through a transfer
     // node: the callback leaves the slot here, before any node runs.
     let part_progress: Option<Arc<PartProgress>> = multipart_state.as_ref().and_then(|state| {
@@ -1623,10 +1649,11 @@ pub async fn execute_single_file_dag_with(
                                     .upload_part_body(
                                         &handle,
                                         part_number,
-                                        crate::transfer_multipart::PartBody::disk_slice(
+                                        crate::transfer_multipart::PartBody::pinned_disk_slice(
                                             local.to_string(),
                                             offset,
                                             len,
+                                            pinned_source_id,
                                         ),
                                     )
                                     .await
@@ -1645,10 +1672,11 @@ pub async fn execute_single_file_dag_with(
                                 p.upload_part_body(
                                     &handle,
                                     part_number,
-                                    crate::transfer_multipart::PartBody::disk_slice(
+                                    crate::transfer_multipart::PartBody::pinned_disk_slice(
                                         local.to_string(),
                                         offset,
                                         len,
+                                        pinned_source_id,
                                     ),
                                 )
                                 .await
@@ -5044,6 +5072,85 @@ mod tests {
         let err = res.expect_err("a replaced file is not committed");
         assert!(err.to_string().contains("replaced"), "{err:?}");
         assert!(replaced.load(Ordering::SeqCst));
+        assert!(!*multipart_completed.lock().unwrap());
+    }
+
+    /// The path swapped to another file after the first part and restored
+    /// after the second leaves size, time and identity of the original at
+    /// both ends, so the commit check alone would pass a mixture. Every part
+    /// read is pinned to the observed file: the second part is refused at its
+    /// read, never completes, and nothing is committed.
+    #[tokio::test]
+    async fn a_path_swapped_away_and_back_between_parts_is_not_committed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("source.bin");
+        std::fs::write(&local, b"0123456789abcdefghij").expect("write source");
+        let mtime = std::fs::metadata(&local)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+        let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let restored = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (swap_flag, restore_flag) = (Arc::clone(&swapped), Arc::clone(&restored));
+        let path = local.clone();
+        let multipart_completed = Arc::new(StdMutex::new(false));
+        let mock = SlowMockProvider::new(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+        )
+        .with_multipart_state(
+            Arc::clone(&multipart_completed),
+            Arc::new(StdMutex::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let arc: SharedProvider = Arc::new(Mutex::new(Some(
+            Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+        )));
+        let caps = TransferCapabilities {
+            multipart_upload: Capability::Supported,
+            preferred_chunk_size: Some(10),
+            multipart_threshold: 0,
+            max_chunk_slots: Some(1),
+            ..TransferCapabilities::default()
+        };
+        let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20);
+        let res = execute_single_file_dag(
+            &built,
+            arc,
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            Some(Box::new(move |sent, total| {
+                let aside = path.with_extension("original");
+                if sent > 0 && sent < total && !swap_flag.swap(true, Ordering::SeqCst) {
+                    std::fs::rename(&path, &aside).expect("set the original aside");
+                    std::fs::write(&path, b"ABCDEFGHIJabcdefghij").expect("other file");
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&path)
+                        .expect("open")
+                        .set_modified(mtime)
+                        .expect("mtime");
+                } else if sent == total && !restore_flag.swap(true, Ordering::SeqCst) {
+                    #[cfg(windows)]
+                    std::fs::remove_file(&path).expect("remove");
+                    std::fs::rename(&aside, &path).expect("restore the original");
+                }
+            })),
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(CancellationToken::new()),
+            test_checkpoint_store(dir.path()),
+        )
+        .await;
+        let err = res.expect_err("a part of another file is not committed");
+        assert!(err.to_string().contains("replaced"), "{err:?}");
+        assert!(swapped.load(Ordering::SeqCst));
+        assert!(
+            !restored.load(Ordering::SeqCst),
+            "the part read from the other file must be refused, not completed"
+        );
         assert!(!*multipart_completed.lock().unwrap());
     }
 

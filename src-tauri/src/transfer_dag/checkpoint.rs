@@ -117,6 +117,20 @@ pub struct ObservedSource {
     pub file_id: Option<(u64, u64)>,
 }
 
+/// How many lock files a checkpoint store uses at most (see `lock_key`).
+const CHECKPOINT_LOCK_STRIPES: u64 = 64;
+
+/// The stripe of `transfer_key`: FNV-1a, so every build and every process
+/// maps a key to the same file.
+fn checkpoint_lock_stripe(transfer_key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in transfer_key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash % CHECKPOINT_LOCK_STRIPES
+}
+
 /// Identity of the file at `path` (`meta`): Unix `(dev, ino)` or Windows
 /// `(dwVolumeSerialNumber, nFileIndex)` via `GetFileInformationByHandle`.
 pub fn local_file_id(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
@@ -129,24 +143,71 @@ pub fn local_file_id(path: &std::path::Path, meta: &std::fs::Metadata) -> Option
     #[cfg(windows)]
     {
         let _ = meta;
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        };
         let file = fs::File::open(path).ok()?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: `file` is an open handle valid for this call, and `info`
-        // is a valid mutable BY_HANDLE_FILE_INFORMATION pointer.
-        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).ok()? };
-        let index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
-        Some((u64::from(info.dwVolumeSerialNumber), index))
+        windows_handle_file_id(&file)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, meta);
         None
     }
+}
+
+/// Identity of a file this process already holds open, read from the handle
+/// itself and never from its path. A part reader checks it right after its
+/// open, so the bytes it reads provably come from the file the upload
+/// observed: a pathname swapped to another file and back between two parts
+/// leaves the same identity at both ends, and only a check on every open
+/// handle sees the file that was read in between.
+pub async fn open_file_id(file: &tokio::fs::File) -> std::io::Result<Option<(u64, u64)>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().await?;
+        Ok(Some((meta.dev(), meta.ino())))
+    }
+    #[cfg(windows)]
+    {
+        Ok(windows_handle_file_id(file))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(None)
+    }
+}
+
+/// [`open_file_id`] for a blocking caller holding a `std::fs::File`.
+pub fn held_file_id(file: &fs::File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        windows_handle_file_id(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_handle_file_id(file: &impl std::os::windows::io::AsRawHandle) -> Option<(u64, u64)> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is an open handle valid for this call, and `info`
+    // is a valid mutable BY_HANDLE_FILE_INFORMATION pointer.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).ok()? };
+    let index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    Some((u64::from(info.dwVolumeSerialNumber), index))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,8 +428,21 @@ impl TransferCheckpointStore {
         Self::new(root.join("transfer-checkpoints"))
     }
 
+    /// Serialize read-modify-write of one record across processes.
+    ///
+    /// The lock is one of `CHECKPOINT_LOCK_STRIPES` fixed files chosen by the
+    /// key, not a file per key. A file per key was never removed (unlinking a
+    /// lock file another process may hold or be about to open breaks the
+    /// exclusion), so the directory grew by one entry per transfer forever
+    /// while the cap bounded only the records. A fixed set bounds it and needs
+    /// no cleanup. Two keys on one stripe only wait for each other; that is
+    /// safe because no caller holds a lock while taking another: every
+    /// holder takes one, does file I/O, and drops it in the same function.
     fn lock_key(&self, transfer_key: &str) -> Result<fs::File, String> {
-        let lock_path = self.dir.join(format!("{transfer_key}.lock"));
+        let lock_path = self.dir.join(format!(
+            "stripe-{:02}.lock",
+            checkpoint_lock_stripe(transfer_key)
+        ));
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -1932,15 +2006,62 @@ mod tests {
         store
             .open_or_create(source(), dest, layout())
             .expect("eviction must succeed on a writable store");
-        // The cap bounds records, so count records: the per-key `.lock` files
-        // that `lock_key` leaves beside them are not checkpoints and every
-        // store scan already skips them by extension.
+        // The cap bounds records, so count records: the stripe `.lock` files
+        // beside them are not checkpoints and every store scan already skips
+        // them by extension.
         let count = fs::read_dir(temp.path())
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| e.path().extension().and_then(|v| v.to_str()) == Some("json"))
             .count();
         assert!(count <= 2, "the cap must hold: {count} records");
+    }
+
+    /// Locks do not grow with the transfers: however many records come and
+    /// go, the store keeps at most `CHECKPOINT_LOCK_STRIPES` lock files.
+    #[test]
+    fn lock_files_stay_bounded_however_many_transfers_run() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::with_limits(
+            temp.path(),
+            std::time::Duration::from_secs(3600),
+            4,
+        )
+        .unwrap();
+        for i in 0..300 {
+            let dest = CheckpointDestinationIdentity {
+                remote_path: format!("/f{i}.bin"),
+                ..destination()
+            };
+            let mut rec = store
+                .open_or_create(source(), dest, layout())
+                .unwrap()
+                .checkpoint;
+            // Aged, so the cap may evict it for the next one.
+            rec.updated_unix_secs = now_secs()
+                .saturating_sub(DEFAULT_CHECKPOINT_EVICT_GRACE.as_secs().saturating_add(1));
+            store.persist(&rec).unwrap();
+        }
+        let locks = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|v| v.to_str()) == Some("lock"))
+            .count();
+        assert!(
+            locks as u64 <= CHECKPOINT_LOCK_STRIPES,
+            "{locks} lock files for 300 transfers"
+        );
+    }
+
+    /// The stripe of a key is stable across processes and builds.
+    #[test]
+    fn a_key_always_maps_to_the_same_stripe() {
+        assert_eq!(
+            checkpoint_lock_stripe(""),
+            0xcbf2_9ce4_8422_2325 % CHECKPOINT_LOCK_STRIPES
+        );
+        assert_eq!(checkpoint_lock_stripe("abc"), checkpoint_lock_stripe("abc"));
+        assert!(checkpoint_lock_stripe("any key") < CHECKPOINT_LOCK_STRIPES);
     }
 
     /// `endpoints()` is what makes the escape usable: `forget_endpoint` matches
