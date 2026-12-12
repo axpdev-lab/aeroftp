@@ -4175,11 +4175,9 @@ mod tests {
             // and only the row matters to the legacy read that follows.
             let conn = crate::user_partitions::open_or_init_cli().unwrap();
             conn.execute(
-                &format!(
-                    "INSERT OR REPLACE INTO global_state(key, value, updated_at) \
-                     VALUES('active_user_id', '{first}', 1)"
-                ),
-                [],
+                "INSERT OR REPLACE INTO global_state(key, value, updated_at) \
+                 VALUES('active_user_id', ?1, 1)",
+                rusqlite::params![first.to_string()],
             )
             .unwrap();
             drop(conn);
@@ -4417,11 +4415,9 @@ mod tests {
                 *hook.borrow_mut() = Some(Box::new(move || {
                     let conn = crate::user_partitions::open_or_init_cli().unwrap();
                     conn.execute(
-                        &format!(
-                            "INSERT OR REPLACE INTO global_state(key, value, updated_at) \
-                             VALUES('active_user_id', '{account}', 1)"
-                        ),
-                        [],
+                        "INSERT OR REPLACE INTO global_state(key, value, updated_at) \
+                         VALUES('active_user_id', ?1, 1)",
+                        rusqlite::params![account.to_string()],
                     )
                     .unwrap();
                 }));
