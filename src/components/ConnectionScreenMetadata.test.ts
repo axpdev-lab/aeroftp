@@ -1610,7 +1610,8 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
         expect(scanCaptureAfterReconnect(tab, '/photos/2026', true)?.root).toBe('/photos');
         // switchSession stores the recapture on the tab before restoring it.
         const sw = APP.slice(APP.indexOf('  const switchSession = async'), APP.indexOf('  const closeSession = useLatestCallback'));
-        expect(sw).toContain("providerReconnectRoot = targetSession.remotePath || '/';");
+        expect(sw).toContain('providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)');
+        expect(sw).toContain("? targetSession.remotePath || '/'");
         expect(sw).toContain('scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive)');
         expect(sw).toContain('restoreTabScanCapture(liveScanRootsRef.current, { ...targetSession, scanCapture })');
     });

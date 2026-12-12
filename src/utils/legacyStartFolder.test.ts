@@ -5,7 +5,7 @@ import cases from '../shared/start-and-scope-cases.json';
 import localHostCases from '../shared/local-host-cases.json';
 import endpointCases from '../shared/endpoint-cases.json';
 import type { ServerProfile } from '../types';
-import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, releaseTabScanCapture, restoreTabScanCapture, scanCaptureAfterReconnect, sameEndpoint, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, releaseTabScanCapture, restoreTabScanCapture, scanCaptureAfterReconnect, providerRootsAtInitialPath, sameEndpoint, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
 import { usedScanRoot } from './protonPaths';
 import { SCAN_INCOMPLETE_MARKER, compareOutcome, describeScanIncompleteError, isScanIncompleteError } from './scanCompleteness';
 import PROVIDER_COMMANDS_RS from '../../src-tauri/src/provider_commands.rs?raw';
@@ -637,7 +637,8 @@ describe('tab scan capture (review on #1712, M12)', () => {
         // The provider-api reconnect passes the tab folder as the folder the
         // provider opens, and that folder becomes the reconnect root.
         expect(sw).toContain('buildProviderParams(connectParams, targetSession.remotePath || null, connectScope)');
-        expect(sw).toContain("providerReconnectRoot = targetSession.remotePath || '/';");
+        expect(sw).toContain('providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)');
+        expect(sw).toContain("? targetSession.remotePath || '/'");
         // The recapture (kept only on a live slot reuse) is stored on the tab
         // and restored as the live capture before the quota scan runs.
         const recapture = sw.indexOf('scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive)');
@@ -681,5 +682,28 @@ describe('endpointUrl on the shared endpoint table', () => {
             const options = 'scheme' in c ? { webdavScheme: c.scheme } : {};
             expect(endpointUrl(connectEndpoint({ server: c.server, port: c.port, username: 'a@b.c', options })), c.server).toBe(c.url);
         }
+    });
+});
+
+describe('scan capture after an SFTP reconnect', () => {
+    // An SFTP profile opened at /photos, navigated to /photos/2026, then
+    // reconnected: SFTP takes the initial path as a working directory, so
+    // the capture stays /photos, which holds both /photos/2025 and
+    // /photos/2026; a WebDAV reconnect roots the namespace at /photos/2026
+    // and the capture follows it (review on #1712).
+    it('moves the capture only for a provider rooted at its initial path', () => {
+        const tab = { scanCapture: { root: '/photos', endpoint: connectEndpoint({ server: 'h', port: 22 }) } };
+        const opened = (protocol: string) =>
+            scanCaptureAfterReconnect(tab, providerRootsAtInitialPath(protocol) ? '/photos/2026' : null, false);
+        expect(opened('sftp')?.root).toBe('/photos');
+        expect(opened('ftp')?.root).toBe('/photos');
+        expect(opened('webdav')?.root).toBe('/photos/2026');
+        expect(providerRootsAtInitialPath('WebDAV')).toBe(true);
+        expect(providerRootsAtInitialPath(null)).toBe(false);
+    });
+
+    it('wires the protocol check into the switch reconnect', () => {
+        const sw = appSource.slice(appSource.indexOf('const providerPayload = await connectScope.step(() => buildProviderParams(connectParams, targetSession.remotePath'));
+        expect(sw).toContain('providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)');
     });
 });

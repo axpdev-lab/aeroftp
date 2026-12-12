@@ -589,7 +589,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, releaseTabScanCapture, resolveSavedKeepWritten, restoreTabScanCapture, scanCaptureAfterReconnect, sameEndpoint, startAndScope, type ConnectEndpoint, type ScanCapture } from './utils/legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, releaseTabScanCapture, resolveSavedKeepWritten, restoreTabScanCapture, scanCaptureAfterReconnect, providerRootsAtInitialPath, sameEndpoint, startAndScope, type ConnectEndpoint, type ScanCapture } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
 
@@ -10392,8 +10392,14 @@ const App: React.FC = () => {
 
         const providerPayload = await connectScope.step(() => buildProviderParams(connectParams, targetSession.remotePath || null, connectScope));
         connectParams = providerPayload.effectiveParams;
-        providerReconnectRoot = targetSession.remotePath || '/';
         const providerParams = providerPayload.providerParams;
+        // Only a provider that roots its namespace at the folder it opens
+        // (WebDAV) needs the capture moved there; an SFTP initial path is a
+        // working directory, so the original capture still names the folder
+        // to scan (review on #1712).
+        providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)
+          ? targetSession.remotePath || '/'
+          : null;
 
         logger.debug('[switchSession] provider protocol:', providerParams.protocol);
         await connectScope.step(() => runConnect('provider_connect', providerParams, connectScope, switchReceipt));

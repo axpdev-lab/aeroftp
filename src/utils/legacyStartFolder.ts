@@ -498,6 +498,16 @@ export const restoreTabScanCapture = (
 };
 
 /**
+ * Whether the provider a connect opens roots its namespace at the initial
+ * path it is given, so a path outside it is resolved under it: the WebDAV
+ * provider (its `server_root` in Rust) does; SFTP, FTP and the rest treat
+ * the initial path as a working directory, where an absolute path keeps its
+ * meaning (review on #1712).
+ */
+export const providerRootsAtInitialPath = (protocol: string | null | undefined): boolean =>
+    (protocol ?? '').trim().toLowerCase() === 'webdav';
+
+/**
  * The scan capture of a tab a switch reconnected: on a real provider-api
  * reconnect the provider opened at `openedRoot` (the folder the tab stood
  * in, passed as its initial path), so the capture names that folder and the
