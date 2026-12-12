@@ -13,6 +13,7 @@ async function fixture(busy: boolean, vaultFailure = false) {
     if (busy && name === 'provider_disconnect') throw new Error('Transfer still in progress; connection or overlay was not changed');
   });
   const ctx = { invoke, quotaVersionRef: { current: 7 }, quotaConnectionRef: { current: 9 },
+    liveScanRootsRef: { current: new Map([['s', { endpoint: { server: 'fixture' }, root: '/dav/' }]]) },
     useLatestCallback: (fn: unknown) => fn, switchSession: vi.fn(),
     liveConnectionParams: { server: 'fixture' }, sessions: [{ id: 's' }], activeSessionId: 's',
     aeroVaultOverlaySession: { sessionId: 'vault' }, forgetSiteSession: vi.fn(), closeAeroSyncForTornDownSession: vi.fn(),
@@ -41,6 +42,7 @@ it('preserves the entire UI and vault session if provider teardown refuses busy'
   expect(ctx.overlayReloadedVaultRef.current).toBe('original');
   expect(ctx.overlayUnlockInFlightRef.current).toBe(true);
   expect(ctx.quotaVersionRef.current).toBe(7);
+  expect(ctx.liveScanRootsRef.current.get('s')?.root).toBe('/dav/');
   expect(ctx.humanLog.logSuccess).not.toHaveBeenCalled();
   expect(ctx.toast.info).not.toHaveBeenCalled();
   expect(ctx.notify.error).toHaveBeenCalledTimes(1);
@@ -53,6 +55,7 @@ it('resets sessions and vault flags only after authoritative successful teardown
   expect(ctx.setSessions).toHaveBeenCalledWith([]);
   expect(ctx.setCryptOverlayOwner).toHaveBeenCalledWith(null);
   expect(ctx.setIsConnected).toHaveBeenCalledWith(false);
+  expect(ctx.liveScanRootsRef.current.size).toBe(0);
   expect(ctx.humanLog.logSuccess).toHaveBeenCalledTimes(1);
   expect(ctx.notify.error).not.toHaveBeenCalled();
 });
@@ -71,5 +74,6 @@ it('reports a vault cleanup failure while reflecting the successful provider dis
   await run();
   expect(ctx.notify.error).toHaveBeenCalledWith('common.error', 'Error: vault cleanup failed');
   expect(ctx.setIsConnected).toHaveBeenCalledWith(false);
+  expect(ctx.liveScanRootsRef.current.size).toBe(0);
   expect(ctx.setSessions).toHaveBeenCalledWith([]);
 });

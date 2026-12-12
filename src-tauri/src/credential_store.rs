@@ -3030,9 +3030,7 @@ impl CredentialStore {
 
     /// Flip one ciphertext byte of `account`'s entry, so reading it fails
     /// with an `Encryption` error while every other entry still reads.
-    // Used by profile_auth_tests.rs, which builds on Linux alone, and the
-    // profile purge tests, built there too.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(crate) fn corrupt_entry_for_test(&self, account: &str) {
         let guard = VaultWriteGuard::acquire(Self::lock_dir(&self.vault_path).unwrap()).unwrap();
         let mut vault = Self::read_vault(&self.vault_path).unwrap();
