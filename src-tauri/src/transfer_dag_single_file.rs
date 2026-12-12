@@ -295,7 +295,7 @@ fn observe_source(path: &str) -> crate::transfer_dag::ObservedSource {
                 .ok()
                 .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|stamp| stamp.as_nanos()),
-            file_id: crate::transfer_dag::local_file_id(&meta),
+            file_id: crate::transfer_dag::local_file_id(std::path::Path::new(path), &meta),
         },
         Err(_) => crate::transfer_dag::ObservedSource {
             exists: false,
@@ -1286,7 +1286,10 @@ pub async fn execute_single_file_dag_with(
                 .ok()
                 .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|stamp| stamp.as_nanos()),
-            file_id: crate::transfer_dag::local_file_id(&source_meta),
+            file_id: crate::transfer_dag::local_file_id(
+                std::path::Path::new(&local_path),
+                &source_meta,
+            ),
         };
         let destination = crate::transfer_dag::CheckpointDestinationIdentity {
             provider: format!("{:?}", aimd_provider_type.expect("provider resolved")),
@@ -2752,10 +2755,10 @@ mod tests {
             1,
             "this store did not run its hook"
         );
-        assert!(super::FINISH_LOCK_PROBES
+        assert!(!super::FINISH_LOCK_PROBES
             .lock()
             .expect("probe poisoned")
-            .is_empty());
+            .contains_key(own.path()));
     }
 
     /// A Stop that lands after finish has reached the provider mutex, and
@@ -4977,7 +4980,6 @@ mod tests {
     /// Replacing the path between parts, keeping size and modification time,
     /// must not finish: the commit checks the file identity, not only those
     /// two facts.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_replaced_path_between_parts_is_not_committed() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5027,6 +5029,8 @@ mod tests {
                         .expect("open")
                         .set_modified(mtime)
                         .expect("mtime");
+                    #[cfg(windows)]
+                    std::fs::remove_file(&path).expect("remove");
                     std::fs::rename(&replacement, &path).expect("rename");
                 }
             })),

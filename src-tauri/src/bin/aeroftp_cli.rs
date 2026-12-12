@@ -11359,12 +11359,19 @@ fn interrupted_by_user() -> ProviderError {
 }
 
 /// Message shown when Ctrl-C interrupts an upload. If finish was already in
-/// flight and the DAG returned an unconfirmed-finish error, keep its
-/// reconciliation guidance instead of replacing it with the generic
-/// pre-finish cancellation text.
-fn interrupted_upload_message(err: &ProviderError, fallback: &str) -> String {
+/// flight (either reported by the DAG via `was_applied` or tracked by a direct
+/// upload provider via `finish_was_in_flight`), keep reconciliation guidance
+/// instead of replacing it with the generic pre-finish cancellation text.
+fn interrupted_upload_message(
+    err: &ProviderError,
+    finish_in_flight: bool,
+    fallback: &str,
+) -> String {
     if ftp_client_gui_lib::providers::was_applied(err) {
         err.to_string()
+    } else if finish_in_flight {
+        "the finish was in flight when the transfer stopped: refresh the destination and check whether the file exists before trying again"
+            .to_string()
     } else {
         fallback.to_string()
     }
@@ -39947,7 +39954,8 @@ async fn cmd_put(
             if let Some(pb) = pb {
                 pb.finish_and_clear();
             }
-            let message = interrupted_upload_message(err, &not_finished);
+            let message =
+                interrupted_upload_message(err, provider.finish_was_in_flight(), &not_finished);
             return interrupted_exit(Some(&mut *provider), format, &message).await;
         }
     }
@@ -113416,7 +113424,7 @@ mod get_slash_key_tests {
             "{} the finish was in flight when the transfer stopped: refresh the destination and check whether the file exists before trying again",
             ftp_client_gui_lib::providers::APPLIED_UNCONFIRMED
         ));
-        let kept = super::interrupted_upload_message(&unconfirmed, fallback);
+        let kept = super::interrupted_upload_message(&unconfirmed, false, fallback);
         assert!(
             kept.contains("refresh the destination and check whether the file exists"),
             "{kept}"
@@ -113424,7 +113432,14 @@ mod get_slash_key_tests {
         assert_ne!(kept, fallback);
 
         let before_finish = interrupted_by_user();
-        let generic = super::interrupted_upload_message(&before_finish, fallback);
+        let direct_in_flight = super::interrupted_upload_message(&before_finish, true, fallback);
+        assert!(
+            direct_in_flight.contains("refresh the destination and check whether the file exists"),
+            "{direct_in_flight}"
+        );
+        assert_ne!(direct_in_flight, fallback);
+
+        let generic = super::interrupted_upload_message(&before_finish, false, fallback);
         assert_eq!(generic, fallback);
     }
 }

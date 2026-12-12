@@ -880,7 +880,7 @@ pub enum ProviderExecutorSessionModel {
 }
 
 impl ProviderExecutorSessionModel {
-    fn locked(provider_type: Option<ProviderType>) -> Self {
+    pub(crate) fn locked(provider_type: Option<ProviderType>) -> Self {
         Self::LockedSingle { provider_type }
     }
 
@@ -941,7 +941,7 @@ pub enum ProviderListSessionModel {
 }
 
 impl ProviderListSessionModel {
-    fn locked(provider_type: Option<ProviderType>) -> Self {
+    pub(crate) fn locked(provider_type: Option<ProviderType>) -> Self {
         Self::LockedSingle { provider_type }
     }
 
@@ -2544,18 +2544,49 @@ impl TransferExecutor for ProviderUploadExecutor {
         handle: MultipartHandle,
         parts: Vec<UploadedPart>,
     ) -> Result<(), TransferFailure> {
+        let unused = std::sync::atomic::AtomicBool::new(false);
+        self.multipart_complete_tracked(entry, handle, parts, &unused)
+            .await
+    }
+
+    async fn multipart_complete_tracked(
+        &self,
+        entry: &TransferEntry,
+        handle: MultipartHandle,
+        parts: Vec<UploadedPart>,
+        finish_dispatched: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), TransferFailure> {
         if self.cancel_token.is_cancelled() {
             return Err(crate::transfer_multipart::cancelled_failure());
         }
         let mut provider_lock = self.provider.lock().await;
+        if self.cancel_token.is_cancelled() {
+            return Err(crate::transfer_multipart::cancelled_failure());
+        }
         let provider = provider_lock.as_mut().ok_or_else(|| {
             transfer_failure_from_message("Provider disconnected", Some(&entry.remote_path))
         })?;
+        let unsafe_abort = provider.abort_after_finish_is_unsafe();
+        if unsafe_abort {
+            finish_dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let complete = provider.complete_multipart_upload(handle, parts);
         tokio::select! {
             biased;
             _ = self.cancel_token.cancelled() => {
-                Err(crate::transfer_multipart::cancelled_failure())
+                if unsafe_abort {
+                    // Cancellation arrived after `complete` was dispatched for a
+                    // provider whose post-finish abort can undo a stored file.
+                    Err(crate::transfer_domain::TransferFailure::new(
+                        crate::transfer_domain::TransferFailureKind::SessionUnconfirmed,
+                        crate::transfer_domain::user_facing_transfer_failure_message(
+                            &crate::transfer_domain::TransferFailureKind::SessionUnconfirmed,
+                        ),
+                        false,
+                    ))
+                } else {
+                    Err(crate::transfer_multipart::cancelled_failure())
+                }
             }
             result = complete => result.map_err(|e| {
                 if crate::providers::was_applied(&e) {
@@ -2566,6 +2597,11 @@ impl TransferExecutor for ProviderUploadExecutor {
                         ),
                         false,
                     );
+                }
+                if unsafe_abort {
+                    // Definite refusal: restore drop-abort protection while
+                    // the caller runs `abort_multipart_file`.
+                    finish_dispatched.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
                 crate::transfer_multipart::transfer_failure_from_provider(
                     &e,

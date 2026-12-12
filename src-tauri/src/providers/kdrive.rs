@@ -563,6 +563,10 @@ pub struct KDriveProvider {
     /// Cancel tasks a dropped pre-finish guard started. `disconnect` waits
     /// for them, so Ctrl-C does not exit before the DELETE is sent.
     pending_cancel: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    /// True while a direct `upload_in_chunks` has sent finish and has not yet
+    /// received a definite outcome, so Ctrl-C callers show reconciliation
+    /// guidance instead of claiming the upload did not finish.
+    finish_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
     connected: bool,
     root_file_id: i64,
     current_path: String,
@@ -585,6 +589,7 @@ impl KDriveProvider {
             client,
             chunk_client,
             pending_cancel: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            finish_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             connected: false,
             root_file_id: 1,
             current_path: "/".to_string(),
@@ -1395,6 +1400,15 @@ impl StorageProvider for KDriveProvider {
         self.connected
     }
 
+    fn finish_was_in_flight(&self) -> bool {
+        self.finish_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn abort_after_finish_is_unsafe(&self) -> bool {
+        true
+    }
+
     async fn pwd(&mut self) -> Result<String, ProviderError> {
         Ok(self.current_path.clone())
     }
@@ -1658,6 +1672,8 @@ impl StorageProvider for KDriveProvider {
         remote_path: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
+        self.finish_in_flight
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let resolved = self.resolve_path(remote_path);
         let (parent_path, filename) = Self::split_path(&resolved);
         // Exact: an upload with `conflict=version` into a folder of another
@@ -1686,15 +1702,7 @@ impl StorageProvider for KDriveProvider {
 
         if file_size > KDRIVE_CHUNK_SIZE {
             return self
-                .upload_in_chunks(
-                    local_path,
-                    parent_id,
-                    parent_path,
-                    filename,
-                    file_size,
-                    last_modified,
-                    &progress,
-                )
+                .upload_in_chunks(local_path, parent_id, parent_path, filename, &progress)
                 .await;
         }
 
@@ -2659,7 +2667,8 @@ fn cleanup_clause(cleanup: SessionCleanup) -> String {
             super::MULTIPART_RESTART_UPLOAD_HINT
         ),
         SessionCleanup::Unconfirmed => {
-            "the session could not be cancelled and was left open".to_string()
+            "the session cancellation could not be confirmed; the session may still be open"
+                .to_string()
         }
     }
 }
@@ -2975,7 +2984,9 @@ impl KDriveProvider {
                 // Without the URL: the session token is in its path.
                 let error = super::change_send_error(e, FINISH);
                 if !super::was_applied(&error) {
+                    let mut refusal_guard = ChunkSessionGuard::arm(self.clone(), session.clone());
                     let cleanup = self.drop_chunk_session(session).await;
+                    refusal_guard.disarm();
                     if matches!(cleanup, SessionCleanup::Confirmed) {
                         return Err(ProviderError::TransferFailed(format!(
                             "{error}; {}",
@@ -3003,7 +3014,9 @@ impl KDriveProvider {
                 )));
             }
             Err(_) => {
+                let mut refusal_guard = ChunkSessionGuard::arm(self.clone(), session.clone());
                 let cleanup = self.drop_chunk_session(session).await;
+                refusal_guard.disarm();
                 return Err(ProviderError::TransferFailed(format!(
                     "Upload session finish failed ({status}); {}",
                     cleanup_clause(cleanup)
@@ -3011,7 +3024,9 @@ impl KDriveProvider {
             }
         };
         if !status.is_success() {
+            let mut refusal_guard = ChunkSessionGuard::arm(self.clone(), session.clone());
             let cleanup = self.drop_chunk_session(session).await;
+            refusal_guard.disarm();
             // Two copies of one chunk that differ (seen live on 2026-12-11,
             // kDrive refuses the finish): the part was sent again after the
             // local file changed, or after a first copy arrived altered.
@@ -3089,36 +3104,69 @@ impl KDriveProvider {
                 super::MULTIPART_RESTART_UPLOAD_HINT
             )));
         }
+        enum TrashOutcome {
+            Confirmed,
+            Refused,
+            Unknown,
+        }
         let trash = self.api_url_v2(&format!("/files/{}", finished.file.id));
-        let trashed = match self.delete_with_retry(&trash).await {
+        let trash_outcome = match self.delete_with_retry(&trash).await {
             Ok(resp) if resp.status().is_success() => match Self::answer_text(resp).await {
                 // HTTP 200 with `result: error` left the file where it is.
-                // Only the documented success envelope confirms the trash.
-                Ok(text) => Self::answer_data::<serde_json::Value>(&text).is_some(),
-                Err(_) => false,
+                // Only the documented success envelope confirms the trash;
+                // an unreadable or ambiguous body leaves the outcome unknown.
+                Ok(text) if Self::answer_data::<serde_json::Value>(&text).is_some() => {
+                    TrashOutcome::Confirmed
+                }
+                Ok(text)
+                    if serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("result")
+                                .and_then(|r| r.as_str())
+                                .map(|s| s == "error")
+                        })
+                        .unwrap_or(false) =>
+                {
+                    TrashOutcome::Refused
+                }
+                Ok(_) | Err(_) => TrashOutcome::Unknown,
             },
-            Ok(resp) => {
+            Ok(resp)
+                if resp.status().is_client_error()
+                    && resp.status() != reqwest::StatusCode::NOT_FOUND =>
+            {
                 kdrive_log(&format!(
                     "Moving the altered upload to the trash failed ({})",
                     resp.status()
                 ));
-                false
+                TrashOutcome::Refused
+            }
+            Ok(resp) => {
+                kdrive_log(&format!(
+                    "Moving the altered upload to the trash could not be confirmed ({})",
+                    resp.status()
+                ));
+                TrashOutcome::Unknown
             }
             Err(_) => {
-                kdrive_log("Moving the altered upload to the trash failed");
-                false
+                kdrive_log("Moving the altered upload to the trash could not be confirmed");
+                TrashOutcome::Unknown
             }
         };
-        if trashed {
-            Err(ProviderError::TransferFailed(format!(
+        match trash_outcome {
+            TrashOutcome::Confirmed => Err(ProviderError::TransferFailed(format!(
                 "kDrive stored the file with hash {stored}, the chunks sent make {expected}: the file was moved to the kDrive trash, with its earlier versions; {}",
                 super::MULTIPART_RESTART_UPLOAD_HINT
-            )))
-        } else {
-            Err(ProviderError::TransferFailed(format!(
+            ))),
+            TrashOutcome::Refused => Err(ProviderError::TransferFailed(format!(
                 "kDrive stored the file with hash {stored}, the chunks sent make {expected}: the file was left in place because moving it to the trash failed; {}",
                 super::MULTIPART_RESTART_UPLOAD_HINT
-            )))
+            ))),
+            TrashOutcome::Unknown => Err(ProviderError::TransferFailed(format!(
+                "kDrive stored the file with hash {stored}, the chunks sent make {expected}: moving it to the trash could not be confirmed: check both the destination folder and the kDrive trash; {}",
+                super::MULTIPART_RESTART_UPLOAD_HINT
+            ))),
         }
     }
 
@@ -3155,15 +3203,14 @@ impl KDriveProvider {
             Err(_) => String::new(),
         };
         if status.is_success() {
-            // A gateway page is readable and is not the documented answer.
-            // Parsing it as absent is not a confirmed cancel: the session
-            // may still be open.
+            // Require a positive `result: "success"` envelope. A gateway page
+            // or empty JSON `{}` does not confirm closure.
             let Some(parsed) = serde_json::from_str::<serde_json::Value>(&text).ok() else {
                 return Err(session_failure("Upload session cancel failed", status, ""));
             };
-            let result_error =
-                parsed.get("result").and_then(|result| result.as_str()) == Some("error");
-            if result_error {
+            let result_success =
+                parsed.get("result").and_then(|result| result.as_str()) == Some("success");
+            if !result_success {
                 return Err(session_failure(
                     "Upload session cancel failed",
                     status,
@@ -3196,7 +3243,7 @@ impl KDriveProvider {
         match self.cancel_chunk_session(session).await {
             Ok(()) => SessionCleanup::Confirmed,
             Err(_) => {
-                kdrive_log("Upload session left open after an error");
+                kdrive_log("Upload session cancellation could not be confirmed after an error");
                 SessionCleanup::Unconfirmed
             }
         }
@@ -3208,30 +3255,35 @@ impl KDriveProvider {
     /// The file is opened once. A later `disk_slice` would reopen the path,
     /// so a replace of that path between chunks would publish a mixture whose
     /// per-chunk hashes still match. The graph path keeps its own source check.
-    #[allow(clippy::too_many_arguments)]
     async fn upload_in_chunks(
         &self,
         local_path: &str,
         parent_id: i64,
         parent_path: &str,
         file_name: &str,
-        total: u64,
-        last_modified: u64,
         progress: &super::upload_progress::UploadProgress,
     ) -> Result<(), ProviderError> {
         use tokio::io::AsyncReadExt;
+        // Open the source BEFORE declaring the session size, and derive total
+        // length and modification time from that same open handle so a path
+        // replacement while start is pending cannot truncate or mix the upload.
+        let mut file = tokio::fs::File::open(local_path)
+            .await
+            .map_err(ProviderError::IoError)?;
+        let meta = file.metadata().await.map_err(ProviderError::IoError)?;
+        let total = meta.len();
+        let last_modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.finish_in_flight
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let session = self
             .start_chunk_session(parent_id, parent_path, file_name, total, last_modified)
             .await?;
         let mut guard = ChunkSessionGuard::arm(self.clone(), session.clone());
-        let mut file = match tokio::fs::File::open(local_path).await {
-            Ok(file) => file,
-            Err(error) => {
-                let _ = self.drop_chunk_session(&session).await;
-                guard.disarm();
-                return Err(ProviderError::IoError(error));
-            }
-        };
         let count = kdrive_chunk_count(total, session.part);
         let mut parts = Vec::with_capacity(count as usize);
         let mut sent = 0u64;
@@ -3280,9 +3332,23 @@ impl KDriveProvider {
             }
         }
         // Finish may already have stored the file. A drop from here on must
-        // not cancel it.
+        // not cancel it, and must expose `finish_in_flight` to Ctrl-C callers.
         guard.disarm();
-        self.finish_chunk_session(&session, &parts).await?;
+        self.finish_in_flight
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let finish_result = self.finish_chunk_session(&session, &parts).await;
+        match &finish_result {
+            Ok(()) => {
+                self.finish_in_flight
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(err) if !super::was_applied(err) => {
+                self.finish_in_flight
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(_) => {}
+        }
+        finish_result?;
         // 100 percent only after kDrive has closed the session.
         progress.complete();
         kdrive_log(&format!("Uploaded {} in {} chunks", file_name, count));
@@ -5663,6 +5729,16 @@ mod tests {
         oversized_finish: bool,
         /// The trash DELETE returns 200 with `result: error`.
         trash_result_error: bool,
+        /// The cancel DELETE returns 200 with empty JSON `{}`.
+        cancel_empty_json: bool,
+        /// The trash DELETE returns 502 (unknown outcome).
+        trash_502: bool,
+        /// The trash DELETE returns 200 with empty JSON `{}` (unconfirmed outcome).
+        trash_empty_json: bool,
+        /// Hold POST /upload/session/start until the test releases it.
+        stall_start: bool,
+        /// Hold POST /upload/session/tok/finish until the test releases it.
+        stall_finish: bool,
     }
 
     /// What the double saw: every request as `METHOD path`, the start's JSON,
@@ -5677,6 +5753,14 @@ mod tests {
         first_cancel_seen: std::sync::Arc<tokio::sync::Notify>,
         /// The stalled first cancel waits here until the test releases it.
         release_first_cancel: std::sync::Arc<tokio::sync::Barrier>,
+        /// Notified as soon as a stalled start reaches the fixture.
+        start_seen: std::sync::Arc<tokio::sync::Notify>,
+        /// A stalled start waits here until the test releases it.
+        release_start: std::sync::Arc<tokio::sync::Barrier>,
+        /// Notified as soon as a stalled finish reaches the fixture.
+        finish_seen: std::sync::Arc<tokio::sync::Notify>,
+        /// A stalled finish waits here until the test releases it.
+        release_finish: std::sync::Arc<tokio::sync::Barrier>,
     }
 
     impl Default for SessionLog {
@@ -5688,6 +5772,10 @@ mod tests {
                 evil_hits: 0,
                 first_cancel_seen: std::sync::Arc::new(tokio::sync::Notify::new()),
                 release_first_cancel: std::sync::Arc::new(tokio::sync::Barrier::new(2)),
+                start_seen: std::sync::Arc::new(tokio::sync::Notify::new()),
+                release_start: std::sync::Arc::new(tokio::sync::Barrier::new(2)),
+                finish_seen: std::sync::Arc::new(tokio::sync::Notify::new()),
+                release_finish: std::sync::Arc::new(tokio::sync::Barrier::new(2)),
             }
         }
     }
@@ -5732,7 +5820,7 @@ mod tests {
                     let body = axum::body::to_bytes(req.into_body(), usize::MAX)
                         .await
                         .unwrap();
-                    let stall_release = {
+                    let (stall_release, stall_start_release, stall_finish_release) = {
                         let mut log = seen.lock().unwrap();
                         log.requests.push(format!("{method} {path}"));
                         let stall_cancel = double.stall_first_cancel
@@ -5746,11 +5834,40 @@ mod tests {
                                 })
                                 .count()
                                 == 1;
-                        stall_cancel.then(|| {
+                        let cancel_r = stall_cancel.then(|| {
                             log.first_cancel_seen.notify_one();
                             std::sync::Arc::clone(&log.release_first_cancel)
-                        })
+                        });
+                        let start_r = (double.stall_start
+                            && method == "POST"
+                            && path == "/3/drive/987654/upload/session/start")
+                            .then(|| {
+                                log.start_seen.notify_one();
+                                std::sync::Arc::clone(&log.release_start)
+                            });
+                        let finish_r = (double.stall_finish
+                            && method == "POST"
+                            && path == "/3/drive/987654/upload/session/tok/finish")
+                            .then(|| {
+                                log.finish_seen.notify_one();
+                                std::sync::Arc::clone(&log.release_finish)
+                            });
+                        (cancel_r, start_r, finish_r)
                     };
+                    if let Some(release) = stall_start_release {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            release.wait(),
+                        )
+                        .await;
+                    }
+                    if let Some(release) = stall_finish_release {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            release.wait(),
+                        )
+                        .await;
+                    }
                     if let Some(release) = stall_release {
                         // A timeout only notices a test that never releases
                         // the reply. It does not order the reply and the abort.
@@ -5889,6 +6006,11 @@ mod tests {
                             ok(serde_json::json!({ "hash": "N:xxh3:aaaaaaaaaaaaaaaa" }))
                         }
                         ("DELETE", "/2/drive/987654/upload/session/tok")
+                            if double.cancel_empty_json =>
+                        {
+                            (axum::http::StatusCode::OK, "{}").into_response()
+                        }
+                        ("DELETE", "/2/drive/987654/upload/session/tok")
                             if double.cancel_http_ok_but_garbage =>
                         {
                             (
@@ -5927,6 +6049,14 @@ mod tests {
                             )
                                 .into_response()
                         }
+                        ("DELETE", "/2/drive/987654/files/77") if double.trash_empty_json => {
+                            (axum::http::StatusCode::OK, "{}").into_response()
+                        }
+                        ("DELETE", "/2/drive/987654/files/77") if double.trash_502 => (
+                            axum::http::StatusCode::BAD_GATEWAY,
+                            "bad gateway",
+                        )
+                            .into_response(),
                         ("DELETE", "/2/drive/987654/files/77") if double.trash_result_error => (
                             axum::http::StatusCode::OK,
                             r#"{"result":"error","error":{"code":"not_allowed","description":"no"}}"#,
@@ -6233,6 +6363,533 @@ mod tests {
             .await
             .expect("disconnect task")
             .expect("disconnect");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_answered_200_with_empty_json_is_not_confirmed() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            finish_status: Some(400),
+            cancel_empty_json: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let err = provider
+            .upload(file.path().to_str().unwrap(), "/big.bin", None)
+            .await
+            .expect_err("refused finish with unconfirmed cancel");
+        let text = format!("{err}");
+        assert!(text.contains("could not be confirmed"), "{text}");
+        assert!(!text.contains("was cancelled"), "{text}");
+        assert!(cancelled(&log));
+    }
+
+    #[tokio::test]
+    async fn a_trash_with_lost_ack_tells_user_to_check_destination_and_trash() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            alter_file: true,
+            trash_502: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let err = provider
+            .upload(file.path().to_str().unwrap(), "/big.bin", None)
+            .await
+            .expect_err("hash mismatch with 502 trash");
+        let text = format!("{err}");
+        assert!(
+            text.contains("check both the destination folder and the kDrive trash"),
+            "{text}"
+        );
+        assert!(!text.contains("left in place"), "{text}");
+        assert!(!text.contains("moved to the kDrive trash"), "{text}");
+        assert!(requests(&log)
+            .iter()
+            .any(|request| request == "DELETE /2/drive/987654/files/77"));
+
+        // Also check literal lost/ambiguous 200 acknowledgement (`{}`).
+        let (mut provider_empty, log_empty) = provider_on_kdrive_sessions(SessionDouble {
+            alter_file: true,
+            trash_empty_json: true,
+            ..Default::default()
+        })
+        .await;
+        let err_empty = provider_empty
+            .upload(file.path().to_str().unwrap(), "/big.bin", None)
+            .await
+            .expect_err("hash mismatch with empty 200 trash ack");
+        let text_empty = format!("{err_empty}");
+        assert!(
+            text_empty.contains("check both the destination folder and the kDrive trash"),
+            "{text_empty}"
+        );
+        assert!(!text_empty.contains("left in place"), "{text_empty}");
+        assert!(requests(&log_empty)
+            .iter()
+            .any(|request| request == "DELETE /2/drive/987654/files/77"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropping_a_refused_finish_during_cancel_cancels_again() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            finish_status: Some(400),
+            stall_first_cancel: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let path = file.path().to_str().unwrap().to_string();
+        let (cancel_seen, release) = {
+            let guard = log.lock().unwrap();
+            (
+                std::sync::Arc::clone(&guard.first_cancel_seen),
+                std::sync::Arc::clone(&guard.release_first_cancel),
+            )
+        };
+        let upload = tokio::spawn(async move { provider.upload(&path, "/big.bin", None).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), cancel_seen.notified())
+            .await
+            .expect("first cancel after refused finish reached fixture");
+        upload.abort();
+        let started = std::time::Instant::now();
+        loop {
+            let deletes = requests(&log)
+                .iter()
+                .filter(|request| request.contains("DELETE"))
+                .count();
+            if deletes >= 2 {
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "dropping refused-finish cancel left deletes={deletes}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), release.wait())
+            .await
+            .expect("first cancel reply released");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn replacing_the_path_while_start_is_pending_uploads_the_opened_file() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            stall_start: true,
+            ..Default::default()
+        })
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("big.bin");
+        let original_len = KDRIVE_CHUNK_SIZE + 5;
+        let mut f = std::fs::File::create(&path).expect("create");
+        std::io::Write::write_all(&mut f, &[0xAAu8; 64]).expect("write original header");
+        f.set_len(original_len).expect("set_len");
+        drop(f);
+        let mut expected_chunk1 = vec![0u8; KDRIVE_CHUNK_SIZE as usize];
+        expected_chunk1[..64].fill(0xAA);
+        let expected_chunk1_hash = kdrive_hex(xxhash_rust::xxh3::xxh3_64(&expected_chunk1));
+        let (start_seen, release_start) = {
+            let guard = log.lock().unwrap();
+            (
+                std::sync::Arc::clone(&guard.start_seen),
+                std::sync::Arc::clone(&guard.release_start),
+            )
+        };
+        let path_str = path.to_str().unwrap().to_string();
+        let upload =
+            tokio::spawn(async move { provider.upload(&path_str, "/big.bin", None).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), start_seen.notified())
+            .await
+            .expect("start request reached fixture");
+        // Replace the pathname with a SHORTER file containing different bytes
+        // while start is pending: opening after start would hit UnexpectedEof
+        // (and even a longer replacement would hash 0xBB instead of 0xAA).
+        let replacement = dir.path().join("shorter.bin");
+        let mut rf = std::fs::File::create(&replacement).expect("create replacement");
+        std::io::Write::write_all(&mut rf, &[0xBBu8; 64]).expect("write replacement header");
+        rf.set_len(KDRIVE_CHUNK_SIZE - 100)
+            .expect("set_len replacement");
+        drop(rf);
+        #[cfg(windows)]
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::rename(&replacement, &path).expect("rename");
+        tokio::time::timeout(std::time::Duration::from_secs(5), release_start.wait())
+            .await
+            .expect("start released");
+        upload
+            .await
+            .expect("upload task")
+            .expect("upload of opened file succeeds");
+        let guard = log.lock().unwrap();
+        let declared_size = guard.start.as_ref().and_then(|v| v["total_size"].as_u64());
+        assert_eq!(declared_size, Some(original_len));
+        assert_eq!(
+            guard.chunks.first().map(|c| c.2.as_str()),
+            Some(expected_chunk1_hash.as_str()),
+            "chunk 1 must come from the originally opened file, not the replacement"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropping_direct_upload_during_finish_marks_finish_in_flight_and_sends_no_delete() {
+        let (provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            stall_finish: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let path = file.path().to_str().unwrap().to_string();
+        let (finish_seen, release_finish) = {
+            let guard = log.lock().unwrap();
+            (
+                std::sync::Arc::clone(&guard.finish_seen),
+                std::sync::Arc::clone(&guard.release_finish),
+            )
+        };
+        let mut upload_provider = provider.clone();
+        let upload =
+            tokio::spawn(async move { upload_provider.upload(&path, "/big.bin", None).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), finish_seen.notified())
+            .await
+            .expect("finish reached fixture");
+        upload.abort();
+        let _ = upload.await;
+        assert!(
+            provider.finish_was_in_flight(),
+            "finish_was_in_flight must be true after drop during finish"
+        );
+        assert!(
+            !requests(&log).iter().any(|r| r.contains("DELETE")),
+            "dropping during finish must not send DELETE: {:?}",
+            requests(&log)
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), release_finish.wait())
+            .await
+            .expect("finish released");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn batch_kdrive_502_finish_leaves_session_alone_and_400_aborts() {
+        use crate::provider_transfer_executor::{
+            ProviderExecutorSessionModel, ProviderUploadExecutor,
+        };
+        use crate::transfer_dag_batch::execute_batch_dag;
+        use crate::transfer_domain::{
+            default_transfer_max_backlog, TransferBatchConfig, TransferDirection, TransferEntry,
+        };
+        use crate::transfer_event_sink::{NoopTransferSink, TransferEventSink};
+        use crate::transfer_orchestrator::TransferBatch;
+        use crate::transfer_settings::{ResolvedDownloadSegments, ResolvedTransferSettings};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let local_path = file.path().to_str().unwrap().to_string();
+        let file_size = KDRIVE_CHUNK_SIZE + 5;
+        let runtime_settings = ResolvedTransferSettings {
+            requested_max_concurrent: 1,
+            max_concurrent: 1,
+            retry_count: 0,
+            timeout_seconds: 30,
+            download_segments: ResolvedDownloadSegments::explicit(1),
+            sftp_download_preset: None,
+        };
+
+        // Case 1: 502 on finish through real ProviderUploadExecutor -> 1 finish, 0 DELETE.
+        let (provider_502, log_502) = provider_on_kdrive_sessions(SessionDouble {
+            finish_status: Some(502),
+            ..Default::default()
+        })
+        .await;
+        let caps_502 = provider_502.transfer_capabilities();
+        let sink_502: Arc<dyn TransferEventSink> = Arc::new(NoopTransferSink);
+        let exec_502 = Arc::new(ProviderUploadExecutor::new(
+            Arc::clone(&sink_502),
+            Arc::new(Mutex::new(Some(
+                Box::new(provider_502) as Box<dyn StorageProvider>
+            ))),
+            runtime_settings.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            ProviderExecutorSessionModel::locked(Some(ProviderType::KDrive)),
+            caps_502,
+        ));
+        let batch_502 = TransferBatch {
+            id: "kdrive-502".to_string(),
+            display_name: "kDrive 502".to_string(),
+            direction: TransferDirection::Upload,
+            config: TransferBatchConfig {
+                max_concurrent: 1,
+                max_retries: 0,
+                timeout_ms: 30_000,
+                max_backlog: default_transfer_max_backlog(),
+                schedule: Default::default(),
+            },
+            entries: vec![TransferEntry {
+                id: "e502".to_string(),
+                display_name: "big.bin".to_string(),
+                local_path: local_path.clone(),
+                remote_path: "/big.bin".to_string(),
+                size: file_size,
+                modified: None,
+            }],
+        };
+        let res_502 = execute_batch_dag(
+            sink_502,
+            batch_502,
+            exec_502,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        assert_eq!(res_502.failed, 1);
+        assert_eq!(
+            requests(&log_502)
+                .iter()
+                .filter(|r| r.ends_with("/finish"))
+                .count(),
+            1
+        );
+        assert!(
+            !requests(&log_502).iter().any(|r| r.contains("DELETE")),
+            "502 finish must not send DELETE: {:?}",
+            requests(&log_502)
+        );
+
+        // Case 2: 400 definite refusal through real ProviderUploadExecutor -> 1 finish, >=1 DELETE.
+        let (provider_400, log_400) = provider_on_kdrive_sessions(SessionDouble {
+            finish_status: Some(400),
+            ..Default::default()
+        })
+        .await;
+        let caps_400 = provider_400.transfer_capabilities();
+        let sink_400: Arc<dyn TransferEventSink> = Arc::new(NoopTransferSink);
+        let exec_400 = Arc::new(ProviderUploadExecutor::new(
+            Arc::clone(&sink_400),
+            Arc::new(Mutex::new(Some(
+                Box::new(provider_400) as Box<dyn StorageProvider>
+            ))),
+            runtime_settings,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            ProviderExecutorSessionModel::locked(Some(ProviderType::KDrive)),
+            caps_400,
+        ));
+        let batch_400 = TransferBatch {
+            id: "kdrive-400".to_string(),
+            display_name: "kDrive 400".to_string(),
+            direction: TransferDirection::Upload,
+            config: TransferBatchConfig {
+                max_concurrent: 1,
+                max_retries: 0,
+                timeout_ms: 30_000,
+                max_backlog: default_transfer_max_backlog(),
+                schedule: Default::default(),
+            },
+            entries: vec![TransferEntry {
+                id: "e400".to_string(),
+                display_name: "big.bin".to_string(),
+                local_path,
+                remote_path: "/big.bin".to_string(),
+                size: file_size,
+                modified: None,
+            }],
+        };
+        let res_400 = execute_batch_dag(
+            sink_400,
+            batch_400,
+            exec_400,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        assert_eq!(res_400.failed, 1);
+        assert_eq!(
+            requests(&log_400)
+                .iter()
+                .filter(|r| r.ends_with("/finish"))
+                .count(),
+            1
+        );
+        assert!(
+            requests(&log_400).iter().any(|r| r.contains("DELETE")),
+            "400 refusal must cancel session: {:?}",
+            requests(&log_400)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn batch_kdrive_cancel_and_drop_during_finish_do_not_abort() {
+        use crate::provider_transfer_executor::{
+            ProviderExecutorSessionModel, ProviderUploadExecutor,
+        };
+        use crate::transfer_dag_batch::execute_batch_dag;
+        use crate::transfer_domain::{
+            default_transfer_max_backlog, TransferBatchConfig, TransferDirection, TransferEntry,
+        };
+        use crate::transfer_event_sink::{NoopTransferSink, TransferEventSink};
+        use crate::transfer_orchestrator::TransferBatch;
+        use crate::transfer_settings::{ResolvedDownloadSegments, ResolvedTransferSettings};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let local_path = file.path().to_str().unwrap().to_string();
+        let file_size = KDRIVE_CHUNK_SIZE + 5;
+        let runtime_settings = ResolvedTransferSettings {
+            requested_max_concurrent: 1,
+            max_concurrent: 1,
+            retry_count: 0,
+            timeout_seconds: 30,
+            download_segments: ResolvedDownloadSegments::explicit(1),
+            sftp_download_preset: None,
+        };
+
+        // Subcase 1: hard-stop cancellation during finish through real ProviderUploadExecutor.
+        let (provider_cancel, log_cancel) = provider_on_kdrive_sessions(SessionDouble {
+            stall_finish: true,
+            ..Default::default()
+        })
+        .await;
+        let caps_cancel = provider_cancel.transfer_capabilities();
+        let (finish_seen, release_finish) = {
+            let guard = log_cancel.lock().unwrap();
+            (
+                Arc::clone(&guard.finish_seen),
+                Arc::clone(&guard.release_finish),
+            )
+        };
+        let cancel_token = tokio_util::sync::CancellationToken::new();
+        let sink_cancel: Arc<dyn TransferEventSink> = Arc::new(NoopTransferSink);
+        let exec_cancel = Arc::new(ProviderUploadExecutor::new(
+            Arc::clone(&sink_cancel),
+            Arc::new(Mutex::new(Some(
+                Box::new(provider_cancel) as Box<dyn StorageProvider>
+            ))),
+            runtime_settings.clone(),
+            None,
+            cancel_token.clone(),
+            ProviderExecutorSessionModel::locked(Some(ProviderType::KDrive)),
+            caps_cancel,
+        ));
+        let batch_cancel = TransferBatch {
+            id: "kdrive-cancel".to_string(),
+            display_name: "kDrive cancel".to_string(),
+            direction: TransferDirection::Upload,
+            config: TransferBatchConfig {
+                max_concurrent: 1,
+                max_retries: 0,
+                timeout_ms: 30_000,
+                max_backlog: default_transfer_max_backlog(),
+                schedule: Default::default(),
+            },
+            entries: vec![TransferEntry {
+                id: "ecancel".to_string(),
+                display_name: "big.bin".to_string(),
+                local_path: local_path.clone(),
+                remote_path: "/big.bin".to_string(),
+                size: file_size,
+                modified: None,
+            }],
+        };
+        let batch_handle = tokio::spawn(async move {
+            execute_batch_dag(
+                sink_cancel,
+                batch_cancel,
+                exec_cancel,
+                Arc::new(AtomicBool::new(false)),
+                None,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), finish_seen.notified())
+            .await
+            .expect("finish reached fixture");
+        cancel_token.cancel();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), batch_handle)
+            .await
+            .expect("batch finished after cancel")
+            .expect("batch task");
+        assert_eq!(res.failed, 1);
+        assert!(
+            !requests(&log_cancel).iter().any(|r| r.contains("DELETE")),
+            "cancelling during finish must not send DELETE: {:?}",
+            requests(&log_cancel)
+        );
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), release_finish.wait()).await;
+
+        // Subcase 2: dropping the batch task while finish is in flight must not send DELETE.
+        let (provider_drop, log_drop) = provider_on_kdrive_sessions(SessionDouble {
+            stall_finish: true,
+            ..Default::default()
+        })
+        .await;
+        let caps_drop = provider_drop.transfer_capabilities();
+        let (drop_seen, release_drop) = {
+            let guard = log_drop.lock().unwrap();
+            (
+                Arc::clone(&guard.finish_seen),
+                Arc::clone(&guard.release_finish),
+            )
+        };
+        let sink_drop: Arc<dyn TransferEventSink> = Arc::new(NoopTransferSink);
+        let exec_drop = Arc::new(ProviderUploadExecutor::new(
+            Arc::clone(&sink_drop),
+            Arc::new(Mutex::new(Some(
+                Box::new(provider_drop) as Box<dyn StorageProvider>
+            ))),
+            runtime_settings,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            ProviderExecutorSessionModel::locked(Some(ProviderType::KDrive)),
+            caps_drop,
+        ));
+        let batch_drop = TransferBatch {
+            id: "kdrive-drop".to_string(),
+            display_name: "kDrive drop".to_string(),
+            direction: TransferDirection::Upload,
+            config: TransferBatchConfig {
+                max_concurrent: 1,
+                max_retries: 0,
+                timeout_ms: 30_000,
+                max_backlog: default_transfer_max_backlog(),
+                schedule: Default::default(),
+            },
+            entries: vec![TransferEntry {
+                id: "edrop".to_string(),
+                display_name: "big.bin".to_string(),
+                local_path,
+                remote_path: "/big.bin".to_string(),
+                size: file_size,
+                modified: None,
+            }],
+        };
+        let drop_handle = tokio::spawn(async move {
+            execute_batch_dag(
+                sink_drop,
+                batch_drop,
+                exec_drop,
+                Arc::new(AtomicBool::new(false)),
+                None,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), drop_seen.notified())
+            .await
+            .expect("finish reached fixture for drop");
+        drop_handle.abort();
+        let _ = drop_handle.await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !requests(&log_drop).iter().any(|r| r.contains("DELETE")),
+            "dropping batch during finish must not send DELETE: {:?}",
+            requests(&log_drop)
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), release_drop.wait()).await;
     }
 
     #[tokio::test]
@@ -6717,7 +7374,7 @@ mod tests {
             .await
             .expect_err("a refused finish");
         let text = format!("{err}");
-        assert!(text.contains("left open"), "{text}");
+        assert!(text.contains("could not be confirmed"), "{text}");
         assert!(!text.contains("was cancelled"), "{text}");
         assert!(
             !text.contains(super::super::MULTIPART_RESTART_UPLOAD_HINT),
@@ -6741,7 +7398,7 @@ mod tests {
             .await
             .expect_err("a refused finish");
         let text = format!("{err}");
-        assert!(text.contains("left open"), "{text}");
+        assert!(text.contains("could not be confirmed"), "{text}");
         assert!(!text.contains("was cancelled"), "{text}");
         assert!(
             !text.contains(super::super::MULTIPART_RESTART_UPLOAD_HINT),
@@ -6889,7 +7546,7 @@ mod tests {
         let text = format!("{err} {err:?}");
         assert!(!text.contains("SYNTHETICTOKEN9"), "{text}");
         assert!(!text.contains("was cancelled"), "{text}");
-        assert!(text.contains("left open"), "{text}");
+        assert!(text.contains("could not be confirmed"), "{text}");
         assert!(
             !text.contains(super::super::MULTIPART_RESTART_UPLOAD_HINT),
             "{text}"
@@ -7065,7 +7722,7 @@ mod tests {
         assert!(!super::super::was_applied(&err), "{text}");
         assert!(!text.contains("SYNTHETICTOKEN9"), "{text}");
         assert!(!text.contains("was cancelled"), "{text}");
-        assert!(text.contains("left open"), "{text}");
+        assert!(text.contains("could not be confirmed"), "{text}");
         assert!(
             !text.contains(super::super::MULTIPART_RESTART_UPLOAD_HINT),
             "{text}"

@@ -53,7 +53,7 @@ impl UploadSource {
             path: local_path.to_string(),
             size: meta.len(),
             modified: meta.modified().ok(),
-            file_id: crate::transfer_dag::local_file_id(&meta),
+            file_id: crate::transfer_dag::local_file_id(std::path::Path::new(local_path), &meta),
         })
     }
 
@@ -96,9 +96,10 @@ impl UploadSource {
         if now.modified().ok() != self.modified {
             return Err(self.changed(scope, "its modification time moved"));
         }
-        if let (Some(recorded), Some(seen)) =
-            (self.file_id, crate::transfer_dag::local_file_id(&now))
-        {
+        if let (Some(recorded), Some(seen)) = (
+            self.file_id,
+            crate::transfer_dag::local_file_id(std::path::Path::new(&self.path), &now),
+        ) {
             if recorded != seen {
                 return Err(self.changed(scope, "it was replaced by another file"));
             }

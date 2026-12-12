@@ -85,6 +85,10 @@ struct MultipartFileRuntime {
     /// Owns a second handle until complete or an awaited abort returns. The
     /// state's take_for_abort consumes its handle before doing any wire I/O.
     abort_guard: std::sync::Mutex<Option<MultipartAbortGuard>>,
+    /// Set by the executor right before dispatching a provider finish whose
+    /// post-dispatch abort is unsafe (e.g. kDrive). Cleared again if the
+    /// finish returns a definite refusal.
+    finish_dispatched: Arc<AtomicBool>,
     /// The local file as it was before any part was read from it. The parts
     /// are read at their own offsets, concurrently, so a file rewritten
     /// meanwhile would be completed as a mixture of two versions; the complete
@@ -111,6 +115,7 @@ impl MultipartFileRuntime {
 /// which the single-file runner also uses for intentionally resumable uploads.
 struct MultipartAbortGuard {
     abort: Option<BoxFuture<'static, ()>>,
+    finish_dispatched: Arc<AtomicBool>,
 }
 
 impl MultipartAbortGuard {
@@ -118,6 +123,7 @@ impl MultipartAbortGuard {
         executor: &Arc<E>,
         entry: &TransferEntry,
         handle: &crate::providers::MultipartHandle,
+        finish_dispatched: Arc<AtomicBool>,
     ) -> Self
     where
         E: TransferExecutor + Send + Sync + 'static,
@@ -129,12 +135,17 @@ impl MultipartAbortGuard {
             abort: Some(Box::pin(async move {
                 executor.multipart_abort(&entry, handle).await;
             })),
+            finish_dispatched,
         }
     }
 }
 
 impl Drop for MultipartAbortGuard {
     fn drop(&mut self) {
+        if self.finish_dispatched.load(Ordering::SeqCst) {
+            let _ = self.abort.take();
+            return;
+        }
         let Some(abort) = self.abort.take() else {
             return;
         };
@@ -990,6 +1001,7 @@ where
                 session_lease: Mutex::new(SessionLeaseSlot::Vacant),
                 governor_lease: Mutex::new(None),
                 abort_guard: std::sync::Mutex::new(None),
+                finish_dispatched: Arc::new(AtomicBool::new(false)),
                 source,
             }))
         } else {
@@ -1716,7 +1728,12 @@ async fn ensure_multipart_begun<E>(
                     // Arm synchronously before install_handle can yield. A
                     // dropped begin node must never lose a returned upload ID.
                     *runtime.abort_guard.lock().expect("abort guard poisoned") =
-                        Some(MultipartAbortGuard::new(executor, entry, &handle));
+                        Some(MultipartAbortGuard::new(
+                            executor,
+                            entry,
+                            &handle,
+                            Arc::clone(&runtime.finish_dispatched),
+                        ));
                     state.install_handle(handle).await;
                 }
                 Err(failure) => {
@@ -1899,7 +1916,10 @@ where
     };
 
     let parts = state.take_sorted_receipts().await;
-    match executor.multipart_complete(entry, handle, parts).await {
+    match executor
+        .multipart_complete_tracked(entry, handle, parts, &runtime.finish_dispatched)
+        .await
+    {
         Ok(()) => {
             runtime.disarm_abort_guard();
             state.clear_handle_after_complete().await;
@@ -4184,6 +4204,7 @@ mod tests {
             session_lease: Mutex::new(SessionLeaseSlot::Vacant),
             governor_lease: Mutex::new(None),
             abort_guard: std::sync::Mutex::new(None),
+            finish_dispatched: Arc::new(AtomicBool::new(false)),
             source: crate::providers::upload_source::UploadSource::observe(&path_str)
                 .await
                 .expect("observe the temp file"),

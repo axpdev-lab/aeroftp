@@ -117,17 +117,34 @@ pub struct ObservedSource {
     pub file_id: Option<(u64, u64)>,
 }
 
-/// Identity of the file `meta` describes: Unix device and inode when the
-/// platform exposes it stably on `Metadata`.
-pub fn local_file_id(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+/// Identity of the file at `path` (`meta`): Unix `(dev, ino)` or Windows
+/// `(dwVolumeSerialNumber, nFileIndex)` via `GetFileInformationByHandle`.
+pub fn local_file_id(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
+        let _ = path;
         use std::os::unix::fs::MetadataExt;
         Some((meta.dev(), meta.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         let _ = meta;
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let file = fs::File::open(path).ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `file` is an open handle valid for this call, and `info`
+        // is a valid mutable BY_HANDLE_FILE_INFORMATION pointer.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).ok()? };
+        let index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+        Some((u64::from(info.dwVolumeSerialNumber), index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
         None
     }
 }
@@ -344,6 +361,20 @@ impl TransferCheckpointStore {
         Self::new(root.join("transfer-checkpoints"))
     }
 
+    fn lock_key(&self, transfer_key: &str) -> Result<fs::File, String> {
+        let lock_path = self.dir.join(format!("{transfer_key}.lock"));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("open checkpoint lock {}: {e}", lock_path.display()))?;
+        file.lock()
+            .map_err(|e| format!("lock checkpoint {}: {e}", lock_path.display()))?;
+        Ok(file)
+    }
+
     pub fn open_or_create(
         &self,
         source: CheckpointSourceIdentity,
@@ -351,6 +382,9 @@ impl TransferCheckpointStore {
         layout: CheckpointLayout,
     ) -> Result<CheckpointOpen, String> {
         let fresh = MultipartCheckpoint::fresh(source, destination, layout);
+        // Serialize read-modify-write across processes so a stale opener cannot
+        // overwrite a concurrent `mark_finish_started` on the same session.
+        let _key_lock = self.lock_key(&fresh.transfer_key)?;
         let path = self.path_for(&fresh.transfer_key);
         // A record this build cannot read is not a resumable record, and this is
         // the third reader that has to say so: propagating the error here failed
@@ -412,6 +446,7 @@ impl TransferCheckpointStore {
         checkpoint: &mut MultipartCheckpoint,
         upload_id: String,
     ) -> Result<(), String> {
+        let _key_lock = self.lock_key(&checkpoint.transfer_key)?;
         if checkpoint.upload_id.is_some()
             && checkpoint.upload_id.as_deref() != Some(upload_id.as_str())
         {
@@ -428,6 +463,7 @@ impl TransferCheckpointStore {
         checkpoint: &mut MultipartCheckpoint,
         receipt: CheckpointPartReceipt,
     ) -> Result<(), String> {
+        let _key_lock = self.lock_key(&checkpoint.transfer_key)?;
         if receipt.part_number == 0 || receipt.part_number > checkpoint.layout.total_parts {
             return Err(format!(
                 "checkpoint receipt {} is outside layout",
@@ -463,6 +499,7 @@ impl TransferCheckpointStore {
     /// The live record changes only after the journal write succeeds, so a
     /// failed write does not look like a finish that was already sent.
     pub fn mark_finish_started(&self, checkpoint: &mut MultipartCheckpoint) -> Result<(), String> {
+        let _key_lock = self.lock_key(&checkpoint.transfer_key)?;
         let mut updated = checkpoint.clone();
         updated.finish_started = true;
         updated.updated_unix_secs = now_secs();
@@ -475,13 +512,14 @@ impl TransferCheckpointStore {
     /// and a later open may resume it. The live flag changes only after the
     /// journal write succeeds, so a failed clear leaves it set.
     pub fn clear_finish_started(&self, checkpoint: &mut MultipartCheckpoint) -> Result<(), String> {
+        let _key_lock = self.lock_key(&checkpoint.transfer_key)?;
         if !checkpoint.finish_started {
             return Ok(());
         }
         let mut updated = checkpoint.clone();
         updated.finish_started = false;
         updated.updated_unix_secs = now_secs();
-        self.persist(&updated)?;
+        self.persist_unchecked(&updated)?;
         *checkpoint = updated;
         Ok(())
     }
@@ -837,7 +875,27 @@ impl TransferCheckpointStore {
         Ok(Some(record))
     }
 
+    // Callers that serialize cross-process updates already hold `lock_key()`.
+    // Never call `lock_key()` inside `persist` or `persist_unchecked` because
+    // `flock` is non-reentrant across distinct file descriptors in one process.
     fn persist(&self, checkpoint: &MultipartCheckpoint) -> Result<(), String> {
+        // Refuse to erase a persisted `finish_started = true` for the same
+        // upload session via a stale non-clearing write.
+        if !checkpoint.finish_started && checkpoint.upload_id.is_some() {
+            let path = self.path_for(&checkpoint.transfer_key);
+            if let Ok(Some(on_disk)) = self.load_path(&path) {
+                if on_disk.finish_started && on_disk.upload_id == checkpoint.upload_id {
+                    return Err(
+                        "refused to overwrite a sent-finish marker for the same session"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        self.persist_unchecked(checkpoint)
+    }
+
+    fn persist_unchecked(&self, checkpoint: &MultipartCheckpoint) -> Result<(), String> {
         let data = serde_json::to_vec_pretty(checkpoint)
             .map_err(|e| format!("cannot serialize transfer checkpoint: {e}"))?;
         atomic_replace(&self.path_for(&checkpoint.transfer_key), &data)
@@ -1348,6 +1406,39 @@ mod tests {
             "the schema 3 reader must refuse a finish that may already be stored"
         );
         assert!(schema_3_reader_loads(3));
+    }
+
+    #[test]
+    fn stale_open_cannot_erase_a_sent_finish_marker() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::new(temp.path()).unwrap();
+        let mut session_a = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut session_a, "session-race".into()).unwrap();
+
+        // Simulate a stale copy captured before process A sets `finish_started`.
+        let stale_b = session_a.clone();
+        store.mark_finish_started(&mut session_a).unwrap();
+
+        // A stale write for the same session must be refused rather than
+        // clearing `finish_started`.
+        let err = store
+            .persist(&stale_b)
+            .expect_err("stale write must not erase finish_started");
+        assert!(err.contains("sent-finish marker"), "{err}");
+
+        // A subsequent `open_or_create` must still see `finish_started == true`
+        // and refuse to resume the old session.
+        let reopened = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap();
+        assert!(
+            !reopened.resumed,
+            "a session with finish_started must never become resumable again"
+        );
+        assert!(reopened.checkpoint.upload_id.is_none());
     }
 
     #[test]

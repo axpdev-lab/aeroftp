@@ -3672,6 +3672,20 @@ pub trait StorageProvider: Send + Sync {
         false
     }
 
+    /// Whether a direct upload was interrupted while its session finish request
+    /// was already in flight, so callers can show reconciliation guidance
+    /// instead of claiming the file did not finish.
+    fn finish_was_in_flight(&self) -> bool {
+        false
+    }
+
+    /// Whether aborting a multipart session after `complete_multipart_upload`
+    /// has been dispatched can undo a stored file (e.g. kDrive). Default
+    /// `false` so S3/B2/Azure keep ordinary `Cancelled` + abort semantics.
+    fn abort_after_finish_is_unsafe(&self) -> bool {
+        false
+    }
+
     /// Create a file without replacing an existing destination. No fallback
     /// to an ordinary upload is permitted when this operation is unsupported.
     async fn upload_if_absent(
