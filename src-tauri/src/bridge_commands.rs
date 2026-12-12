@@ -2152,12 +2152,14 @@ fn zoho_folder_id_from_initial_path(initial_path: Option<&str>) -> Option<String
 /// (`<name>-path`, `remote = <name>:<path>`), the same shape it already uses
 /// for a pinned S3 bucket. Only path-rooted protocols qualify; a root of `/`
 /// or an empty value means "the remote itself" and carries nothing.
+/// kDrive uses an explicit `root_folder_id` and the start path is carried by
+/// the alias.
 pub fn inject_rclone_path_export_options(
     options: &mut Option<Value>,
     protocol: &str,
     initial_path: Option<&str>,
 ) {
-    if !matches!(protocol, "sftp" | "ftp" | "ftps" | "webdav") {
+    if !matches!(protocol, "sftp" | "ftp" | "ftps" | "webdav" | "kdrive") {
         return;
     }
     let Some(path) = initial_path.filter(|p| !p.is_empty() && *p != "/") else {
@@ -2697,6 +2699,9 @@ async fn export_bridge_profiles_for_owner(
                         inject_rclone_proton_export_options(&mut opts, st, read_user, &proto, &id);
                         inject_rclone_onedrive_export_options(&mut opts, st, read_user, &proto, &id);
                         let initial_path = e.get("initialPath").and_then(|v| v.as_str());
+                        if proto == "kdrive" {
+                            inject_rclone_path_export_options(&mut opts, &proto, initial_path);
+                        }
                         inject_rclone_zoho_export_options(&mut opts, &proto, initial_path);
                         if proto == "zohoworkdrive" {
                             ensure_zoho_rclone_root_folder(&mut opts, &id, read_user).await;
@@ -3656,6 +3661,24 @@ mod tests {
                 .map(|s| s.trim().is_empty())
                 .unwrap_or(true),
             "team id must not become root_folder_id: {opts:?}"
+        );
+    }
+
+    #[test]
+    fn inject_kdrive_export_preserves_drive_id_and_adds_initial_path() {
+        let mut opts = Some(json!({ "drive_id": "12345" }));
+        inject_rclone_path_export_options(&mut opts, "kdrive", Some("/Private/Documents"));
+        assert_eq!(
+            opts.as_ref()
+                .and_then(|o| o.get("drive_id"))
+                .and_then(|v| v.as_str()),
+            Some("12345")
+        );
+        assert_eq!(
+            opts.as_ref()
+                .and_then(|o| o.get("initial_path"))
+                .and_then(|v| v.as_str()),
+            Some("/Private/Documents")
         );
     }
 

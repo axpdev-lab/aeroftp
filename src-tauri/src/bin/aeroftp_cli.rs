@@ -4795,7 +4795,8 @@ const EXPORT_PROFILES_HELP: &str = "Comma-separated profiles to export, each sel
 enum ExportCommands {
     /// Export profiles to rclone.conf format: FTP/FTPS, SFTP, WebDAV, S3,
     /// MEGA, Filen, Internxt, Azure, Swift, Koofr, OpenDrive, Backblaze B2,
-    /// Drime, Cloudinary, ImageKit, Jottacloud, and the OAuth providers
+    /// Drime, kDrive (rclone 1.76.0 or newer, API token), Cloudinary,
+    /// ImageKit, Jottacloud, and the OAuth providers
     /// (Google Drive, Dropbox, OneDrive, Box, pCloud, Yandex Disk, Zoho
     /// WorkDrive) with their token and the client ID that minted it. An
     /// Internxt remote needs one `rclone config reconnect "<remote>:"` before
@@ -44908,27 +44909,22 @@ async fn cmd_export_rclone(
             // root folder is unknown, a crypt name already taken).
             let mut skipped = collected.skipped.clone();
             skipped.extend(unreadable.iter().cloned());
-            skipped.extend(
-                outcome
-                    .skipped
-                    .iter()
-                    .map(|s| (s.name.clone(), s.reason.clone())),
-            );
+            let report = rclone_export_report(skipped, &outcome);
             if outcome.exported == 0 {
                 // Nothing usable was written. This used to print a success
                 // envelope and exit 0, while the adjacent "nothing selected"
                 // case exits 4: identical outcome for the operator, opposite
                 // contract for anything scripted on top of it.
-                emit_empty_export(json, &skipped);
+                emit_empty_export(json, &report.skipped);
                 return 4;
             }
             emit_export_success(
                 json,
                 "rclone.conf",
-                outcome.exported,
+                report.profiles,
                 &target_path,
-                &skipped,
-                &[],
+                &report.skipped,
+                &report.warnings,
             );
             0
         }
@@ -47729,6 +47725,45 @@ fn classify_keystore_error(err: &ftp_client_gui_lib::keystore_export::KeystoreEx
         // Both cover too many distinct causes for one code to say anything
         // useful, so they say nothing rather than something false.
         E::Serialization(_) | E::Encryption(_) => 99,
+    }
+}
+
+/// `(profile name, reason)` pairs, as an export lists its refusals and its
+/// warnings.
+type ExportNotes = Vec<(String, String)>;
+
+/// What `export rclone` reports, as the GUI reads it through
+/// `into_export_parts`.
+struct RcloneExportReport {
+    /// Profiles written: one profile can write three remotes (its own, a
+    /// start-folder alias, a crypt overlay), and the operator counts profiles.
+    profiles: usize,
+    /// Profiles this command left out, plus the exporter's own refusals.
+    skipped: ExportNotes,
+    /// Profiles exported without part of what they hold, such as a start
+    /// folder the exporter left out.
+    warnings: ExportNotes,
+}
+
+fn rclone_export_report(
+    mut skipped: ExportNotes,
+    outcome: &ftp_client_gui_lib::rclone_import::RcloneExportOutcome,
+) -> RcloneExportReport {
+    skipped.extend(
+        outcome
+            .skipped
+            .iter()
+            .map(|s| (s.name.clone(), s.reason.clone())),
+    );
+    let warnings = outcome
+        .warnings
+        .iter()
+        .map(|s| (s.name.clone(), s.reason.clone()))
+        .collect();
+    RcloneExportReport {
+        profiles: outcome.profiles,
+        skipped,
+        warnings,
     }
 }
 
@@ -73622,6 +73657,61 @@ mod hashsum_digest_tests {
             vault[&format!("aerocrypt_overlay_salt_{}", server.id)],
             "hD1lB5uyIChoDFqhaHOsUg"
         );
+    }
+
+    /// `export rclone` reports a start folder the exporter left out as a
+    /// warning, in the text and in the JSON, not as a clean export: before,
+    /// the CLI passed no warnings at all while the GUI listed them.
+    #[test]
+    fn rclone_export_reports_an_omitted_start_folder_as_a_warning() {
+        use ftp_client_gui_lib::rclone_import::{export_rclone, RcloneExportServer};
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("rclone.conf");
+        let kdrive = |path: &str| RcloneExportServer {
+            id: "kd-id".into(),
+            name: "kd".into(),
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            protocol: Some("kdrive".into()),
+            options: Some(serde_json::json!({
+                "drive_id": "12345",
+                "initial_path": path,
+            })),
+            provider_id: None,
+        };
+        let passwords = std::collections::HashMap::from([(
+            "kd-id".to_string(),
+            "kdrive-synthetic-token".to_string(),
+        )]);
+
+        let outcome =
+            export_rclone(&[kdrive("/Common documents/ Docs")], &passwords, &conf).unwrap();
+        let report = rclone_export_report(vec![("other".into(), "not selected".into())], &outcome);
+        assert_eq!(
+            report.skipped,
+            vec![("other".to_string(), "not selected".to_string())]
+        );
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert_eq!(report.warnings[0].0, "kd");
+        assert!(
+            report.warnings[0].1.contains("kdrive encoding"),
+            "{:?}",
+            report.warnings
+        );
+        let json =
+            format_export_success_json(report.profiles, &conf, &report.skipped, &report.warnings);
+        assert_eq!(json["warnings"][0][0], "kd", "{json}");
+        assert_eq!(json["exported"], 1, "{json}");
+
+        // A start folder that travels writes two remotes (the drive and its
+        // alias) for one profile: the operator is told one profile.
+        let outcome =
+            export_rclone(&[kdrive("/Common documents/Docs")], &passwords, &conf).unwrap();
+        assert_eq!(outcome.exported, 2);
+        let report = rclone_export_report(Vec::new(), &outcome);
+        assert_eq!(report.profiles, 1);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     }
 
     /// `import rclone --apply` keeps an imported Filen CLI API key out of the
