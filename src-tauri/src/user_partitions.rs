@@ -3481,6 +3481,20 @@ pub fn update_server_profiles_for(
     user_id: i64,
     apply: impl FnOnce(&mut Vec<Value>) -> bool,
 ) -> Result<(Vec<Value>, bool), String> {
+    update_server_profiles_for_under(conn, root_key, user_id, apply, |commit| commit())
+}
+
+/// [`update_server_profiles_for`] whose commit runs inside `commit_under`,
+/// for a writer whose authorization must still hold when the transaction
+/// commits (`CredentialStore::while_authorized`). `commit_under` gets the
+/// commit to run; an error from it rolls the transaction back.
+pub fn update_server_profiles_for_under(
+    conn: &mut Connection,
+    root_key: &[u8; 32],
+    user_id: i64,
+    apply: impl FnOnce(&mut Vec<Value>) -> bool,
+    commit_under: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
+) -> Result<(Vec<Value>, bool), String> {
     let _lock = ProfileListLock::acquire(conn)?;
     let root_secret = user_crypto::secret_key_from_bytes(root_key);
     // The session before the reservation ([`SessionHold`]).
@@ -3498,8 +3512,13 @@ pub fn update_server_profiles_for(
         Ok((stored, true))
     })?;
     if written {
-        tx.commit()
-            .map_err(|e| format!("Commit update profiles: {e}"))?;
+        let mut tx = Some(tx);
+        commit_under(&mut || {
+            tx.take()
+                .ok_or_else(|| "Commit update profiles: already committed".to_string())?
+                .commit()
+                .map_err(|e| format!("Commit update profiles: {e}"))
+        })?;
     }
     Ok((stored, written))
 }
@@ -12145,7 +12164,12 @@ pub fn cli_update_server_profiles_for_user(
     init_or_migrate_cli(store).map_err(unavailable)?;
     let mut conn = open_or_init_cli().map_err(unavailable)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
-    let result = update_server_profiles_for(&mut conn, &root_key, user_id, apply);
+    // A store reopened for a deferred write (a Jianguoyun answer) commits
+    // only while the vault session it was bound to is still open (review
+    // on #1712, M06 and M15); any other store commits as before.
+    let result = update_server_profiles_for_under(&mut conn, &root_key, user_id, apply, |commit| {
+        store.while_authorized(commit)
+    });
     root_key.zeroize();
     result
 }

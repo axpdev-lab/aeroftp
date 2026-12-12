@@ -1341,6 +1341,14 @@ pub struct CredentialStore {
     /// cache handle itself and for `from_verified_key` scoped stores,
     /// which name no generation.
     vault_generation: Option<u64>,
+    /// The vault generation the cache held when [`Self::from_cache`] took
+    /// this handle, read under the cache lock: the session the handle
+    /// belongs to. [`Self::reopen`] binds to it, never to the generation of
+    /// the moment it is called, so a lock and unlock with the same key
+    /// between the two cannot lend the new session to a write the old one
+    /// authorized (review on #1712, M14). `None` for `from_verified_key`
+    /// scoped stores, which no session cached.
+    origin_generation: Option<u64>,
 }
 
 /// Read-only health snapshot of the credential vault, produced by
@@ -1990,19 +1998,72 @@ impl CredentialStore {
             vault_path: path.clone(),
             vault_key: *key,
             vault_generation: None,
+            // Every move of the generation happens under the cache lock
+            // held here, so this is the generation of the key just copied.
+            origin_generation: Some(Self::cache_generation()),
         })
     }
 
     /// A second handle on the same open vault, for a write that runs on
     /// another thread (the Jianguoyun `dav` answer's record): its own key
-    /// copy, wiped when it drops, bound to the vault generation captured
-    /// now so a vault locked before the deferred write commits refuses it.
+    /// copy, wiped when it drops, bound to the vault generation of the
+    /// session this handle came from (the one [`Self::from_cache`] read, or
+    /// the one an earlier reopen bound), so a vault locked before the
+    /// deferred write commits refuses it, even when it was unlocked again
+    /// with the same key meanwhile. A scoped store that names no session
+    /// binds to the generation of now.
     pub(crate) fn reopen(&self) -> Self {
+        let generation = self
+            .vault_generation
+            .or(self.origin_generation)
+            .unwrap_or_else(Self::cache_generation);
         Self {
             vault_path: self.vault_path.clone(),
             vault_key: self.vault_key,
-            vault_generation: Some(Self::cache_generation()),
+            vault_generation: Some(generation),
+            origin_generation: Some(generation),
         }
+    }
+
+    /// For a store [`Self::reopen`]ed for a deferred write: VAULT_CACHE,
+    /// locked, once the generation the store is bound to is checked to be
+    /// still the cache's, on the same vault; the caller keeps it through its
+    /// commit, so a lock or a reopen of the vault cannot land mid-commit.
+    /// `None` (nothing to hold) for a store bound to no generation.
+    /// VAULT_CACHE is the innermost lock: take it last.
+    fn authorized_cache(&self) -> Result<Option<VaultCacheLock>, CredentialError> {
+        let Some(captured) = self.vault_generation else {
+            return Ok(None);
+        };
+        let cache = lock_vault_cache().map_err(|_| {
+            CredentialError::Encryption("the vault state could not be checked".to_string())
+        })?;
+        let still_open = Self::cache_generation() == captured
+            && cache
+                .as_ref()
+                .is_some_and(|(path, _)| path == &self.vault_path);
+        if !still_open {
+            return Err(CredentialError::Encryption(
+                "the vault was locked or reopened; the deferred write is refused".to_string(),
+            ));
+        }
+        Ok(Some(cache))
+    }
+
+    /// Run `commit` while this store's authorization holds
+    /// ([`Self::authorized_cache`]): a deferred write that does not go
+    /// through [`Self::store_entry`] (an account's profile list, committed
+    /// to SQLite) is refused once the vault was locked or reopened since the
+    /// store was bound, and the vault cannot lock mid-commit (review on
+    /// #1712, M06 and M15). Take it after every other lock of the write
+    /// (the profile list lock, the SQLite transaction), so a vault lock
+    /// never waits for a write still queued on them.
+    pub(crate) fn while_authorized<T>(
+        &self,
+        commit: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _cache = self.authorized_cache().map_err(|e| e.to_string())?;
+        commit()
     }
 
     pub(crate) fn cache_generation() -> u64 {
@@ -2146,6 +2207,7 @@ impl CredentialStore {
             vault_path: vault_path.to_path_buf(),
             vault_key: *vault_key,
             vault_generation: None,
+            origin_generation: None,
         }
     }
 
@@ -2936,25 +2998,7 @@ impl CredentialStore {
         // held from the check through the write, so a lock or a reopen of
         // the vault cannot move the generation mid-commit and the stale key
         // never writes (review on #1712).
-        let _cache = if self.vault_generation.is_some() {
-            Some(lock_vault_cache().map_err(|_| {
-                CredentialError::Encryption("the vault state could not be checked".to_string())
-            })?)
-        } else {
-            None
-        };
-        if let Some(captured) = self.vault_generation {
-            let cache = _cache.as_ref().expect("cache lock for a bound store");
-            let still_open = Self::cache_generation() == captured
-                && cache
-                    .as_ref()
-                    .is_some_and(|(path, _)| path == &self.vault_path);
-            if !still_open {
-                return Err(CredentialError::Encryption(
-                    "the vault was locked or reopened; the deferred write is refused".to_string(),
-                ));
-            }
-        }
+        let _cache = self.authorized_cache()?;
         let mut vault = Self::read_vault(&self.vault_path)?;
         Self::ensure_vault_opens_with(&vault, &self.vault_key)?;
         let nonce = crate::crypto::random_bytes(12);

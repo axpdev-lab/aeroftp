@@ -244,13 +244,35 @@ pub fn forget_moved_answers(previous: &[Value], profiles: &mut [Value]) {
     keep_generations(previous, profiles);
 }
 
+thread_local! {
+    /// The step [`record`] is writing on this thread now: the profile id and
+    /// the [`GENERATION`] it sets. Only [`record`] sets it, around its own
+    /// list write, so [`keep_generations`] can tell its trusted step from a
+    /// counter a list writer sent; nothing serialized can claim it.
+    static RECORDING: std::cell::RefCell<Option<(String, u64)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Clears [`RECORDING`] when [`record`]'s list write ends, however it ends.
+struct RecordingStep;
+
+impl Drop for RecordingStep {
+    fn drop(&mut self) {
+        RECORDING.with(|step| step.borrow_mut().take());
+    }
+}
+
 /// The [`GENERATION`] every written profile stores: the stored counter, not
 /// the one a writer sent (a GUI list read earlier, an imported file), moved
 /// one step on when the write changes the answer. [`record`]'s own step is
-/// kept, so a write never moves the counter back.
+/// kept, so a write never moves the counter back, including its first step
+/// on a profile that has an answer and no counter yet (an imported or
+/// duplicated one): a confirmation of that answer must still outrank a probe
+/// that read the profile before it (review on #1712, M05).
 fn keep_generations(previous: &[Value], profiles: &mut [Value]) {
     for profile in profiles.iter_mut() {
-        let before = profile.get("id").and_then(Value::as_str).and_then(|id| {
+        let id = profile.get("id").and_then(Value::as_str);
+        let before = id.and_then(|id| {
             previous
                 .iter()
                 .find(|p| p.get("id").and_then(Value::as_str) == Some(id))
@@ -262,7 +284,16 @@ fn keep_generations(previous: &[Value], profiles: &mut [Value]) {
         // A profile new to the list has no earlier reading a probe could
         // hold: it starts with no counter.
         let changed = before.is_some_and(|p| p.get(FIELD) != profile.get(FIELD));
+        let recorded = before.is_some()
+            && RECORDING.with(|step| {
+                step.borrow().as_ref().is_some_and(|(recorded_id, step)| {
+                    id == Some(recorded_id.as_str())
+                        && written == Some(*step)
+                        && *step == stored.unwrap_or(0) + 1
+                })
+            });
         let generation = match (stored, written) {
+            _ if recorded => written,
             (Some(stored), Some(written)) if written > stored => Some(written),
             (stored, _) if changed => Some(stored.unwrap_or(0) + 1),
             (stored, _) => stored,
@@ -395,10 +426,13 @@ pub fn record(
             return false;
         }
         apply(profile, present);
-        profile[GENERATION] = Value::from(stored.unwrap_or(0) + 1);
+        let step = stored.unwrap_or(0) + 1;
+        profile[GENERATION] = Value::from(step);
+        RECORDING.with(|recording| *recording.borrow_mut() = Some((profile_id.to_string(), step)));
         outcome = Recorded::Written;
         true
     };
+    let _step = RecordingStep;
     // A connection that began with no account (`None`, or
     // `LEGACY_ONLY_ACCOUNT` from a capture that names it) read its profile
     // from the legacy list; once accounts exist that list is the legacy
@@ -1217,14 +1251,26 @@ mod tests {
                 "the cancel waited for the write: {:?}",
                 cancelled_at.elapsed()
             );
+            // The cancel came back while the lock is still held: the queued
+            // write has not landed yet.
+            let raw = store.get("config_server_profiles").unwrap();
+            let profiles: Vec<Value> = serde_json::from_str(&raw).unwrap();
+            assert_eq!(profiles[0][FIELD], "present", "landed under the held lock");
             // The other writer finishes; the certain answer still lands.
             drop(held);
             let wrote = tokio::time::timeout(Duration::from_secs(5), wrote_rx)
                 .await
                 .expect("the answer's write never finished after the lock was free");
-            // The order was not established while the write waited, so the
-            // stored "present" answer is the one the settle reports.
-            assert_eq!(wrote.unwrap(), Some(true));
+            // Cancelled while the lock was held, the write had not landed.
+            // The detached settle then reports a certain answer of either
+            // order (review on #1712, M07): the stored "present" when its
+            // winner read ran before the queued write committed, the
+            // "absent" that write saved when it ran after. Never none.
+            let answer = wrote.unwrap();
+            assert!(
+                matches!(answer, Some(true) | Some(false)),
+                "the detached settle gave no certain answer: {answer:?}"
+            );
             // The write goes on on its own thread past the settle's wait
             // (`RECORD_WAIT`) and lands once the lock is free.
             let landed = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1761,6 +1807,244 @@ mod tests {
             Ok(Recorded::Superseded(Some(false)))
         );
         assert_eq!(stored(), (Value::from("absent"), Value::from(2)));
+        CredentialStore::clear_cache();
+    }
+
+    /// M05 (review on #1712): an account profile with an answer and no
+    /// counter (an imported or duplicated one). A probe that confirms the
+    /// answer moves the counter to 1, so a probe that read the profile
+    /// before the confirmation loses with its opposite answer, and the row
+    /// really stored keeps the confirmation. An ordinary list write that
+    /// sends a counter for the same profile is not trusted with it.
+    #[test]
+    fn a_first_confirmation_of_a_counterless_answer_outranks_an_older_probe() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "jianguoyun_dav_folder::tests::a_first_confirmation_of_a_counterless_answer_outranks_an_older_probe",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _guard = users::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic dav first fixture").unwrap();
+        CredentialStore::unlock_with_master("synthetic dav first fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        users::init_or_migrate_cli(&store).unwrap();
+        let conn = users::open_or_init_cli().unwrap();
+        let owner = users::get_active_user(&conn)
+            .unwrap()
+            .expect("first account");
+        let stored = || {
+            let profiles = users::mcp_list_server_profiles(&store, Some(owner.id)).unwrap();
+            let p = profiles
+                .into_iter()
+                .find(|p| p["id"] == "srv_probe")
+                .unwrap();
+            (p[FIELD].clone(), p[GENERATION].clone())
+        };
+        users::cli_replace_server_profiles_for_user(
+            &store,
+            owner.id,
+            &[candidate(serde_json::json!({ FIELD: "present" }))],
+        )
+        .unwrap();
+        assert_eq!(stored(), (Value::from("present"), Value::Null));
+        // Control: a list writer sends a counter with the answer unchanged;
+        // the stored profile keeps having none.
+        users::cli_update_server_profiles_for_user(&store, owner.id, |profiles| {
+            profiles[0][GENERATION] = Value::from(1);
+            true
+        })
+        .unwrap();
+        assert_eq!(stored(), (Value::from("present"), Value::Null));
+        // Two probes read "present" with no counter; the later one confirms
+        // first.
+        let read = users::mcp_list_server_profiles(&store, Some(owner.id))
+            .unwrap()
+            .into_iter()
+            .find(|p| p["id"] == "srv_probe")
+            .unwrap();
+        assert_eq!(
+            record(&store, Some(owner.id), &read, true),
+            Ok(Recorded::Written)
+        );
+        assert_eq!(stored(), (Value::from("present"), Value::from(1)));
+        // The older probe finishes with the "absent" it saw: it loses.
+        assert_eq!(
+            record(&store, Some(owner.id), &read, false),
+            Ok(Recorded::Superseded(Some(true)))
+        );
+        assert_eq!(stored(), (Value::from("present"), Value::from(1)));
+        CredentialStore::clear_cache();
+    }
+
+    /// M14 (review on #1712): the deferred write is bound to the vault
+    /// session the connect's store came from, not to the one open when the
+    /// discovery ends. A lock and an unlock with the same key during the
+    /// probe refuse the write; an uninterrupted session saves it.
+    #[test]
+    fn a_same_key_unlock_during_the_probe_refuses_the_deferred_write() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "jianguoyun_dav_folder::tests::a_same_key_unlock_during_the_probe_refuses_the_deferred_write",
+        ) {
+            return;
+        }
+        let _guard = users::test_lock();
+        const MASTER: &str = "synthetic dav session fixture";
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password(MASTER).unwrap();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        let stored_field = || {
+            let store = CredentialStore::from_cache().unwrap();
+            let raw = store.get("config_server_profiles").unwrap();
+            let profiles: Vec<Value> = serde_json::from_str(&raw).unwrap();
+            profiles[0].get(FIELD).cloned().unwrap_or(Value::Null)
+        };
+        let lay_down = || {
+            CredentialStore::from_cache()
+                .unwrap()
+                .store(
+                    "config_server_profiles",
+                    &serde_json::to_string(&vec![candidate(
+                        serde_json::json!({ FIELD: "present" }),
+                    )])
+                    .unwrap(),
+                )
+                .unwrap();
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Control: the session stays open, the certain answer is saved.
+        lay_down();
+        let store = CredentialStore::from_cache().unwrap();
+        let mut mine = candidate(serde_json::json!({ FIELD: "present" }));
+        let settled = rt.block_on(async {
+            let mut provider = ProbeProvider::scripted(StatScript::File);
+            settle_on(&mut provider, &store, None, &mut mine).await
+        });
+        assert_eq!(settled.unsaved, None, "{settled:?}");
+        assert_eq!(settled.answer, Some(false));
+        assert_eq!(stored_field(), "absent");
+        // The connect took its store, then the vault locked and opened
+        // again with the same key before the discovery ended.
+        lay_down();
+        let store = CredentialStore::from_cache().unwrap();
+        CredentialStore::clear_cache();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        let mut mine = candidate(serde_json::json!({ FIELD: "present" }));
+        let settled = rt.block_on(async {
+            let mut provider = ProbeProvider::scripted(StatScript::File);
+            settle_on(&mut provider, &store, None, &mut mine).await
+        });
+        let unsaved = settled.unsaved.clone().expect("the write was refused");
+        assert!(unsaved.contains("deferred write is refused"), "{unsaved}");
+        assert_eq!(stored_field(), "present");
+        drop(rt);
+        CredentialStore::clear_cache();
+    }
+
+    /// M06 and M15 (review on #1712): a deferred write to a device-wrapped
+    /// account (no passphrase of its own), queued on the profile list lock,
+    /// commits only while the vault session it was bound to is open. The
+    /// vault lock completes while the write waits; released afterwards,
+    /// the write is refused and the stored answer and counter stay as they
+    /// were, also when the vault was opened again with the same key. With
+    /// the vault open throughout, the queued write lands.
+    #[test]
+    fn a_queued_account_write_is_refused_once_the_vault_locked() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "jianguoyun_dav_folder::tests::a_queued_account_write_is_refused_once_the_vault_locked",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _guard = users::test_lock();
+        const MASTER: &str = "synthetic dav account lock fixture";
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password(MASTER).unwrap();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        users::init_or_migrate_cli(&store).unwrap();
+        let conn = users::open_or_init_cli().unwrap();
+        let owner = users::get_active_user(&conn)
+            .unwrap()
+            .expect("first account");
+        assert!(
+            !owner.has_passphrase,
+            "the fixture account is device-wrapped"
+        );
+        let stored = || {
+            let store = CredentialStore::from_cache().unwrap();
+            let profiles = users::mcp_list_server_profiles(&store, Some(owner.id)).unwrap();
+            let p = profiles
+                .into_iter()
+                .find(|p| p["id"] == "srv_probe")
+                .unwrap();
+            (p[FIELD].clone(), p[GENERATION].clone())
+        };
+        // `between` runs once the write is queued on the held lock, before
+        // the lock is released; the write's result is returned with the
+        // answer and counter stored before it.
+        let queued_write = |between: &dyn Fn()| {
+            let store = CredentialStore::from_cache().unwrap();
+            users::cli_replace_server_profiles_for_user(
+                &store,
+                owner.id,
+                &[candidate(serde_json::json!({ FIELD: "present" }))],
+            )
+            .unwrap();
+            let read = users::mcp_list_server_profiles(&store, Some(owner.id))
+                .unwrap()
+                .into_iter()
+                .find(|p| p["id"] == "srv_probe")
+                .unwrap();
+            let before = (read[FIELD].clone(), read[GENERATION].clone());
+            let held =
+                users::ProfileListLock::acquire_for_path(&users::cli_db_path().unwrap()).unwrap();
+            let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
+            *users::PROFILE_LIST_LOCK_BLOCKED.lock().unwrap() = Some(Box::new(move || {
+                let _ = blocked_tx.send(());
+            }));
+            let write_store = store.reopen();
+            let owner_id = owner.id;
+            let worker =
+                std::thread::spawn(move || record(&write_store, Some(owner_id), &read, false));
+            blocked_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the write never queued on the held lock");
+            between();
+            drop(held);
+            (worker.join().unwrap(), before)
+        };
+        // Control: the vault stays open, the queued write lands.
+        let (written, before) = queued_write(&|| {});
+        assert_eq!(written, Ok(Recorded::Written));
+        assert_eq!(before, (Value::from("present"), Value::Null));
+        assert_eq!(stored(), (Value::from("absent"), Value::from(1)));
+        // The vault locks while the write is queued; the lock completes.
+        let (refused, before) = queued_write(&|| {
+            let started = std::time::Instant::now();
+            CredentialStore::clear_cache();
+            assert!(
+                started.elapsed() < Duration::from_millis(100),
+                "the vault lock waited for the queued write"
+            );
+        });
+        let error = refused.expect_err("the write committed after the vault locked");
+        assert!(error.contains("deferred write is refused"), "{error}");
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert_eq!(stored(), before);
+        // The vault locks and opens again with the same key: still refused.
+        let (refused, before) = queued_write(&|| {
+            CredentialStore::clear_cache();
+            CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        });
+        let error = refused.expect_err("the write committed in another session");
+        assert!(error.contains("deferred write is refused"), "{error}");
+        assert_eq!(stored(), before);
         CredentialStore::clear_cache();
     }
 
