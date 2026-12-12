@@ -32812,10 +32812,40 @@ mod undecrypted_note_tests {
     }
 }
 
+/// The saved profile a connection opened, with the account its list was
+/// read under (`None`: the legacy list), as captured before the connect.
+type OpenedProfile<'a> = (&'a serde_json::Value, Option<i64>);
+
+/// The binding source of the profile a connection opened (review on #1712):
+/// that profile re-read by id from the list of the account it came from, so a
+/// binding edited since is current, and never the profile another process
+/// moved into its slot or under its name while the connect waited (the
+/// Jianguoyun probe). A profile gone from that list keeps the snapshot the
+/// connection opened with.
+fn opened_overlay_profile(
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    (opened, account): OpenedProfile<'_>,
+) -> serde_json::Value {
+    let id = opened.get("id").and_then(|v| v.as_str());
+    let reread = match (account, id) {
+        (Some(account), Some(id)) => {
+            ftp_client_gui_lib::user_partitions::cli_list_server_profiles_for_user(store, account)
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(id))
+                })
+        }
+        _ => None,
+    };
+    reread.unwrap_or_else(|| opened.clone())
+}
+
 async fn cli_apply_crypt_overlay(
     provider: Box<dyn StorageProvider>,
     cli: &Cli,
     profile_query: Option<&str>,
+    opened: Option<OpenedProfile<'_>>,
     format: OutputFormat,
 ) -> Result<Box<dyn StorageProvider>, i32> {
     // No profile (raw URL) -> nothing to bind. A vault/profile-load hiccup must
@@ -32827,13 +32857,22 @@ async fn cli_apply_crypt_overlay(
     let Ok(store) = open_vault(cli) else {
         return Ok(provider);
     };
-    let Ok(profiles) = load_active_user_profiles(cli, &store) else {
-        return Ok(provider);
+    // The profile this connection opened when the caller captured it: its
+    // binding, read by id under its own account. Only a connect that captured
+    // none (a URL resolved without a saved match) looks the query up again.
+    let (owned, opened_account) = match opened {
+        Some(opened) => (opened_overlay_profile(&store, opened), opened.1),
+        None => {
+            let Ok(profiles) = load_active_user_profiles(cli, &store) else {
+                return Ok(provider);
+            };
+            match match_profile_by_query(&profiles, profile_name) {
+                ProfileMatch::One(p) => (p.clone(), None),
+                _ => return Ok(provider),
+            }
+        }
     };
-    let profile = match match_profile_by_query(&profiles, profile_name) {
-        ProfileMatch::One(p) => p,
-        _ => return Ok(provider),
-    };
+    let profile = &owned;
     if !profile_has_crypt_overlay(profile) {
         return Ok(provider);
     }
@@ -32861,7 +32900,7 @@ async fn cli_apply_crypt_overlay(
 
     // Scope the overlay-secret read to the SAME user the profile was loaded for
     // (honor --user), matching cli_unlock_crypt_compare_keys.
-    let uid = scoped_credential_user_id(cli, &store);
+    let uid = opened_account.or_else(|| scoped_credential_user_id(cli, &store));
     // Tier 1 keyfile second factor: the profile-bound keyfile path (same
     // per-profile vault key the GUI stores, honoring --user scoping like the
     // pw/salt reads) resolved fail-closed to its digest, BEFORE the password
@@ -33212,8 +33251,14 @@ async fn connect_with_base_path(
                             let (provider, path) =
                                 connect_mtp_device_profile(&profile, cli, format).await?;
                             let provider = if apply_overlay {
-                                cli_apply_crypt_overlay(provider, cli, profile_override, format)
-                                    .await?
+                                cli_apply_crypt_overlay(
+                                    provider,
+                                    cli,
+                                    profile_override,
+                                    synth_profile.is_none().then_some((&profile, account)),
+                                    format,
+                                )
+                                .await?
                             } else {
                                 provider
                             };
@@ -33270,7 +33315,14 @@ async fn connect_with_base_path(
                             // unless the caller wants the raw provider (the
                             // standalone `crypt` commands, F4).
                             let p = if apply_overlay {
-                                cli_apply_crypt_overlay(p, cli, profile_override, format).await?
+                                cli_apply_crypt_overlay(
+                                    p,
+                                    cli,
+                                    profile_override,
+                                    synth_profile.is_none().then_some((&profile, account)),
+                                    format,
+                                )
+                                .await?
                             } else {
                                 p
                             };
@@ -33361,6 +33413,14 @@ async fn connect_with_base_path(
         {
             let store = settle_account.and_then(|_| open_vault(cli).ok());
             let settled = cli_settle(&config, settle_account.zip(store.as_ref()), profile).await;
+            #[cfg(test)]
+            if let Some(meanwhile) = tests::WHILE_THE_DAV_SETTLE_WAITS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                meanwhile();
+            }
             // On this path `path` is always the profile's own start folder
             // (`profile_value_to_provider_config` returns it): a path the user
             // types is joined to the returned base by the caller, never read
@@ -33521,7 +33581,16 @@ async fn connect_with_base_path(
     // Skipped (raw provider) for the standalone `crypt` commands, which are the
     // crypt layer themselves and would otherwise double-encrypt (F4).
     let mut provider = if apply_overlay {
-        cli_apply_crypt_overlay(provider, cli, profile_override, format).await?
+        cli_apply_crypt_overlay(
+            provider,
+            cli,
+            profile_override,
+            saved_profile_for_settle
+                .as_ref()
+                .map(|profile| (profile, settle_account)),
+            format,
+        )
+        .await?
     } else {
         provider
     };
@@ -85776,6 +85845,13 @@ mod isolated_cli;
 #[cfg(test)]
 mod tests {
     /// How many times `load_active_user_profiles` read the profile list.
+    /// What another process does while the connect waits on the Jianguoyun
+    /// `dav` settle: run once, after the profile was captured and before the
+    /// crypt overlay is chosen.
+    pub(super) type Meanwhile = Box<dyn FnOnce() + Send>;
+    pub(super) static WHILE_THE_DAV_SETTLE_WAITS: std::sync::Mutex<Option<Meanwhile>> =
+        std::sync::Mutex::new(None);
+
     pub(super) static PROFILE_LIST_READS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
@@ -90167,6 +90243,99 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::an_invalid_cutoff_is_refused_before_the_dav_settle",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The crypt overlay follows the profile the connection opened (review on
+    /// #1712): a list reordered while the connect waits on the Jianguoyun
+    /// `dav` settle moves a crypt-bound profile with no stored password into
+    /// the slot `--profile 1` named, and the listing of the unbound profile
+    /// that opened still succeeds raw instead of failing on the other
+    /// profile's missing overlay password.
+    #[test]
+    fn the_overlay_follows_the_profile_opened_while_the_list_is_reordered() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_OVERLAY_FOLLOWS_OPENED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let addr = serve_dav_counting_requests(requests.clone()).await;
+                    let opened = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                        "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        "jianguoyunDavFolder": "present",
+                    });
+                    let bound = serde_json::json!({
+                        "id": "srv_bound", "name": "bound", "protocol": "webdav",
+                        "host": format!("http://{addr}/dav"), "port": addr.port(),
+                        "username": "x@y.z",
+                        "aeroCryptOverlay": {
+                            "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+                        },
+                    });
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        &[opened.clone(), bound.clone()],
+                    )
+                    .unwrap();
+                    up::store_credential_for_user(&store, user, "server_srv_dav", "server", "pw")
+                        .unwrap();
+                    assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
+
+                    // While the settle waits, another process puts the bound
+                    // profile first: slot 1 now names it.
+                    let reorder_store = open_vault(&cli).expect("open CLI test vault");
+                    *WHILE_THE_DAV_SETTLE_WAITS.lock().unwrap() = Some(Box::new(move || {
+                        up::cli_replace_server_profiles_for_user(
+                            &reorder_store,
+                            user,
+                            &[bound, opened],
+                        )
+                        .unwrap();
+                    }));
+                    let connected =
+                        connect_with_base_path("", &cli, Some("1"), OutputFormat::Text, true, None)
+                            .await;
+                    assert!(
+                        WHILE_THE_DAV_SETTLE_WAITS.lock().unwrap().is_none(),
+                        "the list was reordered during the connect"
+                    );
+                    assert_eq!(
+                        up::cli_list_server_profiles_for_user(&store, user).unwrap()[0]["id"],
+                        "srv_bound",
+                        "slot 1 names the bound profile now"
+                    );
+                    let (_provider, base, _, _) = connected.unwrap_or_else(|code| {
+                        panic!("the opened unbound profile failed with exit code {code}")
+                    });
+                    assert_eq!(base, "/", "the opened profile's settled start folder");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::the_overlay_follows_the_profile_opened_while_the_list_is_reordered",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
