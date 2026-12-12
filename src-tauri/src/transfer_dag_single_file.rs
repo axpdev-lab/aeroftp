@@ -237,6 +237,7 @@ impl DurableMultipartCheckpoint {
         self.record.finish_started
     }
 
+    #[cfg(test)]
     fn store_dir(&self) -> std::path::PathBuf {
         self.store.directory().to_path_buf()
     }
@@ -1136,9 +1137,12 @@ fn finish_lock_probe(dir: &std::path::Path) {
 }
 
 #[cfg(test)]
-static FINISH_LOCK_PROBES: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<std::path::PathBuf, Box<dyn FnOnce() + Send>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+type FinishProbeHook = Box<dyn FnOnce() + Send>;
+#[cfg(test)]
+type FinishProbeMap = HashMap<std::path::PathBuf, FinishProbeHook>;
+#[cfg(test)]
+static FINISH_LOCK_PROBES: std::sync::LazyLock<std::sync::Mutex<FinishProbeMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 async fn race_cancel<T, F>(
     cancel_token: &Option<CancellationToken>,
@@ -4336,6 +4340,10 @@ mod tests {
             self
         }
 
+        /// Windows clippy builds this mock without the unix journal test, so
+        /// the setter exists only where that test calls it. The field stays:
+        /// `complete_multipart_upload` still takes the hook on every platform.
+        #[cfg(unix)]
         fn before_complete(self, hook: Box<dyn FnOnce() + Send>) -> Self {
             *self.before_complete.lock().unwrap() = Some(hook);
             self

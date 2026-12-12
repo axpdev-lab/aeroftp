@@ -306,6 +306,7 @@ impl TransferCheckpointStore {
 
     /// The directory this store reads and writes. Tests key a finish probe
     /// by it so one run cannot consume another's hook.
+    #[cfg(test)]
     pub(crate) fn directory(&self) -> &Path {
         &self.dir
     }
@@ -1221,7 +1222,7 @@ mod tests {
     /// and 3, and refuses anything later. Schema 4 is that refusal: a
     /// downgrade must not ignore `finish_started` and send finish again.
     fn schema_3_reader_loads(version: u32) -> bool {
-        matches!(version, 1 | 2 | 3)
+        matches!(version, 1..=3)
     }
 
     #[test]
