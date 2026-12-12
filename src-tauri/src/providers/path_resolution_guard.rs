@@ -951,6 +951,7 @@ const SERVER_URL_SITES: &[(&str, &str, &str)] = &[
     ("internxt.rs", "next: Option<String>", "a page cursor, sent to the configured API, never a URL"),
     ("internxt.rs", "upload_url", "a presigned part URL, sent without the account token"),
     ("jottacloud.rs", "upload_url", "built from the configured API base, never read from an answer"),
+    ("kdrive.rs", "upload_url", "named by the session start answer and accepted only by chunk_host_allowed: HTTPS, no userinfo, host infomaniak.com or a subdomain; the API token is sent only there"),
     ("mod.rs", "next page", "the refusal message of next_page_on_api_origin"),
     ("mod.rs", "next_page", "next_page_on_api_origin itself, the origin check"),
     ("mega_native.rs", "download_url", "a MEGA storage URL, fetched without credentials (the content is encrypted)"),
