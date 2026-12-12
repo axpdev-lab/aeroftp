@@ -1093,11 +1093,26 @@ fn cancelled_transfer_error() -> ProviderError {
 /// been accepted.
 fn finish_outcome_is_unknown(error: &ProviderError) -> bool {
     crate::providers::was_applied(error)
-        || matches!(error, ProviderError::Cancelled)
+        || matches!(
+            error,
+            ProviderError::Cancelled
+                | ProviderError::Timeout
+                | ProviderError::ConnectionLost(_)
+                | ProviderError::NetworkError(_)
+        )
         || matches!(
             error,
             ProviderError::TransferFailed(message) if message == "Transfer cancelled by user"
         )
+}
+
+/// The next open must not restore this session. A transport failure after
+/// finish was entered may mean the server already stored the file. A closed
+/// handle must not be restored either, including when deleting the checkpoint
+/// fails.
+fn finish_should_stay_closed(error: &ProviderError) -> bool {
+    finish_outcome_is_unknown(error)
+        || crate::providers::is_unresumable_multipart_handle_error(error)
 }
 
 async fn race_cancel<T, F>(
@@ -1801,7 +1816,7 @@ pub async fn execute_single_file_dag_with(
                                     }
                                     Err(error) => {
                                         let unknown = finish_outcome_is_unknown(&error);
-                                        if !unknown {
+                                        if !finish_should_stay_closed(&error) {
                                             if let Some(checkpoint) = durable_checkpoint.as_ref() {
                                                 // A definite refusal did not
                                                 // store the file. Clearing the
@@ -2366,6 +2381,16 @@ mod tests {
         );
         assert!(!drop_multipart_checkpoint(false, Some(&left_open)));
         assert!(drop_multipart_checkpoint(true, None));
+        assert!(finish_should_stay_closed(&closed));
+        assert!(finish_should_stay_closed(&ProviderError::Timeout));
+        assert!(finish_should_stay_closed(&ProviderError::ConnectionLost(
+            "reset".into()
+        )));
+        assert!(finish_should_stay_closed(&ProviderError::NetworkError(
+            "down".into()
+        )));
+        assert!(!finish_should_stay_closed(&left_open));
+        assert!(!finish_should_stay_closed(&plain));
     }
 
     /// A finish that may already have stored the file, and a finish the
@@ -2641,6 +2666,115 @@ mod tests {
             "the old receipts were reused"
         );
         assert!(!*aborted.lock().unwrap());
+    }
+
+    /// A closed session whose checkpoint cannot be deleted must not come back
+    /// on the old handle. The journal is locked inside finish, so both the
+    /// clear and the delete fail and the start marker stays set.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_session_stays_closed_when_the_checkpoint_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let checkpoints = dir.path().join("checkpoints");
+        struct RestoreMode(std::path::PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&self.0) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o755);
+                    let _ = std::fs::set_permissions(&self.0, perms);
+                }
+            }
+        }
+        let _restore = RestoreMode(checkpoints.clone());
+        let local = dir.path().join("source.bin");
+        std::fs::write(&local, b"0123456789abcdefghij").expect("write source");
+        let begins = Arc::new(AtomicU64::new(0));
+        let aborted = Arc::new(StdMutex::new(false));
+        let lock_dir = checkpoints.clone();
+        let mock = SlowMockProvider::new(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+        )
+        .with_multipart_state(
+            Arc::new(StdMutex::new(false)),
+            Arc::clone(&aborted),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .counting_begins(Arc::clone(&begins))
+        .fail_next_complete(ProviderError::TransferFailed(format!(
+            "the session was cancelled; {}",
+            crate::providers::MULTIPART_RESTART_UPLOAD_HINT
+        )))
+        .before_complete(Box::new(move || {
+            let mut perms = std::fs::metadata(&lock_dir)
+                .expect("checkpoint dir")
+                .permissions();
+            perms.set_mode(0o555);
+            std::fs::set_permissions(&lock_dir, perms).expect("lock journal");
+        }));
+        let arc: SharedProvider = Arc::new(Mutex::new(Some(
+            Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+        )));
+        let caps = TransferCapabilities {
+            multipart_upload: Capability::Supported,
+            preferred_chunk_size: Some(10),
+            multipart_threshold: 0,
+            max_chunk_slots: Some(1),
+            ..TransferCapabilities::default()
+        };
+        let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20);
+        let first = execute_single_file_dag(
+            &built,
+            Arc::clone(&arc),
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            None,
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(CancellationToken::new()),
+            test_checkpoint_store(dir.path()),
+        )
+        .await;
+        assert!(first.is_err(), "the closed finish must fail");
+        assert!(
+            !*aborted.lock().unwrap(),
+            "the session must not be cancelled"
+        );
+        // The first finish locked the journal. The next run must be able to
+        // write its own record; only the old one was unremovable.
+        if let Ok(meta) = std::fs::metadata(&checkpoints) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&checkpoints, perms).expect("unlock journal");
+        }
+        let second = execute_single_file_dag(
+            &built,
+            arc,
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            None,
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(CancellationToken::new()),
+            test_checkpoint_store(dir.path()),
+        )
+        .await;
+        assert!(
+            second.is_ok(),
+            "the next run starts a new session: {second:?}"
+        );
+        assert_eq!(
+            begins.load(Ordering::SeqCst),
+            2,
+            "the closed handle was restored"
+        );
     }
 
     #[test]
@@ -3928,6 +4062,9 @@ mod tests {
         complete_calls: Arc<AtomicU64>,
         /// Cancelled from inside the first finish, after the call has started.
         cancel_during_complete: Option<CancellationToken>,
+        /// Runs once inside finish, before its result is returned.
+        /// A mutex keeps the provider `Sync`: the hook itself is not.
+        before_complete: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl SlowMockProvider {
@@ -3947,6 +4084,7 @@ mod tests {
                 complete_error: None,
                 complete_calls: Arc::new(AtomicU64::new(0)),
                 cancel_during_complete: None,
+                before_complete: StdMutex::new(None),
             }
         }
 
@@ -3984,6 +4122,11 @@ mod tests {
 
         fn fail_next_complete(mut self, error: ProviderError) -> Self {
             self.complete_error = Some(error);
+            self
+        }
+
+        fn before_complete(self, hook: Box<dyn FnOnce() + Send>) -> Self {
+            *self.before_complete.lock().unwrap() = Some(hook);
             self
         }
 
@@ -4117,6 +4260,9 @@ mod tests {
                     // still in flight.
                     tokio::task::yield_now().await;
                 }
+            }
+            if let Some(hook) = self.before_complete.lock().unwrap().take() {
+                hook();
             }
             if let Some(error) = self.complete_error.take() {
                 return Err(error);

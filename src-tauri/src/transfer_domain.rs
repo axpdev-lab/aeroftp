@@ -488,10 +488,7 @@ mod tests {
             crate::providers::APPLIED_UNCONFIRMED
         ));
         let lifted = super::transfer_failure_from_transfer_error(&from_text);
-        assert_eq!(
-            lifted.kind,
-            super::TransferFailureKind::SessionUnconfirmed
-        );
+        assert_eq!(lifted.kind, super::TransferFailureKind::SessionUnconfirmed);
         assert!(!lifted.retryable);
         let failure = crate::transfer_multipart::transfer_failure_from_provider(&provider, None);
         assert_eq!(failure.kind, super::TransferFailureKind::SessionUnconfirmed);

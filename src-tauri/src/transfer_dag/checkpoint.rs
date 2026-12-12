@@ -423,21 +423,30 @@ impl TransferCheckpointStore {
     /// Remember that finish has been sent, before the request is awaited.
     /// A crash or a Stop during the wait leaves the flag set, so the next
     /// open starts a new session instead of sending finish again.
+    /// The live record changes only after the journal write succeeds, so a
+    /// failed write does not look like a finish that was already sent.
     pub fn mark_finish_started(&self, checkpoint: &mut MultipartCheckpoint) -> Result<(), String> {
-        checkpoint.finish_started = true;
-        checkpoint.updated_unix_secs = now_secs();
-        self.persist(checkpoint)
+        let mut updated = checkpoint.clone();
+        updated.finish_started = true;
+        updated.updated_unix_secs = now_secs();
+        self.persist(&updated)?;
+        *checkpoint = updated;
+        Ok(())
     }
 
     /// Finish answered with a definite refusal, so the session was not stored
-    /// and a later open may resume it. A failed clear leaves the flag set.
+    /// and a later open may resume it. The live flag changes only after the
+    /// journal write succeeds, so a failed clear leaves it set.
     pub fn clear_finish_started(&self, checkpoint: &mut MultipartCheckpoint) -> Result<(), String> {
         if !checkpoint.finish_started {
             return Ok(());
         }
-        checkpoint.finish_started = false;
-        checkpoint.updated_unix_secs = now_secs();
-        self.persist(checkpoint)
+        let mut updated = checkpoint.clone();
+        updated.finish_started = false;
+        updated.updated_unix_secs = now_secs();
+        self.persist(&updated)?;
+        *checkpoint = updated;
+        Ok(())
     }
 
     /// Record the durable `Verified` fact after the caller's truthful
@@ -1249,8 +1258,7 @@ mod tests {
     }
 
     #[test]
-    fn a_finish_that_was_started_is_not_resumed_and_a_failed_delete_is_reported() {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_finish_that_was_started_is_not_resumed() {
         let temp = TempDir::new().unwrap();
         let store = TransferCheckpointStore::with_ttl(temp.path(), Duration::from_secs(1)).unwrap();
         let mut record = store
@@ -1266,22 +1274,65 @@ mod tests {
             store.stale_nonterminal().unwrap().is_empty(),
             "a finish already sent must not be aborted as stale"
         );
-        let mut perms = fs::metadata(temp.path()).unwrap().permissions();
-        perms.set_mode(0o555);
-        fs::set_permissions(temp.path(), perms).unwrap();
-        let removed = store.remove(&record.transfer_key);
-        assert!(
-            removed.is_err(),
-            "a read-only journal must report the delete: {removed:?}"
-        );
-        let mut perms = fs::metadata(temp.path()).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(temp.path(), perms).unwrap();
         let reopened = store
             .open_or_create(source(), destination(), layout())
             .unwrap();
         assert!(!reopened.resumed, "the old session must not be restored");
         assert!(reopened.checkpoint.upload_id.is_none());
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(mode);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_journal_reports_a_failed_checkpoint_delete() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::new(temp.path()).unwrap();
+        let mut record = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        store.mark_finish_started(&mut record).unwrap();
+        set_mode(temp.path(), 0o555);
+        let removed = store.remove(&record.transfer_key);
+        set_mode(temp.path(), 0o755);
+        assert!(
+            removed.is_err(),
+            "a read-only journal must report the delete: {removed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_finish_marker_leaves_the_resumable_checkpoint() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::new(temp.path()).unwrap();
+        let mut record = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        set_mode(temp.path(), 0o555);
+        let marked = store.mark_finish_started(&mut record);
+        set_mode(temp.path(), 0o755);
+        assert!(marked.is_err(), "the journal write must fail: {marked:?}");
+        assert!(
+            !record.finish_started,
+            "a failed write must not mark the live record"
+        );
+        let reopened = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap();
+        assert!(reopened.resumed, "the session must still be resumable");
+        assert_eq!(reopened.checkpoint.upload_id.as_deref(), Some("session-1"));
+        assert!(!reopened.checkpoint.finish_started);
     }
 
     fn present_keys(dir: &Path) -> std::collections::HashSet<String> {
