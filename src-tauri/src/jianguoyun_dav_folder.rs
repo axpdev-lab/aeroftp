@@ -33,8 +33,7 @@ pub const RECORD_WAIT: Duration = if cfg!(test) {
     Duration::from_secs(2)
 };
 
-/// How long each phase of the pre-connect probe may take (its connect, then
-/// its `stat`): best effort only, it must never delay a connect noticeably.
+/// Shared budget for the probe connection and its subsequent `stat`.
 /// A timeout writes nothing and the current rule (the stored answer, or the
 /// old-preset fallback) decides the start folder.
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(10);
@@ -298,11 +297,12 @@ pub fn apply(profile: &mut Value, present: bool) {
 }
 
 /// Whether two readings of a saved profile name one probe target: the same
-/// endpoint ([`endpoint_of`]), provider and start folder as written. An
+/// endpoint ([`endpoint_of`]), probe eligibility, provider and written folder. An
 /// answer is stored, and a probed connection handed over, only while the
 /// saved profile still names the target it was probed for.
 pub fn same_target(a: &Value, b: &Value) -> bool {
     endpoint_of(a) == endpoint_of(b)
+        && needs_probe(a) == needs_probe(b)
         && ["providerId", "initialPath"]
             .iter()
             .all(|key| a.get(key).and_then(|v| v.as_str()) == b.get(key).and_then(|v| v.as_str()))
@@ -409,8 +409,7 @@ pub fn record(
             // Any other read failure (a locked or undecryptable vault) is a
             // persistence failure, not a moved target: report it sanitized,
             // never the raw vault error.
-            Err(e) => {
-                tracing::warn!("jianguoyun dav probe: profile list read failed: {e}");
+            Err(_) => {
                 return Err("the saved profile list could not be read".to_string());
             }
         }
@@ -463,6 +462,9 @@ pub struct Settled {
     pub answer: Option<bool>,
     /// Whether the probe ran at all (the profile matched [`needs_probe`]).
     pub probed: bool,
+    /// A stored positive answer belonged to another login or endpoint.
+    /// The caller must recalculate placement without persisting a negative.
+    pub ignored_foreign_answer: bool,
     /// The saved profile was gone or named another endpoint when the
     /// answer was to be stored ([`Recorded::Moved`]).
     pub moved: bool,
@@ -497,8 +499,8 @@ fn endpoint_url_of_config(config: &ProviderConfig) -> Option<String> {
 /// for profiles that need it (`needs_probe`); the connection and its `stat`
 /// share one [`PROBE_DEADLINE`] ([`discover`]). A certain answer is
 /// recorded ([`record`]) on a blocking thread of its own, and the connect
-/// waits for that write at most [`RECORD_WAIT`]: past it the connect goes on
-/// with its answer, and the write goes on on its own thread, landing only
+/// waits for that write at most [`RECORD_WAIT`]. The write can continue on
+/// its own thread after this deadline, landing only
 /// if the process still runs when the list lock frees; before applying the
 /// uncommitted answer the stored profile is read once within
 /// [`WINNER_CHECK_WAIT`] for a generation that moved - a known winner is
@@ -513,20 +515,25 @@ pub async fn settle_before_connect(
     user_id: Option<i64>,
     profile: &mut Value,
 ) -> Settled {
-    if !needs_probe(profile) || !probes_the_profiles_user(config, profile) {
+    if !needs_probe(profile) {
         return Settled::default();
     }
-    // The answer is stored on the saved profile and read for its endpoint:
-    // a connect whose effective endpoint is another one (a CLI `--tls`
-    // override on a schemeless host) is not probed, so no answer about
-    // another service is recorded for this profile, and the start folder
-    // follows the rule it already had (review on #1712). The user was
-    // already matched by `probes_the_profiles_user`.
-    if endpoint_of(profile).0 != endpoint_url_of_config(config) {
-        tracing::debug!(
-            "jianguoyun dav probe: the connect opens another endpoint than the saved profile; not probed"
-        );
-        return Settled::default();
+    if !probes_the_profiles_user(config, profile)
+        || endpoint_of(profile).0 != endpoint_url_of_config(config)
+    {
+        // The saved answer describes a different service or login. Ignore
+        // it in this connection's copy only. In particular, skipping the
+        // probe must not leave the provider rooted at another user's /dav.
+        let ignored_foreign_answer = stored_answer(profile) == Some(true);
+        if ignored_foreign_answer {
+            if let Some(fields) = profile.as_object_mut() {
+                fields.remove(FIELD);
+            }
+        }
+        return Settled {
+            ignored_foreign_answer,
+            ..Settled::default()
+        };
     }
     let mut probe_config = config.clone();
     probe_config.initial_path = Some("/".to_string());
@@ -545,8 +552,7 @@ pub async fn settle_before_connect(
 /// imported backup, a user name edited with the password left blank), and the
 /// connection logs in as that user: an answer about that account would be
 /// stored on, and read for, a profile that names another one (review on
-/// #1712). Such a profile is not probed, so the current rule decides its start
-/// folder.
+/// #1712). Such a profile is not probed and cannot lend its answer.
 fn probes_the_profiles_user(config: &ProviderConfig, profile: &Value) -> bool {
     let named = profile
         .get("username")
@@ -1556,11 +1562,11 @@ mod tests {
             // lock invalidates the generation the deferred write captured.
             CredentialStore::clear_cache();
             drop(held);
-            // Give the queued write time to reach the vault, then check the
-            // stored answer never moved.
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            assert_eq!(stored_field(&store), Value::from("present"));
         });
+        // Dropping the runtime joins the outstanding blocking write, so an
+        // assertion cannot pass just because the worker has not run yet.
+        drop(rt);
+        assert_eq!(stored_field(&store), "present");
         CredentialStore::clear_cache();
     }
 
@@ -1769,6 +1775,23 @@ mod tests {
         let settled = settle_before_connect(&config_as("b@c.d"), &store, None, &mut other).await;
         assert_eq!(settled, Settled::default());
         assert_eq!(other, profile);
+        for config in [
+            config_as("b@c.d"),
+            ProviderConfig {
+                host: "https://127.0.0.1:9/dav".into(),
+                ..config_as("a@b.c")
+            },
+        ] {
+            let mut previously_present = profile.clone();
+            apply(&mut previously_present, true);
+            let result =
+                settle_before_connect(&config, &store, None, &mut previously_present).await;
+            assert!(!result.probed);
+            assert_eq!(
+                crate::profile_loader::profile_start_folder(&previously_present),
+                "/"
+            );
+        }
         // Control: the profile's own user is probed (the closed port gives
         // no answer, so nothing is applied).
         let mut own = profile.clone();
@@ -1859,6 +1882,18 @@ mod tests {
         let raw = store.get("config_server_profiles").unwrap();
         let stored: Vec<Value> = serde_json::from_str(&raw).unwrap();
         assert_eq!(stored, vec![edited]);
+        // A protocol edit or a newly bound overlay also ends eligibility,
+        // even when URL and username did not change.
+        for change in [
+            serde_json::json!({"protocol": "sftp"}),
+            serde_json::json!({"aeroCryptOverlay": {"enabled": true}}),
+        ] {
+            let edited = candidate(change);
+            let list = serde_json::json!([edited]).to_string();
+            store.store("config_server_profiles", &list).unwrap();
+            assert_eq!(record(&store, None, &profile, true), Ok(Recorded::Moved));
+            assert_eq!(store.get("config_server_profiles").unwrap(), list);
+        }
         CredentialStore::clear_cache();
     }
 

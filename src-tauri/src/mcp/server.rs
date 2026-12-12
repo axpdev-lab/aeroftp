@@ -578,13 +578,16 @@ async fn process_request(
             // is listed or dropped here without a restart. On a failed live
             // read the last good view is listed, never the startup snapshot
             // presented as current.
-            let (live_profiles, _stale) =
-                profile_view.current(&profiles, super::load_safe_profiles);
+            let (live_profiles, stale) = profile_view.current(&profiles, super::load_safe_profiles);
             let listed = resources::resource_list(&live_profiles, &vault_error);
+            let mut result = json!({ "resources": listed });
+            if stale {
+                result["_meta"] = json!({ "aeroftp/stale": true });
+            }
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "resources": listed }
+                "result": result
             }))
         }
 
@@ -995,7 +998,11 @@ mod tests {
         .await
         .expect("request should return a response");
         assert_eq!(read["error"]["code"], json!(-32002), "{read}");
+        assert!(list().await["result"].get("_meta").is_none());
         CredentialStore::clear_cache();
+        let stale = list().await;
+        assert_eq!(stale["result"]["_meta"]["aeroftp/stale"], true, "{stale}");
+        assert_eq!(listed_uris(&stale), uris);
     }
 
     /// A warning a call left for the user (a replace that could not delete

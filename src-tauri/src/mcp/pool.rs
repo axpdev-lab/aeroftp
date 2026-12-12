@@ -1082,6 +1082,8 @@ async fn create_provider_from_vault_with_reader(
                 }
             }
         }
+    }
+    if settled.probed || settled.ignored_foreign_answer {
         config.initial_path = Some(profile_initial_path(&settled_profile));
         // The answer can move the start folder an approval saw (its
         // identity names it): a call approved for one folder is refused
@@ -1116,7 +1118,14 @@ async fn create_provider_from_vault_with_reader(
         None,
         settled_profile,
         user_id,
-        settled.answer,
+        // The GUI otherwise falls back to the stored field. A foreign
+        // positive answer must select the account root for this connect
+        // without ever writing an "absent" observation to the profile.
+        if settled.ignored_foreign_answer {
+            Some(false)
+        } else {
+            settled.answer
+        },
     ))
 }
 
@@ -1764,6 +1773,10 @@ mod tests {
     static DAV_SERVED: std::sync::Mutex<Vec<(String, String, String, u16)>> =
         std::sync::Mutex::new(Vec::new());
 
+    // A zero status holds the reply until the client drops the request.
+    // Preview fixtures run in separate processes, each with its own signal.
+    static LISTING_BLOCKED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
     /// A local WebDAV server answering the scripted PROPFINDs: only a
     /// PROPFIND gets a scripted reply (a 3xx one redirects to its body; any
     /// other method 405, so a probe or
@@ -1805,6 +1818,10 @@ mod tests {
                         .lock()
                         .unwrap()
                         .push((method.to_string(), path, depth, status));
+                    if status == 0 {
+                        LISTING_BLOCKED.notify_one();
+                        return std::future::pending().await;
+                    }
                     let status = axum::http::StatusCode::from_u16(status).unwrap();
                     if status.is_redirection() {
                         // A redirect's script body is its target.
@@ -2392,9 +2409,8 @@ mod tests {
 
     /// Fixture for the preview-record tests below: a temp vault whose DAV
     /// profile's probe is inconclusive (the real `dav` folder answers 500),
-    /// so previews open at the account root; the script is shared so a test
-    /// can move the folder (probe answers 207) and break or keep its
-    /// listing between calls. The local folder holds only `kept.txt`.
+    /// so the saved answer selects the root. Tests can block or fail the
+    /// moved folder's listing. The local folder holds only `kept.txt`.
     struct SyncPreviewCase {
         pool: std::sync::Arc<ConnectionPool>,
         limiter: crate::mcp::security::RateLimiter,
@@ -2483,25 +2499,21 @@ mod tests {
         .await
     }
 
-    /// The server now confirms the real `dav` folder (probe answers 207);
-    /// with `dir_listing_fails` the moved folder's own listing fails too.
-    fn confirm_dav_in_script(
-        script: &std::sync::Arc<std::sync::Mutex<DavScript>>,
-        dir_listing_fails: bool,
-    ) {
-        let mut script = script.lock().unwrap();
-        for path in ["/dav/dav", "/dav/dav/"] {
-            script.insert(
-                (path.to_string(), "0".to_string()),
-                (207, dav_collection_doc(path)),
-            );
-        }
-        if dir_listing_fails {
-            script.insert(
-                ("/dav/dav/".to_string(), "1".to_string()),
-                (500, String::new()),
-            );
-        }
+    /// Commit the other connection's answer before opening the replacement.
+    /// Keep discovery inconclusive so no write races the test's record deadline.
+    fn save_present_before_preview() {
+        let store = CredentialStore::from_cache().unwrap();
+        let user = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .unwrap()
+            .id;
+        let profiles =
+            crate::user_partitions::cli_list_server_profiles_for_user(&store, user).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(
+            crate::jianguoyun_dav_folder::record(&store, Some(user), &profiles[0], true),
+            Ok(crate::jianguoyun_dav_folder::Recorded::Written)
+        );
     }
 
     fn dav_writes() -> usize {
@@ -2513,18 +2525,28 @@ mod tests {
             .count()
     }
 
-    /// A replacement dry run that opens the moved folder but fails its
-    /// first listing publishes no preview record (review on #1712, comment
-    /// 4893376656): the apply stays bound to the completed root preview and
-    /// is refused, syncing and deleting nothing.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_timed_out_preview_keeps_the_record_of_the_completed_one() {
-        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+        if crate::provider_commands::isolated_account_fixture::in_isolated_child(
             "mcp::pool::tests::a_timed_out_preview_keeps_the_record_of_the_completed_one",
         ) {
-            return;
+            check_unusable_replacement(true).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_preview_keeps_the_record_of_the_completed_one() {
+        if crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_failed_preview_keeps_the_record_of_the_completed_one",
+        ) {
+            check_unusable_replacement(false).await;
+        }
+    }
+
+    /// Neither cancellation during the first listing nor an HTTP error may
+    /// authorize an apply in a folder the last completed plan did not show.
+    #[allow(clippy::await_holding_lock)]
+    async fn check_unusable_replacement(timeout: bool) {
         let _env = crate::test_env::lock();
         let _partition = crate::user_partitions::test_lock();
         let case = sync_preview_case().await;
@@ -2535,18 +2557,49 @@ mod tests {
             Some(0),
             "{preview}"
         );
-        // Another connection saves `present`; the replacement dry run opens
-        // `/dav/` but its first listing fails, so no usable preview is
-        // published for the moved folder.
-        confirm_dav_in_script(&case.script, true);
+        save_present_before_preview();
+        let status = if timeout { 0 } else { 500 };
+        case.script.lock().unwrap().insert(
+            ("/dav/dav/".to_string(), "1".to_string()),
+            (status, String::new()),
+        );
         let before = dav_writes();
-        let (replacement, _) = run_sync_preview_case(&case, true).await;
-        let replacement_unusable = replacement["errors"]
-            .as_array()
-            .map(|errors| !errors.is_empty())
-            .unwrap_or(false)
-            || replacement["unseen_paths_total"].as_u64().unwrap_or(0) > 0;
-        assert!(replacement_unusable, "{replacement}");
+        if timeout {
+            // Start the deadline only after PROPFIND Depth 1 reached the
+            // server. Slow vault reads or CI scheduling cannot fake a timeout.
+            let replacement = run_sync_preview_case(&case, true);
+            tokio::pin!(replacement);
+            tokio::select! {
+                result = &mut replacement => panic!("unexpected completed listing: {result:?}"),
+                signal = tokio::time::timeout(std::time::Duration::from_secs(10), LISTING_BLOCKED.notified()) =>
+                    signal.expect("replacement never listed the moved folder"),
+            }
+            assert!(tokio::time::timeout(std::time::Duration::ZERO, replacement)
+                .await
+                .is_err());
+        } else {
+            let (replacement, _) = run_sync_preview_case(&case, true).await;
+            assert!(
+                replacement["errors"]
+                    .as_array()
+                    .is_some_and(|errors| !errors.is_empty())
+                    || replacement["unseen_paths_total"].as_u64().unwrap_or(0) > 0,
+                "{replacement}"
+            );
+        }
+        assert!(DAV_SERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, path, depth, code)| method == "PROPFIND"
+                && path == "/dav/dav/"
+                && depth == "1"
+                && *code == status));
+        // Let an incorrectly admitted apply make observable progress.
+        case.script.lock().unwrap().insert(
+            ("/dav/dav/".to_string(), "1".to_string()),
+            (207, dav_listing_doc("/dav/dav/", &[("orphan.txt", false)])),
+        );
         let (apply, apply_error) = run_sync_preview_case(&case, false).await;
         // Refused by the preview record itself (the completed root preview
         // still stands), not by this connect moving the folder.
@@ -2586,7 +2639,7 @@ mod tests {
             Some(0),
             "{preview}"
         );
-        confirm_dav_in_script(&case.script, false);
+        save_present_before_preview();
         let (replacement, replacement_error) = run_sync_preview_case(&case, true).await;
         assert!(!replacement_error, "{replacement}");
         assert_eq!(
@@ -3422,6 +3475,28 @@ mod tests {
         .unwrap();
         assert_eq!(answer, Some(true));
         assert!(probed());
+        assert_eq!(field(), Some(serde_json::json!("present")));
+        // A later login as B must also ignore A's already saved answer.
+        store_credential(r#"{"username":"other@b.c","password":"pw"}"#);
+        let (_, _, _, _, other, _, _) = create_provider_from_vault("srv_dav", None, None)
+            .await
+            .unwrap();
+        assert_eq!(profile_initial_path(&other), "/");
+        let answer = crate::user_partitions::settle_saved_under(
+            &store,
+            Some(user),
+            "srv_dav".to_string(),
+            endpoint(),
+            &registry,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            answer,
+            Some(false),
+            "the GUI must not reuse A's stored present"
+        );
         assert_eq!(field(), Some(serde_json::json!("present")));
         CredentialStore::clear_cache();
     }

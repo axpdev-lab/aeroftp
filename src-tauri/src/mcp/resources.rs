@@ -220,10 +220,15 @@ pub(crate) async fn read_resource_with_loader(
             .iter()
             .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id));
         return profile.map(|p| {
+            let mut detail = profile_with_transfer_capabilities(p);
+            if stale {
+                detail["stale"] = json!(true);
+                detail["status"] = json!(status);
+                detail["error"] = error;
+            }
             (
                 mime,
-                serde_json::to_string_pretty(&profile_with_transfer_capabilities(p))
-                    .unwrap_or_default(),
+                serde_json::to_string_pretty(&detail).unwrap_or_default(),
             )
         });
     }
@@ -500,6 +505,12 @@ mod tests {
         assert_eq!(stale_status["stale"], json!(true), "{stale_status}");
         assert_eq!(stale_status["count"], json!(1), "{stale_status}");
 
+        let detail =
+            serde_json::from_str::<Value>(&read_with_mode!("aeroftp://profiles/srv_dav")).unwrap();
+        assert_eq!(detail["stale"], true, "{detail}");
+        assert_eq!(detail["startFolder"], "/dav/");
+        assert!(!detail.to_string().contains("secret-vault"));
+
         // Recovery: a successful read is ok and current again.
         mode.store(2, std::sync::atomic::Ordering::SeqCst);
         let recovered =
@@ -512,6 +523,10 @@ mod tests {
             json!("/dav/"),
             "{recovered}"
         );
+        let recovered_detail =
+            serde_json::from_str::<Value>(&read_with_mode!("aeroftp://profiles/srv_dav")).unwrap();
+        assert!(recovered_detail.get("stale").is_none());
+        assert_eq!(recovered_detail["startFolder"], "/dav/");
         CredentialStore::clear_cache();
     }
 

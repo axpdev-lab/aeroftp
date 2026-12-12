@@ -33320,7 +33320,7 @@ async fn connect_with_base_path(
             // types is joined to the returned base by the caller, never read
             // here. So a certain answer moves both the provider root and the
             // base to the settled start.
-            if settled.probed {
+            if settled.probed || settled.ignored_foreign_answer {
                 if let Ok(start) = profile_connect_start(profile) {
                     config.initial_path = Some(start.clone());
                     path = start;

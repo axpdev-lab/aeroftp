@@ -16131,6 +16131,47 @@ mod profile_history_tests {
     /// change is still a Conflict, not a silent RemoteNewer.
     #[test]
     fn a_gui_index_save_records_the_dav_folder_binding() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "sync::profile_history_tests::a_gui_index_save_records_the_dav_folder_binding",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        let _guard = crate::user_partitions::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic GUI sync fixture").unwrap();
+        CredentialStore::unlock_with_master("synthetic GUI sync fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        let host = "https://dav.jianguoyun.com/dav";
+        let profile = serde_json::json!({
+            "id": "p1", "name": "dav", "protocol": "webdav", "providerId": "jianguoyun",
+            "host": host, "username": "u", "initialPath": "/dav/", "jianguoyunDavFolder": "present",
+        });
+        store
+            .store(
+                "config_server_profiles",
+                &serde_json::json!([profile]).to_string(),
+            )
+            .unwrap();
+        let config = crate::providers::ProviderConfig {
+            provider_type: crate::providers::ProviderType::WebDav,
+            name: "dav".into(),
+            host: host.into(),
+            port: Some(443),
+            username: Some("u".into()),
+            initial_path: Some("/dav/".into()),
+            password: None,
+            extra: HashMap::new(),
+        };
+        // Another connection records absence while this GUI still serves /dav/.
+        assert_eq!(
+            crate::jianguoyun_dav_folder::record(&store, None, &profile, false),
+            Ok(crate::jianguoyun_dav_folder::Recorded::Written)
+        );
+        let binding =
+            crate::cloud_provider_factory::gui_dav_folder_binding(Some(&config), Some("p1"));
+        assert_eq!(binding.as_deref(), Some("/dav/"));
+        CredentialStore::clear_cache();
         let local_root = format!("/aeroftp-test/{}", uuid::Uuid::new_v4());
         let t0 = chrono::DateTime::parse_from_rfc3339("2026-09-25T12:00:00Z")
             .unwrap()
@@ -16148,8 +16189,14 @@ mod profile_history_tests {
             .unwrap(),
         );
         assert_eq!(page_index.dav_folder, None);
-        save_sync_index_from_page(&page_index, &[], &[], "target-v1:gui-test", Some("/dav/"))
-            .unwrap();
+        save_sync_index_from_page(
+            &page_index,
+            &[],
+            &[],
+            "target-v1:gui-test",
+            binding.as_deref(),
+        )
+        .unwrap();
         let loaded = load_sync_index_for_profile(&local_root, "/docs", Some("p1"))
             .unwrap()
             .expect("the GUI save");
@@ -16158,6 +16205,13 @@ mod profile_history_tests {
         assert_eq!(loaded.dav_folder.as_deref(), Some("/dav/"));
         assert!(loaded.files.contains_key("f.txt"));
 
+        assert!(!history_serves_dav_folder(
+            loaded.dav_folder.as_deref(),
+            Some(&DavFolderTarget {
+                opened: "/".into(),
+                before_probe: "/".into()
+            })
+        ));
         // The AeroCloud run opening the same folder accepts the history...
         let current = DavFolderTarget {
             opened: "/dav/".to_string(),

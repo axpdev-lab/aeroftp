@@ -873,12 +873,9 @@ fn profile_with_answer_for_login(
     adjusted
 }
 
-/// The `dav_folder` binding a GUI sync save records for the connection on
-/// screen (review on #1712): the folder the live GUI provider opened for
-/// the connected saved profile, derived in the backend from that profile
-/// (read for the login the live config authenticates with), never from a
-/// value a page sent. `None` for every connection that is not an old-preset
-/// Jianguoyun WebDAV one.
+/// A GUI save uses the pinned connection's start folder. Only the profile's
+/// eligibility and written spelling matter here. A later probe can change
+/// its saved answer in either direction without moving the open connection.
 pub(crate) fn gui_dav_folder_binding(
     config: Option<&ProviderConfig>,
     profile_id: Option<&str>,
@@ -893,25 +890,22 @@ pub(crate) fn gui_dav_folder_binding(
     let profile = profiles
         .iter()
         .find(|candidate| candidate.get("id").and_then(|v| v.as_str()) == Some(id))?;
-    let login = config.username.as_deref().unwrap_or("");
-    let adjusted = profile_with_answer_for_login(profile, login);
-    let target = dav_folder_target(&adjusted)?;
-    Some(live_dav_folder(target, config.initial_path.as_deref()))
+    live_dav_folder(profile, config.initial_path.as_deref())
 }
 
-/// The folder a live GUI connection opened, as a [`crate::sync::DavFolderTarget`]
-/// names it: the start folder its provider was built on (`live`, the
-/// config's `initial_path`), not a recomputation from the saved answer, which
-/// another connection can record after this one connected (the same rule the
-/// used-storage scan follows, review on #1712). A live folder that matches
-/// neither form, or no live folder, keeps the folder the saved answer names.
-fn live_dav_folder(target: crate::sync::DavFolderTarget, live: Option<&str>) -> String {
-    let canonical = |folder: &str| folder.trim().trim_end_matches('/').to_string();
-    match live.map(canonical) {
-        Some(live) if live == canonical(&target.before_probe) => target.before_probe,
-        Some(live) if live == canonical(&target.opened) => target.opened,
-        _ => target.opened,
+/// Match the spelling used by `dav_folder_target`. An unset root opens the
+/// account root. Keep an unexpected path distinct from both valid baselines.
+fn live_dav_folder(profile: &serde_json::Value, live: Option<&str>) -> Option<String> {
+    if !crate::jianguoyun_dav_folder::needs_probe(profile) {
+        return None;
     }
+    let written = filled_starting_folder(profile).ok()?;
+    let live = live.unwrap_or("/");
+    Some(match live.trim_end_matches('/') {
+        "" => "/".to_string(),
+        path if path == written.trim_end_matches('/') => written,
+        _ => live.to_string(),
+    })
 }
 
 /// Appended to the identity root of a profile the Jianguoyun `dav` probe
@@ -1789,22 +1783,35 @@ async fn create_fourshared(
 #[cfg(test)]
 mod tests {
 
-    /// A GUI index save binds the folder the live connection opened: once
-    /// another connection records `present` after this one opened the
-    /// account root, the binding stays the root until a reconnect (review on
-    /// #1712).
     #[test]
     fn a_gui_binding_follows_the_folder_the_live_connection_opened() {
-        let target = || crate::sync::DavFolderTarget {
-            opened: "/dav/".to_string(),
-            before_probe: "/".to_string(),
-        };
-        assert_eq!(super::live_dav_folder(target(), Some("/")), "/");
-        assert_eq!(super::live_dav_folder(target(), Some("/dav/")), "/dav/");
-        assert_eq!(super::live_dav_folder(target(), Some("/dav")), "/dav/");
-        assert_eq!(super::live_dav_folder(target(), None), "/dav/");
-        assert_eq!(super::live_dav_folder(target(), Some("/other/")), "/dav/");
+        let mut profile = serde_json::json!({
+            "protocol": "webdav", "providerId": "jianguoyun",
+            "host": "https://dav.jianguoyun.com/dav", "initialPath": "/dav/",
+        });
+        for answer in [None, Some("absent"), Some("present")] {
+            if let Some(value) = answer {
+                profile[crate::jianguoyun_dav_folder::FIELD] = value.into();
+            }
+            for (live, expected) in [
+                (Some("/"), "/"),
+                (None, "/"),
+                (Some("/dav/"), "/dav/"),
+                (Some("/dav"), "/dav/"),
+                (Some("/other/"), "/other/"),
+                (Some("/dav "), "/dav "),
+            ] {
+                assert_eq!(
+                    live_dav_folder(&profile, live).as_deref(),
+                    Some(expected),
+                    "{answer:?} {live:?}"
+                );
+            }
+        }
+        profile["initialPath"] = "/dav/projects".into();
+        assert_eq!(live_dav_folder(&profile, Some("/dav/projects")), None);
     }
+
     use super::*;
     use crate::providers::{ProviderError, RemoteEntry};
 
