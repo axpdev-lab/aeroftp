@@ -90159,6 +90159,133 @@ mod tests {
         );
     }
 
+    /// A `--tls` override that moves the connect to another endpoint records
+    /// no `dav` answer on the saved profile (review on #1712): a schemeless
+    /// saved host whose options pick https, connected over http by the
+    /// override, is not probed at all; a connect on the profile's own
+    /// endpoint is probed and its certain answer is recorded.
+    #[test]
+    fn a_tls_override_to_another_endpoint_records_no_dav_answer() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DAV_TLS_OVERRIDE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::jianguoyun_dav_folder::{self, Settled};
+                use ftp_client_gui_lib::providers::{ProviderConfig, ProviderType};
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let addr = serve_dav_without_a_dav_folder().await;
+                    // Schemeless host, the port in its own field, as a saved
+                    // profile spells it: `WebDavConfig` would spell a port
+                    // already inside the host twice.
+                    let host = "127.0.0.1/dav".to_string();
+                    let config = |tls: Option<&str>| ProviderConfig {
+                        name: "dav".into(),
+                        provider_type: ProviderType::WebDav,
+                        host: host.clone(),
+                        port: Some(addr.port()),
+                        username: Some("a@b.c".into()),
+                        password: Some("pw".into()),
+                        initial_path: Some("/".into()),
+                        extra: tls
+                            .map(|t| {
+                                [("tls_mode".to_string(), t.to_string())]
+                                    .into_iter()
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    };
+                    let field = |account| {
+                        up::cli_list_server_profiles_for_user(&store, account).unwrap()[0]
+                            ["jianguoyunDavFolder"]
+                            .clone()
+                    };
+
+                    // The saved profile picks https (`webdavScheme`); the
+                    // `--tls http` override opens the http endpoint instead:
+                    // the probe does not run and nothing is recorded.
+                    let https_profile = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": host.as_str(), "port": addr.port(),
+                        "username": "a@b.c", "initialPath": "/dav/",
+                        "options": { "webdavScheme": "https" },
+                        "jianguoyunDavFolder": "absent",
+                    });
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        std::slice::from_ref(&https_profile),
+                    )
+                    .unwrap();
+                    let mut over = https_profile.clone();
+                    let settled = jianguoyun_dav_folder::settle_before_connect(
+                        &config(Some("http")),
+                        &store,
+                        Some(user),
+                        &mut over,
+                    )
+                    .await;
+                    assert_eq!(settled, Settled::default());
+                    assert_eq!(over, https_profile);
+                    assert_eq!(field(user), "absent", "the http answer is not saved");
+
+                    // Control: the same schemeless profile without the
+                    // scheme option resolves the same endpoint with and
+                    // without the override-free config, so it is probed and
+                    // the certain "absent" answer is recorded.
+                    let auto_profile = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": host.as_str(), "port": addr.port(),
+                        "username": "a@b.c", "initialPath": "/dav/",
+                    });
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        std::slice::from_ref(&auto_profile),
+                    )
+                    .unwrap();
+                    // The in-memory profile a connect hands the settle is the
+                    // stored record, generation counter included: a bare copy
+                    // of the JSON reads as stale and the answer is superseded.
+                    let mut own =
+                        up::cli_list_server_profiles_for_user(&store, user).unwrap()[0].clone();
+                    let settled = jianguoyun_dav_folder::settle_before_connect(
+                        &config(None),
+                        &store,
+                        Some(user),
+                        &mut own,
+                    )
+                    .await;
+                    assert!(settled.probed, "{settled:?}");
+                    assert_eq!(settled.answer, Some(false), "{settled:?}");
+                    assert_eq!(own["jianguoyunDavFolder"], serde_json::json!("absent"));
+                    assert_eq!(field(user), "absent", "the answer is recorded");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_tls_override_to_another_endpoint_records_no_dav_answer",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
     /// `--profile 0` names no profile (the index is 1-based): the connect
     /// refuses it instead of opening the first saved server, which a
     /// saturating index lookup did on the snapshot path (Greptile on #1712).

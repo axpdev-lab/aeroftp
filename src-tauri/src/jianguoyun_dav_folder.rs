@@ -39,6 +39,11 @@ pub const RECORD_WAIT: Duration = if cfg!(test) {
 /// old-preset fallback) decides the start folder.
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(10);
 
+/// How long the [`RECORD_WAIT`] timeout path may spend reading the stored
+/// profile for a winning answer ([`winning_answer`]): the write it races is
+/// already late, so the check stays short and a miss is the safe answer.
+const WINNER_CHECK_WAIT: Duration = Duration::from_millis(300);
+
 /// Whether a saved profile keeps its written start folder: an encrypted
 /// folder is bound, or the server said the account has a real `dav` folder.
 pub fn keeps_written_start(profile: &Value) -> bool {
@@ -105,6 +110,42 @@ pub fn endpoint_of(profile: &Value) -> (Option<String>, Option<&str>) {
     )
 }
 
+/// The authority without its port when the port is the scheme's default
+/// (`:443` on `https`, `:80` on `http`): the connection opens the same URL
+/// with or without it (`WebDavConfig::from_provider_config` composes both
+/// spellings to one service), so the canonical form drops it. Any other
+/// port, and every port of another scheme, stays as written.
+fn without_default_port(authority: &str, scheme: &str) -> String {
+    let default: u64 = match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => return authority.to_string(),
+    };
+    // The port belongs to the host name: after the last `@` of any
+    // user info, and after the `]` of an IPv6 literal.
+    let at = authority.rfind('@').map_or(0, |i| i + 1);
+    let (prefix, hostport) = authority.split_at(at);
+    let colon = if hostport.starts_with('[') {
+        hostport
+            .find(']')
+            .and_then(|close| hostport[close + 1..].starts_with(':').then_some(close + 1))
+    } else {
+        hostport.rfind(':')
+    };
+    let Some(colon) = colon else {
+        return authority.to_string();
+    };
+    let port = &hostport[colon + 1..];
+    if !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u64>().ok() == Some(default)
+    {
+        format!("{prefix}{}", &hostport[..colon])
+    } else {
+        authority.to_string()
+    }
+}
+
 /// The URL a WebDAV connection opens, in one canonical spelling, as
 /// `WebDavConfig::from_provider_config` composes it: a server URL with a
 /// scheme names its own scheme (`webdav`/`dav` read as `http`,
@@ -117,7 +158,11 @@ pub fn endpoint_of(profile: &Value) -> (Option<String>, Option<&str>) {
 /// folded; a user name, path or query around them can be case-sensitive and
 /// stays as written (`profile_import_plan::same_target` reads a host the
 /// same way). So an edit of the scheme, the port or the server names
-/// another endpoint, and a change of case in the host name does not.
+/// another endpoint, and a change of case in the host name does not. A
+/// port equal to the resolved scheme's default (`443` on `https`, `80` on
+/// `http`) is not spelled out, in either spelling of the server URL, so
+/// `https://host/dav`, `https://host:443/dav` and a bare `host/dav` on
+/// port 443 with `https` are one endpoint; `:8443` stays distinct.
 /// `connectEndpoint` in `src/utils/legacyStartFolder.ts` is its GUI twin.
 pub fn endpoint_url(host: Option<&str>, port: Option<u64>, scheme: Option<&str>) -> Option<String> {
     let host = host?.trim();
@@ -143,6 +188,7 @@ pub fn endpoint_url(host: Option<&str>, port: Option<u64>, scheme: Option<&str>)
             other => other.to_string(),
         };
         let (authority, path) = split(rest);
+        let authority = without_default_port(&authority, &scheme);
         return Some(format!("{scheme}://{authority}{path}"));
     }
     let port = port.filter(|p| *p != 0).unwrap_or(443);
@@ -154,7 +200,15 @@ pub fn endpoint_url(host: Option<&str>, port: Option<u64>, scheme: Option<&str>)
         _ => "auto",
     };
     let (authority, path) = split(host);
-    Some(format!("{scheme}://{authority}:{port}{path}"))
+    let authority = without_default_port(&authority, scheme);
+    // The same suppression `WebDavConfig` applies: the default port of the
+    // resolved scheme is not spelled out, so `host` + 443 + https and
+    // `https://host` are one endpoint.
+    let port_suffix = match (scheme, port) {
+        ("https", 443) | ("http", 80) => String::new(),
+        _ => format!(":{port}"),
+    };
+    Some(format!("{scheme}://{authority}{port_suffix}{path}"))
 }
 
 /// Drops an answer a profile carried over from another endpoint. A write that
@@ -269,6 +323,16 @@ pub enum Recorded {
     Moved,
 }
 
+/// The answer a profile's [`FIELD`] names: `present` or `absent`; anything
+/// else, or no field, is no answer.
+fn stored_answer(profile: &Value) -> Option<bool> {
+    match profile.get(FIELD).and_then(Value::as_str) {
+        Some("present") => Some(true),
+        Some("absent") => Some(false),
+        _ => None,
+    }
+}
+
 /// Store the answer in the saved profile `probed` names, in the list it was
 /// read from: `users::cli_update_server_profiles_for_user` for a user account
 /// (the legacy owner's for a connection that began with no account, once
@@ -307,11 +371,7 @@ pub fn record(
             tracing::debug!(
                 "jianguoyun dav probe: profile {profile_id} holds a later answer; answer not recorded"
             );
-            outcome = Recorded::Superseded(match profile.get(FIELD).and_then(Value::as_str) {
-                Some("present") => Some(true),
-                Some("absent") => Some(false),
-                _ => None,
-            });
+            outcome = Recorded::Superseded(stored_answer(profile));
             return false;
         }
         apply(profile, present);
@@ -330,20 +390,68 @@ pub fn record(
     } else {
         // Read and written under the lock of the list it stands in for.
         let _lock = users::ProfileListLock::acquire_for_path(&users::cli_db_path()?)?;
-        if let Ok(raw) = store.get("config_server_profiles") {
-            let mut profiles: Vec<Value> =
-                serde_json::from_str(&raw).map_err(|_| "Invalid saved profiles")?;
-            if write(&mut profiles) {
-                store
-                    .store(
-                        "config_server_profiles",
-                        &serde_json::to_string(&profiles).map_err(|e| e.to_string())?,
-                    )
-                    .map_err(|e| e.to_string())?;
+        match store.get("config_server_profiles") {
+            Ok(raw) => {
+                let mut profiles: Vec<Value> =
+                    serde_json::from_str(&raw).map_err(|_| "Invalid saved profiles")?;
+                if write(&mut profiles) {
+                    store
+                        .store(
+                            "config_server_profiles",
+                            &serde_json::to_string(&profiles).map_err(|e| e.to_string())?,
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            // No list was ever saved: there is no profile the answer could
+            // belong to, the same outcome as a moved target.
+            Err(crate::credential_store::CredentialError::NotFound(_)) => {}
+            // Any other read failure (a locked or undecryptable vault) is a
+            // persistence failure, not a moved target: report it sanitized,
+            // never the raw vault error.
+            Err(e) => {
+                tracing::warn!("jianguoyun dav probe: profile list read failed: {e}");
+                return Err("the saved profile list could not be read".to_string());
             }
         }
     }
     Ok(outcome)
+}
+
+/// The answer the stored profile holds now, when its [`GENERATION`] moved
+/// past the one `probed` was read with while this probe's write still
+/// waited past [`RECORD_WAIT`]: another answer was recorded first and is
+/// the one the connect must open with. `None` when the stored profile
+/// cannot be read in time or shows no later generation - the order is then
+/// not established and the caller must not apply its uncommitted answer.
+/// The read takes no [`users::ProfileListLock`]: it only has to see whether
+/// a generation moved, never to write.
+fn winning_answer(
+    store: &CredentialStore,
+    user_id: Option<i64>,
+    probed: &Value,
+) -> Option<Option<bool>> {
+    let profile_id = probed.get("id").and_then(|v| v.as_str())?;
+    let read_with = probed.get(GENERATION).and_then(Value::as_u64);
+    let target = users::captured_list_owner(user_id.unwrap_or(users::LEGACY_ONLY_ACCOUNT)).ok()?;
+    let profiles = if target != users::LEGACY_ONLY_ACCOUNT {
+        users::cli_list_server_profiles_for_user(store, target).ok()?
+    } else {
+        let raw = store.get("config_server_profiles").ok()?;
+        serde_json::from_str::<Vec<Value>>(&raw).ok()?
+    };
+    let stored = profiles
+        .iter()
+        .find(|profile| profile.get("id").and_then(|v| v.as_str()) == Some(profile_id))?;
+    if !same_target(stored, probed) {
+        return None;
+    }
+    let moved = match (stored.get(GENERATION).and_then(Value::as_u64), read_with) {
+        (Some(stored), Some(read)) => stored > read,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    moved.then(|| stored_answer(stored))
 }
 
 /// What a connect's settle decided ([`settle_before_connect`]).
@@ -362,9 +470,25 @@ pub struct Settled {
     /// was still waiting at [`RECORD_WAIT`]: it goes on on its own thread and
     /// lands only if the list lock frees while the process still runs; if
     /// not, the answer is not saved and the next connect asks again
-    /// ([`needs_probe`] does not read the stored answer).
+    /// ([`needs_probe`] does not read the stored answer). On that timeout
+    /// the stored profile is read once more within [`WINNER_CHECK_WAIT`]: a
+    /// generation that moved names the answer that won and
+    /// [`Settled::answer`] is it; when the order cannot be established the
+    /// uncommitted answer is not applied and the profile keeps the answer
+    /// it was read with.
     /// The reason, for a caller that must tell it apart.
     pub unsaved: Option<String>,
+}
+
+/// The endpoint the connection `config` opens, in [`endpoint_url`]'s
+/// canonical spelling: its host, port and WebDAV scheme (the `tls_mode`
+/// option, as [`endpoint_of`] reads it from a saved profile).
+fn endpoint_url_of_config(config: &ProviderConfig) -> Option<String> {
+    endpoint_url(
+        Some(config.host.as_str()),
+        config.port.map(u64::from),
+        config.extra.get("tls_mode").map(String::as_str),
+    )
 }
 
 /// Ask the server, on a short-lived connection at the account root, whether
@@ -375,7 +499,11 @@ pub struct Settled {
 /// recorded ([`record`]) on a blocking thread of its own, and the connect
 /// waits for that write at most [`RECORD_WAIT`]: past it the connect goes on
 /// with its answer, and the write goes on on its own thread, landing only
-/// if the process still runs when the list lock frees; the wait is a
+/// if the process still runs when the list lock frees; before applying the
+/// uncommitted answer the stored profile is read once within
+/// [`WINNER_CHECK_WAIT`] for a generation that moved - a known winner is
+/// applied instead, an unestablished order keeps the stored answer
+/// ([`Settled::unsaved`] says why either way); the wait is a
 /// plain await, so a caller's timeout ends it. The profile gets the answer
 /// [`Settled::answer`] names. The caller recomputes the start folder from the
 /// (possibly updated) profile afterwards.
@@ -386,6 +514,18 @@ pub async fn settle_before_connect(
     profile: &mut Value,
 ) -> Settled {
     if !needs_probe(profile) || !probes_the_profiles_user(config, profile) {
+        return Settled::default();
+    }
+    // The answer is stored on the saved profile and read for its endpoint:
+    // a connect whose effective endpoint is another one (a CLI `--tls`
+    // override on a schemeless host) is not probed, so no answer about
+    // another service is recorded for this profile, and the start folder
+    // follows the rule it already had (review on #1712). The user was
+    // already matched by `probes_the_profiles_user`.
+    if endpoint_of(profile).0 != endpoint_url_of_config(config) {
+        tracing::debug!(
+            "jianguoyun dav probe: the connect opens another endpoint than the saved profile; not probed"
+        );
         return Settled::default();
     }
     let mut probe_config = config.clone();
@@ -447,6 +587,7 @@ pub(crate) async fn settle_on(
     // another writer of the same list, on its own thread.
     let write_store = store.reopen();
     let probed = profile.clone();
+    let read_with = probed.clone();
     let write = tokio::task::spawn_blocking(move || record(&write_store, user_id, &probed, answer));
     settled.answer = Some(answer);
     match tokio::time::timeout(RECORD_WAIT, write).await {
@@ -468,6 +609,26 @@ pub(crate) async fn settle_on(
         Err(_) => {
             settled.unsaved =
                 Some("the answer's write is still waiting for the profile list".to_string());
+            // The queued write can still lose to an answer recorded after
+            // the probe read its profile, and that answer is the one this
+            // connect must open with: within a small budget, read the
+            // stored profile's generation. A moved generation names the
+            // winner; when the order cannot be established the uncommitted
+            // answer is not applied and the profile keeps the answer it
+            // was read with (review on #1712).
+            let check_store = store.reopen();
+            let read_for_check = read_with.clone();
+            let winner = tokio::time::timeout(
+                WINNER_CHECK_WAIT,
+                tokio::task::spawn_blocking(move || {
+                    winning_answer(&check_store, user_id, &read_for_check)
+                }),
+            )
+            .await;
+            settled.answer = match winner {
+                Ok(Ok(Some(winner))) => winner,
+                _ => stored_answer(&read_with),
+            };
         }
     }
     match settled.answer {
@@ -534,6 +695,8 @@ mod tests {
         cds: Vec<String>,
         /// How long `connect` takes.
         connect_takes: Duration,
+        /// Every path `stat` was asked for.
+        stats: Vec<String>,
     }
 
     impl ProbeProvider {
@@ -542,6 +705,7 @@ mod tests {
                 stat,
                 cds: vec![],
                 connect_takes: Duration::ZERO,
+                stats: vec![],
             }
         }
     }
@@ -559,6 +723,9 @@ mod tests {
         }
         async fn connect(&mut self) -> Result<(), ProviderError> {
             tokio::time::sleep(self.connect_takes).await;
+            if matches!(self.stat, StatScript::ConnectFails) {
+                return Err(ProviderError::ConnectionFailed("down".into()));
+            }
             Ok(())
         }
         async fn disconnect(&mut self) -> Result<(), ProviderError> {
@@ -618,6 +785,7 @@ mod tests {
             Err(ProviderError::NotSupported("move".into()))
         }
         async fn stat(&mut self, p: &str) -> Result<RemoteEntry, ProviderError> {
+            self.stats.push(p.to_string());
             match self.stat {
                 StatScript::Dir => {
                     let mut entry = RemoteEntry::directory("dav".into(), p.into());
@@ -668,6 +836,7 @@ mod tests {
         let mut profile = serde_json::json!({
             "id": "srv_probe",
             "providerId": "jianguoyun",
+            "protocol": "webdav",
             "host": "https://dav.jianguoyun.com/dav",
             "username": "a@b.c",
             "initialPath": "/dav/",
@@ -678,6 +847,70 @@ mod tests {
             }
         }
         profile
+    }
+
+    /// The default port of the resolved scheme is not spelled out: the
+    /// spellings of one endpoint compare equal, a non-default port stays
+    /// distinct (review on #1712).
+    #[test]
+    fn the_default_port_is_not_part_of_the_endpoint() {
+        let url = |host: &str, port: Option<u64>, scheme: Option<&str>| {
+            endpoint_url(Some(host), port, scheme).unwrap()
+        };
+        // `https://host/dav`, `https://host:443/dav` and a bare `host/dav`
+        // on port 443 with https are one endpoint.
+        assert_eq!(
+            url("https://dav.example.test/dav", None, None),
+            "https://dav.example.test/dav"
+        );
+        assert_eq!(
+            url("https://dav.example.test:443/dav", None, None),
+            "https://dav.example.test/dav"
+        );
+        assert_eq!(
+            url("dav.example.test/dav", Some(443), Some("https")),
+            "https://dav.example.test/dav"
+        );
+        assert_eq!(
+            url("dav.example.test/dav", None, None),
+            "https://dav.example.test/dav"
+        );
+        // The port spelled inside a schemeless host folds the same way.
+        assert_eq!(
+            url("dav.example.test:443/dav", Some(443), Some("https")),
+            "https://dav.example.test/dav"
+        );
+        // http's default is 80, not 443.
+        assert_eq!(
+            url("http://dav.example.test:80/dav", None, None),
+            "http://dav.example.test/dav"
+        );
+        assert_eq!(
+            url("dav.example.test/dav", Some(80), Some("http")),
+            "http://dav.example.test/dav"
+        );
+        // A non-default port is another endpoint, spelled or bare.
+        assert_eq!(
+            url("https://dav.example.test:8443/dav", None, None),
+            "https://dav.example.test:8443/dav"
+        );
+        assert_eq!(
+            url("dav.example.test/dav", Some(8443), Some("https")),
+            "https://dav.example.test:8443/dav"
+        );
+        assert_ne!(
+            url("dav.example.test/dav", Some(8443), Some("https")),
+            url("https://dav.example.test/dav", None, None)
+        );
+        // A port that is not the scheme's default stays spelled out.
+        assert_eq!(
+            url("http://dav.example.test:443/dav", None, None),
+            "http://dav.example.test:443/dav"
+        );
+        assert_eq!(
+            url("dav.example.test/dav", Some(443), Some("http")),
+            "http://dav.example.test:443/dav"
+        );
     }
 
     /// An edit that moves a profile to another server URL or user drops the
@@ -805,6 +1038,14 @@ mod tests {
         }))));
         assert!(!needs_probe(&candidate(serde_json::json!({
             "providerId": "webdav"
+        }))));
+        // The probe is a WebDAV `stat`: another protocol carrying the
+        // Jianguoyun provider id (an edited `.aeroftp` import) never probes.
+        assert!(!needs_probe(&candidate(serde_json::json!({
+            "protocol": "sftp"
+        }))));
+        assert!(!needs_probe(&candidate(serde_json::json!({
+            "protocol": ""
         }))));
     }
 
@@ -955,7 +1196,9 @@ mod tests {
             let wrote = tokio::time::timeout(Duration::from_secs(5), wrote_rx)
                 .await
                 .expect("the answer's write never finished after the lock was free");
-            assert_eq!(wrote.unwrap(), Some(false));
+            // The order was not established while the write waited, so the
+            // stored "present" answer is the one the settle reports.
+            assert_eq!(wrote.unwrap(), Some(true));
             // The write goes on on its own thread past the settle's wait
             // (`RECORD_WAIT`) and lands once the lock is free.
             let landed = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1163,8 +1406,10 @@ mod tests {
 
     /// A prompt, certain answer while another writer holds the profile list:
     /// the connect (the CLI's and the MCP pool's foreground settle) waits for
-    /// the write at most [`RECORD_WAIT`], goes on with its answer marked
-    /// unsaved, and the write lands once the list is free (review on #1712).
+    /// the write at most [`RECORD_WAIT`], goes on with the stored answer
+    /// marked unsaved (the uncommitted one is not applied while the order is
+    /// unestablished), and the write lands once the list is free
+    /// (review on #1712).
     #[test]
     fn a_held_profile_list_delays_the_connect_at_most_the_record_wait() {
         if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
@@ -1203,8 +1448,11 @@ mod tests {
                 waited >= RECORD_WAIT && waited < Duration::from_millis(250),
                 "{waited:?}"
             );
-            assert_eq!(settled.answer, Some(false));
-            assert_eq!(mine[FIELD], Value::from("absent"));
+            // No generation moved while the write waited, so the order is
+            // not established: the connect opens with the stored answer,
+            // not the uncommitted one (review on #1712).
+            assert_eq!(settled.answer, Some(true));
+            assert_eq!(mine[FIELD], Value::from("present"));
             assert!(settled.unsaved.is_some(), "{settled:?}");
             drop(held);
             let landed = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1219,6 +1467,99 @@ mod tests {
             })
             .await;
             assert!(landed.is_ok(), "the certain answer never landed");
+        });
+        CredentialStore::clear_cache();
+    }
+
+    /// The deferred write is bound to the vault generation it was reopened
+    /// under (review on #1712): with the profile list held past
+    /// [`RECORD_WAIT`], releasing it while the vault stays open still saves
+    /// the answer; locking the vault first makes the queued write fail and
+    /// the profile keeps its stored answer.
+    #[test]
+    fn a_deferred_write_is_refused_once_the_vault_locked() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "jianguoyun_dav_folder::tests::a_deferred_write_is_refused_once_the_vault_locked",
+        ) {
+            return;
+        }
+        let _guard = users::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic dav generation fixture").unwrap();
+        CredentialStore::unlock_with_master("synthetic dav generation fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        let stored_field = |store: &CredentialStore| {
+            let raw = store.get("config_server_profiles").unwrap();
+            let profiles: Vec<Value> = serde_json::from_str(&raw).unwrap();
+            profiles[0].get(FIELD).cloned().unwrap_or(Value::Null)
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // The list lock frees while the vault stays open: the certain
+            // answer still lands.
+            let profile = candidate(serde_json::json!({ FIELD: "present" }));
+            store
+                .store(
+                    "config_server_profiles",
+                    &serde_json::to_string(&vec![profile.clone()]).unwrap(),
+                )
+                .unwrap();
+            let held =
+                users::ProfileListLock::acquire_for_path(&users::cli_db_path().unwrap()).unwrap();
+            let mut provider = ProbeProvider::scripted(StatScript::Missing);
+            let mut mine = profile.clone();
+            let settled = settle_on(&mut provider, &store, None, &mut mine).await;
+            assert!(settled.unsaved.is_some(), "{settled:?}");
+            // The order was not established: the stored "present" answer is
+            // kept, the uncommitted "absent" is not applied.
+            assert_eq!(settled.answer, Some(true));
+            assert_eq!(mine[FIELD], Value::from("present"));
+            drop(held);
+            let landed = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if stored_field(&store) == Value::from("absent") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(
+                landed.is_ok(),
+                "the answer never landed with the vault open"
+            );
+
+            // The vault is locked while the list lock is still held: the
+            // queued write is refused and the profile keeps "present".
+            let profile = candidate(serde_json::json!({ FIELD: "present" }));
+            store
+                .store(
+                    "config_server_profiles",
+                    &serde_json::to_string(&vec![profile.clone()]).unwrap(),
+                )
+                .unwrap();
+            let held =
+                users::ProfileListLock::acquire_for_path(&users::cli_db_path().unwrap()).unwrap();
+            let mut provider = ProbeProvider::scripted(StatScript::Missing);
+            let mut mine = profile.clone();
+            // The write store `reopen`s inside `settle_on` and captures the
+            // vault generation while the vault is still open.
+            let settled = settle_on(&mut provider, &store, None, &mut mine).await;
+            assert!(settled.unsaved.is_some(), "{settled:?}");
+            assert_eq!(settled.answer, Some(true));
+            assert_eq!(mine[FIELD], Value::from("present"));
+            // Locking the vault while the write still waits on the list
+            // lock invalidates the generation the deferred write captured.
+            CredentialStore::clear_cache();
+            drop(held);
+            // Give the queued write time to reach the vault, then check the
+            // stored answer never moved.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(stored_field(&store), Value::from("present"));
         });
         CredentialStore::clear_cache();
     }
@@ -1254,6 +1595,84 @@ mod tests {
         assert_eq!(settled.answer, Some(true));
         assert_eq!(mine[FIELD], Value::from("present"));
         assert!(!settled.moved && settled.unsaved.is_none());
+        CredentialStore::clear_cache();
+    }
+
+    /// A probe whose write is still queued past [`RECORD_WAIT`] does not
+    /// open with its uncommitted answer (review on #1712): the bounded
+    /// generation check finds the answer recorded first and the connect
+    /// opens with it; when no winner can be established the profile keeps
+    /// the answer it was read with. The write that lands before the
+    /// deadline is pinned by `a_probe_that_lost_opens_with_the_winning_answer`.
+    #[test]
+    fn a_late_probe_write_opens_with_the_winning_or_stored_answer() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "jianguoyun_dav_folder::tests::a_late_probe_write_opens_with_the_winning_or_stored_answer",
+        ) {
+            return;
+        }
+        let _guard = users::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic dav late fixture").unwrap();
+        CredentialStore::unlock_with_master("synthetic dav late fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        let stored_field = |store: &CredentialStore| {
+            let raw = store.get("config_server_profiles").unwrap();
+            let profiles: Vec<Value> = serde_json::from_str(&raw).unwrap();
+            profiles[0].get(FIELD).cloned().unwrap_or(Value::Null)
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Probe B records "absent" first; probe A read the profile
+            // before that write, saw "present", and its write is held past
+            // RECORD_WAIT on the list lock. The generation check finds the
+            // winner: A opens with "absent".
+            let profile = candidate(serde_json::json!({}));
+            store
+                .store(
+                    "config_server_profiles",
+                    &serde_json::to_string(&vec![profile.clone()]).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(record(&store, None, &profile, false), Ok(Recorded::Written));
+            let held =
+                users::ProfileListLock::acquire_for_path(&users::cli_db_path().unwrap()).unwrap();
+            let mut provider = ProbeProvider::scripted(StatScript::Dir);
+            let mut mine = profile.clone();
+            let settled = settle_on(&mut provider, &store, None, &mut mine).await;
+            assert!(settled.unsaved.is_some(), "{settled:?}");
+            assert_eq!(settled.answer, Some(false));
+            assert_eq!(mine[FIELD], Value::from("absent"));
+            drop(held);
+            // A's queued write lands as Superseded; the stored answer stays.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(stored_field(&store), Value::from("absent"));
+
+            // No winner: the stored generation never moved, so the order
+            // is not established and A's uncommitted "present" is not
+            // applied - the profile keeps the answer it was read with.
+            let profile = candidate(serde_json::json!({}));
+            store
+                .store(
+                    "config_server_profiles",
+                    &serde_json::to_string(&vec![profile.clone()]).unwrap(),
+                )
+                .unwrap();
+            let held =
+                users::ProfileListLock::acquire_for_path(&users::cli_db_path().unwrap()).unwrap();
+            let mut provider = ProbeProvider::scripted(StatScript::Dir);
+            let mut mine = profile.clone();
+            let settled = settle_on(&mut provider, &store, None, &mut mine).await;
+            assert!(settled.unsaved.is_some(), "{settled:?}");
+            assert_eq!(settled.answer, None);
+            assert!(mine.get(FIELD).is_none(), "{mine}");
+            assert_eq!(stored_field(&store), Value::Null);
+            drop(held);
+        });
         CredentialStore::clear_cache();
     }
 
@@ -1359,6 +1778,53 @@ mod tests {
         CredentialStore::clear_cache();
     }
 
+    /// A record of another protocol that carries the Jianguoyun provider id
+    /// (an edited `.aeroftp` import) is never probed: the gate requires the
+    /// WebDAV protocol, so `settle` leaves the provider untouched, stores no
+    /// `jianguoyunDavFolder` answer and applies none; the WebDAV record with
+    /// the same shape still is probed and recorded (review on #1712).
+    #[tokio::test]
+    async fn an_sftp_record_is_never_probed() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "jianguoyun_dav_folder::tests::an_sftp_record_is_never_probed",
+        ) {
+            return;
+        }
+        let _guard = users::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic dav protocol fixture").unwrap();
+        CredentialStore::unlock_with_master("synthetic dav protocol fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        let sftp = candidate(serde_json::json!({ "protocol": "sftp" }));
+        let webdav = candidate(serde_json::json!({}));
+        store
+            .store(
+                "config_server_profiles",
+                &serde_json::to_string(&vec![webdav.clone()]).unwrap(),
+            )
+            .unwrap();
+        // The SFTP record: `settle` returns before the provider is asked,
+        // so no `stat` runs and no answer is stored or applied.
+        let mut provider = ProbeProvider::scripted(StatScript::Dir);
+        let mut profile = sftp.clone();
+        let settled = settle_on(&mut provider, &store, None, &mut profile).await;
+        assert_eq!(settled, Settled::default());
+        assert!(provider.stats.is_empty(), "{:?}", provider.stats);
+        assert_eq!(profile, sftp);
+        let raw = store.get("config_server_profiles").unwrap();
+        let stored: Vec<Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(stored, vec![webdav.clone()]);
+        // Control: the WebDAV record with the same shape is probed and its
+        // certain answer is recorded.
+        let mut provider = ProbeProvider::scripted(StatScript::Dir);
+        let mut profile = webdav.clone();
+        let settled = settle_on(&mut provider, &store, None, &mut profile).await;
+        assert_eq!(settled.answer, Some(true));
+        assert_eq!(provider.stats, vec!["/dav".to_string()]);
+        assert_eq!(profile[FIELD], Value::from("present"));
+        CredentialStore::clear_cache();
+    }
+
     /// A probe whose saved profile moved to another endpoint while it ran
     /// reports the move: its answer is applied to the connection that opened
     /// the old endpoint and is never stored on the profile that now names
@@ -1422,7 +1888,7 @@ mod tests {
                 store: &CredentialStore,
                 stat: StatScript,
                 field: Option<&str>,
-            ) -> (Option<bool>, Value, Option<String>) {
+            ) -> (Option<bool>, Value, Option<String>, ProbeProvider) {
                 let mut profile = candidate(serde_json::json!({}));
                 if let Some(field) = field {
                     profile[FIELD] = Value::from(field);
@@ -1443,31 +1909,41 @@ mod tests {
                     .get(FIELD)
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                (got, profile, stored)
+                (got, profile, stored, provider)
             }
 
             // Certain answers: recorded and applied. A directory is "present";
             // a regular file named `dav` and a NotFound are both "absent".
-            let (got, profile, stored) = run(&store, StatScript::Dir, None).await;
+            let (got, profile, stored, _) = run(&store, StatScript::Dir, None).await;
             assert_eq!(got, Some(true));
             assert_eq!(profile[FIELD], Value::from("present"));
             assert_eq!(stored.as_deref(), Some("present"));
             for stat in [StatScript::File, StatScript::Missing] {
-                let (got, profile, stored) = run(&store, stat, Some("present")).await;
+                let (got, profile, stored, _) = run(&store, stat, Some("present")).await;
                 assert_eq!(got, Some(false));
                 assert_eq!(profile[FIELD], Value::from("absent"));
                 assert_eq!(stored.as_deref(), Some("absent"));
             }
 
+            // A connect failure: the `stat` is never reached and no answer
+            // is written or applied, a stored "present" stays "present".
+            {
+                let (got, profile, stored, provider) =
+                    run(&store, StatScript::ConnectFails, Some("present")).await;
+                assert_eq!(got, None);
+                assert_eq!(profile[FIELD], Value::from("present"));
+                assert_eq!(stored.as_deref(), Some("present"));
+                assert!(provider.stats.is_empty(), "{:?}", provider.stats);
+            }
+
             // An error answer: nothing recorded, nothing applied, a stored
             // "present" stays "present".
             for stat in [
-                StatScript::ConnectFails,
                 StatScript::AuthFails,
                 StatScript::ServerFails,
                 StatScript::TimesOut,
             ] {
-                let (got, profile, stored) = run(&store, stat, Some("present")).await;
+                let (got, profile, stored, _) = run(&store, stat, Some("present")).await;
                 assert_eq!(got, None);
                 assert_eq!(profile[FIELD], Value::from("present"));
                 assert_eq!(stored.as_deref(), Some("present"));
@@ -1518,5 +1994,55 @@ mod tests {
             assert!(profiles[0].get(FIELD).is_none());
             assert!(other.get(FIELD).is_none());
         });
+    }
+
+    /// A missing profile list and a failed read of it are different
+    /// outcomes: with no `config_server_profiles` ever saved the answer is
+    /// `Moved` (no profile names the endpoint), while a vault that cannot
+    /// decrypt the list is a persistence failure the settle reports as
+    /// `unsaved`, never `moved` (review on #1712).
+    #[tokio::test]
+    async fn a_missing_list_is_moved_but_a_failed_read_is_unsaved() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "jianguoyun_dav_folder::tests::a_missing_list_is_moved_but_a_failed_read_is_unsaved",
+        ) {
+            return;
+        }
+        let _guard = users::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic dav read fixture").unwrap();
+        CredentialStore::unlock_with_master("synthetic dav read fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        let profile = candidate(serde_json::json!({ FIELD: "present" }));
+
+        // No list was ever saved: the answer is about a target no profile
+        // names, the `Moved` outcome.
+        let mut provider = ProbeProvider::scripted(StatScript::Missing);
+        let mut mine = profile.clone();
+        let settled = settle_on(&mut provider, &store, None, &mut mine).await;
+        assert!(settled.moved, "{settled:?}");
+        assert!(settled.unsaved.is_none(), "{settled:?}");
+        assert_eq!(settled.answer, Some(false));
+
+        // A list that exists but cannot be decrypted: the read fails, so
+        // the answer is a persistence failure reported sanitized, not a
+        // moved target.
+        store
+            .store(
+                "config_server_profiles",
+                &serde_json::to_string(&vec![profile.clone()]).unwrap(),
+            )
+            .unwrap();
+        store.corrupt_entry_for_test("config_server_profiles");
+        let mut provider = ProbeProvider::scripted(StatScript::Missing);
+        let mut mine = profile.clone();
+        let settled = settle_on(&mut provider, &store, None, &mut mine).await;
+        assert!(!settled.moved, "{settled:?}");
+        assert_eq!(
+            settled.unsaved.as_deref(),
+            Some("the saved profile list could not be read")
+        );
+        assert_eq!(settled.answer, Some(false));
+        CredentialStore::clear_cache();
     }
 }

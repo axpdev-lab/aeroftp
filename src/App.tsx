@@ -586,7 +586,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, startAndScope } from './utils/legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, sameEndpoint, startAndScope, type ConnectEndpoint } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
 
@@ -922,6 +922,12 @@ const App: React.FC = () => {
   // tab) moves it on, so an open still awaiting stops (`handleCloudTabClick`).
   const quotaConnectionRef = useRef(0);
   const scanInFlightRef = useRef(false); // Synchronous re-entry latch for scanUsedStorage
+  // The start folder each saved-profile connect opened, by profile id and
+  // the endpoint it connected to: the used-storage scan reads it instead of
+  // recomputing the Jianguoyun `dav` answer from the saved profile, which
+  // another writer may have changed since the connect (review on #1712). A
+  // reconnect recaptures it; a disconnect clears it.
+  const liveScanRootsRef = useRef(new Map<string, { endpoint: ConnectEndpoint; root: string }>());
   const [remoteSearchQuery, setRemoteSearchQuery] = useState('');
   const [remoteSearchResults, setRemoteSearchResults] = useState<RemoteFile[] | null>(null);
   const [showRemoteSearchBar, setShowRemoteSearchBar] = useState(false);
@@ -4388,12 +4394,21 @@ const App: React.FC = () => {
         profileId = prof.id;
         if (prof.initialPath) {
           const resolved = resolveUsernameTemplate(prof.initialPath, cp.username);
+          // The folder this connection opened, captured at connect: the
+          // stored `dav` answer may have changed since (another writer
+          // recorded one), and recomputing from it would scan a folder the
+          // connection never opened (review on #1712). A capture counts
+          // only for the profile and endpoint this connection names.
+          const captured = liveScanRootsRef.current.get(prof.id);
+          const openedRoot = captured && sameEndpoint(captured.endpoint, connectEndpoint(cp))
+            ? captured.root
+            : undefined;
           scanRoot = usedScanRoot({
             ...scanRootArgs,
             // The start folder the connection opens, `/` for a stripped root:
             // falling back to the legacy path scanned the root a second time
             // below itself (`/remote.php/dav/files/<user>/` twice).
-            profileRoot: liveProfileScanRoot(resolved ?? prof.initialPath, prof, cp),
+            profileRoot: openedRoot ?? liveProfileScanRoot(resolved ?? prof.initialPath, prof, cp),
           });
         }
         const m = prof.options?.manualTotalBytes;
@@ -9580,6 +9595,15 @@ const App: React.FC = () => {
         const providerReceipt: ConnectReceipt = { phase: connectPhase };
         await connectUnderRow(connectingLogId, () => runConnect('provider_connect', providerParams, undefined, providerReceipt, heldProbeToken));
         const providerReplacedAt = providerReceipt.mark!;
+        // The start folder this connection opened, for the used-storage
+        // scan: it must not be recomputed from a `dav` answer another
+        // writer may have changed since (review on #1712).
+        if (effectiveParams.savedServerId) {
+          liveScanRootsRef.current.set(effectiveParams.savedServerId, {
+            endpoint: connectEndpoint(effectiveParams),
+            root: resolvedRemoteDir || '/',
+          });
+        }
         // 2FA accepted: clear the saved-secret auto-retry budget (issue #128).
         totpRetryCountRef.current = 0;
         if (connectingLogId) humanLog.updateEntry(connectingLogId, { status: 'success', message: t('activity.connected_to', { ip: connIp || connHost, port: String(effectiveParams.port || 443) }) });
@@ -9901,6 +9925,7 @@ const App: React.FC = () => {
       // Close all session tabs on disconnect
       setSessions([]);
       setActiveSessionId(null);
+      liveScanRootsRef.current.clear();
       setAeroVaultOverlaySession(null);
       // Close DevTools panel and clear preview
       setDevToolsOpen(false);
@@ -22447,6 +22472,15 @@ const App: React.FC = () => {
                       const savedProviderReceipt: ConnectReceipt = { phase: connectPhase };
                       await connectUnderRow(savedConnLogId, () => connectScope.step(() => runConnect('provider_connect', providerParams, connectScope, savedProviderReceipt, savedHeldProbeToken)));
                       const savedProviderReplacedAt = savedProviderReceipt.mark!;
+                      // The start folder this connection opened, for the
+                      // used-storage scan, as on the other connect path.
+                      const savedScanProfileId = connectedParams.savedServerId || normalizedParams.savedServerId;
+                      if (savedScanProfileId) {
+                        liveScanRootsRef.current.set(savedScanProfileId, {
+                          endpoint: connectEndpoint(connectedParams),
+                          root: resolvedSavedInitialPath || '/',
+                        });
+                      }
 
                       const isFilenConnect =
                         connectedParams.protocol === 'filen' ||

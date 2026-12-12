@@ -1334,6 +1334,13 @@ enum LegacyKeyMigration {
 pub struct CredentialStore {
     vault_path: PathBuf,
     vault_key: [u8; 32],
+    /// The vault generation a [`Self::reopen`] captured:
+    /// [`Self::store_entry`] refuses the write once the vault was locked or
+    /// reopened since then, so a deferred write cannot outlive the
+    /// authorization it was made under (review on #1712). `None` for the
+    /// cache handle itself and for `from_verified_key` scoped stores,
+    /// which name no generation.
+    vault_generation: Option<u64>,
 }
 
 /// Read-only health snapshot of the credential vault, produced by
@@ -1982,16 +1989,19 @@ impl CredentialStore {
         Some(Self {
             vault_path: path.clone(),
             vault_key: *key,
+            vault_generation: None,
         })
     }
 
     /// A second handle on the same open vault, for a write that runs on
     /// another thread (the Jianguoyun `dav` answer's record): its own key
-    /// copy, wiped when it drops.
+    /// copy, wiped when it drops, bound to the vault generation captured
+    /// now so a vault locked before the deferred write commits refuses it.
     pub(crate) fn reopen(&self) -> Self {
         Self {
             vault_path: self.vault_path.clone(),
             vault_key: self.vault_key,
+            vault_generation: Some(Self::cache_generation()),
         }
     }
 
@@ -2135,6 +2145,7 @@ impl CredentialStore {
         Self {
             vault_path: vault_path.to_path_buf(),
             vault_key: *vault_key,
+            vault_generation: None,
         }
     }
 
@@ -2920,6 +2931,30 @@ impl CredentialStore {
         }
         // Read under the lock, so a write of another process is never lost.
         let guard = VaultWriteGuard::acquire(Self::lock_dir(&self.vault_path)?)?;
+        // A store `reopen`ed for a deferred write is bound to the vault
+        // generation it captured: VAULT_CACHE is the innermost lock and is
+        // held from the check through the write, so a lock or a reopen of
+        // the vault cannot move the generation mid-commit and the stale key
+        // never writes (review on #1712).
+        let _cache = if self.vault_generation.is_some() {
+            Some(lock_vault_cache().map_err(|_| {
+                CredentialError::Encryption("the vault state could not be checked".to_string())
+            })?)
+        } else {
+            None
+        };
+        if let Some(captured) = self.vault_generation {
+            let cache = _cache.as_ref().expect("cache lock for a bound store");
+            let still_open = Self::cache_generation() == captured
+                && cache
+                    .as_ref()
+                    .is_some_and(|(path, _)| path == &self.vault_path);
+            if !still_open {
+                return Err(CredentialError::Encryption(
+                    "the vault was locked or reopened; the deferred write is refused".to_string(),
+                ));
+            }
+        }
         let mut vault = Self::read_vault(&self.vault_path)?;
         Self::ensure_vault_opens_with(&vault, &self.vault_key)?;
         let nonce = crate::crypto::random_bytes(12);

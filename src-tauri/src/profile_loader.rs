@@ -388,6 +388,10 @@ pub fn profile_start_and_scope(profile: &serde_json::Value) -> StartAndScope {
 /// encrypted folder bound as "keep written", whatever
 /// `jianguoyunDavFolder` says: the connect then asks the server whether a
 /// real `dav` folder exists (`jianguoyun_dav_folder::settle_before_connect`).
+/// Only a WebDAV profile is probed: the answer is a WebDAV `stat` on `/dav`,
+/// and a record of another protocol that happens to carry the Jianguoyun
+/// provider id (an edited `.aeroftp` import) would store a WebDAV answer its
+/// connection never uses, or worse move its start folder (review on #1712).
 pub(crate) fn profile_needs_jianguoyun_dav_probe(profile: &serde_json::Value) -> bool {
     let text = |pointer: &str| {
         profile
@@ -395,6 +399,9 @@ pub(crate) fn profile_needs_jianguoyun_dav_probe(profile: &serde_json::Value) ->
             .and_then(|v| v.as_str())
             .unwrap_or("")
     };
+    if ProviderType::from_lowercase(text("/protocol")) != Some(ProviderType::WebDav) {
+        return false;
+    }
     let username = text("/username");
     let filled =
         crate::connection_manifest::expand_username_in_path(text("/initialPath"), username)

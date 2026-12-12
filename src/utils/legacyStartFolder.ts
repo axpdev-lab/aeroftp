@@ -203,6 +203,33 @@ export const connectEndpoint = (
 });
 
 /**
+ * The authority without its port when the port is the scheme's default
+ * (`:443` on `https`, `:80` on `http`), as `without_default_port` in Rust:
+ * the connection opens the same URL with or without it, so the canonical
+ * form drops it. Any other port, and every port of another scheme, stays.
+ */
+const withoutDefaultPort = (authority: string, scheme: string): string => {
+    const dflt = scheme === 'http' ? 80 : scheme === 'https' ? 443 : null;
+    if (dflt === null) return authority;
+    const at = authority.lastIndexOf('@') + 1;
+    const prefix = authority.slice(0, at);
+    const hostport = authority.slice(at);
+    let colon = -1;
+    if (hostport.startsWith('[')) {
+        const close = hostport.indexOf(']');
+        if (close >= 0 && hostport[close + 1] === ':') colon = close + 1;
+    } else {
+        colon = hostport.lastIndexOf(':');
+    }
+    if (colon < 0) return authority;
+    const port = hostport.slice(colon + 1);
+    if (/^\d+$/.test(port) && Number(port) === dflt) {
+        return prefix + hostport.slice(0, colon);
+    }
+    return authority;
+};
+
+/**
  * The URL a WebDAV connection to `endpoint` opens, in one canonical
  * spelling; mirrors `jianguoyun_dav_folder::endpoint_url` in Rust. A server
  * URL with a scheme names its own scheme (`webdav`/`dav` read as `http`,
@@ -211,7 +238,10 @@ export const connectEndpoint = (
  * default for the port: `https` for 443, `http` for 80, `auto` for any
  * other) and the port field, missing or zero being 443. The scheme and the
  * host name are folded to lower case; a user name, path or query around them
- * stays as written.
+ * stays as written. A port equal to the resolved scheme's default is not
+ * spelled out, so `https://host/dav`, `https://host:443/dav` and a bare
+ * `host/dav` on port 443 with `https` are one endpoint; `:8443` stays
+ * distinct.
  */
 export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     if (endpoint.host === null) return null;
@@ -232,7 +262,7 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
                 ? 'https'
                 : written;
         const [authority, path] = split(host.slice(schemeAt + 3));
-        return `${scheme}://${authority}${path}`;
+        return `${scheme}://${withoutDefaultPort(authority, scheme)}${path}`;
     }
     const port = endpoint.port || 443;
     const chosen = endpoint.scheme?.toLowerCase();
@@ -240,7 +270,11 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
         ? chosen
         : port === 443 ? 'https' : port === 80 ? 'http' : 'auto';
     const [authority, path] = split(host);
-    return `${scheme}://${authority}:${port}${path}`;
+    const bare = withoutDefaultPort(authority, scheme);
+    const portSuffix = (scheme === 'https' && port === 443) || (scheme === 'http' && port === 80)
+        ? ''
+        : `:${port}`;
+    return `${scheme}://${bare}${portSuffix}${path}`;
 };
 
 /** Whether two endpoints open the same URL as the same user. */

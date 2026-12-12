@@ -255,6 +255,25 @@ describe('resolveSavedKeepWritten', () => {
         await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bound] }, other)).resolves.toBe(true);
     });
 
+    it('reads an explicit default port as the omitted one, a non-default port as another endpoint', async () => {
+        const stored = { ...davProfile, jianguoyunDavFolder: 'present' as const };
+        const loadProfiles = async () => [stored];
+        // `https://host/dav` and `https://host:443/dav` open the same
+        // service, and so does a bare host on port 443 with https.
+        const explicit443 = { host: 'https://dav.jianguoyun.com:443/dav', port: null, scheme: null, username: 'a@b.c' };
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, explicit443)).resolves.toBe(true);
+        const bare443 = connectEndpoint({ server: 'dav.jianguoyun.com/dav', port: 443, username: 'a@b.c' });
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, bare443)).resolves.toBe(true);
+        // A non-default port is another endpoint, spelled or bare.
+        const explicit8443 = { host: 'https://dav.jianguoyun.com:8443/dav', port: null, scheme: null, username: 'a@b.c' };
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, explicit8443)).resolves.toBe(false);
+        const bare8443 = connectEndpoint({ server: 'dav.jianguoyun.com/dav', port: 8443, username: 'a@b.c' });
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, bare8443)).resolves.toBe(false);
+        // http's default is 80, not 443.
+        const http80 = { host: 'http://dav.jianguoyun.com:80/dav', port: null, scheme: null, username: 'a@b.c' };
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, http80)).resolves.toBe(false);
+    });
+
     it('reads a settle that never answers as unknown at the limit, so the connect goes on', async () => {
         vi.useFakeTimers();
         try {

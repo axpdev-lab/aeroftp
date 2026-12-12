@@ -14091,6 +14091,86 @@ mod tests {
         );
     }
 
+    /// The GUI edit `https://files.example.test/one/dav` to
+    /// `files.example.test/one/dav` on port 443 opens the same WebDAV
+    /// endpoint, so the stored `dav` answer stays and an uncertain probe
+    /// still opens the real `/dav/` folder; a port that really moves the
+    /// endpoint (8443) still drops it (review on #1712).
+    #[test]
+    fn a_legacy_store_write_to_an_equal_default_port_spelling_keeps_the_dav_answer() {
+        let _env = crate::test_env::lock();
+        let _guard = test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _root = LegacyStoreDataRoot::new(dir.path());
+        let (db, _account_a, account_b) = readonly_active_account_db(&test_root());
+        let vault_path = dir.path().join("vault.db");
+        CredentialStore::write_test_vault(&vault_path, &test_root());
+        CredentialStore::cache_vault(vault_path.clone(), test_root());
+        let store = CredentialStore::from_verified_key(&vault_path, &test_root());
+        let profile = |id: &str, host: &str, port: Option<u64>| {
+            let mut p = json!({"id": id, "name": "Dav", "providerId": "jianguoyun",
+                   "protocol": "webdav", "host": host, "username": "a@b.c",
+                   "initialPath": "/dav/", "jianguoyunDavFolder": "present"});
+            if let Some(port) = port {
+                p["port"] = json!(port);
+            }
+            p
+        };
+        let held = vec![
+            profile("srv_dav", "https://files.example.test/one/dav", None),
+            profile("srv_dav2", "https://files.example.test/two/dav", None),
+        ];
+        store
+            .store(LEGACY_PROFILES_BLOB, &serde_json::to_string(&held).unwrap())
+            .unwrap();
+        // The GUI edit: the scheme URL becomes a bare host on the default
+        // port for one profile, on a real other port for the other.
+        let written = store_legacy_server_profiles_at(
+            &store,
+            &db,
+            vec![
+                profile("srv_dav", "files.example.test/one/dav", Some(443)),
+                profile("srv_dav2", "files.example.test/two/dav", Some(8443)),
+            ],
+            Some(held),
+            Some(account_b),
+            None,
+        );
+        let blob = store.get(LEGACY_PROFILES_BLOB).unwrap();
+        restore_write_bit(&db);
+        CredentialStore::clear_cache();
+        let written = written.unwrap();
+        assert_eq!(
+            written[0].get("jianguoyunDavFolder"),
+            Some(&json!("present")),
+            "{}",
+            written[0]
+        );
+        // An uncertain probe keeps the written start: the profile still
+        // opens the real `/dav/` folder.
+        assert_eq!(
+            crate::profile_loader::profile_start_and_scope(&written[0]).start,
+            "/dav/"
+        );
+        assert!(
+            written[1].get("jianguoyunDavFolder").is_none(),
+            "{}",
+            written[1]
+        );
+        let stored: Vec<Value> = serde_json::from_str(&blob).unwrap();
+        assert_eq!(
+            stored[0].get("jianguoyunDavFolder"),
+            Some(&json!("present")),
+            "{}",
+            stored[0]
+        );
+        assert!(
+            stored[1].get("jianguoyunDavFolder").is_none(),
+            "{}",
+            stored[1]
+        );
+    }
+
     /// The legacy-store write is bound to the account its read captured:
     /// with the partition unreachable but its active account readable, a
     /// list read under A is refused once B is active, and a list read with
