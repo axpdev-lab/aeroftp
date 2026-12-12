@@ -42,7 +42,7 @@ vi.mock('./ServerCard', () => ({ ServerCard: () => null }));
 vi.mock('./MyServersTable', () => ({ MyServersTable: () => null }));
 vi.mock('./MyServersTableFooter', () => ({ MyServersTableFooter: () => null }));
 let root: Root; let host: HTMLDivElement; let connector: ProfileConnector;
-const connect = vi.fn(async () => 'connected' as const);
+const connect = vi.fn(async (..._args: unknown[]) => 'connected' as const);
 beforeEach(() => {
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
     localStorage.clear(); connect.mockClear(); state.invoke.mockReset().mockImplementation(async name =>
@@ -64,6 +64,9 @@ async function until(check: () => boolean) {
     }
 }
 it('stops the actual saved-profile handler while its credential read is pending', async () => {
+    // SFTP keeps the page-side password read (`savedPasswordStaysInRust` is
+    // false for SSH protocols), so the read this test pends on still happens.
+    state.profiles[0].protocol = 'sftp';
     let release!: (value: string) => void;
     state.invoke.mockImplementation(name => name === 'get_credential' ? new Promise(resolve => { release = resolve; }) : Promise.resolve(undefined));
     await mount(); const scope = new ConnectScope(); let pending!: ReturnType<ProfileConnector>;
@@ -112,6 +115,8 @@ it('prevents OAuth key continuations from opening authentication after Stop', as
     expect(connect).not.toHaveBeenCalled();
 });
 it('checks account changes after the actual credential wait without exposing the secret', async () => {
+    // SFTP keeps the page-side password read, as above.
+    state.profiles[0].protocol = 'sftp';
     let release!: (value: string) => void;
     state.invoke.mockImplementation(name => name === 'get_credential' ? new Promise(resolve => { release = resolve; }) : Promise.resolve(undefined));
     await mount(); let pending!: ReturnType<ProfileConnector>;
@@ -164,4 +169,21 @@ it.each([['an OAuth', 'dropbox', 'oauth2_connect'], ['a 4shared', 'fourshared', 
     const [, , , signInMark] = connect.mock.calls[0] as unknown as [unknown, unknown, unknown, { replacements: number }];
     expect(signInMark).toEqual({ replacements: 5, confirmations: 0 });
     expect(replacements).toBe(6);
+});
+it('connects a saved S3 profile without reading its password, leaving it to Rust', async () => {
+    state.profiles[0] = { ...state.profiles[0], protocol: 's3', providerId: 's3', host: 's3.example.test' };
+    await mount();
+    await act(async () => { await connector('fixture', new ConnectScope()); });
+    expect(connect).toHaveBeenCalledOnce();
+    expect(connect.mock.calls[0][0]).toMatchObject({ password: '', useSavedCredential: true, savedServerId: 'fixture' });
+    expect(state.invoke.mock.calls.map(([name]) => name)).not.toContain('get_credential');
+});
+it('still reads and sends the saved password of an SFTP profile', async () => {
+    state.profiles[0].protocol = 'sftp';
+    state.invoke.mockImplementation(name => name === 'get_credential' ? Promise.resolve('saved-secret') : Promise.resolve(undefined));
+    await mount();
+    await act(async () => { await connector('fixture', new ConnectScope()); });
+    expect(connect).toHaveBeenCalledOnce();
+    expect(connect.mock.calls[0][0]).toMatchObject({ password: 'saved-secret', savedServerId: 'fixture', useSavedCredential: false });
+    expect(state.invoke.mock.calls.map(([name]) => name)).toContain('get_credential');
 });

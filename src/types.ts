@@ -569,6 +569,7 @@ export interface ConnectionParams {
   displayName?: string; // Custom name for tab display
   providerId?: string; // Registry provider ID for logo display
   savedServerId?: string; // ServerProfile.id when connecting from a saved server (used by Cross-Profile Transfer)
+  useSavedCredential?: boolean; // the password is the saved profile's (savedServerId) and stays in Rust: provider_connect reads it from the vault, so `password` is empty here and nothing keeps it in the page
 }
 
 export interface DownloadParams {

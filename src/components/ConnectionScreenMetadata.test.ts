@@ -47,6 +47,8 @@ import { presetTextReferences, presetTexts, resolvePresetText } from '../provide
 import type { ProviderConfig } from '../providers/types';
 import { BACKEND_SWAP_WAIT_MS, latestSettledBackendSwapToken, swapBackend, useOAuth2, type BackendSwapDetail } from '../hooks/useOAuth2';
 import { connectStartFolder } from '../utils/usernameTemplate';
+import { savedAccountStamp } from '../utils/savedAccountStamps';
+import { savedPasswordStaysInRust } from '../utils/savedCredentialConnect';
 import { IntroHub } from './IntroHub/IntroHub';
 import { fixture, local, LOCAL } from './appTransfers.testkit';
 import PROVIDER_COMMANDS_RS from '../../src-tauri/src/provider_commands.rs?raw';
@@ -1332,7 +1334,7 @@ async function liveTabChecks() {
     ].join('\n');
     const { code } = await transformWithOxc(source, 'live-tab.ts');
     const params = { protocol: 'ftp', server: 'example.test', username: 'u', password: '' };
-    const target = { params, profileId: null, oauthLogins: 0, overlay: null, aeroVault: null };
+    const target = { params, profileId: null, oauthLogins: 0, accountStamp: '', overlay: null, aeroVault: null };
     class QueuedTargetChangedError extends Error {}
     const ctx = {
         useRef: <T,>(current: T) => ({ current }),
@@ -1355,6 +1357,7 @@ async function liveTabChecks() {
         liveConnectionParams: params,
         accountKeysDiffer: () => false,
         liveProfileId: () => null,
+        savedAccountStamp,
         isOAuthProvider: () => false,
         isFourSharedProvider: () => false,
         liveOverlay: () => null,
@@ -1444,7 +1447,7 @@ describe('An AeroCloud open after an abandoned sign-in', () => {
             resolveProfileS3Location: () => ({ endpoint: null, signingRegion: undefined }),
             cloudConfig: { remote_folder: '/sync' },
             cloudPassword: 'dummy-password',
-            cloudFilenApiKey: null,
+            cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
             runConnect,
             scpFallbackConnectParam: () => ({}),
             loadedCertificateCheck: () => true,
@@ -1957,7 +1960,7 @@ describe('Reviewed ownership of a connect', () => {
             quotaConnectionRef: { current: 0 },
             AEROCLOUD_OPEN_SUPERSEDED: 'AEROCLOUD_OPEN_SUPERSEDED', CONNECT_CANCELLED_MARKER: 'CONNECT_CANCELLED',
             cloudServer: { id: 'cloud', providerId: null, host: 'nas.example.test', port: 22, username: 'u', options: {} },
-            cloudServerString: 'ftp.example.test:21', cloudConfig: { remote_folder: '/sync' }, cloudPassword: 'p', cloudFilenApiKey: null,
+            cloudServerString: 'ftp.example.test:21', cloudConfig: { remote_folder: '/sync' }, cloudPassword: 'p', cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
             resolveProfileS3Location: () => ({ endpoint: null, signingRegion: undefined }), scpFallbackConnectParam: () => ({}),
             loadedCertificateCheck: () => true, loadedOption: () => undefined, loadedOptionOn: () => false,
             isSshProtocol: (protocol: string) => protocol === 'sftp', checkSftpHostKey: async () => { await fake.hostKey(); return true; },
@@ -2480,8 +2483,9 @@ describe('Reviewed ownership of a connect', () => {
             CONNECT_SUPERSEDED_MARKER: 'CONNECT_SUPERSEDED', CONNECT_CANCELLED_MARKER: 'CONNECT_CANCELLED',
             isConnectSupersededError: (error: unknown) => error instanceof Error && error.message === 'CONNECT_SUPERSEDED',
             isConnectCancelledError: () => false, isListingCancelled: () => false,
-            loadSavedServerProfiles: async () => [{ id: 'cloud', name: 'nas', protocol: 'webdav', providerId: null, host: 'dav.example.test', port: 443, username: 'u', options: {} }],
-            usesProviderApi: () => true, connectionViaLabel: () => 'WebDAV', isSshProtocol: () => false,
+            loadSavedServerProfiles: async () => [{ id: 'cloud', name: 'nas', protocol: 'sftp', providerId: null, host: 'dav.example.test', port: 443, username: 'u', options: {} }],
+            selectAeroCloudProfile: (servers: { id: string }[]) => servers[0],
+            usesProviderApi: () => true, connectionViaLabel: () => 'WebDAV', isSshProtocol: () => false, savedPasswordStaysInRust,
             // The tab live at A's click is the cloud's own server: the same-server branch.
             isConnected: true, liveConnectionParams: {}, isSameConnection: () => true, normalizeProviderConnectionParams: (params: unknown) => params,
             activeSessionId: 'old-tab', setActiveSessionId: (id: string | null) => { ui.activeSessionId = id; },
@@ -3090,13 +3094,14 @@ describe('The transfer queue after a sign-in put the tab aside', () => {
                 liveConnectionParams: { protocol: 'ftp', server: 'example.test', username: 'u', password: '' },
                 accountKeysDiffer: () => false,
                 liveProfileId: () => null,
+                savedAccountStamp,
                 isOAuthProvider: () => false,
                 isFourSharedProvider: () => false,
                 liveOverlay: () => null,
                 aeroVaultSessionRef: { current: null },
             };
             const fn = new Function(...Object.keys(ctx), `${code}; return queuedTargetProblem;`)(...Object.values(ctx));
-            return fn({ params: { protocol: 'ftp', server: 'example.test', username: 'u', password: '' }, profileId: null, oauthLogins: 0, overlay: null, aeroVault: null });
+            return fn({ params: { protocol: 'ftp', server: 'example.test', username: 'u', password: '' }, profileId: null, oauthLogins: 0, accountStamp: '', overlay: null, aeroVault: null });
         };
         // parkActiveSession sets isConnected(false).
         expect(problem(false)).toBe('transfer.queuedForAnotherServer');

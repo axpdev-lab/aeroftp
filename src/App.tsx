@@ -581,6 +581,8 @@ import { isFilenDesktopBridge, withFilenBridgeCredentialDefaults } from './utils
 import { AEROCLOUD_OPEN_SUPERSEDED, connectionNumberOf, connectionTargetKey, isAeroCloudConnection, isSameConnection, liveSavedServerId, mayReuseForAeroCloud, openAeroCloudFolder, resolveLiveConnectionParams, savedProfileIdOf, selectAeroCloudProfile } from './utils/liveConnection';
 import { QueuedTargetChangedError, type QueuedTarget } from './utils/queuedTarget';
 import { countedOAuthLogin, oauthLoginCount, oauthLoginKey } from './utils/oauthLogins';
+import { noteSavedAccountStamp, savedAccountStamp } from './utils/savedAccountStamps';
+import { savedPasswordStaysInRust } from './utils/savedCredentialConnect';
 import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } from './utils/remoteFolderSizes';
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
@@ -3032,7 +3034,10 @@ const App: React.FC = () => {
       () => invoke<T>(command, { params: { ...params, connectToken: token } })) :
       invoke<T>(command, { params: { ...params, connectToken: token } });
   }, receipt).then((answer) => {
-    if (command === 'provider_connect') showConnectWarnings(answer);
+    if (command === 'provider_connect') {
+      noteSavedAccountStamp(params, answer);
+      showConnectWarnings(answer);
+    }
     return answer;
   }), [cancellableConnect, showConnectWarnings]);
 
@@ -8415,9 +8420,11 @@ const App: React.FC = () => {
     // saved profile options. When connecting from a saved profile the options
     // no longer carry it, so load it from the vault keyed by the profile id.
     // A key typed live into the connection form is still present in options and
-    // takes precedence (covers connect-without-saving).
+    // takes precedence (covers connect-without-saving). A connect whose saved
+    // password stays in Rust (`useSavedCredential`) asks Rust for the key
+    // under the same flag, so the page reads nothing then.
     let filenApiKey = effectiveParams.options?.filen_api_key || null;
-    if (protocol === 'filen' && !filenApiKey && effectiveParams.savedServerId) {
+    if (protocol === 'filen' && !filenApiKey && effectiveParams.savedServerId && effectiveParams.useSavedCredential !== true) {
       try {
         const storedFilenKey = await scopedInvoke<string>('get_credential', { account: `filen_api_key_${effectiveParams.savedServerId}` });
         if (storedFilenKey) filenApiKey = storedFilenKey;
@@ -8439,6 +8446,7 @@ const App: React.FC = () => {
       username: effectiveParams.username,
       password: effectiveParams.password,
       launch_secret: effectiveParams.options?.launchSecret || null,
+      use_saved_credential: effectiveParams.useSavedCredential === true,
       initial_path: initialPath,
       bucket: effectiveParams.options?.bucket,
       region: s3Location.signingRegion,
@@ -9607,6 +9615,8 @@ const App: React.FC = () => {
           options: effectiveParams.options,
           providerId: effectiveParams.providerId,
           savedServerId: effectiveParams.savedServerId,
+          // Kept with the tab: a switch back logs in again and asks Rust anew.
+          useSavedCredential: effectiveParams.useSavedCredential,
         };
         if (await createSession(
           providerName,
@@ -10764,18 +10774,24 @@ const App: React.FC = () => {
         ? `${cloudServer.host}:${cloudServer.port}`
         : cloudServer.host;
 
-      // Load password from OS keyring (localStorage never stores passwords)
+      // Load password from OS keyring (localStorage never stores passwords).
+      // A connect whose saved password stays in Rust asks provider_connect for
+      // it (`use_saved_credential`): the page reads nothing then, not even the
+      // Filen key, which Rust reads under the same flag.
+      const cloudPasswordStaysInRust = savedPasswordStaysInRust(protocol, cloudServer.providerId);
       let cloudPassword = '';
-      try {
-        cloudPassword = await invoke<string>('get_credential', { account: `server_${cloudServer.id}` });
-      } catch (e) {
-        console.warn('Failed to load cloud server credential from keyring:', e);
+      if (!cloudPasswordStaysInRust) {
+        try {
+          cloudPassword = await invoke<string>('get_credential', { account: `server_${cloudServer.id}` });
+        } catch (e) {
+          console.warn('Failed to load cloud server credential from keyring:', e);
+        }
       }
 
       // Issue #230: the Filen CLI API key is stored in the vault, not in the
       // profile options. Load it the same way the password is loaded above.
       let cloudFilenApiKey = cloudServer.options?.filen_api_key || null;
-      if (protocol === 'filen' && !cloudFilenApiKey) {
+      if (protocol === 'filen' && !cloudFilenApiKey && !cloudPasswordStaysInRust) {
         try {
           const storedFilenKey = await invoke<string>('get_credential', { account: `filen_api_key_${cloudServer.id}` });
           if (storedFilenKey) cloudFilenApiKey = storedFilenKey;
@@ -10820,7 +10836,8 @@ const App: React.FC = () => {
             server: cloudServer.host,
             port: cloudServer.port || (isSshProtocol(protocol) ? 22 : 443),
             username: cloudServer.username || '',
-            password: cloudPassword,
+            password: cloudPasswordStaysInRust ? '' : cloudPassword,
+            use_saved_credential: cloudPasswordStaysInRust,
             initial_path: cloudConfig.remote_folder || null,
             bucket: cloudServer.options?.bucket,
             region: cloudS3Location.signingRegion,
@@ -10967,7 +10984,8 @@ const App: React.FC = () => {
       const connParams = {
         server: cloudServerString,
         username: cloudServer.username || '',
-        password: cloudPassword,
+        password: cloudPasswordStaysInRust ? '' : cloudPassword,
+        useSavedCredential: cloudPasswordStaysInRust,
         protocol,
         port: cloudServer.port,
         // Carried so preset-aware UI (the Filen Desktop account-total note in
@@ -11071,8 +11089,16 @@ const App: React.FC = () => {
             // The AeroCloud tab has no session of its own, so
             // with the tab deselected the form state is what names its
             // connection (resolveLiveConnectionParams): give it the cloud's
-            // params, as the reconnect below does.
-            setConnectionParams(connParams);
+            // params, as the reconnect below does. The live login's own
+            // credential identity stays, though: the cloud params describe
+            // the saved profile, and installing their empty saved password
+            // over a typed login would let a queued write bound to the
+            // saved account run on the typed one, whose backend connection
+            // this reuse keeps. A saved-credential login is the login the
+            // cloud params name, so they stand as built.
+            setConnectionParams(liveConnectionParams.useSavedCredential === true
+              ? connParams
+              : { ...connParams, password: liveConnectionParams.password || '', useSavedCredential: liveConnectionParams.useSavedCredential });
           } else {
             logger.debug('The live backend changed while its older connects were cancelled, reconnecting to cloud server...');
           }
@@ -12750,6 +12776,7 @@ const App: React.FC = () => {
     sessionId: activeSessionId,
     connection: connectionNumberOf(liveConnectionParams),
     oauthLogins: oauthLoginCount(oauthLoginKey(liveConnectionParams.protocol, liveProfileId())),
+    accountStamp: savedAccountStamp(liveProfileId(), liveConnectionParams.useSavedCredential === true),
     overlay: liveOverlay(),
     aeroVault: aeroVaultSessionRef.current?.sessionId ?? null,
   }));
@@ -12821,7 +12848,11 @@ const App: React.FC = () => {
     const queuedProtocol = queuedFor.params.protocol as ProviderType | undefined;
     const accountInParams = !queuedProtocol || !(isOAuthProvider(queuedProtocol) || isFourSharedProvider(queuedProtocol));
     const profileMustMatch = queuedFor.profileId !== null || !accountInParams;
+    // For a profile whose password stays in Rust both passwords are empty,
+    // and the account stamp is what tells a changed saved password (a new
+    // login since the batch was queued) apart from the same account.
     if ((liveConnectionParams.password || '') !== (queuedFor.params.password || '')
+      || savedAccountStamp(liveProfileId(), liveConnectionParams.useSavedCredential === true) !== queuedFor.accountStamp
       || accountKeysDiffer(liveConnectionParams, queuedFor.params)
       || (profileMustMatch && liveProfileId() !== queuedFor.profileId)) {
       return 'transfer.queuedForAnotherServer';
@@ -13098,11 +13129,6 @@ const App: React.FC = () => {
       }
 
       // Credential-based providers (FTP/SFTP/S3/WebDAV/API keys…).
-      let password = '';
-      try {
-        password = await getCredentialWithRetry(`server_${profile.id}`);
-      } catch { /* may be key-only or empty */ }
-
       // After the peer early-return, TS narrows `protocol`; keep a wide binding
       // so registry preset rewrites still type-check.
       let proto: ProviderType = protocol;
@@ -13111,6 +13137,17 @@ const App: React.FC = () => {
         if (presetProto && presetProto !== proto) {
           proto = presetProto as ProviderType;
         }
+      }
+
+      // A connect whose saved password stays in Rust asks provider_connect for
+      // it (`use_saved_credential`): the page reads nothing then, not even the
+      // Filen key, which Rust reads under the same flag.
+      const passwordStaysInRust = savedPasswordStaysInRust(proto, profile.providerId);
+      let password = '';
+      if (!passwordStaysInRust) {
+        try {
+          password = await getCredentialWithRetry(`server_${profile.id}`);
+        } catch { /* may be key-only or empty */ }
       }
 
       // Seed local initial dir so connectToFtp lands the dual panel correctly.
@@ -13122,7 +13159,7 @@ const App: React.FC = () => {
       }
 
       let options = profile.options ? { ...profile.options } : undefined;
-      if (proto === 'filen' && options && !options.filen_api_key) {
+      if (proto === 'filen' && options && !options.filen_api_key && !passwordStaysInRust) {
         try {
           const filenKey = await getCredentialWithRetry(`filen_api_key_${profile.id}`);
           if (filenKey) options = { ...options, filen_api_key: filenKey };
@@ -13140,6 +13177,7 @@ const App: React.FC = () => {
         options,
         providerId: profile.providerId,
         savedServerId: profile.id,
+        useSavedCredential: passwordStaysInRust,
       });
       return waitForLiveProfile(profile.id, requireOverlay);
     } catch (e) {
@@ -20100,11 +20138,18 @@ const App: React.FC = () => {
           ...req.options,
           allowScpFallback: match.options?.allowScpFallback ?? req.options?.allowScpFallback,
         };
-        try {
-          const stored = await getCredentialWithRetry(`server_${match.id}`, 2);
-          if (stored) params.password = stored;
-        } catch {
-          // Vault lookup failed or no stored password
+        // A connect whose saved password stays in Rust asks provider_connect
+        // for it (`use_saved_credential`): the page reads nothing then.
+        if (savedPasswordStaysInRust(targetProtocol, match.providerId)) {
+          params.password = '';
+          params.useSavedCredential = true;
+        } else {
+          try {
+            const stored = await getCredentialWithRetry(`server_${match.id}`, 2);
+            if (stored) params.password = stored;
+          } catch {
+            // Vault lookup failed or no stored password
+          }
         }
       }
     }
