@@ -143,6 +143,9 @@ const GLOBAL_SERIALIZATION_KEY: &str = "__aeroftp_global__";
 /// Core MCP server that processes JSON-RPC messages.
 pub struct McpServerCore {
     profiles: Arc<Vec<Value>>,
+    /// The last profiles the live loader read successfully, shared with
+    /// `resources/list` and `resources/read` so both see the same view.
+    profile_view: Arc<resources::ProfileView>,
     vault_error: Option<String>,
     pool: Arc<ConnectionPool>,
     rate_limiter: Arc<RateLimiter>,
@@ -177,6 +180,7 @@ impl McpServerCore {
         );
         Self {
             profiles: Arc::new(profiles),
+            profile_view: Arc::new(resources::ProfileView::new()),
             vault_error,
             pool: Arc::new(pool),
             rate_limiter: Arc::new(rate_limiter),
@@ -317,6 +321,7 @@ impl McpServerCore {
             if let Some(resp) = process_request(
                 req,
                 Arc::clone(&self.profiles),
+                Arc::clone(&self.profile_view),
                 self.vault_error.clone(),
                 Arc::clone(&self.pool),
                 Arc::clone(&self.rate_limiter),
@@ -350,6 +355,7 @@ impl McpServerCore {
         let profile_mutex = self.profile_mutex(&serialization_key).await;
 
         let profiles = Arc::clone(&self.profiles);
+        let profile_view = Arc::clone(&self.profile_view);
         let vault_error = self.vault_error.clone();
         let pool = Arc::clone(&self.pool);
         let rate_limiter = Arc::clone(&self.rate_limiter);
@@ -384,6 +390,7 @@ impl McpServerCore {
             let response_future = Box::pin(process_request(
                 req,
                 profiles,
+                profile_view,
                 vault_error,
                 pool,
                 rate_limiter,
@@ -472,6 +479,7 @@ fn cancelled_request_key(req: &Value) -> Option<String> {
 async fn process_request(
     req: Value,
     profiles: Arc<Vec<Value>>,
+    profile_view: Arc<resources::ProfileView>,
     vault_error: Option<String>,
     pool: Arc<ConnectionPool>,
     rate_limiter: Arc<RateLimiter>,
@@ -565,7 +573,14 @@ async fn process_request(
         }
 
         "resources/list" => {
-            let listed = resources::resource_list(&profiles, &vault_error);
+            // The same live view `resources/read` resolves URIs against
+            // (comment 4893376634): a profile added or removed after startup
+            // is listed or dropped here without a restart. On a failed live
+            // read the last good view is listed, never the startup snapshot
+            // presented as current.
+            let (live_profiles, _stale) =
+                profile_view.current(&profiles, super::load_safe_profiles);
+            let listed = resources::resource_list(&live_profiles, &vault_error);
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -586,7 +601,8 @@ async fn process_request(
             let params = req.get("params").cloned().unwrap_or(json!({}));
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
 
-            match resources::read_resource(uri, &profiles, &vault_error, &pool).await {
+            match resources::read_resource(uri, &profile_view, &profiles, &vault_error, &pool).await
+            {
                 Some((mime, text)) => Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -683,6 +699,7 @@ mod tests {
         process_request(
             req,
             Arc::new(profiles),
+            Arc::new(crate::mcp::resources::ProfileView::new()),
             None,
             Arc::new(ConnectionPool::new(10, Duration::from_secs(300))),
             Arc::new(RateLimiter::new()),
@@ -862,6 +879,123 @@ mod tests {
         assert!(deploy_text.contains("aeroftp_list_servers"));
         assert!(deploy_text.contains("aeroftp_upload_file"));
         assert!(deploy_text.contains("/var/www"));
+    }
+
+    /// `resources/list` enumerates the live profile view, the same one
+    /// `resources/read` resolves URIs against: a profile added after startup
+    /// is listed, and one removed after startup is no longer advertised, all
+    /// without restarting the server (review on #1712, comment 4893376634).
+    #[tokio::test]
+    async fn resources_list_reflects_profiles_added_and_removed_after_startup() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::server::tests::resources_list_reflects_profiles_added_and_removed_after_startup",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        let _guard = crate::user_partitions::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic mcp list fixture").unwrap();
+        CredentialStore::unlock_with_master("synthetic mcp list fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        let one = json!({
+            "id": "srv_one", "name": "One", "protocol": "sftp",
+            "host": "one.example.com", "port": 22, "username": "u",
+        });
+        let two = json!({
+            "id": "srv_two", "name": "Two", "protocol": "sftp",
+            "host": "two.example.com", "port": 22, "username": "u",
+        });
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let user = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let save = |profiles: &Vec<serde_json::Value>| {
+            crate::user_partitions::cli_replace_server_profiles_for_user(&store, user, profiles)
+                .unwrap();
+        };
+        save(&vec![one.clone()]);
+        // The startup snapshot the server was built with holds only `one`.
+        let startup = super::super::load_safe_profiles().unwrap();
+        assert_eq!(startup.len(), 1, "{startup:?}");
+        let profiles = Arc::new(startup);
+        let view = Arc::new(crate::mcp::resources::ProfileView::new());
+        let pool = Arc::new(ConnectionPool::new(10, Duration::from_secs(300)));
+        let limiter = Arc::new(RateLimiter::new());
+        let request = |method: &str, params: serde_json::Value| json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let listed_uris = |response: &serde_json::Value| -> Vec<String> {
+            response["result"]["resources"]
+                .as_array()
+                .expect("resources array")
+                .iter()
+                .filter_map(|r| r["uri"].as_str().map(str::to_string))
+                .collect()
+        };
+        let list = || async {
+            process_request(
+                request("resources/list", json!({})),
+                Arc::clone(&profiles),
+                Arc::clone(&view),
+                None,
+                Arc::clone(&pool),
+                Arc::clone(&limiter),
+                None,
+            )
+            .await
+            .expect("request should return a response")
+        };
+
+        let uris = listed_uris(&list().await);
+        assert!(
+            uris.iter().any(|u| u == "aeroftp://profiles/srv_one"),
+            "{uris:?}"
+        );
+        assert!(
+            !uris.iter().any(|u| u == "aeroftp://profiles/srv_two"),
+            "{uris:?}"
+        );
+
+        // Added after startup: listed on the next `resources/list`.
+        save(&vec![one.clone(), two.clone()]);
+        let uris = listed_uris(&list().await);
+        assert!(
+            uris.iter().any(|u| u == "aeroftp://profiles/srv_one"),
+            "{uris:?}"
+        );
+        assert!(
+            uris.iter().any(|u| u == "aeroftp://profiles/srv_two"),
+            "{uris:?}"
+        );
+
+        // Removed after startup: no longer advertised, and its URI does not
+        // resolve any more.
+        save(&vec![two.clone()]);
+        let uris = listed_uris(&list().await);
+        assert!(
+            !uris.iter().any(|u| u == "aeroftp://profiles/srv_one"),
+            "{uris:?}"
+        );
+        assert!(
+            uris.iter().any(|u| u == "aeroftp://profiles/srv_two"),
+            "{uris:?}"
+        );
+        let read = process_request(
+            request(
+                "resources/read",
+                json!({"uri": "aeroftp://profiles/srv_one"}),
+            ),
+            Arc::clone(&profiles),
+            Arc::clone(&view),
+            None,
+            Arc::clone(&pool),
+            Arc::clone(&limiter),
+            None,
+        )
+        .await
+        .expect("request should return a response");
+        assert_eq!(read["error"]["code"], json!(-32002), "{read}");
+        CredentialStore::clear_cache();
     }
 
     /// A warning a call left for the user (a replace that could not delete

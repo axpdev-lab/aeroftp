@@ -2692,6 +2692,17 @@ fn resolve_profile_keyfile_digest_in_scope(
     scope: &crate::profile_auth::AuthScope<'_>,
     profile_id: &str,
 ) -> Result<Option<[u8; 32]>, String> {
+    // A legacy (`None`) scope captured no account: once an account is
+    // active, a digest read from the shared vault under that scope does not
+    // belong to the connection that captured it, so refuse with
+    // ACCOUNT_CHANGED exactly as the checked legacy secret reads do
+    // (review on #1712, comment 4893376525). A captured account id keeps
+    // reading its own partition across a switch, as its password read does.
+    if scope.user_id.is_none()
+        && crate::user_partitions::cli_get_active_user(scope.store)?.is_some()
+    {
+        return Err(crate::user_partitions::ACCOUNT_CHANGED.to_string());
+    }
     let path = scope
         .read_profile(
             profile_id,

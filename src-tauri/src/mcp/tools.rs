@@ -1699,14 +1699,22 @@ pub async fn execute_tool(
 
             let opened = match pool.get_provider_opened(&server, None).await {
                 Ok((arc, opened)) => {
-                    sync_runs_where_previewed(&server, &local_dir, &remote_dir, dry_run, &opened)
-                        .map(|()| arc)
+                    match sync_runs_where_previewed(
+                        &server,
+                        &local_dir,
+                        &remote_dir,
+                        dry_run,
+                        &opened,
+                    ) {
+                        Ok(()) => Ok((arc, opened)),
+                        Err(e) => Err(e),
+                    }
                 }
                 Err(e) => Err(e),
             };
             let result = match opened {
                 Err(e) => err(e),
-                Ok(arc) => {
+                Ok((arc, opened)) => {
                     let mut p = arc.lock().await;
                     let stream_policy = crate::transfer_settings::resolve_download_segments(
                         &opts.download_segments,
@@ -1719,6 +1727,15 @@ pub async fn execute_tool(
                     let report =
                         sync_tree_core(&mut p, &local_dir, &remote_dir, &opts, &mut sink).await;
                     sink.emit_finished(&report).await;
+                    // The preview record is published only now that a usable
+                    // preview completed: a dry run whose scan timed out or
+                    // failed (errors, or paths the scan could not see) leaves
+                    // the previous record untouched, so an apply stays bound
+                    // to the last completed preview, never to a folder no
+                    // completed preview showed.
+                    if dry_run && report.errors.is_empty() && report.unseen_paths.is_empty() {
+                        record_sync_preview(&local_dir, &remote_dir, &opened);
+                    }
                     // Uniform error envelope: `errors: [{message, path?, operation?}]`.
                     // Also expose a lightweight `error` scalar for back-compat with
                     // consumers that treat the old single-string shape.
@@ -2382,11 +2399,15 @@ fn sync_runs_where_previewed(
         preview_local_key(local_dir),
         preview_remote_key(remote_dir),
     );
-    let mut previews = SYNC_PREVIEW_STARTS
+    let previews = SYNC_PREVIEW_STARTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if dry_run {
-        previews.insert(key, opened.start_folder.clone());
+        // A preview records its folder only when it completes
+        // (`record_sync_preview`, called by the handler after a usable dry
+        // run): recording here, before the scan, would let a timed-out
+        // replacement preview rebind the apply to a folder no completed
+        // preview showed.
         return Ok(());
     }
     if opened.moved_by_this_connect {
@@ -2402,6 +2423,23 @@ fn sync_runs_where_previewed(
         )),
         _ => Ok(()),
     }
+}
+
+/// Record the folder a completed dry run previewed, under the same key
+/// [`sync_runs_where_previewed`] reads for the apply. Called by the sync
+/// handler only after `sync_tree_core` returned a usable report (no errors,
+/// nothing unseen): a timed-out or failed dry run publishes nothing and the
+/// previous record stands.
+fn record_sync_preview(local_dir: &str, remote_dir: &str, opened: &crate::mcp::pool::OpenedAt) {
+    let key = (
+        opened.profile_id.clone(),
+        preview_local_key(local_dir),
+        preview_remote_key(remote_dir),
+    );
+    SYNC_PREVIEW_STARTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, opened.start_folder.clone());
 }
 
 /// The local folder of a sync as the filesystem resolves it (symlinks,
@@ -2501,6 +2539,10 @@ mod tests {
             ),
             Ok(())
         );
+        // The completed preview publishes its record (comment 4893376656):
+        // the handler calls `record_sync_preview` only after a usable dry
+        // run, never the dry-run check above.
+        super::record_sync_preview(&local_dir, "/docs/", &at("srv_spelled", "/"));
         let refused = super::sync_runs_where_previewed(
             "srv_spelled",
             &format!("{local_dir}/"),
@@ -2510,6 +2552,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(refused.contains("preview again"), "{refused}");
+        // A later dry-run check against the moved folder (the check half of
+        // a dry run that then times out) records nothing either: the apply
+        // at `/dav/` is still refused against the kept record of `/`.
+        assert_eq!(
+            super::sync_runs_where_previewed(
+                "dav",
+                &local_dir,
+                "/docs/",
+                true,
+                &at("srv_spelled", "/dav/")
+            ),
+            Ok(())
+        );
+        assert!(super::sync_runs_where_previewed(
+            "srv_spelled",
+            &local_dir,
+            "/docs",
+            false,
+            &at("srv_spelled", "/dav/")
+        )
+        .is_err());
         assert_eq!(
             super::sync_runs_where_previewed(
                 "srv_spelled",

@@ -560,6 +560,23 @@ pub fn resolve_overlay_secrets(server_query: &str) -> Result<Option<OverlaySecre
     resolve_overlay_secrets_in(&store, account, server_query)
 }
 
+/// One overlay secret read, as the readers above give it: a read that
+/// failed because the account changed since the list was read
+/// ([`crate::user_partitions::ACCOUNT_CHANGED`]) stops the connection with
+/// that error, never reads as "no secret" (review on #1712, comment
+/// 4893376525: a swallowed account change let a keyfile-only attempt
+/// continue with an empty password and another scope's keyfile digest).
+/// Any other read failure keeps the old meaning, no stored secret.
+fn overlay_secret(
+    read: Result<Option<zeroize::Zeroizing<String>>, String>,
+) -> Result<Option<String>, String> {
+    match read {
+        Ok(secret) => Ok(secret.map(|s| s.to_string())),
+        Err(error) if error.starts_with(crate::user_partitions::ACCOUNT_CHANGED) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
 /// The overlay of the profile `server_query` names in the list of
 /// `account`, with its secrets read from that account only (owner-aware, as
 /// the factory reads the server password). `None` is a connection that began
@@ -615,10 +632,7 @@ fn resolve_overlay_secrets_in(
     // digest BEFORE the password guard, fail-closed on an unreadable keyfile.
     let keyfile_digest =
         crate::crypt_overlay_provider::resolve_profile_keyfile_digest_for(store, account, id)?;
-    let stored_password = read_secret(&format!("aerocrypt_overlay_pw_{}", id))
-        .ok()
-        .flatten()
-        .map(|s| s.to_string())
+    let stored_password = overlay_secret(read_secret(&format!("aerocrypt_overlay_pw_{}", id)))?
         .filter(|s| !s.is_empty());
     // A secret from the environment carries no recorded form.
     let password_from_env = stored_password.is_none();
@@ -636,20 +650,15 @@ fn resolve_overlay_secrets_in(
                 .to_string(),
         ),
     };
-    let stored_salt = read_secret(&format!("aerocrypt_overlay_salt_{}", id))
-        .ok()
-        .flatten()
-        .map(|s| s.to_string());
+    let stored_salt = overlay_secret(read_secret(&format!("aerocrypt_overlay_salt_{}", id)))?;
     let salt_from_env = stored_salt.is_none();
     let salt = stored_salt
         .or_else(|| std::env::var("AEROFTP_CRYPT_OVERLAY_SALT").ok())
         .unwrap_or_default();
     let (password_form, salt_form) = crate::rclone_crypt::crypt_secret_forms(profile);
-    let local_config_json = read_secret(&format!("aerocrypt_overlay_config_{}", id))
-        .ok()
-        .flatten()
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty());
+    let local_config_json =
+        overlay_secret(read_secret(&format!("aerocrypt_overlay_config_{}", id)))?
+            .filter(|s| !s.is_empty());
 
     let with_header = overlay
         .get("withHeader")
@@ -1021,14 +1030,57 @@ async fn create_provider_from_vault_with_reader(
         // answered, instead of opening the target the profile no longer
         // names.
         let current = read_profiles(&store, user_id)?;
-        let still_there = current
+        let fresh = current
             .iter()
-            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id))
-            .is_some_and(|p| crate::jianguoyun_dav_folder::same_target(p, matched));
+            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id));
+        let still_there =
+            fresh.is_some_and(|p| crate::jianguoyun_dav_folder::same_target(p, matched));
         if settled.moved || !still_there {
             return Err(format!(
                 "The saved profile '{profile_name}' changed while connecting; nothing was done. Run the call again."
             ));
+        }
+        // Another connection may have saved a newer Jianguoyun answer while
+        // this call's probe ran (and came back uncertain, keeping the old
+        // clone). Reconcile the clone with that newer saved answer before
+        // the start folder and the approval check read it, so an approval
+        // for the old folder is refused instead of opening the account
+        // root the saved profile no longer names. With no newer answer
+        // (generation not greater) the settled clone stands as it was.
+        if let Some(fresh_profile) = fresh {
+            let fresh_generation = fresh_profile
+                .get(crate::jianguoyun_dav_folder::GENERATION)
+                .and_then(serde_json::Value::as_u64);
+            let settled_generation = settled_profile
+                .get(crate::jianguoyun_dav_folder::GENERATION)
+                .and_then(serde_json::Value::as_u64);
+            if fresh_generation.is_some_and(|fresh_gen| fresh_gen > settled_generation.unwrap_or(0))
+            {
+                if let Some(object) = settled_profile.as_object_mut() {
+                    match fresh_profile.get(crate::jianguoyun_dav_folder::FIELD) {
+                        Some(answer) => {
+                            object.insert(
+                                crate::jianguoyun_dav_folder::FIELD.to_string(),
+                                answer.clone(),
+                            );
+                        }
+                        None => {
+                            object.remove(crate::jianguoyun_dav_folder::FIELD);
+                        }
+                    }
+                    match fresh_profile.get(crate::jianguoyun_dav_folder::GENERATION) {
+                        Some(generation) => {
+                            object.insert(
+                                crate::jianguoyun_dav_folder::GENERATION.to_string(),
+                                generation.clone(),
+                            );
+                        }
+                        None => {
+                            object.remove(crate::jianguoyun_dav_folder::GENERATION);
+                        }
+                    }
+                }
+            }
         }
         config.initial_path = Some(profile_initial_path(&settled_profile));
         // The answer can move the start folder an approval saw (its
@@ -2198,7 +2250,29 @@ mod tests {
                 .count()
         };
 
-        let (preview, _) = crate::mcp::tools::execute_tool(
+        // A preview assertion must prove a plan for the folder the preview
+        // ran against, not merely the absence of a refusal (review on #1712,
+        // comment 4893376619): success envelope, no scan errors, and the
+        // delete candidates of the account-root plan name no `orphan.txt`
+        // at the sync root (the moved folder's orphan is `dav/orphan.txt`
+        // from here, if the walk recurses at all).
+        let delete_paths = |value: &serde_json::Value| -> Vec<String> {
+            value["plan_by_op"]["delete"]
+                .as_array()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|entry| entry["path"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let assert_successful_preview = |value: &serde_json::Value, is_error: bool| {
+            assert!(!is_error, "{value}");
+            assert_eq!(value["dry_run"], serde_json::json!(true), "{value}");
+            assert_eq!(value["errors"].as_array().map(Vec::len), Some(0), "{value}");
+        };
+        let (preview, preview_error) = crate::mcp::tools::execute_tool(
             "aeroftp_sync_tree",
             &sync(true),
             &pool,
@@ -2207,6 +2281,13 @@ mod tests {
         )
         .await;
         assert!(!refused(&preview), "{preview}");
+        assert_successful_preview(&preview, preview_error);
+        assert!(
+            !delete_paths(&preview)
+                .iter()
+                .any(|path| path == "orphan.txt"),
+            "{preview}"
+        );
 
         // The server now confirms the real `dav` folder.
         for path in ["/dav/dav", "/dav/dav/"] {
@@ -2238,8 +2319,10 @@ mod tests {
         assert!(again_error && refused(&again), "{again}");
         assert_eq!(writes(), 0, "{:?}", DAV_SERVED.lock().unwrap());
 
-        // A preview of the moved folder, then the apply runs there.
-        let (preview, _) = crate::mcp::tools::execute_tool(
+        // A preview of the moved folder, then the apply runs there. Its plan
+        // reflects the moved folder: `orphan.txt` is a delete candidate at
+        // the sync root only in this second plan (comment 4893376619).
+        let (preview, preview_error) = crate::mcp::tools::execute_tool(
             "aeroftp_sync_tree",
             &sync(true),
             &pool,
@@ -2248,6 +2331,13 @@ mod tests {
         )
         .await;
         assert!(!refused(&preview), "{preview}");
+        assert_successful_preview(&preview, preview_error);
+        assert!(
+            delete_paths(&preview)
+                .iter()
+                .any(|path| path == "orphan.txt"),
+            "{preview}"
+        );
         let (applied, _) = crate::mcp::tools::execute_tool(
             "aeroftp_sync_tree",
             &sync(false),
@@ -2297,6 +2387,230 @@ mod tests {
             "{moved}"
         );
         assert_eq!(writes(), before, "{:?}", DAV_SERVED.lock().unwrap());
+        CredentialStore::clear_cache();
+    }
+
+    /// Fixture for the preview-record tests below: a temp vault whose DAV
+    /// profile's probe is inconclusive (the real `dav` folder answers 500),
+    /// so previews open at the account root; the script is shared so a test
+    /// can move the folder (probe answers 207) and break or keep its
+    /// listing between calls. The local folder holds only `kept.txt`.
+    struct SyncPreviewCase {
+        pool: std::sync::Arc<ConnectionPool>,
+        limiter: crate::mcp::security::RateLimiter,
+        local: tempfile::TempDir,
+        script: std::sync::Arc<std::sync::Mutex<DavScript>>,
+        _config: tempfile::TempDir,
+    }
+
+    async fn sync_preview_case() -> SyncPreviewCase {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic sync preview master").unwrap();
+        CredentialStore::unlock_with_master("synthetic sync preview master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let user = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let mut script = dav_connect_answers();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            script.insert((path.to_string(), "0".to_string()), (500, String::new()));
+        }
+        script.insert(
+            ("/dav/".to_string(), "1".to_string()),
+            (207, dav_listing_doc("/dav/", &[("dav", true)])),
+        );
+        script.insert(
+            ("/dav/dav/".to_string(), "1".to_string()),
+            (207, dav_listing_doc("/dav/dav/", &[("orphan.txt", false)])),
+        );
+        let script = std::sync::Arc::new(std::sync::Mutex::new(script));
+        let addr = serve_dav_shared(script.clone()).await;
+        let mut profile = jgyun_dav_profile(None);
+        profile["host"] = serde_json::json!(format!("http://{addr}/dav"));
+        crate::user_partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+            .unwrap();
+        crate::user_partitions::store_credential_for_user(
+            &store,
+            user,
+            "server_srv_dav",
+            "server",
+            "fixture-secret",
+        )
+        .unwrap();
+        let local = tempfile::TempDir::new().unwrap();
+        std::fs::write(local.path().join("kept.txt"), b"local").unwrap();
+        // The sync local-path policy resolves HOME; the isolated child
+        // inherits whatever HOME the parallel parent run happens to hold,
+        // which may name a deleted temp folder. Point it at this fixture's
+        // own existing folder.
+        std::env::set_var("HOME", dir.path());
+        SyncPreviewCase {
+            pool: std::sync::Arc::new(ConnectionPool::new(2, std::time::Duration::from_secs(60))),
+            limiter: crate::mcp::security::RateLimiter::new(),
+            local,
+            script,
+            _config: dir,
+        }
+    }
+
+    fn sync_preview_args(case: &SyncPreviewCase, dry_run: bool) -> serde_json::Value {
+        serde_json::json!({
+            "server": "srv_dav",
+            "local_dir": case.local.path().to_string_lossy(),
+            "remote_dir": "/",
+            "direction": "upload",
+            "delete_orphans": true,
+            "dry_run": dry_run,
+        })
+    }
+
+    async fn run_sync_preview_case(
+        case: &SyncPreviewCase,
+        dry_run: bool,
+    ) -> (serde_json::Value, bool) {
+        crate::mcp::tools::execute_tool(
+            "aeroftp_sync_tree",
+            &sync_preview_args(case, dry_run),
+            &case.pool,
+            &case.limiter,
+            None,
+        )
+        .await
+    }
+
+    /// The server now confirms the real `dav` folder (probe answers 207);
+    /// with `dir_listing_fails` the moved folder's own listing fails too.
+    fn confirm_dav_in_script(
+        script: &std::sync::Arc<std::sync::Mutex<DavScript>>,
+        dir_listing_fails: bool,
+    ) {
+        let mut script = script.lock().unwrap();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            script.insert(
+                (path.to_string(), "0".to_string()),
+                (207, dav_collection_doc(path)),
+            );
+        }
+        if dir_listing_fails {
+            script.insert(
+                ("/dav/dav/".to_string(), "1".to_string()),
+                (500, String::new()),
+            );
+        }
+    }
+
+    fn dav_writes() -> usize {
+        DAV_SERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, ..)| method != "PROPFIND")
+            .count()
+    }
+
+    /// A replacement dry run that opens the moved folder but fails its
+    /// first listing publishes no preview record (review on #1712, comment
+    /// 4893376656): the apply stays bound to the completed root preview and
+    /// is refused, syncing and deleting nothing.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_timed_out_preview_keeps_the_record_of_the_completed_one() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_timed_out_preview_keeps_the_record_of_the_completed_one",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let case = sync_preview_case().await;
+        let (preview, preview_error) = run_sync_preview_case(&case, true).await;
+        assert!(!preview_error, "{preview}");
+        assert_eq!(
+            preview["errors"].as_array().map(Vec::len),
+            Some(0),
+            "{preview}"
+        );
+        // Another connection saves `present`; the replacement dry run opens
+        // `/dav/` but its first listing fails, so no usable preview is
+        // published for the moved folder.
+        confirm_dav_in_script(&case.script, true);
+        let before = dav_writes();
+        let (replacement, _) = run_sync_preview_case(&case, true).await;
+        let replacement_unusable = replacement["errors"]
+            .as_array()
+            .map(|errors| !errors.is_empty())
+            .unwrap_or(false)
+            || replacement["unseen_paths_total"].as_u64().unwrap_or(0) > 0;
+        assert!(replacement_unusable, "{replacement}");
+        let (apply, apply_error) = run_sync_preview_case(&case, false).await;
+        // Refused by the preview record itself (the completed root preview
+        // still stands), not by this connect moving the folder.
+        assert!(
+            apply_error
+                && apply
+                    .to_string()
+                    .contains("The preview of this sync ran with"),
+            "{apply}"
+        );
+        assert!(
+            !apply.to_string().contains("while this call connected"),
+            "{apply}"
+        );
+        assert_eq!(dav_writes(), before, "{:?}", DAV_SERVED.lock().unwrap());
+        CredentialStore::clear_cache();
+    }
+
+    /// Control for `a_timed_out_preview_keeps_the_record_of_the_completed_one`:
+    /// when the replacement dry run against the moved folder completes, its
+    /// record replaces the root one and the apply runs on `/dav/`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_completed_replacement_preview_permits_the_apply() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_completed_replacement_preview_permits_the_apply",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let case = sync_preview_case().await;
+        let (preview, preview_error) = run_sync_preview_case(&case, true).await;
+        assert!(!preview_error, "{preview}");
+        assert_eq!(
+            preview["errors"].as_array().map(Vec::len),
+            Some(0),
+            "{preview}"
+        );
+        confirm_dav_in_script(&case.script, false);
+        let (replacement, replacement_error) = run_sync_preview_case(&case, true).await;
+        assert!(!replacement_error, "{replacement}");
+        assert_eq!(
+            replacement["errors"].as_array().map(Vec::len),
+            Some(0),
+            "{replacement}"
+        );
+        assert!(
+            replacement["plan_by_op"]["delete"]
+                .as_array()
+                .map(|entries| entries
+                    .iter()
+                    .any(|entry| entry["path"] == serde_json::json!("orphan.txt")))
+                .unwrap_or(false),
+            "{replacement}"
+        );
+        let before = dav_writes();
+        let (apply, _) = run_sync_preview_case(&case, false).await;
+        assert!(!apply.to_string().contains("preview again"), "{apply}");
+        assert!(
+            dav_writes() > before,
+            "the apply ran on the moved folder: {:?}",
+            DAV_SERVED.lock().unwrap()
+        );
         CredentialStore::clear_cache();
     }
 
@@ -2690,6 +3004,82 @@ mod tests {
         assert_eq!(stored, None, "an unanswered probe records nothing");
         let refused = result.err().expect("an edited target must refuse");
         assert!(refused.contains("changed while connecting"), "{refused}");
+    }
+
+    /// Another connection saves `present` (with a higher generation) while
+    /// this call's probe is uncertain: the settled clone is reconciled with
+    /// the fresh saved answer before the approval check, so an approval for
+    /// the account root `/` is refused and no provider is built (review on
+    /// #1712, comment 4893376609).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_answer_saved_during_an_uncertain_probe_refuses_a_root_approval() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::an_answer_saved_during_an_uncertain_probe_refuses_a_root_approval",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let mut script = dav_connect_answers();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            script.insert((path.to_string(), "0".to_string()), (500, String::new()));
+        }
+        let (result, _stored, _dir) = connect_jgyun_dav_case(
+            jgyun_dav_profile(None),
+            script,
+            DavCase {
+                approved: true,
+                later_reads: Some(|profile| {
+                    let mut saved = profile.clone();
+                    saved[crate::jianguoyun_dav_folder::FIELD] = serde_json::json!("present");
+                    saved[crate::jianguoyun_dav_folder::GENERATION] = serde_json::json!(1);
+                    vec![saved]
+                }),
+                ..DavCase::default()
+            },
+        )
+        .await;
+        let refused = result
+            .err()
+            .expect("a root approval must be refused once a newer present answer is saved");
+        assert!(
+            refused.contains("changed after the call was approved"),
+            "{refused}"
+        );
+    }
+
+    /// Control for `an_answer_saved_during_an_uncertain_probe_refuses_a_root_approval`:
+    /// with no newer saved answer, an uncertain probe keeps the old clone and
+    /// the root approval builds at `/`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_uncertain_probe_with_no_newer_answer_keeps_the_root_approval() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::an_uncertain_probe_with_no_newer_answer_keeps_the_root_approval",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let mut script = dav_connect_answers();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            script.insert((path.to_string(), "0".to_string()), (500, String::new()));
+        }
+        let (result, stored, _dir) = connect_jgyun_dav_case(
+            jgyun_dav_profile(None),
+            script,
+            DavCase {
+                approved: true,
+                ..DavCase::default()
+            },
+        )
+        .await;
+        assert_eq!(stored, None, "an uncertain probe records nothing");
+        let (_provider, _name, _proto, _deadline, settled_profile, _user, settled) =
+            result.expect("the root approval builds when no newer answer exists");
+        assert_eq!(settled, None);
+        assert_eq!(profile_initial_path(&settled_profile), "/");
     }
 
     /// An answer that moves the approved start folder but cannot be saved (the
@@ -3099,6 +3489,238 @@ mod tests {
         assert_eq!(
             overlay_secrets_under("srv", None).err().as_deref(),
             Some(crate::user_partitions::ACCOUNT_CHANGED)
+        );
+        CredentialStore::clear_cache();
+    }
+
+    /// An account that activates between the overlay list check and the
+    /// password read stops the connection with ACCOUNT_CHANGED: the
+    /// password read must not read as "no password" and fall through to a
+    /// keyfile-only attempt with the legacy scope's digest (review on
+    /// #1712, comment 4893376525). The keyfile is a FIFO: the resolving
+    /// thread blocks opening it after the list check, and a writer thread
+    /// activates the account while it is blocked there, before any bytes
+    /// arrive.
+    #[cfg(unix)]
+    #[test]
+    fn an_account_change_between_the_list_and_the_password_read_stops_a_keyfile_only_overlay() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::an_account_change_between_the_list_and_the_password_read_stops_a_keyfile_only_overlay",
+        ) {
+            return;
+        }
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        std::env::remove_var("AEROFTP_CRYPT_OVERLAY_PASSWORD");
+        std::env::remove_var("AEROFTP_CRYPT_OVERLAY_KEYFILE");
+        std::env::remove_var("AEROFTP_CRYPT_OVERLAY_SALT");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic overlay race master").unwrap();
+        CredentialStore::unlock_with_master("synthetic overlay race master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let first = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        // The connection captured no account (legacy): clear the active row.
+        {
+            let conn = crate::user_partitions::open_or_init_cli().unwrap();
+            conn.execute("DELETE FROM global_state WHERE key = 'active_user_id'", [])
+                .unwrap();
+        }
+        assert!(
+            crate::user_partitions::cli_get_active_user(&store)
+                .unwrap()
+                .is_none(),
+            "the legacy capture must start with no active account"
+        );
+        let fifo = dir.path().join("overlay.keyfile");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path that lives for the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let bound = serde_json::json!({"id": "srv_fifo", "name": "srv_fifo",
+            "protocol": "webdav", "host": "https://a.example/dav", "username": "a",
+            "aeroCryptOverlay": {"enabled": true, "kind": "aerocrypt"}});
+        store
+            .store(
+                "config_server_profiles",
+                &serde_json::to_string(&vec![bound]).unwrap(),
+            )
+            .unwrap();
+        store
+            .store(
+                "aerocrypt_overlay_keyfile_path_srv_fifo",
+                fifo.to_str().unwrap(),
+            )
+            .unwrap();
+        // No overlay password is stored or in the environment: without the
+        // account-change stop this resolves as a keyfile-only overlay.
+        let writer_fifo = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            // A nonblocking write open succeeds only once the resolving
+            // thread is blocked reading the FIFO (after its list check);
+            // before that it fails with ENXIO and we retry.
+            let mut file = loop {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&writer_fifo)
+                {
+                    Ok(file) => break file,
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("open FIFO for writing: {error}"),
+                }
+            };
+            // The account activates while the reader is blocked in the
+            // keyfile read, i.e. after the list check, before the password
+            // read. The active row is written directly: this thread cannot
+            // hold the session test lock (the resolving thread holds it),
+            // and only the row matters to the legacy read that follows.
+            let conn = crate::user_partitions::open_or_init_cli().unwrap();
+            conn.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO global_state(key, value, updated_at) \
+                     VALUES('active_user_id', '{first}', 1)"
+                ),
+                [],
+            )
+            .unwrap();
+            drop(conn);
+            file.write_all(b"synthetic keyfile bytes").unwrap();
+        });
+        let result = overlay_secrets_under("srv_fifo", None);
+        writer.join().unwrap();
+        let error = result
+            .err()
+            .expect("an account change before the password read must stop the overlay");
+        assert!(
+            error.starts_with(crate::user_partitions::ACCOUNT_CHANGED),
+            "expected ACCOUNT_CHANGED, got: {error}"
+        );
+        CredentialStore::clear_cache();
+    }
+
+    /// The keyfile digest of a legacy (`None`) scope is refused with
+    /// ACCOUNT_CHANGED once an account is active, so a digest resolved from
+    /// the shared vault cannot be used after the account changed; with no
+    /// active account the same scope resolves the digest (review on #1712,
+    /// comment 4893376525).
+    #[test]
+    fn the_keyfile_digest_refuses_a_legacy_scope_once_an_account_is_active() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::the_keyfile_digest_refuses_a_legacy_scope_once_an_account_is_active",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        std::env::remove_var("AEROFTP_CRYPT_OVERLAY_KEYFILE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic keyfile digest master").unwrap();
+        CredentialStore::unlock_with_master("synthetic keyfile digest master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let keyfile = dir.path().join("owner.keyfile");
+        let contents = crate::aerocrypt::generate_keyfile_v1();
+        std::fs::write(&keyfile, &contents).unwrap();
+        store
+            .store(
+                "aerocrypt_overlay_keyfile_path_srv_digest",
+                keyfile.to_str().unwrap(),
+            )
+            .unwrap();
+        // An account is active (the migrated fixture account): a legacy
+        // scope must not hand out the shared vault's digest.
+        let refused = crate::crypt_overlay_provider::resolve_profile_keyfile_digest_for(
+            &store,
+            None,
+            "srv_digest",
+        )
+        .unwrap_err();
+        assert!(
+            refused.starts_with(crate::user_partitions::ACCOUNT_CHANGED),
+            "expected ACCOUNT_CHANGED, got: {refused}"
+        );
+        // Control: with no active account the legacy scope resolves it.
+        {
+            let conn = crate::user_partitions::open_or_init_cli().unwrap();
+            conn.execute("DELETE FROM global_state WHERE key = 'active_user_id'", [])
+                .unwrap();
+        }
+        assert_eq!(
+            crate::crypt_overlay_provider::resolve_profile_keyfile_digest_for(
+                &store,
+                None,
+                "srv_digest",
+            )
+            .unwrap(),
+            Some(crate::aerocrypt::keyfile_digest_from_file(contents.as_bytes()).unwrap())
+        );
+        CredentialStore::clear_cache();
+    }
+
+    /// Control for the account-change tests above: with no account change,
+    /// a keyfile-only AeroCrypt overlay (no stored password, a resolved
+    /// keyfile digest) still resolves with an empty password.
+    #[test]
+    fn a_keyfile_only_overlay_still_resolves_without_an_account_change() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_keyfile_only_overlay_still_resolves_without_an_account_change",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        std::env::remove_var("AEROFTP_CRYPT_OVERLAY_PASSWORD");
+        std::env::remove_var("AEROFTP_CRYPT_OVERLAY_KEYFILE");
+        std::env::remove_var("AEROFTP_CRYPT_OVERLAY_SALT");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic keyfile only master").unwrap();
+        CredentialStore::unlock_with_master("synthetic keyfile only master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let first = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let keyfile = dir.path().join("owner.keyfile");
+        let contents = crate::aerocrypt::generate_keyfile_v1();
+        std::fs::write(&keyfile, &contents).unwrap();
+        let bound = serde_json::json!({"id": "srv_keyfile", "name": "srv_keyfile",
+            "protocol": "webdav", "host": "https://a.example/dav", "username": "a",
+            "aeroCryptOverlay": {"enabled": true, "kind": "aerocrypt"}});
+        crate::user_partitions::cli_replace_server_profiles_for_user(&store, first, &[bound])
+            .unwrap();
+        crate::user_partitions::store_credential_for_user_typed_dual(
+            &store,
+            first,
+            "aerocrypt_overlay_keyfile_path_srv_keyfile",
+            "crypt",
+            keyfile.to_str().unwrap(),
+        )
+        .unwrap();
+        let secrets = overlay_secrets_under("srv_keyfile", Some(first))
+            .unwrap()
+            .expect("a keyfile-only overlay resolves");
+        assert_eq!(secrets.1, "", "a keyfile-only vault unlocks with \"\"");
+        assert_eq!(
+            secrets.3,
+            Some(crate::aerocrypt::keyfile_digest_from_file(contents.as_bytes()).unwrap())
         );
         CredentialStore::clear_cache();
     }
