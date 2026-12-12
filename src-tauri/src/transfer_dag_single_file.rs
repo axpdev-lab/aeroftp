@@ -1180,7 +1180,6 @@ pub async fn execute_single_file_dag_with(
     // out into N `UploadPart` nodes. When the transfer core is a single
     // `UploadFile` or `DownloadFile`, the context stays `None` and every
     // `UploadPart`/`CommitTemp` branch short-circuits to the legacy no-op.
-    let mut resumed_checkpoint = false;
     let (multipart_state, durable_checkpoint): (
         Option<Arc<MultipartFileState>>,
         Option<Arc<StdMutex<DurableMultipartCheckpoint>>>,
@@ -1283,7 +1282,6 @@ pub async fn execute_single_file_dag_with(
                     .map_err(|failure| ProviderError::TransferFailed(failure.message))?;
             }
         }
-        resumed_checkpoint = opened.resumed;
         (Some(state), Some(checkpoint))
     } else {
         (None, None)
@@ -1879,17 +1877,15 @@ pub async fn execute_single_file_dag_with(
                     // and drops the record only once the provider confirmed the abort:
                     // a record left behind is still found and retried by the
                     // scavenger, a record dropped too early would orphan the parts.
-                    // A resumed checkpoint whose persisted handle itself is rejected as
-                    // unbound/stale cannot ever succeed on another retry, so drop it
-                    // after preserving the rejection so restarting opens a fresh one.
-                    let unresumable_handle = resumed_checkpoint
-                        && failure
-                            .as_ref()
-                            .is_some_and(crate::providers::is_unresumable_multipart_handle_error);
+                    // A handle the provider has already closed (the restart hint,
+                    // on the first failure as well as after a resume) cannot be
+                    // reused, so the record is dropped and the next try opens a
+                    // fresh session. An unconfirmed finish does not carry that
+                    // hint and is kept for reconciliation.
                     let aborted = on_failure == MultipartFailure::Abort
                         && abort_open_session(multipart_state.as_deref(), &provider).await;
                     let mut checkpoint = checkpoint.lock().expect("checkpoint mutex poisoned");
-                    if aborted || unresumable_handle {
+                    if drop_multipart_checkpoint(aborted, failure.as_ref()) {
                         checkpoint.remove();
                     } else {
                         checkpoint.mark_failed();
@@ -1976,6 +1972,17 @@ pub async fn execute_single_file_dag(
 ///
 /// `scope` is set only when the node context makes it certain (File for the
 /// single-stream transfer core / commit; Part for multipart part nodes).
+/// Drop the durable multipart record when this attempt will not resume it.
+///
+/// `aborted` is a confirmed provider abort. A failure that names
+/// [`crate::providers::MULTIPART_RESTART_UPLOAD_HINT`] means the handle is
+/// already unusable, including on the first attempt: keeping it would restore
+/// a session the provider has closed. An unconfirmed finish does not carry
+/// the hint and stays for reconciliation.
+fn drop_multipart_checkpoint(aborted: bool, failure: Option<&ProviderError>) -> bool {
+    aborted || failure.is_some_and(crate::providers::is_unresumable_multipart_handle_error)
+}
+
 fn record_failure(
     first_error: &Arc<StdMutex<Option<ProviderError>>>,
     error: ProviderError,
@@ -2229,6 +2236,27 @@ mod tests {
     // DAG-P2-06 (wire-level): the shaped single-file construction point binds
     // learned tuning to its endpoint under the ShapedFile workload key, which is
     // distinct from the whole-file and segmented-range keys.
+    #[test]
+    fn a_closed_session_drops_its_checkpoint_on_the_first_failure() {
+        use crate::providers::{applied_unconfirmed, ProviderError, MULTIPART_RESTART_UPLOAD_HINT};
+        let closed = ProviderError::TransferFailed(format!(
+            "the session was cancelled; {MULTIPART_RESTART_UPLOAD_HINT}"
+        ));
+        assert!(drop_multipart_checkpoint(false, Some(&closed)));
+        let plain = ProviderError::TransferFailed("the chunk failed".into());
+        assert!(!drop_multipart_checkpoint(false, Some(&plain)));
+        let unconfirmed = applied_unconfirmed(
+            "finish was answered 500, which does not say whether it was applied: list its versions again before trying again"
+                .into(),
+        );
+        assert!(!drop_multipart_checkpoint(false, Some(&unconfirmed)));
+        let left_open = ProviderError::TransferFailed(
+            "the session could not be cancelled and was left open".into(),
+        );
+        assert!(!drop_multipart_checkpoint(false, Some(&left_open)));
+        assert!(drop_multipart_checkpoint(true, None));
+    }
+
     #[test]
     fn single_file_aimd_controller_records_under_the_shaped_file_key() {
         use crate::transfer_dag::{

@@ -2558,6 +2558,15 @@ impl TransferExecutor for ProviderUploadExecutor {
                 Err(crate::transfer_multipart::cancelled_failure())
             }
             result = complete => result.map_err(|e| {
+                if crate::providers::was_applied(&e) {
+                    return crate::transfer_domain::TransferFailure::new(
+                        crate::transfer_domain::TransferFailureKind::SessionUnconfirmed,
+                        crate::transfer_domain::user_facing_transfer_failure_message(
+                            &crate::transfer_domain::TransferFailureKind::SessionUnconfirmed,
+                        ),
+                        false,
+                    );
+                }
                 crate::transfer_multipart::transfer_failure_from_provider(
                     &e,
                     Some(&entry.remote_path),

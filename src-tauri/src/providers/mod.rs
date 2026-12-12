@@ -3106,9 +3106,9 @@ pub(crate) const MULTIPART_RESTART_UPLOAD_HINT: &str = "start the upload again";
 /// kept for resume.
 pub(crate) fn is_unresumable_multipart_handle_error(err: &ProviderError) -> bool {
     match err {
-        ProviderError::Other(msg) | ProviderError::PermissionDenied(msg) => {
-            msg.contains(MULTIPART_RESTART_UPLOAD_HINT)
-        }
+        ProviderError::Other(msg)
+        | ProviderError::PermissionDenied(msg)
+        | ProviderError::TransferFailed(msg) => msg.contains(MULTIPART_RESTART_UPLOAD_HINT),
         _ => false,
     }
 }

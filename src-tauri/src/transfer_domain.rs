@@ -53,6 +53,9 @@ pub enum TransferFailureKind {
     /// One file over the destination's per-file size limit (never congestion,
     /// never retried; the other files are unaffected).
     FileTooLarge,
+    /// The finish may already have stored the file. Do not cancel the session
+    /// and do not send the finish again; list the destination and compare.
+    SessionUnconfirmed,
     Unknown,
 }
 
@@ -185,6 +188,7 @@ fn transfer_error_kind_from_failure_kind(kind: TransferFailureKind) -> TransferE
         TransferFailureKind::TargetChanged => TransferErrorKind::TargetChanged,
         TransferFailureKind::QuotaExceeded => TransferErrorKind::QuotaExceeded,
         TransferFailureKind::FileTooLarge => TransferErrorKind::FileTooLarge,
+        TransferFailureKind::SessionUnconfirmed => TransferErrorKind::Unknown,
         TransferFailureKind::Unknown => TransferErrorKind::Unknown,
     }
 }
@@ -409,6 +413,9 @@ pub fn user_facing_transfer_failure_message(kind: &TransferFailureKind) -> &'sta
         }
         TransferFailureKind::QuotaExceeded => "Storage quota exceeded during transfer",
         TransferFailureKind::FileTooLarge => "File is larger than the destination accepts",
+        TransferFailureKind::SessionUnconfirmed => {
+            "The upload may already be stored: list its versions again before trying again"
+        }
         TransferFailureKind::Unknown => "Transfer failed",
     }
 }
