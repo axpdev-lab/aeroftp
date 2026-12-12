@@ -19782,7 +19782,7 @@ async fn compare_directories(
         &remote_path,
         profile_id.as_deref(),
         &target,
-        dav_folder.current()?,
+        provider_commands::dav_folder_for_compare(&dav_folder)?,
     )
     .ok()
     .flatten();

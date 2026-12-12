@@ -3,6 +3,13 @@ import { CONNECT_CANCELLED_MARKER, isConnectCancelledError } from './connectCanc
 import { loadedOptionOn, loadedWebdavScheme } from './profileSecurity';
 import { expandUsernameInPath } from './usernameTemplate';
 
+/** The value without its trailing slashes, by a backward scan (a regex anchored at the end rescans a long slash run from each start position on some engines). */
+const trimTrailingSlashes = (value: string): string => {
+    let end = value.length;
+    while (end > 0 && value[end - 1] === '/') end--;
+    return value.slice(0, end);
+};
+
 /** Hosted Nextcloud presets whose WebDAV root profiles saved as start folder. */
 const NEXTCLOUD_ROOT_PRESETS: ReadonlySet<string> = new Set([
     'tabdigital',
@@ -28,7 +35,7 @@ const isLegacyNextcloudRoot = (
     if (!NEXTCLOUD_ROOT_PRESETS.has(providerId || '')) return false;
     // Blank is read trimmed; the path is compared with the username as stored.
     const user = username || '';
-    return !!user.trim() && path.replace(/\/+$/, '') === `/remote.php/dav/files/${user}`;
+    return !!user.trim() && trimTrailingSlashes(path) === `/remote.php/dav/files/${user}`;
 };
 
 /** The path of a server URL (`https://dav.jianguoyun.com/dav` gives `/dav`), '' when it has none. */
@@ -60,8 +67,8 @@ const isLegacyJianguoyunDav = (
     keepWritten: boolean,
 ): boolean => !keepWritten
     && providerId === 'jianguoyun'
-    && path.replace(/\/+$/, '') === '/dav'
-    && serverUrlPath(host).replace(/\/+$/, '').endsWith('/dav');
+    && trimTrailingSlashes(path) === '/dav'
+    && trimTrailingSlashes(serverUrlPath(host)).endsWith('/dav');
 
 /** Where a saved profile opens and where its crypt overlay is bound. */
 export interface StartAndScope {
@@ -264,7 +271,9 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
         const path = rest.slice(end);
         const tailAt = path.search(/[?#]/);
         const tail = tailAt < 0 ? path.length : tailAt;
-        const trimmed = path.slice(0, tail).replace(/\/+$/, '') + path.slice(tail);
+        // A backward scan, not an end-anchored regex: a long slash run in an
+        // imported host is a single pass here, and an interior run is kept.
+        const trimmed = trimTrailingSlashes(path.slice(0, tail)) + path.slice(tail);
         return [authority.slice(0, nameStart) + authority.slice(nameStart).toLowerCase(), trimmed];
     };
     const schemeAt = host.indexOf('://');
@@ -424,6 +433,23 @@ export const restoreTabScanCapture = (
     if (!tab.savedServerId) return;
     if (tab.scanCapture) live.set(tab.savedServerId, tab.scanCapture);
     else live.delete(tab.savedServerId);
+};
+
+/**
+ * The scan capture of a tab a switch reconnected: on a real provider-api
+ * reconnect the provider opened at `openedRoot` (the folder the tab stood
+ * in, passed as its initial path), so the capture names that folder and the
+ * scan request uses it instead of resolving the old root under the new one.
+ * A live slot reuse opened nothing new, and a reconnect branch that opened
+ * no provider root passes `null`: both keep the tab's own capture.
+ */
+export const scanCaptureAfterReconnect = (
+    tab: { scanCapture?: ScanCapture | null },
+    openedRoot: string | null | undefined,
+    reusedLiveSlot: boolean,
+): ScanCapture | null => {
+    if (reusedLiveSlot || !openedRoot || !tab.scanCapture) return tab.scanCapture ?? null;
+    return { ...tab.scanCapture, root: openedRoot };
 };
 
 /**

@@ -99,6 +99,19 @@ pub(crate) fn compare_target_refusal() -> String {
     )
 }
 
+/// The Jianguoyun folder binding a compare reads its history against. An
+/// unknown binding (a profile moved during the connect) refuses under the
+/// same scan-completeness contract as [`compare_target_refusal`], so the GUI
+/// fails closed with a blocking refusal instead of falling back to flat
+/// panel rows over a scan of another folder.
+pub(crate) fn dav_folder_for_compare(
+    dav_folder: &crate::cloud_provider_factory::GuiDavFolder,
+) -> Result<Option<&crate::sync::DavFolderTarget>, String> {
+    dav_folder
+        .current()
+        .map_err(|reason| format!("{}: {}", crate::SCAN_INCOMPLETE_MARKER, reason))
+}
+
 /// [`ProviderState::gui_target_identity`] with no connection: both roots
 /// of the pair are local folders.
 pub(crate) const LOCAL_PAIR_TARGET_IDENTITY: &str = "target-v1:local-pair";
@@ -11892,7 +11905,7 @@ pub async fn provider_compare_directories(
         &remote_path,
         profile_id.as_deref(),
         &target,
-        dav_folder.current()?,
+        dav_folder_for_compare(&dav_folder)?,
     )
     .ok()
     .flatten();
@@ -30395,6 +30408,36 @@ mod gui_dav_folder_binding_tests {
         assert!(
             app.contains("profile_start: effectiveParams.savedServerId ? (effectiveParams.profileStart ?? null) : null,"),
             "the GUI sends it"
+        );
+    }
+
+    /// A profile moved from `/dav/` to `/photos` during the connect leaves
+    /// the binding unknown, and a compare refuses it under the
+    /// scan-completeness marker, so the GUI fails closed instead of showing
+    /// flat panel rows. A bound folder and an unbound connection read as
+    /// before.
+    #[test]
+    fn an_unknown_folder_binding_refuses_a_compare_under_the_scan_marker() {
+        use crate::cloud_provider_factory::{gui_dav_folder_from, GUI_DAV_FOLDER_UNKNOWN};
+        let moved = || Ok(vec![profile("p1", "/photos")]);
+        let during = gui_dav_folder_from(Some(&config("/dav/")), Some("p1"), moved);
+        assert_eq!(during, GuiDavFolder::Unknown);
+        let error = dav_folder_for_compare(&during).unwrap_err();
+        assert!(
+            error.starts_with(crate::SCAN_INCOMPLETE_MARKER),
+            "the refusal carries the marker: {error}"
+        );
+        assert!(error.contains(GUI_DAV_FOLDER_UNKNOWN), "{error}");
+        assert_eq!(
+            dav_folder_for_compare(&dav_bound()).unwrap(),
+            Some(&DavFolderTarget {
+                opened: "/dav/".to_string(),
+                before_probe: "/".to_string(),
+            })
+        );
+        assert_eq!(
+            dav_folder_for_compare(&GuiDavFolder::Unbound).unwrap(),
+            None
         );
     }
 }

@@ -5,7 +5,7 @@
 import { USERNAME_TEMPLATE_UNRESOLVED } from '../utils/usernameTemplate';
 import { ConnectEarlierNotStoppedError, isConnectEarlierNotStoppedError } from '../utils/connectCancel';
 import { transformWithOxc } from 'vite';
-import { restoreTabScanCapture, type ScanCapture } from '../utils/legacyStartFolder';
+import { restoreTabScanCapture, scanCaptureAfterReconnect, type ScanCapture } from '../utils/legacyStartFolder';
 import { loadedOptionOn } from '../utils/profileSecurity';
 import APP from '../App.tsx?raw';
 import React, { act, useState } from 'react';
@@ -1593,6 +1593,26 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
         expect(live.outcome).toBe('live');
         expect(live.added[0].scanCapture).toBe(own);
         expect((live.ctx.liveScanRootsRef as { current: Map<string, ScanCapture> }).current.get('P')).toBe(own);
+    });
+
+    it('recaptures the scan root after a real reconnect below the original root, so the scan uses the opened folder', () => {
+        const endpoint = { host: 'https://dav.jianguoyun.com/dav', port: null, scheme: null, username: 'a@b.c' };
+        const tab = { savedServerId: 'P', scanCapture: { endpoint, root: '/photos' } };
+        // The tab stood in /photos/2026 and the provider reconnect opens it
+        // as its root: the capture (and with it the live entry and the scan
+        // request) names /photos/2026, never /photos under the new root.
+        const recaptured = scanCaptureAfterReconnect(tab, '/photos/2026', false);
+        expect(recaptured?.root).toBe('/photos/2026');
+        const live = new Map<string, ScanCapture>();
+        restoreTabScanCapture(live, { ...tab, scanCapture: recaptured });
+        expect(live.get('P')?.root).toBe('/photos/2026');
+        // Control: a live slot reuse keeps the folder the first connect opened.
+        expect(scanCaptureAfterReconnect(tab, '/photos/2026', true)?.root).toBe('/photos');
+        // switchSession stores the recapture on the tab before restoring it.
+        const sw = APP.slice(APP.indexOf('  const switchSession = async'), APP.indexOf('  const closeSession = useLatestCallback'));
+        expect(sw).toContain("providerReconnectRoot = targetSession.remotePath || '/';");
+        expect(sw).toContain('scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive)');
+        expect(sw).toContain('restoreTabScanCapture(liveScanRootsRef.current, { ...targetSession, scanCapture })');
     });
 
     it('keeps the tab cached and confirms nothing when a replacement ended during the profile read', async () => {

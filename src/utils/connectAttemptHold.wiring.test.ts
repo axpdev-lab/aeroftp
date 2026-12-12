@@ -79,6 +79,7 @@ const flowSource = (block: string) => `async (connectPhase, s) => {
   const normalizedParams = effectiveParams;
   const connectScope = new ConnectScope();
   const loadSavedServerProfiles = () => s.loadProfiles();
+  const loadSavedServerProfilesStrict = () => s.loadProfiles();
   const buildProviderParams = async (params, _start, _scope, heldToken) => {
     await s.prepare(heldToken ?? null);
     return { effectiveParams: params, providerParams: { protocol: 'webdav', initial_path: _start, use_saved_credential: true, profile_id: params.savedServerId } };

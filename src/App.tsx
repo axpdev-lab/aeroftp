@@ -490,6 +490,7 @@ import { updateAppSettings } from './utils/appSettings';
 import { notifyVaultReady, secureGetWithFallback } from './utils/secureStorage';
 import {
   loadSavedServerProfiles,
+  loadSavedServerProfilesStrict,
   loadSavedServerProfilesWithAccount,
   mergeSavedServerProfile,
   storeSavedServerProfiles,
@@ -588,7 +589,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, releaseTabScanCapture, resolveSavedKeepWritten, restoreTabScanCapture, sameEndpoint, startAndScope, type ConnectEndpoint, type ScanCapture } from './utils/legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, releaseTabScanCapture, resolveSavedKeepWritten, restoreTabScanCapture, scanCaptureAfterReconnect, sameEndpoint, startAndScope, type ConnectEndpoint, type ScanCapture } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
 
@@ -9577,7 +9578,10 @@ const App: React.FC = () => {
           try {
             qcBound = await resolveSavedKeepWritten(effectiveParams.savedServerId, {
               settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: qcEndpoint, connectToken: probeToken }),
-              loadProfiles: () => loadSavedServerProfiles(),
+              // Strict: a store that could not answer rejects (the resolver
+              // keeps the folder as written) instead of reading as an empty
+              // list, which would strip /dav for a profile never missing.
+              loadProfiles: () => loadSavedServerProfilesStrict(),
               endpoint: qcEndpoint,
               account: { before: accountAtStart, now: accountChangeGeneration },
             });
@@ -10227,6 +10231,10 @@ const App: React.FC = () => {
       // (`backendReplacementSeqRef`).
       let switchReplacedAt = backendReplacementSeqRef.current;
       let stillAlive = false;
+      // The folder a real provider-api reconnect below opens its provider at
+      // (the tab folder, passed as initial_path): the scan capture is
+      // recaptured for it further down. A live slot reuse opens nothing.
+      let providerReconnectRoot: string | null = null;
       if (!targetSession.cryptOverlay) {
         try {
           stillAlive = await connectScope.step(() => invoke<boolean>('provider_probe_alive', probeAliveArgs(targetSession.connectionParams, protocol)));
@@ -10384,6 +10392,7 @@ const App: React.FC = () => {
 
         const providerPayload = await connectScope.step(() => buildProviderParams(connectParams, targetSession.remotePath || null, connectScope));
         connectParams = providerPayload.effectiveParams;
+        providerReconnectRoot = targetSession.remotePath || '/';
         const providerParams = providerPayload.providerParams;
 
         logger.debug('[switchSession] provider protocol:', providerParams.protocol);
@@ -10542,17 +10551,22 @@ const App: React.FC = () => {
       setCurrentRemoteDisplayPath((response as FileListResponse & { display_current_path?: string }).display_current_path || response.current_path);
       setSelectedRemoteFiles(new Set());
 
+      // A real reconnect opened its provider at the folder this tab stood
+      // in, so the capture names that folder from now on (stored on the tab
+      // with the refresh below); a live slot reuse kept the original one.
+      const scanCapture = scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive);
+
       // Update session cache with fresh data
       setSessions(prev => prev.map(s =>
         s.id === sessionId
-          ? { ...s, remoteFiles: response.files, remotePath: response.current_path }
+          ? { ...s, remoteFiles: response.files, remotePath: response.current_path, scanCapture, }
           : s
       ));
 
       // The used-storage scan of this tab reads the folder this tab's own
       // connect opened, not the one another tab of the same profile opened
       // since (review on #1712, M12).
-      restoreTabScanCapture(liveScanRootsRef.current, targetSession);
+      restoreTabScanCapture(liveScanRootsRef.current, { ...targetSession, scanCapture });
       // Fetch storage quota after successful reconnection
       fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true });
       // Refresh provider capabilities for the newly active session (e.g. switching between AWS S3 and Fastly S3 where isConnected and protocol stay unchanged)
@@ -22515,7 +22529,8 @@ const App: React.FC = () => {
                       try {
                         savedBound = await connectScope.step(() => resolveSavedKeepWritten(normalizedParams.savedServerId, {
                           settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: savedEndpoint, connectToken: probeToken }),
-                          loadProfiles: () => loadSavedServerProfiles(),
+                          // Strict, as on the other saved connect path above.
+                          loadProfiles: () => loadSavedServerProfilesStrict(),
                           endpoint: savedEndpoint,
                           account: { before: connectScope.accountAt, now: accountChangeGeneration },
                         }));

@@ -3,7 +3,10 @@ import { transformWithOxc } from 'vite';
 import appSource from '../App.tsx?raw';
 import cases from '../shared/start-and-scope-cases.json';
 import type { ServerProfile } from '../types';
-import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, releaseTabScanCapture, restoreTabScanCapture, sameEndpoint, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, releaseTabScanCapture, restoreTabScanCapture, scanCaptureAfterReconnect, sameEndpoint, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { usedScanRoot } from './protonPaths';
+import { SCAN_INCOMPLETE_MARKER, compareOutcome, describeScanIncompleteError, isScanIncompleteError } from './scanCompleteness';
+import PROVIDER_COMMANDS_RS from '../../src-tauri/src/provider_commands.rs?raw';
 import { CONNECT_CANCELLED_MARKER } from './connectCancel';
 import { profileOverlayScope } from './cryptScope';
 import { aeroCloudBase, profileRoot } from '../components/CloudSetupWizard';
@@ -211,6 +214,19 @@ describe('resolveSavedKeepWritten', () => {
             .resolves.toBe(false);
     });
 
+    it('keeps the folder as written when the profile read rejects, and treats a really empty list as missing', async () => {
+        // A reader that rejects is an unreadable list: it keeps the folder as
+        // written whatever the answer, even "absent" (which would strip /dav
+        // for a missing profile). A reader that answers [] for real is a
+        // missing profile, so the certain answer decides.
+        const reject = async (): Promise<ServerProfile[]> => { throw new Error('STORE_NOT_READY'); };
+        await expect(resolve('srv_dav', { settle: async () => false, loadProfiles: reject })).resolves.toBe(true);
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: reject })).resolves.toBe(true);
+        await expect(resolve('srv_dav', { settle: async () => false, loadProfiles: async () => [] })).resolves.toBe(false);
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [] })).resolves.toBe(false);
+        await expect(resolve('srv_dav', { settle: async () => true, loadProfiles: async () => [] })).resolves.toBe(true);
+    });
+
     it('reads the stored answer only for the endpoint the profile names', async () => {
         // A stored "present" for /one/dav says nothing about a form that
         // connects to /two/dav: with no probe answer (the backend gives none
@@ -351,6 +367,25 @@ describe('resolveSavedKeepWritten', () => {
             loadProfiles,
         })).rejects.toThrow(CONNECT_CANCELLED_MARKER);
         expect(loadProfiles).not.toHaveBeenCalled();
+    });
+});
+
+describe('endpointUrl trailing slash trim', () => {
+    const at = (host: string) => endpointUrl({ host, port: null, scheme: null, username: null });
+
+    it('trims a trailing slash run and keeps a query after the path and an interior run', () => {
+        expect(at('https://dav.example.test/dav/')).toBe('https://dav.example.test/dav');
+        expect(at('https://dav.example.test/dav//')).toBe('https://dav.example.test/dav');
+        expect(at('https://dav.example.test/dav/?x=1')).toBe('https://dav.example.test/dav?x=1');
+        expect(at('https://dav.example.test/a//b/')).toBe('https://dav.example.test/a//b');
+        expect(at('https://dav.example.test/dav')).toBe('https://dav.example.test/dav');
+    });
+
+    it('finishes fast on a host with 100000 trailing slashes', () => {
+        const host = `https://dav.example.test/dav${'/'.repeat(100000)}`;
+        const started = performance.now();
+        expect(at(host)).toBe('https://dav.example.test/dav');
+        expect(performance.now() - started).toBeLessThan(1000);
     });
 });
 
@@ -502,6 +537,38 @@ describe('the GUI connects', () => {
         ]);
         expect([...appSource.matchAll(/(?<!\w)startAndScope\(/g)]).toHaveLength(2);
     });
+
+    it('reads the saved profiles through the strict reader in both settle callers, so an unreadable store rejects', () => {
+        // The plain reader answers [] when the active store is not ready and
+        // the legacy list is empty, which the resolver reads as a missing
+        // profile. The strict reader rejects in that state, so the resolver
+        // takes its unreadable branch and keeps the folder as written.
+        expect([...appSource.matchAll(/loadProfiles: \(\) => loadSavedServerProfilesStrict\(\)/g)]).toHaveLength(2);
+        expect(appSource).not.toMatch(/loadProfiles: \(\) => loadSavedServerProfiles\(\),/);
+        expect(appSource).toContain('loadSavedServerProfilesStrict,');
+    });
+
+    it('maps the folder binding refusal to the scan incomplete marker the compare handler fails closed on', () => {
+        // The Rust compare maps an unknown folder binding to the same marker
+        // as its other fail-closed refusals, instead of propagating the bare
+        // refusal that the GUI fell back to flat rows on.
+        expect(PROVIDER_COMMANDS_RS).toContain('fn dav_folder_for_compare(');
+        expect(PROVIDER_COMMANDS_RS).toContain('dav_folder_for_compare(&dav_folder)?');
+        expect(PROVIDER_COMMANDS_RS).not.toContain('dav_folder.current()?');
+        // The GUI refuses that error: no rows, a blocking refused state.
+        const refusal = `${SCAN_INCOMPLETE_MARKER}: The folder this connection opened could not be confirmed. Reconnect and sync again`;
+        expect(isScanIncompleteError(refusal)).toBe(true);
+        const refused = describeScanIncompleteError(refusal);
+        expect(refused).not.toContain(SCAN_INCOMPLETE_MARKER);
+        expect(compareOutcome({ rows: 1 }, refused)).toEqual({ compareResult: null, compareRefused: refused, compareIdle: true });
+        // Control: the bare refusal without the marker is not a refusal.
+        expect(isScanIncompleteError('The folder this connection opened could not be confirmed. Reconnect and sync again')).toBe(false);
+        // The provider compare handler branches on the marker before its flat fallback.
+        const handlerStart = appSource.indexOf("isProviderConn ? 'provider_compare_directories' : 'compare_directories',");
+        const handler = appSource.slice(handlerStart, appSource.indexOf('compareOutcome(resolved, refused)', handlerStart));
+        expect(handler).toContain('} else if (isScanIncompleteError(err)) {');
+        expect(handler.indexOf('isScanIncompleteError(err)')).toBeLessThan(handler.indexOf("appliedCompareFilters('flat'"));
+    });
 });
 
 describe('tab scan capture (review on #1712, M12)', () => {
@@ -536,11 +603,47 @@ describe('tab scan capture (review on #1712, M12)', () => {
         expect(appSource).toMatch(/providerReplacedAt,\n\s*providerScanCapture,\n/);
         expect(appSource).toMatch(/savedProviderReplacedAt,\n\s*savedScanCapture,\n/);
         const sw = appSource.slice(appSource.indexOf('  const switchSession = async'), appSource.indexOf('  const closeSession = useLatestCallback'));
-        const restore = sw.indexOf('restoreTabScanCapture(liveScanRootsRef.current, targetSession)');
+        const restore = sw.indexOf('restoreTabScanCapture(liveScanRootsRef.current, { ...targetSession, scanCapture })');
         const quota = sw.indexOf('fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true })');
         expect(restore).toBeGreaterThan(0);
         expect(restore).toBeLessThan(quota);
         const close = appSource.slice(appSource.indexOf('  const closeSession = useLatestCallback'));
         expect(close).toContain('if (!switched) releaseTabScanCapture(liveScanRootsRef.current, session);');
+    });
+
+    it('recaptures the scan root for the folder a real reconnect opened, and keeps the old capture on a live slot reuse', () => {
+        const endpoint = { host: 'https://dav.jianguoyun.com/dav', port: null, scheme: null, username: 'a@b.c' };
+        const tab = { savedServerId: 'P', scanCapture: { endpoint, root: '/photos' } };
+        // A tab that navigated to /photos/2026 and really reconnects: the
+        // provider opens /photos/2026 as its root, so the capture names it
+        // and the scan request uses the opened folder, not /photos resolved
+        // under the new root.
+        const recaptured = scanCaptureAfterReconnect(tab, '/photos/2026', false);
+        expect(recaptured).toEqual({ endpoint, root: '/photos/2026' });
+        expect(tab.scanCapture.root).toBe('/photos');
+        expect(usedScanRoot({ currentRemotePath: '/photos/2026', automatic: false, protocol: 'webdav', profileRoot: recaptured?.root }))
+            .toBe('/photos/2026');
+        // A live slot reuse opened nothing new: the original capture stands.
+        expect(scanCaptureAfterReconnect(tab, '/photos/2026', true)).toBe(tab.scanCapture);
+        // A reconnect that opened no provider-api folder keeps the capture too.
+        expect(scanCaptureAfterReconnect(tab, null, false)).toBe(tab.scanCapture);
+        expect(scanCaptureAfterReconnect({ scanCapture: null }, '/photos/2026', false)).toBeNull();
+    });
+
+    it('recaptures in switchSession for the folder its provider reconnect opened, before the quota scan', () => {
+        const sw = appSource.slice(appSource.indexOf('  const switchSession = async'), appSource.indexOf('  const closeSession = useLatestCallback'));
+        // The provider-api reconnect passes the tab folder as the folder the
+        // provider opens, and that folder becomes the reconnect root.
+        expect(sw).toContain('buildProviderParams(connectParams, targetSession.remotePath || null, connectScope)');
+        expect(sw).toContain("providerReconnectRoot = targetSession.remotePath || '/';");
+        // The recapture (kept only on a live slot reuse) is stored on the tab
+        // and restored as the live capture before the quota scan runs.
+        const recapture = sw.indexOf('scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive)');
+        const restore = sw.indexOf('restoreTabScanCapture(liveScanRootsRef.current, { ...targetSession, scanCapture })');
+        const quota = sw.indexOf('fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true })', restore);
+        expect(recapture).toBeGreaterThan(0);
+        expect(restore).toBeGreaterThan(recapture);
+        expect(quota).toBeGreaterThan(restore);
+        expect(sw).toContain('scanCapture,');
     });
 });

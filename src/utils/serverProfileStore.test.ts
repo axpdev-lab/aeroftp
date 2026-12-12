@@ -321,6 +321,31 @@ describe('loadSavedServerProfilesStrict', () => {
 
         await expect(loadSavedServerProfilesStrict()).rejects.toBe(boom);
     });
+
+    it('keeps the Jianguoyun folder as written when the store cannot answer a settle', async () => {
+        // The settle callers in App read through this reader: an unreachable
+        // partition with an empty legacy store must reach the resolver as an
+        // unreadable list (folder kept), never as a list the profile is
+        // missing from, which would strip /dav on an uncertain answer.
+        const { resolveSavedKeepWritten } = await import('./legacyStartFolder');
+        const deps = (loadProfiles: () => Promise<ServerProfile[]>) => ({
+            settle: async () => false,
+            loadProfiles,
+            endpoint: { host: 'dav.jianguoyun.com/dav', port: 443, scheme: null, username: 'alice', anonymous: false },
+            account: { before: 0, now: () => 0 },
+        });
+        mockInvoke
+            .mockRejectedValueOnce(new Error('STORE_NOT_READY'))
+            .mockRejectedValueOnce(new Error('not found'));
+        await expect(resolveSavedKeepWritten('srv_1', deps(loadSavedServerProfilesStrict))).resolves.toBe(true);
+        // Control: the plain reader answers [] to the same sequence, and the
+        // resolver then follows the probe answer as for a removed profile.
+        mockInvoke.mockReset();
+        mockInvoke
+            .mockRejectedValueOnce(new Error('STORE_NOT_READY'))
+            .mockRejectedValueOnce(new Error('not found'));
+        await expect(resolveSavedKeepWritten('srv_1', deps(loadSavedServerProfiles))).resolves.toBe(false);
+    });
 });
 
 describe('addMigratedServerProfiles', () => {
