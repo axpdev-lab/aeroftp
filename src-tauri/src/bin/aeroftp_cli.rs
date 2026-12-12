@@ -11359,6 +11359,25 @@ fn interrupted_by_user() -> ProviderError {
     ftp_client_gui_lib::transfer_dag_single_file::transfer_cancelled_error()
 }
 
+/// Message shown when Ctrl-C interrupts an upload. If finish was already in
+/// flight (either reported by the DAG via `was_applied` or tracked by a direct
+/// upload provider via `finish_was_in_flight`), keep reconciliation guidance
+/// instead of replacing it with the generic pre-finish cancellation text.
+fn interrupted_upload_message(
+    err: &ProviderError,
+    finish_in_flight: bool,
+    fallback: &str,
+) -> String {
+    if ftp_client_gui_lib::providers::was_applied(err) {
+        err.to_string()
+    } else if finish_in_flight {
+        "the finish was in flight when the transfer stopped: refresh the destination and check whether the file exists before trying again"
+            .to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
 /// How long a command stopped by Ctrl-C waits for its connection to close.
 /// The server may be the reason the user pressed it: a close it never
 /// answers must not hold the command until the second Ctrl-C.
@@ -39931,11 +39950,15 @@ async fn cmd_put(
         .unwrap_or_else(|| Err(interrupted_by_user()));
         (provider, res)
     };
-    if up_result.is_err() && cancelled.load(Ordering::Relaxed) {
-        if let Some(pb) = pb {
-            pb.finish_and_clear();
+    if let Err(ref err) = up_result {
+        if cancelled.load(Ordering::Relaxed) {
+            if let Some(pb) = pb {
+                pb.finish_and_clear();
+            }
+            let message =
+                interrupted_upload_message(err, provider.finish_was_in_flight(), &not_finished);
+            return interrupted_exit(Some(&mut *provider), format, &message).await;
         }
-        return interrupted_exit(Some(&mut *provider), format, &not_finished).await;
     }
 
     match up_result {
@@ -113482,5 +113505,31 @@ mod get_slash_key_tests {
         let mut user_buf = Vec::new();
         write_windows_mapped_share_channel(&mut user_buf, "Z:", "127.0.0.1:54321", false);
         assert!(user_buf.is_empty());
+    }
+
+    #[test]
+    fn interrupted_upload_message_preserves_unconfirmed_finish_guidance() {
+        let fallback = "the upload did not finish; the remote file may be incomplete";
+        let unconfirmed = ProviderError::TransferFailed(format!(
+            "{} the finish was in flight when the transfer stopped: refresh the destination and check whether the file exists before trying again",
+            ftp_client_gui_lib::providers::APPLIED_UNCONFIRMED
+        ));
+        let kept = super::interrupted_upload_message(&unconfirmed, false, fallback);
+        assert!(
+            kept.contains("refresh the destination and check whether the file exists"),
+            "{kept}"
+        );
+        assert_ne!(kept, fallback);
+
+        let before_finish = interrupted_by_user();
+        let direct_in_flight = super::interrupted_upload_message(&before_finish, true, fallback);
+        assert!(
+            direct_in_flight.contains("refresh the destination and check whether the file exists"),
+            "{direct_in_flight}"
+        );
+        assert_ne!(direct_in_flight, fallback);
+
+        let generic = super::interrupted_upload_message(&before_finish, false, fallback);
+        assert_eq!(generic, fallback);
     }
 }

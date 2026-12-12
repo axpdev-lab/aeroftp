@@ -341,10 +341,10 @@ zstd = "0.14"
 # - Exact-pinned (like russh/tauri) because it is crypto-adjacent: blocks unreviewed
 #   minor bumps. Already the resolved version in Cargo.lock; revisit on audit review.
 reed-solomon-erasure = "=6.0.0"
-# aerorsync: XXH3-128 file-level checksum trailer (S8j). Provides
-# `xxhash_rust::xxh3::xxh3_128` used by the driver to compute the file
-# checksum rsync verifies at the end of a delta stream.
-xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"], optional = true }
+# XXH3: aerorsync's XXH3-128 file-level checksum trailer (S8j), which rsync
+# verifies at the end of a delta stream, and kDrive's XXH3-64 chunk hashes,
+# which the chunked upload session compares with the server's.
+xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"] }
 
 # Local speech-to-text: excluded on macOS (WKWebView has native Web Speech API)
 # and gated behind the `local-stt` feature on Linux/Windows. The feature is
@@ -487,7 +487,7 @@ page-load-selftest = ["tauri/test"]
 # file retain the legacy name for backward compatibility.
 # Disable with `--no-default-features` for leaner builds or when
 # debugging the classic binary-rsync path on Unix.
-aerorsync = ["dep:xxhash-rust", "dep:posix-acl", "dep:acl-sys"]
+aerorsync = ["dep:posix-acl", "dep:acl-sys"]
 
 # local-stt: local speech-to-text via whisper.cpp. Pulls in `whisper-rs`
 # (whisper.cpp Rust bindings) and `hound` (WAV decode). Default-on so

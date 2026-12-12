@@ -17,9 +17,12 @@
 //! path, which reads each file's parts at their offsets concurrently, and the
 //! uploads a provider runs by itself use this one.
 //!
-//! Declared limit: a rewrite that keeps both the size and the modification time
-//! (a file system with coarse timestamps, or a writer that restores the time)
-//! is not detected.
+//! A rewrite that keeps the size and the modification time is still refused
+//! when the file's identity (device and inode, or volume and file index)
+//! changed. The transfer engine's part readers also check that identity on
+//! every open handle, so a path swapped to another file and back between two
+//! parts is refused even though both ends match. A rewrite of the same file
+//! that restores both facts and keeps the same identity is not detected.
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
@@ -39,19 +42,40 @@ pub struct UploadSource {
     path: String,
     size: u64,
     modified: Option<SystemTime>,
+    file_id: Option<(u64, u64)>,
 }
 
 impl UploadSource {
     /// Take the facts of `local_path` before its first byte is read.
     pub async fn observe(local_path: &str) -> Result<Self, ProviderError> {
-        let meta = tokio::fs::metadata(local_path)
+        Ok(Self::observe_open(local_path).await?.0)
+    }
+
+    /// [`Self::observe`], keeping the handle the facts were read from. Size,
+    /// modification time and identity all come from that one open file, so
+    /// they describe one file even if the path is swapped meanwhile, and a
+    /// caller that reads through the handle reads that same file.
+    async fn observe_open(local_path: &str) -> Result<(Self, tokio::fs::File), ProviderError> {
+        let file = tokio::fs::File::open(local_path)
             .await
             .map_err(ProviderError::IoError)?;
-        Ok(Self {
+        let meta = file.metadata().await.map_err(ProviderError::IoError)?;
+        let file_id = crate::transfer_dag::open_file_id(&file)
+            .await
+            .map_err(ProviderError::IoError)?;
+        #[cfg(any(unix, windows))]
+        if file_id.is_none() {
+            return Err(ProviderError::IoError(std::io::Error::other(format!(
+                "Cannot establish local file identity for '{local_path}'"
+            ))));
+        }
+        let source = Self {
             path: local_path.to_string(),
             size: meta.len(),
             modified: meta.modified().ok(),
-        })
+            file_id,
+        };
+        Ok((source, file))
     }
 
     /// The size the file had when it was observed. An upload either plans
@@ -59,6 +83,12 @@ impl UploadSource {
     /// describe another version of the file.
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// The identity the file had when it was observed. Part readers pin every
+    /// open to it ([`crate::transfer_multipart::DiskSlicePart::pinned_to`]).
+    pub fn file_id(&self) -> Option<(u64, u64)> {
+        self.file_id
     }
 
     /// Refuse an upload planned for another size: a file that grew before this
@@ -83,8 +113,17 @@ impl UploadSource {
     /// Refuse the commit when the file no longer has the facts it had before
     /// the upload read it. `scope` names the upload in the message.
     pub async fn ensure_unchanged(&self, scope: &str) -> Result<(), ProviderError> {
-        let now = match tokio::fs::metadata(&self.path).await {
-            Ok(meta) => meta,
+        // One handle for all three facts, as in `observe_open`.
+        let (now, seen_id) = match tokio::fs::File::open(&self.path).await {
+            Ok(file) => match (
+                file.metadata().await,
+                crate::transfer_dag::open_file_id(&file).await,
+            ) {
+                (Ok(meta), Ok(id)) => (meta, id),
+                (Err(e), _) | (_, Err(e)) => {
+                    return Err(self.changed(scope, &format!("it can no longer be read: {e}")))
+                }
+            },
             Err(e) => return Err(self.changed(scope, &format!("it can no longer be read: {e}"))),
         };
         if now.len() != self.size {
@@ -93,6 +132,19 @@ impl UploadSource {
         if now.modified().ok() != self.modified {
             return Err(self.changed(scope, "its modification time moved"));
         }
+        match (self.file_id, seen_id) {
+            (Some(recorded), Some(seen)) if recorded != seen => {
+                return Err(self.changed(scope, "it was replaced by another file"));
+            }
+            (Some(_), None) => {
+                return Err(self.changed(scope, "its file identity could not be verified"));
+            }
+            (None, _) => {
+                #[cfg(any(unix, windows))]
+                return Err(self.changed(scope, "its file identity could not be established"));
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -100,10 +152,14 @@ impl UploadSource {
     /// and refuse it when it changed while it was being read: the bytes are
     /// coherent only if the file kept its facts from before the read to after.
     pub async fn read_whole(local_path: &str, scope: &str) -> Result<Vec<u8>, ProviderError> {
-        let source = Self::observe(local_path).await?;
-        let data = tokio::fs::read(local_path)
+        // Read through the handle the facts came from: reading the path again
+        // could read another file swapped in and back out before the check.
+        let (source, mut file) = Self::observe_open(local_path).await?;
+        let mut data = Vec::with_capacity(usize::try_from(source.size).unwrap_or(0));
+        tokio::io::AsyncReadExt::read_to_end(&mut file, &mut data)
             .await
             .map_err(ProviderError::IoError)?;
+        drop(file);
         #[cfg(test)]
         tests::run_after_read_hook();
         source.ensure_unchanged(scope).await?;
@@ -234,6 +290,32 @@ mod tests {
         let err = UploadSource::read_whole(path.to_str().unwrap(), "test upload")
             .await
             .unwrap_err();
+        assert!(
+            err.to_string().contains(UPLOAD_SOURCE_CHANGED_MARKER),
+            "{err}"
+        );
+    }
+
+    /// Another file at the same path, with the same size and time, is
+    /// refused by its identity: those two facts alone would pass it.
+    #[tokio::test]
+    async fn a_replacement_keeping_size_and_time_is_refused_by_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        rewrite_keeping_size(&path, b"AAAAAAAAAA", when);
+        let source = UploadSource::observe(path.to_str().unwrap()).await.unwrap();
+        assert!(source.file_id().is_some() || cfg!(not(any(unix, windows))));
+        let other = dir.path().join("b.bin");
+        rewrite_keeping_size(&other, b"BBBBBBBBBB", when);
+        #[cfg(windows)]
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let err = source.ensure_unchanged("test upload").await.unwrap_err();
+        assert!(
+            err.to_string().contains("replaced by another file"),
+            "{err}"
+        );
         assert!(
             err.to_string().contains(UPLOAD_SOURCE_CHANGED_MARKER),
             "{err}"

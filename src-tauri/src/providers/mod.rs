@@ -1256,7 +1256,7 @@ pub(crate) fn listed_as(row: &FileVersion, version_id: &str) -> bool {
 /// its outcome could not be confirmed: the operation may already be done,
 /// so nothing may send it again on its own (an auth-shaped text inside the
 /// error, from the read that checks it, is no proof the server refused it).
-pub(crate) const APPLIED_UNCONFIRMED: &str = "Applied, not confirmed:";
+pub const APPLIED_UNCONFIRMED: &str = "Applied, not confirmed:";
 
 /// An error of an operation the server may already have applied
 /// ([`APPLIED_UNCONFIRMED`]).
@@ -1318,7 +1318,7 @@ pub(crate) fn sent_change_unconfirmed(e: ProviderError, what: &str) -> ProviderE
 }
 
 /// Whether `error` is one of [`applied_unconfirmed`]: never retried.
-pub(crate) fn was_applied(error: &ProviderError) -> bool {
+pub fn was_applied(error: &ProviderError) -> bool {
     matches!(error, ProviderError::TransferFailed(m) if m.starts_with(APPLIED_UNCONFIRMED))
 }
 
@@ -3106,9 +3106,9 @@ pub(crate) const MULTIPART_RESTART_UPLOAD_HINT: &str = "start the upload again";
 /// kept for resume.
 pub(crate) fn is_unresumable_multipart_handle_error(err: &ProviderError) -> bool {
     match err {
-        ProviderError::Other(msg) | ProviderError::PermissionDenied(msg) => {
-            msg.contains(MULTIPART_RESTART_UPLOAD_HINT)
-        }
+        ProviderError::Other(msg)
+        | ProviderError::PermissionDenied(msg)
+        | ProviderError::TransferFailed(msg) => msg.contains(MULTIPART_RESTART_UPLOAD_HINT),
         _ => false,
     }
 }
@@ -3670,6 +3670,29 @@ pub trait StorageProvider: Send + Sync {
     /// This is independent of stat/list completeness and immutable size checks.
     fn supports_upload_if_absent(&self) -> bool {
         false
+    }
+
+    /// Whether a direct upload was interrupted while its session finish request
+    /// was already in flight, so callers can show reconciliation guidance
+    /// instead of claiming the file did not finish.
+    fn finish_was_in_flight(&self) -> bool {
+        false
+    }
+
+    /// Whether aborting a multipart session after `complete_multipart_upload`
+    /// has been dispatched can undo a stored file (e.g. kDrive). Default
+    /// `false` so S3/B2/Azure keep ordinary `Cancelled` + abort semantics.
+    fn abort_after_finish_is_unsafe(&self) -> bool {
+        false
+    }
+
+    /// Install a flag that a provider with `abort_after_finish_is_unsafe() == true`
+    /// flips to `true` only at the exact moment its finish HTTP request is about
+    /// to be sent (after any request-limiter wait).
+    fn set_finish_dispatch_signal(
+        &mut self,
+        _signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) {
     }
 
     /// Create a file without replacing an existing destination. No fallback
