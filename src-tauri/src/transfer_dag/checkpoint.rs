@@ -288,10 +288,16 @@ impl MultipartCheckpoint {
                 return Err("source modification time changed during transfer".to_string());
             }
         }
-        if let (Some(recorded), Some(seen)) = (self.source.file_id, observed.file_id) {
-            if recorded != seen {
+        match (self.source.file_id, observed.file_id) {
+            (Some(recorded), Some(seen)) if recorded != seen => {
                 return Err("source file was replaced during transfer".to_string());
             }
+            (Some(_), None) => {
+                return Err(
+                    "source file identity could not be verified during transfer".to_string()
+                );
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1228,6 +1234,16 @@ mod tests {
         let mut identified = record.clone();
         identified.source.file_id = Some((1, 1));
         assert!(identified.verify_against_source(&replaced).is_err());
+        let unverified_id = ObservedSource {
+            exists: true,
+            size: 10,
+            modified_unix_nanos: Some(7),
+            file_id: None,
+        };
+        assert!(
+            identified.verify_against_source(&unverified_id).is_err(),
+            "missing observed file_id must fail closed when recorded file_id is present"
+        );
 
         // The record is still only PayloadComplete, so commit remains blocked.
         assert_eq!(record.status, CheckpointStatus::PayloadComplete);

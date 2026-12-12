@@ -1917,7 +1917,7 @@ where
 
     let parts = state.take_sorted_receipts().await;
     match executor
-        .multipart_complete_tracked(entry, handle, parts, &runtime.finish_dispatched)
+        .multipart_complete_tracked(entry, handle, parts, Arc::clone(&runtime.finish_dispatched))
         .await
     {
         Ok(()) => {

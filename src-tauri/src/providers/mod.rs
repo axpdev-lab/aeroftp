@@ -3686,6 +3686,15 @@ pub trait StorageProvider: Send + Sync {
         false
     }
 
+    /// Install a flag that a provider with `abort_after_finish_is_unsafe() == true`
+    /// flips to `true` only at the exact moment its finish HTTP request is about
+    /// to be sent (after any request-limiter wait).
+    fn set_finish_dispatch_signal(
+        &mut self,
+        _signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+    }
+
     /// Create a file without replacing an existing destination. No fallback
     /// to an ordinary upload is permitted when this operation is unsupported.
     async fn upload_if_absent(

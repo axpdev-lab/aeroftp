@@ -190,7 +190,7 @@ pub trait TransferExecutor {
         entry: &TransferEntry,
         handle: MultipartHandle,
         parts: Vec<UploadedPart>,
-        _finish_dispatched: &std::sync::atomic::AtomicBool,
+        _finish_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), TransferFailure> {
         self.multipart_complete(entry, handle, parts).await
     }

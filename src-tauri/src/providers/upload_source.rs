@@ -49,11 +49,18 @@ impl UploadSource {
         let meta = tokio::fs::metadata(local_path)
             .await
             .map_err(ProviderError::IoError)?;
+        let file_id = crate::transfer_dag::local_file_id(std::path::Path::new(local_path), &meta);
+        #[cfg(any(unix, windows))]
+        if file_id.is_none() {
+            return Err(ProviderError::IoError(std::io::Error::other(format!(
+                "Cannot establish local file identity for '{local_path}'"
+            ))));
+        }
         Ok(Self {
             path: local_path.to_string(),
             size: meta.len(),
             modified: meta.modified().ok(),
-            file_id: crate::transfer_dag::local_file_id(std::path::Path::new(local_path), &meta),
+            file_id,
         })
     }
 
@@ -96,13 +103,21 @@ impl UploadSource {
         if now.modified().ok() != self.modified {
             return Err(self.changed(scope, "its modification time moved"));
         }
-        if let (Some(recorded), Some(seen)) = (
+        match (
             self.file_id,
             crate::transfer_dag::local_file_id(std::path::Path::new(&self.path), &now),
         ) {
-            if recorded != seen {
+            (Some(recorded), Some(seen)) if recorded != seen => {
                 return Err(self.changed(scope, "it was replaced by another file"));
             }
+            (Some(_), None) => {
+                return Err(self.changed(scope, "its file identity could not be verified"));
+            }
+            (None, _) => {
+                #[cfg(any(unix, windows))]
+                return Err(self.changed(scope, "its file identity could not be established"));
+            }
+            _ => {}
         }
         Ok(())
     }

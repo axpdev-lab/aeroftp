@@ -567,6 +567,10 @@ pub struct KDriveProvider {
     /// received a definite outcome, so Ctrl-C callers show reconciliation
     /// guidance instead of claiming the upload did not finish.
     finish_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Optional batch executor flag flipped right before the finish HTTP
+    /// request is sent (after `tpslimit::maybe_acquire()`).
+    batch_finish_dispatched:
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>>,
     connected: bool,
     root_file_id: i64,
     current_path: String,
@@ -590,6 +594,7 @@ impl KDriveProvider {
             chunk_client,
             pending_cancel: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             finish_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            batch_finish_dispatched: std::sync::Arc::new(std::sync::Mutex::new(None)),
             connected: false,
             root_file_id: 1,
             current_path: "/".to_string(),
@@ -1407,6 +1412,16 @@ impl StorageProvider for KDriveProvider {
 
     fn abort_after_finish_is_unsafe(&self) -> bool {
         true
+    }
+
+    fn set_finish_dispatch_signal(
+        &mut self,
+        signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+        *self
+            .batch_finish_dispatched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = signal;
     }
 
     async fn pwd(&mut self) -> Result<String, ProviderError> {
@@ -2679,6 +2694,9 @@ fn cleanup_clause(cleanup: SessionCleanup) -> String {
 struct ChunkSessionGuard {
     provider: Option<KDriveProvider>,
     session: Option<KDriveChunkSession>,
+    /// When set and `true`, finish has already been dispatched (after any
+    /// limiter wait), so dropping the guard must NOT cancel the session.
+    skip_when: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ChunkSessionGuard {
@@ -2686,7 +2704,12 @@ impl ChunkSessionGuard {
         Self {
             provider: Some(provider),
             session: Some(session),
+            skip_when: None,
         }
+    }
+
+    fn skip_once(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.skip_when = Some(flag);
     }
 
     fn disarm(&mut self) {
@@ -2697,6 +2720,15 @@ impl ChunkSessionGuard {
 
 impl Drop for ChunkSessionGuard {
     fn drop(&mut self) {
+        if self
+            .skip_when
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            self.provider.take();
+            self.session.take();
+            return;
+        }
         let (Some(provider), Some(session)) = (self.provider.take(), self.session.take()) else {
             return;
         };
@@ -2964,8 +2996,20 @@ impl KDriveProvider {
         // finish would then meet a closed session and report a written file
         // as failed without comparing it.
         let auth = self.auth_header()?;
+        let finish_in_flight = std::sync::Arc::clone(&self.finish_in_flight);
+        let batch_finish_dispatched = std::sync::Arc::clone(&self.batch_finish_dispatched);
         let sent = super::http_retry::send_rebuilt_on_connect_failure(
             || {
+                // Runs AFTER `tpslimit::maybe_acquire().await`, right before
+                // the HTTP finish request is dispatched on the wire.
+                finish_in_flight.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(flag) = batch_finish_dispatched
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 Ok::<_, reqwest::Error>(
                     self.client
                         .post(&url)
@@ -3331,12 +3375,12 @@ impl KDriveProvider {
                 }
             }
         }
-        // Finish may already have stored the file. A drop from here on must
-        // not cancel it, and must expose `finish_in_flight` to Ctrl-C callers.
-        guard.disarm();
-        self.finish_in_flight
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Keep the guard armed through any request-limiter wait before finish
+        // is actually sent: `finish_chunk_session` flips `finish_in_flight`
+        // inside its `build` closure right after `tpslimit::maybe_acquire()`.
+        guard.skip_once(std::sync::Arc::clone(&self.finish_in_flight));
         let finish_result = self.finish_chunk_session(&session, &parts).await;
+        guard.disarm();
         match &finish_result {
             Ok(()) => {
                 self.finish_in_flight
@@ -6567,6 +6611,32 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), release_finish.wait())
             .await
             .expect("finish released");
+
+        // Pre-dispatch guard check: if finish has NOT been dispatched yet
+        // (`finish_in_flight == false`, e.g. interrupted during limiter wait),
+        // dropping the guard MUST still cancel the session.
+        let (mut pre_provider, pre_log) =
+            provider_on_kdrive_sessions(SessionDouble::default()).await;
+        pre_provider
+            .finish_in_flight
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let pre_session = KDriveChunkSession {
+            token: "tok".to_string(),
+            upload_url: pre_provider.api_base().to_string(),
+            part: KDRIVE_CHUNK_SIZE,
+            total: KDRIVE_CHUNK_SIZE + 5,
+        };
+        {
+            let mut pre_guard = ChunkSessionGuard::arm(pre_provider.clone(), pre_session);
+            pre_guard.skip_once(std::sync::Arc::clone(&pre_provider.finish_in_flight));
+        }
+        pre_provider.disconnect().await.expect("disconnect");
+        assert!(!pre_provider.finish_was_in_flight());
+        assert!(
+            requests(&pre_log).iter().any(|r| r.contains("DELETE")),
+            "pre-dispatch drop must still send DELETE: {:?}",
+            requests(&pre_log)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
