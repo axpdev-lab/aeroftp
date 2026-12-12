@@ -3277,9 +3277,14 @@ mod tests {
             std::fs::remove_file(&retarget_link).unwrap();
             std::os::unix::fs::symlink(&retarget_to, &retarget_link).unwrap();
         }));
-        let (value, is_error) =
-            crate::mcp::tools::execute_tool("aeroftp_sync_tree", &sync(true), &pool, &limiter, None)
-                .await;
+        let (value, is_error) = crate::mcp::tools::execute_tool(
+            "aeroftp_sync_tree",
+            &sync(true),
+            &pool,
+            &limiter,
+            None,
+        )
+        .await;
         assert!(!is_error, "{value}");
         assert_eq!(
             value["preview_applicable"],
@@ -3473,7 +3478,11 @@ mod tests {
             "overlay",
             &base64::engine::general_purpose::STANDARD.encode(salt),
         );
-        store_credential("aerocrypt_overlay_config_srv_crypt", "overlay", &config_json);
+        store_credential(
+            "aerocrypt_overlay_config_srv_crypt",
+            "overlay",
+            &config_json,
+        );
 
         let local = tempfile::TempDir::new().unwrap();
         std::fs::write(local.path().join("kept.txt"), b"local").unwrap();
@@ -3547,8 +3556,9 @@ mod tests {
             "the overlay of the admitted apply published its marker: {ran:?}"
         );
         assert!(
-            ran.iter().any(|(method, path, ..)| method == "PUT"
-                && !path.starts_with("/dav/.aerocrypt.tsv")),
+            ran.iter()
+                .any(|(method, path, ..)| method == "PUT"
+                    && !path.starts_with("/dav/.aerocrypt.tsv")),
             "the admitted apply uploaded: {ran:?}"
         );
         CredentialStore::clear_cache();
