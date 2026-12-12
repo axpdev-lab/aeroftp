@@ -892,9 +892,7 @@ fn store_bridge_import_secret_for_user_inner(
             // Confirmed legacy-only (the wrapper refused an active account):
             // the shared vault is the token's only home, never a re-resolved
             // active account's partition.
-            None => store
-                .store(key, secret)
-                .map_err(|e| format!("Store credential in vault: {e}")),
+            None => crate::user_partitions::store_vault_without_account(store, key, secret),
         };
     }
     match user_id {
@@ -902,9 +900,7 @@ fn store_bridge_import_secret_for_user_inner(
             crate::user_partitions::store_credential_for_user_dual(store, uid, key, secret)
         }
         // Same legacy-only rule as the token branch above.
-        None => store
-            .store(key, secret)
-            .map_err(|e| format!("Store credential in vault: {e}")),
+        None => crate::user_partitions::store_vault_without_account(store, key, secret),
     }
 }
 
@@ -2518,14 +2514,10 @@ fn vault_export_password_for_user(
         .ok()
         .flatten()
         .map(|s| s.to_string())?;
-    let pw = serde_json::from_str::<Value>(&stored)
-        .ok()
-        .and_then(|v| {
-            v.get("password")
-                .and_then(|x| x.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| stored.trim_matches('"').to_string());
+    // A structured record carries its password under a credential key; a
+    // bare stored password is the password itself, quotes included, read
+    // through the same parser every other reader of this entry uses.
+    let pw = crate::profile_loader::parse_server_credential(&stored, "").1;
     Some(pw).filter(|pw| !pw.is_empty())
 }
 

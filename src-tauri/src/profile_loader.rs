@@ -711,8 +711,27 @@ pub fn apply_cloudinary_profile_defaults(
 /// profile's. Shared by the MCP pool and AeroCloud, which both connect a
 /// profile without a form.
 pub fn parse_server_credential(raw: &str, profile_username: &str) -> (String, String) {
-    match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(serde_json::Value::Object(obj)) => {
+    // A structured record is an object that carries a credential field: one
+    // of the keys the writers of this entry use. Anything else is the bare
+    // password itself, even when it parses as JSON: a password the user
+    // typed as `{"notasecret":1}` or `12345` is stored raw by the form and
+    // must reach the server exactly as entered, not dropped to an empty
+    // password.
+    let parsed = serde_json::from_str::<serde_json::Value>(raw).ok();
+    // A JSON string is the stored form of some writers and is decoded, so an
+    // escaped quote stays a quote.
+    if let Some(serde_json::Value::String(secret)) = &parsed {
+        return (profile_username.to_string(), secret.clone());
+    }
+    let structured = parsed
+        .and_then(|value| value.as_object().cloned())
+        .filter(|obj| {
+            ["username", "password", "access_token", "api_key"]
+                .iter()
+                .any(|key| obj.get(*key).and_then(|v| v.as_str()).is_some())
+        });
+    match structured {
+        Some(obj) => {
             let username = obj
                 .get("username")
                 .and_then(|v| v.as_str())
@@ -728,12 +747,148 @@ pub fn parse_server_credential(raw: &str, profile_username: &str) -> (String, St
                 .to_string();
             (username, secret)
         }
-        // A JSON string is decoded, so an escaped quote stays a quote.
-        Ok(serde_json::Value::String(secret)) => (profile_username.to_string(), secret),
-        // Any other JSON scalar (a numeric password parses as a number) and
-        // anything that is not JSON is the bare secret itself.
-        Ok(_) | Err(_) => (profile_username.to_string(), raw.to_string()),
+        None => (profile_username.to_string(), raw.to_string()),
     }
+}
+
+/// Which saved profile a connect asks the vault for (`use_saved_credential`):
+/// the webview holds no password for it and sends none. A password the
+/// caller typed and a launch handle both win, and a connect that does not
+/// ask reads nothing: a profile that sends an empty password on purpose (key
+/// auth, a token held in Rust) must not be handed a stored secret.
+pub fn saved_credential_profile<'a>(
+    password: &str,
+    launch_secret: Option<&str>,
+    requested: Option<bool>,
+    profile_id: Option<&'a str>,
+) -> Option<&'a str> {
+    if requested != Some(true) || !password.is_empty() {
+        return None;
+    }
+    if launch_secret.is_some_and(|handle| !handle.is_empty()) {
+        return None;
+    }
+    profile_id.filter(|id| !id.is_empty())
+}
+
+/// The username and secret of a saved profile's `server_{id}` credential,
+/// read through `read`. `Ok(None)` when the profile has none saved
+/// (key auth, anonymous). A read that fails is an error: the caller declared
+/// the password to be the saved one, so going on without it would only fail
+/// later with a wrong reason.
+///
+/// A structured record is parsed like every other reader
+/// ([`parse_server_credential`]). A JSON string is not. The form stores the
+/// characters the user typed, and a writer that JSON-encodes a secret stores
+/// the same bytes, so the two cannot be told apart. This is the form's
+/// reconnect: the characters stay, quotes included. The other readers still
+/// decode a JSON string.
+pub fn saved_profile_credential<F>(
+    profile_id: &str,
+    profile_username: &str,
+    read: F,
+) -> Result<Option<(String, String)>, String>
+where
+    F: FnOnce(&str) -> Result<Option<String>, String>,
+{
+    let raw = read(&format!("server_{profile_id}"))?;
+    Ok(raw
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| parse_saved_form_credential(&raw, profile_username)))
+}
+
+/// The form's reconnect of one stored `server_{id}` value. A JSON string is
+/// the typed password, quotes included. Anything else goes through
+/// [`parse_server_credential`].
+fn parse_saved_form_credential(raw: &str, profile_username: &str) -> (String, String) {
+    let json_string = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .is_some_and(|value| value.is_string());
+    if json_string {
+        return (profile_username.to_string(), raw.to_string());
+    }
+    parse_server_credential(raw, profile_username)
+}
+
+/// The Filen API key of a saved profile (`filen_api_key_{id}`), for a connect
+/// that asks for the profile's saved secrets (`use_saved_credential`): the
+/// webview holds no key for it and sends none. `Ok(None)` when the connect
+/// does not ask, names no profile, or the profile has no key saved. A read
+/// that fails is an error, as for the password.
+pub fn saved_filen_api_key<F>(
+    requested: Option<bool>,
+    profile_id: Option<&str>,
+    read: F,
+) -> Result<Option<String>, String>
+where
+    F: FnOnce(&str) -> Result<Option<String>, String>,
+{
+    let Some(profile_id) = profile_id.filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    if requested != Some(true) {
+        return Ok(None);
+    }
+    let key = read(&format!("filen_api_key_{profile_id}"))?;
+    Ok(key
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty()))
+}
+
+/// A stamp of the account a connect logged in with, for the page to tell two
+/// logins of one saved profile apart without holding them: the same resolved
+/// username, password and Filen API key give the same stamp for as long as
+/// the app runs, any other account another one. The username is part of it
+/// because a saved credential can override the profile's username: the same
+/// password under another resolved username is another account. It is an
+/// HMAC-SHA256 under a key drawn at first use and kept in this process only,
+/// so the stamp does not carry the secrets and means nothing in another run.
+pub fn account_stamp(
+    username: Option<&str>,
+    password: Option<&str>,
+    filen_api_key: Option<&str>,
+) -> String {
+    use hmac::{Hmac, Mac};
+    use rand::RngCore;
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        key
+    });
+    let mut mac =
+        <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
+    // Each field goes in with its length, so a key is not a longer password.
+    for field in [
+        username.unwrap_or(""),
+        password.unwrap_or(""),
+        filen_api_key.unwrap_or(""),
+    ] {
+        mac.update(&(field.len() as u64).to_le_bytes());
+        mac.update(field.as_bytes());
+    }
+    mac.finalize().into_bytes()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A saved secret of the account a connect was captured for: `Some(uid)`
+/// reads that account's partition (the shared vault only for the legacy
+/// owner), `None` the active account's under the same rule, so two accounts
+/// that share a profile id never read each other's.
+pub fn resolve_saved_secret_owner_aware(
+    store: &crate::credential_store::CredentialStore,
+    user_id: Option<i64>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let resolved = match user_id {
+        Some(uid) => {
+            crate::user_partitions::resolve_credential_for_user_owner_aware(store, uid, key)
+        }
+        None => crate::user_partitions::resolve_active_credential_owner_aware(store, key),
+    }?;
+    Ok(resolved.map(|secret| secret.to_string()))
 }
 
 /// Filen Desktop local bridges (filen-desktop-webdav / filen-desktop-s3)
@@ -1100,6 +1255,191 @@ pub fn apply_s3_profile_defaults(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vault is asked for a saved password only when the connect asks
+    /// for it and holds nothing itself.
+    #[test]
+    fn a_saved_credential_is_read_only_when_the_connect_asks_and_holds_none() {
+        assert_eq!(
+            saved_credential_profile("", None, Some(true), Some("srv_1")),
+            Some("srv_1")
+        );
+        assert_eq!(
+            saved_credential_profile("", Some(""), Some(true), Some("srv_1")),
+            Some("srv_1")
+        );
+        // A typed password wins.
+        assert_eq!(
+            saved_credential_profile("typed", None, Some(true), Some("srv_1")),
+            None
+        );
+        // A launch handle wins.
+        assert_eq!(
+            saved_credential_profile("", Some("handle"), Some(true), Some("srv_1")),
+            None
+        );
+        // Not asked: an empty password sent on purpose stays empty.
+        assert_eq!(
+            saved_credential_profile("", None, None, Some("srv_1")),
+            None
+        );
+        assert_eq!(
+            saved_credential_profile("", None, Some(false), Some("srv_1")),
+            None
+        );
+        // No saved profile to read for.
+        assert_eq!(saved_credential_profile("", None, Some(true), None), None);
+        assert_eq!(
+            saved_credential_profile("", None, Some(true), Some("")),
+            None
+        );
+    }
+
+    /// The saved credential is read under the profile's own key. A structured
+    /// record is parsed as the other readers parse it. A failed read is an error.
+    #[test]
+    fn a_saved_credential_is_parsed_like_every_reader_and_fails_closed() {
+        let mut asked = Vec::new();
+        let plain = saved_profile_credential("srv_1", "alice", |key| {
+            asked.push(key.to_string());
+            Ok(Some("s3cret".to_string()))
+        })
+        .unwrap();
+        assert_eq!(asked, vec!["server_srv_1".to_string()]);
+        assert_eq!(plain, Some(("alice".to_string(), "s3cret".to_string())));
+
+        let object = saved_profile_credential("srv_1", "alice", |_| {
+            Ok(Some(r#"{"username":"bob","password":"pw"}"#.to_string()))
+        })
+        .unwrap();
+        assert_eq!(object, Some(("bob".to_string(), "pw".to_string())));
+
+        assert_eq!(
+            saved_profile_credential("srv_1", "alice", |_| Ok(None)).unwrap(),
+            None
+        );
+        assert_eq!(
+            saved_profile_credential("srv_1", "alice", |_| Ok(Some(String::new()))).unwrap(),
+            None
+        );
+        let err =
+            saved_profile_credential("srv_1", "alice", |_| Err("partition locked".to_string()))
+                .unwrap_err();
+        assert!(err.contains("partition locked"), "{err}");
+    }
+
+    /// The Filen key of a saved profile is read only for a connect that asks
+    /// for the profile's saved secrets, and a read that fails is an error.
+    #[test]
+    fn the_saved_filen_key_is_read_only_for_a_connect_that_asks() {
+        let read = |key: &str| {
+            assert_eq!(key, "filen_api_key_srv_1");
+            Ok(Some("  key-1\n".to_string()))
+        };
+        assert_eq!(
+            saved_filen_api_key(Some(true), Some("srv_1"), read)
+                .unwrap()
+                .as_deref(),
+            Some("key-1")
+        );
+        let never = |key: &str| -> Result<Option<String>, String> { panic!("read {key}") };
+        assert_eq!(
+            saved_filen_api_key(None, Some("srv_1"), never).unwrap(),
+            None
+        );
+        assert_eq!(
+            saved_filen_api_key(Some(false), Some("srv_1"), never).unwrap(),
+            None
+        );
+        assert_eq!(saved_filen_api_key(Some(true), None, never).unwrap(), None);
+        assert_eq!(
+            saved_filen_api_key(Some(true), Some(""), never).unwrap(),
+            None
+        );
+        assert_eq!(
+            saved_filen_api_key(Some(true), Some("srv_1"), |_| Ok(Some("  ".to_string()))).unwrap(),
+            None
+        );
+        let err = saved_filen_api_key(Some(true), Some("srv_1"), |_| {
+            Err("partition locked".to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("partition locked"), "{err}");
+    }
+
+    /// The account stamp is the same for the same account and another for
+    /// any other, and it does not carry the secrets. The resolved username
+    /// is part of the account: a saved credential that overrides it changes
+    /// the stamp even when the password is unchanged.
+    #[test]
+    fn an_account_stamp_follows_the_account_without_carrying_its_secrets() {
+        let stamp = account_stamp(Some("alice"), Some("hunter2-secret"), None);
+        assert_eq!(
+            stamp,
+            account_stamp(Some("alice"), Some("hunter2-secret"), None)
+        );
+        assert_eq!(stamp.len(), 32);
+        assert!(!stamp.contains("hunter2"), "{stamp}");
+        assert!(!stamp.contains("alice"), "{stamp}");
+        assert_ne!(
+            stamp,
+            account_stamp(Some("alice"), Some("hunter3-secret"), None)
+        );
+        assert_ne!(
+            stamp,
+            account_stamp(Some("alice"), Some("hunter2-secret"), Some("key"))
+        );
+        // Another resolved username under the same password is another account.
+        assert_ne!(
+            stamp,
+            account_stamp(Some("bob"), Some("hunter2-secret"), None)
+        );
+        // The fields are told apart: a key is not a longer password, and a
+        // username is not the start of one.
+        assert_ne!(
+            account_stamp(Some("alice"), Some("ab"), Some("c")),
+            account_stamp(Some("alice"), Some("a"), Some("bc"))
+        );
+        assert_ne!(
+            account_stamp(Some("ab"), Some("c"), None),
+            account_stamp(Some("a"), Some("bc"), None)
+        );
+        assert_eq!(
+            account_stamp(None, None, None),
+            account_stamp(Some(""), Some(""), Some(""))
+        );
+    }
+
+    /// A password the form stored raw reaches a saved reconnect unchanged,
+    /// even when the raw text parses as JSON: a number stays its digits, an
+    /// object with no credential field is not a structured record, and a
+    /// password typed with its quotes stays quoted. The other readers still
+    /// decode that quoted text, which is how a JSON-encoding writer is read.
+    #[test]
+    fn a_raw_password_that_parses_as_json_is_the_password_itself() {
+        for raw in ["12345", r#"{"notasecret":1}"#, r#""secret""#, r#""a\"b""#] {
+            let saved = saved_profile_credential("srv_1", "alice", |key| {
+                assert_eq!(key, "server_srv_1");
+                Ok(Some(raw.to_string()))
+            })
+            .unwrap();
+            assert_eq!(
+                saved,
+                Some(("alice".to_string(), raw.to_string())),
+                "the stored raw password {raw} must reconnect unchanged"
+            );
+        }
+        assert_eq!(
+            parse_server_credential(r#""secret""#, "alice"),
+            ("alice".to_string(), "secret".to_string()),
+            "a JSON-encoding reader still decodes a quoted string"
+        );
+        assert_eq!(
+            parse_server_credential(r#""a\"b""#, "alice"),
+            ("alice".to_string(), "a\"b".to_string()),
+            "a JSON-encoding reader still decodes an escaped quote"
+        );
+    }
     use serde_json::json;
 
     #[test]

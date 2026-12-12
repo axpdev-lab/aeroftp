@@ -16,12 +16,13 @@
 import { transformWithOxc } from 'vite';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
+import { noteSavedAccountStamp, savedAccountStamp } from './savedAccountStamps';
 import { ConnectScope } from '../gui/connectScope';
 import {
     CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
     isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
 } from './connectCancel';
-import { connectEndpoint, resolveSavedKeepWritten } from './legacyStartFolder';
+import { connectEndpoint, resolveSavedKeepWritten, startAndScope } from './legacyStartFolder';
 
 const slice = (start: string, end: string, include = false): string => {
     const from = app.indexOf(start);
@@ -38,11 +39,11 @@ const MACHINERY = slice(
 const PATHS = [
     {
         name: 'connectToFtp',
-        block: slice('        let qcBound = false;', 'const providerReplacedAt = providerReceipt.mark!;', true),
+        block: slice('        let qcBound = false;', '// 2FA accepted: clear the saved-secret'),
     },
     {
         name: 'saved-server connect',
-        block: slice('                    let savedBound = false;', 'const savedProviderReplacedAt = savedProviderReceipt.mark!;', true),
+        block: slice('                    let savedBound = false;', 'const isFilenConnect ='),
     },
 ];
 
@@ -80,7 +81,7 @@ const flowSource = (block: string) => `async (connectPhase, s) => {
   const loadSavedServerProfiles = () => s.loadProfiles();
   const buildProviderParams = async (params, _start, _scope, heldToken) => {
     await s.prepare(heldToken ?? null);
-    return { effectiveParams: params, providerParams: { protocol: 'webdav' } };
+    return { effectiveParams: params, providerParams: { protocol: 'webdav', initial_path: _start, use_saved_credential: true, profile_id: params.savedServerId } };
   };
   let heldProbeToken = null;
   let savedHeldProbeToken = null;
@@ -105,9 +106,10 @@ type Flow = (connectPhase: number, script: Script) => Promise<unknown>;
 async function build() {
     const body = `${MACHINERY}
 const flows = [${PATHS.map((p) => flowSource(p.block)).join(',\n')}];
-return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, remoteConnectPhaseVersionRef };`;
+return { flows, liveScanRootsRef, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, remoteConnectPhaseVersionRef };`;
     const { code } = await transformWithOxc(body, 'connect-attempt-hold.ts');
     let n = 0;
+    const liveScanRootsRef = { current: new Map<string, { root: string }>() };
     const context: Record<string, unknown> = {
         useCallback: <F,>(f: F) => f,
         useRef: <V,>(current: V) => ({ current }),
@@ -125,7 +127,7 @@ return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, 
         logger: { debug: vi.fn() },
         humanLog,
         logId: 'log-1',
-        invoke, notify, t: (key: string) => key,
+        invoke, notify, noteSavedAccountStamp, t: (key: string) => key,
         CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
         isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
         resolveSavedKeepWritten,
@@ -136,7 +138,7 @@ return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, 
         // `accountAtStart`), here 0, as the real module starts.
         accountAtStart: 0,
         accountChangeGeneration: () => accountGeneration,
-        startAndScope: () => ({ start: '/' }),
+        startAndScope, liveScanRootsRef,
         qcTemplateResolved: '/dav/',
         templateResolved: '/dav/',
         setConnectionParams: vi.fn(),
@@ -147,6 +149,7 @@ return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, 
     };
     return new Function(...Object.keys(context), code)(...Object.values(context)) as {
         flows: Flow[];
+        liveScanRootsRef: typeof liveScanRootsRef;
         cancellableConnect: <T>(run: (token: string) => Promise<T>, receipt?: unknown, held?: { token: string; keep?: boolean }) => Promise<T>;
         cancelActiveConnect: () => Promise<void>;
         activeConnectTokenRef: { current: string | null };
@@ -160,12 +163,13 @@ const sent = (command: string) => calls.filter((c) => c.command === command);
 
 beforeEach(() => {
     calls = [];
+    noteSavedAccountStamp({ profile_id: 'srv_dav', use_saved_credential: true }, {});
     accountGeneration = 0;
     pendingSettles = new Map();
     notify.info.mockReset();
     humanLog.updateEntry.mockReset();
     invoke.mockReset();
-    invoke.mockImplementation(async (command: string, args: { token?: string; connectToken?: string; params?: { connectToken: string }; settle?: () => Promise<boolean | null>; expectedEndpoint?: unknown }) => {
+    invoke.mockImplementation(async (command: string, args: { token?: string; connectToken?: string; params?: { connectToken: string; use_saved_credential?: boolean }; settle?: () => Promise<boolean | null>; expectedEndpoint?: unknown }) => {
         const token = args?.token ?? args?.connectToken ?? args?.params?.connectToken;
         calls.push({ command, token, expectedEndpoint: args?.expectedEndpoint });
         if (command === 'cancel_connection') {
@@ -179,12 +183,34 @@ beforeEach(() => {
             args.settle!().then(gate.resolve, gate.reject);
             try { return await gate.promise; } finally { pendingSettles.delete(token!); }
         }
-        if (command === 'provider_connect') return { message: 'ok', warnings: [] };
+        if (command === 'provider_connect') return { message: 'ok', warnings: [], ...(args?.params?.use_saved_credential ? { account_stamp: 'login-' + token } : {}) };
         throw new Error(`unexpected ${command}`);
     });
 });
 
 describe.each(PATHS.map((p, index) => ({ ...p, index })))('$name: one cancellation lifetime from the dav probe to the connect', ({ index }) => {
+    it('waits for settlement before reading profiles and captures the folder on every connect', async () => {
+        const { flows, liveScanRootsRef } = await build();
+        const gate = deferred<boolean | null>();
+        const loadProfiles = vi.fn(async () => [{ ...PROFILES[0], username: 'a@b.c', jianguoyunDavFolder: 'present' }]);
+        const pending = flows[index](1, { settle: () => gate.promise, loadProfiles, prepare: async () => {} });
+        await tick();
+        expect(sent('settle_saved_jianguoyun_dav_folder')).toHaveLength(1);
+        expect(loadProfiles).not.toHaveBeenCalled();
+        expect(sent('provider_connect')).toHaveLength(0);
+        expect(liveScanRootsRef.current.size).toBe(0);
+        gate.resolve(true);
+        expect(await pending).toBe('connected');
+        expect(loadProfiles).toHaveBeenCalledTimes(1);
+        expect(invoke).toHaveBeenCalledWith('provider_connect', expect.objectContaining({
+            params: expect.objectContaining({ initial_path: '/dav/', connectToken: sent('settle_saved_jianguoyun_dav_folder')[0].token }),
+        }));
+        expect(savedAccountStamp('srv_dav')).toBe('login-' + sent('provider_connect')[0].token);
+        expect(liveScanRootsRef.current.get('srv_dav')?.root).toBe('/dav/');
+        expect(await flows[index](1, { settle: async () => false, loadProfiles, prepare: async () => {} })).toBe('connected');
+        expect(liveScanRootsRef.current.get('srv_dav')?.root).toBe('/');
+    });
+
     it('Escape while the probe is still running stops the connect', async () => {
         const probe = deferred<boolean | null>();
         const { flows, cancelActiveConnect, activeConnectTokenRef } = await build();
@@ -410,7 +436,7 @@ ${MEGA_PREFLIGHT}
             replacingBackend: () => () => undefined,
             logger: { debug: vi.fn() },
             humanLog,
-            outerInvoke: invoke, invoke, notify, t: (key: string) => key,
+            outerInvoke: invoke, invoke, notify, noteSavedAccountStamp, t: (key: string) => key,
             CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
             isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
         };

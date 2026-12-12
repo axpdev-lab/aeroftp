@@ -1958,6 +1958,12 @@ pub struct ProviderConnectionParams {
     /// bound to that link's connection, never saved. Not a secret.
     #[serde(default, alias = "launchSecret")]
     pub launch_secret: Option<String>,
+    /// The password is the one saved for `profile_id`: the webview does not
+    /// hold it and sends none, and it is read from the vault in Rust for the
+    /// account the connect was captured for. Ignored when a password or a
+    /// launch handle is given, and without a profile id.
+    #[serde(default, alias = "useSavedCredential")]
+    pub use_saved_credential: Option<bool>,
     /// Initial remote path to navigate to
     pub initial_path: Option<String>,
     /// S3 bucket name
@@ -2124,6 +2130,56 @@ impl ProviderConnectionParams {
     pub fn to_provider_config_for_user(
         &self,
         user_id: Option<i64>,
+    ) -> Result<ProviderConfig, String> {
+        self.to_provider_config_reading(user_id, &|key| {
+            let store = crate::credential_store::CredentialStore::from_cache().ok_or_else(|| {
+                "The credential vault is locked, so this profile's saved password cannot be read"
+                    .to_string()
+            })?;
+            crate::profile_loader::resolve_saved_secret_owner_aware(&store, user_id, key)
+        })
+    }
+
+    /// [`Self::to_provider_config_for_user`] with the reader of a saved
+    /// profile secret given by the caller: the vault in the app, a table in
+    /// a test.
+    fn to_provider_config_reading(
+        &self,
+        user_id: Option<i64>,
+        read_saved: &dyn Fn(&str) -> Result<Option<String>, String>,
+    ) -> Result<ProviderConfig, String> {
+        // A saved profile whose password the webview does not hold: read here,
+        // for the account this connect was captured for, before anything is
+        // built from the username or the password (a provider's public key, a
+        // required-field check). A typed password and a launch handle win,
+        // and a connect that does not ask reads nothing.
+        if let Some(profile_id) = crate::profile_loader::saved_credential_profile(
+            &self.password,
+            self.launch_secret.as_deref(),
+            self.use_saved_credential,
+            self.profile_id.as_deref(),
+        ) {
+            if let Some((username, secret)) = crate::profile_loader::saved_profile_credential(
+                profile_id,
+                &self.username,
+                |key| read_saved(key),
+            )? {
+                let mut saved = self.clone();
+                saved.username = username;
+                saved.password = secret;
+                return saved.build_provider_config(user_id, read_saved);
+            }
+        }
+        self.build_provider_config(user_id, read_saved)
+    }
+
+    /// The config of these params as they are: the username and the password
+    /// are the ones to log in with. `read_saved` reads the other saved secrets
+    /// of the profile (the Filen API key).
+    fn build_provider_config(
+        &self,
+        user_id: Option<i64>,
+        read_saved: &dyn Fn(&str) -> Result<Option<String>, String>,
     ) -> Result<ProviderConfig, String> {
         let provider_type = match self.protocol.to_lowercase().as_str() {
             "ftp" => ProviderType::Ftp,
@@ -2657,6 +2713,19 @@ impl ProviderConnectionParams {
                 }
             }
         }
+        // The Filen API key of the same saved profile, under the same ask: a
+        // key the page sent is already in the extras and wins.
+        if config.provider_type == ProviderType::Filen
+            && !config.extra.contains_key("filen_api_key")
+        {
+            if let Some(api_key) = crate::profile_loader::saved_filen_api_key(
+                self.use_saved_credential,
+                self.profile_id.as_deref(),
+                |key| read_saved(key),
+            )? {
+                config.extra.insert("filen_api_key".to_string(), api_key);
+            }
+        }
         // AWS-11: imported S3 session tokens live in the encrypted vault under
         // `aws_session_token_<profile_id>` so they never cross into the webview.
         // Owner-aware lookup ensures another user with the same profile id never
@@ -2901,6 +2970,9 @@ pub struct OpenDriveTrashActionItem {
 pub struct ProviderConnected {
     pub message: String,
     pub warnings: Vec<String>,
+    /// [`crate::profile_loader::account_stamp`] of the secrets this connect
+    /// logged in with; empty when the connect was not the command's own.
+    pub account_stamp: String,
 }
 
 /// Run a connect in a warning scope of its own
@@ -2914,6 +2986,7 @@ async fn connected_with_warnings(
     Ok(ProviderConnected {
         message,
         warnings: warnings.take(),
+        account_stamp: String::new(),
     })
 }
 
@@ -2932,12 +3005,14 @@ pub async fn provider_connect(
     params: ProviderConnectionParams,
 ) -> Result<ProviderConnected, String> {
     let scp_app = app.clone();
-    crate::panic_safe::catch(
+    let account_stamp = std::sync::Arc::new(std::sync::OnceLock::new());
+    let mut connected = crate::panic_safe::catch(
         "provider_connect",
         connected_with_warnings(provider_connect_inner(
             &state,
             &cancel_registry,
             params,
+            account_stamp.clone(),
             |config: ProviderConfig| async move {
                 // AeroShare: a peer drive browses a LOCAL replica that the
                 // PeerRuntime keeps converging in the background. Ensure its
@@ -2953,16 +3028,20 @@ pub async fn provider_connect(
             move |server| emit_session_event(&scp_app, SessionEventKind::ScpMode, server),
         )),
     )
-    .await
+    .await?;
+    connected.account_stamp = account_stamp.get().cloned().unwrap_or_default();
+    Ok(connected)
 }
 
 /// Body of [`provider_connect`]. `prepare` runs the work the connect needs
 /// before its provider is built (the AeroShare replica), `went_on_over_scp`
-/// reports an SFTP profile that went on over SCP.
+/// reports an SFTP profile that went on over SCP. `account_stamp` receives
+/// the stamp of the secrets the connect logs in with.
 async fn provider_connect_inner<P, PFut, E>(
     state: &ProviderState,
     cancel_registry: &ConnectionCancelRegistry,
     params: ProviderConnectionParams,
+    account_stamp: std::sync::Arc<std::sync::OnceLock<String>>,
     prepare: P,
     went_on_over_scp: E,
 ) -> Result<String, String>
@@ -2988,6 +3067,11 @@ where
 
     let mut config = params.to_provider_config_for_user(owner.user())?;
     owner.validate()?;
+    let _ = account_stamp.set(crate::profile_loader::account_stamp(
+        config.username.as_deref(),
+        config.password.as_deref(),
+        config.extra.get("filen_api_key").map(String::as_str),
+    ));
     // The preparation reads the config's extras, never its secret: it gets a
     // copy with the password zeroized (A3-05).
     let mut prepare_config = config.clone();
@@ -17308,6 +17392,7 @@ mod tests {
             serde_json::json!({
                 "message": "Connected to x via github",
                 "warnings": ["this connection's"],
+                "account_stamp": "",
             })
         );
         assert_eq!(
@@ -20468,6 +20553,140 @@ mod tests {
         }
     }
 
+    /// A connect reads the saved password of its profile in Rust only when
+    /// it asks for it: a typed password wins, and a connect that does not
+    /// ask keeps its empty password and reads nothing.
+    #[test]
+    fn a_connect_reads_the_saved_password_only_when_it_asks() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let vault = |key: &str| {
+            asked.borrow_mut().push(key.to_string());
+            Ok(Some(
+                r#"{"username":"saved-key","password":"saved-secret"}"#.to_string(),
+            ))
+        };
+        let mut params = s3_params(None);
+        params.password = String::new();
+        params.profile_id = Some("srv_saved".to_string());
+
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.password.as_deref(), Some(""));
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+
+        params.use_saved_credential = Some(true);
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.password.as_deref(), Some("saved-secret"));
+        assert_eq!(config.username.as_deref(), Some("saved-key"));
+        assert_eq!(*asked.borrow(), vec!["server_srv_saved".to_string()]);
+
+        params.password = "typed".to_string();
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.password.as_deref(), Some("typed"));
+        assert_eq!(asked.borrow().len(), 1);
+
+        params.password = String::new();
+        let locked = |_: &str| Err("the vault is locked".to_string());
+        let err = params
+            .to_provider_config_reading(None, &locked)
+            .unwrap_err();
+        assert!(err.contains("the vault is locked"), "{err}");
+    }
+
+    /// The form stores a password raw, so a saved password that happens to
+    /// parse as JSON reconnects byte for byte: a numeric password keeps its
+    /// digits and an object with no credential field is not emptied.
+    #[test]
+    fn a_saved_connect_preserves_a_raw_password_that_parses_as_json() {
+        let mut params = s3_params(None);
+        params.username = "alice".to_string();
+        params.password = String::new();
+        params.profile_id = Some("srv_raw".to_string());
+        params.use_saved_credential = Some(true);
+        for raw in ["12345", r#"{"notasecret":1}"#] {
+            let vault = |key: &str| {
+                assert_eq!(key, "server_srv_raw");
+                Ok(Some(raw.to_string()))
+            };
+            let config = params.to_provider_config_reading(None, &vault).unwrap();
+            assert_eq!(
+                config.password.as_deref(),
+                Some(raw),
+                "the stored raw password {raw} must reach the reconnect unchanged"
+            );
+            assert_eq!(config.username.as_deref(), Some("alice"));
+        }
+    }
+
+    /// The saved username is the one every username-based option is built
+    /// from: an Uploadcare public key saved with the secret is the key the
+    /// connect uses, not the one the page sent.
+    #[test]
+    fn a_saved_username_reaches_the_options_built_from_it() {
+        let vault = |_: &str| {
+            Ok(Some(
+                r#"{"username":"saved-public","password":"saved-secret"}"#.to_string(),
+            ))
+        };
+        let mut params = s3_params(None);
+        params.protocol = "uploadcare".to_string();
+        params.username = "sent-public".to_string();
+        params.password = String::new();
+        params.profile_id = Some("srv_uc".to_string());
+        params.use_saved_credential = Some(true);
+
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.username.as_deref(), Some("saved-public"));
+        assert_eq!(config.password.as_deref(), Some("saved-secret"));
+        assert_eq!(
+            config.extra.get("public_key").map(String::as_str),
+            Some("saved-public")
+        );
+
+        // With no username sent, the saved one also passes the required check.
+        params.username = String::new();
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(
+            config.extra.get("public_key").map(String::as_str),
+            Some("saved-public")
+        );
+    }
+
+    /// A Filen connect that asks for its profile's saved secrets gets the
+    /// profile's API key from the vault; a key the page sent wins, and a
+    /// connect that does not ask reads nothing.
+    #[test]
+    fn a_filen_connect_reads_the_saved_api_key_only_when_it_asks() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let vault = |key: &str| {
+            asked.borrow_mut().push(key.to_string());
+            Ok(Some("saved-key".to_string()))
+        };
+        let mut params = s3_params(None);
+        params.protocol = "filen".to_string();
+        params.password = "typed".to_string();
+        params.profile_id = Some("srv_filen".to_string());
+
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.extra.get("filen_api_key"), None);
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+
+        params.use_saved_credential = Some(true);
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(
+            config.extra.get("filen_api_key").map(String::as_str),
+            Some("saved-key")
+        );
+        assert_eq!(*asked.borrow(), vec!["filen_api_key_srv_filen".to_string()]);
+
+        params.filen_api_key = Some("typed-key".to_string());
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(
+            config.extra.get("filen_api_key").map(String::as_str),
+            Some("typed-key")
+        );
+        assert_eq!(asked.borrow().len(), 1);
+    }
+
     fn s3_params(path_style: Option<bool>) -> ProviderConnectionParams {
         ProviderConnectionParams {
             protocol: "s3".to_string(),
@@ -20488,6 +20707,7 @@ mod tests {
             sse_kms_key_id: None,
             session_token: None,
             launch_secret: None,
+            use_saved_credential: None,
             role_arn: None,
             role_external_id: None,
             role_session_name: None,
@@ -30380,6 +30600,7 @@ mod connect_install_cancel_tests {
             &state,
             &registry,
             params,
+            Default::default(),
             move |_config: ProviderConfig| async move {
                 let _ = reached_tx.send(());
                 let _ = release_rx.await;
@@ -30436,6 +30657,7 @@ mod connect_install_cancel_tests {
             &state,
             &registry,
             params,
+            Default::default(),
             |_config: ProviderConfig| async {
                 prepared.store(true, Ordering::SeqCst);
                 Ok(())
@@ -30481,6 +30703,7 @@ mod connect_install_cancel_tests {
             &state,
             &registry,
             params,
+            Default::default(),
             move |_config: ProviderConfig| async move {
                 let _ = reached_tx.send(());
                 // A preparation that never ends on its own.
@@ -30597,6 +30820,7 @@ mod connect_install_cancel_tests {
             &state,
             &registry,
             params,
+            Default::default(),
             move |_config: ProviderConfig| async move {
                 crate::providers::report_warning("the overtaken connect's".to_string());
                 let _ = reached_tx.send(());

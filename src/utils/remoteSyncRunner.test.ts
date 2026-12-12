@@ -23,6 +23,7 @@ import {
     type RemoteSyncDeps,
 } from './remoteSyncRunner';
 import { adaptFileComparisons } from './recursiveCompare';
+import { noteSavedAccountStamp } from './savedAccountStamps';
 import { derivePresetPlan } from './syncPresets';
 import { buildRemoteSyncInput } from './presetToSyncRun';
 import type {
@@ -3264,6 +3265,7 @@ describe('a connect shows what its provider reported', () => {
             cancellableConnect: (run: (token: string) => Promise<unknown>) => run('token-1'),
             wentOnOverScpRef: { current: false },
             invoke: vi.fn(async () => queue.shift()),
+            noteSavedAccountStamp,
             notify: { warning: vi.fn() },
             humanLog: { log: vi.fn() },
             t: (key: string) => key,

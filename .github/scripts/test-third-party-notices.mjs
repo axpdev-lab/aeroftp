@@ -2359,17 +2359,23 @@ test('third-party license files: reproduced as notices, a package\'s own only wh
 });
 
 // The AppImage is built on Ubuntu: the script reads the versions with
-// dpkg-query, so the fixture runs where dpkg is (the Checks job), never as a
-// silent pass elsewhere.
-const HAS_DPKG_QUERY = process.platform === 'linux' && spawnSync('dpkg-query', ['--version'], { stdio: 'ignore' }).status === 0;
+// dpkg-query and verifies the signed chain with gpgv, gpg and xz, so the
+// fixture runs where those tools are (the Checks job), never as a silent
+// pass elsewhere.
+const APPIMAGE_FIXTURE_TOOLS = ['dpkg-query', 'gpg', 'gpgv', 'xz'];
+const hasAppImageTool = (tool) => spawnSync(tool, ['--version'], { stdio: 'ignore' }).status === 0;
+const HAS_APPIMAGE_TOOLS = process.platform === 'linux' && APPIMAGE_FIXTURE_TOOLS.every(hasAppImageTool);
 
 test('AppImage: the fixture is never skipped on the Linux CI runner', () => {
   if (process.env.GITHUB_ACTIONS === 'true' && process.platform === 'linux') {
-    assert.ok(HAS_DPKG_QUERY, 'dpkg-query is on the Ubuntu runner, so the AppImage fixture runs there');
+    for (const tool of APPIMAGE_FIXTURE_TOOLS) {
+      assert.ok(hasAppImageTool(tool), `${tool} is on the Ubuntu runner, so the AppImage fixture runs there`);
+    }
+    assert.ok(HAS_APPIMAGE_TOOLS, 'dpkg-query, gpg, gpgv and xz are on the Ubuntu runner, so the AppImage fixture runs there');
   }
 });
 
-test('AppImage: every bundled library ships the copyright file of the package that installed its file, and one without it fails the build', { skip: !HAS_DPKG_QUERY && 'needs Linux with dpkg-query, as the AppImage build' }, () => {
+test('AppImage: every bundled library ships the copyright file of the package that installed its file, and one without it fails the build', { skip: !HAS_APPIMAGE_TOOLS && 'needs Linux with dpkg-query, gpg, gpgv and xz, as the AppImage build' }, () => {
   const script = path.join(ROOT, 'src-tauri/scripts/bundle-appimage-lib-notices.sh');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'appimage-notices-fixture-'));
   const write = (rel, content) => {
@@ -2408,44 +2414,387 @@ test('AppImage: every bundled library ships the copyright file of the package th
     for (const pkg of Object.keys(packages)) write(`doc/${pkg}/copyright`, `${pkg} terms`);
     dpkg(packages);
     ldcache(['libwebkit2gtk-4.1.so.0', 'libgtk-3.so.0', 'libfoo.so.1']);
-    // Launchpad, without the network. The API lists a source version as
-    // Superseded in the primary archive and its .dsc names that source and
-    // version, unless the fixture says otherwise: dsc/missing-<file> (the API
-    // lists nothing, the .dsc is a 404), dsc/api-<file> the API's body,
-    // dsc/<file> the .dsc's body, dsc/down the number of 502s first,
-    // dsc/api-down the API hanging, dsc/launchpad-down the .dsc hanging, dsc/lp-hang the number of .dsc tries that hang first. The
-    // archive pool serves dsc/pool/<path under pool/>, else a 404.
+    // The signed Ubuntu archive chain, without the network. Every pair the
+    // dpkg fixture can name lives at a fixed pocket and component of a
+    // throwaway signed archive: InRelease is clear-signed with a generated
+    // ed25519 key, Sources.xz carries the signed Directory and .dsc
+    // checksum of each pair, and the fetch helper serves that tree (and a
+    // snapshot tree under dsc/snapshot/<timestamp>/) by URL. Launchpad is
+    // only publication metadata: dsc/lp-<source>_<version>.dsc.json when
+    // present, else a default Superseded primary archive entry for the
+    // queried pair. dsc/api-flaky and dsc/snapshot-flaky hold a count of
+    // 502 answers first.
+    const archivePairs = [
+      { src: 'libwebkit2gtk-4.1-0', ver: '1.19-0ubuntu1', comp: 'main', pocket: 'jammy' },
+      { src: 'gtk+3.0', ver: '3.24.33-1ubuntu2', comp: 'main', pocket: 'jammy-updates' },
+      { src: 'foo', ver: '2:1.7-0ubuntu1', comp: 'universe', pocket: 'jammy-security' },
+      { src: 'foo-plugins', ver: '1.11-0ubuntu1', comp: 'main', pocket: 'jammy' },
+      { src: 'libsoup-3.0-0', ver: '1.13-0ubuntu1', comp: 'multiverse', pocket: 'jammy' },
+    ];
+    const folderOf = (src) => (src.startsWith('lib') && src.length > 3 ? src.slice(0, 4) : src[0]);
+    const dscNameOf = (p) => `${p.src}_${p.ver.split(':').pop()}.dsc`;
+    const dirOf = (p) => `pool/${p.comp}/${folderOf(p.src)}/${p.src}`;
+    const digestOf = (buf) => createHash('sha256').update(buf).digest('hex');
+    const dscContentOf = (p) => `Format: 3.0 (quilt)\nSource: ${p.src}\nVersion: ${p.ver}\n`;
+    write('os-release', 'ID=ubuntu\nVERSION_CODENAME=jammy\n');
+    const gnupgHome = path.join(tmpDir, 'gnupg');
+    const wrongGnupgHome = path.join(tmpDir, 'gnupg-wrong');
+    for (const home of [gnupgHome, wrongGnupgHome]) fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+    for (const home of [gnupgHome, wrongGnupgHome]) {
+      execFileSync('gpg', ['--batch', '--pinentry-mode', 'loopback', '--passphrase', '', '--homedir', home, '--quick-generate-key', 'Fixture Archive <fixture@example.invalid>', 'ed25519', 'sign', 'never'], { stdio: 'pipe' });
+    }
+    const archiveKeyring = path.join(tmpDir, 'ubuntu-archive-keyring.gpg');
+    fs.writeFileSync(archiveKeyring, execFileSync('gpg', ['--batch', '--homedir', gnupgHome, '--export'], { stdio: 'pipe' }));
+    const signInRelease = (clearText, outFile, home) => {
+      const clearFile = `${outFile}.clear.txt`;
+      fs.mkdirSync(path.dirname(outFile), { recursive: true });
+      fs.writeFileSync(clearFile, clearText);
+      execFileSync('gpg', ['--batch', '--yes', '--pinentry-mode', 'loopback', '--passphrase', '', '--homedir', home, '--clearsign', '--output', outFile, clearFile], { stdio: 'pipe' });
+      fs.rmSync(clearFile, { force: true });
+    };
+    const sourcesTextOf = (list, contents, duplicateDscFor = new Set(), extraFieldDscFor = new Set(), rowMods = {}) => {
+      const badRowFor = rowMods.badChecksumRowFor || new Set();
+      const dupFieldFor = rowMods.duplicateFieldFor || new Set();
+      const dupPackageFor = rowMods.repeatPackageFor || new Set();
+      return list
+        .map((p) => {
+          const dsc = contents?.get(p) ?? Buffer.from(dscContentOf(p));
+          const rows = [` ${digestOf(dsc)} ${dsc.length} ${dscNameOf(p)}`];
+          // duplicateDscFor repeats the .dsc filename in the same
+          // stanza with a different digest and size.
+          if (duplicateDscFor.has(p.src)) {
+            const other = Buffer.from('a different .dsc body\n');
+            rows.push(` ${digestOf(other)} ${other.length} ${dscNameOf(p)}`);
+          }
+          // extraFieldDscFor adds a malformed second row for the same
+          // .dsc filename, carrying an extra field after the filename.
+          if (extraFieldDscFor.has(p.src)) {
+            const other = Buffer.from('a different .dsc body\n');
+            rows.push(` ${digestOf(other)} ${other.length} ${dscNameOf(p)} extra`);
+          }
+          // badChecksumRowFor adds a tarball row with a non-hex digest:
+          // every checksum row is validated, not only the .dsc row.
+          if (badRowFor.has(p.src)) {
+            rows.push(` nothex 12 ${p.src}_1.7.orig.tar.gz`);
+          }
+          return [
+            `Package: ${p.src}`,
+            // repeatPackageFor repeats the Package field in the same
+            // stanza with another name (Package: foo then Package: bar):
+            // a repeated identity field naming the requested pair makes
+            // the signed stanza malformed for it.
+            ...(dupPackageFor.has(p.src) ? ['Package: bar'] : []),
+            `Version: ${p.ver}`,
+            'Architecture: any',
+            `Directory: ${dirOf(p)}`,
+            // duplicateFieldFor repeats the Directory field in the same
+            // stanza: one instance per field is the only valid form.
+            ...(dupFieldFor.has(p.src) ? [`Directory: ${dirOf(p)}-second`] : []),
+            'Checksums-Sha256:',
+            ...rows,
+          ].join('\n');
+        })
+        .join('\n\n') + '\n';
+    };
+    // Rebuild one signed repo tree (dsc/archive, or dsc/snapshot/<ts>) from
+    // the given pairs. wrongPockets signs that pocket's InRelease with the
+    // wrong key; unsignedFake holds "<pocket>/<component>" keys whose signed
+    // entry is omitted and restated only as unsigned text after the
+    // signature, naming the Sources.xz the tree still serves;
+    // malformedEntries holds "<pocket>/<component>" keys mapped to 'extra'
+    // or 'missing', whose signed entry carries an extra field or lacks its
+    // size field.
+    const buildRepo = (baseRel, entries, opts = {}) => {
+      fs.rmSync(path.join(tmpDir, baseRel), { recursive: true, force: true });
+      const wrongPockets = new Set(opts.wrongPockets || []);
+      const unsignedFake = new Set(opts.unsignedFake || []);
+      const wrongIdentity = opts.wrongIdentity || {};
+      const malformedEntries = opts.malformedEntries || {};
+      const byHashPockets = new Set(opts.acquireByHashPockets || []);
+      const byHashMissingPockets = new Set(opts.byHashMissingPockets || []);
+      const duplicateSources = new Set(opts.duplicateSources || []);
+      const duplicateInRelease = new Set(opts.duplicateInRelease || []);
+      const duplicateDscChecksums = new Set(opts.duplicateDscChecksums || []);
+      const malformedDscChecksums = new Set(opts.malformedDscChecksums || []);
+      const duplicateInReleaseSection = new Set(opts.duplicateInReleaseSection || []);
+      const duplicateDscVersion = new Set(opts.duplicateDscVersion || []);
+      const badChecksumRowFor = new Set(opts.badChecksumRowFor || []);
+      const duplicateFieldFor = new Set(opts.duplicateFieldFor || []);
+      const duplicateIdentityPockets = new Set(opts.duplicateIdentityPockets || []);
+      const repeatPackageFor = new Set(opts.repeatPackageFor || []);
+      const omitSha256 = new Set(opts.omitSha256 || []);
+      const rowMods = { badChecksumRowFor: badChecksumRowFor, duplicateFieldFor: duplicateFieldFor, repeatPackageFor: repeatPackageFor };
+      for (const pocket of ['jammy', 'jammy-updates', 'jammy-security']) {
+        const fakeLines = [];
+        const signedLines = [];
+        const secondSectionLines = [];
+        const byHash = byHashPockets.has(pocket);
+        const comps = [...new Set(entries.filter((p) => p.pocket === pocket).map((p) => p.comp))];
+        for (const comp of comps) {
+          const inComp = entries.filter((p) => p.pocket === pocket && p.comp === comp);
+          // foo's .dsc is clear-signed (armor headers and signature around
+          // the stanza); every other pair keeps its plain .dsc.
+          const contents = new Map();
+          for (const p of inComp) {
+            const dscDisk = path.join(tmpDir, baseRel, dirOf(p), dscNameOf(p));
+            const body = dscContentOf(p) + (duplicateDscVersion.has(p.src) ? `Version: ${p.ver}\n` : '');
+            if (p.src === 'foo') {
+              signInRelease(body, dscDisk, gnupgHome);
+              contents.set(p, fs.readFileSync(dscDisk));
+            } else {
+              write(`${baseRel}/${dirOf(p)}/${dscNameOf(p)}`, body);
+              contents.set(p, Buffer.from(body));
+            }
+          }
+          let sourcesText = sourcesTextOf(inComp, contents, duplicateDscChecksums, malformedDscChecksums, rowMods);
+          // duplicateSources repeats a pair's exact stanza a second time
+          // in the signed Sources text, naming the same .dsc: the signed
+          // index itself carries the duplicate.
+          const duplicated = inComp.filter((p) => duplicateSources.has(p.src));
+          if (duplicated.length > 0) {
+            sourcesText += duplicated.map((p) => `\n${sourcesTextOf([p], contents).trimEnd()}`).join('\n') + '\n';
+          }
+          const xzBuf = execFileSync('xz', ['-c'], { input: sourcesText, stdio: 'pipe' });
+          const rel = `${comp}/source/Sources.xz`;
+          // byHashMissingPockets advertises Acquire-By-Hash but serves no
+          // by-hash file: only the canonical Sources.xz carries the signed
+          // bytes, so the script must fall back to it (and verify it).
+          const byHashMissing = byHash && byHashMissingPockets.has(pocket);
+          const disk = byHash && !byHashMissing
+            ? path.join(tmpDir, baseRel, `dists/${pocket}/${comp}/source/by-hash/SHA256/${digestOf(xzBuf)}`)
+            : path.join(tmpDir, baseRel, `dists/${pocket}/${rel}`);
+          fs.mkdirSync(path.dirname(disk), { recursive: true });
+          fs.writeFileSync(disk, xzBuf);
+          if (byHash && !byHashMissing) {
+            // The stable Sources.xz path serves stale bytes that do not
+            // match the signed entry: only the by-hash file verifies, so
+            // reading the stable path would fail the signed hash check.
+            const staleDisk = path.join(tmpDir, baseRel, `dists/${pocket}/${rel}`);
+            fs.mkdirSync(path.dirname(staleDisk), { recursive: true });
+            fs.writeFileSync(staleDisk, Buffer.from('stale Sources.xz, not the signed bytes\n'));
+          }
+          const line = ` ${digestOf(xzBuf)} ${xzBuf.length} ${rel}`;
+          const malformedMode = malformedEntries[`${pocket}/${comp}`];
+          if (malformedMode === 'extra') signedLines.push(`${line} extra`);
+          else if (malformedMode === 'missing') signedLines.push(` ${digestOf(xzBuf)} ${rel}`);
+          else if (unsignedFake.has(`${pocket}/${comp}`)) fakeLines.push(line);
+          else signedLines.push(line);
+          // duplicateInRelease repeats the exact signed row for this
+          // Sources.xz path a second time in the same SHA256 section.
+          if (duplicateInRelease.has(`${pocket}/${comp}`) && signedLines.includes(line)) signedLines.push(line);
+          // duplicateInReleaseSection adds a second top-level SHA256
+          // section for another path: the duplicate-row guard cannot
+          // accidentally satisfy this independent section guard.
+          if (duplicateInReleaseSection.has(`${pocket}/${comp}`) && signedLines.includes(line)) {
+            secondSectionLines.push(` ${digestOf(Buffer.from(`second section ${pocket} ${comp}`))} 42 ${comp}/source/OtherSources.xz`);
+          }
+        }
+        // A pocket with no fixture entries still gets a signed, nonempty
+        // SHA256 section: the parser refuses a missing or empty section as
+        // malformed signed metadata, while a real InRelease always lists its
+        // components. The row names a binary index, a path the verifier
+        // never queries (only source/Sources.xz paths are looked up), so it
+        // keeps the section valid without ever matching.
+        if (signedLines.length === 0 && !omitSha256.has(pocket)) {
+          signedLines.push(` ${digestOf(Buffer.from(`empty ${pocket}`))} 42 main/binary-amd64/Packages.xz`);
+        }
+        const identity = wrongIdentity[pocket] || {};
+        const clearText = [
+          'Origin: Ubuntu',
+          'Label: Ubuntu',
+          `Suite: ${identity.suite ?? pocket}`,
+          // duplicateIdentityPockets repeats the Suite field in the signed
+          // cleartext with a different value: Debian control syntax permits
+          // one instance per field, so the verifier must refuse it even
+          // though the signature over it is valid.
+          ...(duplicateIdentityPockets.has(pocket) ? [`Suite: ${identity.suite ?? pocket}-repeated`] : []),
+          `Codename: ${identity.codename ?? 'jammy'}`,
+          'Components: main universe restricted multiverse',
+          // omitSha256 drops the whole SHA256 section from the signed
+          // cleartext: a missing section is malformed signed metadata.
+          ...(omitSha256.has(pocket) ? [] : ['SHA256:', ...signedLines]),
+          // After the checksum section, as a real Jammy InRelease can
+          // carry it: reading top-level fields must not stop at SHA256.
+          ...(byHash ? ['Acquire-By-Hash: yes'] : []),
+          ...(secondSectionLines.length > 0 ? ['SHA256:', ...secondSectionLines] : []),
+          '',
+        ].join('\n');
+        const outFile = path.join(tmpDir, baseRel, `dists/${pocket}/InRelease`);
+        signInRelease(clearText, outFile, wrongPockets.has(pocket) ? wrongGnupgHome : gnupgHome);
+        if (fakeLines.length > 0) fs.appendFileSync(outFile, `\nSHA256:\n${fakeLines.join('\n')}\n`);
+      }
+    };
+    const rebuildCurrent = (opts = {}) =>
+      buildRepo('dsc/archive', archivePairs.filter((p) => !(opts.exclude || []).includes(p.src)), opts);
     write('fetch-dsc.sh', [
       '#!/bin/bash',
-      'url="$1"; out="$2"; base="${url##*/}"; dir="$(dirname "$0")/dsc"',
+      'url="$1"; out="$2"; dir="$(dirname "$0")/dsc"',
       'echo "$url" >> "$dir/../fetched"',
-      'if [ -f "$dir/down" ] && [ "$(cat "$dir/down")" -gt 0 ]; then echo $(( $(cat "$dir/down") - 1 )) > "$dir/down"; echo 502; exit 0; fi',
-      'case "$url" in https://archive.ubuntu.com/ubuntu/pool/*) rel="${url#https://archive.ubuntu.com/ubuntu/pool/}"; if [ -f "$dir/pool/$rel" ]; then cp "$dir/pool/$rel" "$out"; echo 200; else echo 404; fi; exit 0 ;; esac',
-      'case "$url" in https://api.launchpad.net/*)',
-      '  if [ -f "$dir/api-down" ]; then echo 000; exit 0; fi',
+      // Record the Sources.xz partials present in the work folder at
+      // fetch time, so a later snapshot fetch can prove an earlier
+      // failed download left nothing behind.
+      'printf "%s|%s\\n" "$url" "$(find "$(dirname "$out")" -maxdepth 1 \\( -name "*.xz.tmp" -o -name "dsc-*.tmp" \\) -printf "%f " 2>/dev/null)" >> "$dir/../worklist"',
+      'case "$url" in',
+      'https://api.launchpad.net/*)',
+      '  if [ -f "$dir/api-flaky" ]; then n="$(cat "$dir/api-flaky")"; if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$dir/api-flaky"; echo 502; exit 0; fi; fi',
+      // lp-flaky holds a URL substring (optionally prefixed "404:") for
+      // a later Launchpad page that never serves: 502 exhausts the
+      // retries, 404 answers no such page. Like curl on a URL globbing
+      // error, the downloader prints the matched URL to stderr; the
+      // script must suppress that raw stderr on the pagination path.
+      '  if [ -f "$dir/lp-flaky" ]; then marker="$(cat "$dir/lp-flaky")"; code=502; if [ "${marker#404:}" != "$marker" ]; then code=404; marker="${marker#404:}"; fi; case "$url" in *"$marker"*) printf "curl: (3) URL rejected: %s\\n" "$url" >&2; echo "$code"; exit 0 ;; esac; fi',
       '  q="${url#*&source_name=}"; src="${q%%&*}"; src="${src//%2B/+}"; q="${url#*&version=}"; ver="${q%%&*}"; ver="${ver//%2B/+}"; f="${src}_${ver#*:}.dsc"',
-      '  if [ -f "$dir/api-$f" ]; then cp "$dir/api-$f" "$out"',
-      '  elif [ -f "$dir/missing-$f" ]; then printf \'{"total_size": 0, "entries": []}\' > "$out"',
-      '  else printf \'{"total_size": 1, "entries": [{"source_package_name": "%s", "source_package_version": "%s", "status": "Superseded"}]}\' "$src" "$ver" > "$out"; fi',
+      '  series="$(awk -F= \'/^VERSION_CODENAME=/{print $2}\' "$dir/../os-release")"',
+      '  case "$url" in *ws.start=*) snum="${url##*ws.start=}"; snum="${snum%%&*}"; if [ -f "$dir/lp-$f.page$snum.json" ]; then cp "$dir/lp-$f.page$snum.json" "$out"; echo 200; exit 0; fi ;; esac',
+      '  if [ -f "$dir/lp-$f.json" ]; then cp "$dir/lp-$f.json" "$out"',
+      '  elif [ -f "$dir/lp.json" ]; then cp "$dir/lp.json" "$out"',
+      '  else printf \'{"entries":[{"source_package_name":"%s","source_package_version":"%s","status":"Superseded","archive_link":"https://api.launchpad.net/1.0/ubuntu/+archive/primary","distro_series_link":"https://api.launchpad.net/1.0/ubuntu/%s","pocket":"Release","component_name":"main","date_published":"2026-01-01T00:00:00+00:00","date_superseded":"2026-06-01T00:00:00+00:00"}]}\' "$src" "$ver" "$series" > "$out"; fi',
       '  echo 200; exit 0 ;;',
+      'https://archive.ubuntu.com/ubuntu/*) if [ -f "$dir/archive-flaky" ] && [ "${url##*/dists/}" = "jammy-security/InRelease" ]; then n="$(cat "$dir/archive-flaky")"; if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$dir/archive-flaky"; echo 502; exit 0; fi; fi; rel="${url#https://archive.ubuntu.com/ubuntu/}"; root="$dir/archive" ;;',
+      'https://snapshot.ubuntu.com/ubuntu/*)',
+      '  if [ -f "$dir/snapshot-flaky" ]; then n="$(cat "$dir/snapshot-flaky")"; if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$dir/snapshot-flaky"; echo 502; exit 0; fi; fi',
+      '  rest="${url#https://snapshot.ubuntu.com/ubuntu/}"; ts="${rest%%/*}"; rel="${rest#*/}"; root="$dir/snapshot/$ts" ;;',
+      '*) echo 404; exit 0 ;;',
       'esac',
-      'if [ -f "$dir/lp-hang" ] && [ "$(cat "$dir/lp-hang")" -gt 0 ]; then echo $(( $(cat "$dir/lp-hang") - 1 )) > "$dir/lp-hang"; echo 000; exit 0; fi',
-      'if [ -f "$dir/launchpad-down" ]; then echo 000; exit 0; fi',
-      'if [ -f "$dir/missing-$base" ]; then echo 404; exit 0; fi',
-      'if [ -f "$dir/$base" ]; then cp "$dir/$base" "$out"; echo 200; exit 0; fi',
-      'rest="${url#*+sourcefiles/}"; src="${rest%%/*}"; rest="${rest#*/}"; ver="${rest%%/*}"',
-      'printf "Format: 3.0 (quilt)\\nSource: %s\\nVersion: %s\\n" "$src" "$ver" > "$out"; echo 200',
+      // sources-flaky holds a URL substring whose fetch writes partial
+      // bytes to the output and then fails (502) on every try.
+      'if [ -f "$dir/sources-flaky" ]; then marker="$(cat "$dir/sources-flaky")"; case "$url" in *"$marker"*) printf "partial Sources.xz bytes" > "$out"; echo 502; exit 0 ;; esac; fi',
+      // dsc-flaky holds a URL substring whose .dsc answer writes a
+      // nonempty error body to the output and then answers 404: like a
+      // real error page, the downloader must remove that body before
+      // another root is tried.
+      'if [ -f "$dir/dsc-flaky" ]; then marker="$(cat "$dir/dsc-flaky")"; case "$url" in *"$marker"*) printf "error body for a missing .dsc" > "$out"; echo 404; exit 0 ;; esac; fi',
+      'if [ -f "$root/$rel" ]; then cp "$root/$rel" "$out"; echo 200; else echo 404; fi',
       '',
     ].join('\n'));
     fs.chmodSync(path.join(tmpDir, 'fetch-dsc.sh'), 0o755);
     fs.mkdirSync(path.join(tmpDir, 'dsc'), { recursive: true });
+    rebuildCurrent();
+    write('apt-cache-fixture.sh', [
+      '#!/bin/bash',
+      'dir="$(dirname "$0")"',
+      'if [ -f "$dir/apt-cache-down" ]; then exit 100; fi',
+      'pkg="${@: -1}"',
+      'installed="1.${#pkg}-0ubuntu1"',
+      'candidate="$installed"',
+      'if [ -f "$dir/candidate-$pkg" ]; then candidate="$(cat "$dir/candidate-$pkg")"; fi',
+      'if [ -f "$dir/no-candidate-$pkg" ]; then candidate="(none)"; fi',
+      'header_candidate="$candidate"',
+      'if [ -f "$dir/ppa-candidate-$pkg" ]; then header_candidate="$(cat "$dir/ppa-candidate-$pkg")"; fi',
+      'if [ -f "$dir/phased-candidate-$pkg" ]; then header_candidate="$candidate (phased 10%)"; fi',
+      'if [ -f "$dir/phased-out-installed-candidate-$pkg" ]; then header_candidate="$installed (phased 10%)"; fi',
+      'if [ -f "$dir/phased-row-candidate-$pkg" ]; then header_candidate="$candidate (phased 10%)"; fi',
+      'if [ -f "$dir/numeric-equal-candidate-$pkg" ] || [ -f "$dir/exact-official-candidate-$pkg" ]; then header_candidate="1.10"; fi',
+      'if [ -f "$dir/mirror-list-candidate-$pkg" ]; then header_candidate="1.10"; fi',
+      'if [ -f "$dir/status-only-phased-candidate-$pkg" ]; then header_candidate="$installed (phased 10%)"; fi',
+      'if [ -f "$dir/status-only-third-party-candidate-$pkg" ]; then header_candidate="99.0-1"; fi',
+      'if [ -f "$dir/backports-candidate-$pkg" ] || [ -f "$dir/backports-updates-candidate-$pkg" ]; then header_candidate="99.0-1"; fi',
+      'if [ -f "$dir/proposed-candidate-$pkg" ] || [ -f "$dir/proposed-updates-candidate-$pkg" ]; then header_candidate="99.0-1"; fi',
+      'printf "%s:\\n  Installed: %s\\n  Candidate: %s\\n  Version table:\\n" "$pkg" "$installed" "$header_candidate"',
+      'if [ -f "$dir/installed-only-candidate-$pkg" ]; then',
+      '  printf " *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$candidate"',
+      'elif [ "$candidate" = "(none)" ]; then',
+      '  printf " *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/numeric-equal-candidate-$pkg" ]; then',
+      // The effective Candidate 1.10 is third-party; the only official
+      // row is 1.1. As numbers they are equal, as versions they are not:
+      // only a string match may treat the effective Candidate as official.
+      '  printf "     1.10 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n     1.1 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/exact-official-candidate-$pkg" ]; then',
+      // The effective Candidate 1.10 has an official row of exactly that
+      // version, so it is used as the effective Candidate even though a
+      // higher official row sits at a negative priority.
+      '  printf "     1.10 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n     99.0-1 -10\\n        -10 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/mirror-list-candidate-$pkg" ]; then',
+      // The effective Candidate 1.10 is backed only by the supported
+      // runner mirror list row, so that row is official Ubuntu backing
+      // and 1.10 is used over the higher official fallback row.
+      '  printf "     1.10 500\\n        500 mirror+file:/etc/apt/apt-mirrors.txt jammy/main amd64 Packages\\n     99.0-1 -10\\n        -10 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/status-only-phased-candidate-$pkg" ]; then',
+      // The effective Candidate is the installed version, backed only by
+      // dpkg status, while a newer phased official row exists: APT holds
+      // the package at the installed version, so that version is used.
+      '  printf " *** %s (phased 10%%) 100\\n        100 /var/lib/dpkg/status\\n     99.0-1 (phased 10%%) 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n" "$installed"',
+      'elif [ -f "$dir/status-only-third-party-candidate-$pkg" ]; then',
+      // The effective Candidate is a different third-party version and the
+      // installed version has no official row: there is no official
+      // fallback to use, so no archive candidate can be named.
+      '  printf "     99.0-1 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/ppa-held-candidate-$pkg" ]; then',
+      // The effective Candidate is the installed version, held by a PPA
+      // pin: its block carries a repository row, so it is NOT official
+      // backing, and the highest official row 99.0-1 is the candidate.
+      '  printf " *** %s 1001\\n        1001 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n     99.0-1 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n" "$installed"',
+      'elif [ -f "$dir/ppa-candidate-$pkg" ]; then',
+      '  printf "     %s 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n *** %s 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n" "$header_candidate" "$installed"',
+      'elif [ -f "$dir/phased-out-installed-candidate-$pkg" ]; then',
+      // The effective Candidate is the installed version, phased, with
+      // official backing. A higher official row sits at a negative
+      // priority, so it is not the Candidate: using the effective
+      // Candidate (not the highest official row) must let it pass.
+      '  printf " *** %s (phased 10%%) 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n     99.0-1 -10\\n        -10 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n" "$installed"',
+      'elif [ -f "$dir/phased-row-candidate-$pkg" ]; then',
+      // The phased row is not the installed one (no "***"): the higher
+      // phased version is the effective Candidate with official backing,
+      // so the installed package is older than it and must fail. Jammy
+      // writes a non-installed phased row priority-first: "<version>
+      // 500 (phased 10%)".
+      '  printf "     %s 500 (phased 10%%)\\n        500 http://security.ubuntu.com/ubuntu jammy-security/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$candidate" "$installed"',
+      'elif [ -f "$dir/phased-candidate-$pkg" ]; then',
+      '  printf " *** %s (phased 10%%) 500\\n        500 http://security.ubuntu.com/ubuntu jammy-security/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n" "$candidate"',
+      'elif [ -f "$dir/backports-candidate-$pkg" ]; then',
+      // The effective Candidate 99.0-1 is backed only by jammy-backports,
+      // a pocket neither signed source verifier searches, so it is not
+      // selected: the supported jammy-updates row 1.9 is the candidate.
+      '  printf "     99.0-1 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-backports/main amd64 Packages\\n     1.9 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/backports-updates-candidate-$pkg" ]; then',
+      // The same version backed by Backports and by jammy-updates in one
+      // block stays eligible through the supported row.
+      '  printf "     99.0-1 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-backports/main amd64 Packages\\n        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/proposed-candidate-$pkg" ]; then',
+      // The effective Candidate 99.0-1 is third-party; version 2.0 exists
+      // only in jammy-proposed, a pocket neither signed verifier searches,
+      // so it is not selected: the jammy-updates row 1.9 is the candidate.
+      '  printf "     99.0-1 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n     2.0 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-proposed/main amd64 Packages\\n     1.9 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ -f "$dir/proposed-updates-candidate-$pkg" ]; then',
+      // The same version 2.0 backed by jammy-proposed and jammy-updates in
+      // one block stays eligible through the exact Updates suite row.
+      '  printf "     99.0-1 500\\n        500 https://ppa.launchpadcontent.net/fixture/ubuntu jammy/main amd64 Packages\\n     2.0 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-proposed/main amd64 Packages\\n        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$installed"',
+      'elif [ "$candidate" = "$installed" ]; then',
+      '  printf " *** %s 500\\n        500 http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\\n        100 /var/lib/dpkg/status\\n" "$candidate"',
+      'else',
+      '  printf "     %s 500\\n        500 http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\\n *** %s 100\\n        100 /var/lib/dpkg/status\\n" "$candidate" "$installed"',
+      'fi',
+      // A valid-looking table followed by a nonzero exit: the output is
+      // complete on stdout, but apt-cache policy failed, so none of it
+      // may be used as a candidate.
+      'if [ -f "$dir/apt-cache-fail-after-output-$pkg" ]; then exit 100; fi',
+      '',
+    ].join('\n'));
+    fs.chmodSync(path.join(tmpDir, 'apt-cache-fixture.sh'), 0o755);
+    const runEnv = (extra = {}) => ({ ...process.env, GNUPGHOME: gnupgHome, AEROFTP_SOURCE_SERIES: 'jammy', AEROFTP_OS_RELEASE: path.join(tmpDir, 'os-release'), AEROFTP_ARCHIVE_KEYRING: archiveKeyring, AEROFTP_DPKG_ADMINDIR: path.join(tmpDir, 'dpkg'), AEROFTP_LDCONFIG_P: path.join(tmpDir, 'ldcache'), AEROFTP_DOC_ROOT: path.join(tmpDir, 'doc'), AEROFTP_APT_CACHE: path.join(tmpDir, 'apt-cache-fixture.sh'), AEROFTP_DSC_FETCH: path.join(tmpDir, 'fetch-dsc.sh'), AEROFTP_DSC_BACKOFF: '0', AEROFTP_DSC_CACHE: '', ...extra });
     const run = (extra = {}) =>
       execFileSync('bash', [script, path.join(tmpDir, 'app'), '9.8.7'], {
-        env: { ...process.env, AEROFTP_DPKG_ADMINDIR: path.join(tmpDir, 'dpkg'), AEROFTP_LDCONFIG_P: path.join(tmpDir, 'ldcache'), AEROFTP_DOC_ROOT: path.join(tmpDir, 'doc'), AEROFTP_DSC_FETCH: path.join(tmpDir, 'fetch-dsc.sh'), AEROFTP_DSC_BACKOFF: '0', AEROFTP_DSC_CACHE: '', ...extra },
+        env: runEnv(extra),
         stdio: 'pipe',
         encoding: 'utf8',
       });
+    // A successful run too must prove no credential leaked on either
+    // stream, so the fallback successes capture stdout and stderr both.
+    const runBoth = (extra = {}) => {
+      const done = spawnSync('bash', [script, path.join(tmpDir, 'app'), '9.8.7'], { env: runEnv(extra), encoding: 'utf8' });
+      assert.equal(done.status, 0, done.stderr);
+      return { stdout: done.stdout, stderr: done.stderr };
+    };
     const fails = (pattern, extra = {}) => assert.throws(() => run(extra), (e) => pattern.test(String(e.stderr)) || assert.fail(String(e.stderr)));
+    const errorText = (extra = {}) => {
+      try {
+        run(extra);
+      } catch (e) {
+        return String(e.stderr);
+      }
+      throw new Error('run unexpectedly succeeded');
+    };
     run();
     const doc = path.join(tmpDir, 'app/usr/share/doc');
     for (const pkg of ['libwebkit2gtk-4.1-0', 'libgtk-3-0', 'libfoo1', 'foo-plugins']) assert.strictEqual(fs.readFileSync(path.join(doc, pkg, 'copyright'), 'utf8'), `${pkg} terms`);
@@ -2496,6 +2845,127 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: only package libwebkit2gtk-4\.1-0 installs that name, but the loader resolves it \(ldconfig -p\) to \/usr\/local\/lib\/libwebkit2gtk-4\.1\.so\.0, a file that package does not own/);
     ldcache(['libwebkit2gtk-4.1.so.0', 'libgtk-3.so.0', 'libfoo.so.1']);
     run();
+    // Every bundled binary package must be current against apt's Candidate.
+    // The fake uses the same version as dpkg by default, so equal passes.
+    write('candidate-libwebkit2gtk-4.1-0', '99.0-1');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 is installed at 1\.19-0ubuntu1, older than the Ubuntu archive candidate 99\.0-1; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'candidate-libwebkit2gtk-4.1-0'));
+    write('apt-cache-down', '');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 has no usable Ubuntu archive candidate from apt-cache policy/);
+    fs.rmSync(path.join(tmpDir, 'apt-cache-down'));
+    write('no-candidate-libwebkit2gtk-4.1-0', '');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 has no usable Ubuntu archive candidate from apt-cache policy/);
+    fs.rmSync(path.join(tmpDir, 'no-candidate-libwebkit2gtk-4.1-0'));
+    // A valid-looking apt-cache policy table followed by a nonzero exit
+    // is rejected whole: awk produced a candidate, but the policy
+    // command failed, so no usable candidate can be named from it.
+    write('apt-cache-fail-after-output-libwebkit2gtk-4.1-0', '');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 has no usable Ubuntu archive candidate from apt-cache policy/);
+    fs.rmSync(path.join(tmpDir, 'apt-cache-fail-after-output-libwebkit2gtk-4.1-0'));
+    run();
+    // A Candidate equal to the installed version is used even when backed
+    // only by the installed status: APT intentionally holds the package
+    // there, so the installed package is current against that Candidate.
+    write('installed-only-candidate-libwebkit2gtk-4.1-0', '');
+    run();
+    fs.rmSync(path.join(tmpDir, 'installed-only-candidate-libwebkit2gtk-4.1-0'));
+    // A higher PPA-only Candidate beside the current official Ubuntu
+    // version is not the Ubuntu archive candidate: it must not reject a
+    // package that is current against Ubuntu.
+    write('ppa-candidate-libwebkit2gtk-4.1-0', '99.0-1');
+    run();
+    fs.rmSync(path.join(tmpDir, 'ppa-candidate-libwebkit2gtk-4.1-0'));
+    // A phased official Candidate row parses without its "(phased N%)"
+    // suffix: the phased version equals the installed one, so it passes.
+    write('phased-candidate-libwebkit2gtk-4.1-0', '');
+    run();
+    fs.rmSync(path.join(tmpDir, 'phased-candidate-libwebkit2gtk-4.1-0'));
+    // A phased-out installed Candidate is used as the effective APT
+    // Candidate when it has official backing, even though a higher
+    // official row exists at a negative priority: it passes.
+    write('phased-out-installed-candidate-libwebkit2gtk-4.1-0', '');
+    run();
+    fs.rmSync(path.join(tmpDir, 'phased-out-installed-candidate-libwebkit2gtk-4.1-0'));
+    // A non-installed official phased row is the effective Candidate:
+    // the phased higher version is used without its suffix, so the
+    // older installed package fails against it.
+    write('candidate-libwebkit2gtk-4.1-0', '99.0-1');
+    write('phased-row-candidate-libwebkit2gtk-4.1-0', '');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 is installed at 1\.19-0ubuntu1, older than the Ubuntu archive candidate 99\.0-1; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'candidate-libwebkit2gtk-4.1-0'));
+    fs.rmSync(path.join(tmpDir, 'phased-row-candidate-libwebkit2gtk-4.1-0'));
+    run();
+    // The effective Candidate is matched to a version table block as a
+    // string: third-party 1.10 beside official 1.1 is not an official
+    // effective Candidate, even though the two compare equal as numbers.
+    // The official fallback 1.1 is used, and libfoo1 at 1.7 is current
+    // against it (treating 1.10 as official would reject it).
+    write('numeric-equal-candidate-libfoo1', '');
+    run();
+    fs.rmSync(path.join(tmpDir, 'numeric-equal-candidate-libfoo1'));
+    // Exact-official control: an official row of exactly 1.10 makes 1.10
+    // the effective Candidate, used over the higher official fallback row,
+    // so libfoo1 at 1.7 is older than the archive candidate 1.10.
+    write('exact-official-candidate-libfoo1', '');
+    fails(/fallback\/libfoo\.so\.1: package libfoo1 is installed at 1\.7-0ubuntu1, older than the Ubuntu archive candidate 1\.10; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'exact-official-candidate-libfoo1'));
+    run();
+    // Mirror-list control: the supported runner official
+    // mirror+file:/etc/apt/apt-mirrors.txt Packages row backs the
+    // effective Candidate 1.10, so it is official Ubuntu backing and
+    // is used over the higher official fallback row, and libfoo1 at
+    // 1.7 is older than it.
+    write('mirror-list-candidate-libfoo1', '');
+    fails(/fallback\/libfoo\.so\.1: package libfoo1 is installed at 1\.7-0ubuntu1, older than the Ubuntu archive candidate 1\.10; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'mirror-list-candidate-libfoo1'));
+    run();
+    // The effective Candidate equals the installed version and is backed
+    // only by dpkg status, with a newer phased official archive version
+    // in the table: the installed version is used and passes, instead of
+    // the newer phased fallback.
+    write('status-only-phased-candidate-libwebkit2gtk-4.1-0', '');
+    run();
+    fs.rmSync(path.join(tmpDir, 'status-only-phased-candidate-libwebkit2gtk-4.1-0'));
+    // A different third-party effective Candidate still uses only the
+    // official fallback: with the installed version backed only by dpkg
+    // status and no official row, no archive candidate can be named.
+    write('status-only-third-party-candidate-libwebkit2gtk-4.1-0', '');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 has no usable Ubuntu archive candidate from apt-cache policy/);
+    fs.rmSync(path.join(tmpDir, 'status-only-third-party-candidate-libwebkit2gtk-4.1-0'));
+    run();
+    // The effective Candidate equals the installed version but is held
+    // there by a PPA row (a repository row backs the block), with a
+    // newer official row in the table: a PPA-held version must not pass
+    // as the official candidate, so the official 99.0-1 is used and the
+    // older installed package is rejected.
+    write('ppa-held-candidate-libwebkit2gtk-4.1-0', '');
+    fails(/fallback\/libwebkit2gtk-4\.1\.so\.0: package libwebkit2gtk-4\.1-0 is installed at 1\.19-0ubuntu1, older than the Ubuntu archive candidate 99\.0-1; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'ppa-held-candidate-libwebkit2gtk-4.1-0'));
+    run();
+    // A Backports-only effective Candidate is never selected: beside a
+    // supported jammy-updates candidate 1.9, libfoo1 at 1.7 is older
+    // than 1.9 (not than the Backports-only 99.0-1).
+    write('backports-candidate-libfoo1', '');
+    fails(/fallback\/libfoo\.so\.1: package libfoo1 is installed at 1\.7-0ubuntu1, older than the Ubuntu archive candidate 1\.9; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'backports-candidate-libfoo1'));
+    // The same version with a jammy-updates row in its block stays
+    // eligible through that supported row and is selected.
+    write('backports-updates-candidate-libfoo1', '');
+    fails(/fallback\/libfoo\.so\.1: package libfoo1 is installed at 1\.7-0ubuntu1, older than the Ubuntu archive candidate 99\.0-1; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'backports-updates-candidate-libfoo1'));
+    run();
+    // A Proposed-only version is never selected: beside a supported
+    // jammy-updates candidate 1.9, libfoo1 at 1.7 is older than 1.9
+    // (not than the Proposed-only 2.0).
+    write('proposed-candidate-libfoo1', '');
+    fails(/fallback\/libfoo\.so\.1: package libfoo1 is installed at 1\.7-0ubuntu1, older than the Ubuntu archive candidate 1\.9; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'proposed-candidate-libfoo1'));
+    // The same version 2.0 with a jammy-updates row in its block stays
+    // eligible through that exact supported suite row and is selected.
+    write('proposed-updates-candidate-libfoo1', '');
+    fails(/fallback\/libfoo\.so\.1: package libfoo1 is installed at 1\.7-0ubuntu1, older than the Ubuntu archive candidate 2\.0; upgrade it before bundling/);
+    fs.rmSync(path.join(tmpDir, 'proposed-updates-candidate-libfoo1'));
+    run();
     // A plugin in its own folder that one package installs under that name,
     // but only in another folder: the package is not where it came from.
     write('app/usr/lib/gtk-4.0/immodules/im-xim.so', 'elf');
@@ -2521,132 +2991,727 @@ test('AppImage: every bundled library ships the copyright file of the package th
     fails(/fallback\/libsoup-3\.0\.so\.0: package libsoup-3\.0-0 has no version or source version/);
     dpkg({ ...packages, 'libsoup-3.0-0': [`${A}/libsoup-3.0.so.0`] });
     run();
-    // Every source version is checked once, by Launchpad's API (source name
-    // and version URL-encoded, the version with its epoch); its .dsc is not
-    // fetched when the API lists it.
-    const API = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true';
+    // The signed chain verifies every current pair once: one InRelease and
+    // one Sources.xz per pocket and component actually searched, one .dsc
+    // per pair, no Launchpad and no snapshot fetch, and the per-source log
+    // names the pocket that signed it.
     const fetchedNow = () => (fs.existsSync(path.join(tmpDir, 'fetched')) ? fs.readFileSync(path.join(tmpDir, 'fetched'), 'utf8').trim().split('\n').filter(Boolean) : []);
     const resetFetched = () => fs.rmSync(path.join(tmpDir, 'fetched'), { force: true });
     resetFetched();
     const out = run();
     const fetched = fetchedNow();
-    assert.ok(fetched.includes(`${API}&source_name=foo&version=2:1.7-0ubuntu1`), fetched.join('\n'));
-    assert.ok(fetched.includes(`${API}&source_name=gtk%2B3.0&version=3.24.33-1ubuntu2`), fetched.join('\n'));
-    assert.ok(fetched.every((u) => u.startsWith(API)), fetched.join('\n'));
-    assert.strictEqual(new Set(fetched).size, fetched.length, 'each source version once');
-    assert.match(out, /^source foo 2:1\.7-0ubuntu1: verified live \(api\)$/m);
-    assert.match(out, new RegExp(`^Source versions: ${fetched.length} verified live, 0 from the verified cache$`, 'm'));
-    const pairs = fetched.map((u) => {
-      const q = new URL(u).searchParams;
-      return [q.get('source_name'), q.get('version')];
-    });
-    // A source the API lists in no primary archive publication (a PPA,
-    // another repository, a version the archive lacks), or only as Deleted,
+    for (const pocket of ['jammy', 'jammy-updates', 'jammy-security']) {
+      assert.ok(fetched.includes(`https://archive.ubuntu.com/ubuntu/dists/${pocket}/InRelease`), fetched.join('\n'));
+    }
+    assert.ok(fetched.includes('https://archive.ubuntu.com/ubuntu/dists/jammy/main/source/Sources.xz'), fetched.join('\n'));
+    assert.ok(fetched.includes('https://archive.ubuntu.com/ubuntu/dists/jammy-updates/main/source/Sources.xz'), fetched.join('\n'));
+    assert.ok(fetched.includes('https://archive.ubuntu.com/ubuntu/dists/jammy-security/universe/source/Sources.xz'), fetched.join('\n'));
+    for (const p of archivePairs) {
+      assert.ok(fetched.includes(`https://archive.ubuntu.com/ubuntu/${dirOf(p)}/${dscNameOf(p)}`), fetched.join('\n'));
+      const line = `source ${p.src} ${p.ver}: verified by the archive signature (${p.pocket})`;
+      assert.strictEqual(out.split(line).length - 1, 1, line);
+    }
+    assert.ok(fetched.every((u) => u.startsWith('https://archive.ubuntu.com/ubuntu/')), fetched.join('\n'));
+    assert.strictEqual(new Set(fetched).size, fetched.length, 'each signed index and .dsc fetched once per run');
+    assert.match(out, new RegExp(`^Source versions: ${archivePairs.length} verified live, 0 from the verified cache$`, 'm'));
+    // A pair in no current signed index and in no primary archive
+    // publication (a PPA, another repository, a version the archive lacks)
     // fails the build and is named.
-    write('dsc/missing-foo_1.7-0ubuntu1.dsc', '');
-    fails(/fallback\/libfoo\.so\.1: package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication of it in the primary archive: https:\/\/api\.launchpad\.net\/\S+&source_name=foo&version=2:1\.7-0ubuntu1\)/);
-    fs.rmSync(path.join(tmpDir, 'dsc/missing-foo_1.7-0ubuntu1.dsc'));
-    write('dsc/api-foo_1.7-0ubuntu1.dsc', JSON.stringify({ total_size: 2, entries: [{ source_package_name: 'foo', source_package_version: '2:1.7-0ubuntu1', status: 'Deleted' }, { source_package_name: 'foo', source_package_version: '2:1.7-0ubuntu1~ppa1', status: 'Published' }] }));
-    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication/);
-    // A body that is no API answer is no verdict: the .dsc decides.
-    write('dsc/api-foo_1.7-0ubuntu1.dsc', '<html>maintenance</html>');
+    rebuildCurrent({ exclude: ['foo'] });
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [] }));
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication of it in the primary archive for jammy:/);
+    // The same absence after the current chain itself failed to answer
+    // (jammy-security's InRelease exhausts its retries) keeps the failed
+    // current URL and says Launchpad supplied no fallback, instead of the
+    // provenance message used after a completed current search above.
+    write('dsc/archive-flaky', '4');
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/InRelease: the download did not answer after its retries; Launchpad supplied no fallback/);
+    fs.rmSync(path.join(tmpDir, 'dsc/archive-flaky'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    rebuildCurrent();
+    // An InRelease signed with the wrong key is rejected at that link.
+    rebuildCurrent({ wrongPockets: ['jammy'] });
+    fails(/signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy\/InRelease: gpgv rejected its signature/);
+    rebuildCurrent();
+    // A correctly signed InRelease naming another series or pocket is
+    // rejected before it is cached or used.
+    rebuildCurrent({ wrongIdentity: { jammy: { codename: 'noble' } } });
+    fails(/signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy\/InRelease: its signed Suite and Codename do not match the requested pocket jammy and series jammy/);
+    rebuildCurrent({ wrongIdentity: { jammy: { suite: 'jammy-updates' } } });
+    fails(/signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy\/InRelease: its signed Suite and Codename do not match the requested pocket jammy and series jammy/);
+    rebuildCurrent();
+    // An InRelease advertising Acquire-By-Hash after its SHA256 entries
+    // serves Sources by hash (generation A: the by-hash file carries the
+    // signed bytes and the stable path only stale ones; the stable run
+    // above is generation B).
+    rebuildCurrent({ acquireByHashPockets: ['jammy', 'jammy-updates', 'jammy-security'] });
     resetFetched();
-    assert.match(run(), /^source foo 2:1\.7-0ubuntu1: verified live \(dsc\)$/m);
-    assert.ok(fetchedNow().includes('https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/foo/2:1.7-0ubuntu1/foo_1.7-0ubuntu1.dsc'));
-    fs.rmSync(path.join(tmpDir, 'dsc/api-foo_1.7-0ubuntu1.dsc'));
-    // The API hanging: the .dsc from Launchpad, at the exact URL of its .dsc
-    // (version without its epoch in the file name, with it in the folder),
-    // with its Source and Version checked. A 404 there, or a .dsc of another
-    // version (a PPA build of the same name), fails the build.
-    write('dsc/api-down', '');
-    resetFetched();
-    assert.match(run(), /^source foo 2:1\.7-0ubuntu1: verified live \(dsc\)$/m);
-    assert.ok(fetchedNow().includes('https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/gtk+3.0/3.24.33-1ubuntu2/gtk+3.0_3.24.33-1ubuntu2.dsc'));
-    assert.strictEqual(fetchedNow().filter((u) => u.startsWith(API)).length, 6, 'the API is tried for the first source version only once it does not answer');
-    write('dsc/missing-foo_1.7-0ubuntu1.dsc', '');
-    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad has no https:\/\/launchpad\.net\/ubuntu\/\+archive\/primary\/\+sourcefiles\/foo\/2:1\.7-0ubuntu1\/foo_1\.7-0ubuntu1\.dsc\)/);
-    fs.rmSync(path.join(tmpDir, 'dsc/missing-foo_1.7-0ubuntu1.dsc'));
-    write('dsc/foo_1.7-0ubuntu1.dsc', 'Format: 3.0 (quilt)\nSource: foo\nVersion: 2:1.7-0ubuntu1~ppa1\n');
-    fails(/package libfoo1: Launchpad's \S+foo_1\.7-0ubuntu1\.dsc is source foo 2:1\.7-0ubuntu1~ppa1, not foo 2:1\.7-0ubuntu1/);
-    fs.rmSync(path.join(tmpDir, 'dsc/foo_1.7-0ubuntu1.dsc'));
-    fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
-    // Launchpad hanging for the first source version only: that one comes
-    // from the pool, and every later one, which the pool lacks, gets one
-    // more .dsc try on Launchpad and passes.
-    write('dsc/api-down', '');
-    write('dsc/lp-hang', '4');
-    {
-      const [src, ver] = pairs[0];
-      const folder = src.startsWith('lib') && src.length > 3 ? src.slice(0, 4) : src[0];
-      write(`dsc/pool/main/${folder}/${src}/${src}_${ver.split(':').pop()}.dsc`, `Format: 3.0 (quilt)\nSource: ${src}\nVersion: ${ver}\n`);
-    }
-    resetFetched();
-    const retried = run();
-    assert.match(retried, new RegExp(`^source ${pairs[0][0].replace(/[+.]/g, '\\$&')} \\S+: verified live \\(pool\\)$`, 'm'));
-    assert.match(retried, new RegExp(`^Source versions: ${pairs.length} verified live, 0 from the verified cache$`, 'm'));
-    const lpDsc = fetchedNow().filter((u) => u.startsWith('https://launchpad.net/'));
-    assert.strictEqual(lpDsc.length, 4 + pairs.length - 1, lpDsc.join('\n'));
-    fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
-    fs.rmSync(path.join(tmpDir, 'dsc/lp-hang'));
-    fs.rmSync(path.join(tmpDir, 'dsc/pool'), { recursive: true });
-    // Launchpad down: five 502s are retried by the API. With every try
-    // failing (six for the API, four for the .dsc) and the archive pool not
-    // answering either, the build fails, never a silent pass, and says to run
-    // it again.
-    write('dsc/down', '5');
     run();
-    write('dsc/down', '1000');
-    fails(/source \S+ \S+ is a new pair \(not in the verified cache\) and Launchpad did not answer \(its API \S+, then \S+\), and no component of the Ubuntu archive's pool https:\/\/archive\.ubuntu\.com\/ubuntu\/pool answered with \S+: the source cannot be checked, so the build stops; run it again when Launchpad answers/);
-    fs.rmSync(path.join(tmpDir, 'dsc/down'));
-    // Launchpad hanging on every try: the .dsc comes from the Ubuntu
-    // archive's pool instead, from the first component that has it, and is
-    // checked the same way. Once Launchpad answered no try for one source
-    // version, the next ones skip it.
-    write('dsc/api-down', '');
-    write('dsc/launchpad-down', '');
-    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is a new pair/);
-    for (const [src, ver] of pairs) {
-      const folder = src.startsWith('lib') && src.length > 3 ? src.slice(0, 4) : src[0];
-      write(`dsc/pool/${src === 'foo' ? 'universe' : 'main'}/${folder}/${src}/${src}_${ver.split(':').pop()}.dsc`, `Format: 3.0 (quilt)\nSource: ${src}\nVersion: ${ver}\n`);
-    }
+    const fetchedByHash = fetchedNow();
+    assert.ok(fetchedByHash.some((u) => /\/source\/by-hash\/SHA256\/[0-9a-f]{64}$/.test(u)), fetchedByHash.join('\n'));
+    assert.ok(!fetchedByHash.some((u) => u.endsWith('/Sources.xz')), fetchedByHash.join('\n'));
+    // When the by-hash Sources URL is not served (404), the canonical
+    // Sources.xz of the same pocket is tried and accepted only because
+    // its SHA-256 and size match the signed InRelease entry.
+    rebuildCurrent({ acquireByHashPockets: ['jammy', 'jammy-updates', 'jammy-security'], byHashMissingPockets: ['jammy', 'jammy-updates', 'jammy-security'] });
     resetFetched();
-    assert.match(run(), /^source foo 2:1\.7-0ubuntu1: verified live \(pool\)$/m);
-    const fromPool = fetchedNow();
-    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/main/libw/libwebkit2gtk-4.1-0/libwebkit2gtk-4.1-0_1.19-0ubuntu1.dsc'), fromPool.join('\n'));
-    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/main/g/gtk+3.0/gtk+3.0_3.24.33-1ubuntu2.dsc'));
-    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/main/f/foo/foo_1.7-0ubuntu1.dsc'));
-    assert.ok(fromPool.includes('https://archive.ubuntu.com/ubuntu/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'));
-    assert.strictEqual(fromPool.filter((u) => u.startsWith(API)).length, 6, 'the API is tried for the first source version only');
-    assert.strictEqual(fromPool.filter((u) => u.startsWith('https://launchpad.net/')).length, 4, 'the .dsc is tried for the first source version only');
-    // A pool .dsc of another version fails like Launchpad's.
-    write('dsc/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc', 'Format: 3.0 (quilt)\nSource: foo\nVersion: 2:1.7-0ubuntu1~ppa1\n');
-    fails(/package libfoo1: the Ubuntu archive's https:\/\/archive\.ubuntu\.com\/ubuntu\/pool\/universe\/f\/foo\/foo_1\.7-0ubuntu1\.dsc is source foo 2:1\.7-0ubuntu1~ppa1, not foo 2:1\.7-0ubuntu1/);
-    fs.rmSync(path.join(tmpDir, 'dsc/pool'), { recursive: true });
-    fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
-    fs.rmSync(path.join(tmpDir, 'dsc/launchpad-down'));
-    // The verified cache: a run appends each pair it verified live, with how
-    // and when. A later run takes those pairs from it without the network,
-    // says so, and writes none of them again. A pair the cache lacks still
-    // needs Launchpad, and a line in another form is ignored.
+    run();
+    const fetchedByHashFallback = fetchedNow();
+    assert.ok(fetchedByHashFallback.some((u) => /\/source\/by-hash\/SHA256\/[0-9a-f]{64}$/.test(u)), fetchedByHashFallback.join('\n'));
+    assert.ok(fetchedByHashFallback.includes('https://archive.ubuntu.com/ubuntu/dists/jammy/main/source/Sources.xz'), fetchedByHashFallback.join('\n'));
+    // The canonical fallback bytes are verified against the signed
+    // entry: tampering with them is still a hard integrity failure.
+    fs.appendFileSync(path.join(tmpDir, 'dsc/archive/dists/jammy/main/source/Sources.xz'), 'tampered');
+    fails(/dists\/jammy\/main\/source\/Sources\.xz: its SHA-256 or size does not match the signed InRelease entry/);
+    rebuildCurrent();
+    // A Sources.xz altered after signing no longer matches the signed
+    // SHA-256 and size.
+    fs.appendFileSync(path.join(tmpDir, 'dsc/archive/dists/jammy/main/source/Sources.xz'), 'tampered');
+    fails(/dists\/jammy\/main\/source\/Sources\.xz: its SHA-256 or size does not match the signed InRelease entry/);
+    rebuildCurrent();
+    // A .dsc altered after its Sources stanza was signed no longer matches
+    // the signed SHA-256 and size.
+    write('dsc/archive/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc', 'Format: 3.0 (quilt)\nSource: foo\nVersion: 2:1.7-0ubuntu1~tampered\n');
+    fails(/pool\/universe\/f\/foo\/foo_1\.7-0ubuntu1\.dsc: it does not match the signed SHA-256 and size in .*dists\/jammy-security\/universe\/source\/Sources\.xz/);
+    rebuildCurrent();
+    // Unique control: one exact Package/Version stanza per pair in the
+    // signed Sources verifies (the rebuilt current archive above).
+    run();
+    // Two exact Package/Version stanzas for foo in one signed Sources
+    // index reject the pair even though the first stanza's .dsc is the
+    // very file that verifies in the unique control.
+    rebuildCurrent({ duplicateSources: ['foo'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at .*dists\/jammy-security\/universe\/source\/Sources\.xz: the exact stanza is malformed or duplicated/);
+    rebuildCurrent();
+    run();
+    // A signed InRelease listing the exact Sources.xz path twice is
+    // malformed even though the first row matches the served bytes:
+    // the whole SHA256 section is scanned before a row is accepted.
+    // The single-row rebuild above is the retained success control.
+    rebuildCurrent({ duplicateInRelease: ['jammy-security/universe'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/universe\/source\/Sources\.xz: its entry in the signed InRelease at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/InRelease is malformed/);
+    rebuildCurrent();
+    run();
+    // Duplicate .dsc checksum rows in the exact stanza are malformed
+    // separately from duplicate stanzas: a second row for the same
+    // filename with a different digest rejects the pair even though
+    // the first row verifies.
+    rebuildCurrent({ duplicateDscChecksums: ['foo'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at .*dists\/jammy-security\/universe\/source\/Sources\.xz: the exact stanza is malformed or duplicated/);
+    rebuildCurrent();
+    run();
+    // A malformed checksum row naming the requested .dsc, with an extra
+    // field after a valid row, is rejected instead of skipped.
+    rebuildCurrent({ malformedDscChecksums: ['foo'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at .*dists\/jammy-security\/universe\/source\/Sources\.xz: the exact stanza is malformed or duplicated/);
+    rebuildCurrent();
+    run();
+    // A second top-level SHA256 section in the signed InRelease is
+    // rejected even though the first section matches the served bytes.
+    // The whole file is scanned, so the malformed verdict can name any
+    // component of that pocket, not only the one whose row matched.
+    rebuildCurrent({ duplicateInReleaseSection: ['jammy-security/universe'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/[a-z]+\/source\/Sources\.xz: its entry in the signed InRelease at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/InRelease is malformed/);
+    rebuildCurrent();
+    run();
+    // A repeated Version field in the .dsc is rejected even when the
+    // last value matches dpkg exactly.
+    rebuildCurrent({ duplicateDscVersion: ['foo'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at .*foo_1\.7-0ubuntu1\.dsc: it has no Source and Version matching/);
+    rebuildCurrent();
+    run();
+    // A signed Sources.xz the server does not serve is a soft failure:
+    // a decoy restricted index in the Release pocket is deleted, and
+    // pairs in Updates and Security still verify through later pockets.
+    const decoyPair = { src: 'decoy', ver: '1.0-1', comp: 'restricted', pocket: 'jammy' };
+    buildRepo('dsc/archive', [...archivePairs, decoyPair]);
+    fs.rmSync(path.join(tmpDir, 'dsc/archive/dists/jammy/restricted/source/Sources.xz'));
+    resetFetched();
+    run();
+    assert.ok(fetchedNow().includes('https://archive.ubuntu.com/ubuntu/dists/jammy/restricted/source/Sources.xz'), fetchedNow().join('\n'));
+    // The same soft failure when both the by-hash and canonical URLs
+    // return 404 for the signed restricted index.
+    buildRepo('dsc/archive', [...archivePairs, decoyPair], { acquireByHashPockets: ['jammy'] });
+    const decoyByHashDir = path.join(tmpDir, 'dsc/archive/dists/jammy/restricted/source/by-hash/SHA256');
+    for (const name of fs.readdirSync(decoyByHashDir)) fs.rmSync(path.join(decoyByHashDir, name));
+    fs.rmSync(path.join(tmpDir, 'dsc/archive/dists/jammy/restricted/source/Sources.xz'));
+    resetFetched();
+    run();
+    assert.ok(fetchedNow().some((u) => u.includes('/jammy/restricted/source/by-hash/SHA256/')), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes('https://archive.ubuntu.com/ubuntu/dists/jammy/restricted/source/Sources.xz'), fetchedNow().join('\n'));
+    rebuildCurrent();
+    run();
+    // Unsigned text after the signature is never parsed: the signed entry
+    // for foo's Sources.xz is omitted and restated only outside the
+    // cleartext, naming the very file that is served, and foo still has no
+    // verified chain (and no snapshot here).
+    rebuildCurrent({ unsignedFake: ['jammy-security/universe'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 (was published .*signed snapshot|.*signed Ubuntu archive chain is broken at .*dists\/jammy-security\/InRelease)/);
+    rebuildCurrent();
+    // A superseded pair is verified through the signed snapshot chain at a
+    // timestamp inside its Launchpad publication window, after transient
+    // snapshot answers are retried.
+    const SNAPSHOT_TS = '20260201T000100Z';
+    const fooPair = archivePairs.find((p) => p.src === 'foo');
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{
+        source_package_name: 'foo',
+        source_package_version: '2:1.7-0ubuntu1',
+        status: 'Superseded',
+        archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+        distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+        pocket: 'Security',
+        component_name: 'universe',
+        date_published: '2026-02-01T00:00:00+00:00',
+        date_superseded: '2026-04-01T00:00:00+00:00',
+      }],
+    }));
+    write('dsc/snapshot-flaky', '2');
+    resetFetched();
+    const fromSnapshot = run();
+    assert.match(fromSnapshot, /^source foo 2:1\.7-0ubuntu1: verified by the archive signature \(jammy-security, snapshot 20260201T000100Z\)$/m);
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/dists/jammy-security/universe/source/Sources.xz`), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes('https://snapshot.ubuntu.com/ubuntu/20260201T000100Z/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'), fetchedNow().join('\n'));
+    // Malformed pocket values are skipped without hiding a later valid
+    // Updates entry, and a narrow fractional window names its first whole
+    // second (12:00:01Z), never the truncated 12:00:00Z before publication.
+    buildRepo('dsc/snapshot/20260201T120001Z', [fooPair]);
+    const fractionalEntry = {
+      source_package_name: 'foo',
+      source_package_version: '2:1.7-0ubuntu1',
+      status: 'Superseded',
+      archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+      distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+      component_name: 'universe',
+      date_published: '2026-02-01T12:00:00.500000Z',
+      date_superseded: '2026-02-01T12:00:01.400000Z',
+    };
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [
+        { ...fractionalEntry, pocket: ['Updates'] },
+        { ...fractionalEntry, pocket: { name: 'Updates' } },
+        { ...fractionalEntry, pocket: 'Updates' },
+      ],
+    }));
+    fs.rmSync(path.join(tmpDir, 'dsc/snapshot-flaky'), { force: true });
+    resetFetched();
+    const fractional = run();
+    assert.match(fractional, /^source foo 2:1\.7-0ubuntu1: verified by the archive signature \(jammy-security, snapshot 20260201T120001Z\)$/m);
+    assert.ok(fetchedNow().includes('https://snapshot.ubuntu.com/ubuntu/20260201T120001Z/dists/jammy-security/InRelease'), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes('/20260201T120000Z/')), fetchedNow().join('\n'));
+    // Timestamp arithmetic overflowing the representable range in one
+    // Launchpad entry is skipped per entry: the later valid fractional
+    // window still supplies the snapshot candidate that verifies foo.
+    // The same holds when normalizing the publication timestamp itself
+    // overflows in UTC (9999-12-31T23:59:59-01:00): it cannot hide the
+    // later valid entry.
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [
+        { ...fractionalEntry, pocket: 'Updates', date_published: '9999-12-31T23:59:59.5Z', date_superseded: '9999-12-31T23:59:59.900000Z' },
+        { ...fractionalEntry, pocket: 'Updates', date_published: '9999-12-31T23:59:59-01:00' },
+        { ...fractionalEntry, pocket: 'Updates' },
+      ],
+    }));
+    resetFetched();
+    const afterOverflow = run();
+    assert.match(afterOverflow, /^source foo 2:1\.7-0ubuntu1: verified by the archive signature \(jammy-security, snapshot 20260201T120001Z\)$/m);
+    assert.ok(fetchedNow().includes('https://snapshot.ubuntu.com/ubuntu/20260201T120001Z/dists/jammy-security/InRelease'), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/snapshot/20260201T120001Z'), { recursive: true });
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{
+        source_package_name: 'foo',
+        source_package_version: '2:1.7-0ubuntu1',
+        status: 'Superseded',
+        archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+        distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+        pocket: 'Security',
+        component_name: 'universe',
+        date_published: '2026-02-01T00:00:00+00:00',
+        date_superseded: '2026-04-01T00:00:00+00:00',
+      }],
+    }));
+    // The same publication with no snapshot tree fails clearly, naming
+    // the snapshot roots tried and claiming absence only from those.
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    const absentFromTried = errorText();
+    // A snapshot root whose InRelease is not served (404) is an unread
+    // root, not a verified-empty one: the failure still names exactly the
+    // snapshot roots tried, and says the chain did not read the last one.
+    assert.match(absentFromTried, new RegExp(`package libfoo1: source foo 2:1\\.7-0ubuntu1 was published .*no in-window signed snapshot verified it \\(tried https:\\/\\/snapshot\\.ubuntu\\.com\\/ubuntu\\/${SNAPSHOT_TS}\\/`));
+    assert.match(absentFromTried, /the signed Ubuntu archive chain did not read https:\/\/snapshot\.ubuntu\.com\/ubuntu\/\d{8}T\d{6}Z\/dists\/jammy-security\/InRelease: that InRelease is not served/);
+    assert.doesNotMatch(absentFromTried, /absent from every in-window signed snapshot/);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    rebuildCurrent();
+    // A Launchpad answer that is no publication list proves nothing: with
+    // the pair absent from the current signed indexes the build stops.
+    rebuildCurrent({ exclude: ['foo'] });
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', '<html>maintenance</html>');
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is absent from every current signed Ubuntu archive index .*Launchpad answer at .* is not a publication list/);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    rebuildCurrent();
+    // A current signed stanza whose .dsc is not served (404) is not a
+    // broken signed chain: signature, Suite/Codename and hash or size
+    // failures stay fatal, but the pair remains eligible for Launchpad
+    // metadata plus a complete signed snapshot, which verifies it here.
+    const snapshotEntry = {
+      source_package_name: 'foo',
+      source_package_version: '2:1.7-0ubuntu1',
+      status: 'Superseded',
+      archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+      distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+      pocket: 'Security',
+      component_name: 'universe',
+      date_published: '2026-02-01T00:00:00+00:00',
+      date_superseded: '2026-04-01T00:00:00+00:00',
+    };
+    fs.rmSync(path.join(tmpDir, 'dsc/archive/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'));
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry] }));
+    resetFetched();
+    const missingCurrentDsc = run();
+    assert.match(missingCurrentDsc, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes('https://archive.ubuntu.com/ubuntu/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    rebuildCurrent();
+    // Use the same valid publication and signed snapshot for both the
+    // malformed and the absent-entry cases below.
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry] }));
+    // A signed InRelease row for the requested Sources path with an extra
+    // field, or with its size field missing, is malformed rather than
+    // absent: the signed chain breaks hard at that entry, and no
+    // Launchpad snapshot may rescue the pair, so the failure must happen
+    // without any Launchpad or snapshot fetch.
+    for (const malformedMode of ['extra', 'missing']) {
+      rebuildCurrent({ malformedEntries: { 'jammy-security/universe': malformedMode } });
+      resetFetched();
+      fails(/source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/universe\/source\/Sources\.xz: its entry in the signed InRelease at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/InRelease is malformed/);
+      assert.ok(
+        !fetchedNow().some((u) => u.includes('api.launchpad.net') || u.includes('snapshot.ubuntu.com')),
+        `malformed signed entry must fail without any Launchpad or snapshot fetch: ${fetchedNow().join('\n')}`,
+      );
+    }
+    rebuildCurrent();
+    // A genuinely absent signed entry is not malformed: the current chain
+    // simply does not hold foo there, and the same Launchpad snapshot
+    // chain verifies it.
+    rebuildCurrent({ unsignedFake: ['jammy-security/universe'] });
+    resetFetched();
+    const fromAbsentEntry = run();
+    assert.match(fromAbsentEntry, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // Launchpad pagination: the first page holds no usable Jammy
+    // publication and its next_collection_link leads to a second page,
+    // whose primary archive Jammy publication supplies the snapshot
+    // candidate that verifies foo.
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    const pageTwoUrl = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&ws.start=2';
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/noble' }],
+      next_collection_link: pageTwoUrl,
+    }));
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.page2.json', JSON.stringify({ entries: [snapshotEntry] }));
+    resetFetched();
+    const fromPageTwo = run();
+    assert.match(fromPageTwo, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().some((u) => u.startsWith('https://api.launchpad.net/') && u.includes('source_name=foo') && !u.includes('ws.start=')), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes(pageTwoUrl), fetchedNow().join('\n'));
+    // A malformed second page keeps the malformed-answer diagnostic when
+    // neither page supplied a candidate.
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.page2.json', '<html>maintenance</html>');
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is absent from every current signed Ubuntu archive index .*Launchpad answer at .* is not a publication list/);
+    // Exhausted pages with no usable publication keep the no-fallback
+    // diagnostic.
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.page2.json', JSON.stringify({ entries: [] }));
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication of it in the primary archive for jammy:/);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.page2.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // Five-page cap: five pages each carry another next_collection_link
+    // and no candidate, and the sixth page (which would supply one) is
+    // never fetched. The failure names the cap, not a completed search.
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    const lpPageUrl = (n) => `https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&ws.start=${n}&oauth_token=dummy-secret-lp-cap`;
+    for (let n = 1; n <= 5; n++) {
+      const pageBody = JSON.stringify({ entries: [], next_collection_link: lpPageUrl(n + 1) });
+      if (n === 1) write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', pageBody);
+      else write(`dsc/lp-foo_1.7-0ubuntu1.dsc.page${n}.json`, pageBody);
+    }
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.page6.json', JSON.stringify({ entries: [snapshotEntry] }));
+    resetFetched();
+    // The cap error reports the page count and outcome only: the
+    // dummy secret in the unread sixth page link never reaches it.
+    const capError = errorText();
+    assert.match(capError, /package libfoo1: source foo 2:1\.7-0ubuntu1 is absent from every current signed Ubuntu archive index .*Launchpad publication search hit the five-page cap \(5 pages searched, page 6 was not read\)/);
+    assert.doesNotMatch(capError, /dummy-secret-lp-cap/);
+    assert.doesNotMatch(capError, /ws\.start=6/);
+    assert.ok(!fetchedNow().some((u) => u.includes('dummy-secret-lp-cap')), fetchedNow().join('\n'));
+    // Fetched page URLs are the rebuilt ones: ws.start=5 was requested
+    // (without the injected credential), ws.start=6 never was.
+    assert.ok(fetchedNow().some((u) => u.includes('ws.start=5')), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes('ws.start=6')), fetchedNow().join('\n'));
+    // Completed-search control: a first page with no next link and no
+    // entries is a finished search, so the diagnostic is the completed
+    // no-publication one, not the cap.
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [] }));
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication of it in the primary archive for jammy:/);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    for (let n = 2; n <= 6; n++) fs.rmSync(path.join(tmpDir, `dsc/lp-foo_1.7-0ubuntu1.dsc.page${n}.json`), { force: true });
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // Pagination failure stays separate from snapshot resolution. A
+    // complete signed snapshot from page one still verifies when the
+    // second page never answers; when no collected candidate verifies
+    // the failure names the page and outcome only (never the followed
+    // link, which carries a dummy secret), and a later-page 404 or a
+    // malformed next link is never reported as a completed search.
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    const secretPage2Url = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&ws.start=2&oauth_token=dummy-secret-lp-page2';
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry], next_collection_link: secretPage2Url }));
+    write('dsc/lp-flaky', 'ws.start=2');
+    resetFetched();
+    const fromCompleteFirstPage = runBoth();
+    assert.match(fromCompleteFirstPage.stdout, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    assert.doesNotMatch(fromCompleteFirstPage.stdout, /dummy-secret-lp-page2/);
+    assert.doesNotMatch(fromCompleteFirstPage.stderr, /dummy-secret-lp-page2/);
+    // The current page's candidates are tried before the next page is
+    // fetched: page 1's snapshot verifies, so page 2 is never requested at
+    // all (and no request carries the injected credential).
+    assert.ok(!fetchedNow().some((u) => u.includes('ws.start=2')), `page 2 is never fetched once page 1 verifies: ${fetchedNow().join('\n')}`);
+    assert.ok(!fetchedNow().some((u) => u.includes('dummy-secret-lp-page2')), fetchedNow().join('\n'));
+    // Same incomplete search, but page one's snapshot no longer
+    // verifies: the pagination reason is appended to that failure.
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    const incompleteError = errorText();
+    assert.match(incompleteError, /the Launchpad publication search did not complete \(Launchpad page 2 did not answer after its retries\), so later pages were not read/);
+    assert.doesNotMatch(incompleteError, /dummy-secret-lp-page2/);
+    assert.doesNotMatch(incompleteError, /lists no publication/);
+    // A later page answering 404 with no candidates on page one is an
+    // incomplete search, not "Launchpad lists no publication".
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [], next_collection_link: secretPage2Url }));
+    write('dsc/lp-flaky', '404:ws.start=2');
+    const notFoundError = errorText();
+    assert.match(notFoundError, /the Launchpad publication search did not complete \(Launchpad page 2 has no such page\)/);
+    assert.doesNotMatch(notFoundError, /dummy-secret-lp-page2/);
+    assert.doesNotMatch(notFoundError, /lists no publication/);
+    // A malformed next link (a space in the target) likewise leaves
+    // the search incomplete without leaking the link, while a
+    // complete page-one candidate still verifies through it.
+    const malformedLink = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?oauth_token=dummy-secret-lp-malformed has space';
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry], next_collection_link: malformedLink }));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-flaky'));
+    const fromMalformedLink = runBoth();
+    assert.match(fromMalformedLink.stdout, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    assert.doesNotMatch(fromMalformedLink.stdout, /dummy-secret-lp-malformed/);
+    assert.doesNotMatch(fromMalformedLink.stderr, /dummy-secret-lp-malformed/);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [], next_collection_link: malformedLink }));
+    const malformedError = errorText();
+    assert.match(malformedError, /the Launchpad publication search did not complete \(Launchpad page 1 has a malformed next_collection_link\)/);
+    assert.doesNotMatch(malformedError, /dummy-secret-lp-malformed/);
+    assert.doesNotMatch(malformedError, /lists no publication/);
+    // An unmatched bracket in a secret-bearing page-two link: the
+    // downloader prints the URL to stderr (the fetch hook does), curl
+    // runs with --globoff, and pagination stderr is suppressed while
+    // the redacted page-number error remains.
+    assert.match(fs.readFileSync(script, 'utf8'), /curl -sSL --globoff/);
+    const bracketPage2Url = 'https://api.launchpad.net/1.0/ubuntu/+archive/primary?ws.op=getPublishedSources&exact_match=true&source_name=foo&version=2:1.7-0ubuntu1&ws.start=2&oauth_token=dummy-secret-lp-bracket[';
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [], next_collection_link: bracketPage2Url }));
+    write('dsc/lp-flaky', 'ws.start=2');
+    resetFetched();
+    const bracketError = errorText();
+    assert.match(bracketError, /the Launchpad publication search did not complete \(Launchpad page 2 did not answer after its retries\)/);
+    assert.doesNotMatch(bracketError, /dummy-secret-lp-bracket/);
+    // The unmatched bracket and the credential are dropped by the
+    // rebuild: no outgoing request carries them.
+    assert.ok(!fetchedNow().some((u) => u.includes('dummy-secret-lp-bracket')), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().some((u) => u.includes('ws.start=2')), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-flaky'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // A Sources.xz fetch that writes partial bytes and then fails
+    // terminally leaves nothing behind before the next snapshot is
+    // tried, in both the direct and the by-hash canonical fallback
+    // paths: the next snapshot's first Sources fetch finds no partial
+    // from the failed snapshot in the work folder.
+    const worklistNow = () => (fs.existsSync(path.join(tmpDir, 'worklist')) ? fs.readFileSync(path.join(tmpDir, 'worklist'), 'utf8').trim().split('\n').filter(Boolean) : []);
+    const PARTIAL_NEXT_TS = '20260202T000100Z';
+    const twoWindows = [
+      { ...snapshotEntry, date_superseded: '2026-02-01T01:00:00+00:00' },
+      { ...snapshotEntry, date_published: '2026-02-02T00:00:00+00:00', date_superseded: '2026-02-02T01:00:00+00:00' },
+    ];
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    buildRepo(`dsc/snapshot/${PARTIAL_NEXT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: twoWindows }));
+    write('dsc/sources-flaky', `${SNAPSHOT_TS}/dists/jammy-security/universe/source/`);
+    resetFetched();
+    fs.rmSync(path.join(tmpDir, 'worklist'), { force: true });
+    const afterPartial = run();
+    assert.match(afterPartial, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${PARTIAL_NEXT_TS}\\)$`, 'm'));
+    const nextFetchLine = worklistNow().find((l) => l.startsWith(`https://snapshot.ubuntu.com/ubuntu/${PARTIAL_NEXT_TS}/dists/jammy-security/universe/source/Sources.xz|`));
+    assert.ok(nextFetchLine, worklistNow().join('\n'));
+    assert.doesNotMatch(nextFetchLine, new RegExp(`sources-snapshot-${SNAPSHOT_TS}-jammy-security-universe\\.xz\\.tmp`));
+    // Canonical fallback: the by-hash URL is not served and the
+    // canonical Sources.xz fetch fails with partial bytes.
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair], { acquireByHashPockets: ['jammy', 'jammy-updates', 'jammy-security'], byHashMissingPockets: ['jammy', 'jammy-updates', 'jammy-security'] });
+    write('dsc/sources-flaky', `${SNAPSHOT_TS}/dists/jammy-security/universe/source/Sources.xz`);
+    resetFetched();
+    fs.rmSync(path.join(tmpDir, 'worklist'), { force: true });
+    const afterCanonicalPartial = run();
+    assert.match(afterCanonicalPartial, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${PARTIAL_NEXT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().some((u) => u.includes(`${SNAPSHOT_TS}/dists/jammy-security/universe/source/by-hash/SHA256/`)), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/dists/jammy-security/universe/source/Sources.xz`), fetchedNow().join('\n'));
+    const nextCanonicalLine = worklistNow().find((l) => l.startsWith(`https://snapshot.ubuntu.com/ubuntu/${PARTIAL_NEXT_TS}/dists/jammy-security/universe/source/Sources.xz|`));
+    assert.ok(nextCanonicalLine, worklistNow().join('\n'));
+    assert.doesNotMatch(nextCanonicalLine, new RegExp(`sources-snapshot-${SNAPSHOT_TS}-jammy-security-universe\\.xz\\.tmp`));
+    fs.rmSync(path.join(tmpDir, 'dsc/sources-flaky'));
+    fs.rmSync(path.join(tmpDir, 'worklist'), { force: true });
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${PARTIAL_NEXT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // A .dsc missing from one signed snapshot likewise allows the next
+    // snapshot candidate: the first in-window snapshot names foo but
+    // does not serve its .dsc, a later candidate serves the full chain.
+    const NEXT_SNAPSHOT_TS = '20260202T000100Z';
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`));
+    buildRepo(`dsc/snapshot/${NEXT_SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [
+        { ...snapshotEntry, date_superseded: '2026-02-01T01:00:00+00:00' },
+        { ...snapshotEntry, date_published: '2026-02-02T00:00:00+00:00', date_superseded: '2026-02-02T01:00:00+00:00' },
+      ],
+    }));
+    resetFetched();
+    const nextSnapshot = run();
+    assert.match(nextSnapshot, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${NEXT_SNAPSHOT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${NEXT_SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${NEXT_SNAPSHOT_TS}`), { recursive: true });
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // A broken signed snapshot chain is fatal at once: the first in-window
+    // snapshot has an InRelease signed with the wrong key, so a later valid
+    // snapshot must not be tried or used.
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair], { wrongPockets: ['jammy-security'] });
+    buildRepo(`dsc/snapshot/${NEXT_SNAPSHOT_TS}`, [fooPair]);
+    const invalidFirstEntry = { ...snapshotEntry, date_published: '2026-02-01T00:00:00+00:00', date_superseded: '2026-02-01T01:00:00+00:00' };
+    const validSecondEntry = { ...snapshotEntry, date_published: '2026-02-02T00:00:00+00:00', date_superseded: '2026-02-02T01:00:00+00:00' };
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [invalidFirstEntry, validSecondEntry] }));
+    resetFetched();
+    fails(/was published .*signed snapshot verified it \(tried https:\/\/snapshot\.ubuntu\.com\/ubuntu\/20260201T000100Z\/\): .*gpgv rejected its signature/);
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes(NEXT_SNAPSHOT_TS)), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${NEXT_SNAPSHOT_TS}`), { recursive: true });
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // A Deleted primary publication recovers its pair only with a usable
+    // publication date: without one it supplies no candidate, and with one
+    // its removal date ends the window that a signed snapshot must fall in.
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    const deletedEntry = {
+      source_package_name: 'foo',
+      source_package_version: '2:1.7-0ubuntu1',
+      status: 'Deleted',
+      archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+      distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+      pocket: 'Security',
+      component_name: 'universe',
+      date_removed: '2026-04-01T00:00:00+00:00',
+    };
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [deletedEntry] }));
+    resetFetched();
+    // A matching Deleted publication without date_published is distinct
+    // from no publication: it reports the missing date instead of
+    // suggesting a PPA, and still refuses (no snapshot is tried).
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 has a matching publication in the primary archive for jammy but no usable publication date: its missing or unusable date_published/);
+    assert.ok(!fetchedNow().some((u) => u.includes('snapshot.ubuntu.com')), fetchedNow().join('\n'));
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [{ ...deletedEntry, date_published: '2026-02-01T00:00:00+00:00' }] }));
+    resetFetched();
+    const fromDeleted = run();
+    assert.match(fromDeleted, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // An open publication window that starts before snapshot coverage
+    // (1 March 2023) intersects that coverage at its first covered
+    // timestamp, never at a pre-coverage publication plus 60 seconds.
+    rebuildCurrent({ exclude: ['foo'] });
+    const COVERAGE_TS = '20230301T000000Z';
+    buildRepo(`dsc/snapshot/${COVERAGE_TS}`, [fooPair]);
+    const preCoverageEntry = {
+      source_package_name: 'foo',
+      source_package_version: '2:1.7-0ubuntu1',
+      status: 'Published',
+      archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+      distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+      pocket: 'Security',
+      component_name: 'universe',
+      date_published: '2023-02-01T00:00:00+00:00',
+    };
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [preCoverageEntry] }));
+    resetFetched();
+    const fromCoverage = run();
+    assert.match(fromCoverage, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${COVERAGE_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${COVERAGE_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes('/20230201T')), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${COVERAGE_TS}`), { recursive: true });
+    rebuildCurrent();
+    // The midpoint candidate uses the exclusive window end, like the
+    // Python archiver: 1 January to 1 February 2024 midpoints to
+    // 20240116T120000Z, never to 20240116T115959Z. Only that snapshot
+    // tree is served, so foo verifies there and not a second earlier.
+    rebuildCurrent({ exclude: ['foo'] });
+    const MIDPOINT_TS = '20240116T120000Z';
+    buildRepo(`dsc/snapshot/${MIDPOINT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{
+        source_package_name: 'foo',
+        source_package_version: '2:1.7-0ubuntu1',
+        status: 'Superseded',
+        archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+        distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+        pocket: 'Security',
+        component_name: 'universe',
+        date_published: '2024-01-01T00:00:00+00:00',
+        date_superseded: '2024-02-01T00:00:00+00:00',
+      }],
+    }));
+    resetFetched();
+    const fromMidpoint = run();
+    assert.match(fromMidpoint, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${MIDPOINT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${MIDPOINT_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes('/20240116T115959Z/')), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${MIDPOINT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // A bounded window that crosses snapshot coverage clamps its start
+    // to 1 March 2023 before the midpoint, like the Python archiver:
+    // 1 February to 1 April 2023 midpoints from the clamped start to
+    // 20230316T120000Z, not to the unclamped 20230302T120000Z. Only
+    // that clamped midpoint snapshot is served, so foo verifies by
+    // that midpoint alone.
+    rebuildCurrent({ exclude: ['foo'] });
+    const CLAMPED_MIDPOINT_TS = '20230316T120000Z';
+    buildRepo(`dsc/snapshot/${CLAMPED_MIDPOINT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{
+        source_package_name: 'foo',
+        source_package_version: '2:1.7-0ubuntu1',
+        status: 'Superseded',
+        archive_link: 'https://api.launchpad.net/1.0/ubuntu/+archive/primary',
+        distro_series_link: 'https://api.launchpad.net/1.0/ubuntu/jammy',
+        pocket: 'Security',
+        component_name: 'universe',
+        date_published: '2023-02-01T00:00:00+00:00',
+        date_superseded: '2023-04-01T00:00:00+00:00',
+      }],
+    }));
+    resetFetched();
+    const fromClampedMidpoint = run();
+    assert.match(fromClampedMidpoint, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${CLAMPED_MIDPOINT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${CLAMPED_MIDPOINT_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes('/20230302T120000Z/')), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${CLAMPED_MIDPOINT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // The late candidate probes 60 seconds before the exclusive window
+    // end, like the Python archiver: for a window ending 01:00:00Z that
+    // is 00:59:00Z, not 00:58:59Z (60 seconds before the inclusive last
+    // whole second). Only the 00:59:00Z snapshot tree is served, so foo
+    // verifies there alone and the 00:58:59Z probe is never made.
+    rebuildCurrent({ exclude: ['foo'] });
+    const LATE_SNAPSHOT_TS = '20260201T005900Z';
+    buildRepo(`dsc/snapshot/${LATE_SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{
+        ...snapshotEntry,
+        date_published: '2026-02-01T00:00:00+00:00',
+        date_superseded: '2026-02-01T01:00:00+00:00',
+      }],
+    }));
+    resetFetched();
+    const fromLateSnapshot = run();
+    assert.match(fromLateSnapshot, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${LATE_SNAPSHOT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${LATE_SNAPSHOT_TS}/dists/jammy-security/InRelease`), fetchedNow().join('\n'));
+    assert.ok(!fetchedNow().some((u) => u.includes('/20260201T005859Z/')), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${LATE_SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    // The verified cache: a run appends each pair it verified live through
+    // the signed chain, as "<series> <source> <version> archive <UTC>" for
+    // the current series (jammy). A later run on the same series takes
+    // those pairs from it without the network, says so, and writes none
+    // of them again. Legacy api, dsc and pool lines (no series), guessed
+    // lines and other-series records are ignored.
     const cache = path.join(tmpDir, 'cache/verified.txt');
     const withCache = { AEROFTP_DSC_CACHE: cache };
     run(withCache);
     const cached = fs.readFileSync(cache, 'utf8').trim().split('\n');
-    assert.strictEqual(cached.length, pairs.length);
-    for (const line of cached) assert.match(line, /^\S+ \S+ api \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
-    assert.ok(cached.some((l) => l.startsWith('foo 2:1.7-0ubuntu1 api ')), cached.join('\n'));
-    write('dsc/api-down', '');
-    write('dsc/launchpad-down', '');
+    assert.strictEqual(cached.length, archivePairs.length);
+    for (const line of cached) assert.match(line, /^jammy \S+ \S+ archive \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+    assert.ok(cached.some((l) => l.startsWith('jammy foo 2:1.7-0ubuntu1 archive ')), cached.join('\n'));
     resetFetched();
     const fromCache = run(withCache);
     assert.deepStrictEqual(fetchedNow(), [], 'no network for cached pairs');
-    assert.match(fromCache, /^source foo 2:1\.7-0ubuntu1: from the verified cache \(verified by api at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\)$/m);
-    assert.match(fromCache, new RegExp(`^Source versions: 0 verified live, ${pairs.length} from the verified cache$`, 'm'));
+    assert.match(fromCache, /^source foo 2:1\.7-0ubuntu1: from the verified cache \(verified by archive at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\)$/m);
+    assert.match(fromCache, new RegExp(`^Source versions: 0 verified live, ${archivePairs.length} from the verified cache$`, 'm'));
     assert.deepStrictEqual(fs.readFileSync(cache, 'utf8').trim().split('\n'), cached, 'cached pairs are not written again');
-    write('cache/verified.txt', `${cached.filter((l) => !l.startsWith('foo ')).join('\n')}\nfoo 2:1.7-0ubuntu1 guessed 2026-12-09T00:00:00Z\nfoo 2:1.7-0ubuntu1\n`);
-    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is a new pair \(not in the verified cache\)/, withCache);
-    fs.rmSync(path.join(tmpDir, 'dsc/api-down'));
-    fs.rmSync(path.join(tmpDir, 'dsc/launchpad-down'));
+    write('cache/verified.txt', `${cached.filter((l) => !l.startsWith('jammy foo ')).join('\n')}\n${['api', 'dsc', 'pool', 'guessed'].map((via) => `foo 2:1.7-0ubuntu1 ${via} 2026-12-09T00:00:00Z`).join('\n')}\nnoble foo 2:1.7-0ubuntu1 archive 2026-12-09T00:00:00Z\n`);
+    rebuildCurrent({ exclude: ['foo'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 was published .*signed snapshot/, withCache);
+    rebuildCurrent();
+    // Neither the legacy lines nor the noble-series record satisfies the
+    // jammy run: foo verifies live again (and is appended as jammy),
+    // while the other pairs still come from the same-series cache.
+    resetFetched();
+    const liveAfterOtherSeries = run(withCache);
+    assert.match(liveAfterOtherSeries, /^source foo 2:1\.7-0ubuntu1: verified by the archive signature \(jammy-security\)$/m);
+    assert.doesNotMatch(liveAfterOtherSeries, /^source foo 2:1\.7-0ubuntu1: from the verified cache/m);
+    assert.ok(fetchedNow().includes('https://archive.ubuntu.com/ubuntu/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'), fetchedNow().join('\n'));
+    assert.match(liveAfterOtherSeries, new RegExp(`^Source versions: 1 verified live, ${archivePairs.length - 1} from the verified cache$`, 'm'));
+    assert.ok(fs.readFileSync(cache, 'utf8').trim().split('\n').some((l) => /^jammy foo 2:1\.7-0ubuntu1 archive \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(l)));
+    // Cache timestamps must be exact UTC YYYY-MM-DDTHH:MM:SSZ: every
+    // malformed form below verifies foo live (the other pairs keep
+    // valid records and stay cached), whatever its other fields say.
+    const othersCache = archivePairs.filter((p) => p.src !== 'foo').map((p) => `jammy ${p.src} ${p.ver} archive 2026-12-09T00:00:00Z`);
+    for (const malformedWhen of ['2026-12-09T00:00:00+00:00', '2026-12-09 00:00:00Z', '2026-12-09T00:00:00', '2026-12-09T00:00Z', 'not-a-time', '2026-13-01T00:00:00Z', '2026-02-30T00:00:00Z', '2026-12-09T24:00:00Z']) {
+      write('cache/verified.txt', `${[...othersCache, `jammy foo 2:1.7-0ubuntu1 archive ${malformedWhen}`].join('\n')}\n`);
+      resetFetched();
+      const liveForMalformed = run(withCache);
+      assert.match(liveForMalformed, /^source foo 2:1\.7-0ubuntu1: verified by the archive signature \(jammy-security\)$/m, malformedWhen);
+      assert.doesNotMatch(liveForMalformed, /^source foo 2:1\.7-0ubuntu1: from the verified cache/m, malformedWhen);
+      assert.ok(fetchedNow().includes('https://archive.ubuntu.com/ubuntu/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'), `${malformedWhen}\n${fetchedNow().join('\n')}`);
+      assert.ok(!fetchedNow().some((u) => archivePairs.some((p) => p.src !== 'foo' && u.includes(`/${dscNameOf(p)}`))), `${malformedWhen}\n${fetchedNow().join('\n')}`);
+    }
+    // Valid control: an exact-format record for foo is taken from the
+    // cache with no network at all, as the other valid records are.
+    write('cache/verified.txt', `${[...othersCache, 'jammy foo 2:1.7-0ubuntu1 snapshot 2026-12-09T00:00:00Z'].join('\n')}\n`);
+    resetFetched();
+    const validCacheRun = run(withCache);
+    assert.match(validCacheRun, /^source foo 2:1\.7-0ubuntu1: from the verified cache \(verified by snapshot at 2026-12-09T00:00:00Z\)$/m);
+    assert.deepStrictEqual(fetchedNow(), [], 'no network for exact-format cache records');
+    assert.match(validCacheRun, new RegExp(`^Source versions: 0 verified live, ${archivePairs.length} from the verified cache$`, 'm'));
     fs.rmSync(path.join(tmpDir, 'cache'), { recursive: true });
     run();
     // A folder find cannot read fails the build instead of shipping the
@@ -2658,6 +3723,7 @@ test('AppImage: every bundled library ships the copyright file of the package th
         fails(/could not list every library under/);
       } finally {
         fs.chmodSync(path.join(tmpDir, 'app/usr/lib/locked'), 0o755);
+        fs.rmSync(path.join(tmpDir, 'app/usr/lib/locked/libx.so'), { force: true });
       }
     }
     // The release workflow runs it on the AppDir it packs.
@@ -2665,7 +3731,332 @@ test('AppImage: every bundled library ships the copyright file of the package th
     assert.match(workflow, /\n {10}AEROFTP_VERSION=\$\(jq -r \.version src-tauri\/tauri\.conf\.json\)\n[\s\S]*?\n {10}"\$GITHUB_WORKSPACE\/src-tauri\/scripts\/patch-appimage-lib-fallback\.sh" "\$\(pwd\)"\n[\s\S]*?\n {10}AEROFTP_DSC_CACHE="\$GITHUB_WORKSPACE\/\.appimage-sources-cache\/verified\.txt" "\$GITHUB_WORKSPACE\/src-tauri\/scripts\/bundle-appimage-lib-notices\.sh" "\$\(pwd\)" "\$AEROFTP_VERSION"\n[\s\S]*?appimagetool/);
     // The source is offered in writing, not downloaded or published by the build.
     assert.doesNotMatch(workflow, /download-appimage-lib-sources|apt-get source|lib-sources\.tar|deb-src/);
+    // The resolver (shared selector script run by both the select and the
+    // reselect-retry step) emits each upgrade as an exact package=candidate
+    // pin, so apt-install cannot select a newer third-party (PPA) build
+    // than the official version candidate_of selected; a bare package
+    // name would let it. The upgrade steps keep only-upgrade/no-remove
+    // handling and receive exactly this output.
+    const selector = fs.readFileSync(path.join(ROOT, 'src-tauri/scripts/appimage-select-upgrades.sh'), 'utf8');
+    assert.match(workflow, /appimage-select-upgrades\.sh/);
+    assert.match(selector, /upgrades\+=\("\$package=\$candidate"\)/);
+    assert.doesNotMatch(selector, /upgrades\+=\("\$package"\)/);
+    assert.match(workflow, /packages: \$\{\{ steps\.appimage-upgrades\.outputs\.packages \}\}/);
+    assert.match(workflow, /packages: \$\{\{ steps\.appimage-upgrades-reselect\.outputs\.packages \}\}/);
+    assert.match(workflow, /only-upgrade: 'true'/);
+    // Only the two upgrade steps opt into official-sources isolation, so
+    // a same-version PPA build cannot be selected by the version pin.
+    assert.strictEqual(workflow.split("official-sources-only: 'true'").length - 1, 2);
     assert.ok(!fs.existsSync(path.join(ROOT, 'src-tauri/scripts/download-appimage-lib-sources.sh')));
+    // A signed InRelease without any SHA256 section is malformed signed
+    // metadata and stops the build, not an ordinary miss eligible for
+    // fallback to another pocket or snapshot.
+    rebuildCurrent({ omitSha256: ['jammy-security'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/[a-z]+\/source\/Sources\.xz: its entry in the signed InRelease at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/InRelease is malformed/);
+    rebuildCurrent();
+    run();
+    // A checksum row with an invalid digest anywhere in the matching
+    // stanza is fatal, as in the release archiver: not only the .dsc row
+    // is validated.
+    rebuildCurrent({ badChecksumRowFor: ['foo'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at .*dists\/jammy-security\/universe\/source\/Sources\.xz: the exact stanza is malformed or duplicated/);
+    rebuildCurrent();
+    run();
+    // A repeated field in the matching stanza (two Directory lines) is
+    // malformed even when the .dsc row would verify.
+    rebuildCurrent({ duplicateFieldFor: ['foo'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at .*dists\/jammy-security\/universe\/source\/Sources\.xz: the exact stanza is malformed or duplicated/);
+    rebuildCurrent();
+    run();
+    // When the current signed chain listed the pair but its pool does not
+    // serve the .dsc, a Launchpad outage must say the chain did not verify
+    // the pair, not that the indexes do not list it.
+    fs.rmSync(path.join(tmpDir, 'dsc/archive/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc'));
+    write('dsc/api-flaky', '99');
+    resetFetched();
+    const softThenDown = errorText();
+    assert.match(softThenDown, /the current signed chain did not verify source foo 2:1\.7-0ubuntu1/);
+    assert.doesNotMatch(softThenDown, /absent from every current signed Ubuntu archive index/);
+    assert.match(softThenDown, /is named by the signed Sources .* but is not served there/);
+    assert.match(softThenDown, /Launchpad did not answer/);
+    fs.rmSync(path.join(tmpDir, 'dsc/api-flaky'));
+    rebuildCurrent();
+    run();
+    // A failed .dsc download (404) on the first in-window snapshot leaves
+    // no body in the work folder before the next root is tried, and an open
+    // publication window probes wider than +60s after publication:
+    // measured live on 2026-12-11, the signed snapshot index lists a
+    // still-Published jammy pair only 15 minutes to 6 hours after
+    // date_published, so the +1h snapshot must verify the pair.
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`));
+    const LAG_TS = '20260201T010000Z';
+    buildRepo(`dsc/snapshot/${LAG_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, status: 'Published', date_published: '2026-02-01T00:00:00+00:00', date_superseded: null }],
+    }));
+    resetFetched();
+    fs.rmSync(path.join(tmpDir, 'worklist'), { force: true });
+    const afterFailedDsc = run();
+    assert.match(afterFailedDsc, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${LAG_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`), fetchedNow().join('\n'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${LAG_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`), fetchedNow().join('\n'));
+    for (const line of worklistNow()) {
+      const leftovers = line.split('|')[1] || '';
+      assert.ok(!leftovers.includes('dsc-'), `no failed .dsc body left behind: ${line}`);
+    }
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${LAG_TS}`), { recursive: true });
+    fs.rmSync(path.join(tmpDir, 'worklist'), { force: true });
+    rebuildCurrent();
+    run();
+    // A future snapshot timestamp is never probed, in any window:
+    // snapshot.ubuntu.com serves the latest available state at a future
+    // stamp, not a fixed point. Published two hours ago, the +1h snapshot
+    // verifies and no fetched snapshot URL lies in the future.
+    const fmtTs = (d) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+    // Whole-second publication, two hours ago: the +3600s probe lands
+    // exactly on recentLagTs, one hour in the past.
+    const recentPub = new Date(Math.floor((Date.now() - 2 * 3600e3) / 1000) * 1000);
+    const recentLagTs = fmtTs(new Date(recentPub.getTime() + 3600e3));
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${recentLagTs}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, status: 'Published', date_published: recentPub.toISOString(), date_superseded: null }],
+    }));
+    resetFetched();
+    const recentRun = run();
+    assert.match(recentRun, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${recentLagTs}\\)$`, 'm'));
+    const nowMs = Date.now();
+    for (const u of fetchedNow()) {
+      const m = u.match(/snapshot\.ubuntu\.com\/ubuntu\/(\d{8}T\d{6}Z)\//);
+      if (m) {
+        const ms = Date.parse(m[1].replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/, '$1-$2-$3T$4:$5:$6Z'));
+        assert.ok(ms <= nowMs, `no future snapshot probe: ${u}`);
+      }
+    }
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${recentLagTs}`), { recursive: true });
+    rebuildCurrent();
+    run();
+    // A matching publication whose whole window ends before snapshot
+    // coverage (2023-03-01) is reported as such, never as "Launchpad
+    // lists no publication".
+    rebuildCurrent({ exclude: ['foo'] });
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, date_published: '2023-02-01T00:00:00+00:00', date_superseded: '2023-02-02T00:00:00+00:00' }],
+    }));
+    resetFetched();
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 has a matching publication in the primary archive for jammy, but every publication window ends before Ubuntu snapshot coverage \(2023-03-01\)/);
+    // Control: an open window that straddles coverage verifies at the
+    // first covered timestamp inside the window.
+    buildRepo('dsc/snapshot/20230301T000000Z', [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, status: 'Published', date_published: '2023-01-15T00:00:00+00:00', date_superseded: null }],
+    }));
+    resetFetched();
+    const straddle = run();
+    assert.match(straddle, /^source foo 2:1\.7-0ubuntu1: verified by the archive signature \(jammy-security, snapshot 20230301T000000Z\)$/m);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, 'dsc/snapshot/20230301T000000Z'), { recursive: true });
+    rebuildCurrent();
+    run();
+    // A future snapshot timestamp is never probed, even when it is the
+    // only snapshot that would contain the pair: every past in-window
+    // snapshot misses, the run fails, and no fetched snapshot URL lies in
+    // the future (the past-snapshot success case above stays).
+    rebuildCurrent({ exclude: ['foo'] });
+    const cutoffPub = new Date(Math.floor((Date.now() - 30 * 60e3) / 1000) * 1000);
+    const cutoffFutureTs = fmtTs(new Date(cutoffPub.getTime() + 3600e3));
+    buildRepo(`dsc/snapshot/${cutoffFutureTs}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, status: 'Published', date_published: cutoffPub.toISOString(), date_superseded: null }],
+    }));
+    resetFetched();
+    const futureOnlyError = errorText();
+    assert.match(futureOnlyError, /no in-window signed snapshot verified it \(tried https:\/\/snapshot\.ubuntu\.com\/ubuntu\//);
+    assert.ok(fs.existsSync(path.join(tmpDir, `dsc/snapshot/${cutoffFutureTs}/dists/jammy-security/InRelease`)), 'only the future-dated snapshot would contain the pair');
+    assert.ok(!fetchedNow().some((u) => u.includes(`/${cutoffFutureTs}/`)), `the future snapshot is never probed: ${fetchedNow().join('\n')}`);
+    const cutoffNowMs = Date.now();
+    for (const u of fetchedNow()) {
+      const m = u.match(/snapshot\.ubuntu\.com\/ubuntu\/(\d{8}T\d{6}Z)\//);
+      if (m) {
+        const ms = Date.parse(m[1].replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/, '$1-$2-$3T$4:$5:$6Z'));
+        assert.ok(ms <= cutoffNowMs, `no snapshot probe later than now: ${u}`);
+      }
+    }
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${cutoffFutureTs}`), { recursive: true });
+    rebuildCurrent();
+    run();
+    // A .dsc answer that writes a nonempty error body and then answers 404
+    // is cleaned up like any terminally failed download: the next in-window
+    // snapshot still verifies, and no worklist line shows a dsc-*.tmp
+    // leftover from the failed .dsc body.
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    buildRepo(`dsc/snapshot/${NEXT_SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: twoWindows }));
+    write('dsc/dsc-flaky', `${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`);
+    resetFetched();
+    fs.rmSync(path.join(tmpDir, 'worklist'), { force: true });
+    const afterErrorBodyDsc = run();
+    assert.match(afterErrorBodyDsc, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${NEXT_SNAPSHOT_TS}\\)$`, 'm'));
+    assert.ok(fetchedNow().includes(`https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT_TS}/pool/universe/f/foo/foo_1.7-0ubuntu1.dsc`), fetchedNow().join('\n'));
+    for (const line of worklistNow()) {
+      const leftovers = line.split('|')[1] || '';
+      assert.ok(!leftovers.includes('dsc-'), `no .dsc error body left behind: ${line}`);
+    }
+    fs.rmSync(path.join(tmpDir, 'dsc/dsc-flaky'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${NEXT_SNAPSHOT_TS}`), { recursive: true });
+    fs.rmSync(path.join(tmpDir, 'worklist'), { force: true });
+    rebuildCurrent();
+    run();
+    // A Launchpad page nested past Python's JSON recursion limit is an
+    // unreadable page (exit 2), never a "no publication" (exit 1). Page 1
+    // already supplies a snapshot that verifies, so the deeply nested page 2
+    // is never even fetched and the run succeeds.
+    const deepJson = '['.repeat(200000) + ']'.repeat(200000);
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry], next_collection_link: pageTwoUrl }));
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.page2.json', deepJson);
+    resetFetched();
+    const fromDeepPageTwo = run();
+    assert.match(fromDeepPageTwo, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    assert.ok(!fetchedNow().some((u) => u.includes('ws.start=')), `the deep page 2 is never needed: ${fetchedNow().join('\n')}`);
+    // Page 1 empty, page 2 deeply nested: page 2 is fetched and read, and
+    // its RecursionError is the unreadable-page diagnostic, not the
+    // completed "not in the Ubuntu archive" verdict an exit 1 would give.
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [], next_collection_link: pageTwoUrl }));
+    resetFetched();
+    const deepPageTwoError = errorText();
+    assert.ok(fetchedNow().some((u) => u.includes('ws.start=2')), `page 2 was fetched: ${fetchedNow().join('\n')}`);
+    assert.match(deepPageTwoError, /Launchpad answer at .* is not a publication list/);
+    assert.doesNotMatch(deepPageTwoError, /not in the Ubuntu archive/);
+    assert.doesNotMatch(deepPageTwoError, /lists no publication/);
+    // The same RecursionError with a collected page-1 candidate whose
+    // snapshot is gone: the failure names the incomplete search ("did not
+    // complete"), never a completed no-publication verdict.
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry], next_collection_link: pageTwoUrl }));
+    const deepIncompleteError = errorText();
+    assert.match(deepIncompleteError, /the Launchpad publication search did not complete \(Launchpad page 2 is not a publication list\), so later pages were not read/);
+    assert.doesNotMatch(deepIncompleteError, /not in the Ubuntu archive/);
+    assert.doesNotMatch(deepIncompleteError, /lists no publication/);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.page2.json'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    rebuildCurrent();
+    run();
+    // The current page's candidates are tried before the next page is
+    // fetched: page 1's snapshot verifies while page 2 answers 502 on
+    // every try, so the run succeeds and the page-2 URL is never requested.
+    // (The only-page-2-has-proof case above keeps passing.)
+    rebuildCurrent({ exclude: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry], next_collection_link: pageTwoUrl }));
+    write('dsc/lp-flaky', 'ws.start=2');
+    resetFetched();
+    const pageOneTriedFirst = run();
+    assert.match(pageOneTriedFirst, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    assert.ok(!fetchedNow().some((u) => u.includes('ws.start=')), `the flaky page 2 is never fetched once page 1 verifies: ${fetchedNow().join('\n')}`);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-flaky'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    run();
+    // A signed InRelease repeating a top-level Suite field (two Suite lines
+    // with different values) is malformed signed metadata: the chain breaks
+    // hard at that InRelease even though its signature is valid. Single-field
+    // InRelease files still pass (every rebuildCurrent() run above).
+    rebuildCurrent({ duplicateIdentityPockets: ['jammy-security'] });
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/InRelease: its signed InRelease repeats a Suite or Codename field/);
+    rebuildCurrent();
+    run();
+    // Exit 8 for a future-only window, exit 7 only for pre-coverage ones: a
+    // matching Pending publication dated in the future fails with the
+    // future-window message, not the coverage one, and probes no snapshot.
+    rebuildCurrent({ exclude: ['foo'] });
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, status: 'Pending', date_published: '2999-01-01T00:00:00+00:00', date_superseded: null }],
+    }));
+    resetFetched();
+    const futureWindowError = errorText();
+    assert.match(futureWindowError, /package libfoo1: source foo 2:1\.7-0ubuntu1 has a matching publication in the primary archive for jammy, but its publication window opens only in the future, so no signed snapshot can verify it yet/);
+    assert.doesNotMatch(futureWindowError, /ends before Ubuntu snapshot coverage/);
+    assert.ok(!fetchedNow().some((u) => u.includes('snapshot.ubuntu.com')), fetchedNow().join('\n'));
+    // A window entirely before snapshot coverage (2023-03-01) still fails
+    // with the coverage message, not the future-window one.
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, date_published: '2022-01-01T00:00:00+00:00', date_superseded: '2022-02-01T00:00:00+00:00' }],
+    }));
+    resetFetched();
+    const preCoverage2022Error = errorText();
+    assert.match(preCoverage2022Error, /package libfoo1: source foo 2:1\.7-0ubuntu1 has a matching publication in the primary archive for jammy, but every publication window ends before Ubuntu snapshot coverage \(2023-03-01\)/);
+    assert.doesNotMatch(preCoverage2022Error, /opens only in the future/);
+    assert.ok(!fetchedNow().some((u) => u.includes('snapshot.ubuntu.com')), fetchedNow().join('\n'));
+    // A present but invalid date_superseded (numeric 0) is invalid, not
+    // absent: no window opens and the failure names the unusable date,
+    // neither the future-window nor the coverage message.
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({
+      entries: [{ ...snapshotEntry, status: 'Published', date_published: '2026-01-01T00:00:00+00:00', date_superseded: 0 }],
+    }));
+    resetFetched();
+    const invalidEndError = errorText();
+    assert.match(invalidEndError, /no usable publication date/);
+    assert.doesNotMatch(invalidEndError, /opens only in the future|ends before Ubuntu snapshot coverage/);
+    assert.ok(!fetchedNow().some((u) => u.includes('snapshot.ubuntu.com')), fetchedNow().join('\n'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    rebuildCurrent();
+    run();
+    // A 404 InRelease for one pocket is a soft "unread pocket": with the
+    // other pockets lacking the pair and Launchpad listing no publication,
+    // the failure says the chain did not read that InRelease instead of
+    // claiming absence from every index.
+    rebuildCurrent({ exclude: ['foo'] });
+    fs.rmSync(path.join(tmpDir, 'dsc/archive/dists/jammy-security/InRelease'));
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [] }));
+    resetFetched();
+    const unreadPocketError = errorText();
+    assert.match(unreadPocketError, /the signed Ubuntu archive chain did not read https:\/\/archive\.ubuntu\.com\/ubuntu\/dists\/jammy-security\/InRelease: that InRelease is not served/);
+    assert.match(unreadPocketError, /Launchpad supplied no fallback candidate/);
+    assert.doesNotMatch(unreadPocketError, /absent from every current signed Ubuntu archive index/);
+    // Positive control: the same unread pocket is soft, so a later signed
+    // snapshot containing the pair still verifies the run.
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry] }));
+    resetFetched();
+    const fromUnreadPocket = run();
+    assert.match(fromUnreadPocket, new RegExp(`^source foo 2:1\\.7-0ubuntu1: verified by the archive signature \\(jammy-security, snapshot ${SNAPSHOT_TS}\\)$`, 'm'));
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    run();
+    // A signed Sources stanza with a repeated Package field naming the
+    // requested pair (Package: foo then Package: bar, plus a valid .dsc
+    // checksum row) is a hard refusal, not an ordinary miss: even with a
+    // later signed snapshot that would verify the pair, the run fails at
+    // the malformed stanza and never fetches Launchpad or the snapshot.
+    rebuildCurrent({ repeatPackageFor: ['foo'] });
+    buildRepo(`dsc/snapshot/${SNAPSHOT_TS}`, [fooPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [snapshotEntry] }));
+    resetFetched();
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1: the signed Ubuntu archive chain is broken at .*dists\/jammy-security\/universe\/source\/Sources\.xz: the exact stanza is malformed or duplicated/);
+    assert.ok(!fetchedNow().some((u) => u.includes('snapshot.ubuntu.com') || u.includes('api.launchpad.net')), `a malformed signed stanza is a hard refusal: ${fetchedNow().join('\n')}`);
+    // Control: an unrelated valid 'bar' stanza in the signed index stays an
+    // ordinary miss for the requested pair.
+    const barPair = { src: 'bar', ver: '1.0-1', comp: 'universe', pocket: 'jammy-security' };
+    buildRepo('dsc/archive', [...archivePairs.filter((p) => p.src !== 'foo'), barPair]);
+    write('dsc/lp-foo_1.7-0ubuntu1.dsc.json', JSON.stringify({ entries: [] }));
+    fails(/package libfoo1: source foo 2:1\.7-0ubuntu1 is not in the Ubuntu archive \(Launchpad lists no publication of it in the primary archive for jammy:/);
+    fs.rmSync(path.join(tmpDir, 'dsc/lp-foo_1.7-0ubuntu1.dsc.json'));
+    fs.rmSync(path.join(tmpDir, `dsc/snapshot/${SNAPSHOT_TS}`), { recursive: true });
+    rebuildCurrent();
+    run();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
