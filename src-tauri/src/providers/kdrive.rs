@@ -75,6 +75,41 @@ fn api_failure(context: &str, status: Option<reqwest::StatusCode>, body: &str) -
     ))
 }
 
+/// kDrive's error code when it is a short token of letters, digits and
+/// underscores. Anything else, a description included, stays out of errors
+/// and logs: a refusal can echo the session URL, and the token is in that path.
+fn session_error_code(body: &str) -> Option<String> {
+    serde_json::from_str::<ApiResponse<serde_json::Value>>(body)
+        .ok()
+        .and_then(|response| response.error)
+        .and_then(|error| error.code)
+        .filter(|code| {
+            !code.is_empty()
+                && code.len() <= 64
+                && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// A session error that names the status and, when kDrive sent one, the
+/// error code. The body stays out.
+fn session_failure(context: &str, status: reqwest::StatusCode, body: &str) -> ProviderError {
+    let code = session_error_code(body);
+    let code_l = code.as_deref().unwrap_or("").to_ascii_lowercase();
+    let refused = status.as_u16() == 403
+        || code_l.contains("permission")
+        || code_l.contains("not_writable")
+        || code_l == "forbidden";
+    let named = match &code {
+        Some(code) => format!("{context} ({status}, {code})"),
+        None => format!("{context} ({status})"),
+    };
+    if refused {
+        ProviderError::PermissionDenied(named)
+    } else {
+        ProviderError::ServerError(named)
+    }
+}
+
 /// The kDrive root is not writable: it only holds the drive's top folders
 /// (Private, Common documents). A refused write there says where to go instead.
 fn explain_root_refusal(err: ProviderError, parent: &str) -> ProviderError {
@@ -426,7 +461,7 @@ fn kdrive_modified_secs(local_path: &str) -> u64 {
 /// What an upload session needs between its calls, kept as JSON in
 /// `MultipartHandle::upload_id`, whose `Debug` hides it: the token opens the
 /// session. No `Debug` here for the same reason.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct KDriveChunkSession {
     token: String,
     upload_url: String,
@@ -474,12 +509,55 @@ struct FileHash {
     hash: Option<String>,
 }
 
+/// The HTTP client kDrive talks through. Chunk posts pass `follow_redirects`
+/// false: the body is replayable, so a redirect would send it to a host the
+/// session URL check never saw.
+fn kdrive_http_client(follow_redirects: bool) -> reqwest::Client {
+    let build = |follow: bool| {
+        let mut builder = reqwest::Client::builder()
+            .user_agent(crate::providers::AEROFTP_USER_AGENT)
+            .connect_timeout(crate::providers::http_limits::limit(
+                std::time::Duration::from_secs(30),
+            ))
+            .read_timeout(crate::providers::http_limits::limit(
+                crate::providers::http_limits::READ_TIMEOUT,
+            ));
+        if !follow {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        builder.build()
+    };
+    build(follow_redirects).unwrap_or_else(|_| {
+        build(follow_redirects).unwrap_or_else(|_| {
+            // `Client::new()` follows redirects. A chunk post must not, even
+            // when the configured builder cannot be constructed.
+            let mut fallback = reqwest::Client::builder();
+            if !follow_redirects {
+                fallback = fallback.redirect(reqwest::redirect::Policy::none());
+            }
+            fallback.build().unwrap_or_else(|_| {
+                if follow_redirects {
+                    reqwest::Client::new()
+                } else {
+                    reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .expect("kDrive chunk client refuses redirects")
+                }
+            })
+        })
+    })
+}
+
 /// Cloned for a transfer worker: the token is static, so a clone signs its
 /// requests as the provider does.
 #[derive(Clone)]
 pub struct KDriveProvider {
     config: KDriveConfig,
     client: reqwest::Client,
+    /// Chunk posts do not follow redirects. A replayable body would otherwise
+    /// be sent to whatever host a 3xx named, token and bytes included.
+    chunk_client: reqwest::Client,
     connected: bool,
     root_file_id: i64,
     current_path: String,
@@ -495,19 +573,12 @@ impl KDriveProvider {
     /// Build the provider and its HTTP client, with the limits of [`crate::providers::http_limits`].
     /// Nothing is sent until the first request.
     pub fn new(config: KDriveConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(crate::providers::AEROFTP_USER_AGENT)
-            .connect_timeout(crate::providers::http_limits::limit(
-                std::time::Duration::from_secs(30),
-            ))
-            .read_timeout(crate::providers::http_limits::limit(
-                crate::providers::http_limits::READ_TIMEOUT,
-            ))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = kdrive_http_client(true);
+        let chunk_client = kdrive_http_client(false);
         Self {
             config,
             client,
+            chunk_client,
             connected: false,
             root_file_id: 1,
             current_path: "/".to_string(),
@@ -2553,6 +2624,62 @@ impl StorageProvider for KDriveProvider {
 // kDrive chunked upload session
 // =============================================================================
 
+/// Whether the cancel that followed another error actually closed the session.
+enum SessionCleanup {
+    /// kDrive confirmed the cancel, or the session was already gone.
+    Confirmed,
+    /// The cancel itself failed. The session may still be open.
+    Unconfirmed,
+}
+
+fn cleanup_clause(cleanup: SessionCleanup) -> String {
+    match cleanup {
+        SessionCleanup::Confirmed => format!(
+            "the session was cancelled; {}",
+            super::MULTIPART_RESTART_UPLOAD_HINT
+        ),
+        SessionCleanup::Unconfirmed => {
+            "the session could not be cancelled and was left open".to_string()
+        }
+    }
+}
+
+/// Cancels a session that `upload_in_chunks` still owns when the future is
+/// dropped, which is how a Stop or a timeout leaves the direct upload.
+/// Disarmed once finish may have been applied, and after an explicit cancel.
+struct ChunkSessionGuard {
+    provider: Option<KDriveProvider>,
+    session: Option<KDriveChunkSession>,
+}
+
+impl ChunkSessionGuard {
+    fn arm(provider: KDriveProvider, session: KDriveChunkSession) -> Self {
+        Self {
+            provider: Some(provider),
+            session: Some(session),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.provider.take();
+        self.session.take();
+    }
+}
+
+impl Drop for ChunkSessionGuard {
+    fn drop(&mut self) {
+        let (Some(provider), Some(session)) = (self.provider.take(), self.session.take()) else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            let _ = provider.cancel_chunk_session(&session).await;
+        });
+    }
+}
+
 impl KDriveProvider {
     /// Whether chunks may go to `upload_url`: every chunk carries the API
     /// token, so only HTTPS on an Infomaniak host, with no user part.
@@ -2577,9 +2704,13 @@ impl KDriveProvider {
 
     /// Read a kDrive answer whole, as text.
     async fn answer_text(resp: reqwest::Response) -> Result<String, ProviderError> {
-        resp.text()
-            .await
-            .map_http_err(|e| ProviderError::ServerError(format!("Read kDrive answer failed: {e}")))
+        resp.text().await.map_http_err(|e| {
+            ProviderError::ServerError(format!(
+                "Read kDrive answer failed: {}",
+                // The session token is in the request URL.
+                e.without_url()
+            ))
+        })
     }
 
     /// The `data` of a successful kDrive answer, `None` when the body is not
@@ -2621,7 +2752,7 @@ impl KDriveProvider {
             Some(started) if status.is_success() => started,
             _ => {
                 return Err(explain_root_refusal(
-                    api_failure("Upload session start failed", Some(status), &text),
+                    session_failure("Upload session start failed", status, &text),
                     parent_path,
                 ))
             }
@@ -2684,7 +2815,7 @@ impl KDriveProvider {
             urlencoding::encode(&session.token),
         );
         let auth = self.auth_header()?;
-        let client = self.client.clone();
+        let client = self.chunk_client.clone();
         let resp = super::http_retry::send_rebuilt_async(
             || {
                 let body = body.clone();
@@ -2721,19 +2852,25 @@ impl KDriveProvider {
         let received = match Self::answer_data::<ChunkReceived>(&text) {
             Some(received) if status.is_success() => received,
             _ => {
-                return Err(api_failure(
+                return Err(session_failure(
                     &format!("Chunk {number} upload failed"),
-                    Some(status),
+                    status,
                     &text,
                 ))
             }
         };
-        if let Some((read, _)) = received.hash.as_deref().and_then(kdrive_parse_hash) {
-            if read != sent {
-                return Err(ProviderError::TransferFailed(format!(
-                    "kDrive received chunk {number} altered: AeroFTP sent XXH3 {sent}, kDrive read {read}"
-                )));
-            }
+        // A 200 with no usable hash is not a receipt: the caller would count
+        // those bytes as confirmed. Missing and unusable are the same failure,
+        // and the session is cancelled by the caller.
+        let Some((read, _)) = received.hash.as_deref().and_then(kdrive_parse_hash) else {
+            return Err(ProviderError::TransferFailed(format!(
+                "kDrive acknowledged chunk {number} without a hash AeroFTP can check"
+            )));
+        };
+        if read != sent {
+            return Err(ProviderError::TransferFailed(format!(
+                "kDrive received chunk {number} altered: AeroFTP sent XXH3 {sent}, kDrive read {read}"
+            )));
         }
         Ok(UploadedPart {
             part_number: number,
@@ -2771,10 +2908,11 @@ impl KDriveProvider {
                 .enumerate()
                 .all(|(index, part)| u64::from(part.part_number) == index as u64 + 1);
         if !each_once {
-            self.drop_chunk_session(session).await;
+            let cleanup = self.drop_chunk_session(session).await;
             return Err(ProviderError::TransferFailed(format!(
-                "kDrive session of {count} chunks: {} receipts, not one for each chunk; the session was cancelled",
-                parts.len()
+                "kDrive session of {count} chunks: {} receipts, not one for each chunk; {}",
+                parts.len(),
+                cleanup_clause(cleanup)
             )));
         }
         let url = self.api_url_v3(&format!(
@@ -2808,23 +2946,48 @@ impl KDriveProvider {
                 // Without the URL: the session token is in its path.
                 let error = super::change_send_error(e, FINISH);
                 if !super::was_applied(&error) {
-                    self.drop_chunk_session(session).await;
+                    let cleanup = self.drop_chunk_session(session).await;
+                    if matches!(cleanup, SessionCleanup::Confirmed) {
+                        return Err(ProviderError::TransferFailed(format!(
+                            "{error}; {}",
+                            cleanup_clause(cleanup)
+                        )));
+                    }
                 }
                 return Err(error);
             }
         };
         let status = resp.status();
-        if let Some(error) = super::gateway_left_unknown(status, FINISH) {
-            return Err(error);
+        // Every 5xx, 500 included, is an answer that does not say whether
+        // kDrive closed the session. Do not read the body and do not cancel:
+        // a cancel could undo a file the finish already stored.
+        if status.is_server_error() {
+            return Err(super::applied_unconfirmed(format!(
+                "{FINISH} was answered {status}, which does not say whether it was applied: list its versions again before trying again"
+            )));
         }
-        let text = Self::answer_text(resp)
-            .await
-            .map_err(|e| super::sent_change_unconfirmed(e, FINISH))?;
+        let text = match Self::answer_text(resp).await {
+            Ok(text) => text,
+            Err(_) if status.is_success() => {
+                return Err(super::applied_unconfirmed(format!(
+                    "{FINISH} was answered {status}, but its body could not be read: list its versions again before trying again"
+                )));
+            }
+            Err(_) => {
+                let cleanup = self.drop_chunk_session(session).await;
+                return Err(ProviderError::TransferFailed(format!(
+                    "Upload session finish failed ({status}); {}",
+                    cleanup_clause(cleanup)
+                )));
+            }
+        };
         if !status.is_success() {
-            self.drop_chunk_session(session).await;
+            let cleanup = self.drop_chunk_session(session).await;
             // Two copies of one chunk that differ (seen live on 2026-12-11,
             // kDrive refuses the finish): the part was sent again after the
             // local file changed, or after a first copy arrived altered.
+            // Only this exact description is read. Any other text can echo
+            // the session token, so it stays out of the error.
             let error = serde_json::from_str::<serde_json::Value>(&text)
                 .ok()
                 .map(|v| v["error"].clone())
@@ -2834,21 +2997,37 @@ impl KDriveProvider {
                     == Some("Some chunk with the same id do not have the same hash")
             {
                 return Err(ProviderError::TransferFailed(format!(
-                    "Two copies of one chunk differed, so kDrive refused the upload ({status}) and the session was cancelled: the local file changed while it was being sent, or an earlier copy arrived altered; send the file again"
+                    "Two copies of one chunk differed, so kDrive refused the upload ({status}) and {}: the local file changed while it was being sent, or an earlier copy arrived altered; send the file again",
+                    cleanup_clause(cleanup)
                 )));
             }
-            return Err(api_failure(
-                "Upload session finish failed",
-                Some(status),
-                &text,
-            ));
+            let named = match session_error_code(&text) {
+                Some(code) => format!("Upload session finish failed ({status}, {code})"),
+                None => format!("Upload session finish failed ({status})"),
+            };
+            return Err(ProviderError::TransferFailed(format!(
+                "{named}; {}",
+                cleanup_clause(cleanup)
+            )));
         }
         let Some(finished) = Self::answer_data::<SessionFinished>(&text) else {
             return Err(super::applied_unconfirmed(format!(
                 "{FINISH} was accepted ({status}), but its answer names no file: list the folder again before trying again"
             )));
         };
-        let stored = match finished.file.hash {
+        // An empty hash is the same as none: kDrive's finish sometimes
+        // returns "" and the hash is on the file endpoint (rclone looks it
+        // up the same way). A hash read afterwards is not bound to this
+        // session's version, so a mismatch there must not delete the file.
+        let inline = finished
+            .file
+            .hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|hash| !hash.is_empty())
+            .map(str::to_string);
+        let from_finish = inline.is_some();
+        let stored = match inline {
             Some(hash) => Some(hash),
             None => self.stored_hash(finished.file.id).await,
         };
@@ -2875,20 +3054,35 @@ impl KDriveProvider {
         if expected == stored {
             return Ok(());
         }
-        let trash = self.api_url_v2(&format!("/files/{}", finished.file.id));
-        match self.delete_with_retry(&trash).await {
-            Ok(resp) if resp.status().is_success() => {}
-            Ok(resp) => kdrive_log(&format!(
-                "Moving the altered upload to the trash failed ({})",
-                resp.status()
-            )),
-            Err(e) => kdrive_log(&format!(
-                "Moving the altered upload to the trash failed: {e}"
-            )),
+        if !from_finish {
+            return Err(ProviderError::TransferFailed(format!(
+                "kDrive's stored hash {stored} does not match the chunks sent ({expected}), and that hash was read after the finish, so it may belong to a later version: the file was left in place"
+            )));
         }
-        Err(ProviderError::TransferFailed(format!(
-            "kDrive stored the file with hash {stored}, the chunks sent make {expected}: the file was moved to the kDrive trash, with its earlier versions"
-        )))
+        let trash = self.api_url_v2(&format!("/files/{}", finished.file.id));
+        let trashed = match self.delete_with_retry(&trash).await {
+            Ok(resp) if resp.status().is_success() => true,
+            Ok(resp) => {
+                kdrive_log(&format!(
+                    "Moving the altered upload to the trash failed ({})",
+                    resp.status()
+                ));
+                false
+            }
+            Err(_) => {
+                kdrive_log("Moving the altered upload to the trash failed");
+                false
+            }
+        };
+        if trashed {
+            Err(ProviderError::TransferFailed(format!(
+                "kDrive stored the file with hash {stored}, the chunks sent make {expected}: the file was moved to the kDrive trash, with its earlier versions"
+            )))
+        } else {
+            Err(ProviderError::TransferFailed(format!(
+                "kDrive stored the file with hash {stored}, the chunks sent make {expected}: the file was left in place because moving it to the trash failed"
+            )))
+        }
     }
 
     /// The hash kDrive keeps for file `file_id`, `None` when it cannot say.
@@ -2928,22 +3122,31 @@ impl KDriveProvider {
             kdrive_log("Upload session already gone when cancelled");
             return Ok(());
         }
-        Err(api_failure(
+        Err(session_failure(
             "Upload session cancel failed",
-            Some(status),
+            status,
             &text,
         ))
     }
 
     /// Cancel `session` after another error, which stays the one reported.
-    async fn drop_chunk_session(&self, session: &KDriveChunkSession) {
-        if let Err(e) = self.cancel_chunk_session(session).await {
-            kdrive_log(&format!("Upload session left open after an error: {e}"));
+    /// The cancel's own text is not logged: it can carry the session URL.
+    async fn drop_chunk_session(&self, session: &KDriveChunkSession) -> SessionCleanup {
+        match self.cancel_chunk_session(session).await {
+            Ok(()) => SessionCleanup::Confirmed,
+            Err(_) => {
+                kdrive_log("Upload session left open after an error");
+                SessionCleanup::Unconfirmed
+            }
         }
     }
 
     /// `upload()` of a file larger than one chunk: the session the transfer
     /// graph drives, one chunk after another, cancelled when a chunk fails.
+    ///
+    /// The file is opened once. A later `disk_slice` would reopen the path,
+    /// so a replace of that path between chunks would publish a mixture whose
+    /// per-chunk hashes still match. The graph path keeps its own source check.
     #[allow(clippy::too_many_arguments)]
     async fn upload_in_chunks(
         &self,
@@ -2955,24 +3158,52 @@ impl KDriveProvider {
         last_modified: u64,
         progress: &super::upload_progress::UploadProgress,
     ) -> Result<(), ProviderError> {
+        use tokio::io::AsyncReadExt;
         let session = self
             .start_chunk_session(parent_id, parent_path, file_name, total, last_modified)
             .await?;
+        let mut guard = ChunkSessionGuard::arm(self.clone(), session.clone());
+        let mut file = match tokio::fs::File::open(local_path).await {
+            Ok(file) => file,
+            Err(error) => {
+                guard.disarm();
+                let _ = self.drop_chunk_session(&session).await;
+                return Err(ProviderError::IoError(error));
+            }
+        };
         let count = kdrive_chunk_count(total, session.part);
         let mut parts = Vec::with_capacity(count as usize);
         let mut sent = 0u64;
         for number in 1..=count as u32 {
-            let chunk = match kdrive_chunk_len(total, number, session.part) {
-                Ok(len) => {
-                    let body = PartBody::disk_slice(local_path, sent, len);
-                    self.send_chunk(&session, number, body)
-                        .await
-                        .map(|part| (part, len))
+            let len = match kdrive_chunk_len(total, number, session.part) {
+                Ok(len) => len,
+                Err(error) => {
+                    guard.disarm();
+                    let _ = self.drop_chunk_session(&session).await;
+                    return Err(error);
                 }
-                Err(e) => Err(e),
             };
-            match chunk {
-                Ok((part, len)) => {
+            let len_usize = match usize::try_from(len) {
+                Ok(len) => len,
+                Err(_) => {
+                    guard.disarm();
+                    let _ = self.drop_chunk_session(&session).await;
+                    return Err(ProviderError::TransferFailed(format!(
+                        "kDrive chunk {number} of {len} bytes does not fit in memory"
+                    )));
+                }
+            };
+            let mut buf = vec![0u8; len_usize];
+            if let Err(error) = file.read_exact(&mut buf).await {
+                guard.disarm();
+                let _ = self.drop_chunk_session(&session).await;
+                return Err(ProviderError::IoError(error));
+            }
+            match self
+                .send_chunk(&session, number, PartBody::owned(buf))
+                .await
+            {
+                Ok(part) => {
                     parts.push(part);
                     sent += len;
                     // Once per chunk: the count is of bytes kDrive confirmed
@@ -2980,12 +3211,16 @@ impl KDriveProvider {
                     // which a failed chunk would have to take back.
                     progress.report(sent);
                 }
-                Err(e) => {
-                    self.drop_chunk_session(&session).await;
-                    return Err(e);
+                Err(error) => {
+                    guard.disarm();
+                    let _ = self.drop_chunk_session(&session).await;
+                    return Err(error);
                 }
             }
         }
+        // Finish may already have stored the file. A drop from here on must
+        // not cancel it.
+        guard.disarm();
         self.finish_chunk_session(&session, &parts).await?;
         // 100 percent only after kDrive has closed the session.
         progress.complete();
@@ -5340,6 +5575,18 @@ mod tests {
         finish_429_once: bool,
         /// Refuse every cancel with a 400 that is not the gone-session one.
         refuse_cancel: bool,
+        /// Acknowledge a chunk with `data: {}`, no hash.
+        omit_chunk_hash: bool,
+        /// Answer the chunk with a redirect to a second listener.
+        redirect_chunk: bool,
+        /// Close the session with an empty file hash.
+        empty_finish_hash: bool,
+        /// The hash endpoint returns a digest the chunks did not make.
+        lookup_mismatch: bool,
+        /// The trash DELETE of the stored file is refused.
+        refuse_trash: bool,
+        /// A refused finish's description repeats a synthetic session token.
+        echo_token: bool,
     }
 
     /// What the double saw: every request as `METHOD path`, the start's JSON,
@@ -5349,6 +5596,8 @@ mod tests {
         requests: Vec<String>,
         start: Option<serde_json::Value>,
         chunks: Vec<(String, u64, String)>,
+        /// Hits on the listener a redirected chunk must not reach.
+        evil_hits: u64,
     }
 
     async fn provider_on_kdrive_sessions(
@@ -5365,10 +5614,25 @@ mod tests {
         } else {
             base.clone()
         };
+        let evil = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_base = format!("http://{}/stolen", evil.local_addr().unwrap());
+        if double.redirect_chunk {
+            let evil_log = Arc::clone(&log);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = evil.accept().await else {
+                        break;
+                    };
+                    evil_log.lock().unwrap().evil_hits += 1;
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut sock).await;
+                }
+            });
+        }
         let app = axum::Router::new().fallback(axum::routing::any(
             move |req: axum::extract::Request| {
                 let seen = Arc::clone(&seen);
                 let upload_url = upload_url.clone();
+                let evil_base = evil_base.clone();
                 async move {
                     let method = req.method().to_string();
                     let path = req.uri().path().to_string();
@@ -5400,6 +5664,17 @@ mod tests {
                         ("POST", "/3/drive/987654/upload/session/tok/chunk") => {
                             let mut hash = kdrive_hex(xxhash_rust::xxh3::xxh3_64(&body));
                             log.chunks.push((query, body.len() as u64, hash.clone()));
+                            if double.redirect_chunk {
+                                return (
+                                    axum::http::StatusCode::FOUND,
+                                    [("location", evil_base)],
+                                    "",
+                                )
+                                    .into_response();
+                            }
+                            if double.omit_chunk_hash {
+                                return ok(serde_json::json!({}));
+                            }
                             if double.alter_chunk {
                                 hash = "0123456789abcdef".to_string();
                             }
@@ -5417,9 +5692,16 @@ mod tests {
                                     .into_response();
                             }
                             if let Some(code) = double.finish_status {
+                                let description = if double.echo_token {
+                                    "refused SYNTHETICTOKEN9"
+                                } else {
+                                    "refused"
+                                };
                                 return (
                                     axum::http::StatusCode::from_u16(code).unwrap(),
-                                    r#"{"result":"error","error":{"code":"session_error","description":"refused"}}"#,
+                                    format!(
+                                        r#"{{"result":"error","error":{{"code":"session_error","description":"{description}"}}}}"#
+                                    ),
                                 )
                                     .into_response();
                             }
@@ -5449,10 +5731,18 @@ mod tests {
                             } else {
                                 kdrive_nested_hash(&hashes)
                             };
+                            let hash = if double.empty_finish_hash {
+                                serde_json::Value::String(String::new())
+                            } else {
+                                serde_json::Value::String(format!("N:xxh3:{stored}"))
+                            };
                             ok(serde_json::json!({
                                 "token": "tok",
-                                "file": { "id": 77, "hash": format!("N:xxh3:{stored}") }
+                                "file": { "id": 77, "hash": hash }
                             }))
+                        }
+                        ("GET", "/2/drive/987654/files/77/hash") if double.lookup_mismatch => {
+                            ok(serde_json::json!({ "hash": "N:xxh3:aaaaaaaaaaaaaaaa" }))
                         }
                         ("DELETE", "/2/drive/987654/upload/session/tok") if double.refuse_cancel => {
                             (
@@ -5475,6 +5765,11 @@ mod tests {
                             )
                                 .into_response()
                         }
+                        ("DELETE", "/2/drive/987654/files/77") if double.refuse_trash => (
+                            axum::http::StatusCode::FORBIDDEN,
+                            r#"{"result":"error","error":{"code":"permission_denied","description":"no"}}"#,
+                        )
+                            .into_response(),
                         ("DELETE", "/2/drive/987654/upload/session/tok")
                         | ("DELETE", "/2/drive/987654/files/77") => ok(serde_json::json!(true)),
                         _ => (axum::http::StatusCode::NOT_FOUND, "{}").into_response(),
@@ -5790,14 +6085,39 @@ mod tests {
     #[tokio::test]
     async fn a_refused_finish_is_sent_once_and_cancels_the_session() {
         let double = SessionDouble {
-            finish_status: Some(500),
+            finish_status: Some(400),
             ..SessionDouble::default()
         };
         let (result, log) = graph_session_of_two(double, |first, last| vec![first, last]).await;
         let err = result.expect_err("a refused finish");
         assert!(!super::super::was_applied(&err), "{err:?}");
-        assert_eq!(finishes(&log), 1, "a 500 on the finish is not sent again");
+        assert_eq!(finishes(&log), 1, "a 400 on the finish is not sent again");
         assert!(cancelled(&log));
+        let text = format!("{err}");
+        assert!(text.contains("was cancelled"), "{text}");
+        assert!(
+            text.contains(super::super::MULTIPART_RESTART_UPLOAD_HINT),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finish_answered_500_is_unconfirmed_and_left_alone() {
+        let double = SessionDouble {
+            finish_status: Some(500),
+            ..SessionDouble::default()
+        };
+        let (result, log) = graph_session_of_two(double, |first, last| vec![first, last]).await;
+        let err = result.expect_err("a 500 does not say the finish was refused");
+        assert!(super::super::was_applied(&err), "{err:?}");
+        let text = format!("{err}");
+        assert!(text.contains("list its versions again"), "{text}");
+        assert!(
+            !text.contains(super::super::MULTIPART_RESTART_UPLOAD_HINT),
+            "{text}"
+        );
+        assert_eq!(finishes(&log), 1);
+        assert!(!cancelled(&log));
     }
 
     #[tokio::test]
@@ -6061,6 +6381,287 @@ mod tests {
         ));
         provider.connected = true;
         assert!(provider.clone_for_transfer().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_chunk_without_a_hash_cancels_the_session_unfinished() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            omit_chunk_hash: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let err = provider
+            .upload(file.path().to_str().unwrap(), "/big.bin", None)
+            .await
+            .expect_err("a receipt without a hash");
+        assert!(format!("{err}").contains("without a hash"), "{err}");
+        assert!(!requests(&log).iter().any(|r| r.ends_with("/finish")));
+        assert!(cancelled(&log));
+    }
+
+    #[tokio::test]
+    async fn a_redirected_chunk_is_not_followed() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            redirect_chunk: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let err = provider
+            .upload(file.path().to_str().unwrap(), "/big.bin", None)
+            .await
+            .expect_err("a redirect is a failed chunk");
+        assert!(!super::super::was_applied(&err), "{err:?}");
+        assert_eq!(log.lock().unwrap().evil_hits, 0);
+        assert!(
+            requests(&log)
+                .iter()
+                .any(|r| r == "POST /3/drive/987654/upload/session/tok/chunk"),
+            "{:?}",
+            requests(&log)
+        );
+        assert!(!requests(&log).iter().any(|r| r.ends_with("/finish")));
+        assert!(cancelled(&log));
+    }
+
+    #[tokio::test]
+    async fn an_empty_finish_hash_that_does_not_match_is_left_in_place() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            empty_finish_hash: true,
+            lookup_mismatch: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let err = provider
+            .upload(file.path().to_str().unwrap(), "/big.bin", None)
+            .await
+            .expect_err("the looked-up hash does not match");
+        assert!(format!("{err}").contains("left in place"), "{err}");
+        assert!(!requests(&log)
+            .iter()
+            .any(|r| r == "DELETE /2/drive/987654/files/77"));
+    }
+
+    #[tokio::test]
+    async fn a_trash_kdrive_refuses_does_not_say_the_file_was_moved() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            alter_file: true,
+            refuse_trash: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let err = provider
+            .upload(file.path().to_str().unwrap(), "/big.bin", None)
+            .await
+            .expect_err("the hash does not match");
+        let text = format!("{err}");
+        assert!(!text.contains("was moved"), "{text}");
+        assert!(text.contains("left in place"), "{text}");
+        assert!(requests(&log)
+            .iter()
+            .any(|r| r == "DELETE /2/drive/987654/files/77"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_finish_whose_cancel_fails_does_not_claim_it_or_echo_the_token() {
+        let (result, _log) = graph_session_of_two(
+            SessionDouble {
+                finish_status: Some(400),
+                refuse_cancel: true,
+                echo_token: true,
+                ..Default::default()
+            },
+            |first, last| vec![first, last],
+        )
+        .await;
+        let err = result.expect_err("finish and cancel both refused");
+        let text = format!("{err} {err:?}");
+        assert!(!text.contains("SYNTHETICTOKEN9"), "{text}");
+        assert!(!text.contains("was cancelled"), "{text}");
+        assert!(text.contains("left open"), "{text}");
+        assert!(
+            !text.contains(super::super::MULTIPART_RESTART_UPLOAD_HINT),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replaced_path_between_chunks_is_not_what_is_sent() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble::default()).await;
+        let total = KDRIVE_CHUNK_SIZE + 5;
+        let file = sparse_file(total);
+        let dest = file.path().to_path_buf();
+        let mut other = sparse_file(total);
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let out = other.as_file_mut();
+            out.seek(SeekFrom::Start(KDRIVE_CHUNK_SIZE)).unwrap();
+            out.write_all(&[0xFF; 5]).unwrap();
+        }
+        let replaced = dest.clone();
+        let repl = other.path().to_path_buf();
+        provider
+            .upload(
+                dest.to_str().unwrap(),
+                "/big.bin",
+                Some(Box::new(move |sent, _| {
+                    if sent == KDRIVE_CHUNK_SIZE {
+                        std::fs::remove_file(&replaced).unwrap();
+                        std::fs::rename(&repl, &replaced).unwrap();
+                    }
+                })),
+            )
+            .await
+            .expect("the open file, not the path replaced under it");
+        let zeros = kdrive_hex(xxhash_rust::xxh3::xxh3_64(&[0u8; 5]));
+        let filled = kdrive_hex(xxhash_rust::xxh3::xxh3_64(&[0xFF; 5]));
+        let second = log.lock().unwrap().chunks[1].2.clone();
+        assert_eq!(second, zeros);
+        assert_ne!(second, filled);
+    }
+
+    /// The default test runtime is one thread. A blocking wait there never
+    /// reaches the spawned upload, so this test keeps a second worker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_upload_after_the_first_chunk_cancels_once() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble::default()).await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let task = tokio::spawn(async move {
+            provider
+                .upload(
+                    file.path().to_str().unwrap(),
+                    "/big.bin",
+                    Some(Box::new(move |sent, _| {
+                        if sent == KDRIVE_CHUNK_SIZE {
+                            let _ = arrived_tx.send(());
+                            let _ = release_rx.lock().unwrap().recv();
+                        }
+                    })),
+                )
+                .await
+        });
+        arrived_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the first chunk reports progress");
+        task.abort();
+        let _ = release_tx.send(());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let cancels = requests(&log)
+                .iter()
+                .filter(|r| r.as_str() == "DELETE /2/drive/987654/upload/session/tok")
+                .count();
+            if cancels == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cancels {cancels}: {:?}",
+                requests(&log)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let cancels = requests(&log)
+            .iter()
+            .filter(|r| r.as_str() == "DELETE /2/drive/987654/upload/session/tok")
+            .count();
+        assert_eq!(cancels, 1, "{:?}", requests(&log));
+    }
+
+    /// Finish whose body stops early. `success` is a 200; otherwise a 400.
+    /// The count is how many DELETE the server saw, including one that
+    /// arrives after the error is returned.
+    async fn truncated_finish(success: bool) -> (ProviderError, u32) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deletes = std::sync::Arc::new(AtomicU32::new(0));
+        let seen_deletes = std::sync::Arc::clone(&deletes);
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let mut seen = 0usize;
+                loop {
+                    let n = sock.read(&mut buf[seen..]).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    seen += n;
+                    if buf[..seen].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    if seen + 1 >= buf.len() {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..seen]);
+                let bytes: &[u8] = if head.contains("DELETE") {
+                    seen_deletes.fetch_add(1, Ordering::SeqCst);
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{\"result\":\"error\",\"error\":{\"code\":\"upload_error\"}}"
+                } else if success {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n{\"result\":"
+                } else {
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n{\"error\":"
+                };
+                let _ = sock.write_all(bytes).await;
+            }
+        });
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.api_base_override = Some(format!("http://{addr}"));
+        let total = KDRIVE_CHUNK_SIZE + 5;
+        let session = KDriveChunkSession {
+            token: "SYNTHETICTOKEN9".to_string(),
+            upload_url: format!("http://{addr}"),
+            part: KDRIVE_CHUNK_SIZE,
+            total,
+        };
+        let parts = [1u32, 2].map(|part_number| UploadedPart {
+            part_number,
+            etag: "00".to_string(),
+        });
+        let err = provider
+            .finish_chunk_session(&session, &parts)
+            .await
+            .expect_err("truncated finish");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        (err, deletes.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_truncated_successful_finish_is_unconfirmed_and_hides_the_token() {
+        let (err, deletes) = truncated_finish(true).await;
+        let text = format!("{err} {err:?}");
+        assert!(super::super::was_applied(&err), "{text}");
+        assert!(!text.contains("SYNTHETICTOKEN9"), "{text}");
+        assert!(text.contains("list its versions again"), "{text}");
+        assert_eq!(deletes, 0, "an unconfirmed finish is not cancelled");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_refusal_still_cleans_up_and_hides_the_token() {
+        let (err, deletes) = truncated_finish(false).await;
+        assert!(deletes >= 1, "a refused finish still attempts cleanup");
+        let text = format!("{err} {err:?}");
+        assert!(!super::super::was_applied(&err), "{text}");
+        assert!(!text.contains("SYNTHETICTOKEN9"), "{text}");
+        assert!(!text.contains("was cancelled"), "{text}");
+        assert!(text.contains("left open"), "{text}");
+        assert!(
+            !text.contains(super::super::MULTIPART_RESTART_UPLOAD_HINT),
+            "{text}"
+        );
     }
 
     /// A file of `len` bytes that differ from block to block (`seed` picks
