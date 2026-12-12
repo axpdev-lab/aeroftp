@@ -1521,7 +1521,7 @@ mod tests {
             drop(held);
             let landed = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if stored_field(&store) == Value::from("absent") {
+                    if stored_field(&store) == "absent" {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
