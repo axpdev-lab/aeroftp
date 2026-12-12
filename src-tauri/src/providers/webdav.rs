@@ -2318,6 +2318,25 @@ impl WebDavProvider {
         Self::href_names_url(href, answered_from, &self.build_url(path))
     }
 
+    /// Whether a HEAD whose final URL is `answered` was answered by the
+    /// configured URL itself: the same URL exactly, query and trailing slash
+    /// included, once the parts the client never sends as part of the URL
+    /// are set aside: the fragment, and the user info reqwest moves into the
+    /// `Authorization` header (review on #1712).
+    fn head_answered_for(answered: &url::Url, configured: &str) -> bool {
+        let Ok(asked) = url::Url::parse(configured) else {
+            return false;
+        };
+        let bare = |url: &url::Url| {
+            let mut url = url.clone();
+            url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url
+        };
+        bare(answered) == bare(&asked)
+    }
+
     /// [`Self::href_names`] for a request URL as it was sent: the exact
     /// configured URL of a single-file probe, which has no trailing slash.
     fn href_names_url(href: &str, answered_from: &str, own: &str) -> bool {
@@ -2504,13 +2523,7 @@ impl WebDavProvider {
         // collection form of the same path is another resource too, so the
         // PROPFIND href's looser segment match does not apply here (review on
         // #1712).
-        let mut answered = response.url().clone();
-        answered.set_fragment(None);
-        let Ok(mut asked) = url::Url::parse(&self.config.url) else {
-            return None;
-        };
-        asked.set_fragment(None);
-        if answered != asked {
+        if !Self::head_answered_for(response.url(), &self.config.url) {
             return None;
         }
         let header = |name: reqwest::header::HeaderName| {
@@ -13330,6 +13343,9 @@ exit 1
         #[derive(Clone, Copy, Debug)]
         enum Head {
             Sized,
+            /// [`Head::Sized`], with user info in the configured URL, which
+            /// the client sends as a header and not in the request URL.
+            SizedWithUserInfo,
             Missing,
             /// A 302 to [`HEAD_TARGET`], which answers 200 with a length.
             Redirected,
@@ -13399,7 +13415,7 @@ exit 1
                         if path == FILE {
                             if method == axum::http::Method::HEAD {
                                 return match head {
-                                    Head::Sized => (
+                                    Head::Sized | Head::SizedWithUserInfo => (
                                         [
                                             (axum::http::header::CONTENT_LENGTH, "60630"),
                                             (
@@ -13501,8 +13517,11 @@ exit 1
             let server = tokio::spawn(async move {
                 axum::serve(listener, app).await.ok();
             });
-            let mut provider =
-                WebDavProvider::new(test_config(&format!("http://{addr}{FILE}"))).unwrap();
+            let url = match head {
+                Head::SizedWithUserInfo => format!("http://user:pw@{addr}{FILE}"),
+                _ => format!("http://{addr}{FILE}"),
+            };
+            let mut provider = WebDavProvider::new(test_config(&url)).unwrap();
             let connected = provider.connect().await;
             server.abort();
             (
@@ -13682,6 +13701,13 @@ exit 1
                 assert_eq!(asked, 0, "{case}: no request to the collection form");
             }
         }
+        // A direct HEAD of a URL with user info is the configured URL: the
+        // client sends the user info as a header, so the URL it reports drops
+        // it, and the size the HEAD gives is kept (review on #1712).
+        let (connected, single, _) =
+            connect_to(TypeOnly::File, Head::SizedWithUserInfo, Folder::Missing).await;
+        assert!(connected.is_ok(), "user info: {connected:?}");
+        assert_eq!(single.expect("user info: single-file mode").size, 60630);
         // A HEAD a redirect carried to another resource describes that
         // URL, not the configured one: its `Content-Length` is no metadata
         // for the file, so the connect ends on the size limit, as for a
