@@ -2497,6 +2497,13 @@ impl WebDavProvider {
         if !response.status().is_success() {
             return None;
         }
+        // A redirect can carry the HEAD to another resource: its headers
+        // then describe the URL that finally answered, not the configured
+        // one, so they are no metadata for it. The check is the PROPFIND
+        // href's: same origin, same decoded segments (review on #1712).
+        if !Self::href_names_url(response.url().as_str(), &self.config.url, &self.config.url) {
+            return None;
+        }
         let header = |name: reqwest::header::HeaderName| {
             response
                 .headers()
@@ -5506,15 +5513,21 @@ const CONFIRMED_HREF: &str = "dav:resourcetype-confirmed-href";
 /// character references) is 2xx, a collection when it holds a
 /// `DAV:collection`. None when the document describes other than exactly
 /// one `DAV:response`, when no such propstat confirms a type, when the
-/// confirming propstats disagree, or when the XML does not parse: an
-/// extension property that shares the local name, or a status elsewhere,
-/// confirms nothing. With the type comes the response's own `DAV:href`
+/// confirming propstats disagree, when a confirming propstat holds other
+/// than exactly one `DAV:resourcetype`, or when the document is not one
+/// complete well-formed XML document (the check `stat` applies first):
+/// an extension property that shares the local name, or a status
+/// elsewhere, confirms nothing. With the type comes the response's own `DAV:href`
 /// (its one direct child, read whole the same way): an `href` nested in
 /// another property is not it, and a response without exactly one confirms
 /// nothing.
 fn confirmed_resourcetype(xml: &str) -> Option<(&'static str, String)> {
     use quick_xml::name::ResolveResult;
     use quick_xml::reader::NsReader;
+    // The same complete-document check `stat` applies before reading a
+    // reply: a body that ends with elements still open, or that is not
+    // one well-formed document, confirms no type (review on #1712).
+    inspect_propfind_document(xml).ok()?;
     const SHAPE: [&str; 5] = [
         "multistatus",
         "response",
@@ -5534,7 +5547,10 @@ fn confirmed_resourcetype(xml: &str) -> Option<(&'static str, String)> {
                 .all(|(open, want)| open.as_deref() == Some(*want))
     };
     let mut responses = 0usize;
-    let mut has_type = false;
+    // The `resourcetype` elements of the propstat being read: a confirming
+    // propstat has exactly one (review on #1712), so two that disagree
+    // (an empty one and a collection one) confirm nothing.
+    let mut type_elements = 0usize;
     let mut collection = false;
     let mut status = String::new();
     // The direct `DAV:status` children of the propstat being read: a
@@ -5562,7 +5578,7 @@ fn confirmed_resourcetype(xml: &str) -> Option<(&'static str, String)> {
                     hrefs += 1;
                 }
                 if is_at(&stack, &SHAPE[..3]) {
-                    has_type = false;
+                    type_elements = 0;
                     collection = false;
                     status.clear();
                     statuses = 0;
@@ -5571,7 +5587,7 @@ fn confirmed_resourcetype(xml: &str) -> Option<(&'static str, String)> {
                     statuses += 1;
                 }
                 if is_at(&stack, &SHAPE) {
-                    has_type = true;
+                    type_elements += 1;
                 }
                 if stack.len() == SHAPE.len() + 1
                     && is_at(&stack[..SHAPE.len()], &SHAPE)
@@ -5587,7 +5603,7 @@ fn confirmed_resourcetype(xml: &str) -> Option<(&'static str, String)> {
             }
             Event::End(_) => {
                 if is_at(&stack, &SHAPE[..3])
-                    && has_type
+                    && type_elements == 1
                     && statuses == 1
                     && propstat_status_is_success(&status)
                 {
@@ -13283,6 +13299,9 @@ exit 1
     async fn an_oversized_single_file_answer_is_asked_again_for_its_type() {
         use axum::response::IntoResponse;
         const FILE: &str = "/77YnXboS/share-token-4711";
+        /// Where a redirected HEAD lands: another resource of the server,
+        /// answering 200 with a `Content-Length` of its own.
+        const HEAD_TARGET: &str = "/77YnXboS/elsewhere";
         #[derive(Clone, Copy, Debug)]
         enum TypeOnly {
             File,
@@ -13293,6 +13312,8 @@ exit 1
             FileOther,
             /// A file confirmed for the same path on another origin.
             FileOtherOrigin,
+            /// A confirming propstat in a body cut before the root closes.
+            Truncated,
             NoType,
             Failed,
             Oversized,
@@ -13301,6 +13322,8 @@ exit 1
         enum Head {
             Sized,
             Missing,
+            /// A 302 to [`HEAD_TARGET`], which answers 200 with a length.
+            Redirected,
         }
         #[derive(Clone, Copy, Debug)]
         enum Folder {
@@ -13316,6 +13339,13 @@ exit 1
             format!(
                 r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><!--{}--><d:response><d:href>{href}</d:href><d:propstat><d:prop>{props}</d:prop><d:status>HTTP/1.1 {status}</d:status></d:propstat></d:response></d:multistatus>"#,
                 "x".repeat(pad)
+            )
+        }
+        /// The same document cut right after the confirming propstat:
+        /// `d:response` and `d:multistatus` never close.
+        fn doc_cut_after_propstat(href: &str, props: &str, status: &str) -> String {
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop>{props}</d:prop><d:status>HTTP/1.1 {status}</d:status></d:propstat>"#
             )
         }
         fn streamed(body: String) -> axum::response::Response {
@@ -13344,6 +13374,10 @@ exit 1
                     async move {
                         let full = String::from_utf8_lossy(&body).contains("getcontentlength");
                         let path = uri.path().to_string();
+                        if method == axum::http::Method::HEAD && path == HEAD_TARGET {
+                            return ([(axum::http::header::CONTENT_LENGTH, "1")], "x".to_string())
+                                .into_response();
+                        }
                         if path == FILE {
                             if method == axum::http::Method::HEAD {
                                 return match head {
@@ -13361,6 +13395,11 @@ exit 1
                                     Head::Missing => {
                                         axum::http::StatusCode::NOT_FOUND.into_response()
                                     }
+                                    Head::Redirected => (
+                                        axum::http::StatusCode::FOUND,
+                                        [(axum::http::header::LOCATION, HEAD_TARGET)],
+                                    )
+                                        .into_response(),
                                 };
                             }
                             let typed = "<d:resourcetype/>";
@@ -13390,6 +13429,9 @@ exit 1
                                 "200 OK",
                                 0,
                             )),
+                            (false, TypeOnly::Truncated) => {
+                                streamed(doc_cut_after_propstat(FILE, typed, "200 OK"))
+                            }
                             (false, TypeOnly::NoType) => {
                                 streamed(doc(FILE, "<d:displayname>x</d:displayname>", "200 OK", 0))
                             }
@@ -13586,6 +13628,7 @@ exit 1
             TypeOnly::FileOther,
             TypeOnly::FileOtherOrigin,
             TypeOnly::FileExtraSlash,
+            TypeOnly::Truncated,
         ] {
             let (connected, single, _) = connect_to(type_only, Head::Sized, Folder::Missing).await;
             assert!(single.is_none(), "{type_only:?}");
@@ -13608,6 +13651,18 @@ exit 1
                 assert_eq!(asked, 0, "{case}: no request to the collection form");
             }
         }
+        // A HEAD a redirect carried to another resource describes that
+        // URL, not the configured one: its `Content-Length` is no metadata
+        // for the file, so the connect ends on the size limit, as for a
+        // HEAD without a length (review on #1712).
+        let (connected, single, asked) =
+            connect_to(TypeOnly::File, Head::Redirected, Folder::Missing).await;
+        assert!(single.is_none(), "HEAD redirected: {single:?}");
+        assert_size_limit(connected, "HEAD redirected");
+        assert_eq!(
+            asked, 0,
+            "HEAD redirected: no request to the collection form"
+        );
         // The collection form opens a folder only when it confirms one for
         // itself, when the type at the exact URL stays unknown.
         let (connected, single, _) =
@@ -13860,6 +13915,33 @@ exit 1
             assert_eq!(confirmed, CONFIRMED_COLLECTION);
             assert_eq!(read, href, "{href:?}");
         }
+    }
+
+    /// A confirming propstat holds exactly one `DAV:resourcetype`: two in
+    /// the same 2xx propstat (an empty one and a collection one) give two
+    /// types, not one, so nothing is confirmed. Two propstats whose single
+    /// types agree still confirm, and a document cut before the root
+    /// closes confirms nothing either (review on #1712).
+    #[test]
+    fn one_propstat_with_two_resourcetypes_confirms_nothing() {
+        let document = |propstats: &str| {
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/file.txt</d:href>{propstats}</d:response></d:multistatus>"#
+            )
+        };
+        let conflicting = document(
+            r#"<d:propstat><d:prop><d:resourcetype/><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#,
+        );
+        assert_eq!(confirmed_resourcetype(&conflicting), None);
+        let agreeing = document(
+            r#"<d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#,
+        );
+        assert_eq!(
+            confirmed_resourcetype(&agreeing),
+            Some((CONFIRMED_FILE, "/dav/file.txt".to_string()))
+        );
+        let truncated = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/file.txt</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#;
+        assert_eq!(confirmed_resourcetype(truncated), None);
     }
 
     /// The redirect rule is the probe's alone: `stat` and `exists`, which
