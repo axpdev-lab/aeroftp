@@ -560,7 +560,31 @@ impl WebDavConfig {
         //      https. This keeps the public-internet default safe but unblocks
         //      local network drives such as Filen Desktop's WebDAV bridge
         //      (port 1900) and MEGAcmd (port 4443).
-        let port = config.effective_port();
+        // A port written inside a schemeless host (`192.168.1.5:5005/dav`)
+        // is the port the URL reaches, so it is the port the scheme is
+        // resolved from, as every other reader of the server field takes it
+        // (`cloud_provider_factory::parse_server_field`, the dav folder
+        // identity): reading the separate field here would resolve another
+        // scheme for one URL depending on which surface built the config
+        // (review on #1712).
+        let trimmed_host = config.host.trim();
+        let (schemeless_host, embedded_port) = if trimmed_host.contains("://") {
+            (trimmed_host.to_string(), None)
+        } else {
+            let end = trimmed_host
+                .find(['/', '?', '#'])
+                .unwrap_or(trimmed_host.len());
+            let (authority, rest) = trimmed_host.split_at(end);
+            let (bare, written) = crate::util::endpoint::split_authority_port(authority);
+            match written
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port != 0)
+            {
+                Some(port) => (format!("{bare}{rest}"), Some(port)),
+                None => (trimmed_host.to_string(), None),
+            }
+        };
+        let port = embedded_port.unwrap_or_else(|| config.effective_port());
         let tls_mode = config
             .extra
             .get("tls_mode")
@@ -590,7 +614,6 @@ impl WebDavConfig {
             _ => format!(":{}", port),
         };
 
-        let trimmed_host = config.host.trim();
         let mut raw_url = if let Some((scheme, rest)) = trimmed_host.split_once("://") {
             match scheme.to_ascii_lowercase().as_str() {
                 "http" | "webdav" | "dav" => format!("http://{rest}"),
@@ -598,6 +621,7 @@ impl WebDavConfig {
                 _ => format!("{}://{}{}", resolved_scheme, trimmed_host, port_suffix),
             }
         } else {
+            let trimmed_host = schemeless_host.as_str();
             let path_sep = trimmed_host.find(['/', '?', '#']);
             match path_sep {
                 Some(idx) if trimmed_host.as_bytes()[idx] == b'/' => {
@@ -717,6 +741,48 @@ mod webdav_config_tests {
     /// (`isLocalOrFilenHost` in src/utils/legacyStartFolder.ts): both read
     /// one case table, so a stored Jianguoyun answer means the same endpoint
     /// on both sides (review on #1712).
+    /// A port written inside a schemeless host resolves the scheme as the
+    /// separate port field does, so the MCP and CLI producer (the host as
+    /// written, no port field) and the AeroCloud producer (the port split
+    /// out by `parse_server_field`) build one URL, the one the dav folder
+    /// identity names (review on #1712).
+    #[test]
+    fn a_port_written_in_a_schemeless_host_resolves_the_scheme() {
+        for (written, scheme, url) in [
+            ("127.0.0.1:1900/dav", None, "http://127.0.0.1:1900/dav"),
+            (
+                "dav.example.org:8443/dav",
+                None,
+                "https://dav.example.org:8443/dav",
+            ),
+            ("127.0.0.1:443/dav", None, "https://127.0.0.1/dav"),
+            // An explicit scheme still wins.
+            (
+                "127.0.0.1:1900/dav",
+                Some("https"),
+                "https://127.0.0.1:1900/dav",
+            ),
+        ] {
+            let as_written = build(written, None, scheme).url;
+            let (split_host, split_port) =
+                crate::cloud_provider_factory::parse_server_field(written);
+            let split = build(&split_host, split_port, scheme).url;
+            assert_eq!(as_written, url, "{written}");
+            assert_eq!(split, url, "{written} split");
+            let mut profile = serde_json::json!({ "host": written });
+            if let Some(scheme) = scheme {
+                profile["options"] = serde_json::json!({ "webdavScheme": scheme });
+            }
+            assert_eq!(
+                crate::jianguoyun_dav_folder::endpoint_of(&profile)
+                    .0
+                    .as_deref(),
+                Some(url),
+                "{written} identity"
+            );
+        }
+    }
+
     #[test]
     fn the_local_host_rule_matches_the_shared_case_table() {
         let table: serde_json::Value =

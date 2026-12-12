@@ -10,6 +10,7 @@ use crate::credential_store::CredentialStore;
 use crate::providers::webdav::{CONFIRMED_COLLECTION, CONFIRMED_FILE, RESOURCETYPE_CONFIRMED};
 use crate::providers::{ProviderConfig, ProviderError, ProviderFactory, StorageProvider};
 use crate::user_partitions as users;
+use crate::util::endpoint::split_authority_port;
 
 /// The derived profile key: "present" or "absent"; missing means unknown.
 pub const FIELD: &str = "jianguoyunDavFolder";
@@ -194,34 +195,6 @@ fn without_default_port(authority: &str, scheme: &str) -> String {
         format!("{prefix}{}", &hostport[..colon])
     } else {
         authority.to_string()
-    }
-}
-
-/// Splits an authority into its host part and the port written inside it,
-/// if any. The port belongs to the host name: after the last `@` of any user
-/// info, and after the `]` of an IPv6 literal. An unbracketed IPv6 literal
-/// ends in what only looks like a port and is not split.
-fn split_authority_port(authority: &str) -> (String, Option<u64>) {
-    let at = authority.rfind('@').map_or(0, |i| i + 1);
-    let (prefix, hostport) = authority.split_at(at);
-    let colon = if hostport.starts_with('[') {
-        hostport
-            .find(']')
-            .and_then(|close| hostport[close + 1..].starts_with(':').then_some(close + 1))
-    } else {
-        hostport.rfind(':')
-    };
-    let Some(colon) = colon else {
-        return (authority.to_string(), None);
-    };
-    let port_text = &hostport[colon + 1..];
-    let bare = &hostport[..colon];
-    let splittable = !port_text.is_empty()
-        && port_text.bytes().all(|b| b.is_ascii_digit())
-        && !(bare.contains(':') && !bare.starts_with('['));
-    match (splittable, port_text.parse::<u64>()) {
-        (true, Ok(port)) => (format!("{prefix}{bare}"), Some(port)),
-        _ => (authority.to_string(), None),
     }
 }
 
@@ -568,8 +541,18 @@ pub fn record(
             outcome = Recorded::Superseded(stored_answer(profile));
             return false;
         }
+        // A counter that cannot move one step on (a restored backup can
+        // carry the maximum) cannot order this write after another probe
+        // that read the same snapshot: the answer is left as stored and the
+        // connect opens with it, as for a later answer (review on #1712).
+        let Some(step) = stored.unwrap_or(0).checked_add(1) else {
+            tracing::debug!(
+                "jianguoyun dav probe: profile {profile_id} cannot order another answer; answer not recorded"
+            );
+            outcome = Recorded::Superseded(stored_answer(profile));
+            return false;
+        };
         apply(profile, present);
-        let step = stored.unwrap_or(0).saturating_add(1);
         profile[GENERATION] = Value::from(step);
         RECORDING.with(|recording| *recording.borrow_mut() = Some((profile_id.to_string(), step)));
         outcome = Recorded::Written;
@@ -1341,6 +1324,39 @@ mod tests {
                 endpoint_of(&profile).0.as_deref(),
                 case["url"].as_str(),
                 "{case}"
+            );
+        }
+    }
+
+    /// A full server URL keeps its port and its query through the write
+    /// (review on #1712): an edit of the explicit port, or of a port-like
+    /// tail in the query, names another endpoint and drops the answer; the
+    /// unchanged URL keeps it.
+    #[test]
+    fn a_full_url_edit_of_its_port_or_query_drops_the_answer() {
+        for (before, after) in [
+            (
+                "https://dav.example.test:8443",
+                "https://dav.example.test:9443",
+            ),
+            (
+                "https://dav.example.test/dav?view=team:8443",
+                "https://dav.example.test/dav?view=team",
+            ),
+        ] {
+            let saved = |host: &str| {
+                candidate(serde_json::json!({ "host": host, "port": 443, FIELD: "present" }))
+            };
+            let profile = saved(before);
+            let mut kept = vec![saved(before)];
+            forget_moved_answers(std::slice::from_ref(&profile), &mut kept);
+            assert_eq!(kept[0][FIELD], "present", "{before} unchanged");
+            let mut moved = vec![saved(after)];
+            forget_moved_answers(std::slice::from_ref(&profile), &mut moved);
+            assert!(
+                moved[0].get(FIELD).is_none(),
+                "{before} -> {after}: {}",
+                moved[0]
             );
         }
     }
@@ -2315,8 +2331,10 @@ mod tests {
         assert_eq!(written[0][GENERATION], Value::from(u64::MAX));
     }
 
-    /// The increment saturates at u64::MAX instead of overflowing: a
-    /// profile whose stored counter is u64::MAX still records an answer.
+    /// A profile whose stored counter is u64::MAX (a restored backup can
+    /// carry it) neither overflows nor lets a probe overwrite its answer:
+    /// the counter cannot order one probe's write after another's, so no
+    /// write is recorded (review on #1712).
     #[test]
     fn a_record_at_the_max_generation_does_not_overflow() {
         if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
@@ -2336,11 +2354,19 @@ mod tests {
                 &serde_json::to_string(&vec![profile.clone()]).unwrap(),
             )
             .unwrap();
-        assert_eq!(record(&store, None, &profile, false), Ok(Recorded::Written));
-        let raw = store.get("config_server_profiles").unwrap();
-        let profiles: Vec<Value> = serde_json::from_str(&raw).unwrap();
-        assert_eq!(profiles[0][FIELD], Value::from("absent"));
-        assert_eq!(profiles[0][GENERATION], Value::from(u64::MAX));
+        // Two probes read the same saturated snapshot: neither can order its
+        // write after the other, so neither changes the stored answer or
+        // reports it written; each opens with the stored answer.
+        for _ in 0..2 {
+            assert_eq!(
+                record(&store, None, &profile, false),
+                Ok(Recorded::Superseded(stored_answer(&profile)))
+            );
+            let raw = store.get("config_server_profiles").unwrap();
+            let profiles: Vec<Value> = serde_json::from_str(&raw).unwrap();
+            assert_eq!(profiles[0][FIELD], Value::from("present"));
+            assert_eq!(profiles[0][GENERATION], Value::from(u64::MAX));
+        }
         CredentialStore::clear_cache();
     }
 

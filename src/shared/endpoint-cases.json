@@ -1,21 +1,96 @@
 {
   "comment": "The endpoint URL a WebDAV profile opens, from its server field, port field and scheme option. Read by jianguoyun_dav_folder tests (Rust endpoint_of) and legacyStartFolder.test.ts (TypeScript endpointUrl), so the two spellings cannot drift.",
   "cases": [
-    { "server": "dav.jianguoyun.com/dav", "port": 443, "url": "https://dav.jianguoyun.com/dav" },
-    { "server": "dav.example.org/dav", "port": 8443, "url": "https://dav.example.org:8443/dav" },
-    { "server": "dav.example.org:8443/dav", "port": 8443, "url": "https://dav.example.org:8443/dav" },
-    { "server": "dav.example.org:8443/dav", "port": 443, "url": "https://dav.example.org:8443/dav" },
-    { "server": "dav.example.org:9443/dav", "port": 8443, "url": "https://dav.example.org:9443/dav" },
-    { "server": "https://files.example:8443", "port": 8443, "url": "https://files.example:8443" },
-    { "server": "https://files.example:9443", "port": 8443, "url": "https://files.example:9443" },
-    { "server": "https://files.example:8443", "port": 443, "url": "https://files.example:8443" },
-    { "server": "https://files.example:8443/dav/", "port": 8443, "url": "https://files.example:8443/dav" },
-    { "server": "https://files.example:443/dav", "port": 443, "url": "https://files.example/dav" },
-    { "server": "http://files.example:8080", "port": 8080, "url": "http://files.example:8080" },
-    { "server": "HTTPS://Files.Example/Dav", "port": 443, "url": "https://files.example/Dav" },
-    { "server": "nas.local:5005/dav", "port": 5005, "url": "http://nas.local:5005/dav" },
-    { "server": "192.168.1.20/dav", "port": 5006, "url": "http://192.168.1.20:5006/dav" },
-    { "server": "dav.example.org/dav", "port": 8443, "scheme": "http", "url": "http://dav.example.org:8443/dav" },
-    { "server": "dav.example.org/dav", "port": 80, "url": "http://dav.example.org/dav" }
+    {
+      "server": "dav.jianguoyun.com/dav",
+      "port": 443,
+      "url": "https://dav.jianguoyun.com/dav"
+    },
+    {
+      "server": "dav.example.org/dav",
+      "port": 8443,
+      "url": "https://dav.example.org:8443/dav"
+    },
+    {
+      "server": "dav.example.org:8443/dav",
+      "port": 8443,
+      "url": "https://dav.example.org:8443/dav"
+    },
+    {
+      "server": "dav.example.org:8443/dav",
+      "port": 443,
+      "url": "https://dav.example.org:8443/dav"
+    },
+    {
+      "server": "dav.example.org:9443/dav",
+      "port": 8443,
+      "url": "https://dav.example.org:9443/dav"
+    },
+    {
+      "server": "https://files.example:8443",
+      "port": 8443,
+      "url": "https://files.example:8443"
+    },
+    {
+      "server": "https://files.example:9443",
+      "port": 8443,
+      "url": "https://files.example:9443"
+    },
+    {
+      "server": "https://files.example:8443",
+      "port": 443,
+      "url": "https://files.example:8443"
+    },
+    {
+      "server": "https://files.example:8443/dav/",
+      "port": 8443,
+      "url": "https://files.example:8443/dav"
+    },
+    {
+      "server": "https://files.example:443/dav",
+      "port": 443,
+      "url": "https://files.example/dav"
+    },
+    {
+      "server": "http://files.example:8080",
+      "port": 8080,
+      "url": "http://files.example:8080"
+    },
+    {
+      "server": "HTTPS://Files.Example/Dav",
+      "port": 443,
+      "url": "https://files.example/Dav"
+    },
+    {
+      "server": "nas.local:5005/dav",
+      "port": 5005,
+      "url": "http://nas.local:5005/dav"
+    },
+    {
+      "server": "192.168.1.20/dav",
+      "port": 5006,
+      "url": "http://192.168.1.20:5006/dav"
+    },
+    {
+      "server": "dav.example.org/dav",
+      "port": 8443,
+      "scheme": "http",
+      "url": "http://dav.example.org:8443/dav"
+    },
+    {
+      "server": "dav.example.org/dav",
+      "port": 80,
+      "url": "http://dav.example.org/dav"
+    },
+    {
+      "server": "https://dav.example.test/dav?view=team:8443",
+      "port": 443,
+      "url": "https://dav.example.test/dav?view=team:8443"
+    },
+    {
+      "server": "127.0.0.1:1900/dav",
+      "port": 0,
+      "url": "http://127.0.0.1:1900/dav"
+    }
   ]
 }

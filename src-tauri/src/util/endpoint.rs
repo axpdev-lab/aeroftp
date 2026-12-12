@@ -75,6 +75,34 @@ pub fn host_is_private_ip(host: &str) -> bool {
     }
 }
 
+/// Splits an authority into its host part and the port written inside it,
+/// if any. The port belongs to the host name: after the last `@` of any user
+/// info, and after the `]` of an IPv6 literal. An unbracketed IPv6 literal
+/// ends in what only looks like a port and is not split.
+pub(crate) fn split_authority_port(authority: &str) -> (String, Option<u64>) {
+    let at = authority.rfind('@').map_or(0, |i| i + 1);
+    let (prefix, hostport) = authority.split_at(at);
+    let colon = if hostport.starts_with('[') {
+        hostport
+            .find(']')
+            .and_then(|close| hostport[close + 1..].starts_with(':').then_some(close + 1))
+    } else {
+        hostport.rfind(':')
+    };
+    let Some(colon) = colon else {
+        return (authority.to_string(), None);
+    };
+    let port_text = &hostport[colon + 1..];
+    let bare = &hostport[..colon];
+    let splittable = !port_text.is_empty()
+        && port_text.bytes().all(|b| b.is_ascii_digit())
+        && !(bare.contains(':') && !bare.starts_with('['));
+    match (splittable, port_text.parse::<u64>()) {
+        (true, Ok(port)) => (format!("{prefix}{bare}"), Some(port)),
+        _ => (authority.to_string(), None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
