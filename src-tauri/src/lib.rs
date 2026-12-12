@@ -19768,17 +19768,24 @@ async fn compare_directories(
     // reconnect during the scan refuses the compare.
     // The same identity AND the same epoch: an A, B, A reconnect during the
     // scan has equal identities and a moved epoch, and is refused.
-    let (target, epoch) = provider_state
-        .gui_target_snapshot(false)
+    // The legacy FTP session has no Jianguoyun folder binding: a history a
+    // probed run made is no baseline here (`sync::load_gui_sync_index`).
+    let (target, epoch, dav_folder) = provider_state
+        .gui_history_snapshot(false)
         .await
         .map_err(|_| provider_commands::compare_target_refusal())?;
     if (target.as_str(), epoch) != (scanned_target.0.as_str(), scanned_target.1) {
         return Err(provider_commands::compare_target_refusal());
     }
-    let index =
-        sync::load_sync_index_for_target(&local_path, &remote_path, profile_id.as_deref(), &target)
-            .ok()
-            .flatten();
+    let index = sync::load_gui_sync_index(
+        &local_path,
+        &remote_path,
+        profile_id.as_deref(),
+        &target,
+        dav_folder.current()?,
+    )
+    .ok()
+    .flatten();
     let report = classify_walked_pair(
         &local_path,
         None,
@@ -20532,10 +20539,22 @@ async fn load_sync_index_cmd(
         }
         None => provider_commands::LOCAL_PAIR_TARGET_IDENTITY.to_string(),
     };
+    // The folder the connection opened, captured at its install and read
+    // under the same pin (review on #1712). A run between two local folders
+    // has none.
+    let dav_folder =
+        provider_state.gui_index_dav_folder(expected_gui_target, is_provider.unwrap_or(false));
+    dav_folder.current()?;
     tokio::task::spawn_blocking(move || {
         // Held by the blocking work itself: it counts until that work ends.
         let _native_work = native_work;
-        load_sync_index_cmd_blocking(local_path, remote_path, profile_id, &target)
+        load_sync_index_cmd_blocking(
+            local_path,
+            remote_path,
+            profile_id,
+            &target,
+            dav_folder.current()?,
+        )
     })
     .await
     .unwrap_or_else(|err| Err(format!("load_sync_index_cmd task failed: {err}")))
@@ -20608,16 +20627,25 @@ mod sync_remote_root_tests {
 /// pool. With `profile_id`, an index another profile wrote is not returned
 /// (see `sync::history_serves`); one another target wrote is not either, and
 /// one that records no target is returned untrusted (see
-/// `sync::bind_index_to_target`).
+/// `sync::bind_index_to_target`). One made in another Jianguoyun folder than
+/// `dav_folder` keeps only its read point and recovery fences (see
+/// `sync::load_gui_sync_index`).
 fn load_sync_index_cmd_blocking(
     local_path: String,
     remote_path: String,
     profile_id: Option<String>,
     target: &str,
+    dav_folder: Option<&sync::DavFolderTarget>,
 ) -> Result<Option<SyncIndex>, String> {
     validate_path(&local_path)?;
     validate_sync_remote_root(&remote_path)?;
-    sync::load_sync_index_for_target(&local_path, &remote_path, profile_id.as_deref(), target)
+    sync::load_gui_sync_index(
+        &local_path,
+        &remote_path,
+        profile_id.as_deref(),
+        target,
+        dav_folder,
+    )
 }
 
 #[tauri::command]
@@ -20650,17 +20678,14 @@ async fn save_sync_index_cmd(
         }
         None => provider_commands::LOCAL_PAIR_TARGET_IDENTITY.to_string(),
     };
-    // The Jianguoyun folder binding of this save, derived here from the
-    // native GUI connection under the same pin (review on #1712): the
-    // folder the live provider opened for the connected saved profile,
-    // never a value the page sent. Only a provider connection has one.
-    let dav_folder = if is_provider.unwrap_or(false) && expected_gui_target.is_some() {
-        let connected = provider_state.connected_profile_id();
-        let config = provider_state.config.lock().await;
-        cloud_provider_factory::gui_dav_folder_binding(config.as_ref(), connected.as_deref())
-    } else {
-        None
-    };
+    // The Jianguoyun folder binding of this save, read under the same pin
+    // from the native GUI connection, which captured it at its install
+    // (review on #1712): the folder the live provider opened, never a value
+    // the page sent nor a rereading of the saved profile. One that could not
+    // be read is refused, never recorded as a history with no binding.
+    let dav_folder = provider_state
+        .gui_index_dav_folder(expected_gui_target, is_provider.unwrap_or(false))
+        .recorded()?;
     tokio::task::spawn_blocking(move || {
         // Held by the blocking work itself: it counts until that work ends.
         let _native_work = native_work;

@@ -157,6 +157,11 @@ pub struct ProviderState {
     transfer_owner_gate: RwLock<()>,
     /// Saved profile occupying the provider slot; changed only under its mutex.
     connected_profile_id: std::sync::Mutex<Option<String>>,
+    /// The Jianguoyun folder binding of the connection in the slot, captured
+    /// when it was installed and published with `connected_profile_id`
+    /// (review on #1712). A GUI history read or save uses this, never a
+    /// rereading of the saved profile.
+    gui_dav_folder: std::sync::Mutex<crate::cloud_provider_factory::GuiDavFolder>,
     /// Current provider configuration
     pub config: Arc<Mutex<Option<ProviderConfig>>>,
     /// Cancel flag for aborting folder transfers
@@ -219,6 +224,9 @@ impl ProviderState {
             lost_folder: std::sync::Mutex::new(None),
             transfer_owner_gate: RwLock::new(()),
             connected_profile_id: std::sync::Mutex::new(None),
+            gui_dav_folder: std::sync::Mutex::new(
+                crate::cloud_provider_factory::GuiDavFolder::Unknown,
+            ),
             config: Arc::new(Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             batch_stop_flag: Arc::new(AtomicBool::new(false)),
@@ -237,6 +245,45 @@ impl ProviderState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// The Jianguoyun folder binding of the GUI connection a sync history
+    /// belongs to: the provider slot's, captured at install; none for the
+    /// legacy FTP session and a pair of two local folders. The caller holds
+    /// the GUI target pin, or reads it within [`Self::gui_history_snapshot`].
+    pub(crate) fn gui_dav_folder(
+        &self,
+        is_provider: bool,
+    ) -> crate::cloud_provider_factory::GuiDavFolder {
+        if !is_provider {
+            return crate::cloud_provider_factory::GuiDavFolder::Unbound;
+        }
+        self.gui_dav_folder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The folder binding a GUI index load or save (`load_sync_index_cmd`,
+    /// `save_sync_index_cmd`) uses: the connection's for a run with a GUI
+    /// target, none for a pair of two local folders. Read under the caller's
+    /// index-owner pin, which no install crosses.
+    pub(crate) fn gui_index_dav_folder(
+        &self,
+        expected_gui_target: Option<u64>,
+        is_provider: bool,
+    ) -> crate::cloud_provider_factory::GuiDavFolder {
+        match expected_gui_target {
+            Some(_) => self.gui_dav_folder(is_provider),
+            None => crate::cloud_provider_factory::GuiDavFolder::Unbound,
+        }
+    }
+
+    fn set_gui_dav_folder(&self, binding: crate::cloud_provider_factory::GuiDavFolder) {
+        *self
+            .gui_dav_folder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = binding;
     }
 
     /// Bind an optional restored-transfer generation before any remote I/O.
@@ -687,6 +734,24 @@ impl ProviderState {
         Ok((identity, epoch))
     }
 
+    /// [`Self::gui_target_snapshot`] with the folder binding of the same
+    /// connection ([`Self::gui_dav_folder`]): an install publishes both under
+    /// the provider lock after it advanced the epoch, so a binding read
+    /// between two equal epoch reads is the one of the identity returned.
+    pub(crate) async fn gui_history_snapshot(
+        &self,
+        is_provider: bool,
+    ) -> Result<(String, u64, crate::cloud_provider_factory::GuiDavFolder), String> {
+        self.observe_target_poison();
+        let epoch = self.gui_target_epoch.load(Ordering::SeqCst);
+        let identity = self.gui_target_identity(is_provider).await?;
+        let binding = self.gui_dav_folder(is_provider);
+        if self.gui_target_epoch.load(Ordering::SeqCst) != epoch {
+            return Err(ProviderError::TargetChanged.to_string());
+        }
+        Ok((identity, epoch, binding))
+    }
+
     /// The naming the live overlay of this connection applies, with its scope.
     fn cached_overlay_naming(&self) -> Option<serde_json::Value> {
         let live = self.connection_generation.load(Ordering::SeqCst);
@@ -883,6 +948,7 @@ impl ProviderState {
             .connected_profile_id
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.set_gui_dav_folder(crate::cloud_provider_factory::GuiDavFolder::Unknown);
         self.active_crypt_overlay.store(false, Ordering::SeqCst);
         self.overlay_wrapped.store(false, Ordering::SeqCst);
         self.invalidate_overlay_key_cache();
@@ -1170,6 +1236,7 @@ impl ProviderState {
             .connected_profile_id
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.set_gui_dav_folder(crate::cloud_provider_factory::GuiDavFolder::Unknown);
         if let Ok(mut config) = self.config.try_lock() {
             *config = None;
         }
@@ -3230,6 +3297,15 @@ async fn install_connected_provider_with_owner(
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return refuse_cancelled_install(provider).await;
     }
+    // The folder this connection opened, read before any lock is taken and
+    // published with it below (review on #1712).
+    let dav_folder = crate::credential_store::off_async_worker(|| {
+        crate::cloud_provider_factory::gui_dav_folder_at_connect(
+            config.as_ref(),
+            profile_id.as_deref(),
+            owner.as_ref().and_then(|owner| owner.user()),
+        )
+    });
     state.cancel_storage_reads();
     let connection_change = match state.transfer_owner_write(wait).await {
         Ok(guard) => guard,
@@ -3259,6 +3335,7 @@ async fn install_connected_provider_with_owner(
         .connected_profile_id
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    state.set_gui_dav_folder(crate::cloud_provider_factory::GuiDavFolder::Unknown);
     *state
         .gui_owner_context
         .lock()
@@ -3307,6 +3384,7 @@ async fn install_connected_provider_with_owner(
             .connected_profile_id
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = profile_id;
+        state.set_gui_dav_folder(dav_folder);
         state.active_crypt_overlay.store(false, Ordering::SeqCst);
         state.overlay_wrapped.store(false, Ordering::SeqCst);
         // The retired slot's keys and generation were invalidated before
@@ -11782,18 +11860,21 @@ pub async fn provider_compare_directories(
     // the one scanned: a reconnect during the scan refuses the compare.
     // The same identity AND the same epoch: an A, B, A reconnect during the
     // scan has equal identities and a moved epoch, and is refused.
-    let (target, epoch) = state
-        .gui_target_snapshot(true)
+    // With the folder binding of the same connection: a history made in the
+    // other Jianguoyun folder is no baseline (`sync::load_gui_sync_index`).
+    let (target, epoch, dav_folder) = state
+        .gui_history_snapshot(true)
         .await
         .map_err(|_| compare_target_refusal())?;
     if (target.as_str(), epoch) != (scanned_target.0.as_str(), scanned_target.1) {
         return Err(compare_target_refusal());
     }
-    let index = crate::sync::load_sync_index_for_target(
+    let index = crate::sync::load_gui_sync_index(
         &local_path,
         &remote_path,
         profile_id.as_deref(),
         &target,
+        dav_folder.current()?,
     )
     .ok()
     .flatten();
@@ -29851,6 +29932,327 @@ mod restored_transfer_owner_tests {
 /// session. A test that needs one runs again in a child process whose
 /// portable root is a private temporary folder, so it never opens the
 /// database of the user running the suite.
+#[cfg(test)]
+mod gui_dav_folder_binding_tests {
+    use super::*;
+    use crate::cloud_provider_factory::GuiDavFolder;
+    use crate::sync::DavFolderTarget;
+
+    /// A WebDAV connection that does nothing.
+    struct Dav;
+    #[async_trait::async_trait]
+    impl crate::providers::StorageProvider for Dav {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::WebDav
+        }
+        fn display_name(&self) -> String {
+            "dav".into()
+        }
+        async fn connect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        async fn list(&mut self, _: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn pwd(&mut self) -> Result<String, ProviderError> {
+            Ok("/".into())
+        }
+        async fn cd(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn cd_up(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download_to_bytes(&mut self, _: &str) -> Result<Vec<u8>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn upload(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn mkdir(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn delete(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir_recursive(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rename(&mut self, _: &str, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+            Err(ProviderError::NotFound(path.into()))
+        }
+        async fn size(&mut self, _: &str) -> Result<u64, ProviderError> {
+            Ok(0)
+        }
+        async fn exists(&mut self, _: &str) -> Result<bool, ProviderError> {
+            Ok(false)
+        }
+        async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn server_info(&mut self) -> Result<String, ProviderError> {
+            Ok(String::new())
+        }
+    }
+
+    const HOST: &str = "https://dav.jianguoyun.com/dav";
+
+    fn profile(id: &str, initial_path: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": "dav", "protocol": "webdav", "providerId": "jianguoyun",
+            "host": HOST, "username": "u", "initialPath": initial_path,
+            "jianguoyunDavFolder": "present",
+        })
+    }
+
+    fn config(initial_path: &str) -> ProviderConfig {
+        ProviderConfig {
+            provider_type: ProviderType::WebDav,
+            name: "dav".into(),
+            host: HOST.into(),
+            port: Some(443),
+            username: Some("u".into()),
+            initial_path: Some(initial_path.into()),
+            password: None,
+            extra: HashMap::new(),
+        }
+    }
+
+    fn store_profiles(profiles: &[serde_json::Value]) {
+        crate::credential_store::CredentialStore::from_cache()
+            .unwrap()
+            .store(
+                "config_server_profiles",
+                &serde_json::Value::Array(profiles.to_vec()).to_string(),
+            )
+            .unwrap();
+    }
+
+    fn open_vault() {
+        use crate::credential_store::CredentialStore;
+        CredentialStore::unlock_with_master("synthetic GUI binding fixture", None).unwrap();
+    }
+
+    fn dav_bound() -> GuiDavFolder {
+        GuiDavFolder::Bound(DavFolderTarget {
+            opened: "/dav/".to_string(),
+            before_probe: "/".to_string(),
+        })
+    }
+
+    /// Review on #1712 (I4366, M02, M16): the folder binding a GUI index
+    /// save records is the one the connection captured at its install, not
+    /// a rereading of the saved profile at save time. An auto-lock that
+    /// empties the vault cache, a profile list that cannot be read and an
+    /// overwrite that changes only the start folder leave it as it was;
+    /// a connection whose binding could not be read at install refuses
+    /// both the history read and the save, and a teardown drops it.
+    #[test]
+    fn a_gui_connection_keeps_the_dav_folder_it_opened_until_it_ends() {
+        if !isolated_account_fixture::in_isolated_child(
+            "provider_commands::gui_dav_folder_binding_tests::\
+             a_gui_connection_keeps_the_dav_folder_it_opened_until_it_ends",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        let _guard = crate::user_partitions::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic GUI binding fixture").unwrap();
+        open_vault();
+        store_profiles(&[profile("p1", "/dav/")]);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let state = ProviderState::new();
+                install_connected_provider_with_config(
+                    &state,
+                    Box::new(Dav),
+                    Some("p1".to_string()),
+                    Some(config("/dav/")),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(state.gui_dav_folder(true), dav_bound());
+                let recorded =
+                    |state: &ProviderState| state.gui_index_dav_folder(Some(0), true).recorded();
+
+                // M02: an overwrite that changes only the start folder.
+                store_profiles(&[profile("p1", "/photos")]);
+                assert_eq!(recorded(&state).unwrap().as_deref(), Some("/dav/"));
+
+                // I4366: an auto-lock empties the cache between the owner
+                // check and the save. A rereading cannot tell the folder.
+                CredentialStore::clear_cache();
+                assert_eq!(
+                    crate::cloud_provider_factory::gui_dav_folder_at_connect(
+                        Some(&config("/dav/")),
+                        Some("p1"),
+                        None
+                    ),
+                    GuiDavFolder::Unknown
+                );
+                assert_eq!(recorded(&state).unwrap().as_deref(), Some("/dav/"));
+
+                // M16: a profile list that cannot be read.
+                assert_eq!(
+                    crate::cloud_provider_factory::gui_dav_folder_from(
+                        Some(&config("/dav/")),
+                        Some("p1"),
+                        || Err("synthetic list failure".to_string())
+                    ),
+                    GuiDavFolder::Unknown
+                );
+                assert_eq!(recorded(&state).unwrap().as_deref(), Some("/dav/"));
+                // A history read filters against the same folder, and a pair
+                // of two local folders has none.
+                assert_eq!(
+                    state.gui_index_dav_folder(Some(0), true).current().unwrap(),
+                    Some(&DavFolderTarget {
+                        opened: "/dav/".to_string(),
+                        before_probe: "/".to_string(),
+                    })
+                );
+                assert_eq!(
+                    state.gui_index_dav_folder(None, true),
+                    GuiDavFolder::Unbound
+                );
+                assert_eq!(
+                    state.gui_index_dav_folder(Some(0), false),
+                    GuiDavFolder::Unbound
+                );
+                let (_, _, snapshot) = state.gui_history_snapshot(true).await.unwrap();
+                assert_eq!(snapshot, dav_bound());
+
+                // A connection installed while the vault is closed cannot
+                // read its binding: neither its history nor its save goes on.
+                install_connected_provider_with_config(
+                    &state,
+                    Box::new(Dav),
+                    Some("p1".to_string()),
+                    Some(config("/dav/")),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(state.gui_dav_folder(true), GuiDavFolder::Unknown);
+                let refused = recorded(&state).unwrap_err();
+                assert_eq!(
+                    refused,
+                    crate::cloud_provider_factory::GUI_DAV_FOLDER_UNKNOWN
+                );
+                assert!(state.gui_index_dav_folder(Some(0), true).current().is_err());
+
+                // Reconnected with the vault open, at the account root the
+                // saved profile now opens: the new connection's binding.
+                open_vault();
+                store_profiles(&[serde_json::json!({
+                    "id": "p1", "name": "dav", "protocol": "webdav",
+                    "providerId": "jianguoyun", "host": HOST, "username": "u",
+                    "initialPath": "/dav/", "jianguoyunDavFolder": "absent",
+                })]);
+                install_connected_provider_with_config(
+                    &state,
+                    Box::new(Dav),
+                    Some("p1".to_string()),
+                    Some(config("/")),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    state.gui_dav_folder(true),
+                    GuiDavFolder::Bound(DavFolderTarget {
+                        opened: "/".to_string(),
+                        before_probe: "/".to_string(),
+                    })
+                );
+
+                // The teardown drops it.
+                let mut slot = state.provider.lock().await;
+                state.clear_slot(&mut slot).await;
+                drop(slot);
+                assert_eq!(state.gui_dav_folder(true), GuiDavFolder::Unknown);
+            });
+    }
+
+    /// Controls: only a saved old-preset Jianguoyun WebDAV profile has a
+    /// binding; any other connection is unbound, and a saved WebDAV profile
+    /// missing from the list is unknown, never unbound.
+    #[test]
+    fn only_a_saved_jianguoyun_profile_is_bound() {
+        use crate::cloud_provider_factory::gui_dav_folder_from;
+        let listed = || Ok(vec![profile("p1", "/dav/")]);
+        assert_eq!(
+            gui_dav_folder_from(Some(&config("/dav/")), Some("p1"), listed),
+            dav_bound()
+        );
+        let mut sftp = config("/dav/");
+        sftp.provider_type = ProviderType::Sftp;
+        assert_eq!(
+            gui_dav_folder_from(Some(&sftp), Some("p1"), || unreachable!()),
+            GuiDavFolder::Unbound
+        );
+        assert_eq!(
+            gui_dav_folder_from(None, Some("p1"), || unreachable!()),
+            GuiDavFolder::Unbound
+        );
+        assert_eq!(
+            gui_dav_folder_from(Some(&config("/dav/")), None, || unreachable!()),
+            GuiDavFolder::Unbound
+        );
+        assert_eq!(
+            gui_dav_folder_from(Some(&config("/dav/")), Some("other"), listed),
+            GuiDavFolder::Unknown
+        );
+        let plain = serde_json::json!({
+            "id": "p1", "name": "nas", "protocol": "webdav",
+            "host": "https://nas.example/remote.php/dav", "username": "u",
+            "initialPath": "/dav/",
+        });
+        assert_eq!(
+            gui_dav_folder_from(Some(&config("/dav/")), Some("p1"), || Ok(vec![plain])),
+            GuiDavFolder::Unbound
+        );
+        assert_eq!(GuiDavFolder::Unbound.recorded(), Ok(None));
+        assert_eq!(GuiDavFolder::Unbound.current(), Ok(None));
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod isolated_account_fixture {
     const CHILD: &str = "AEROFTP_GUI_OWNER_FIXTURE_CHILD";

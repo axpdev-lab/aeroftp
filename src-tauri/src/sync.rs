@@ -3499,11 +3499,8 @@ pub fn bind_index_to_dav_folder(
     if history_serves_dav_folder(index.dav_folder.as_deref(), current) {
         return Some(index);
     }
-    tracing::info!(
-        "sync index of {} | {} was made in another Jianguoyun folder: compared without history",
-        index.local_path,
-        index.remote_path
-    );
+    // No path: a configured folder can carry a secret (review on #1712).
+    tracing::info!("a sync index made in another Jianguoyun folder: compared without history");
     // The comparison history is dropped, but the read point it was loaded
     // at stays (review on #1712): with no recovery pending,
     // `recovery_only_view` keeps nothing, and a publication rebuilt without
@@ -4049,11 +4046,8 @@ pub fn bind_index_to_target(index: Option<SyncIndex>, current: &str) -> Option<S
     match index.target_identity.clone().as_deref() {
         Some(recorded) if recorded == current => {}
         Some(_) => {
-            tracing::info!(
-                "sync index of {} | {} was written for another target: compared without history",
-                index.local_path,
-                index.remote_path
-            );
+            // No path: a configured folder can carry a secret (review on #1712).
+            tracing::info!("a sync index written for another target: compared without history");
             // No baseline of this target, but an interrupted intent the
             // recovery loader attached is still pending on the pair (a run
             // of this target that failed before it published): its keys stay,
@@ -4074,6 +4068,7 @@ pub fn bind_index_to_target(index: Option<SyncIndex>, current: &str) -> Option<S
 }
 
 /// [`load_sync_index_for_profile`], then [`bind_index_to_target`].
+#[cfg(test)]
 pub fn load_sync_index_for_target(
     local_path: &str,
     remote_path: &str,
@@ -4082,6 +4077,28 @@ pub fn load_sync_index_for_target(
 ) -> Result<Option<SyncIndex>, String> {
     Ok(bind_index_to_target(
         load_sync_index_for_profile(local_path, remote_path, profile_id)?,
+        target,
+    ))
+}
+
+/// The history a GUI run reads (its Compare, and the load of a sync run):
+/// [`load_sync_index_for_profile`], then [`bind_index_to_dav_folder`] for the
+/// folder the GUI connection opened, then [`bind_index_to_target`] (review
+/// on #1712). An AeroCloud index records no target, so the target alone
+/// keeps one made in the other Jianguoyun folder; the folder binding drops
+/// its baseline while its read point and recovery fences stay.
+pub fn load_gui_sync_index(
+    local_path: &str,
+    remote_path: &str,
+    profile_id: Option<&str>,
+    target: &str,
+    dav_folder: Option<&DavFolderTarget>,
+) -> Result<Option<SyncIndex>, String> {
+    Ok(bind_index_to_target(
+        bind_index_to_dav_folder(
+            load_sync_index_for_profile(local_path, remote_path, profile_id)?,
+            dav_folder,
+        ),
         target,
     ))
 }
@@ -16163,15 +16180,31 @@ mod profile_history_tests {
             password: None,
             extra: HashMap::new(),
         };
-        // Another connection records absence while this GUI still serves /dav/.
+        // The binding the GUI connection captured when it was installed.
+        let connection = crate::cloud_provider_factory::gui_dav_folder_at_connect(
+            Some(&config),
+            Some("p1"),
+            None,
+        );
+        // Another connection records absence while this GUI still serves
+        // /dav/, then an auto-lock empties the vault cache before the save.
         assert_eq!(
             crate::jianguoyun_dav_folder::record(&store, None, &profile, false),
             Ok(crate::jianguoyun_dav_folder::Recorded::Written)
         );
-        let binding =
-            crate::cloud_provider_factory::gui_dav_folder_binding(Some(&config), Some("p1"));
-        assert_eq!(binding.as_deref(), Some("/dav/"));
         CredentialStore::clear_cache();
+        // Reread at save time, the profile no longer tells the folder: the
+        // connection's own binding does.
+        assert_eq!(
+            crate::cloud_provider_factory::gui_dav_folder_at_connect(
+                Some(&config),
+                Some("p1"),
+                None
+            ),
+            crate::cloud_provider_factory::GuiDavFolder::Unknown
+        );
+        let binding = connection.recorded().unwrap();
+        assert_eq!(binding.as_deref(), Some("/dav/"));
         let local_root = format!("/aeroftp-test/{}", uuid::Uuid::new_v4());
         let t0 = chrono::DateTime::parse_from_rfc3339("2026-09-25T12:00:00Z")
             .unwrap()
@@ -16249,6 +16282,197 @@ mod profile_history_tests {
             SyncStatus::Conflict,
             "both sides changed since the GUI baseline"
         );
+    }
+    /// Review on #1712 (O1): an AeroCloud history of `/dav/` records no
+    /// target, so binding it to the GUI target alone keeps it when the GUI
+    /// reopens the account root. Used as the baseline of `/`, it turns a
+    /// local change into a remote one: local and baseline 10 bytes at t0,
+    /// the root's remote file 11 bytes at t0 - 60 s compares RemoteNewer,
+    /// where with no foreign history it is LocalNewer. The GUI reader binds
+    /// the history to the folder the connection opened too, and keeps the
+    /// read point and the recovery fence of the discarded history.
+    #[test]
+    fn an_aerocloud_dav_history_never_turns_a_gui_root_compare_around() {
+        let local_root = format!("/aeroftp-test/{}", uuid::Uuid::new_v4());
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        // What an AeroCloud run of `/dav/` publishes: its folder, no target.
+        let mut aerocloud = SyncIndex::new(local_root.clone(), "/docs".to_string());
+        aerocloud.profile_id = Some("p1".to_string());
+        aerocloud.dav_folder = Some("/dav/".to_string());
+        aerocloud.files.insert(
+            "f.txt".to_string(),
+            SyncIndexEntry {
+                size: 10,
+                modified: Some(t0),
+                is_dir: false,
+                uploaded_at: None,
+            },
+        );
+        save_sync_index(&aerocloud).unwrap();
+        // An interrupted transfer of this pair, still fenced.
+        let tokens =
+            begin_sync_intents(&local_root, "/docs", &["pending.txt".to_string()]).unwrap();
+        let target = "target-v1:gui-root";
+        let root = DavFolderTarget {
+            opened: "/".to_string(),
+            before_probe: "/".to_string(),
+        };
+        let same = DavFolderTarget {
+            opened: "/dav/".to_string(),
+            before_probe: "/".to_string(),
+        };
+        let by_target = load_sync_index_for_target(&local_root, "/docs", Some("p1"), target);
+        let at_root = load_gui_sync_index(&local_root, "/docs", Some("p1"), target, Some(&root));
+        let at_dav = load_gui_sync_index(&local_root, "/docs", Some("p1"), target, Some(&same));
+        let local_pair = load_gui_sync_index(&local_root, "/docs", Some("p1"), target, None);
+        let raw = load_sync_index_for_profile(&local_root, "/docs", Some("p1")).unwrap();
+        save_sync_index_with_intents(&aerocloud, &tokens).unwrap();
+        remove_sync_index(&local_root, "/docs");
+        let (by_target, at_root, at_dav, local_pair, raw) = (
+            by_target.unwrap().unwrap(),
+            at_root.unwrap().unwrap(),
+            at_dav.unwrap().unwrap(),
+            local_pair.unwrap().unwrap(),
+            raw.unwrap(),
+        );
+
+        let info = |size: u64, modified: chrono::DateTime<Utc>| FileInfo {
+            name: "f.txt".into(),
+            path: "f.txt".into(),
+            size,
+            modified: Some(modified),
+            is_dir: false,
+            checksum: None,
+            checksum_alg: None,
+        };
+        let status = |baseline: Option<&SyncIndex>| {
+            let rows = build_comparison_results_with_index(
+                HashMap::from([("f.txt".to_string(), info(10, t0))]),
+                HashMap::from([(
+                    "f.txt".to_string(),
+                    info(11, t0 - chrono::Duration::seconds(60)),
+                )]),
+                &CompareOptions::default(),
+                baseline,
+            );
+            assert_eq!(rows.len(), 1);
+            rows[0].status.clone()
+        };
+        // The oracle: with no foreign history, the local file is newer.
+        assert_eq!(status(None), SyncStatus::LocalNewer);
+        // The fixture reaches the defect: bound to the target only, the
+        // `/dav/` history keeps its file and turns the comparison around.
+        assert!(by_target.files.contains_key("f.txt"));
+        assert_eq!(status(Some(&by_target)), SyncStatus::RemoteNewer);
+
+        // The GUI reader at the account root: no baseline of `/dav/`.
+        assert!(at_root.files.is_empty());
+        assert_eq!(status(Some(&at_root)), SyncStatus::LocalNewer);
+        // Its read point and the fence of the interrupted transfer stay.
+        assert_eq!(at_root.read_seq, raw.read_seq);
+        assert!(at_root.read_seq.is_some());
+        assert!(at_root.pending_recovery_keys.contains("pending.txt"));
+        assert_eq!(at_root.profile_id.as_deref(), Some("p1"));
+
+        // Control: the same folder keeps its history, untrusted for deletion
+        // as any history with no target.
+        assert!(at_dav.files.contains_key("f.txt"));
+        assert!(at_dav.history_only_keys.contains("f.txt"));
+        assert_eq!(status(Some(&at_dav)), SyncStatus::RemoteNewer);
+        // Control: a connection with no binding never serves a probed history.
+        assert!(local_pair.files.is_empty());
+        assert!(local_pair.pending_recovery_keys.contains("pending.txt"));
+    }
+
+    /// Review on #1712 (O1, inverse): a history made before the folder was
+    /// recorded serves the GUI only when the connection opened the folder
+    /// the profile opened before the probe; a history recorded at the root
+    /// never serves `/dav/`.
+    #[test]
+    fn an_unbound_or_root_history_serves_only_its_folder_in_the_gui() {
+        let local_root = format!("/aeroftp-test/{}", uuid::Uuid::new_v4());
+        let mut legacy = SyncIndex::new(local_root.clone(), "/docs".to_string());
+        legacy.profile_id = Some("p1".to_string());
+        legacy.files.insert(
+            "f.txt".to_string(),
+            SyncIndexEntry {
+                size: 1,
+                modified: None,
+                is_dir: false,
+                uploaded_at: None,
+            },
+        );
+        save_sync_index(&legacy).unwrap();
+        let root = DavFolderTarget {
+            opened: "/".to_string(),
+            before_probe: "/".to_string(),
+        };
+        let dav = DavFolderTarget {
+            opened: "/dav/".to_string(),
+            before_probe: "/".to_string(),
+        };
+        let legacy_at_root =
+            load_gui_sync_index(&local_root, "/docs", Some("p1"), "t", Some(&root));
+        let legacy_at_dav = load_gui_sync_index(&local_root, "/docs", Some("p1"), "t", Some(&dav));
+        let mut at_root = legacy.clone();
+        at_root.dav_folder = Some("/".to_string());
+        save_sync_index(&at_root).unwrap();
+        let root_at_dav = load_gui_sync_index(&local_root, "/docs", Some("p1"), "t", Some(&dav));
+        let root_at_root = load_gui_sync_index(&local_root, "/docs", Some("p1"), "t", Some(&root));
+        remove_sync_index(&local_root, "/docs");
+        assert!(legacy_at_root.unwrap().unwrap().files.contains_key("f.txt"));
+        assert!(legacy_at_dav.unwrap().is_none_or(|i| i.files.is_empty()));
+        assert!(root_at_dav.unwrap().is_none_or(|i| i.files.is_empty()));
+        assert!(root_at_root.unwrap().unwrap().files.contains_key("f.txt"));
+    }
+    /// Review on #1712 (M18): a history refused for its Jianguoyun folder or
+    /// for its target is logged, and the line reaches the webview through
+    /// the log bridge, so it names neither path of the pair: a configured
+    /// folder can carry a token. The diagnostic itself stays.
+    #[test]
+    fn a_refused_history_is_logged_without_its_paths() {
+        #[derive(Clone)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Sink(buffer.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        let local = "/home/u/access_token=local-secret-4711";
+        let remote = "/backup/access_token=remote-secret-4712";
+        let mut index = SyncIndex::new(local.to_string(), remote.to_string());
+        index.dav_folder = Some("/dav/".to_string());
+        index.target_identity = Some("target-a".to_string());
+        let root = DavFolderTarget {
+            opened: "/".to_string(),
+            before_probe: "/".to_string(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(bind_index_to_dav_folder(Some(index.clone()), Some(&root)).is_none());
+            assert!(bind_index_to_target(Some(index), "target-b").is_none());
+        });
+        let logged = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("made in another Jianguoyun folder"),
+            "{logged}"
+        );
+        assert!(logged.contains("written for another target"), "{logged}");
+        for secret in ["local-secret-4711", "remote-secret-4712", "access_token"] {
+            assert!(!logged.contains(secret), "{secret} in {logged}");
+        }
     }
 }
 

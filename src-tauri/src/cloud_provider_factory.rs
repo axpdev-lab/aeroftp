@@ -873,24 +873,106 @@ fn profile_with_answer_for_login(
     adjusted
 }
 
-/// A GUI save uses the pinned connection's start folder. Only the profile's
-/// eligibility and written spelling matter here. A later probe can change
-/// its saved answer in either direction without moving the open connection.
-pub(crate) fn gui_dav_folder_binding(
+/// The Jianguoyun folder binding of a GUI provider connection, captured once
+/// when the connection is installed and kept with it (review on #1712). The
+/// history a GUI run reads and publishes belongs to the folder the connection
+/// opened, which no later change of the saved profile moves: an auto-lock that
+/// empties the vault cache, a profile list that cannot be read, or an overwrite
+/// that changes only the start folder all leave the open connection where it
+/// was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GuiDavFolder {
+    /// Not an old-preset Jianguoyun profile (any other protocol, a quick
+    /// connect with no saved profile): its history carries no folder binding.
+    Unbound,
+    /// The folder the connection opened, and the one the profile opened
+    /// before the probe existed, as [`dav_folder_target`] spells them.
+    Bound(crate::sync::DavFolderTarget),
+    /// A saved WebDAV profile whose binding could not be read when the
+    /// connection was installed. Its history is neither read nor published.
+    Unknown,
+}
+
+/// Refusal of a GUI history read or save whose folder binding is unknown. It
+/// names no path.
+pub(crate) const GUI_DAV_FOLDER_UNKNOWN: &str =
+    "The folder this connection opened could not be confirmed. Reconnect and sync again";
+
+impl GuiDavFolder {
+    /// The binding a GUI index save records ([`crate::sync::SyncIndex::dav_folder`]).
+    pub(crate) fn recorded(&self) -> Result<Option<String>, String> {
+        match self {
+            Self::Unbound => Ok(None),
+            Self::Bound(target) => Ok(Some(target.opened.clone())),
+            Self::Unknown => Err(GUI_DAV_FOLDER_UNKNOWN.to_string()),
+        }
+    }
+
+    /// The folder a GUI history read filters against
+    /// ([`crate::sync::bind_index_to_dav_folder`]).
+    pub(crate) fn current(&self) -> Result<Option<&crate::sync::DavFolderTarget>, String> {
+        match self {
+            Self::Unbound => Ok(None),
+            Self::Bound(target) => Ok(Some(target)),
+            Self::Unknown => Err(GUI_DAV_FOLDER_UNKNOWN.to_string()),
+        }
+    }
+}
+
+/// [`GuiDavFolder`] of a connection about to be installed with `config` for
+/// the saved profile `profile_id` of the account `user`. Reads the profile
+/// list, so it runs off the async workers.
+pub(crate) fn gui_dav_folder_at_connect(
     config: Option<&ProviderConfig>,
     profile_id: Option<&str>,
-) -> Option<String> {
-    let config = config?;
+    user: Option<i64>,
+) -> GuiDavFolder {
+    gui_dav_folder_from(config, profile_id, || {
+        let store = credential_store::CredentialStore::from_cache()
+            .ok_or_else(|| "vault not open".to_string())?;
+        crate::user_partitions::mcp_list_server_profiles(&store, user)
+    })
+}
+
+/// [`gui_dav_folder_at_connect`] over a profile list reader. Only a saved
+/// WebDAV profile reads it; a read that fails, or a list that does not hold
+/// the profile, leaves the binding unknown rather than unbound.
+pub(crate) fn gui_dav_folder_from(
+    config: Option<&ProviderConfig>,
+    profile_id: Option<&str>,
+    profiles: impl FnOnce() -> Result<Vec<serde_json::Value>, String>,
+) -> GuiDavFolder {
+    let Some(config) = config else {
+        return GuiDavFolder::Unbound;
+    };
     if config.provider_type != ProviderType::WebDav {
-        return None;
+        return GuiDavFolder::Unbound;
     }
-    let id = profile_id.map(str::trim).filter(|id| !id.is_empty())?;
-    let store = credential_store::CredentialStore::from_cache()?;
-    let profiles = crate::user_partitions::mcp_list_server_profiles(&store, None).ok()?;
-    let profile = profiles
+    let Some(id) = profile_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return GuiDavFolder::Unbound;
+    };
+    let Ok(profiles) = profiles() else {
+        return GuiDavFolder::Unknown;
+    };
+    let Some(profile) = profiles
         .iter()
-        .find(|candidate| candidate.get("id").and_then(|v| v.as_str()) == Some(id))?;
-    live_dav_folder(profile, config.initial_path.as_deref())
+        .find(|candidate| candidate.get("id").and_then(|v| v.as_str()) == Some(id))
+    else {
+        return GuiDavFolder::Unknown;
+    };
+    if !crate::jianguoyun_dav_folder::needs_probe(profile) {
+        return GuiDavFolder::Unbound;
+    }
+    match (
+        dav_folder_target(profile),
+        live_dav_folder(profile, config.initial_path.as_deref()),
+    ) {
+        (Some(target), Some(opened)) => GuiDavFolder::Bound(crate::sync::DavFolderTarget {
+            opened,
+            before_probe: target.before_probe,
+        }),
+        _ => GuiDavFolder::Unknown,
+    }
 }
 
 /// Match the spelling used by `dav_folder_target`. An unset root opens the
