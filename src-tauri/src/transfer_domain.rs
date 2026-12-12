@@ -145,6 +145,19 @@ pub fn transfer_error_from_failure(failure: &TransferFailure) -> TransferError {
 
 /// Central adapter: typed DAG error → domain failure with redacted message.
 pub fn transfer_failure_from_transfer_error(error: &TransferError) -> TransferFailure {
+    // SessionUnconfirmed becomes TransferErrorKind::Unknown on the way into
+    // the DAG, and the reverse map cannot see the original kind. The sentence
+    // is the remaining signal: rebuilding "Transfer failed" would hide that
+    // the file may already be stored.
+    let unconfirmed =
+        user_facing_transfer_failure_message(&TransferFailureKind::SessionUnconfirmed);
+    if error.message == unconfirmed {
+        return TransferFailure::new(
+            TransferFailureKind::SessionUnconfirmed,
+            unconfirmed.to_string(),
+            false,
+        );
+    }
     let kind = transfer_failure_kind_from_error_kind(error.kind);
     let retryable = !matches!(error.retry, RetryDirective::Never)
         && !matches!(
@@ -438,6 +451,23 @@ mod tests {
         );
         assert_eq!(restored.retry, crate::transfer_dag::RetryDirective::Never);
         assert!(!restored.idempotent);
+    }
+
+    #[test]
+    fn an_unconfirmed_session_round_trips_with_its_instruction() {
+        let sentence = super::user_facing_transfer_failure_message(
+            &super::TransferFailureKind::SessionUnconfirmed,
+        );
+        let failure = super::TransferFailure::new(
+            super::TransferFailureKind::SessionUnconfirmed,
+            sentence.to_string(),
+            false,
+        );
+        let restored = super::transfer_error_from_failure(&failure);
+        let back = super::transfer_failure_from_transfer_error(&restored);
+        assert_eq!(back.kind, super::TransferFailureKind::SessionUnconfirmed);
+        assert_eq!(back.message, sentence);
+        assert!(!back.retryable);
     }
 
     use super::*;

@@ -1880,8 +1880,9 @@ pub async fn execute_single_file_dag_with(
                     // A handle the provider has already closed (the restart hint,
                     // on the first failure as well as after a resume) cannot be
                     // reused, so the record is dropped and the next try opens a
-                    // fresh session. An unconfirmed finish does not carry that
-                    // hint and is kept for reconciliation.
+                    // fresh session. An unconfirmed finish is dropped the same
+                    // way and is not aborted: keeping the receipts would restore
+                    // the handle and send finish again.
                     let aborted = on_failure == MultipartFailure::Abort
                         && abort_open_session(multipart_state.as_deref(), &provider).await;
                     let mut checkpoint = checkpoint.lock().expect("checkpoint mutex poisoned");
@@ -1972,15 +1973,20 @@ pub async fn execute_single_file_dag(
 ///
 /// `scope` is set only when the node context makes it certain (File for the
 /// single-stream transfer core / commit; Part for multipart part nodes).
-/// Drop the durable multipart record when this attempt will not resume it.
+/// Drop the durable multipart record when this attempt must not resume it.
 ///
 /// `aborted` is a confirmed provider abort. A failure that names
 /// [`crate::providers::MULTIPART_RESTART_UPLOAD_HINT`] means the handle is
 /// already unusable, including on the first attempt: keeping it would restore
-/// a session the provider has closed. An unconfirmed finish does not carry
-/// the hint and stays for reconciliation.
+/// a session the provider has closed. An unconfirmed finish
+/// ([`crate::providers::was_applied`]) is removed too, without an abort, so
+/// the next run cannot restore the handle and send finish again, and a later
+/// scavenger cannot cancel a session that may already have stored the file.
+/// A plain part failure stays resumable.
 fn drop_multipart_checkpoint(aborted: bool, failure: Option<&ProviderError>) -> bool {
-    aborted || failure.is_some_and(crate::providers::is_unresumable_multipart_handle_error)
+    aborted
+        || failure.is_some_and(crate::providers::is_unresumable_multipart_handle_error)
+        || failure.is_some_and(crate::providers::was_applied)
 }
 
 fn record_failure(
@@ -2249,12 +2255,112 @@ mod tests {
             "finish was answered 500, which does not say whether it was applied: list its versions again before trying again"
                 .into(),
         );
-        assert!(!drop_multipart_checkpoint(false, Some(&unconfirmed)));
+        assert!(drop_multipart_checkpoint(false, Some(&unconfirmed)));
         let left_open = ProviderError::TransferFailed(
             "the session could not be cancelled and was left open".into(),
         );
         assert!(!drop_multipart_checkpoint(false, Some(&left_open)));
         assert!(drop_multipart_checkpoint(true, None));
+    }
+
+    /// A finish that may already have stored the file, and a finish the
+    /// provider has already closed, must not come back as a resumed session.
+    /// The next run opens a new one and uploads the part again. A plain part
+    /// failure still resumes; that case is
+    /// `resumed_multipart_upload_attests_only_reuploaded_parts_on_the_wire`.
+    #[tokio::test]
+    async fn an_unconfirmed_or_closed_finish_is_not_resumed() {
+        async fn run(error: ProviderError) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let local = dir.path().join("source.bin");
+            std::fs::write(&local, b"0123456789abcdefghij").expect("write source");
+            let begins = Arc::new(AtomicU64::new(0));
+            let parts = Arc::new(AtomicU64::new(0));
+            let aborted = Arc::new(StdMutex::new(false));
+            let completed = Arc::new(StdMutex::new(false));
+            let mock = SlowMockProvider::new(
+                Arc::new(StdMutex::new(false)),
+                Arc::new(StdMutex::new(false)),
+            )
+            .with_multipart_state(
+                Arc::clone(&completed),
+                Arc::clone(&aborted),
+                Arc::clone(&parts),
+            )
+            .counting_begins(Arc::clone(&begins))
+            .fail_next_complete(error);
+            let arc: SharedProvider = Arc::new(Mutex::new(Some(
+                Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+            )));
+            let caps = TransferCapabilities {
+                multipart_upload: Capability::Supported,
+                preferred_chunk_size: Some(10),
+                multipart_threshold: 0,
+                max_chunk_slots: Some(1),
+                ..TransferCapabilities::default()
+            };
+            let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20);
+            assert!(
+                built.profile.upload_parts > 1,
+                "one part never opens a session"
+            );
+            let first = execute_single_file_dag(
+                &built,
+                Arc::clone(&arc),
+                "/remote.bin".to_string(),
+                local.to_string_lossy().to_string(),
+                None,
+                None,
+                Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+                Arc::new(AtomicU64::new(20)),
+                20,
+                Some(CancellationToken::new()),
+                test_checkpoint_store(dir.path()),
+            )
+            .await;
+            assert!(first.is_err(), "the scripted finish must fail");
+            assert!(!*aborted.lock().unwrap(), "the session must not be aborted");
+            let second = execute_single_file_dag(
+                &built,
+                arc,
+                "/remote.bin".to_string(),
+                local.to_string_lossy().to_string(),
+                None,
+                None,
+                Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+                Arc::new(AtomicU64::new(20)),
+                20,
+                Some(CancellationToken::new()),
+                test_checkpoint_store(dir.path()),
+            )
+            .await;
+            assert!(
+                second.is_ok(),
+                "the next run starts a new session: {second:?}"
+            );
+            assert_eq!(
+                begins.load(Ordering::SeqCst),
+                2,
+                "the old handle was restored"
+            );
+            assert_eq!(
+                parts.load(Ordering::SeqCst),
+                built.profile.upload_parts as u64 * 2,
+                "the old receipts were reused"
+            );
+            assert!(!*aborted.lock().unwrap());
+        }
+
+        run(crate::providers::applied_unconfirmed(
+            "finish was answered 500, which does not say whether it was applied: list its versions again before trying again"
+                .into(),
+        ))
+        .await;
+        run(ProviderError::TransferFailed(format!(
+            "the session was cancelled; {}",
+            crate::providers::MULTIPART_RESTART_UPLOAD_HINT
+        )))
+        .await;
     }
 
     #[test]
@@ -3533,6 +3639,11 @@ mod tests {
         /// before it returns, so "the cancel lands while a part is in flight"
         /// is a fact of the call order rather than a wall-clock race.
         cancel_during_part: Option<CancellationToken>,
+        /// How many times this provider opened a session. A resumed handle
+        /// must not increment it.
+        begin_calls: Arc<AtomicU64>,
+        /// Returned from the next `complete_multipart_upload`, once.
+        complete_error: Option<ProviderError>,
     }
 
     impl SlowMockProvider {
@@ -3548,6 +3659,8 @@ mod tests {
                 multipart_part_started: Arc::new(AtomicU64::new(0)),
                 multipart_failing_parts: Arc::new(StdMutex::new(std::collections::HashSet::new())),
                 cancel_during_part: None,
+                begin_calls: Arc::new(AtomicU64::new(0)),
+                complete_error: None,
             }
         }
 
@@ -3575,6 +3688,16 @@ mod tests {
             failing: Arc<StdMutex<std::collections::HashSet<u32>>>,
         ) -> Self {
             self.multipart_failing_parts = failing;
+            self
+        }
+
+        fn counting_begins(mut self, begin_calls: Arc<AtomicU64>) -> Self {
+            self.begin_calls = begin_calls;
+            self
+        }
+
+        fn fail_next_complete(mut self, error: ProviderError) -> Self {
+            self.complete_error = Some(error);
             self
         }
     }
@@ -3655,6 +3778,7 @@ mod tests {
             _content_type: Option<&str>,
             _local_source_path: Option<&str>,
         ) -> Result<MultipartHandle, ProviderError> {
+            self.begin_calls.fetch_add(1, Ordering::SeqCst);
             Ok(MultipartHandle {
                 upload_id: "mock-upload".to_string(),
                 remote_path: remote_path.to_string(),
@@ -3691,6 +3815,9 @@ mod tests {
             _handle: MultipartHandle,
             _parts: Vec<UploadedPart>,
         ) -> Result<(), ProviderError> {
+            if let Some(error) = self.complete_error.take() {
+                return Err(error);
+            }
             *self.multipart_completed.lock().unwrap() = true;
             Ok(())
         }
