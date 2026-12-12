@@ -752,6 +752,10 @@ enum SingleFileProbe {
     NotAFile,
     /// Every answer was over the discovery cap and none named the resource.
     TooLarge,
+    /// The server confirmed a file at the exact URL, but no HEAD gave its
+    /// size: the connect ends here, never on another resource such as the
+    /// collection form of that URL (review on #1712, D1).
+    FileWithoutSize,
 }
 
 /// What a HEAD of a single-file URL reports
@@ -2311,11 +2315,16 @@ impl WebDavProvider {
     /// path (`/dav`), the path relative to it (`dav`) is that URL itself, so
     /// a row for the root would pass for its `dav` child.
     fn href_names(&self, href: &str, answered_from: &str, path: &str) -> bool {
-        let own = self.build_url(path);
-        let Some(resolved) = Self::href_of_our_origin(href, answered_from, &own) else {
+        Self::href_names_url(href, answered_from, &self.build_url(path))
+    }
+
+    /// [`Self::href_names`] for a request URL as it was sent: the exact
+    /// configured URL of a single-file probe, which has no trailing slash.
+    fn href_names_url(href: &str, answered_from: &str, own: &str) -> bool {
+        let Some(resolved) = Self::href_of_our_origin(href, answered_from, own) else {
             return false;
         };
-        let request_path = Self::dav_path_segments(Self::url_path_component(&own), &[]);
+        let request_path = Self::dav_path_segments(Self::url_path_component(own), &[]);
         Self::dav_path_segments(resolved.as_str(), &request_path) == request_path
     }
 
@@ -2371,7 +2380,9 @@ impl WebDavProvider {
     async fn probe_single_file(&self) -> Option<RemoteEntry> {
         match self.single_file_probe().await {
             SingleFileProbe::File(entry) => Some(*entry),
-            SingleFileProbe::NotAFile | SingleFileProbe::TooLarge => None,
+            SingleFileProbe::NotAFile
+            | SingleFileProbe::TooLarge
+            | SingleFileProbe::FileWithoutSize => None,
         }
     }
 
@@ -2406,7 +2417,7 @@ impl WebDavProvider {
                 </d:prop>
             </d:propfind>"#;
         match self.single_file_propfind(FULL).await {
-            Ok(Some(xml)) => match Self::extract_single_file_entry(&xml, url_path) {
+            Ok(Some((xml, _))) => match Self::extract_single_file_entry(&xml, url_path) {
                 Some(entry) => SingleFileProbe::File(Box::new(entry)),
                 None => SingleFileProbe::NotAFile,
             },
@@ -2416,34 +2427,41 @@ impl WebDavProvider {
             // or with a failed propstat, identifies nothing. A confirmed file
             // takes its size, date and type from a HEAD of the same URL, as
             // the type-only answer carries none: without a length the file
-            // is not opened, rather than shown empty (review on #1712, M09).
+            // is not opened, rather than shown empty (review on #1712, M09),
+            // and the connect ends (D1). A type counts only for the resource
+            // its href names: the exact URL, resolved against the URL that
+            // answered, of this server's origin (D2).
             Err(()) => match self.single_file_propfind(TYPE_ONLY).await {
-                Ok(Some(xml)) => match confirmed_resourcetype(&xml) {
-                    Some((CONFIRMED_COLLECTION, _)) => SingleFileProbe::NotAFile,
-                    Some((CONFIRMED_FILE, _)) => {
-                        match (
-                            Self::extract_single_file_entry(&xml, url_path),
-                            self.single_file_head().await,
-                        ) {
-                            (Some(mut entry), Some(head)) => {
-                                entry.size = head.size;
-                                entry.modified = head.modified;
-                                entry.mime_type = head.mime_type;
-                                match head.etag {
-                                    Some(etag) => {
-                                        entry.metadata.insert("etag".to_string(), etag);
+                Ok(Some((xml, answered_from))) => {
+                    match confirmed_resourcetype(&xml).filter(|(_, href)| {
+                        Self::href_names_url(href, &answered_from, &self.config.url)
+                    }) {
+                        Some((CONFIRMED_COLLECTION, _)) => SingleFileProbe::NotAFile,
+                        Some((CONFIRMED_FILE, _)) => {
+                            match (
+                                Self::extract_single_file_entry(&xml, url_path),
+                                self.single_file_head().await,
+                            ) {
+                                (Some(mut entry), Some(head)) => {
+                                    entry.size = head.size;
+                                    entry.modified = head.modified;
+                                    entry.mime_type = head.mime_type;
+                                    match head.etag {
+                                        Some(etag) => {
+                                            entry.metadata.insert("etag".to_string(), etag);
+                                        }
+                                        None => {
+                                            entry.metadata.remove("etag");
+                                        }
                                     }
-                                    None => {
-                                        entry.metadata.remove("etag");
-                                    }
+                                    SingleFileProbe::File(Box::new(entry))
                                 }
-                                SingleFileProbe::File(Box::new(entry))
+                                _ => SingleFileProbe::FileWithoutSize,
                             }
-                            _ => SingleFileProbe::TooLarge,
                         }
+                        _ => SingleFileProbe::TooLarge,
                     }
-                    _ => SingleFileProbe::TooLarge,
-                },
+                }
                 Ok(None) | Err(()) => SingleFileProbe::TooLarge,
             },
         }
@@ -2492,7 +2510,7 @@ impl WebDavProvider {
     async fn single_file_propfind(
         &self,
         propfind_body: &'static str,
-    ) -> Result<Option<String>, ()> {
+    ) -> Result<Option<(String, String)>, ()> {
         self.bounded_propfind_at(&self.config.url, propfind_body)
             .await
     }
@@ -2511,20 +2529,26 @@ impl WebDavProvider {
             </d:propfind>"#;
         let collection = self.build_url("/");
         // Only a confirmed collection counts: any 2xx, or another reply over
-        // the cap, does not make the URL a folder (review on #1712, M09).
-        matches!(
-            self.bounded_propfind_at(&collection, TYPE_ONLY).await,
-            Ok(Some(xml)) if matches!(confirmed_resourcetype(&xml), Some((CONFIRMED_COLLECTION, _)))
-        )
+        // the cap, does not make the URL a folder (review on #1712, M09),
+        // nor does a collection the answer names for another resource (D2).
+        match self.bounded_propfind_at(&collection, TYPE_ONLY).await {
+            Ok(Some((xml, answered_from))) => matches!(
+                confirmed_resourcetype(&xml),
+                Some((CONFIRMED_COLLECTION, href))
+                    if Self::href_names_url(&href, &answered_from, &collection)
+            ),
+            _ => false,
+        }
     }
 
     /// One Depth 0 PROPFIND of `url` with `propfind_body`, read as
-    /// [`Self::single_file_propfind`] reads it.
+    /// [`Self::single_file_propfind`] reads it: the body and the URL that
+    /// answered (after any redirect), which a relative href resolves against.
     async fn bounded_propfind_at(
         &self,
         url: &str,
         propfind_body: &'static str,
-    ) -> Result<Option<String>, ()> {
+    ) -> Result<Option<(String, String)>, ()> {
         let mut builder = self
             .bounded(
                 self.client.request(webdav_methods::propfind(), url),
@@ -2555,8 +2579,9 @@ impl WebDavProvider {
 
         // Bounded like the probe body: never buffered whole; an oversized
         // reply is told apart from one that could not be read.
+        let answered_from = response.url().to_string();
         match read_discovery_body(response).await {
-            Ok(xml) => Ok(Some(xml)),
+            Ok(xml) => Ok(Some((xml, answered_from))),
             Err(error) if is_discovery_body_too_large(&error) => Err(()),
             Err(_) => Ok(None),
         }
@@ -6467,6 +6492,11 @@ impl StorageProvider for WebDavProvider {
             SingleFileProbe::TooLarge => {
                 return Err(ProviderError::ServerError(format!(
                     "{DISCOVERY_BODY_TOO_LARGE}: the server URL could not be identified as a file or a folder"
+                )));
+            }
+            SingleFileProbe::FileWithoutSize => {
+                return Err(ProviderError::ServerError(format!(
+                    "{DISCOVERY_BODY_TOO_LARGE}: the server URL is a file whose size the server does not report"
                 )));
             }
         };
@@ -13232,8 +13262,10 @@ exit 1
     /// single-file mode only when that answer confirms a file and a HEAD
     /// gives its real size and date. An answer that confirms no type (none
     /// returned, a failed propstat, over the cap again) or a file whose size
-    /// is unknown fails with the size limit, not the 404. A folder opens
-    /// only when its collection form confirms a collection. The file name,
+    /// is unknown fails with the size limit, not the 404, without asking
+    /// the collection form (D1). A type counts only for the resource its
+    /// href names (D2). A folder opens only when its collection form
+    /// confirms a collection for itself. The file name,
     /// the last URL segment (a share token on some servers), never reaches
     /// the log.
     #[tokio::test]
@@ -13243,14 +13275,27 @@ exit 1
         #[derive(Clone, Copy, Debug)]
         enum TypeOnly {
             File,
+            /// A file confirmed under an equivalent spelling of its href.
+            FileEncoded,
+            /// A file confirmed for another resource of the server.
+            FileOther,
+            /// A file confirmed for the same path on another origin.
+            FileOtherOrigin,
             NoType,
             Failed,
             Oversized,
         }
         #[derive(Clone, Copy, Debug)]
+        enum Head {
+            Sized,
+            Missing,
+        }
+        #[derive(Clone, Copy, Debug)]
         enum Folder {
             Missing,
             Confirmed,
+            /// A collection confirmed for another resource of the server.
+            Other,
             Unconfirmed,
             Oversized,
         }
@@ -13275,20 +13320,21 @@ exit 1
         const OVER: usize = DISCOVERY_PROPFIND_BODY_CAP + 1;
         async fn connect_to(
             type_only: TypeOnly,
-            head: bool,
+            head: Head,
             folder: Folder,
-        ) -> (Result<(), ProviderError>, Option<RemoteEntry>) {
-            let app =
-                axum::Router::new().fallback(axum::routing::any(
-                    move |method: axum::http::Method,
-                          uri: axum::http::Uri,
-                          body: axum::body::Bytes| async move {
+        ) -> (Result<(), ProviderError>, Option<RemoteEntry>, usize) {
+            let other_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = other_requests.clone();
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+                    let counted = counted.clone();
+                    async move {
                         let full = String::from_utf8_lossy(&body).contains("getcontentlength");
                         let path = uri.path().to_string();
                         if path == FILE {
                             if method == axum::http::Method::HEAD {
-                                return if head {
-                                    (
+                                return match head {
+                                    Head::Sized => (
                                         [
                                             (axum::http::header::CONTENT_LENGTH, "60630"),
                                             (
@@ -13298,9 +13344,10 @@ exit 1
                                         ],
                                         vec![0u8; 60630],
                                     )
-                                        .into_response()
-                                } else {
-                                    axum::http::StatusCode::NOT_FOUND.into_response()
+                                        .into_response(),
+                                    Head::Missing => {
+                                        axum::http::StatusCode::NOT_FOUND.into_response()
+                                    }
                                 };
                             }
                             let typed = "<d:resourcetype/>";
@@ -13312,6 +13359,21 @@ exit 1
                                 OVER,
                             )),
                             (false, TypeOnly::File) => streamed(doc(FILE, typed, "200 OK", 0)),
+                            (false, TypeOnly::FileEncoded) => streamed(doc(
+                                "/77YnXboS/share%2Dtoken%2D4711",
+                                typed,
+                                "200 OK",
+                                0,
+                            )),
+                            (false, TypeOnly::FileOther) => {
+                                streamed(doc("/77YnXboS/other", typed, "200 OK", 0))
+                            }
+                            (false, TypeOnly::FileOtherOrigin) => streamed(doc(
+                                &format!("http://other.example{FILE}"),
+                                typed,
+                                "200 OK",
+                                0,
+                            )),
                             (false, TypeOnly::NoType) => {
                                 streamed(doc(FILE, "<d:displayname>x</d:displayname>", "200 OK", 0))
                             }
@@ -13320,10 +13382,14 @@ exit 1
                             }
                         };
                         }
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let collection = "<d:resourcetype><d:collection/></d:resourcetype>";
                         match folder {
                             Folder::Missing => axum::http::StatusCode::NOT_FOUND.into_response(),
                             Folder::Confirmed => streamed(doc(&path, collection, "200 OK", 0)),
+                            Folder::Other => {
+                                streamed(doc("/77YnXboS/other/", collection, "200 OK", 0))
+                            }
                             Folder::Unconfirmed => streamed(doc(
                                 &path,
                                 "<d:displayname>x</d:displayname>",
@@ -13332,8 +13398,9 @@ exit 1
                             )),
                             Folder::Oversized => streamed(doc(&path, collection, "200 OK", OVER)),
                         }
-                    },
-                ));
+                    }
+                },
+            ));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
@@ -13343,7 +13410,111 @@ exit 1
                 WebDavProvider::new(test_config(&format!("http://{addr}{FILE}"))).unwrap();
             let connected = provider.connect().await;
             server.abort();
-            (connected, provider.single_file_mode.clone())
+            (
+                connected,
+                provider.single_file_mode.clone(),
+                other_requests.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        }
+        /// [`connect_to`] with a type-only answer that confirms the file and
+        /// a HEAD answered 200 without a `Content-Length`, which hyper never
+        /// sends: a raw HTTP/1.1 server, one request per connection.
+        async fn connect_without_length(
+            folder: Folder,
+        ) -> (Result<(), ProviderError>, Option<RemoteEntry>, usize) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            fn reply(status: &str, body: &str) -> String {
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let other_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = other_requests.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let counted = counted.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let head_end = loop {
+                            let n = socket.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break at + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        while buf.len() < head_end + length {
+                            let n = socket.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                        let mut words = head.split_whitespace();
+                        let method = words.next().unwrap_or("").to_string();
+                        let path = words.next().unwrap_or("").to_string();
+                        let answer = if path == FILE && method == "HEAD" {
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string()
+                        } else if path == FILE && body.contains("getcontentlength") {
+                            reply(
+                                "207 Multi-Status",
+                                &doc(
+                                    FILE,
+                                    "<d:resourcetype/><d:getcontentlength>60630</d:getcontentlength>",
+                                    "200 OK",
+                                    OVER,
+                                ),
+                            )
+                        } else if path == FILE {
+                            reply(
+                                "207 Multi-Status",
+                                &doc(FILE, "<d:resourcetype/>", "200 OK", 0),
+                            )
+                        } else {
+                            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            match folder {
+                                Folder::Confirmed => reply(
+                                    "207 Multi-Status",
+                                    &doc(
+                                        &path,
+                                        "<d:resourcetype><d:collection/></d:resourcetype>",
+                                        "200 OK",
+                                        0,
+                                    ),
+                                ),
+                                _ => reply("404 Not Found", ""),
+                            }
+                        };
+                        let _ = socket.write_all(answer.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            let mut provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}{FILE}"))).unwrap();
+            let connected = provider.connect().await;
+            server.abort();
+            (
+                connected,
+                provider.single_file_mode.clone(),
+                other_requests.load(std::sync::atomic::Ordering::SeqCst),
+            )
         }
         fn assert_size_limit(connected: Result<(), ProviderError>, case: &str) {
             let error = connected.expect_err(case).to_string();
@@ -13371,32 +13542,57 @@ exit 1
             .finish();
         let log_guard = tracing::subscriber::set_default(subscriber);
 
-        // A confirmed file opens with the size and date its HEAD gives.
-        let (connected, single) = connect_to(TypeOnly::File, true, Folder::Missing).await;
-        assert!(connected.is_ok(), "{connected:?}");
-        let entry = single.expect("the file opens in single-file mode");
-        assert_eq!(entry.size, 60630);
-        assert_eq!(
-            entry.modified.as_deref(),
-            Some("Tue, 01 Dec 2026 10:00:00 GMT")
-        );
-        // No answer that identifies the resource: the size limit.
-        for type_only in [TypeOnly::Oversized, TypeOnly::NoType, TypeOnly::Failed] {
-            let (connected, single) = connect_to(type_only, true, Folder::Missing).await;
+        // A confirmed file opens with the size and date its HEAD gives,
+        // under its href as written or in an equivalent spelling.
+        for type_only in [TypeOnly::File, TypeOnly::FileEncoded] {
+            let (connected, single, _) = connect_to(type_only, Head::Sized, Folder::Missing).await;
+            assert!(connected.is_ok(), "{type_only:?}: {connected:?}");
+            let entry = single.expect("the file opens in single-file mode");
+            assert_eq!(entry.size, 60630);
+            assert_eq!(
+                entry.modified.as_deref(),
+                Some("Tue, 01 Dec 2026 10:00:00 GMT")
+            );
+        }
+        // No answer that identifies the resource: the size limit. A type
+        // the answer names for another resource, here or on another origin,
+        // identifies nothing (D2).
+        for type_only in [
+            TypeOnly::Oversized,
+            TypeOnly::NoType,
+            TypeOnly::Failed,
+            TypeOnly::FileOther,
+            TypeOnly::FileOtherOrigin,
+        ] {
+            let (connected, single, _) = connect_to(type_only, Head::Sized, Folder::Missing).await;
             assert!(single.is_none(), "{type_only:?}");
             assert_size_limit(connected, &format!("{type_only:?}"));
         }
         // A confirmed file whose size the server does not give is not
-        // opened as an empty one.
-        let (connected, single) = connect_to(TypeOnly::File, false, Folder::Missing).await;
-        assert!(single.is_none());
-        assert_size_limit(connected, "no HEAD");
-        // The collection form opens a folder only when it confirms one.
-        let (connected, single) = connect_to(TypeOnly::Oversized, true, Folder::Confirmed).await;
+        // opened as an empty one, and the connect ends there: never on the
+        // collection form of its URL, even one that answers (D1).
+        for folder in [Folder::Missing, Folder::Confirmed] {
+            for (head, (connected, single, asked)) in [
+                (
+                    "404",
+                    connect_to(TypeOnly::File, Head::Missing, folder).await,
+                ),
+                ("no length", connect_without_length(folder).await),
+            ] {
+                let case = format!("HEAD {head}, {folder:?}");
+                assert!(single.is_none(), "{case}: {single:?}");
+                assert_size_limit(connected, &case);
+                assert_eq!(asked, 0, "{case}: no request to the collection form");
+            }
+        }
+        // The collection form opens a folder only when it confirms one for
+        // itself, when the type at the exact URL stays unknown.
+        let (connected, single, _) =
+            connect_to(TypeOnly::Oversized, Head::Sized, Folder::Confirmed).await;
         assert!(connected.is_ok(), "{connected:?}");
         assert!(single.is_none(), "a folder is no single file");
-        for folder in [Folder::Unconfirmed, Folder::Oversized] {
-            let (connected, _) = connect_to(TypeOnly::Oversized, true, folder).await;
+        for folder in [Folder::Unconfirmed, Folder::Oversized, Folder::Other] {
+            let (connected, _, _) = connect_to(TypeOnly::Oversized, Head::Sized, folder).await;
             assert_size_limit(connected, &format!("{folder:?}"));
         }
         drop(log_guard);

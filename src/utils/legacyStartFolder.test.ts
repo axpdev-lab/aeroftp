@@ -284,6 +284,28 @@ describe('resolveSavedKeepWritten', () => {
         expect(sameEndpoint(anonymous, connectEndpoint({ host: 'https://dav.jianguoyun.com/dav', username: 'a@b.c', options: { anonymous: true } }))).toBe(true);
     });
 
+    it('reads the anonymous option as the provider reads it, `true` or `"true"`, in both directions (review on #1712, D4)', async () => {
+        const at = (anonymous: unknown) => connectEndpoint({ server: 'https://dav.jianguoyun.com/dav', username: 'a@b.c', options: anonymous === undefined ? {} : { anonymous } });
+        const on: unknown[] = [true, 'true'];
+        const off: unknown[] = [false, 'false', undefined];
+        for (const value of on) expect(at(value).anonymous, String(value)).toBe(true);
+        for (const value of off) expect(at(value).anonymous, String(value)).toBe(false);
+        // An anonymous profile, either spelling, is never the authenticated
+        // connect's endpoint, nor the other way round; the settle gave no
+        // answer, so only the stored one could open `/dav/`.
+        for (const saved of on) {
+            for (const connect of off) {
+                const profile = { ...davProfile, options: { anonymous: saved } as unknown as { anonymous?: boolean }, jianguoyunDavFolder: 'present' as const };
+                await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [profile] }, at(connect)), `${saved} <- ${connect}`).resolves.toBe(false);
+                const reverse = { ...davProfile, options: (connect === undefined ? {} : { anonymous: connect }) as unknown as { anonymous?: boolean }, jianguoyunDavFolder: 'present' as const };
+                await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [reverse] }, at(saved)), `${connect} <- ${saved}`).resolves.toBe(false);
+            }
+        }
+        // Same mode in either spelling: one endpoint, the stored answer holds.
+        const stored = { ...davProfile, options: { anonymous: 'true' } as unknown as { anonymous?: boolean }, jianguoyunDavFolder: 'present' as const };
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [stored] }, at(true))).resolves.toBe(true);
+    });
+
     it('reads a trailing slash on the collection path as the same endpoint, in both directions', async () => {
         // The WebDAV builder trims trailing slashes, so `/dav` and `/dav/`
         // open one collection: the stored answer is read for either spelling.
@@ -386,11 +408,11 @@ describe('the GUI connects', () => {
     // written put a hosted Nextcloud root in one spelling and the overlay
     // folder in another.
     const CONNECTS = [
-        { template: 'qcTemplateResolved', input: 'providerStartFolder', start: 'resolvedRemoteDir', params: 'effectiveParams', bound: 'qcBound' },
-        { template: 'templateResolved', input: 'savedProviderStartFolder', start: 'resolvedSavedInitialPath', params: 'normalizedParams', bound: 'savedBound' },
+        { template: 'qcTemplateResolved', input: 'providerStartFolder', start: 'resolvedRemoteDir', params: 'effectiveParams', bound: 'qcBound', profileStart: 'qcTemplateResolved' },
+        { template: 'templateResolved', input: 'savedProviderStartFolder', start: 'resolvedSavedInitialPath', params: 'normalizedParams', bound: 'savedBound', profileStart: 'initialPath ?? null' },
     ];
 
-    it.each(CONNECTS)('reads the start folder through startAndScope ($start)', ({ template, input, start, params, bound }) => {
+    it.each(CONNECTS)('reads the start folder through startAndScope ($start)', ({ template, input, start, params, bound, profileStart }) => {
         const at = appSource.indexOf(`const ${template} = ${input};`);
         expect(at, template).toBeGreaterThan(0);
         const call = appSource.indexOf('buildProviderParams(', at);
@@ -401,13 +423,15 @@ describe('the GUI connects', () => {
         // The keep-written answer is resolved by the shared helper, which
         // probes the saved profile's server before reading the profile list.
         expect(block).toMatch(new RegExp(`${bound} = await .*resolveSavedKeepWritten\\(${params}\\.savedServerId`));
-        expect(block).toContain(`buildProviderParams(${params}, ${start}`);
+        // The profile's start folder this connect read goes with it, apart
+        // from the folder it opens (review on #1712, D5).
+        expect(block).toContain(`buildProviderParams({ ...${params}, profileStart: ${profileStart} }, ${start}`);
     });
 
     it('opens every other connect on a folder a session already had', () => {
         // The other callers reconnect to the folder a live or restored tab
         // stood in, which was opened through startAndScope.
-        const args = [...appSource.matchAll(/buildProviderParams\(\s*(\w+),\s*([^,)]+)/g)].map(m => m[2].trim());
+        const args = [...appSource.matchAll(/buildProviderParams\(\s*(\w+|\{ \.\.\.\w+, profileStart: [^}]+\}),\s*([^,)]+)/g)].map(m => m[2].trim());
         expect(args.sort()).toEqual([
             'currentRemotePath || null',
             'resolvedRemoteDir',

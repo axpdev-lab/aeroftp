@@ -8496,6 +8496,9 @@ const App: React.FC = () => {
       protocol,
       provider_id: effectiveParams.providerId || null,
       profile_id: effectiveParams.savedServerId || null,
+      // The profile's start folder as the read that decided this connect saw
+      // it, apart from `initial_path`, the folder it opens (review on #1712, D5).
+      profile_start: effectiveParams.savedServerId ? (effectiveParams.profileStart ?? null) : null,
       server: effectiveParams.server,
       port: effectiveParams.port,
       username: effectiveParams.username,
@@ -8507,7 +8510,7 @@ const App: React.FC = () => {
       region: s3Location.signingRegion,
       endpoint: s3Location.endpoint,
       path_style: effectiveParams.options?.pathStyle,
-      anonymous: effectiveParams.options?.anonymous || false,
+      anonymous: loadedOptionOn(effectiveParams.options, 'anonymous'),
       storage_class: effectiveParams.options?.storage_class || null,
       sse_mode: effectiveParams.options?.sse_mode || null,
       sse_kms_key_id: effectiveParams.options?.sse_kms_key_id || null,
@@ -9594,7 +9597,7 @@ const App: React.FC = () => {
           effectiveParams.server,
           qcBound,
         ).start;
-        const providerPayload = await buildProviderParams(effectiveParams, resolvedRemoteDir, undefined, heldProbeToken);
+        const providerPayload = await buildProviderParams({ ...effectiveParams, profileStart: qcTemplateResolved }, resolvedRemoteDir, undefined, heldProbeToken);
         effectiveParams = providerPayload.effectiveParams;
         setConnectionParams(effectiveParams);
         const providerParams = providerPayload.providerParams;
@@ -22531,7 +22534,7 @@ const App: React.FC = () => {
                         normalizedParams.server,
                         savedBound,
                     ).start;
-                    const providerPayload = await connectScope.step(() => buildProviderParams(normalizedParams, resolvedSavedInitialPath, connectScope, savedHeldProbeToken));
+                    const providerPayload = await connectScope.step(() => buildProviderParams({ ...normalizedParams, profileStart: initialPath ?? null }, resolvedSavedInitialPath, connectScope, savedHeldProbeToken));
                     const connectedParams = providerPayload.effectiveParams;
                     const providerParams = providerPayload.providerParams;
 

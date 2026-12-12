@@ -1,6 +1,6 @@
 import type { ServerProfile } from '../types';
 import { CONNECT_CANCELLED_MARKER, isConnectCancelledError } from './connectCancel';
-import { loadedWebdavScheme } from './profileSecurity';
+import { loadedOptionOn, loadedWebdavScheme } from './profileSecurity';
 import { expandUsernameInPath } from './usernameTemplate';
 
 /** Hosted Nextcloud presets whose WebDAV root profiles saved as start folder. */
@@ -205,7 +205,9 @@ export const connectEndpoint = (
     port: source.port ?? null,
     scheme: loadedWebdavScheme(source.options) ?? null,
     username: source.username ?? null,
-    anonymous: (source.options as { anonymous?: unknown } | null | undefined)?.anonymous === true,
+    // As the loader and the provider read the option: `true` or `"true"`,
+    // under every spelling (review on #1712, D4).
+    anonymous: loadedOptionOn(source.options, 'anonymous'),
 });
 
 /**

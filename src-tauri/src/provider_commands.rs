@@ -2012,6 +2012,13 @@ pub struct ProviderConnectionParams {
     /// legacy singleton. Absent for unsaved / ad-hoc connects.
     #[serde(default, alias = "profileId")]
     pub profile_id: Option<String>,
+    /// The saved profile's start folder (`initialPath`, as written) in the
+    /// read that decided this connect, apart from `initial_path`, the folder
+    /// it opens (a tab restored onto a subfolder opens that subfolder).
+    /// Threaded into `ProviderConfig.extra["profile_start"]`: the GUI binding
+    /// compares the profile at install to it (review on #1712, D5).
+    #[serde(default, alias = "profileStart")]
+    pub profile_start: Option<String>,
     /// Host/URL (FTP server, WebDAV URL, or S3 endpoint)
     pub server: String,
     /// Port (optional, defaults based on protocol)
@@ -2299,6 +2306,9 @@ impl ProviderConnectionParams {
             .filter(|s| !s.is_empty())
         {
             extra.insert("profile_id".to_string(), profile_id.to_string());
+            if let Some(start) = self.profile_start.as_deref() {
+                extra.insert("profile_start".to_string(), start.to_string());
+            }
         }
 
         if let Some(ref provider_id) = self.provider_id {
@@ -20773,6 +20783,7 @@ mod tests {
             protocol: "s3".to_string(),
             provider_id: None,
             profile_id: None,
+            profile_start: None,
             server: "http://localhost".to_string(),
             port: Some(3900),
             username: "access".to_string(),
@@ -30272,6 +30283,74 @@ mod gui_dav_folder_binding_tests {
                 "{opened}"
             );
         }
+    }
+
+    /// D5 (review on #1712): the start folder the connect read is told apart
+    /// from the folder it opens. A tab restored onto a subfolder of a
+    /// profile that did not change (or onto any folder it navigated to)
+    /// stays unbound, so its history is read and saved; an overwrite of the
+    /// profile during that connect still leaves the binding unknown. The
+    /// profile and the folder read are compared filled as the loader fills
+    /// them.
+    #[test]
+    fn a_restored_tab_keeps_its_history_and_a_moved_profile_does_not() {
+        use crate::cloud_provider_factory::gui_dav_folder_from;
+        let read_at_connect = |opened: &str, start: &str| {
+            let mut config = config(opened);
+            config.extra.insert("profile_id".into(), "p1".into());
+            config.extra.insert("profile_start".into(), start.into());
+            config
+        };
+        let stable = || Ok(vec![profile("p1", "/photos")]);
+        for opened in ["/photos/2026", "/photos/2026/", "/dav/", "/"] {
+            let restored = gui_dav_folder_from(
+                Some(&read_at_connect(opened, "/photos")),
+                Some("p1"),
+                stable,
+            );
+            assert_eq!(restored, GuiDavFolder::Unbound, "{opened}");
+            assert!(restored.recorded().is_ok(), "{opened}: its index is saved");
+        }
+        // The profile moved from `/dav/` to `/photos` during a restore.
+        let during = gui_dav_folder_from(
+            Some(&read_at_connect("/dav/sub", "/dav/")),
+            Some("p1"),
+            stable,
+        );
+        assert_eq!(during, GuiDavFolder::Unknown);
+        assert!(during.recorded().is_err(), "no index is saved for it");
+        // `/{username}/` of user `u` is the folder `/u` the connect read.
+        let templated = || Ok(vec![profile("p1", "/{username}/")]);
+        assert_eq!(
+            gui_dav_folder_from(
+                Some(&read_at_connect("/u/2026", "/u")),
+                Some("p1"),
+                templated
+            ),
+            GuiDavFolder::Unbound
+        );
+    }
+
+    /// D5: the GUI sends the profile's start folder apart from the folder
+    /// the connect opens, and the connect config carries it.
+    #[test]
+    fn the_connect_carries_the_profile_start_apart_from_the_opened_folder() {
+        let params: ProviderConnectionParams = serde_json::from_value(serde_json::json!({
+            "protocol": "webdav", "server": HOST, "username": "u", "password": "",
+            "profile_id": "p1", "profile_start": "/photos", "initial_path": "/photos/2026",
+        }))
+        .unwrap();
+        let config = params.to_provider_config().unwrap();
+        assert_eq!(config.initial_path.as_deref(), Some("/photos/2026"));
+        assert_eq!(
+            config.extra.get("profile_start").map(String::as_str),
+            Some("/photos")
+        );
+        let app = include_str!("../../src/App.tsx");
+        assert!(
+            app.contains("profile_start: effectiveParams.savedServerId ? (effectiveParams.profileStart ?? null) : null,"),
+            "the GUI sends it"
+        );
     }
 }
 

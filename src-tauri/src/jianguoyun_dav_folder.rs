@@ -384,15 +384,24 @@ pub fn same_target(a: &Value, b: &Value) -> bool {
         && start_folder(a) == start_folder(b)
 }
 
-/// The start folder a profile names, as the loader reads it: a trailing
-/// slash does not make another folder (`/dav` and `/dav/` are one, review on
-/// #1712, I4365), and a missing path is the root.
-fn start_folder(profile: &Value) -> &str {
-    profile
-        .get("initialPath")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
+/// The start folder a profile names, as the loader reads it: the
+/// `{username}` template filled with the profile's user name (`/{username}/`
+/// of user `dav` is `/dav/`, review on #1712, D3), a trailing slash no other
+/// folder (`/dav` and `/dav/` are one, I4365), a missing path the root. The
+/// stored dav answer plays no part: it is what the comparison decides on.
+pub(crate) fn start_folder(profile: &Value) -> String {
+    let text = |key: &str| profile.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    filled_start_folder(text("initialPath"), text("username"))
+}
+
+/// [`start_folder`] of a folder `written` for user `username`: filled as
+/// `connection_manifest::expand_username_in_path` fills it (as written when
+/// the name cannot fill it), without its trailing slashes.
+pub(crate) fn filled_start_folder(written: &str, username: &str) -> String {
+    crate::connection_manifest::expand_username_in_path(written, username)
+        .unwrap_or_else(|_| written.to_string())
         .trim_end_matches('/')
+        .to_string()
 }
 
 /// Whether `profile` connects anonymously (its effective `anonymous` option,

@@ -1339,6 +1339,44 @@ mod tests {
                 "{stored_path} <- {backup_path}"
             );
         }
+        // D3: for user `dav`, `/{username}/` is the folder `/dav/` the
+        // loader opens. A backup in the other spelling, either way round,
+        // never replaces the stored answer and its counter, and the profile
+        // still opens the folder of that answer with no probe to settle it.
+        for (stored_path, backup_path) in [("/dav/", "/{username}/"), ("/{username}/", "/dav/")] {
+            let mut current = with(
+                json!("present"),
+                json!({"initialPath": stored_path, "username": "dav"}),
+            );
+            current[generation] = json!(3);
+            let mut stored = vec![current];
+            let mut backup = with(
+                json!("absent"),
+                json!({"initialPath": backup_path, "username": "dav"}),
+            );
+            backup["importOutcome"] = json!("overwritten");
+            lay_import_over(&mut stored, std::slice::from_ref(&backup));
+            let case = format!("{stored_path} <- {backup_path}");
+            assert_eq!(stored[0][field], "present", "{case}");
+            assert_eq!(stored[0][generation], 3, "{case}");
+            assert_eq!(
+                crate::profile_loader::profile_start_folder(&stored[0]).trim_end_matches('/'),
+                "/dav",
+                "{case}"
+            );
+        }
+        // Control: another folder is another target, whose file answer wins.
+        let mut stored = vec![with(
+            json!("present"),
+            json!({"initialPath": "/dav/", "username": "dav"}),
+        )];
+        let mut backup = with(
+            json!("absent"),
+            json!({"initialPath": "/photos", "username": "dav"}),
+        );
+        backup["importOutcome"] = json!("overwritten");
+        lay_import_over(&mut stored, std::slice::from_ref(&backup));
+        assert_eq!(stored[0][field], "absent");
     }
 
     /// An S3 overwrite that replaces credentials must not keep the old

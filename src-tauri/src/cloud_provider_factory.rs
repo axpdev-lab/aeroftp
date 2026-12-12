@@ -981,20 +981,30 @@ pub(crate) fn gui_dav_folder_from(
     };
     if !crate::jianguoyun_dav_folder::needs_probe(profile) {
         // A Jianguoyun profile read here after the connection opened can name
-        // another folder than the one it opened: an overwrite that moved it
-        // from `/dav/` to `/photos` during the connect leaves a profile the
-        // probe rule no longer matches, for a connection that opened `/dav/`.
-        // Its history is unbound only when the profile still names the
-        // folder the connection opened; otherwise the binding is unknown, so
-        // no history is read or published under it (review on #1712, M02).
-        // The profile's folder is compared as written and as the loader
-        // fills it (a `{username}` template), so a connection that opened it
-        // is never refused.
-        let start = |path: Option<&str>| path.unwrap_or("").trim_end_matches('/').to_string();
-        let opened = start(config.initial_path.as_deref());
+        // another folder than the one its connect read: an overwrite that
+        // moved it from `/dav/` to `/photos` during the connect leaves a
+        // profile the probe rule no longer matches, for a connection that
+        // opened `/dav/`. Its history is unbound only when the profile still
+        // names the start folder that connect read (`profile_start`, sent
+        // apart from the folder it opens, which a restored tab sets to a
+        // subfolder); otherwise the binding is unknown, so no history is
+        // read or published under it (review on #1712, M02, D5). Both are
+        // compared as the loader fills them (a `{username}` template, a
+        // trailing slash). A connect that sent no start folder is compared
+        // by the folder it opened.
+        let username = profile
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let read_at_connect = config
+            .extra
+            .get("profile_start")
+            .map(String::as_str)
+            .or(config.initial_path.as_deref())
+            .unwrap_or("");
         if profile.get("providerId").and_then(|v| v.as_str()) == Some("jianguoyun")
-            && start(profile.get("initialPath").and_then(|v| v.as_str())) != opened
-            && start(Some(&crate::profile_loader::profile_start_folder(profile))) != opened
+            && crate::jianguoyun_dav_folder::start_folder(profile)
+                != crate::jianguoyun_dav_folder::filled_start_folder(read_at_connect, username)
         {
             return GuiDavFolder::Unknown;
         }

@@ -141,6 +141,9 @@ return { flows, liveScanRootsRef, cancellableConnect, cancelActiveConnect, activ
         startAndScope, liveScanRootsRef,
         qcTemplateResolved: '/dav/',
         templateResolved: '/dav/',
+        // The saved connect's own argument: the profile's start folder as
+        // its list showed it, sent as `profile_start` (review on #1712, D5).
+        initialPath: '/dav/',
         setConnectionParams: vi.fn(),
         getProviderHostFallback: () => 'dav.jianguoyun.com',
         protocol: 'webdav',
