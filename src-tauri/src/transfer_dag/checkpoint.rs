@@ -304,6 +304,12 @@ impl TransferCheckpointStore {
         })
     }
 
+    /// The directory this store reads and writes. Tests key a finish probe
+    /// by it so one run cannot consume another's hook.
+    pub(crate) fn directory(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn default_store() -> Result<Self, String> {
         let root = crate::portable::aeroftp_data_root().ok_or_else(|| {
             "cannot determine AeroFTP data root for transfer checkpoint".to_string()

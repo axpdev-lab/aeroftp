@@ -237,6 +237,10 @@ impl DurableMultipartCheckpoint {
         self.record.finish_started
     }
 
+    fn store_dir(&self) -> std::path::PathBuf {
+        self.store.directory().to_path_buf()
+    }
+
     fn mark_finish_started(&mut self) -> Result<(), ProviderError> {
         self.store
             .mark_finish_started(&mut self.record)
@@ -1116,19 +1120,25 @@ fn finish_should_stay_closed(error: &ProviderError) -> bool {
 }
 
 /// Test-only gate just before finish takes the provider mutex. The hook
-/// runs, then the future yields, so a cancel parked inside the hook is
-/// observed before the finish marker is written.
+/// is keyed by the checkpoint directory of this run, then the future
+/// yields, so a cancel parked inside the hook is observed before the
+/// finish marker is written. Another run's directory does not match, so
+/// it cannot consume this hook.
 #[cfg(test)]
-fn finish_lock_probe() {
-    let hook = FINISH_LOCK_PROBE.lock().expect("probe poisoned").take();
+fn finish_lock_probe(dir: &std::path::Path) {
+    let hook = FINISH_LOCK_PROBES
+        .lock()
+        .expect("probe poisoned")
+        .remove(dir);
     if let Some(hook) = hook {
         hook();
     }
 }
 
 #[cfg(test)]
-static FINISH_LOCK_PROBE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    std::sync::Mutex::new(None);
+static FINISH_LOCK_PROBES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<std::path::PathBuf, Box<dyn FnOnce() + Send>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 async fn race_cancel<T, F>(
     cancel_token: &Option<CancellationToken>,
@@ -1763,7 +1773,16 @@ pub async fn execute_single_file_dag_with(
                                     // is written. Production has no hook.
                                     #[cfg(test)]
                                     {
-                                        finish_lock_probe();
+                                        let probe_dir =
+                                            durable_checkpoint.as_ref().map(|checkpoint| {
+                                                checkpoint
+                                                    .lock()
+                                                    .expect("checkpoint mutex poisoned")
+                                                    .store_dir()
+                                            });
+                                        if let Some(dir) = probe_dir.as_deref() {
+                                            finish_lock_probe(dir);
+                                        }
                                         tokio::task::yield_now().await;
                                     }
                                     let mut guard = provider.lock().await;
@@ -2689,6 +2708,37 @@ mod tests {
         assert!(!*aborted.lock().unwrap());
     }
 
+    /// Another store's finish must not run this run's hook. A global slot
+    /// let a parallel commit signal the waiter and block on its release.
+    #[test]
+    fn a_finish_probe_only_runs_for_its_store() {
+        let own = tempfile::tempdir().expect("tempdir");
+        let other = tempfile::tempdir().expect("tempdir");
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_hook = Arc::clone(&hits);
+        super::FINISH_LOCK_PROBES
+            .lock()
+            .expect("probe poisoned")
+            .insert(
+                own.path().to_path_buf(),
+                Box::new(move || {
+                    hits_hook.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+        super::finish_lock_probe(other.path());
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "another store ran the hook");
+        super::finish_lock_probe(own.path());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "this store did not run its hook"
+        );
+        assert!(super::FINISH_LOCK_PROBES
+            .lock()
+            .expect("probe poisoned")
+            .is_empty());
+    }
+
     /// A Stop that lands after finish has reached the provider mutex, and
     /// before that mutex is taken, has not sent finish. The receipts stay,
     /// and the next run completes the same session.
@@ -2704,17 +2754,27 @@ mod tests {
         let token = CancellationToken::new();
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        *super::FINISH_LOCK_PROBE.lock().expect("probe poisoned") = Some(Box::new(move || {
-            let _ = started_tx.send(());
-            let _ = release_rx.recv();
-        }));
-        struct ClearProbe;
+        let probe_dir = dir.path().join("checkpoints");
+        super::FINISH_LOCK_PROBES
+            .lock()
+            .expect("probe poisoned")
+            .insert(
+                probe_dir.clone(),
+                Box::new(move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                }),
+            );
+        struct ClearProbe(std::path::PathBuf);
         impl Drop for ClearProbe {
             fn drop(&mut self) {
-                *super::FINISH_LOCK_PROBE.lock().expect("probe poisoned") = None;
+                super::FINISH_LOCK_PROBES
+                    .lock()
+                    .expect("probe poisoned")
+                    .remove(&self.0);
             }
         }
-        let _clear = ClearProbe;
+        let _clear = ClearProbe(probe_dir);
         let mock = SlowMockProvider::new(
             Arc::new(StdMutex::new(false)),
             Arc::new(StdMutex::new(false)),
