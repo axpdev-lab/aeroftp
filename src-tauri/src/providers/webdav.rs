@@ -2190,6 +2190,13 @@ impl WebDavProvider {
         provider.build_url(provider.config.initial_path.as_deref().unwrap_or("/"))
     }
 
+    /// The server URL this provider was built to open, for the tests that
+    /// check every config producer opens the endpoint its identity names.
+    #[cfg(test)]
+    pub(crate) fn configured_url(&self) -> &str {
+        &self.config.url
+    }
+
     /// Build full URL for a path
     fn build_url(&self, path: &str) -> String {
         // Issue #264: in single-file mode every operation targets the

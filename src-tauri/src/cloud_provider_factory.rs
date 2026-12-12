@@ -1934,6 +1934,116 @@ async fn create_fourshared(
 #[cfg(test)]
 mod tests {
 
+    /// Review on #1712 (comment 4900143278), through the real producers: a
+    /// saved WebDAV profile `127.0.0.1:1900/dav` with no separate port field
+    /// is built by the MCP pool (`create_provider_from_vault`, the host as
+    /// written and no port) and by AeroCloud (`direct_provider_config`, the
+    /// port split out by `parse_server_field`). For `webdavScheme` unset,
+    /// `auto` and `https`, both providers open the same URL, and it is the
+    /// endpoint each producer's identity names: the profile's
+    /// (`endpoint_of`, the MCP preview identity and the `dav` answer's key)
+    /// and the AeroCloud connection config's (`answers_for_config`).
+    #[test]
+    fn the_mcp_and_aerocloud_producers_open_the_endpoint_their_identity_names() {
+        use crate::credential_store::CredentialStore;
+        use crate::user_partitions as partitions;
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "cloud_provider_factory::tests::the_mcp_and_aerocloud_producers_open_the_endpoint_their_identity_names",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = partitions::test_lock();
+        let temporary = tempfile::TempDir::new().expect("temporary config");
+        std::env::set_var("XDG_CONFIG_HOME", temporary.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("factory-scheme-test-pass")
+            .expect("bootstrap vault");
+        CredentialStore::unlock_with_master("factory-scheme-test-pass", None)
+            .expect("unlock vault");
+        let store = CredentialStore::from_cache().expect("cached vault");
+        partitions::init_or_migrate_cli(&store).expect("init partitions");
+        let user = partitions::cli_get_active_user(&store)
+            .expect("active user")
+            .expect("the fixture account")
+            .id;
+        partitions::store_credential_for_user(&store, user, "server_srv_scheme", "server", "pw")
+            .expect("store the password");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let url_of = |mut provider: Box<dyn crate::providers::StorageProvider>| {
+            provider
+                .as_any_mut()
+                .downcast_mut::<crate::providers::webdav::WebDavProvider>()
+                .expect("a WebDAV provider")
+                .configured_url()
+                .to_string()
+        };
+
+        for (scheme, url) in [
+            (None, "http://127.0.0.1:1900/dav"),
+            (Some("auto"), "http://127.0.0.1:1900/dav"),
+            (Some("https"), "https://127.0.0.1:1900/dav"),
+        ] {
+            let mut profile = serde_json::json!({
+                "id": "srv_scheme", "name": "Scheme", "protocol": "webdav",
+                "host": "127.0.0.1:1900/dav", "username": "u",
+            });
+            if let Some(scheme) = scheme {
+                profile["options"] = serde_json::json!({ "webdavScheme": scheme });
+            }
+            partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+                .expect("store the profile");
+
+            // The MCP producer.
+            let (mcp_provider, _, _, _, mcp_profile, _, _, _) = runtime
+                .block_on(crate::mcp::pool::create_provider_from_vault(
+                    "srv_scheme",
+                    None,
+                    None,
+                ))
+                .expect("the MCP producer builds");
+            assert_eq!(url_of(mcp_provider), url, "MCP {scheme:?}");
+            assert_eq!(
+                crate::jianguoyun_dav_folder::endpoint_of(&mcp_profile)
+                    .0
+                    .as_deref(),
+                Some(url),
+                "MCP identity {scheme:?}"
+            );
+
+            // The AeroCloud producer.
+            let config = CloudConfig {
+                protocol_type: "webdav".into(),
+                server_profile: "Scheme".into(),
+                server_profile_id: Some("srv_scheme".into()),
+                ..CloudConfig::default()
+            };
+            let (cloud_profile, provider_config) =
+                direct_provider_config(&store, &config, ProviderType::WebDav, Some(user))
+                    .expect("the AeroCloud producer builds");
+            let cloud_profile = cloud_profile.expect("the saved profile");
+            let cloud_provider = crate::providers::ProviderFactory::create(&provider_config)
+                .expect("the AeroCloud provider");
+            assert_eq!(url_of(cloud_provider), url, "AeroCloud {scheme:?}");
+            assert_eq!(
+                crate::jianguoyun_dav_folder::endpoint_of(&cloud_profile)
+                    .0
+                    .as_deref(),
+                Some(url),
+                "AeroCloud identity {scheme:?}"
+            );
+            assert!(
+                crate::jianguoyun_dav_folder::answers_for_config(&cloud_profile, &provider_config),
+                "AeroCloud config identity {scheme:?}"
+            );
+        }
+        CredentialStore::clear_cache();
+    }
+
     #[test]
     fn a_gui_binding_follows_the_folder_the_live_connection_opened() {
         let mut profile = serde_json::json!({
