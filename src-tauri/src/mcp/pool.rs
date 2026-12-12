@@ -2214,6 +2214,111 @@ mod tests {
         assert_eq!(stored_field, None);
     }
 
+    /// Review on #1712 (I4363), through the real `aeroftp_sync_tree`
+    /// handler (`sync_tree_core` and its final notification): a preview of
+    /// L/child, which resolved to A/child before its scan, sees L
+    /// retargeted to B at the final notification. It publishes no record,
+    /// neither for A/child nor for B/child; the same preview with the link
+    /// left alone records the folder it scanned.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_preview_retargeted_at_its_final_notification_publishes_nothing() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_preview_retargeted_at_its_final_notification_publishes_nothing",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic sync link master").unwrap();
+        CredentialStore::unlock_with_master("synthetic sync link master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let user = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let mut script = dav_connect_answers();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            script.insert((path.to_string(), "0".to_string()), (404, String::new()));
+        }
+        script.insert(
+            ("/dav/".to_string(), "1".to_string()),
+            (207, dav_listing_doc("/dav/", &[])),
+        );
+        let script = std::sync::Arc::new(std::sync::Mutex::new(script));
+        let addr = serve_dav_shared(script).await;
+        let mut profile = jgyun_dav_profile(None);
+        profile["host"] = serde_json::json!(format!("http://{addr}/dav"));
+        crate::user_partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+            .unwrap();
+        crate::user_partitions::store_credential_for_user(
+            &store,
+            user,
+            "server_srv_dav",
+            "server",
+            "fixture-secret",
+        )
+        .unwrap();
+
+        let root = tempfile::TempDir::new().unwrap();
+        for side in ["A/child", "B/child"] {
+            std::fs::create_dir_all(root.path().join(side)).unwrap();
+            std::fs::write(root.path().join(side).join("kept.txt"), b"local").unwrap();
+        }
+        let link = root.path().join("L");
+        std::os::unix::fs::symlink(root.path().join("A"), &link).unwrap();
+        let through_link = link.join("child").to_string_lossy().into_owned();
+        let a_child = root.path().join("A/child").to_string_lossy().into_owned();
+        let b_child = root.path().join("B/child").to_string_lossy().into_owned();
+        let pool = std::sync::Arc::new(ConnectionPool::new(2, std::time::Duration::from_secs(60)));
+        let limiter = crate::mcp::security::RateLimiter::new();
+        let preview = serde_json::json!({
+            "server": "srv_dav",
+            "local_dir": through_link,
+            "remote_dir": "/",
+            "direction": "upload",
+            "dry_run": true,
+        });
+
+        let (retarget_link, retarget_to) = (link.clone(), root.path().join("B"));
+        *crate::mcp::tools::AFTER_SYNC_FINISHED.lock().unwrap() = Some(Box::new(move || {
+            std::fs::remove_file(&retarget_link).unwrap();
+            std::os::unix::fs::symlink(&retarget_to, &retarget_link).unwrap();
+        }));
+        let (value, is_error) =
+            crate::mcp::tools::execute_tool("aeroftp_sync_tree", &preview, &pool, &limiter, None)
+                .await;
+        assert!(!is_error, "{value}");
+        assert_eq!(value["errors"].as_array().map(Vec::len), Some(0), "{value}");
+        assert!(
+            crate::mcp::tools::AFTER_SYNC_FINISHED
+                .lock()
+                .unwrap()
+                .is_none(),
+            "the barrier ran inside the handler"
+        );
+        let recorded =
+            |local: &str| crate::mcp::tools::recorded_preview_start("srv_dav", local, "/");
+        assert_eq!(recorded(&a_child), None, "the folder it scanned");
+        assert_eq!(recorded(&b_child), None, "the folder the link moved to");
+
+        // Control: the link left alone (now at B), the preview records the
+        // folder it scanned.
+        let (value, is_error) =
+            crate::mcp::tools::execute_tool("aeroftp_sync_tree", &preview, &pool, &limiter, None)
+                .await;
+        assert!(!is_error, "{value}");
+        assert_eq!(recorded(&b_child).as_deref(), Some("/"));
+        assert_eq!(recorded(&a_child), None);
+        CredentialStore::clear_cache();
+    }
+
     /// A standalone `aeroftp_sync_tree` apply runs on the folder its preview
     /// showed (review on #1712): the preview's probe is inconclusive, so it
     /// runs against the account root; the apply's probe then confirms the
@@ -3373,6 +3478,7 @@ mod tests {
         // profile and records there (review on #1712).
         let registry = crate::provider_commands::ConnectionCancelRegistry::default();
         let endpoint = crate::user_partitions::SettleEndpoint {
+            anonymous: false,
             host: Some(format!("http://{addr}/dav")),
             port: Some(443),
             scheme: None,
@@ -3470,6 +3576,7 @@ mod tests {
         assert_eq!(profile_initial_path(&settled_profile), "/");
         let registry = crate::provider_commands::ConnectionCancelRegistry::default();
         let endpoint = || crate::user_partitions::SettleEndpoint {
+            anonymous: false,
             host: Some(format!("http://{addr}/dav")),
             port: Some(443),
             scheme: None,

@@ -6,7 +6,7 @@ import app from '../App.tsx?raw';
 import { describe, expect, it, vi } from 'vitest';
 import { shouldPersistUsedScan } from './usedScanPersist';
 import { usedScanRoot } from './protonPaths';
-import { connectEndpoint, liveProfileScanRoot, restoreTabScanCapture, sameEndpoint, tabScanCapture } from './legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, restoreTabScanCapture, sameEndpoint } from './legacyStartFolder';
 
 // Execute the actual App closures without mounting Monaco/Tauri. Only their
 // surrounding component is omitted; no lifecycle implementation is copied here.
@@ -260,10 +260,10 @@ describe('App used-storage scan lifecycle', () => {
       const endpoint = connectEndpoint(f.params);
       // Tab 1 connects profile A at /reports and keeps its capture; tab 2,
       // a Quick Connect of the same profile, opens /other afterwards.
-      f.scanRoots.set('A', { endpoint, root: '/reports' });
-      const tab1 = { savedServerId: 'A', scanCapture: tabScanCapture(f.scanRoots, 'A') };
-      f.scanRoots.set('A', { endpoint, root: '/other' });
-      const tab2 = { savedServerId: 'A', scanCapture: tabScanCapture(f.scanRoots, 'A') };
+      const tab1 = { savedServerId: 'A', scanCapture: { endpoint, root: '/reports' } };
+      restoreTabScanCapture(f.scanRoots, tab1);
+      const tab2 = { savedServerId: 'A', scanCapture: { endpoint, root: '/other' } };
+      restoreTabScanCapture(f.scanRoots, tab2);
       await f.runtime.scan();
       expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/other' });
       // A switch to tab 1 that the backend refused (busy) restores nothing:

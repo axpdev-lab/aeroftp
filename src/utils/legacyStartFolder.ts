@@ -184,6 +184,11 @@ export interface ConnectEndpoint {
     port: number | null;
     scheme: string | null;
     username: string | null;
+    /** Whether the connect skips authentication (the WebDAV `anonymous`
+     *  option): an anonymous session can see another tree than the account's,
+     *  so an answer recorded in the other mode is not about it (review on
+     *  #1712, M08). Sent to Rust as `SettleEndpoint::anonymous`. */
+    anonymous?: boolean;
 }
 
 /** The [`ConnectEndpoint`] of a connect's parameters or of a saved profile. */
@@ -200,6 +205,7 @@ export const connectEndpoint = (
     port: source.port ?? null,
     scheme: loadedWebdavScheme(source.options) ?? null,
     username: source.username ?? null,
+    anonymous: (source.options as { anonymous?: unknown } | null | undefined)?.anonymous === true,
 });
 
 /**
@@ -283,9 +289,10 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     return `${scheme}://${bare}${portSuffix}${path}`;
 };
 
-/** Whether two endpoints open the same URL as the same user. */
+/** Whether two endpoints open the same URL as the same user, in the same
+ *  authentication mode. */
 export const sameEndpoint = (a: ConnectEndpoint, b: ConnectEndpoint): boolean =>
-    endpointUrl(a) === endpointUrl(b) && a.username === b.username;
+    endpointUrl(a) === endpointUrl(b) && a.username === b.username && !!a.anonymous === !!b.anonymous;
 
 /**
  * The keep-written answer for a saved-profile connect: the server is asked
@@ -404,15 +411,6 @@ export interface ScanCapture {
 }
 
 /**
- * The capture a new tab keeps: the one its connect just made for its saved
- * profile (`live`, by profile id), or none for a tab of no saved profile.
- */
-export const tabScanCapture = (
-    live: Map<string, ScanCapture>,
-    savedServerId: string | null | undefined,
-): ScanCapture | null => (savedServerId ? live.get(savedServerId) ?? null : null);
-
-/**
  * Activating a tab puts its own capture back as the live one for its profile
  * (none when it kept none): two tabs of one profile can open different
  * folders, and the used-storage scan must read the active tab's.
@@ -424,4 +422,17 @@ export const restoreTabScanCapture = (
     if (!tab.savedServerId) return;
     if (tab.scanCapture) live.set(tab.savedServerId, tab.scanCapture);
     else live.delete(tab.savedServerId);
+};
+
+/**
+ * A closing tab takes its capture with it only when it is still the live one
+ * for its profile: another tab of the same profile that connected since owns
+ * the entry, and keeps it (review on #1712, M12).
+ */
+export const releaseTabScanCapture = (
+    live: Map<string, ScanCapture>,
+    tab: { savedServerId?: string | null; scanCapture?: ScanCapture | null },
+): void => {
+    if (!tab.savedServerId) return;
+    if (live.get(tab.savedServerId) === tab.scanCapture) live.delete(tab.savedServerId);
 };

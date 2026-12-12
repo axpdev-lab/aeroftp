@@ -588,7 +588,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, restoreTabScanCapture, sameEndpoint, startAndScope, tabScanCapture, type ConnectEndpoint } from './utils/legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, releaseTabScanCapture, resolveSavedKeepWritten, restoreTabScanCapture, sameEndpoint, startAndScope, type ConnectEndpoint, type ScanCapture } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
 
@@ -9609,11 +9609,15 @@ const App: React.FC = () => {
         // The start folder this connection opened, for the used-storage
         // scan: it must not be recomputed from a `dav` answer another
         // writer may have changed since (review on #1712).
-        if (effectiveParams.savedServerId) {
-          liveScanRootsRef.current.set(effectiveParams.savedServerId, {
-            endpoint: connectEndpoint(effectiveParams),
-            root: resolvedRemoteDir || '/',
-          });
+        // The capture travels with this connect into its tab
+        // (`createSession`): a concurrent connect of the same profile that
+        // writes the live map meanwhile cannot hand its folder to this tab
+        // (review on #1712, M12).
+        const providerScanCapture: ScanCapture | null = effectiveParams.savedServerId
+          ? { endpoint: connectEndpoint(effectiveParams), root: resolvedRemoteDir || '/' }
+          : null;
+        if (effectiveParams.savedServerId && providerScanCapture) {
+          liveScanRootsRef.current.set(effectiveParams.savedServerId, providerScanCapture);
         }
         // 2FA accepted: clear the saved-secret auto-retry budget (issue #128).
         totpRetryCountRef.current = 0;
@@ -9733,6 +9737,7 @@ const App: React.FC = () => {
           undefined,
           overlayHint ? placeUnderLoginFolder(startFolder, overlayHint.loginFolder) || response.current_path || '/' : undefined,
           providerReplacedAt,
+          providerScanCapture,
         ) === 'stale') return;
         if (overlayHint && overlaySavedId) {
           markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
@@ -9962,7 +9967,7 @@ const App: React.FC = () => {
   // Session Management for Multi-Tab
   // Accept optional file lists to avoid stale closure captures: callers that
   // just did setRemoteFiles/setLocalFiles should pass the fresh arrays here.
-  const createSession = async (serverName: string, params: ConnectionParams, remotePath: string, localPath: string, freshRemoteFiles?: RemoteFile[], freshLocalFiles?: LocalFile[], initialPathOverride?: string, replacedAt?: BackendMark): Promise<'live' | 'stale'> => {
+  const createSession = async (serverName: string, params: ConnectionParams, remotePath: string, localPath: string, freshRemoteFiles?: RemoteFile[], freshLocalFiles?: LocalFile[], initialPathOverride?: string, replacedAt?: BackendMark, scanCapture: ScanCapture | null = null): Promise<'live' | 'stale'> => {
     // Deep copy params to prevent reference mutation when switching tabs
     const paramsCopy: ConnectionParams = JSON.parse(JSON.stringify(params));
 
@@ -10017,8 +10022,10 @@ const App: React.FC = () => {
       isSyncNavigation: false,
       syncBasePaths: null,
       aeroVaultOverlaySession: null,
-      // The folder this connect opened, as the connect captured it.
-      scanCapture: tabScanCapture(liveScanRootsRef.current, paramsCopy.savedServerId),
+      // The folder this connect opened, handed over by the connect itself:
+      // never re-read from the live map, which a concurrent connect of the
+      // same profile may have written meanwhile (review on #1712, M12).
+      scanCapture,
     };
     // Reset global sync state for the new session, when it becomes the live
     // one: a stale tab leaves the live connection's settings alone.
@@ -10027,7 +10034,11 @@ const App: React.FC = () => {
       setSyncBasePaths(null);
     }
     setSessions(prev => [...prev, newSession]);
-    if (!replacedMeanwhile) setActiveSessionId(newSession.id);
+    if (!replacedMeanwhile) {
+      // The live tab's own capture is the live one for its profile.
+      restoreTabScanCapture(liveScanRootsRef.current, newSession);
+      setActiveSessionId(newSession.id);
+    }
     // A stale tab is not this connect's success: its caller stops before any
     // metadata read or write (quota, overlay, failure marker), which would
     // describe the backend that replaced it.
@@ -10685,7 +10696,7 @@ const App: React.FC = () => {
         // that does not leaves no live connection of the closed tab's, so its
         // capture goes with it.
         const switched = await switchSession(remaining[0].id);
-        if (!switched && session.savedServerId) liveScanRootsRef.current.delete(session.savedServerId);
+        if (!switched) releaseTabScanCapture(liveScanRootsRef.current, session);
       } else {
         await disconnectFromFtp('tab-close');
       }
@@ -22532,12 +22543,13 @@ const App: React.FC = () => {
                       const savedProviderReplacedAt = savedProviderReceipt.mark!;
                       // The start folder this connection opened, for the
                       // used-storage scan, as on the other connect path.
+                      // It travels with this connect into its tab (M12).
                       const savedScanProfileId = connectedParams.savedServerId || normalizedParams.savedServerId;
-                      if (savedScanProfileId) {
-                        liveScanRootsRef.current.set(savedScanProfileId, {
-                          endpoint: connectEndpoint(connectedParams),
-                          root: resolvedSavedInitialPath || '/',
-                        });
+                      const savedScanCapture: ScanCapture | null = savedScanProfileId
+                        ? { endpoint: connectEndpoint(connectedParams), root: resolvedSavedInitialPath || '/' }
+                        : null;
+                      if (savedScanProfileId && savedScanCapture) {
+                        liveScanRootsRef.current.set(savedScanProfileId, savedScanCapture);
                       }
 
                       const isFilenConnect =
@@ -22629,6 +22641,7 @@ const App: React.FC = () => {
                       undefined,
                       overlayHint ? placeUnderLoginFolder(startFolder, overlayHint.loginFolder) || response.current_path || '/' : undefined,
                       savedProviderReplacedAt,
+                      savedScanCapture,
                     )) === 'stale') return 'failed' as const;
                     if (overlayHint && overlaySavedId) {
                       markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);

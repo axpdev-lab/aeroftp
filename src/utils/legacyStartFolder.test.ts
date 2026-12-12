@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import appSource from '../App.tsx?raw';
 import cases from '../shared/start-and-scope-cases.json';
 import type { ServerProfile } from '../types';
-import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, restoreTabScanCapture, startAndScope, tabScanCapture, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, releaseTabScanCapture, restoreTabScanCapture, sameEndpoint, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
 import { CONNECT_CANCELLED_MARKER } from './connectCancel';
 import { profileOverlayScope } from './cryptScope';
 import { aeroCloudBase, profileRoot } from '../components/CloudSetupWizard';
@@ -274,6 +274,16 @@ describe('resolveSavedKeepWritten', () => {
         await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, http80)).resolves.toBe(false);
     });
 
+    it('reads an anonymous connect as another endpoint than the authenticated one (review on #1712, M08)', () => {
+        const authenticated = connectEndpoint({ server: 'https://dav.jianguoyun.com/dav', username: 'a@b.c', options: {} });
+        const anonymous = connectEndpoint({ server: 'https://dav.jianguoyun.com/dav', username: 'a@b.c', options: { anonymous: true } });
+        expect(anonymous.anonymous).toBe(true);
+        expect(authenticated.anonymous).toBe(false);
+        expect(sameEndpoint(anonymous, authenticated)).toBe(false);
+        expect(sameEndpoint(authenticated, anonymous)).toBe(false);
+        expect(sameEndpoint(anonymous, connectEndpoint({ host: 'https://dav.jianguoyun.com/dav', username: 'a@b.c', options: { anonymous: true } }))).toBe(true);
+    });
+
     it('reads a trailing slash on the collection path as the same endpoint, in both directions', async () => {
         // The WebDAV builder trims trailing slashes, so `/dav` and `/dav/`
         // open one collection: the stored answer is read for either spelling.
@@ -410,31 +420,41 @@ describe('the GUI connects', () => {
 
 describe('tab scan capture (review on #1712, M12)', () => {
     const endpoint = { host: 'https://dav.jianguoyun.com/dav', port: null, scheme: null, username: 'a@b.c' };
-    it('keeps one capture per tab and puts the active tab back as the live one', () => {
-        const live = new Map([['P', { endpoint, root: '/reports' }]]);
-        const first = tabScanCapture(live, 'P');
-        live.set('P', { endpoint, root: '/other' });
-        const second = tabScanCapture(live, 'P');
-        expect(first?.root).toBe('/reports');
-        expect(second?.root).toBe('/other');
+    it('puts the active tab back as the live one and releases only its own capture', () => {
+        const first = { endpoint, root: '/reports' };
+        const second = { endpoint, root: '/other' };
+        const live = new Map([['P', second]]);
         restoreTabScanCapture(live, { savedServerId: 'P', scanCapture: first });
-        expect(live.get('P')?.root).toBe('/reports');
+        expect(live.get('P')).toBe(first);
+        // Closing a tab whose capture is no longer the live one (another tab
+        // of the profile connected since) leaves that tab's entry alone.
+        live.set('P', second);
+        releaseTabScanCapture(live, { savedServerId: 'P', scanCapture: first });
+        expect(live.get('P')).toBe(second);
+        releaseTabScanCapture(live, { savedServerId: 'P', scanCapture: second });
+        expect(live.has('P')).toBe(false);
         restoreTabScanCapture(live, { savedServerId: 'P', scanCapture: null });
         expect(live.has('P')).toBe(false);
-        expect(tabScanCapture(live, undefined)).toBeNull();
         // A tab of no saved profile touches no capture.
-        live.set('P', { endpoint, root: '/other' });
+        live.set('P', second);
         restoreTabScanCapture(live, { savedServerId: undefined, scanCapture: null });
-        expect(live.get('P')?.root).toBe('/other');
+        releaseTabScanCapture(live, { savedServerId: undefined, scanCapture: null });
+        expect(live.get('P')).toBe(second);
     });
 
-    it('is taken when a tab is made and restored before the reconnected tab refreshes its quota', () => {
+    it('travels from each connect into its own tab and is restored before the reconnected tab refreshes its quota', () => {
         const create = appSource.slice(appSource.indexOf('  const createSession = async'), appSource.indexOf('  // Favicon detection'));
-        expect(create).toContain('scanCapture: tabScanCapture(liveScanRootsRef.current, paramsCopy.savedServerId)');
+        expect(create).toContain('scanCapture: ScanCapture | null = null');
+        expect(create).not.toContain('liveScanRootsRef.current.get(');
+        // Both provider connects hand their own capture to createSession.
+        expect(appSource).toMatch(/providerReplacedAt,\n\s*providerScanCapture,\n/);
+        expect(appSource).toMatch(/savedProviderReplacedAt,\n\s*savedScanCapture,\n/);
         const sw = appSource.slice(appSource.indexOf('  const switchSession = async'), appSource.indexOf('  const closeSession = useLatestCallback'));
         const restore = sw.indexOf('restoreTabScanCapture(liveScanRootsRef.current, targetSession)');
         const quota = sw.indexOf('fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true })');
         expect(restore).toBeGreaterThan(0);
         expect(restore).toBeLessThan(quota);
+        const close = appSource.slice(appSource.indexOf('  const closeSession = useLatestCallback'));
+        expect(close).toContain('if (!switched) releaseTabScanCapture(liveScanRootsRef.current, session);');
     });
 });

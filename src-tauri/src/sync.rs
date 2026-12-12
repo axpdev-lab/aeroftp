@@ -16029,6 +16029,17 @@ mod tests {
 mod profile_history_tests {
     use super::*;
 
+    /// The index and journal live under the data root, which reads
+    /// `XDG_CONFIG_HOME` in tests: another test setting it between a save and
+    /// a load here moved the files under this test. Hold the env lock and pin
+    /// the root to a folder of this test.
+    fn isolated_data_root() -> (std::sync::MutexGuard<'static, ()>, tempfile::TempDir) {
+        let env = crate::test_env::lock();
+        let root = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", root.path());
+        (env, root)
+    }
+
     /// Requested 79, point e: two profiles that sync the same pair of
     /// folders on different servers share one index file. An index another
     /// profile wrote is no baseline: read as one, bisync takes a file only
@@ -16039,6 +16050,7 @@ mod profile_history_tests {
     /// is an interrupted sync to resolve, never `Identical`.
     #[test]
     fn another_profiles_index_keeps_the_pending_recovery_of_this_one() {
+        let (_env, _data_root) = isolated_data_root();
         let local_root = format!("/aeroftp-test/{}", uuid::Uuid::new_v4());
         let mut index = SyncIndex::new(local_root.clone(), "/docs".to_string());
         index.profile_id = Some("p2".to_string());
@@ -16083,6 +16095,7 @@ mod profile_history_tests {
 
     #[test]
     fn an_index_of_another_profile_is_no_baseline_and_deletes_nothing() {
+        let (_env, _data_root) = isolated_data_root();
         assert!(!history_serves(Some("p2"), Some("p1")));
         assert!(history_serves(Some("p1"), Some("p1")));
         // A history that records no profile serves as before; a caller that
@@ -16148,6 +16161,7 @@ mod profile_history_tests {
     /// change is still a Conflict, not a silent RemoteNewer.
     #[test]
     fn a_gui_index_save_records_the_dav_folder_binding() {
+        let (_env, _data_root) = isolated_data_root();
         if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
             "sync::profile_history_tests::a_gui_index_save_records_the_dav_folder_binding",
         ) {
@@ -16293,6 +16307,7 @@ mod profile_history_tests {
     /// read point and the recovery fence of the discarded history.
     #[test]
     fn an_aerocloud_dav_history_never_turns_a_gui_root_compare_around() {
+        let (_env, _data_root) = isolated_data_root();
         let local_root = format!("/aeroftp-test/{}", uuid::Uuid::new_v4());
         let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
             .unwrap()
@@ -16392,6 +16407,7 @@ mod profile_history_tests {
     /// never serves `/dav/`.
     #[test]
     fn an_unbound_or_root_history_serves_only_its_folder_in_the_gui() {
+        let (_env, _data_root) = isolated_data_root();
         let local_root = format!("/aeroftp-test/{}", uuid::Uuid::new_v4());
         let mut legacy = SyncIndex::new(local_root.clone(), "/docs".to_string());
         legacy.profile_id = Some("p1".to_string());
@@ -16433,6 +16449,7 @@ mod profile_history_tests {
     /// folder can carry a token. The diagnostic itself stays.
     #[test]
     fn a_refused_history_is_logged_without_its_paths() {
+        let (_env, _data_root) = isolated_data_root();
         #[derive(Clone)]
         struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Sink {

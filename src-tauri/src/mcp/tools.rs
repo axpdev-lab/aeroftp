@@ -1731,6 +1731,14 @@ pub async fn execute_tool(
                     let report =
                         sync_tree_core(&mut p, &local_dir, &remote_dir, &opts, &mut sink).await;
                     sink.emit_finished(&report).await;
+                    #[cfg(test)]
+                    if let Some(hook) = AFTER_SYNC_FINISHED
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        hook();
+                    }
                     // The preview record is published only now that a usable
                     // preview completed: a dry run whose scan timed out or
                     // failed (errors, or paths the scan could not see) leaves
@@ -2375,6 +2383,32 @@ impl crate::sync_core::SyncProgressSink for NotifierSyncSink<'_> {
 /// reads it.
 static SYNC_PREVIEW_STARTS: std::sync::LazyLock<std::sync::Mutex<SyncPreviewStarts>> =
     std::sync::LazyLock::new(Default::default);
+
+/// Test barrier of the sync handler: run once right after its final
+/// notification and before the preview record is published (review on
+/// #1712, I4363), where a local link can be retargeted.
+#[cfg(test)]
+pub(crate) static AFTER_SYNC_FINISHED: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+/// The start folder a preview recorded for the sync of `local_dir` (as
+/// the filesystem resolves it now) and `remote_dir` on `profile_id`.
+#[cfg(test)]
+pub(crate) fn recorded_preview_start(
+    profile_id: &str,
+    local_dir: &str,
+    remote_dir: &str,
+) -> Option<String> {
+    SYNC_PREVIEW_STARTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&(
+            profile_id.to_string(),
+            preview_local_key(local_dir),
+            preview_remote_key(remote_dir),
+        ))
+        .cloned()
+}
 
 /// (resolved profile id, local folder, remote folder) to the folder that
 /// preview ran against.

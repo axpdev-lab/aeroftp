@@ -1326,6 +1326,19 @@ mod tests {
         assert!(overwrite_profile(&current, &moved_silent)
             .get(field)
             .is_none());
+        // `/dav` and `/dav/` are one start folder: an old backup in the
+        // other spelling never replaces the stored answer, in either
+        // direction, through the import that saves the list.
+        for (stored_path, backup_path) in [("/dav/", "/dav"), ("/dav", "/dav/")] {
+            let mut stored = vec![with(json!("present"), json!({"initialPath": stored_path}))];
+            let mut backup = with(json!("absent"), json!({"initialPath": backup_path}));
+            backup["importOutcome"] = json!("overwritten");
+            lay_import_over(&mut stored, std::slice::from_ref(&backup));
+            assert_eq!(
+                stored[0][field], "present",
+                "{stored_path} <- {backup_path}"
+            );
+        }
     }
 
     /// An S3 overwrite that replaces credentials must not keep the old

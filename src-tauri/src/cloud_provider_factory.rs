@@ -980,6 +980,24 @@ pub(crate) fn gui_dav_folder_from(
         return GuiDavFolder::Unknown;
     };
     if !crate::jianguoyun_dav_folder::needs_probe(profile) {
+        // A Jianguoyun profile read here after the connection opened can name
+        // another folder than the one it opened: an overwrite that moved it
+        // from `/dav/` to `/photos` during the connect leaves a profile the
+        // probe rule no longer matches, for a connection that opened `/dav/`.
+        // Its history is unbound only when the profile still names the
+        // folder the connection opened; otherwise the binding is unknown, so
+        // no history is read or published under it (review on #1712, M02).
+        // The profile's folder is compared as written and as the loader
+        // fills it (a `{username}` template), so a connection that opened it
+        // is never refused.
+        let start = |path: Option<&str>| path.unwrap_or("").trim_end_matches('/').to_string();
+        let opened = start(config.initial_path.as_deref());
+        if profile.get("providerId").and_then(|v| v.as_str()) == Some("jianguoyun")
+            && start(profile.get("initialPath").and_then(|v| v.as_str())) != opened
+            && start(Some(&crate::profile_loader::profile_start_folder(profile))) != opened
+        {
+            return GuiDavFolder::Unknown;
+        }
         return GuiDavFolder::Unbound;
     }
     match (

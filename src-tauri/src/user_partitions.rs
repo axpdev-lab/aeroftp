@@ -12470,6 +12470,11 @@ pub struct SettleEndpoint {
     #[serde(default)]
     pub scheme: Option<String>,
     pub username: Option<String>,
+    /// Whether the connect skips authentication (the WebDAV `anonymous`
+    /// option): an answer recorded in the other mode is not about this
+    /// connection (review on #1712, M08).
+    #[serde(default)]
+    pub anonymous: bool,
 }
 
 impl SettleEndpoint {
@@ -12491,6 +12496,7 @@ impl SettleEndpoint {
                 ),
                 self.username.as_deref(),
             )
+            && crate::jianguoyun_dav_folder::anonymous(profile) == self.anonymous
     }
 
     /// The settle's answer for this endpoint: the answer probed for
@@ -14653,6 +14659,37 @@ mod tests {
     }
 
     /// The settle answer is returned only for the endpoint the connect opens.
+    /// M08 (review on #1712): a settle endpoint describes a profile only in
+    /// the same authentication mode, so an anonymous connect never reads the
+    /// answer an authenticated one recorded, nor the other way round.
+    #[test]
+    fn a_settle_endpoint_is_bound_to_the_authentication_mode() {
+        let profile = |anonymous: bool| {
+            serde_json::json!({
+                "host": "https://dav.jianguoyun.com/dav", "username": "a@b.c",
+                "options": { "anonymous": anonymous },
+            })
+        };
+        let endpoint = |anonymous: bool| super::SettleEndpoint {
+            host: Some("https://dav.jianguoyun.com/dav".to_string()),
+            port: None,
+            scheme: None,
+            username: Some("a@b.c".to_string()),
+            anonymous,
+        };
+        assert!(endpoint(false).describes(&profile(false)));
+        assert!(endpoint(true).describes(&profile(true)));
+        assert!(!endpoint(true).describes(&profile(false)));
+        assert!(!endpoint(false).describes(&profile(true)));
+        // The GUI sends no `anonymous` for an authenticated connect.
+        let sent: super::SettleEndpoint = serde_json::from_value(serde_json::json!({
+            "host": "https://dav.jianguoyun.com/dav", "port": null, "scheme": null,
+            "username": "a@b.c",
+        }))
+        .unwrap();
+        assert!(!sent.anonymous);
+    }
+
     #[test]
     fn a_settle_answer_describes_only_the_endpoint_it_was_probed_for() {
         let profile = serde_json::json!({
@@ -14661,6 +14698,7 @@ mod tests {
             "username": "user@example.test",
         });
         let endpoint = |host: &str, username: &str| super::SettleEndpoint {
+            anonymous: false,
             host: Some(host.to_string()),
             port: Some(443),
             scheme: None,
@@ -14677,6 +14715,7 @@ mod tests {
             !endpoint("https://dav.jianguoyun.com/dav", "other@example.test").describes(&profile)
         );
         assert!(!super::SettleEndpoint {
+            anonymous: false,
             host: None,
             port: None,
             scheme: None,
@@ -14694,6 +14733,7 @@ mod tests {
         // A URL with a scheme names its own port: the port field does not
         // move the endpoint (the connection ignores it).
         assert!(super::SettleEndpoint {
+            anonymous: false,
             host: Some("https://dav.jianguoyun.com/dav".to_string()),
             port: Some(8443),
             scheme: Some("http".to_string()),
@@ -14707,6 +14747,7 @@ mod tests {
             "username": "user@example.test",
         });
         let bare_endpoint = |port: u64, scheme: Option<&str>| super::SettleEndpoint {
+            anonymous: false,
             host: Some("dav.jianguoyun.com/dav".to_string()),
             port: Some(port),
             scheme: scheme.map(str::to_string),
@@ -22422,6 +22463,41 @@ mod tests {
         let after = list_active_server_profiles(&conn, &root).expect("reload");
         assert_eq!(after, written);
         assert_eq!(after[0], before[0]);
+    }
+
+    /// N1 (review on #1712): the GUI save path
+    /// (`user_partitions_save_active_server_profiles`: launch secrets
+    /// stripped, then the list replaced) stores a duplicated Jianguoyun
+    /// profile with its `dav` answer under the new id, and a reload reads it
+    /// back.
+    #[test]
+    fn a_gui_duplicate_keeps_the_dav_answer_through_the_save_path() {
+        let _guard = test_lock();
+        let mut conn = migrated_conn(0);
+        let root = test_root();
+        let field = crate::jianguoyun_dav_folder::FIELD;
+        let generation = crate::jianguoyun_dav_folder::GENERATION;
+        let mut original = json!({
+            "id": "srv_dav", "name": "dav", "protocol": "webdav", "providerId": "jianguoyun",
+            "host": "https://dav.jianguoyun.com/dav", "username": "a@b.c", "initialPath": "/dav/",
+        });
+        original[field] = json!("present");
+        original[generation] = json!(4);
+        let mut copy = original.clone();
+        copy["id"] = json!("srv_copy");
+        copy["name"] = json!("dav (copy)");
+        let mut profiles = vec![original, copy];
+        crate::launch_url::launch_secret::strip_from_profiles(&mut profiles);
+        replace_active_server_profiles(&mut conn, &root, &profiles).expect("save the copy");
+        let after = list_active_server_profiles(&conn, &root).expect("reload");
+        let copy = after
+            .iter()
+            .find(|p| p["id"] == "srv_copy")
+            .expect("the copy is stored");
+        assert_eq!(copy[field], "present");
+        // The counter is never the one a writer sends (review on #1712,
+        // M05): the copy, new to the list, starts without one.
+        assert!(copy.get(generation).is_none_or(Value::is_null), "{copy}");
     }
 
     #[test]

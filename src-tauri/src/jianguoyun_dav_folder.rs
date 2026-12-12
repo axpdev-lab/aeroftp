@@ -379,9 +379,20 @@ pub fn same_target(a: &Value, b: &Value) -> bool {
     endpoint_of(a) == endpoint_of(b)
         && anonymous(a) == anonymous(b)
         && needs_probe(a) == needs_probe(b)
-        && ["providerId", "initialPath"]
-            .iter()
-            .all(|key| a.get(key).and_then(|v| v.as_str()) == b.get(key).and_then(|v| v.as_str()))
+        && a.get("providerId").and_then(|v| v.as_str())
+            == b.get("providerId").and_then(|v| v.as_str())
+        && start_folder(a) == start_folder(b)
+}
+
+/// The start folder a profile names, as the loader reads it: a trailing
+/// slash does not make another folder (`/dav` and `/dav/` are one, review on
+/// #1712, I4365), and a missing path is the root.
+fn start_folder(profile: &Value) -> &str {
+    profile
+        .get("initialPath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_end_matches('/')
 }
 
 /// Whether `profile` connects anonymously (its effective `anonymous` option,
@@ -608,7 +619,17 @@ fn endpoint_url_of_config(config: &ProviderConfig) -> Option<String> {
 /// overrides open another one must not read it (review on #1712, I4341).
 pub fn answers_for_config(profile: &Value, config: &ProviderConfig) -> bool {
     let named = endpoint_of(profile).0;
-    named.is_some() && named == endpoint_url_of_config(config)
+    named.is_some()
+        && named == endpoint_url_of_config(config)
+        && anonymous(profile) == config_is_anonymous(config)
+}
+
+/// Whether the connection `config` opens skips authentication, as the
+/// WebDAV provider reads it (`extra.anonymous == "true"`): an override of
+/// that option opens another tree than the profile's answer is about
+/// (review on #1712, I4341 and M08).
+pub fn config_is_anonymous(config: &ProviderConfig) -> bool {
+    config.extra.get("anonymous").is_some_and(|v| v == "true")
 }
 
 /// Ask the server, on a short-lived connection at the account root, whether
@@ -659,10 +680,9 @@ pub async fn settle_before_connect(
 /// leave the provider rooted at another endpoint's or user's `/dav` (review
 /// on #1712, M13).
 pub fn forget_foreign_answer(config: &ProviderConfig, profile: &mut Value) -> Option<Settled> {
-    let config_anonymous = config.extra.get("anonymous").is_some_and(|v| v == "true");
     if probes_the_profiles_user(config, profile)
         && endpoint_of(profile).0 == endpoint_url_of_config(config)
-        && anonymous(profile) == config_anonymous
+        && anonymous(profile) == config_is_anonymous(config)
     {
         return None;
     }
@@ -1039,6 +1059,7 @@ mod tests {
         ] {
             let profile = candidate(serde_json::json!({ "host": saved, FIELD: "present" }));
             let endpoint = |host: &str, username: &str| users::SettleEndpoint {
+                anonymous: false,
                 host: Some(host.to_string()),
                 port: None,
                 scheme: None,

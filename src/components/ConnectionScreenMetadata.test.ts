@@ -5,7 +5,7 @@
 import { USERNAME_TEMPLATE_UNRESOLVED } from '../utils/usernameTemplate';
 import { ConnectEarlierNotStoppedError, isConnectEarlierNotStoppedError } from '../utils/connectCancel';
 import { transformWithOxc } from 'vite';
-import { tabScanCapture } from '../utils/legacyStartFolder';
+import { restoreTabScanCapture, type ScanCapture } from '../utils/legacyStartFolder';
 import APP from '../App.tsx?raw';
 import React, { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -1541,7 +1541,7 @@ describe('One sign-in swap at a time', () => {
 describe('A connect whose backend another invoke replaced meanwhile', () => {
     /** App's createSession, run on stubs; `replaceDuringRead` ends another
      *  replacement while it reads the saved profiles. */
-    async function createSessionRun(replaceDuringRead: boolean, confirmDuringRead = false) {
+    async function createSessionRun(replaceDuringRead: boolean, confirmDuringRead = false, capture: { own: ScanCapture; meanwhile?: ScanCapture } | null = null) {
         const start = APP.indexOf('  const createSession = async (');
         const end = APP.indexOf('\n  };\n', start);
         expect(start, 'createSession in App.tsx').toBeGreaterThan(-1);
@@ -1552,6 +1552,9 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
             backendReplacementSeqRef: seq,
             backendConfirmationsRef: confirmations,
             loadSavedServerProfiles: async () => {
+                // A concurrent connect of the same profile writes the live
+                // capture while this one reads the profiles (M12).
+                if (capture?.meanwhile) (ctx.liveScanRootsRef as { current: Map<string, ScanCapture> }).current.set('P', capture.meanwhile);
                 if (replaceDuringRead) seq.current += 1;
                 // Another connect finished meanwhile and confirmed its tab.
                 if (confirmDuringRead) confirmations.current += 1;
@@ -1565,15 +1568,31 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
             // The tab's scan capture (review on #1712, M12): the real helper
             // on an empty capture map.
             liveScanRootsRef: { current: new Map() },
-            tabScanCapture,
+            restoreTabScanCapture,
         };
         for (const setter of new Set(code.match(/\bset[A-Z]\w+/g))) ctx[setter] = vi.fn();
         const createSession = new Function(...Object.keys(ctx), `${code}; return createSession;`)(...Object.values(ctx));
         // The caller read the mark as its own connect returned.
-        const outcome = await createSession('Server', { protocol: 'sftp', server: 'h', username: 'u', password: '' }, '/', '/home', [], [], undefined, { replacements: 4, confirmations: 2 });
-        const added = (ctx.setSessions as ReturnType<typeof vi.fn>).mock.calls[0][0]([]) as { status: string }[];
+        const outcome = await createSession('Server', { protocol: 'sftp', server: 'h', username: 'u', password: '', ...(capture ? { savedServerId: 'P' } : {}) }, '/', '/home', [], [], undefined, { replacements: 4, confirmations: 2 }, capture?.own ?? null);
+        const added = (ctx.setSessions as ReturnType<typeof vi.fn>).mock.calls[0][0]([]) as { status: string; scanCapture?: ScanCapture | null }[];
         return { ctx, added, outcome };
     }
+
+    it('keeps the folder its own connect opened when a concurrent connect of the profile wrote another meanwhile (review on #1712, M12)', async () => {
+        const endpoint = { host: 'https://dav.jianguoyun.com/dav', port: null, scheme: null, username: 'a@b.c' };
+        const own = { endpoint, root: '/reports' };
+        const meanwhile = { endpoint, root: '/other' };
+        // A ends as a cached tab: it keeps /reports, the live entry stays B's.
+        const stale = await createSessionRun(true, false, { own, meanwhile });
+        expect(stale.outcome).toBe('stale');
+        expect(stale.added[0].scanCapture).toBe(own);
+        expect((stale.ctx.liveScanRootsRef as { current: Map<string, ScanCapture> }).current.get('P')).toBe(meanwhile);
+        // A ends live: its own capture is the live one again.
+        const live = await createSessionRun(false, false, { own, meanwhile });
+        expect(live.outcome).toBe('live');
+        expect(live.added[0].scanCapture).toBe(own);
+        expect((live.ctx.liveScanRootsRef as { current: Map<string, ScanCapture> }).current.get('P')).toBe(own);
+    });
 
     it('keeps the tab cached and confirms nothing when a replacement ended during the profile read', async () => {
         const { ctx, added, outcome } = await createSessionRun(true);
@@ -1626,7 +1645,8 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
                 else if (APP[i] === ')' && --depth === 0) { close = i; break; }
             }
             const args = APP.slice(open, close + 1);
-            expect(args, APP.slice(call, call + 80)).toMatch(/\w+ReplacedAt,?\s*\)$/);
+            // A provider connect also hands its own scan capture over (M12).
+            expect(args, APP.slice(call, call + 80)).toMatch(/\w+ReplacedAt,?(\s*\w+ScanCapture,?)?\s*\)$/);
             // A stale outcome stops the flow right there: nothing after it
             // (the quota, the overlay, the success return) describes the
             // backend that replaced this tab's.

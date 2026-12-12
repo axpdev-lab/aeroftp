@@ -245,7 +245,7 @@ describe.each(PATHS.map((p, index) => ({ ...p, index })))('$name: one cancellati
         const { flows } = await build();
         await flows[index](1, { settle: async () => true, loadProfiles: async () => PROFILES, prepare: async () => {} });
         expect(sent('settle_saved_jianguoyun_dav_folder')[0].expectedEndpoint)
-            .toEqual({ host: 'https://dav.jianguoyun.com/dav', port: 443, scheme: null, username: 'a@b.c' });
+            .toEqual({ host: 'https://dav.jianguoyun.com/dav', port: 443, scheme: null, username: 'a@b.c', anonymous: false });
     });
 
     it('Escape after the probe answered, during the profile read, stops the connect', async () => {

@@ -83,6 +83,16 @@ describe('storeSavedServerProfiles', () => {
         );
     });
 
+    it('sends a duplicated Jianguoyun profile to the backend with its dav answer under the new id (review on #1712, N1)', async () => {
+        const copy = sampleProfile({ id: 'srv_copy', name: 'dav (copy)', protocol: 'webdav', providerId: 'jianguoyun', jianguoyunDavFolder: 'present' } as Partial<ServerProfile>);
+        // The backend answers with the list it stored.
+        mockInvoke.mockImplementationOnce(async (_cmd: string, args: { profiles: ServerProfile[] }) => args.profiles);
+        const stored = await storeSavedServerProfiles([sampleProfile(), copy], false, 7, 'rev-1');
+        const sent = (mockInvoke.mock.calls[0][1] as { profiles: ServerProfile[] }).profiles;
+        expect(sent.find(p => p.id === 'srv_copy')?.jianguoyunDavFolder).toBe('present');
+        expect(stored.find(p => p.id === 'srv_copy')?.jianguoyunDavFolder).toBe('present');
+    });
+
     it('dispatches PROFILES_CHANGED_EVENT after a successful write', async () => {
         mockInvoke.mockResolvedValueOnce(undefined);
         const handler = vi.fn();

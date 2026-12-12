@@ -15737,7 +15737,8 @@ pub(crate) mod baseline_tests {
     /// its own port, opened by a job whose override moves the port, reads
     /// as unanswered and opens the account root of the override endpoint;
     /// the same job on the profile's own port, with the same login, keeps
-    /// the `dav` folder.
+    /// the `dav` folder, and an override to anonymous mode on that port
+    /// does not.
     #[test]
     #[cfg(target_os = "linux")]
     fn an_aerocloud_override_endpoint_ignores_the_saved_dav_answer() {
@@ -15793,18 +15794,29 @@ pub(crate) mod baseline_tests {
                     &serde_json::json!({ "username": "a@b.c", "password": "pw" }).to_string(),
                 )
                 .unwrap();
-            for (port, expected) in [
-                (job_port, Some(target("/"))),
-                (saved_port, Some(target("/dav/"))),
+            // The third job keeps the profile's port and login but opens it
+            // anonymously: the answer recorded with the account's login is
+            // not about that session (review on #1712, I4341 and M08).
+            for (port, anonymous, expected) in [
+                (job_port, false, Some(target("/"))),
+                (saved_port, false, Some(target("/dav/"))),
+                (saved_port, true, Some(target("/"))),
             ] {
                 let mut config = aerocloud_config(local.path(), "/", "srv_jg");
                 config.server_profile = "jg".to_string();
                 config.protocol_type = "webdav".to_string();
-                config.connection_params = serde_json::json!({ "port": port.to_string() });
+                config.connection_params = if anonymous {
+                    serde_json::json!({ "port": port.to_string(), "anonymous": true })
+                } else {
+                    serde_json::json!({ "port": port.to_string() })
+                };
                 let opened = cloud_provider_factory::create_cloud_connection(&config)
                     .await
                     .unwrap_or_else(|e| panic!("port {port}: {e}"));
-                assert_eq!(opened.dav_folder, expected, "port {port}");
+                assert_eq!(
+                    opened.dav_folder, expected,
+                    "port {port} anonymous {anonymous}"
+                );
                 // The saved profile keeps its answer: only this connection
                 // reads it as unanswered.
                 let raw = store.get("config_server_profiles").unwrap();

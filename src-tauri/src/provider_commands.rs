@@ -30251,6 +30251,28 @@ mod gui_dav_folder_binding_tests {
         assert_eq!(GuiDavFolder::Unbound.recorded(), Ok(None));
         assert_eq!(GuiDavFolder::Unbound.current(), Ok(None));
     }
+
+    /// M02 (review on #1712): an overwrite that moves a Jianguoyun profile
+    /// from `/dav/` to `/photos` while the connection to `/dav/` is still
+    /// opening leaves, at install, a profile the probe rule no longer
+    /// matches. That connection's binding is unknown, so no index is saved
+    /// for it unbound (a later root connection could reuse one); a
+    /// connection that opened the folder the profile names stays unbound.
+    #[test]
+    fn a_profile_moved_during_the_connect_leaves_the_binding_unknown() {
+        use crate::cloud_provider_factory::gui_dav_folder_from;
+        let moved = || Ok(vec![profile("p1", "/photos")]);
+        let during = gui_dav_folder_from(Some(&config("/dav/")), Some("p1"), moved);
+        assert_eq!(during, GuiDavFolder::Unknown);
+        assert!(during.recorded().is_err(), "no index is saved for it");
+        for opened in ["/photos", "/photos/"] {
+            assert_eq!(
+                gui_dav_folder_from(Some(&config(opened)), Some("p1"), moved),
+                GuiDavFolder::Unbound,
+                "{opened}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
