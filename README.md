@@ -77,7 +77,7 @@
 
 ## FTP-First Design
 
-AeroFTP is an FTP client first. Full encryption support with configurable TLS modes (Explicit TLS, Explicit TLS if available, and Implicit TLS). A failed explicit upgrade stops the connection. Certificate verification is configurable. Listings use MLSD/MLST when the server offers them (RFC 3659), and transfers can resume with REST/APPE. It then extends this foundation into a broad multi-protocol file management platform through seven integrated product modules - the **Aero Family**.
+AeroFTP is an FTP client first. Full encryption support with configurable TLS modes (Explicit TLS, Explicit TLS if available, and Implicit TLS). A failed explicit upgrade stops the connection. Certificate verification is configurable. Listings use MLSD/MLST when the server offers them (RFC 3659), and transfers can resume with REST/APPE. Any server address opens directly with **File > Connect to URL** (`Ctrl+L`), with scheme autocomplete and an optional Save to My Servers, or from the command line as a launch link (`sftp://`, `scp://`, `ftp://`, `ftps://`, `webdav://`, `s3://`). It then extends this foundation into a broad multi-protocol file management platform through seven integrated product modules - the **Aero Family**.
 
 ---
 
@@ -644,6 +644,7 @@ The rows above are dated runs. The newest one is a scan of `main` at `5baea18e` 
 | **CodeRabbit and Greptile** | Pull-request review. They are not a vulnerability scan and not a substitute for `cargo audit` |
 | **Dependabot** | GitHub-native dependency alerts and auto-PRs cross-referenced against the self-hosted audit list |
 | **Dependency Scanning** | npm/Cargo dependency graphs monitored through the configured CI and advisory workflows; counts depend on the locked revision |
+| **SSH Key Exchange** | Post-quantum hybrids first: ML-KEM (`mlkem768x25519-sha256`, OpenSSH 10.x) and sntrup761 (`sntrup761x25519-sha512`, OpenSSH 9.x), then Curve25519; hybrid ML-DSA host keys accepted |
 | **Supply Chain** | All GitHub Actions pinned to SHA hashes, Dependabot enabled, [Sigstore](https://sigstore.dev) signing with client-side verification |
 | **Compliance** | Verified against OWASP Top 10, ISO 27001, CIS, NIS2, GDPR - 0 open issues ([March 2026 audit](docs/Security%20Audit%20Report%20axpdev-lab%20-%20March%202026.pdf)) |
 | **Security Audits** | 300+ findings resolved across [9 independent audits](https://docs.aeroftp.app/security/audits) - grade A- |
@@ -829,7 +830,7 @@ Download from [GitHub Releases](https://github.com/axpdev-lab/aeroftp/releases/l
 - **.exe** - NSIS installer
 - **.msi** - Windows Installer
 
-> **Note:** Windows builds are not currently published on the Microsoft Store. The installer is not code-signed (no EV certificate), so Windows SmartScreen may show a warning on first run - this is safe to dismiss.
+> **Note:** Windows builds are not currently published on the Microsoft Store; a Store edition is in preparation. The installer is not code-signed (no EV certificate), so Windows SmartScreen may show a warning on first run - this is safe to dismiss.
 
 ### macOS
 

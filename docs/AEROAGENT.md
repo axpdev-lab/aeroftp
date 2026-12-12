@@ -7,7 +7,7 @@
 
 For the code-grounded status of the MCP client, scoped workers, GUI control and
 the remaining 2.0 proposals, see the [AeroAgent roadmap](AEROAGENT-ROADMAP.md).
-This overview targets AeroFTP v4.2.5; AeroAgent has its own product version (1.7).
+This overview targets AeroFTP v4.2.9; AeroAgent has its own product version (1.7).
 
 ---
 
@@ -70,7 +70,7 @@ AeroAgent is an AI-powered assistant integrated into AeroFTP that can manage fil
 
 ## Tool Reference
 
-The desktop catalog contains **86 built-in tools** (31 safe, 42 medium, 13 high).
+The desktop catalog contains **86 built-in tools** (30 safe, 43 medium, 13 high).
 Use [AEROAGENT-CAPABILITIES.md](AEROAGENT-CAPABILITIES.md) for the complete current
 GUI catalog, linked to `src/types/tools.ts`. The CLI agent exposes 39 tools; the
 native MCP server exposes 78 names (40 primary tools plus 38 aliases), counted

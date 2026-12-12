@@ -1,6 +1,6 @@
 # AeroFTP Roadmap
 
-> _Last updated: 2026-11-05_
+> _Last updated: 2026-12-12_
 
 > A transparent view of where AeroFTP has been, where it is today, and where it's headed.
 > This roadmap is updated continuously. Feature requests and feedback are welcome via [GitHub Issues](https://github.com/axpdev-lab/aeroftp/issues).
@@ -23,7 +23,11 @@ Every roadmap item at a glance; the lanes below carry the full detail.
 
 | Status | Item | Target |
 |---|---|---|
-| 🟡 Preparing | Public documentation reconciliation and release-channel sync; final feature list follows reviewed merged code | v4.2.5 |
+| 🟢 Shipped | Connect to URL, post-quantum SSH key exchange, Coritan, Murena and OpenStack Swift, kDrive chunked uploads and rclone bridge, per-account token partitions, signed `.rpm` packages | v4.2.9 |
+| 🟢 Shipped | Direct launch links, Puter, LifetimeCloud and Neon presets, file versions on Nextcloud and MEGA, sessions bound to the server they started on | v4.2.8 |
+| 🟢 Shipped | Network trust, storage presets and object integrity | v4.2.7 |
+| 🟢 Shipped | SCP support and reliability consolidation | v4.2.6 |
+| 🟢 Shipped | Safer sync, faster Proton transfers and desktop reliability | v4.2.5 |
 | 🟢 Shipped | Native Proton Drive, headless profile authorization and bounded Proton CLI bulk transfers | v4.2.4 |
 | 🟢 Shipped | Checked writes, resumable ranges, SITE commands and AeroAgent 1.7 visible GUI control | v4.2.3 |
 | 🟢 Shipped | AeroAgent MCP client and scoped read-only workers, faster SFTP and parallel selections | v4.2.2 |
@@ -53,6 +57,7 @@ Every roadmap item at a glance; the lanes below carry the full detail.
 | 🟢 Shipped | AeroVault v3 (Archive tier) + AeroFile Dual Panel Slice A | v3.7.9 |
 | 🟢 Shipped | AeroCrypt overlay first-class + ImageKit / Uploadcare + CLI audit | v3.7.2 |
 | 🟢 Shipped | Persistent Mount Manager (GUI + CLI) | v3.7.1 |
+| 🟡 In Flight | Microsoft Store edition: name reserved, publisher account verified, MSIX package and packaged-mode groundwork shipped in v4.2.9 | in preparation |
 | 🟡 In Flight | IPFS native, Filebase IPFS and remote pinning | design |
 | 🔵 Up Next | Bitbucket / Gitea / Forgejo native integrations | planned |
 | 🔵 Up Next | Compression wrapper profile | planned |
@@ -73,6 +78,8 @@ Every roadmap item at a glance; the lanes below carry the full detail.
 
 ### 🟢 Just Shipped
 
+- **Connect to URL, post-quantum SSH and three new providers** (v4.2.9). File > Connect to URL (`Ctrl+L`) opens any supported address and can save it to My Servers; SFTP negotiates a post-quantum key exchange with OpenSSH 9.x and 10.x; Coritan, Murena and OpenStack Swift join Add Services; kDrive uploads large files in chunked sessions and works with the rclone bridge; each account on a shared computer keeps its tokens in its own partition; `.rpm` packages are signed. The release also carries the groundwork for a Microsoft Store edition, which is not published yet. See [CHANGELOG.md](CHANGELOG.md).
+- **v4.2.5 through v4.2.8** brought safer sync and faster Proton transfers, SCP support, network trust and object integrity, direct launch links, the Puter, LifetimeCloud and Neon presets, and file versions on Nextcloud and MEGA. See [CHANGELOG.md](CHANGELOG.md).
 - **Native Proton Drive, headless profiles and bounded CLI bulk** (v4.2.4). The native browser-authenticated provider and official CLI mode are distinct paths. Profile authorization is available to CLI/MCP clients; bulk support is explicit and preserves per-file outcomes. See [the CLI guide](docs/CLI-GUIDE.md), [bulk-transfer contract](docs/PROVIDER-BULK-TRANSFERS.md) and [CHANGELOG](CHANGELOG.md).
 - **v4.2.1 through v4.2.3** brought Twake Drive and new presets, the AeroAgent 1.5/1.6/1.7 foundations, MCP client and read-only workers, checked writes, resumable ranges and FTP SITE commands. The [AeroAgent roadmap](docs/AEROAGENT-ROADMAP.md) separates delivered work from remaining 2.0 proposals.
 

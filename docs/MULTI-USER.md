@@ -1,6 +1,6 @@
 # Multi-User Account Partition
 
-> _Last updated: 2026-06-28_
+> _Last updated: 2026-12-12_
 
 *Introduced in v4.0.0.*
 
@@ -50,6 +50,14 @@ aeroftp-cli --user alice sync --profile "Backup" /local /remote
 - **Default user as a real column.** The default user is now a real `is_default` database column (previously a localStorage flag), with Manage Users parity in the GUI. The default user's partition is auto-unlocked on launch.
 - **Vault-aware sidebar.** Standard buckets hide when they are empty (at zero), while user-defined groups always remain visible.
 - **CLI.** In `aeroftp-cli users -i`, the `f` / Fav action marks the default user, matching the GUI behaviour.
+
+## Per-account tokens and sessions (v4.2.9)
+
+- **Private tokens stay in their account's partition.** OAuth tokens, Jottacloud refresh chains and the per-profile authorization state belong to the account that created them. For every account other than the first admin (who owns the pre-partition vault), these tokens are written to and read from that account's partition only, never from the shared vault, so an account with no token of its own is never handed another account's token of the same name.
+- **The same rule covers every path that copies a secret:** duplicating a profile, moving it to another account, keystore backup and restore, and bridge imports and exports.
+- **Older tokens move on update.** Tokens of other accounts saved before the partition existed are copied into each account's partition and removed from the shared vault, so the first admin's backup and fallback no longer carry them.
+- **A Proton Drive session belongs to one account.** Copy or Move to another account asks for a new sign-in, and signing out revokes the session only when no other account still holds it.
+- **Sign-ins survive concurrent changes.** A token chain imported or restored while a rotation is pending wins over that rotation, and a sign-out done in another window is not undone.
 
 ## Security notes
 

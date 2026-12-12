@@ -1,7 +1,7 @@
 # AeroFTP CLI - User Guide
 
 > **Binary**: `aeroftp-cli` (ships alongside the GUI)
-> **Version reference**: v4.2.5 - reviewed against the release preparation snapshot on 26 October 2026
+> **Version reference**: v4.2.9 - reviewed against the release preparation snapshot on 12 December 2026
 > **License**: GPL-3.0
 
 ---
@@ -1168,7 +1168,7 @@ for tiny files, where fixed parity-shard floors dominate the nominal overhead.
 The sync-doctor estimate uses the same windowed geometry without generating
 parity and reports skipped-large and skipped-low-benefit candidates.
 
-In v4.2.5, CLI `sync --ec` generates sidecars after successful uploads; it does not automatically verify or repair downloaded files. The separate desktop sync repair path requires an expected SHA-256 from the scanned item and skips repair when that hash is unavailable; an S3 MD5 is not a SHA-256 authenticity anchor.
+As of v4.2.9, CLI `sync --ec` generates sidecars after successful uploads; it does not automatically verify or repair downloaded files. The separate desktop sync repair path requires an expected SHA-256 from the scanned item and skips repair when that hash is unavailable; an S3 MD5 is not a SHA-256 authenticity anchor.
 
 For explicit recovery, download the damaged file and its `.aerocorrect` sidecar, then use a SHA-256 of the known-good content obtained independently from a trusted source:
 
@@ -2563,7 +2563,7 @@ given. See [MULTI-USER.md](./MULTI-USER.md) for the partition model.
 | 2 | Not found |
 | 3 | Permission denied |
 | 4 | Transfer failed / partial |
-| 5 | Invalid config / usage error. Also, when a command transfers one file, a file larger than the provider accepts (a per-file size limit, as on OpenDrive's free plan) or a full storage quota or plan limit (WebDAV 507: storage full or maximum number of files): the same upload fails again, so it shares the code `--retries` does not repeat. Inside `sync` or a recursive `put` such a refusal is recorded as that file's error, and the command exits 4 |
+| 5 | Invalid config / usage error. Also, when a command transfers one file, a file larger than the provider accepts (a per-file size limit, as on OpenDrive's free plan) or a full storage quota or plan limit (WebDAV 507: storage full or maximum number of files): the same upload fails again, so it shares the code `--retries` does not repeat. Inside `sync` or a recursive `put` such a refusal is recorded as that file's error, and the command exits 4. A filter the CLI cannot read (an age, size or glob value, or a pattern file) also exits 5 before any connection, so it can never widen what `rm` or `purge` deletes (v4.2.9) |
 | 6 | Authentication failed (credentials refused, or the server's host key rejected) |
 | 7 | Not supported |
 | 8 | Timeout or transfer-budget stop, with command-specific outcomes. A SITE reply timeout can follow a command the server applied: verify before retrying a mutation. On sync, a timeout that fails a transfer reports 4; the budget stop reports 8. JSON `over_budget` counts skipped files and can be absent at the exact budget, so inspect the configured limits |

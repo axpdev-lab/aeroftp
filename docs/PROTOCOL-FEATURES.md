@@ -1,7 +1,7 @@
 # AeroFTP Protocol Features Matrix
 
-> Last Updated: 4 November 2026
-> Version: v4.2.6
+> Last Updated: 12 December 2026
+> Version: v4.2.9
 >
 > **Note**: AeroFTP organizes integrations on three tiers:
 >
@@ -146,6 +146,12 @@ WinSCP sessions map as WinSCP defines them: 0 is SCP, 1 is SFTP with the fallbac
 | **OpenStack Swift** | HTTPS. The Blomp preset stores objects at plain HTTP (`http://swiftproxy.acs.ai.net:8080`). The account token and the file bytes cross that network unencrypted | Username + Password (Keystone) | Universal Vault | TLS on the auth host only when that host uses `https://`. A plain `http://` auth host receives the password unencrypted |
 | **GitHub** | HTTPS | PAT / Device Flow (PEM keys vaulted, AES-256-GCM) | Universal Vault | TLS Certificate |
 | **Immich** | HTTPS | API Key (`x-api-key` header) | Universal Vault | TLS Certificate |
+
+#### SSH key exchange and host keys
+
+SFTP, SCP and the AeroRsync delta login share one SSH algorithm policy. Key exchange prefers the post-quantum hybrids: `mlkem768x25519-sha256` first (OpenSSH 10.x), then `sntrup761x25519-sha512` (OpenSSH 9.0 to 9.8, from v4.2.9), then classical Curve25519, then NIST ECDH (P-256, P-384 and P-521) for servers such as IBM Sterling File Gateway. A server that offers only classical algorithms still connects over Curve25519.
+
+The hybrid ML-DSA host and user keys `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` are accepted from v4.2.9, and `ssh-rsa` is offered last. The AeroRsync delta login offers a prefix of the SFTP host-key list, so it negotiates the host key the session already pinned, or finds no common algorithm and falls back to the classic transfer path.
 
 ### Security Features by Protocol
 
@@ -796,6 +802,8 @@ All non-FTP providers receive periodic keep-alive pings to prevent connection ti
 - Swiss-hosted cloud storage (GDPR + FADP compliant)
 - Auth: Bearer API Token (generated from Infomaniak dashboard)
 - ID-based file system, cursor-based pagination, server-side copy
+- Files above 64 MiB upload through kDrive upload sessions (v4.2.9): numbered chunks, each receipt checked against kDrive's XXH3, and a finished file whose hash does not match is moved to the kDrive trash and the transfer fails
+- Profiles import from and export to rclone 1.76.0 or newer (v4.2.9), see [BRIDGE-COMPATIBILITY.md](BRIDGE-COMPATIBILITY.md)
 - API: `https://api.infomaniak.com/`
 
 ### Koofr (v2.8.0)
@@ -922,9 +930,9 @@ and the model registry for current transport/model boundaries.
 | GPU Monitoring | N/A | N/A | N/A | N/A | N/A | **Yes** | N/A | N/A | N/A | N/A |
 | Model Family Templates | N/A | N/A | N/A | N/A | N/A | **8 families** | N/A | N/A | N/A | N/A |
 
-### AeroAgent tool surfaces (v4.2.5)
+### AeroAgent tool surfaces (v4.2.9)
 
-The GUI has 86 built-in tools (31 safe, 42 medium, 13 high), plus discovered
+The GUI has 86 built-in tools (30 safe, 43 medium, 13 high), plus discovered
 MCP/plugin/macro tools. The CLI agent has 39 tools. The native MCP server has
 78 callable names: 40 primary tools and 38 compatibility aliases. These are
 separate catalogs; a shared provider backend does not make them interchangeable.

@@ -111,8 +111,8 @@ Since v4.0.0, the vault can be split into per-user encrypted partitions with a b
 
 ---
 
-- **Documentation Version**: 4.2.5
-- **Last Update**: 26 October 2026
+- **Documentation Version**: 4.2.9
+- **Last Update**: 12 December 2026
 
 ---
 
