@@ -1932,7 +1932,14 @@ mod tests {
         store
             .open_or_create(source(), dest, layout())
             .expect("eviction must succeed on a writable store");
-        let count = fs::read_dir(temp.path()).unwrap().count();
+        // The cap bounds records, so count records: the per-key `.lock` files
+        // that `lock_key` leaves beside them are not checkpoints and every
+        // store scan already skips them by extension.
+        let count = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|v| v.to_str()) == Some("json"))
+            .count();
         assert!(count <= 2, "the cap must hold: {count} records");
     }
 
