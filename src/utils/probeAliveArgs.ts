@@ -3,7 +3,7 @@
 
 import { connectionProtocol } from '../providers/connectionManifest';
 import type { ConnectionParams } from '../types';
-import { webdavConnectBasePath } from './profileSecurity';
+import { loadedOptionOn, webdavConnectBasePath } from './profileSecurity';
 
 /** The arguments of `provider_probe_alive` for the tab whose connection is
  *  `params`: the account it expects in the backend's single provider slot.
@@ -24,6 +24,7 @@ export const probeAliveArgs = (params: ConnectionParams | undefined, protocol?: 
         endpoint: params?.options?.endpoint || null,
         region: params?.options?.region || null,
         basePath: webdavConnectBasePath(resolvedProtocol ?? undefined, params?.options),
+        ...(resolvedProtocol === 'webdav' && { anonymous: loadedOptionOn(params?.options, 'anonymous') }),
     };
 };
 
@@ -46,10 +47,12 @@ export const sameQuickConnectTarget = (tab: ConnectionParams, wanted: Connection
     && (tab.options?.region || '') === (wanted.options?.region || '')
     && sameWebdavCollection(tab, wanted, protocol);
 
-/** Whether a WebDAV connect asks for the collection `tab` has open: the base
- *  path the connect places its URL under. Always true for other protocols. */
+/** A WebDAV collection can expose different trees to anonymous and signed-in sessions. */
 const sameWebdavCollection = (tab: ConnectionParams, wanted: ConnectionParams, protocol: string): boolean =>
-    (webdavConnectBasePath(protocol, tab.options) || '') === (webdavConnectBasePath(protocol, wanted.options) || '');
+    protocol !== 'webdav' || (
+        loadedOptionOn(tab.options, 'anonymous') === loadedOptionOn(wanted.options, 'anonymous')
+        && webdavConnectBasePath(protocol, tab.options) === webdavConnectBasePath(protocol, wanted.options)
+    );
 
 /** Whether a connect for `wanted` may reactivate the open tab whose
  *  connection is `tab` instead of connecting again (#128-C). Two tabs of

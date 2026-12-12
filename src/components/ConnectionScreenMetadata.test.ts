@@ -6,6 +6,7 @@ import { USERNAME_TEMPLATE_UNRESOLVED } from '../utils/usernameTemplate';
 import { ConnectEarlierNotStoppedError, isConnectEarlierNotStoppedError } from '../utils/connectCancel';
 import { transformWithOxc } from 'vite';
 import { restoreTabScanCapture, type ScanCapture } from '../utils/legacyStartFolder';
+import { loadedOptionOn } from '../utils/profileSecurity';
 import APP from '../App.tsx?raw';
 import React, { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -3032,7 +3033,7 @@ describe('A provider connect that could reuse a live session', () => {
             t: (key: string) => key,
             connectStartFolder,
             probeAliveArgs: () => ({}),
-            reusesOpenTab: () => true,
+            loadedOptionOn, reusesOpenTab: () => true,
             confirmBackendConnection: vi.fn(),
             fetchStorageQuota: vi.fn(),
             showHiddenFiles: false,
@@ -3083,7 +3084,7 @@ describe('A provider connect that reuses a live session after a probe', () => {
                 return true;
             }),
             notify: { error: vi.fn() }, t: (key: string) => key, connectStartFolder, probeAliveArgs: () => ({}),
-            reusesOpenTab: () => true, confirmBackendConnection: vi.fn(), fetchStorageQuota: vi.fn(), showHiddenFiles: false,
+            loadedOptionOn, reusesOpenTab: () => true, confirmBackendConnection: vi.fn(), fetchStorageQuota: vi.fn(), showHiddenFiles: false,
             logger: { debug: () => undefined },
             connectPhase: 1, remoteConnectPhaseVersionRef, backendReplacementSeqRef,
             // A GitHub branch switch that installed before the probe and has

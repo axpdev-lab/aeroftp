@@ -570,7 +570,8 @@ export interface ConnectionParams {
   providerId?: string; // Registry provider ID for logo display
   savedServerId?: string; // ServerProfile.id when connecting from a saved server (used by Cross-Profile Transfer)
   /** The saved profile's start folder (`initialPath` as written) in the read that decided the
-   *  connect, kept by the session so a reconnect onto another folder still names it (review on #1712, D5). */
+   *  connect, kept by the session so a reconnect onto another folder still names it (review on #1712, D5).
+   *  An empty string records the root. A missing snapshot lets older callers fall back to the opened path. */
   profileStart?: string | null;
   useSavedCredential?: boolean; // the password is the saved profile's (savedServerId) and stays in Rust: provider_connect reads it from the vault, so `password` is empty here and nothing keeps it in the page
 }

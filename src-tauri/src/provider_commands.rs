@@ -4294,6 +4294,8 @@ struct ProbeIdentity<'a> {
     region: Option<&'a str>,
     /// WebDAV collection base path (`options.basePath` / `extra.base_path`).
     base_path: Option<&'a str>,
+    /// An anonymous WebDAV tree may differ even at the same profile and URL.
+    anonymous: bool,
 }
 
 /// An endpoint as a tab or a config writes it: `[scheme://]host[:port][/path]`.
@@ -4537,6 +4539,10 @@ fn slot_matches_identity(
     let actual_host = Some(config.host.trim()).filter(|h| !h.is_empty());
     let url_port_wins = config.provider_type == ProviderType::WebDav;
     let is_webdav = config.provider_type == ProviderType::WebDav;
+    if is_webdav && expected.anonymous != crate::jianguoyun_dav_folder::config_is_anonymous(config)
+    {
+        return false;
+    }
     let slot_base_path = config
         .extra
         .get("base_path")
@@ -4642,6 +4648,7 @@ pub async fn provider_probe_alive(
     endpoint: Option<String>,
     region: Option<String>,
     base_path: Option<String>,
+    anonymous: Option<bool>,
 ) -> Result<bool, String> {
     let expected = ProbeIdentity {
         protocol: protocol.as_deref(),
@@ -4653,6 +4660,7 @@ pub async fn provider_probe_alive(
         endpoint: endpoint.as_deref(),
         region: region.as_deref(),
         base_path: base_path.as_deref(),
+        anonymous: anonymous.unwrap_or(false),
     };
     Ok(probe_alive_inner(&state, &expected, PROBE_ALIVE_TIMEOUT).await)
 }
@@ -24435,6 +24443,7 @@ mod tests {
             host: Some(Box::leak(host.to_string().into_boxed_str())),
             port: Some(port),
             base_path: None,
+            anonymous: false,
             bucket: None,
             endpoint: None,
             region: None,
@@ -25073,6 +25082,41 @@ mod tests {
         let probe = webdav_connect_target(host, Some(443), Some("u"), Some("/dav/bob/")).unwrap();
         assert_eq!(probe, url::Url::parse(&connect.url).unwrap());
         assert_eq!(probe.path().trim_end_matches('/'), "/dav/bob");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_webdav_tab_reuses_only_its_own_authentication_mode() {
+        let host = "https://dav.example.test/dav";
+        for profile in [None, Some("srv_dav")] {
+            let state = stall_state(answering());
+            *state.connected_profile_id.lock().unwrap() = profile.map(str::to_string);
+            for anonymous in [false, true] {
+                let mut config = probe_config(host, 443, "alice");
+                config.provider_type = ProviderType::WebDav;
+                config
+                    .extra
+                    .insert("anonymous".into(), anonymous.to_string());
+                *state.config.try_lock().unwrap() = Some(config);
+                let tab = ProbeIdentity {
+                    protocol: Some("webdav"),
+                    ..probe_for(host, 443, "alice", profile)
+                };
+                assert_eq!(
+                    probe_alive_inner(&state, &tab, Duration::from_secs(5)).await,
+                    !anonymous,
+                    "authenticated tab, profile={profile:?}, slot anonymous={anonymous}"
+                );
+                let guest = ProbeIdentity {
+                    anonymous: true,
+                    ..tab
+                };
+                assert_eq!(
+                    probe_alive_inner(&state, &guest, Duration::from_secs(5)).await,
+                    anonymous,
+                    "anonymous tab, profile={profile:?}, slot anonymous={anonymous}"
+                );
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -29812,6 +29856,7 @@ mod restored_transfer_owner_tests {
                 endpoint: None,
                 region: None,
                 base_path: Some("/files/"),
+                anonymous: false,
             };
             assert!(
                 slot_matches_identity(&slot, None, &tab(server)),

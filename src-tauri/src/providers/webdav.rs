@@ -2324,8 +2324,19 @@ impl WebDavProvider {
         let Some(resolved) = Self::href_of_our_origin(href, answered_from, own) else {
             return false;
         };
-        let request_path = Self::dav_path_segments(Self::url_path_component(own), &[]);
-        Self::dav_path_segments(resolved.as_str(), &request_path) == request_path
+        let Ok(request) = url::Url::parse(own) else {
+            return false;
+        };
+        // A collection may add a final slash. Interior empty segments can
+        // distinguish resources on a DAV bridge. Decode each segment only
+        // after splitting so an encoded slash remains part of its name.
+        fn segments(path: &str) -> impl Iterator<Item = std::borrow::Cow<'_, [u8]>> {
+            path.strip_suffix('/')
+                .unwrap_or(path)
+                .split('/')
+                .map(|part| urlencoding::decode_binary(part.as_bytes()))
+        }
+        segments(request.path()).eq(segments(resolved.path()))
     }
 
     /// The path a PROPFIND href names, as its decoded segments, for an exact
@@ -13277,6 +13288,7 @@ exit 1
             File,
             /// A file confirmed under an equivalent spelling of its href.
             FileEncoded,
+            FileExtraSlash,
             /// A file confirmed for another resource of the server.
             FileOther,
             /// A file confirmed for the same path on another origin.
@@ -13296,6 +13308,7 @@ exit 1
             Confirmed,
             /// A collection confirmed for another resource of the server.
             Other,
+            ExtraSlash,
             Unconfirmed,
             Oversized,
         }
@@ -13359,6 +13372,9 @@ exit 1
                                 OVER,
                             )),
                             (false, TypeOnly::File) => streamed(doc(FILE, typed, "200 OK", 0)),
+                            (false, TypeOnly::FileExtraSlash) => {
+                                streamed(doc("/77YnXboS//share-token-4711", typed, "200 OK", 0))
+                            }
                             (false, TypeOnly::FileEncoded) => streamed(doc(
                                 "/77YnXboS/share%2Dtoken%2D4711",
                                 typed,
@@ -13387,6 +13403,12 @@ exit 1
                         match folder {
                             Folder::Missing => axum::http::StatusCode::NOT_FOUND.into_response(),
                             Folder::Confirmed => streamed(doc(&path, collection, "200 OK", 0)),
+                            Folder::ExtraSlash => streamed(doc(
+                                "/77YnXboS//share-token-4711/",
+                                collection,
+                                "200 OK",
+                                0,
+                            )),
                             Folder::Other => {
                                 streamed(doc("/77YnXboS/other/", collection, "200 OK", 0))
                             }
@@ -13563,6 +13585,7 @@ exit 1
             TypeOnly::Failed,
             TypeOnly::FileOther,
             TypeOnly::FileOtherOrigin,
+            TypeOnly::FileExtraSlash,
         ] {
             let (connected, single, _) = connect_to(type_only, Head::Sized, Folder::Missing).await;
             assert!(single.is_none(), "{type_only:?}");
@@ -13591,7 +13614,12 @@ exit 1
             connect_to(TypeOnly::Oversized, Head::Sized, Folder::Confirmed).await;
         assert!(connected.is_ok(), "{connected:?}");
         assert!(single.is_none(), "a folder is no single file");
-        for folder in [Folder::Unconfirmed, Folder::Oversized, Folder::Other] {
+        for folder in [
+            Folder::Unconfirmed,
+            Folder::Oversized,
+            Folder::Other,
+            Folder::ExtraSlash,
+        ] {
             let (connected, _, _) = connect_to(TypeOnly::Oversized, Head::Sized, folder).await;
             assert_size_limit(connected, &format!("{folder:?}"));
         }

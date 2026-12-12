@@ -9229,7 +9229,9 @@ const App: React.FC = () => {
             if (cryptSiblings.length === 1) match = cryptSiblings[0];
           }
         }
-        if (match) effectiveParams = { ...effectiveParams, savedServerId: match.id };
+        // A Quick Connect may open a different folder from the matched profile.
+        // Keep the profile snapshot from this read through the probe and tab restore.
+        if (match) effectiveParams = { ...effectiveParams, savedServerId: match.id, profileStart: match.initialPath ?? '' };
       } catch { /* best-effort profile linkage only */ }
     }
 
@@ -9374,7 +9376,7 @@ const App: React.FC = () => {
       // Anonymous local bridges (MEGAcmd WebDAV) have no username and may have a
       // blank endpoint: buildProviderParams runs `mega-webdav /` to fill it, so
       // neither field is required here (#215).
-      const isAnonymousBridge = !!effectiveParams.options?.anonymous;
+      const isAnonymousBridge = loadedOptionOn(effectiveParams.options, 'anonymous');
       if ((!effectiveParams.server && !infinicloudWithApiKey && !isAnonymousBridge && protocol !== 'ftp' && protocol !== 'ftps' && protocol !== 'mega' && protocol !== 'proton' && protocol !== 'internxt' && protocol !== 'filen' && protocol !== 'kdrive' && protocol !== 'jottacloud' && protocol !== 'drime' && protocol !== 'azure' && protocol !== 'opendrive' && protocol !== 'yandexdisk' && protocol !== 'github') || (!effectiveParams.username && protocol !== 'github' && protocol !== 'proton' && !isAnonymousBridge)) {
         notify.error(t('toast.missingFields'), t('toast.fillEndpointCreds'));
         return;
@@ -9597,13 +9599,13 @@ const App: React.FC = () => {
           effectiveParams.server,
           qcBound,
         ).start;
-        const providerPayload = await buildProviderParams({ ...effectiveParams, profileStart: qcTemplateResolved }, resolvedRemoteDir, undefined, heldProbeToken);
+        const providerPayload = await buildProviderParams({ ...effectiveParams, profileStart: effectiveParams.profileStart ?? qcTemplateResolved ?? '' }, resolvedRemoteDir, undefined, heldProbeToken);
         effectiveParams = providerPayload.effectiveParams;
         setConnectionParams(effectiveParams);
         const providerParams = providerPayload.providerParams;
 
 
-        logger.debug('[connectToFtp] provider_connect params:', { ...providerParams, password: providerParams.password ? '***' : null, key_passphrase: providerParams.key_passphrase ? '***' : null });
+        logger.debug('[connectToFtp] provider protocol:', providerParams.protocol);
         const connHost = effectiveParams.server || getProviderHostFallback(protocol, effectiveParams.username);
         const { resolvedIp: connIp, connectingLogId } = await logConnectionSteps(connHost, effectiveParams.port || 443, protocol);
         const providerReceipt: ConnectReceipt = { phase: connectPhase };
@@ -9728,6 +9730,7 @@ const App: React.FC = () => {
           options: effectiveParams.options,
           providerId: effectiveParams.providerId,
           savedServerId: effectiveParams.savedServerId,
+          profileStart: effectiveParams.profileStart,
           // Kept with the tab: a switch back logs in again and asks Rust anew.
           useSavedCredential: effectiveParams.useSavedCredential,
         };
@@ -10971,6 +10974,8 @@ const App: React.FC = () => {
             protocol,
             provider_id: cloudServer.providerId || null,
             profile_id: cloudServer.id || null,
+            profile_start: cloudServer.id ? (cloudServer.initialPath ?? '') : null,
+            anonymous: loadedOptionOn(cloudServer.options, 'anonymous'),
             server: cloudServer.host,
             port: cloudServer.port || (isSshProtocol(protocol) ? 22 : 443),
             username: cloudServer.username || '',
@@ -11133,7 +11138,7 @@ const App: React.FC = () => {
         // The saved profile AeroCloud syncs with, as every saved-profile
         // connect records it: the backend connection already names it
         // (`profile_id` above), and AeroSync's histories record it.
-        ...(cloudServer.id ? { savedServerId: cloudServer.id } : {}),
+        ...(cloudServer.id ? { savedServerId: cloudServer.id, profileStart: cloudServer.initialPath ?? '' } : {}),
       };
 
       // === SCENARIO 1: ALREADY CONNECTED ===
@@ -13315,6 +13320,7 @@ const App: React.FC = () => {
         options,
         providerId: profile.providerId,
         savedServerId: profile.id,
+        profileStart: profile.initialPath ?? '',
         useSavedCredential: passwordStaysInRust,
       });
       return waitForLiveProfile(profile.id, requireOverlay);
@@ -20272,6 +20278,7 @@ const App: React.FC = () => {
       matchedProfile = match;
       if (match) {
         params.savedServerId = match.id;
+        params.profileStart = match.initialPath ?? '';
         params.displayName = match.name;
         params.providerId = match.providerId ?? req.providerId;
         params.options = {
@@ -22534,7 +22541,7 @@ const App: React.FC = () => {
                         normalizedParams.server,
                         savedBound,
                     ).start;
-                    const providerPayload = await connectScope.step(() => buildProviderParams({ ...normalizedParams, profileStart: initialPath ?? null }, resolvedSavedInitialPath, connectScope, savedHeldProbeToken));
+                    const providerPayload = await connectScope.step(() => buildProviderParams({ ...normalizedParams, profileStart: initialPath ?? '' }, resolvedSavedInitialPath, connectScope, savedHeldProbeToken));
                     const connectedParams = providerPayload.effectiveParams;
                     const providerParams = providerPayload.providerParams;
 

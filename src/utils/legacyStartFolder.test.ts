@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { transformWithOxc } from 'vite';
 import appSource from '../App.tsx?raw';
 import cases from '../shared/start-and-scope-cases.json';
 import type { ServerProfile } from '../types';
@@ -402,30 +403,91 @@ describe('profileKeepsWrittenStartAt', () => {
 });
 
 describe('the GUI connects', () => {
+    // Exercise both initial payloads and the Quick Connect projection that becomes
+    // targetSession.connectionParams. A restore carries a different initial_path.
+    it.each([
+        ['quick', '/photos', '/photos'],
+        ['quick', '/photos', '/other'],
+        ['launch', '/photos', '/other'],
+        ['resume', '/photos', '/other'],
+        ['quick', undefined, ''],
+        ['saved', undefined, ''],
+        ['saved', '/photos', '/photos'],
+    ] as const)('retains the saved start on restore (%s, profile %s, opened %s)', async (kind, initialPath, opened) => {
+        const block = (from: string, to: string) => {
+            const start = appSource.indexOf(from);
+            const end = appSource.indexOf(to, start);
+            if (start < 0 || end < 0) throw new Error(`Missing App block ${from}`);
+            return appSource.slice(start, end);
+        };
+        const body = `
+            const protocol = 'webdav', heldProbeToken = null, savedHeldProbeToken = null;
+            const connectScope = { step: f => f() };
+            const buildProviderParams = async (effectiveParams, initialPath) => ({
+                effectiveParams,
+                providerParams: {
+                    ${block('profile_start: effectiveParams.', 'server: effectiveParams.server,')}
+                    initial_path: initialPath,
+                },
+            });
+            let effectiveParams = { protocol, providerId: 'jianguoyun' };
+            const match = { id: 'p', initialPath };
+            let connectionParams;
+            if (kind !== 'saved') {
+                const qcTemplateResolved = opened || null, resolvedRemoteDir = qcTemplateResolved;
+                if (kind === 'launch') {
+                    const params = effectiveParams;
+                    ${block('params.savedServerId = match.id;', 'params.displayName = match.name;')}
+                } else if (kind === 'resume') {
+                    const profile = match, password = '', proto = protocol, options = {}, passwordStaysInRust = true;
+                    const connectToFtp = params => { effectiveParams = params; };
+                    ${block('await connectToFtp({\n        server: profile.host,', 'return waitForLiveProfile(')}
+                } else {
+                    ${block('if (match) effectiveParams =', '} catch { /* best-effort profile linkage')}
+                }
+                ${block('const providerPayload = await buildProviderParams({ ...effectiveParams', 'setConnectionParams(effectiveParams);')}
+                ${block('const sessionParams: ConnectionParams = {', 'if (await createSession(')}
+                connectionParams = sessionParams;
+            } else {
+                const normalizedParams = { ...effectiveParams, savedServerId: match.id }, resolvedSavedInitialPath = opened || null;
+                ${block('const providerPayload = await connectScope.step(() => buildProviderParams({ ...normalizedParams', 'const providerParams = providerPayload.providerParams;')}
+                connectionParams = connectedParams;
+            }
+            const targetSession = { connectionParams: JSON.parse(JSON.stringify(connectionParams)), remotePath: '/photos/2026' };
+            let connectParams = targetSession.connectionParams;
+            ${block('const providerPayload = await connectScope.step(() => buildProviderParams(connectParams, targetSession.remotePath', 'connectParams = providerPayload.effectiveParams;')}
+            return providerPayload.providerParams;
+        `;
+        const { code } = await transformWithOxc(body, 'restore-profile.ts');
+        const restore = new Function('kind', 'initialPath', 'opened', `return (async () => { ${code} })()`);
+        expect(await restore(kind, initialPath, opened)).toEqual({
+            profile_start: initialPath ?? '',
+            initial_path: '/photos/2026',
+        });
+    });
+
     // Both connects that open a profile's start folder read it through
     // startAndScope, the rule the overlay folder is read with
     // (profileOverlayScope). A connect that passed the start folder as
     // written put a hosted Nextcloud root in one spelling and the overlay
     // folder in another.
     const CONNECTS = [
-        { template: 'qcTemplateResolved', input: 'providerStartFolder', start: 'resolvedRemoteDir', params: 'effectiveParams', bound: 'qcBound', profileStart: 'qcTemplateResolved' },
-        { template: 'templateResolved', input: 'savedProviderStartFolder', start: 'resolvedSavedInitialPath', params: 'normalizedParams', bound: 'savedBound', profileStart: 'initialPath ?? null' },
+        { template: 'qcTemplateResolved', input: 'providerStartFolder', start: 'resolvedRemoteDir', params: 'effectiveParams', bound: 'qcBound' },
+        { template: 'templateResolved', input: 'savedProviderStartFolder', start: 'resolvedSavedInitialPath', params: 'normalizedParams', bound: 'savedBound' },
     ];
 
-    it.each(CONNECTS)('reads the start folder through startAndScope ($start)', ({ template, input, start, params, bound, profileStart }) => {
+    it.each(CONNECTS)('reads the start folder through startAndScope ($start)', ({ template, input, start, params, bound }) => {
         const at = appSource.indexOf(`const ${template} = ${input};`);
         expect(at, template).toBeGreaterThan(0);
         const call = appSource.indexOf('buildProviderParams(', at);
-        const block = appSource.slice(at, call + 120);
+        const block = appSource.slice(at, appSource.indexOf(';', call));
         expect(block).toMatch(new RegExp(
             `const ${start} = startAndScope\\(\\s*${template},\\s*null,\\s*${params}\\.providerId,\\s*${params}\\.username,\\s*${params}\\.server,\\s*${bound},\\s*\\)\\.start;`,
         ));
         // The keep-written answer is resolved by the shared helper, which
         // probes the saved profile's server before reading the profile list.
         expect(block).toMatch(new RegExp(`${bound} = await .*resolveSavedKeepWritten\\(${params}\\.savedServerId`));
-        // The profile's start folder this connect read goes with it, apart
-        // from the folder it opens (review on #1712, D5).
-        expect(block).toContain(`buildProviderParams({ ...${params}, profileStart: ${profileStart} }, ${start}`);
+        expect(block).toContain(`}, ${start},`);
     });
 
     it('opens every other connect on a folder a session already had', () => {

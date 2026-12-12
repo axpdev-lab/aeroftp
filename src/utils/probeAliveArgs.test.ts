@@ -71,6 +71,18 @@ describe('the liveness probes of App.tsx', () => {
 });
 
 describe('reusesOpenTab', () => {
+    it.each([undefined, 'srv_dav'])('keeps WebDAV tabs in their authentication mode (profile %s)', savedServerId => {
+        const tab = (anonymous: boolean | string): ConnectionParams => ({
+            protocol: 'webdav', server: 'dav.example.test/dav', username: 'alice', password: '',
+            savedServerId, options: { anonymous } as ConnectionParams['options'],
+        });
+        for (const [live, wanted] of [[true, 'false'], [false, 'true']] as const) {
+            expect(reusesOpenTab(tab(live), tab(wanted), 'webdav')).toBe(false);
+            expect(reusesOpenTab(tab(live), tab(String(live)), 'webdav')).toBe(true);
+            expect(probeAliveArgs(tab(wanted))).toMatchObject({ anonymous: !live });
+        }
+    });
+
     const team = (basePath: string, savedServerId?: string): ConnectionParams => ({
         server: 'dav.example.test',
         port: 443,
