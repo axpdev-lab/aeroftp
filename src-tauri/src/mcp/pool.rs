@@ -169,6 +169,24 @@ impl ConnectionPool {
         server_query: &str,
         expected: Option<&str>,
     ) -> Result<(Arc<Mutex<Box<dyn StorageProvider>>>, OpenedAt), String> {
+        self.get_provider_admitted(server_query, expected, |_| Ok(()))
+            .await
+    }
+
+    /// [`Self::get_provider_opened`] for a caller that may refuse the
+    /// connection by where it opens (`admit`, the sync handler's check of
+    /// the preview's identity). `admit` reads the [`OpenedAt`] of a pooled
+    /// connection before it is handed out, and of a new one before its
+    /// `connect` and before the crypt overlay is unlocked: a refused call
+    /// sends no request of its own to the remote, so the overlay never
+    /// writes its marker (or anything else) on a tree the caller refuses
+    /// (review on #1712, comment 4900143291).
+    pub async fn get_provider_admitted(
+        &self,
+        server_query: &str,
+        expected: Option<&str>,
+        admit: impl FnOnce(&OpenedAt) -> Result<(), String>,
+    ) -> Result<(Arc<Mutex<Box<dyn StorageProvider>>>, OpenedAt), String> {
         let (profile_id, identity, saved_start) = resolve_profile_target(server_query)?;
         approved_target_unchanged(server_query, expected, identity.as_deref())?;
 
@@ -180,19 +198,18 @@ impl ConnectionPool {
                 if entry.identity == identity
                     && authentication_current(entry.auth_deadline, Utc::now().timestamp())
                 {
+                    let opened = OpenedAt {
+                        profile_id: profile_id.clone(),
+                        start_folder: entry.start_folder.clone(),
+                        moved_by_this_connect: false,
+                        endpoint: entry.endpoint.clone(),
+                        login: entry.login.clone(),
+                        anonymous: entry.anonymous,
+                    };
+                    admit(&opened)?;
                     entry.last_used_ms.store(now_ms(), Ordering::Relaxed);
                     entry.requests_served.fetch_add(1, Ordering::Relaxed);
-                    return Ok((
-                        Arc::clone(&entry.provider),
-                        OpenedAt {
-                            profile_id: profile_id.clone(),
-                            start_folder: entry.start_folder.clone(),
-                            moved_by_this_connect: false,
-                            endpoint: entry.endpoint.clone(),
-                            login: entry.login.clone(),
-                            anonymous: entry.anonymous,
-                        },
-                    ));
+                    return Ok((Arc::clone(&entry.provider), opened));
                 }
             }
             // Existing users of the old Arc may finish; a new request gets a fresh token.
@@ -221,6 +238,9 @@ impl ConnectionPool {
             login: login.clone(),
             anonymous,
         };
+        // Before any request of the connection itself: its connect, then the
+        // overlay unlock, which may publish a missing marker.
+        admit(&opened)?;
         let mut connected = provider;
         connected.connect().await.map_err(|e| {
             // Sanitize connection errors to prevent credential leakage to AI clients
@@ -3191,6 +3211,167 @@ mod tests {
             dav_writes() > before,
             "the control apply ran: {:?}",
             DAV_SERVED.lock().unwrap()
+        );
+        CredentialStore::clear_cache();
+    }
+
+    /// Review on #1712 (comment 4900143291): the preview's identity is
+    /// checked before the connection sends anything, so the crypt overlay of
+    /// a refused apply never runs. The profile binds a headed AeroCrypt
+    /// overlay whose public config is in the local keystore and whose marker
+    /// is missing on the remote: opening it publishes the marker from the
+    /// keystore. A preview as login A, then an apply after the stored
+    /// credential switched to login B, is refused with no request other than
+    /// a PROPFIND reaching the server: no PUT, MOVE, DELETE or MKCOL of the
+    /// marker or of the sync. The credential back to A, the apply runs, and
+    /// the overlay's marker publication and the sync's writes are seen.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_apply_as_another_login_is_refused_before_its_overlay_writes_a_marker() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::an_apply_as_another_login_is_refused_before_its_overlay_writes_a_marker",
+        ) {
+            return;
+        }
+        use base64::Engine as _;
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::set_var("HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        std::env::remove_var("AEROFTP_CRYPT_OVERLAY_PASSWORD");
+        std::env::remove_var("AEROFTP_CRYPT_OVERLAY_SALT");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic overlay apply master").unwrap();
+        CredentialStore::unlock_with_master("synthetic overlay apply master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let user = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+
+        // The remote: the endpoint answers its connect probes and lists an
+        // empty root, so the preview completes with nothing to delete; the
+        // marker is absent (an unscripted PROPFIND answers 404).
+        let mut script = DavScript::new();
+        for path in ["/dav", "/dav/"] {
+            script.insert(
+                (path.to_string(), "0".to_string()),
+                (207, dav_collection_doc(path)),
+            );
+        }
+        script.insert(
+            ("/dav/".to_string(), "1".to_string()),
+            (207, dav_listing_doc("/dav/", &[])),
+        );
+        let addr = serve_dav_script(script).await;
+        let profile = serde_json::json!({
+            "id": "srv_crypt",
+            "name": "crypt",
+            "protocol": "webdav",
+            "host": format!("http://{addr}/dav"),
+            "username": "alice-sentinel-login",
+            "aeroCryptOverlay": { "enabled": true, "kind": "aerocrypt", "withHeader": true },
+        });
+        crate::user_partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+            .unwrap();
+        let store_credential = |key: &str, kind: &str, secret: &str| {
+            crate::user_partitions::store_credential_for_user(&store, user, key, kind, secret)
+                .unwrap();
+        };
+        store_credential("server_srv_crypt", "server", "fixture-secret");
+        // A valid headed overlay in the local keystore: password, salt and
+        // public config of one vault.
+        let salt = crate::aerocrypt::overlay::random_salt_v3();
+        let bootstrap = crate::aerocrypt::overlay::OverlayConfig::v3_bootstrap(salt);
+        let master_key =
+            crate::aerocrypt::overlay::derive_master_key(&bootstrap, "overlay-pass").unwrap();
+        let config_json = crate::aerocrypt::overlay::init_config_v3(&salt, &master_key).unwrap();
+        store_credential("aerocrypt_overlay_pw_srv_crypt", "overlay", "overlay-pass");
+        store_credential(
+            "aerocrypt_overlay_salt_srv_crypt",
+            "overlay",
+            &base64::engine::general_purpose::STANDARD.encode(salt),
+        );
+        store_credential("aerocrypt_overlay_config_srv_crypt", "overlay", &config_json);
+
+        let local = tempfile::TempDir::new().unwrap();
+        std::fs::write(local.path().join("kept.txt"), b"local").unwrap();
+        let pool = std::sync::Arc::new(ConnectionPool::new(2, std::time::Duration::from_secs(60)));
+        let limiter = crate::mcp::security::RateLimiter::new();
+        let sync = |dry_run: bool| {
+            let args = serde_json::json!({
+                "server": "srv_crypt",
+                "local_dir": local.path().to_string_lossy(),
+                "remote_dir": "/",
+                "direction": "upload",
+                "delete_orphans": true,
+                "dry_run": dry_run,
+            });
+            let (pool, limiter) = (&pool, &limiter);
+            async move {
+                crate::mcp::tools::execute_tool("aeroftp_sync_tree", &args, pool, limiter, None)
+                    .await
+            }
+        };
+        // The requests the server saw from `from` on, by method.
+        let methods_since = |from: usize| -> Vec<String> {
+            DAV_SERVED.lock().unwrap()[from..]
+                .iter()
+                .map(|(method, ..)| method.clone())
+                .collect()
+        };
+
+        let (preview, preview_error) = sync(true).await;
+        assert!(!preview_error, "{preview}");
+        assert_eq!(
+            preview["preview_applicable"],
+            serde_json::json!(true),
+            "{preview}"
+        );
+
+        // The stored credential now logs in as B on the same endpoint at the
+        // same folder.
+        store_credential(
+            "server_srv_crypt",
+            "server",
+            &serde_json::json!({ "username": "bob-sentinel-login", "password": "fixture-secret" })
+                .to_string(),
+        );
+        let from = DAV_SERVED.lock().unwrap().len();
+        let (apply, apply_error) = sync(false).await;
+        assert!(apply_error, "{apply}");
+        assert!(
+            apply.to_string().contains("another login")
+                && apply.to_string().contains("preview again"),
+            "{apply}"
+        );
+        assert!(!apply.to_string().contains("sentinel-login"), "{apply}");
+        let refused = methods_since(from);
+        assert!(
+            refused.iter().all(|method| method == "PROPFIND"),
+            "the refused apply sent a request with an effect: {refused:?}"
+        );
+
+        // Control: the credential back to A, the same apply runs: the
+        // overlay is unlocked (its marker publication reaches the server)
+        // and the sync writes.
+        store_credential("server_srv_crypt", "server", "fixture-secret");
+        let from = DAV_SERVED.lock().unwrap().len();
+        let (applied, _) = sync(false).await;
+        assert!(!applied.to_string().contains("preview again"), "{applied}");
+        let ran = DAV_SERVED.lock().unwrap()[from..].to_vec();
+        assert!(
+            ran.iter().any(|(method, path, ..)| method == "PUT"
+                && path.starts_with("/dav/.aerocrypt.tsv.aerotmp-")),
+            "the overlay of the admitted apply published its marker: {ran:?}"
+        );
+        assert!(
+            ran.iter().any(|(method, path, ..)| method == "PUT"
+                && !path.starts_with("/dav/.aerocrypt.tsv")),
+            "the admitted apply uploaded: {ran:?}"
         );
         CredentialStore::clear_cache();
     }

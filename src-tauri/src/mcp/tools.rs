@@ -1701,21 +1701,16 @@ pub async fn execute_tool(
             // #1712): the preview is published under this key only, and only
             // when it still resolves there once the scan ended.
             let local_key = preview_local_key(&local_dir);
-            let opened = match pool.get_provider_opened(&server, None).await {
-                Ok((arc, opened)) => {
-                    match sync_runs_where_previewed(
-                        &server,
-                        &local_dir,
-                        &remote_dir,
-                        dry_run,
-                        &opened,
-                    ) {
-                        Ok(()) => Ok((arc, opened)),
-                        Err(e) => Err(e),
-                    }
-                }
-                Err(e) => Err(e),
-            };
+            // The preview check runs inside the pool, once it knows where the
+            // connection opens and before the connection sends anything: a
+            // refused apply never reaches the remote, not even through the
+            // crypt overlay's unlock, which may publish a missing marker
+            // (review on #1712, comment 4900143291).
+            let opened = pool
+                .get_provider_admitted(&server, None, |opened| {
+                    sync_runs_where_previewed(&server, &local_dir, &remote_dir, dry_run, opened)
+                })
+                .await;
             let result = match opened {
                 Err(e) => err(e),
                 Ok((arc, opened)) => {
