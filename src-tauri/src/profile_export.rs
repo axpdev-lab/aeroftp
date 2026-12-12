@@ -265,69 +265,26 @@ pub struct ServerProfileExport {
 
 /// A `jianguoyunDavFolder` value from a backup: `present` or `absent`, any
 /// other value none. It never fails on the value, so no error can carry it.
-/// The value is classified without materializing it as a `serde_json::Value`:
-/// a deeply nested array would hit the parser's recursion limit and fail the
-/// whole import, so a non-string is skipped token by token instead.
+/// The value is taken as raw JSON text, which the parser skips without
+/// decoding it: no number is converted (`1e400` is past `f64` and would fail
+/// the whole import with `NumberOutOfRange`) and no structure is built (a
+/// deeply nested array would hit the recursion limit). Only a string is
+/// decoded; any other value reads as no answer.
 fn answer_or_none<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
-    struct AnswerVisitor;
+    let raw = <Box<serde_json::value::RawValue> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(answer_of_raw(raw.get()))
+}
 
-    impl<'de> serde::de::Visitor<'de> for AnswerVisitor {
-        type Value = Option<String>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a string")
-        }
-
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            Ok(crate::jianguoyun_dav_folder::answer_value(value).map(str::to_string))
-        }
-
-        // Any other value is no answer, and it must not fail (or echo) either:
-        // a number or a boolean reads as none without an error that would
-        // carry it.
-        fn visit_bool<E: serde::de::Error>(self, _value: bool) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_i64<E: serde::de::Error>(self, _value: i64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_u64<E: serde::de::Error>(self, _value: u64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_f64<E: serde::de::Error>(self, _value: f64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            while map
-                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                .is_some()
-            {}
-            Ok(None)
-        }
+/// [`answer_or_none`] on the raw JSON text of the value.
+fn answer_of_raw(raw: &str) -> Option<String> {
+    let raw = raw.trim_start();
+    if !raw.starts_with('"') {
+        return None;
     }
-
-    deserializer.deserialize_any(AnswerVisitor)
+    let text: String = serde_json::from_str(raw).ok()?;
+    crate::jianguoyun_dav_folder::answer_value(&text).map(str::to_string)
 }
 
 /// Whether an endpoint would need the profile's explicit cleartext consent to
@@ -690,9 +647,12 @@ mod tests {
     }
 
     /// A `jianguoyunDavFolder` nested deeper than the JSON parser's recursion
-    /// limit must not fail the whole import: the field is classified without
-    /// materializing it, so it reads as no answer, while `present` and
-    /// `absent` still read (round 7 review on #1712).
+    /// limit, or a number past `f64` (`1e400`), must not fail the whole
+    /// import (preview and import both read through
+    /// `import_profiles_from_bytes`): the field is classified from its raw
+    /// text without decoding it, so any value but a string reads as no
+    /// answer, while `present` and `absent` still read (round 7 review on
+    /// #1712).
     #[test]
     fn a_deeply_nested_dav_answer_does_not_fail_the_import() {
         let password = "fixture backup password";
@@ -730,14 +690,39 @@ mod tests {
         // 1000 nested arrays: far past serde_json's recursion limit of 128,
         // which materializing the value as `serde_json::Value` would hit.
         let deep = format!("{} {}", "[".repeat(1000), "]".repeat(1000));
-        let (servers, _, _) = import_profiles_from_bytes(&file_with_raw_answer(&deep), password)
-            .expect("a deeply nested dav answer must not fail the import");
-        assert_eq!(servers.len(), 1);
-        assert!(
-            servers[0].jianguoyun_dav_folder.is_none(),
-            "a nested array is no answer: {:?}",
-            servers[0].jianguoyun_dav_folder
-        );
+        let deep_object = format!("{}1{}", r#"{"a":["#.repeat(200), "]}".repeat(200));
+        // Numbers past `f64` in both directions, and every other kind of
+        // JSON value, including a string that is not an answer.
+        for unsupported in [
+            deep.as_str(),
+            deep_object.as_str(),
+            "1e400",
+            "-1e400",
+            "1e-400",
+            "123456789012345678901234567890",
+            "0.5",
+            "true",
+            "null",
+            r#"{"answer":"present"}"#,
+            r#"["present"]"#,
+            r#""elsewhere""#,
+        ] {
+            let (servers, _, _) =
+                import_profiles_from_bytes(&file_with_raw_answer(unsupported), password)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "an unsupported dav answer must not fail the import: {}: {e}",
+                            &unsupported[..unsupported.len().min(20)]
+                        )
+                    });
+            assert_eq!(servers.len(), 1);
+            assert_eq!(servers[0].id, "srv_dav", "the profile is processed");
+            assert!(
+                servers[0].jianguoyun_dav_folder.is_none(),
+                "an unsupported value is no answer: {:?}",
+                servers[0].jianguoyun_dav_folder
+            );
+        }
         // The two real answers still read from the same encrypted format.
         for answer in ["present", "absent"] {
             let quoted = format!("\"{answer}\"");
