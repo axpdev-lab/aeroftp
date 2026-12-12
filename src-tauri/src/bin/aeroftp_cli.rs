@@ -14327,7 +14327,11 @@ fn ensure_active_user_unlocked(
 // user per-invocation; contexts without a `Cli` use the persisted active user.
 
 /// Scoped user id for `--user`-aware credential reads/writes, resolved without
-/// unlocking. `None` means "no user resolvable" -> vault-only.
+/// unlocking. `None` means "no user resolvable" -> vault-only. Without
+/// `--user`, a command thread that already resolved its profile account
+/// ([`profile_target`]) reads and writes the secrets of that account, the one
+/// its profiles came from, not the account another process made active since
+/// (review on #1712).
 fn scoped_credential_user_id(
     cli: &Cli,
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
@@ -14337,6 +14341,8 @@ fn scoped_credential_user_id(
         user_partitions::cli_find_user_by_name(store, name)
             .ok()
             .map(|u| u.id)
+    } else if let Some(pinned) = PROFILE_ACCOUNT.with(|slot| slot.borrow().as_ref().map(|u| u.id)) {
+        Some(pinned)
     } else {
         user_partitions::cli_get_active_user(store)
             .ok()
@@ -32365,8 +32371,8 @@ fn profile_to_provider_config(
         }
     };
 
-    let profiles: Vec<serde_json::Value> = match load_active_user_profiles(cli, &store) {
-        Ok(p) if !p.is_empty() => p,
+    let (profiles, account) = match load_active_user_profiles_with_account(cli, &store) {
+        Ok((p, account)) if !p.is_empty() => (p, account),
         Ok(_) => {
             print_error(
                 format,
@@ -32409,7 +32415,13 @@ fn profile_to_provider_config(
         }
     };
 
-    profile_value_to_provider_config(profile, &store, cli, format)
+    profile_value_to_provider_config(
+        profile,
+        ProfileSecrets::of_list(account),
+        &store,
+        cli,
+        format,
+    )
 }
 
 /// A profile's `{username}` template filled for the CLI: the server URL
@@ -32463,6 +32475,7 @@ fn profile_connect_start(profile: &serde_json::Value) -> Result<String, (i32, St
 /// synthesized value that keeps its source id resolves the source's password.
 fn profile_value_to_provider_config(
     profile: &serde_json::Value,
+    secrets: ProfileSecrets,
     store: &CredentialStore,
     cli: &Cli,
     format: OutputFormat,
@@ -32515,13 +32528,15 @@ fn profile_value_to_provider_config(
         }
     };
 
-    // Load credentials from the scoped user's partition, falling back to the
-    // legacy vault (MUV-3). Password is stored as a raw string (not JSON) in
-    // server_{id}.
+    // Load credentials from the partition of the account whose list the
+    // profile came from (`secrets`), falling back to the legacy vault
+    // (MUV-3); never from an account another process made active since that
+    // list was read (review on #1712). Password is stored as a raw string
+    // (not JSON) in server_{id}.
     let (mut cred_user, mut cred_pass) = if !id.is_empty() {
         match read_server_cred(
             store,
-            scoped_credential_user_id(cli, store),
+            secrets.read_uid(cli, store),
             &format!("server_{}", id),
         ) {
             Some(password_str) => ftp_client_gui_lib::profile_loader::parse_server_credential(
@@ -32816,6 +32831,45 @@ mod undecrypted_note_tests {
 /// read under (`None`: the legacy list), as captured before the connect.
 type OpenedProfile<'a> = (&'a serde_json::Value, Option<i64>);
 
+/// Whose copies a saved profile's secrets are read from, and where the public
+/// overlay config an unlock caches goes, fixed once for a connection (review
+/// on #1712): the transport credential, the overlay secrets and the overlay
+/// cache follow the list the profile came from, never an account another
+/// process makes active while the connect runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileSecrets {
+    /// The account whose list the profile was read from.
+    Captured(i64),
+    /// The legacy blob served the list: its owning account is unknown, so
+    /// the secrets are the vault's copies and the overlay cache is the
+    /// legacy store's.
+    Legacy,
+    /// No list was captured (a synthesized profile): `--user`, else the
+    /// active account, resolved when the secret is read.
+    Resolve,
+}
+
+impl ProfileSecrets {
+    /// The secrets of a profile read from a list under `account` (`None`:
+    /// the legacy blob).
+    fn of_list(account: Option<i64>) -> Self {
+        account.map_or(Self::Legacy, Self::Captured)
+    }
+
+    /// The account `read_server_cred` reads under: `None` reads the vault.
+    fn read_uid(
+        self,
+        cli: &Cli,
+        store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    ) -> Option<i64> {
+        match self {
+            Self::Captured(account) => Some(account),
+            Self::Legacy => None,
+            Self::Resolve => scoped_credential_user_id(cli, store),
+        }
+    }
+}
+
 /// The binding source of the profile a connection opened (review on #1712):
 /// that profile re-read by id from the list of the account it came from, so a
 /// binding edited since is current, and never the profile another process
@@ -32859,15 +32913,21 @@ async fn cli_apply_crypt_overlay(
     };
     // The profile this connection opened when the caller captured it: its
     // binding, read by id under its own account. Only a connect that captured
-    // none (a URL resolved without a saved match) looks the query up again.
-    let (owned, opened_account) = match opened {
-        Some(opened) => (opened_overlay_profile(&store, opened), opened.1),
+    // none (a URL resolved without a saved match) looks the query up again,
+    // and then keeps the account that list was read under: the secrets and
+    // the overlay cache below follow it, not the account active later.
+    let (owned, secrets) = match opened {
+        Some(opened) => (
+            opened_overlay_profile(&store, opened),
+            ProfileSecrets::of_list(opened.1),
+        ),
         None => {
-            let Ok(profiles) = load_active_user_profiles(cli, &store) else {
+            let Ok((profiles, account)) = load_active_user_profiles_with_account(cli, &store)
+            else {
                 return Ok(provider);
             };
             match match_profile_by_query(&profiles, profile_name) {
-                ProfileMatch::One(p) => (p.clone(), None),
+                ProfileMatch::One(p) => (p.clone(), ProfileSecrets::of_list(account)),
                 _ => return Ok(provider),
             }
         }
@@ -32899,8 +32959,9 @@ async fn cli_apply_crypt_overlay(
     let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
 
     // Scope the overlay-secret read to the SAME user the profile was loaded for
-    // (honor --user), matching cli_unlock_crypt_compare_keys.
-    let uid = opened_account.or_else(|| scoped_credential_user_id(cli, &store));
+    // (honor --user), matching cli_unlock_crypt_compare_keys. A legacy list
+    // reads the vault copies (`None`).
+    let uid = secrets.read_uid(cli, &store);
     // Tier 1 keyfile second factor: the profile-bound keyfile path (same
     // per-profile vault key the GUI stores, honoring --user scoping like the
     // pw/salt reads) resolved fail-closed to its digest, BEFORE the password
@@ -32972,12 +33033,17 @@ async fn cli_apply_crypt_overlay(
         ),
         ..binding
     };
-    match ftp_client_gui_lib::crypt_overlay_provider::wrap_provider_with_overlay_if_bound(
+    // The unlock reads the overlay metadata and caches the public config and
+    // salt under the account the secrets above were read from (`uid`; `None`,
+    // a legacy list, is the legacy store), never under the account active
+    // when it runs (review on #1712).
+    match ftp_client_gui_lib::crypt_overlay_provider::wrap_provider_with_overlay_for_account(
         provider,
         Some(&params),
         &password,
         &salt,
         keyfile_digest.as_ref(),
+        uid,
     )
     .await
     {
@@ -33272,9 +33338,17 @@ async fn connect_with_base_path(
                         // saved server carries an id we scope the token to
                         // that profile, otherwise fall back to the legacy
                         // singleton key by passing an empty string.
+                        // The token is read and refreshed under the account
+                        // whose list the profile came from, as its overlay
+                        // and its credential are (review on #1712).
+                        let secrets = if synth_profile.is_some() {
+                            ProfileSecrets::Resolve
+                        } else {
+                            ProfileSecrets::of_list(account)
+                        };
                         let scope = ftp_client_gui_lib::profile_auth::AuthScope {
                             store: &store,
-                            user_id: scoped_credential_user_id(cli, &store),
+                            user_id: secrets.read_uid(cli, &store),
                         };
                         let authenticated = ftp_client_gui_lib::profile_auth::provider_for_profile(
                             &scope, &profile,
@@ -33346,7 +33420,13 @@ async fn connect_with_base_path(
                     return Err(5);
                 }
             };
-            let (mut config, path) = profile_value_to_provider_config(synth, &store, cli, format)?;
+            let (mut config, path) = profile_value_to_provider_config(
+                synth,
+                ProfileSecrets::Resolve,
+                &store,
+                cli,
+                format,
+            )?;
             // A fan-out mode with credentials of its own carries them in the
             // synthesized value (see `synth_profile_from_snapshot`). Read here
             // only, so a saved profile can never supply one.
@@ -33374,7 +33454,13 @@ async fn connect_with_base_path(
                         return Err(5);
                     }
                 };
-                profile_value_to_provider_config(profile, &store, cli, format)?
+                profile_value_to_provider_config(
+                    profile,
+                    ProfileSecrets::of_list(settle_account),
+                    &store,
+                    cli,
+                    format,
+                )?
             }
             _ => resolve_url_or_profile_with(url, cli, profile_override, format)?,
         },
@@ -90336,6 +90422,308 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::the_overlay_follows_the_profile_opened_while_the_list_is_reordered",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A WebDAV endpoint at `/dav` that holds a headed AeroCrypt vault: every
+    /// folder is an empty collection, `.aerocrypt.tsv` is `marker` in both
+    /// stat and GET, the legacy marker is absent. It accepts only the login
+    /// `u` with `password`: a request that carries any other credential is
+    /// counted in `foreign` and refused.
+    async fn serve_dav_with_an_aerocrypt_marker(
+        marker: String,
+        password: &'static str,
+        foreign: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::net::SocketAddr {
+        use base64::Engine as _;
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("u:{password}"))
+        );
+        let marker = std::sync::Arc::new(marker);
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |method: axum::http::Method,
+                  uri: axum::http::Uri,
+                  headers: axum::http::HeaderMap| {
+                let marker = marker.clone();
+                let expected = expected.clone();
+                let foreign = foreign.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let unauthorized = || {
+                        (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            [("www-authenticate", "Basic realm=\"t\"")],
+                        )
+                            .into_response()
+                    };
+                    match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                        None => return unauthorized(),
+                        Some(sent) if sent != expected => {
+                            foreign.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return unauthorized();
+                        }
+                        Some(_) => {}
+                    }
+                    let path = uri.path().to_string();
+                    let is_marker = path.ends_with("/.aerocrypt.tsv");
+                    if path.ends_with("/.aeroftp-crypt.json") {
+                        return axum::http::StatusCode::NOT_FOUND.into_response();
+                    }
+                    if method == axum::http::Method::GET {
+                        return if is_marker {
+                            (axum::http::StatusCode::OK, marker.as_str().to_string())
+                                .into_response()
+                        } else {
+                            axum::http::StatusCode::NOT_FOUND.into_response()
+                        };
+                    }
+                    if method.as_str() != "PROPFIND" {
+                        return axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response();
+                    }
+                    let kind = if is_marker {
+                        format!(
+                            "<d:resourcetype/><d:getcontentlength>{}</d:getcontentlength>",
+                            marker.len()
+                        )
+                    } else {
+                        "<d:resourcetype><d:collection/></d:resourcetype>".to_string()
+                    };
+                    let body = format!(
+                        r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{path}</d:href><d:propstat><d:prop>{kind}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                    );
+                    (axum::http::StatusCode::MULTI_STATUS, body).into_response()
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// The crypt overlay of a CLI connection unlocks and caches under the
+    /// account the profile was read from (review on #1712). Alice and Bob
+    /// hold profiles with the same ids, each with its own server password and
+    /// overlay password; the vault on the server is Alice's. The command
+    /// resolves Alice, then another process makes Bob active. The connect
+    /// logs in with Alice's password only, and the unlock caches the vault's
+    /// public config and salt in Alice's partition, never in Bob's. A list
+    /// the legacy blob served (no account) caches into the legacy store, and
+    /// an overlay step that captured no profile reads the account of the list
+    /// it looks the profile up in.
+    #[test]
+    fn a_cli_overlay_unlock_caches_under_the_account_it_was_read_from() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_OVERLAY_CACHE_ACCOUNT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::aerocrypt::overlay;
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::cli_set_active_user(&store, alice).unwrap();
+                assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
+                // Alice's headed vault, sealed with her overlay password.
+                let salt = [7u8; 32];
+                let master = overlay::derive_master_key(
+                    &overlay::OverlayConfig::v3_bootstrap(salt),
+                    "overlay-alice",
+                )
+                .unwrap();
+                let marker = overlay::init_config_v3_with_vault_id(
+                    &salt,
+                    &master,
+                    &[9u8; overlay::VAULT_ID_SIZE],
+                    overlay::SaltMode::PerVault,
+                )
+                .unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let foreign = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let addr =
+                        serve_dav_with_an_aerocrypt_marker(marker, "pw-alice", foreign.clone())
+                            .await;
+                    let profile = |id: &str| {
+                        serde_json::json!({
+                            "id": id, "name": id, "protocol": "webdav",
+                            "host": format!("http://{addr}/dav"), "port": addr.port(),
+                            "username": "u", "initialPath": "/",
+                            "aeroCryptOverlay": {
+                                "enabled": true, "kind": "aerocrypt",
+                                "remoteScope": "/Vault", "withHeader": true
+                            },
+                        })
+                    };
+                    let ids = ["enc_a", "enc_l", "enc_n"];
+                    for (account, server_pw, overlay_pw) in [
+                        (alice, "pw-alice", "overlay-alice"),
+                        (bob, "pw-bob", "overlay-bob"),
+                    ] {
+                        let list: Vec<_> = ids.iter().map(|id| profile(id)).collect();
+                        up::cli_replace_server_profiles_for_user(&store, account, &list).unwrap();
+                        for id in ids {
+                            up::store_credential_for_user(
+                                &store,
+                                account,
+                                &format!("server_{id}"),
+                                "server",
+                                server_pw,
+                            )
+                            .unwrap();
+                            up::store_credential_for_user(
+                                &store,
+                                account,
+                                &format!("aerocrypt_overlay_pw_{id}"),
+                                "crypt",
+                                overlay_pw,
+                            )
+                            .unwrap();
+                        }
+                    }
+                    // The legacy list's secrets are the vault's copies.
+                    store
+                        .store("aerocrypt_overlay_pw_enc_l", "overlay-alice")
+                        .unwrap();
+                    // An account's copy: its partition row, else the vault's
+                    // (asserted empty where it matters).
+                    let cached = |account: i64, id: &str, key: &str| {
+                        up::cli_read_credential_with_fallback(
+                            &store,
+                            account,
+                            &format!("aerocrypt_overlay_{key}_{id}"),
+                        )
+                        .unwrap()
+                        .map(|value| value.to_string())
+                    };
+                    let in_vault = |id: &str, key: &str| {
+                        store.get(&format!("aerocrypt_overlay_{key}_{id}")).is_ok()
+                    };
+                    for id in ids {
+                        for key in ["config", "salt"] {
+                            assert_eq!(cached(alice, id, key), None, "nothing cached yet");
+                            assert_eq!(cached(bob, id, key), None, "nothing cached yet");
+                        }
+                    }
+
+                    // This command resolves its account (Alice), then another
+                    // process makes Bob active.
+                    assert_eq!(profile_target(&cli, &store).unwrap().id, alice);
+                    up::cli_set_active_user(&store, bob).unwrap();
+                    assert_eq!(
+                        scoped_credential_user_id(&cli, &store),
+                        Some(alice),
+                        "the command's secrets stay those of the account it resolved"
+                    );
+
+                    // The saved connect: Alice's login, Alice's overlay.
+                    let (wrapped, _, _, _) = connect_with_base_path(
+                        "",
+                        &cli,
+                        Some("enc_a"),
+                        OutputFormat::Text,
+                        true,
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|code| panic!("the connect failed with exit code {code}"));
+                    let mut wrapped = wrapped;
+                    assert!(
+                        ftp_client_gui_lib::crypt_overlay_provider::is_crypt_overlay_provider(
+                            wrapped.as_mut()
+                        ),
+                        "the overlay is on"
+                    );
+                    assert_eq!(
+                        foreign.load(std::sync::atomic::Ordering::SeqCst),
+                        0,
+                        "no request carried Bob's server password"
+                    );
+                    for key in ["config", "salt"] {
+                        assert!(
+                            cached(alice, "enc_a", key).is_some(),
+                            "Alice's partition caches the {key}"
+                        );
+                        assert_eq!(cached(bob, "enc_a", key), None, "Bob's {key} cache");
+                        assert!(!in_vault("enc_a", key), "the legacy store's {key} cache");
+                    }
+
+                    // A raw connection for the two direct overlay steps.
+                    let raw = || async {
+                        connect_with_base_path(
+                            "",
+                            &cli,
+                            Some("enc_a"),
+                            OutputFormat::Text,
+                            false,
+                            None,
+                        )
+                        .await
+                        .unwrap_or_else(|code| panic!("the raw connect failed: {code}"))
+                        .0
+                    };
+
+                    // A list the legacy blob served: the vault's secrets and
+                    // the legacy store's cache.
+                    let legacy = profile("enc_l");
+                    cli_apply_crypt_overlay(
+                        raw().await,
+                        &cli,
+                        Some("enc_l"),
+                        Some((&legacy, None)),
+                        OutputFormat::Text,
+                    )
+                    .await
+                    .unwrap_or_else(|code| panic!("the legacy overlay failed: {code}"));
+                    for key in ["config", "salt"] {
+                        assert!(in_vault("enc_l", key), "the legacy store caches the {key}");
+                    }
+
+                    // No capture: the profile is looked up in the command's
+                    // list (Alice's), and read and cached under Alice.
+                    cli_apply_crypt_overlay(
+                        raw().await,
+                        &cli,
+                        Some("enc_n"),
+                        None,
+                        OutputFormat::Text,
+                    )
+                    .await
+                    .unwrap_or_else(|code| panic!("the uncaptured overlay failed: {code}"));
+                    for key in ["config", "salt"] {
+                        assert!(
+                            cached(alice, "enc_n", key).is_some(),
+                            "Alice's partition caches the {key}"
+                        );
+                        assert_eq!(cached(bob, "enc_n", key), None, "Bob's {key} cache");
+                        assert!(!in_vault("enc_n", key), "the legacy store's {key} cache");
+                    }
+                    assert_eq!(foreign.load(std::sync::atomic::Ordering::SeqCst), 0);
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_overlay_unlock_caches_under_the_account_it_was_read_from",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
