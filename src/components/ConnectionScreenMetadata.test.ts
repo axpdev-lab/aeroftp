@@ -5,8 +5,16 @@
 import { USERNAME_TEMPLATE_UNRESOLVED } from '../utils/usernameTemplate';
 import { ConnectEarlierNotStoppedError, isConnectEarlierNotStoppedError } from '../utils/connectCancel';
 import { transformWithOxc } from 'vite';
-import { restoreTabScanCapture, scanCaptureAfterReconnect, type ScanCapture } from '../utils/legacyStartFolder';
-import { loadedOptionOn } from '../utils/profileSecurity';
+import { connectEndpoint, liveProfileScanRoot, providerRootsAtInitialPath, restoreTabScanCapture, sameEndpoint, scanCaptureAfterReconnect, type ScanCapture } from '../utils/legacyStartFolder';
+import { connectTlsMode, loadedCertificateCheck, loadedOptionOn, webdavConnectBasePath } from '../utils/profileSecurity';
+import { isFilenDesktopBridge, withFilenBridgeCredentialDefaults } from '../utils/filenDesktopBridge';
+import { resolveLiveConnectionParams } from '../utils/liveConnection';
+import { probeAliveArgs } from '../utils/probeAliveArgs';
+import { scpFallbackConnectParam } from '../utils/scpFallback';
+import { usedScanRoot } from '../utils/protonPaths';
+import { resolveUsernameTemplate } from '../utils/cryptScope';
+import { serverHost } from '../utils/serverHost';
+import { isFourSharedProvider, isOAuthProvider, isSshProtocol, usesProviderApi } from '../types';
 import APP from '../App.tsx?raw';
 import React, { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -1892,6 +1900,139 @@ describe('Bot-named runs of the backend replacement checks', () => {
         expect(fetchStorageQuota).not.toHaveBeenCalled();
         expect(markSessionOverlayKind).not.toHaveBeenCalled();
         expect(setPendingOverlayUnlock).not.toHaveBeenCalled();
+    });
+});
+
+// Review on #1712 (CodeRabbit thread 4899232750): a saved WebDAV tab opened at
+// /photos and moved to /photos/2026 reconnects with initial_path
+// /photos/2026, which the WebDAV provider takes as its root
+// (`resolve_root` in providers/webdav.rs keeps a path at or under that root
+// and composes any other one below it). The scan request must then name
+// /photos/2026: the original /photos capture would be read as
+// /photos/2026/photos.
+describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
+    const davParams = { protocol: 'webdav', server: 'https://dav.example.test', port: 443, username: 'u', password: '', options: {} };
+    const savedProfile = { id: 'P', name: 'Photos', protocol: 'webdav', host: 'https://dav.example.test', port: 443, username: 'u', initialPath: '/photos', options: {} };
+
+    /** App's real switchSession (with its real buildProviderParams) for a
+     *  WebDAV tab standing in /photos/2026, then App's real scanUsedStorage in
+     *  the render that follows, both on one recorded invoke. `liveSlot` makes
+     *  the liveness probe answer that the backend still holds the tab's
+     *  provider; `saved` is a tab of the saved profile, whose connect captured
+     *  /photos, else a Quick Connect tab with no capture. */
+    async function switchThenScan({ liveSlot, saved }: { liveSlot: boolean; saved: boolean }) {
+        const tabParams = saved ? { ...davParams, savedServerId: 'P' } : { ...davParams };
+        const firstCapture: ScanCapture | null = saved ? { endpoint: connectEndpoint(tabParams), root: '/photos' } : null;
+        const target = {
+            id: 'dav-tab', serverName: 'Photos', savedServerId: saved ? 'P' : undefined, status: 'cached',
+            remotePath: '/photos/2026', localPath: '/home/me', remoteFiles: [], localFiles: [],
+            connectionParams: tabParams, scanCapture: firstCapture,
+        };
+        const other = {
+            id: 'ftp-tab', serverName: 'ftp.example.test', status: 'connected', remotePath: '/pub', localPath: '/home/me',
+            remoteFiles: [], localFiles: [], connectionParams: { protocol: 'ftp', server: 'ftp.example.test', username: 'f', password: '' },
+        };
+        // The tab's own connect left its capture as the live one for P.
+        const liveScanRoots = new Map<string, ScanCapture>();
+        if (firstCapture) liveScanRoots.set('P', firstCapture);
+        const scanArgs: unknown[] = [];
+        const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+            if (command === 'provider_probe_alive') return liveSlot;
+            if (command === 'provider_change_dir' || command === 'provider_list_files') return { files: [], current_path: '/photos/2026' };
+            if (command === 'get_local_files') return [];
+            if (command === 'provider_scan_used') {
+                scanArgs.push(args);
+                return { used: 10, file_count: 1, dir_count: 0, truncated: false, method: 'bfs' };
+            }
+            return undefined;
+        });
+        const seq = { current: 1 };
+        const runConnect = vi.fn(async (_command: string, _params: Record<string, unknown>, _scope: unknown, receipt?: { mark?: unknown }) => {
+            seq.current += 1;
+            if (receipt) receipt.mark = { replacements: seq.current, confirmations: 0 };
+        });
+        // React state the switch writes; its closures keep the render they
+        // were made in, and the scan below runs in the next one.
+        const state = { sessions: [other, target] as Array<Record<string, unknown>>, active: 'ftp-tab' as string | null,
+            path: '/pub', params: other.connectionParams as unknown as ConnectionParams };
+        const logger = { debug: vi.fn(), warn: vi.fn(), error: vi.fn(), info: vi.fn() };
+        const notify = { info: vi.fn(), success: vi.fn(), error: vi.fn(), warning: vi.fn() };
+        const overrides: Record<string, unknown> = {
+            sessions: state.sessions, activeSessionId: state.active, currentRemotePath: state.path, connectionParams: state.params,
+            setSessions: (next: (prev: typeof state.sessions) => typeof state.sessions) => { state.sessions = next(state.sessions); },
+            setActiveSessionId: (id: string | null) => { state.active = id; },
+            setCurrentRemotePath: (path: string) => { state.path = path; },
+            setConnectionParams: (params: ConnectionParams) => { state.params = params; },
+            remoteFiles: [], localFiles: [], invoke, runConnect, backendReplacementSeqRef: seq, logger, notify,
+            activityLog: { log: vi.fn(() => 'scan-log'), updateEntry: vi.fn() }, humanLog: { logRaw: () => 'log' },
+            t: (key: string) => key, withRemoteListSpinner: (fn: () => unknown) => fn(),
+            isListingCancelled: () => false, isConnectCancelledError: () => false,
+            isSshProtocol, isOAuthProvider, isFourSharedProvider, usesProviderApi, probeAliveArgs,
+            isFilenDesktopBridge, withFilenBridgeCredentialDefaults, scpFallbackConnectParam,
+            connectTlsMode, loadedCertificateCheck, webdavConnectBasePath, loadedOptionOn,
+            providerRootsAtInitialPath, scanCaptureAfterReconnect, restoreTabScanCapture,
+            liveScanRootsRef: { current: liveScanRoots },
+            loadSavedServerProfiles: async () => saved ? [savedProfile] : [],
+            serverHost, resolveUsernameTemplate, usedScanRoot, liveProfileScanRoot, sameEndpoint, connectEndpoint,
+            effectiveManualCap: () => undefined, isMegaCmdQuotaProfile: () => false,
+            resolveEffectiveQuota: (used: number, total: number) => ({ used, total }),
+            shouldPersistUsedScan: () => false, usedScanBoundKey: () => null, formatBytes: String,
+            listen: async () => () => undefined,
+        };
+        const app = await runAppSlice(
+            appBetween('  const normalizeProviderConnectionParams = (', '\n  };\n')
+            + appBetween('  const buildProviderParams = useLatestCallback(', '\n  });\n')
+            + appBetween('  const switchSession = async (', '\n  };\n')
+            + appBetween('  const resolveLiveProfile = (', '\n  };\n')
+            + appBetween('  const scanUsedStorage = async (', '\n  };\n'),
+            overrides, '{ switchSession, scanUsedStorage }',
+        ) as { switchSession: (id: string, scope: unknown) => Promise<boolean>; scanUsedStorage: () => Promise<void> };
+        const switched = await app.switchSession('dav-tab', connectScope());
+        // The next render: the switch's own state, the live params derived
+        // from it as App derives them.
+        Object.assign(overrides, {
+            sessions: state.sessions, activeSessionId: state.active, currentRemotePath: state.path, connectionParams: state.params,
+            liveConnectionParams: resolveLiveConnectionParams(state.sessions as never, state.active, state.params),
+        });
+        await app.scanUsedStorage();
+        const tab = state.sessions.find(s => s.id === 'dav-tab')!;
+        const providerConnects = runConnect.mock.calls.filter(([command]) => command === 'provider_connect');
+        return { switched, logger, notify, scanArgs, tab, providerConnects, liveScanRoots };
+    }
+
+    it('names the reopened folder after a real reconnect and the first folder on a live slot reuse', async () => {
+        // A real reconnect: the provider is opened at /photos/2026, so the
+        // scan request names /photos/2026 (never /photos, which this root
+        // would turn into /photos/2026/photos).
+        const reconnect = await switchThenScan({ liveSlot: false, saved: true });
+        expect(reconnect.switched).toBe(true);
+        expect(reconnect.logger.error).not.toHaveBeenCalled();
+        expect(reconnect.providerConnects.map(([, params]) => params.initial_path)).toEqual(['/photos/2026']);
+        expect(reconnect.scanArgs).toEqual([{ path: '/photos/2026' }]);
+        expect((reconnect.tab.scanCapture as ScanCapture).root).toBe('/photos/2026');
+        expect(reconnect.notify.error).not.toHaveBeenCalled();
+
+        // A live slot reuse opens no provider: the one the first connect
+        // opened at /photos is still there, and the scan names /photos.
+        const reuse = await switchThenScan({ liveSlot: true, saved: true });
+        expect(reuse.switched).toBe(true);
+        expect(reuse.providerConnects).toEqual([]);
+        expect(reuse.scanArgs).toEqual([{ path: '/photos' }]);
+        expect((reuse.tab.scanCapture as ScanCapture).root).toBe('/photos');
+        expect(reuse.notify.error).not.toHaveBeenCalled();
+    });
+
+    it('invents no capture for a tab that had none, and scans the folder the tab stands in', async () => {
+        // A Quick Connect tab: no saved profile, no capture. The reconnect
+        // opens /photos/2026 as well, and the scan falls back to the folder
+        // the tab lists, which is that root.
+        const quick = await switchThenScan({ liveSlot: false, saved: false });
+        expect(quick.switched).toBe(true);
+        expect(quick.providerConnects.map(([, params]) => params.initial_path)).toEqual(['/photos/2026']);
+        expect(quick.tab.scanCapture).toBeNull();
+        expect(quick.liveScanRoots.size).toBe(0);
+        expect(quick.scanArgs).toEqual([{ path: '/photos/2026' }]);
+        expect(quick.notify.error).not.toHaveBeenCalled();
     });
 });
 
