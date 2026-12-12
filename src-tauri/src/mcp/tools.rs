@@ -2393,7 +2393,9 @@ pub(crate) static AFTER_SYNC_FINISHED: std::sync::Mutex<Option<Box<dyn FnOnce() 
 
 /// The start folder a preview recorded for the sync of `local_dir` (as
 /// the filesystem resolves it now) and `remote_dir` on `profile_id`.
-#[cfg(test)]
+/// Only the Unix symlink test reads it: compiled with it, so a Windows test
+/// build has no unused item.
+#[cfg(all(test, unix))]
 pub(crate) fn recorded_preview_start(
     profile_id: &str,
     local_dir: &str,
