@@ -1115,6 +1115,21 @@ fn finish_should_stay_closed(error: &ProviderError) -> bool {
         || crate::providers::is_unresumable_multipart_handle_error(error)
 }
 
+/// Test-only gate just before finish takes the provider mutex. The hook
+/// runs, then the future yields, so a cancel parked inside the hook is
+/// observed before the finish marker is written.
+#[cfg(test)]
+fn finish_lock_probe() {
+    let hook = FINISH_LOCK_PROBE.lock().expect("probe poisoned").take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+static FINISH_LOCK_PROBE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
 async fn race_cancel<T, F>(
     cancel_token: &Option<CancellationToken>,
     fut: F,
@@ -1735,46 +1750,35 @@ pub async fn execute_single_file_dag_with(
                                     );
                                 }
                                 let parts = state.take_sorted_receipts().await;
-                                // The flag is durable before the request is
-                                // awaited. A Stop or a crash during the wait
-                                // then cannot restore this handle and send
-                                // finish again.
-                                if let Some(checkpoint) = durable_checkpoint.as_ref() {
-                                    if let Err(error) = checkpoint
-                                        .lock()
-                                        .expect("checkpoint mutex poisoned")
-                                        .mark_finish_started()
+                                // The marker is written inside the cancel race,
+                                // after the provider mutex is held. A Stop while
+                                // that mutex is still taken drops this future
+                                // before the marker exists, so the session stays
+                                // resumable. Once the marker is durable, a Stop
+                                // or a crash during finish cannot restore the
+                                // handle and send finish again.
+                                let result = race_cancel(&cancel_token, async {
+                                    // A test parks here, cancels, and lets the
+                                    // select drop this future before the marker
+                                    // is written. Production has no hook.
+                                    #[cfg(test)]
                                     {
-                                        return record_failure(
-                                            &first_error,
-                                            error,
-                                            FailureScope::File,
-                                        );
+                                        finish_lock_probe();
+                                        tokio::task::yield_now().await;
                                     }
-                                }
-                                let result = {
                                     let mut guard = provider.lock().await;
                                     let Some(p) = guard.as_mut() else {
-                                        // Finish was not sent. The flag would
-                                        // otherwise force a fresh session.
-                                        drop(guard);
-                                        if let Some(checkpoint) = durable_checkpoint.as_ref() {
-                                            let _ = checkpoint
-                                                .lock()
-                                                .expect("checkpoint mutex poisoned")
-                                                .clear_finish_started();
-                                        }
-                                        return record_failure(
-                                            &first_error,
-                                            ProviderError::NotConnected,
-                                            FailureScope::File,
-                                        );
+                                        return Err(ProviderError::NotConnected);
                                     };
-                                    race_cancel(&cancel_token, async {
-                                        p.complete_multipart_upload(handle, parts).await
-                                    })
-                                    .await
-                                };
+                                    if let Some(checkpoint) = durable_checkpoint.as_ref() {
+                                        checkpoint
+                                            .lock()
+                                            .expect("checkpoint mutex poisoned")
+                                            .mark_finish_started()?;
+                                    }
+                                    p.complete_multipart_upload(handle, parts).await
+                                })
+                                .await;
                                 match result {
                                     Ok(()) => {
                                         // The durable Committed fact must land
@@ -1815,6 +1819,18 @@ pub async fn execute_single_file_dag_with(
                                         NodeOutcome::Completed
                                     }
                                     Err(error) => {
+                                        // Read the marker before a definite
+                                        // refusal clears it. A Stop that
+                                        // arrives before the marker exists has
+                                        // not sent finish, so it stays a plain
+                                        // cancel and the receipts remain.
+                                        let marked =
+                                            durable_checkpoint.as_ref().is_some_and(|checkpoint| {
+                                                checkpoint
+                                                    .lock()
+                                                    .expect("checkpoint mutex poisoned")
+                                                    .finish_started()
+                                            });
                                         let unknown = finish_outcome_is_unknown(&error);
                                         if !finish_should_stay_closed(&error) {
                                             if let Some(checkpoint) = durable_checkpoint.as_ref() {
@@ -1830,7 +1846,8 @@ pub async fn execute_single_file_dag_with(
                                                     .clear_finish_started();
                                             }
                                         }
-                                        let error = if unknown
+                                        let error = if marked
+                                            && unknown
                                             && !crate::providers::was_applied(&error)
                                         {
                                             crate::providers::applied_unconfirmed(
@@ -1991,10 +2008,14 @@ pub async fn execute_single_file_dag_with(
                         && abort_open_session(multipart_state.as_deref(), &provider).await;
                     let mut checkpoint = checkpoint.lock().expect("checkpoint mutex poisoned");
                     // The graph cancel drops the finish node before it can
-                    // record an error. The flag is the proof that finish was
-                    // already sent, so the caller must not see a plain cancel.
-                    if finish_started && !failure.as_ref().is_some_and(crate::providers::was_applied)
-                    {
+                    // record an error. The flag then means finish was already
+                    // sent, so an unknown outcome must not look like a plain
+                    // cancel. A definite refusal, including a closed handle,
+                    // keeps the error the provider returned.
+                    let outcome_is_unknown = failure.as_ref().is_none_or(|error| {
+                        finish_outcome_is_unknown(error) && !crate::providers::was_applied(error)
+                    });
+                    if finish_started && outcome_is_unknown {
                         failure = Some(crate::providers::applied_unconfirmed(
                             "the finish was in flight when the transfer stopped: refresh the destination and check whether the file exists before trying again"
                                 .to_string(),
@@ -2668,6 +2689,122 @@ mod tests {
         assert!(!*aborted.lock().unwrap());
     }
 
+    /// A Stop that lands after finish has reached the provider mutex, and
+    /// before that mutex is taken, has not sent finish. The receipts stay,
+    /// and the next run completes the same session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_while_finish_waits_for_the_provider_keeps_the_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("source.bin");
+        std::fs::write(&local, b"0123456789abcdefghij").expect("write source");
+        let begins = Arc::new(AtomicU64::new(0));
+        let completes = Arc::new(AtomicU64::new(0));
+        let parts = Arc::new(AtomicU64::new(0));
+        let aborted = Arc::new(StdMutex::new(false));
+        let token = CancellationToken::new();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *super::FINISH_LOCK_PROBE.lock().expect("probe poisoned") = Some(Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        struct ClearProbe;
+        impl Drop for ClearProbe {
+            fn drop(&mut self) {
+                *super::FINISH_LOCK_PROBE.lock().expect("probe poisoned") = None;
+            }
+        }
+        let _clear = ClearProbe;
+        let mock = SlowMockProvider::new(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+        )
+        .with_multipart_state(
+            Arc::new(StdMutex::new(false)),
+            Arc::clone(&aborted),
+            Arc::clone(&parts),
+        )
+        .counting_begins(Arc::clone(&begins))
+        .counting_completes(Arc::clone(&completes));
+        let arc: SharedProvider = Arc::new(Mutex::new(Some(
+            Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+        )));
+        let caps = TransferCapabilities {
+            multipart_upload: Capability::Supported,
+            preferred_chunk_size: Some(10),
+            multipart_threshold: 0,
+            max_chunk_slots: Some(1),
+            ..TransferCapabilities::default()
+        };
+        let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20);
+        assert!(
+            built.profile.upload_parts > 1,
+            "one part never opens a session"
+        );
+        let uploaded = built.profile.upload_parts as u64;
+        let local_path = local.to_string_lossy().to_string();
+        let store = test_checkpoint_store(dir.path());
+        let arc_run = Arc::clone(&arc);
+        let token_run = token.clone();
+        let run = tokio::spawn(async move {
+            execute_single_file_dag(
+                &built,
+                arc_run,
+                "/remote.bin".to_string(),
+                local_path,
+                None,
+                None,
+                Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+                Arc::new(AtomicU64::new(20)),
+                20,
+                Some(token_run),
+                store,
+            )
+            .await
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("finish must reach the provider mutex");
+        token.cancel();
+        release_tx.send(()).expect("release the probe");
+        let first = run
+            .await
+            .expect("the run task finishes")
+            .expect_err("stop before finish is sent must fail");
+        assert!(
+            !crate::providers::was_applied(&first),
+            "finish was not sent: {first}"
+        );
+        assert_eq!(completes.load(Ordering::SeqCst), 0, "finish was entered");
+        assert!(
+            !*aborted.lock().unwrap(),
+            "the session must not be cancelled"
+        );
+        let second = execute_single_file_dag(
+            &TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20),
+            arc,
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            None,
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(CancellationToken::new()),
+            test_checkpoint_store(dir.path()),
+        )
+        .await;
+        assert!(second.is_ok(), "the same session finishes: {second:?}");
+        assert_eq!(begins.load(Ordering::SeqCst), 1, "a new session was opened");
+        assert_eq!(completes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            parts.load(Ordering::SeqCst),
+            uploaded,
+            "the receipts were uploaded again"
+        );
+        assert!(!*aborted.lock().unwrap());
+    }
+
     /// A closed session whose checkpoint cannot be deleted must not come back
     /// on the old handle. The journal is locked inside finish, so both the
     /// clear and the delete fail and the start marker stays set.
@@ -2740,7 +2877,16 @@ mod tests {
             test_checkpoint_store(dir.path()),
         )
         .await;
-        assert!(first.is_err(), "the closed finish must fail");
+        let first = first.expect_err("the closed finish must fail");
+        let first_text = first.to_string();
+        assert!(
+            first_text.contains(crate::providers::MULTIPART_RESTART_UPLOAD_HINT),
+            "a closed handle keeps its restart hint: {first_text}"
+        );
+        assert!(
+            !first_text.contains(crate::providers::APPLIED_UNCONFIRMED),
+            "a closed handle is not an unconfirmed finish: {first_text}"
+        );
         assert!(
             !*aborted.lock().unwrap(),
             "the session must not be cancelled"
@@ -4117,6 +4263,11 @@ mod tests {
 
         fn counting_begins(mut self, begin_calls: Arc<AtomicU64>) -> Self {
             self.begin_calls = begin_calls;
+            self
+        }
+
+        fn counting_completes(mut self, complete_calls: Arc<AtomicU64>) -> Self {
+            self.complete_calls = complete_calls;
             self
         }
 

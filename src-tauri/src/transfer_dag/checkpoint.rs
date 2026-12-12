@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const CHECKPOINT_SCHEMA_VERSION: u32 = 3;
+pub const CHECKPOINT_SCHEMA_VERSION: u32 = 4;
 pub const DEFAULT_CHECKPOINT_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Upper bound on stored checkpoint records. The TTL scavenger only prunes a
@@ -127,8 +127,9 @@ pub struct MultipartCheckpoint {
     /// Set before finish is sent and left set when the answer is unknown.
     /// A later open must not restore this session: the finish may already
     /// have stored the file, so sending it again or cancelling it can both
-    /// be wrong. Records written before this field existed omit it and stay
-    /// resumable.
+    /// be wrong. Schema 3 records omit the field and stay resumable. A
+    /// record that sets it is schema 4, which a schema 3 reader refuses
+    /// instead of ignoring the field and restoring the session.
     #[serde(default)]
     pub finish_started: bool,
 }
@@ -834,6 +835,14 @@ fn now_secs() -> u64 {
 fn migrate(record: &mut MultipartCheckpoint) -> Result<(), String> {
     match record.schema_version {
         CHECKPOINT_SCHEMA_VERSION => Ok(()),
+        3 => {
+            // v3 has no finish marker. A missing field already deserialized
+            // as false, so the session stays resumable. A record that says
+            // finish was sent is schema 4: a schema 3 reader refuses that
+            // version instead of ignoring the field and sending finish again.
+            record.schema_version = CHECKPOINT_SCHEMA_VERSION;
+            Ok(())
+        }
         2 => {
             // v2 introduced PayloadComplete/Committed but had NO durable verify
             // step: provider-complete alone advanced a record to Committed. v3
@@ -1200,6 +1209,52 @@ mod tests {
             !reopened.resumed,
             "a migrated committed record restarts from a fresh session"
         );
+    }
+
+    /// Schema 3 is the last reader that has no finish marker. It loads 1, 2
+    /// and 3, and refuses anything later. Schema 4 is that refusal: a
+    /// downgrade must not ignore `finish_started` and send finish again.
+    fn schema_3_reader_loads(version: u32) -> bool {
+        matches!(version, 1 | 2 | 3)
+    }
+
+    #[test]
+    fn a_schema_3_record_stays_resumable_and_a_sent_finish_is_schema_4() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::new(temp.path()).unwrap();
+        let mut record = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        let path = store.path_for(&record.transfer_key);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["schema_version"] = serde_json::json!(3);
+        value.as_object_mut().unwrap().remove("finish_started");
+        fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+        let reopened = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap();
+        assert!(reopened.resumed, "a schema 3 session is still resumable");
+        assert!(!reopened.checkpoint.finish_started);
+        assert_eq!(reopened.checkpoint.upload_id.as_deref(), Some("session-1"));
+        assert_eq!(
+            reopened.checkpoint.schema_version,
+            CHECKPOINT_SCHEMA_VERSION
+        );
+
+        let mut marked = reopened.checkpoint;
+        store.mark_finish_started(&mut marked).unwrap();
+        let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["schema_version"], 4);
+        assert_eq!(on_disk["finish_started"], true);
+        assert!(
+            !schema_3_reader_loads(4),
+            "the schema 3 reader must refuse a finish that may already be stored"
+        );
+        assert!(schema_3_reader_loads(3));
     }
 
     #[test]
