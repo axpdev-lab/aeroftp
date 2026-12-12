@@ -15732,6 +15732,88 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// Review on #1712 (I4341): a saved Jianguoyun `dav` answer is about
+    /// the endpoint the profile names. A scheme-less profile answered on
+    /// its own port, opened by a job whose override moves the port, reads
+    /// as unanswered and opens the account root of the override endpoint;
+    /// the same job on the profile's own port, with the same login, keeps
+    /// the `dav` folder.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_aerocloud_override_endpoint_ignores_the_saved_dav_answer() {
+        with_scratch_index(async {
+            let serve = || async {
+                let app = axum::Router::new().fallback(axum::routing::any(
+                    |method: axum::http::Method, uri: axum::http::Uri| async move {
+                        use axum::response::IntoResponse;
+                        if method.as_str() != "PROPFIND" {
+                            return axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response();
+                        }
+                        let path = uri.path();
+                        (
+                            axum::http::StatusCode::MULTI_STATUS,
+                            format!(
+                                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                            ),
+                        )
+                            .into_response()
+                    },
+                ));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                tokio::spawn(async move {
+                    axum::serve(listener, app).await.ok();
+                });
+                port
+            };
+            let saved_port = serve().await;
+            let job_port = serve().await;
+            let (_vault_dir, store, _guard) = open_test_vault();
+            let local = tempfile::tempdir().unwrap();
+            let target = |opened: &str| crate::sync::DavFolderTarget {
+                opened: opened.to_string(),
+                before_probe: "/".to_string(),
+            };
+            let mut profile = serde_json::json!({
+                "id": "srv_jg", "name": "jg", "providerId": "jianguoyun",
+                "protocol": "webdav", "host": "127.0.0.1/dav", "port": saved_port,
+                "username": "a@b.c", "initialPath": "/dav/",
+                "options": { "webdavScheme": "http" },
+            });
+            profile[crate::jianguoyun_dav_folder::FIELD] = serde_json::json!("present");
+            store
+                .store(
+                    "config_server_profiles",
+                    &serde_json::json!([profile]).to_string(),
+                )
+                .unwrap();
+            store
+                .store(
+                    "server_srv_jg",
+                    &serde_json::json!({ "username": "a@b.c", "password": "pw" }).to_string(),
+                )
+                .unwrap();
+            for (port, expected) in [
+                (job_port, Some(target("/"))),
+                (saved_port, Some(target("/dav/"))),
+            ] {
+                let mut config = aerocloud_config(local.path(), "/", "srv_jg");
+                config.server_profile = "jg".to_string();
+                config.protocol_type = "webdav".to_string();
+                config.connection_params = serde_json::json!({ "port": port.to_string() });
+                let opened = cloud_provider_factory::create_cloud_connection(&config)
+                    .await
+                    .unwrap_or_else(|e| panic!("port {port}: {e}"));
+                assert_eq!(opened.dav_folder, expected, "port {port}");
+                // The saved profile keeps its answer: only this connection
+                // reads it as unanswered.
+                let raw = store.get("config_server_profiles").unwrap();
+                let saved: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+                assert_eq!(saved[0][crate::jianguoyun_dav_folder::FIELD], "present");
+            }
+        });
+    }
+
     /// The background incremental cycle reads the `dav` folder its own
     /// connection opened (review on #1712): an old-preset Jianguoyun profile
     /// whose stored answer opens the real `dav` folder refuses a watcher plan

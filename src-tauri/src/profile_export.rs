@@ -252,8 +252,27 @@ pub struct ServerProfileExport {
     /// The derived answer of whether the Jianguoyun account has a real
     /// top-level `dav` folder (`jianguoyun_dav_folder::FIELD`). It is a fact
     /// about the server account, so it travels with the profile unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Read leniently (review on #1712, M01): only `present` and `absent`
+    /// are kept, and any other value (a number, an object) reads as no
+    /// answer instead of failing the import with an error that would echo it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "answer_or_none"
+    )]
     pub jianguoyun_dav_folder: Option<String>,
+}
+
+/// A `jianguoyunDavFolder` value from a backup: `present` or `absent`, any
+/// other value none. It never fails on the value, so no error can carry it.
+fn answer_or_none<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(value
+        .as_str()
+        .and_then(crate::jianguoyun_dav_folder::answer_value)
+        .map(str::to_string))
 }
 
 /// Whether an endpoint would need the profile's explicit cleartext consent to
@@ -559,6 +578,60 @@ mod tests {
         let parsed: ServerProfileExport =
             serde_json::from_value(file[0].clone()).expect("export field round-trips");
         assert_eq!(parsed.jianguoyun_dav_folder.as_deref(), Some("present"));
+    }
+
+    /// M01 (review on #1712): an encrypted backup whose
+    /// `jianguoyunDavFolder` holds a number or an object imports with no
+    /// answer for that profile, and nothing about the value reaches the
+    /// result (no error, no echo); `present` and `absent` stay the only
+    /// answers read.
+    #[test]
+    fn an_import_never_echoes_a_malformed_dav_answer() {
+        let password = "fixture backup password";
+        let file_with = |answer: serde_json::Value| {
+            let mut server = serde_json::to_value(sample_server("srv_dav", "webdav")).unwrap();
+            server["jianguoyunDavFolder"] = answer;
+            let payload = serde_json::to_vec(&serde_json::json!({ "servers": [server] })).unwrap();
+            let salt = crate::crypto::random_bytes(32);
+            let key = crate::crypto::derive_key_strong(password, &salt).unwrap();
+            let nonce = crate::crypto::random_bytes(12);
+            let encrypted_payload = crate::crypto::encrypt_aes_gcm(&key, &nonce, &payload).unwrap();
+            serde_json::to_vec(&ExportFile {
+                version: FILE_VERSION,
+                salt,
+                nonce,
+                encrypted_payload,
+                metadata: ExportMetadata {
+                    export_date: "2026-12-12T00:00:00Z".into(),
+                    aeroftp_version: "test".into(),
+                    server_count: 1,
+                    has_credentials: false,
+                },
+            })
+            .unwrap()
+        };
+        for (answer, expected) in [
+            (serde_json::json!(123456789), None),
+            (serde_json::json!({ "secret": "123456789" }), None),
+            (serde_json::json!("123456789"), None),
+            (serde_json::json!("present"), Some("present")),
+            (serde_json::json!("absent"), Some("absent")),
+        ] {
+            let imported = import_profiles_from_bytes(&file_with(answer.clone()), password);
+            let (servers, _, _) = match imported {
+                Ok(imported) => imported,
+                Err(error) => {
+                    let text = error.to_string();
+                    assert!(!text.contains("123456789"), "the value was echoed: {text}");
+                    panic!("the import failed on {answer}: {text}");
+                }
+            };
+            assert_eq!(
+                servers[0].jianguoyun_dav_folder.as_deref(),
+                expected,
+                "{answer}"
+            );
+        }
     }
 
     /// Issue #214: an export bundle carries `provider_secrets` keyed by

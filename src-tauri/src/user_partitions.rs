@@ -12481,7 +12481,11 @@ impl SettleEndpoint {
         crate::jianguoyun_dav_folder::endpoint_of(profile)
             == (
                 crate::jianguoyun_dav_folder::endpoint_url(
-                    self.host.as_deref(),
+                    crate::jianguoyun_dav_folder::filled_host(
+                        self.host.as_deref(),
+                        self.username.as_deref(),
+                    )
+                    .as_deref(),
                     self.port,
                     self.scheme.as_deref(),
                 ),

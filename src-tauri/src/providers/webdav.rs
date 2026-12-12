@@ -743,20 +743,41 @@ const DISCOVERY_PROPFIND_BODY_CAP: usize = 1024 * 1024;
 /// Content-Length is bounded too. An oversized body is a `ServerError`
 /// (unknown to the probe), never a truncated parse: the caller decides
 /// what "unknown" means, and a cut document must not read as an answer.
+/// What the connect-time single-file check found at the configured URL
+/// (`WebDavProvider::single_file_probe`).
+enum SingleFileProbe {
+    /// A file: the connection runs in single-file mode on it.
+    File(Box<RemoteEntry>),
+    /// A collection, or no usable answer: the standard flow decides.
+    NotAFile,
+    /// Every answer was over the discovery cap and none named the resource.
+    TooLarge,
+}
+
+/// The error [`read_discovery_body`] gives a reply over
+/// [`DISCOVERY_PROPFIND_BODY_CAP`], told apart from a reply that could not be
+/// read at all.
+const DISCOVERY_BODY_TOO_LARGE: &str = "PROPFIND response exceeded the discovery size limit";
+
+/// Whether `error` is [`read_discovery_body`]'s size limit.
+fn is_discovery_body_too_large(error: &ProviderError) -> bool {
+    matches!(error, ProviderError::ServerError(message) if message == DISCOVERY_BODY_TOO_LARGE)
+}
+
 async fn read_discovery_body(mut response: reqwest::Response) -> Result<String, ProviderError> {
     if response
         .content_length()
         .is_some_and(|len| len > DISCOVERY_PROPFIND_BODY_CAP as u64)
     {
         return Err(ProviderError::ServerError(
-            "PROPFIND response exceeded the discovery size limit".to_string(),
+            DISCOVERY_BODY_TOO_LARGE.to_string(),
         ));
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(body_read_error)? {
+    while let Some(chunk) = response.chunk().await.map_http_err(body_read_error)? {
         if body.len() + chunk.len() > DISCOVERY_PROPFIND_BODY_CAP {
             return Err(ProviderError::ServerError(
-                "PROPFIND response exceeded the discovery size limit".to_string(),
+                DISCOVERY_BODY_TOO_LARGE.to_string(),
             ));
         }
         body.extend_from_slice(&chunk);
@@ -2337,13 +2358,29 @@ impl WebDavProvider {
     ///   any error — the standard flow handles those);
     /// - the response indicates a collection resource (traditional WebDAV
     ///   server with a non-trailing-slash root URL).
+    #[cfg(test)]
     async fn probe_single_file(&self) -> Option<RemoteEntry> {
+        match self.single_file_probe().await {
+            SingleFileProbe::File(entry) => Some(*entry),
+            SingleFileProbe::NotAFile | SingleFileProbe::TooLarge => None,
+        }
+    }
+
+    /// [`Self::probe_single_file`] with the outcome of an oversized reply
+    /// kept apart (review on #1712, M09): a file whose Depth 0 answer at its
+    /// exact URL is over [`DISCOVERY_PROPFIND_BODY_CAP`] is asked again at
+    /// the same URL for its type alone, still under the cap. A file found
+    /// then opens in single-file mode, a collection goes on with the
+    /// standard flow, and an answer that still names neither is
+    /// [`SingleFileProbe::TooLarge`]: the connect reports the size limit
+    /// instead of failing on the collection form of the URL, which such an
+    /// endpoint answers with 404.
+    async fn single_file_probe(&self) -> SingleFileProbe {
         let url_path = Self::url_path_component(&self.config.url);
         if url_path.is_empty() || url_path == "/" {
-            return None;
+            return SingleFileProbe::NotAFile;
         }
-
-        let propfind_body = r#"<?xml version="1.0" encoding="utf-8"?>
+        const FULL: &str = r#"<?xml version="1.0" encoding="utf-8"?>
             <d:propfind xmlns:d="DAV:">
                 <d:prop>
                     <d:resourcetype/>
@@ -2353,11 +2390,77 @@ impl WebDavProvider {
                     <d:getetag/>
                 </d:prop>
             </d:propfind>"#;
+        const TYPE_ONLY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+            <d:propfind xmlns:d="DAV:">
+                <d:prop>
+                    <d:resourcetype/>
+                </d:prop>
+            </d:propfind>"#;
+        match self.single_file_propfind(FULL).await {
+            Ok(Some(xml)) => match Self::extract_single_file_entry(&xml, url_path) {
+                Some(entry) => SingleFileProbe::File(Box::new(entry)),
+                None => SingleFileProbe::NotAFile,
+            },
+            Ok(None) => SingleFileProbe::NotAFile,
+            Err(()) => match self.single_file_propfind(TYPE_ONLY).await {
+                Ok(Some(xml)) => {
+                    if let Some(entry) = Self::extract_single_file_entry(&xml, url_path) {
+                        SingleFileProbe::File(Box::new(entry))
+                    } else if matches!(
+                        confirmed_resourcetype(&xml),
+                        Some((CONFIRMED_COLLECTION, _))
+                    ) {
+                        SingleFileProbe::NotAFile
+                    } else {
+                        SingleFileProbe::TooLarge
+                    }
+                }
+                Ok(None) | Err(()) => SingleFileProbe::TooLarge,
+            },
+        }
+    }
 
+    /// One Depth 0 PROPFIND of the configured URL verbatim with `body`, its
+    /// reply read under [`DISCOVERY_PROPFIND_BODY_CAP`]: `Ok(Some)` the
+    /// body, `Ok(None)` no usable answer (another status, a failed request
+    /// or read), `Err(())` a reply over the cap.
+    async fn single_file_propfind(
+        &self,
+        propfind_body: &'static str,
+    ) -> Result<Option<String>, ()> {
+        self.bounded_propfind_at(&self.config.url, propfind_body)
+            .await
+    }
+
+    /// Whether the collection form of the configured URL (the one the
+    /// standard flow opens) answers a Depth 0 PROPFIND for its type, its
+    /// reply bounded like the rest of discovery: the check a single-file
+    /// probe that was over the cap makes before giving the connect up
+    /// (review on #1712, M09), so a real folder still opens.
+    async fn collection_form_answers(&self) -> bool {
+        const TYPE_ONLY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+            <d:propfind xmlns:d="DAV:">
+                <d:prop>
+                    <d:resourcetype/>
+                </d:prop>
+            </d:propfind>"#;
+        let collection = self.build_url("/");
+        !matches!(
+            self.bounded_propfind_at(&collection, TYPE_ONLY).await,
+            Ok(None)
+        )
+    }
+
+    /// One Depth 0 PROPFIND of `url` with `propfind_body`, read as
+    /// [`Self::single_file_propfind`] reads it.
+    async fn bounded_propfind_at(
+        &self,
+        url: &str,
+        propfind_body: &'static str,
+    ) -> Result<Option<String>, ()> {
         let mut builder = self
             .bounded(
-                self.client
-                    .request(webdav_methods::propfind(), &self.config.url),
+                self.client.request(webdav_methods::propfind(), url),
                 &webdav_methods::propfind(),
             )
             .header("Depth", "0")
@@ -2371,20 +2474,25 @@ impl WebDavProvider {
             );
         }
 
-        let response = builder.send().await.ok()?;
+        let Ok(response) = builder.send().await else {
+            return Ok(None);
+        };
         let status = response.status();
         if status != StatusCode::MULTI_STATUS && status != StatusCode::OK {
             tracing::debug!(
                 "[WebDAV] single-file probe: status {}, falling through to PROPFIND /",
                 status
             );
-            return None;
+            return Ok(None);
         }
 
-        // Bounded like the probe body: an oversized reply reads as no
-        // answer (the standard flow decides), never buffered whole.
-        let xml = read_discovery_body(response).await.ok()?;
-        Self::extract_single_file_entry(&xml, url_path)
+        // Bounded like the probe body: never buffered whole; an oversized
+        // reply is told apart from one that could not be read.
+        match read_discovery_body(response).await {
+            Ok(xml) => Ok(Some(xml)),
+            Err(error) if is_discovery_body_too_large(&error) => Err(()),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Parse the body of a `Depth: 0` PROPFIND against a single-file URL.
@@ -5326,6 +5434,10 @@ fn confirmed_resourcetype(xml: &str) -> Option<(&'static str, String)> {
     let mut has_type = false;
     let mut collection = false;
     let mut status = String::new();
+    // The direct `DAV:status` children of the propstat being read: a
+    // confirming propstat has exactly one (review on #1712, M11), so a
+    // `200 OK` followed by a `403 Forbidden` confirms nothing.
+    let mut statuses = 0usize;
     let mut confirmations: Vec<&'static str> = Vec::new();
     let mut hrefs = 0usize;
     let mut href = String::new();
@@ -5350,6 +5462,10 @@ fn confirmed_resourcetype(xml: &str) -> Option<(&'static str, String)> {
                     has_type = false;
                     collection = false;
                     status.clear();
+                    statuses = 0;
+                }
+                if in_status(&stack) {
+                    statuses += 1;
                 }
                 if is_at(&stack, &SHAPE) {
                     has_type = true;
@@ -5367,7 +5483,11 @@ fn confirmed_resourcetype(xml: &str) -> Option<(&'static str, String)> {
                 }
             }
             Event::End(_) => {
-                if is_at(&stack, &SHAPE[..3]) && has_type && propstat_status_is_success(&status) {
+                if is_at(&stack, &SHAPE[..3])
+                    && has_type
+                    && statuses == 1
+                    && propstat_status_is_success(&status)
+                {
                     confirmations.push(if collection {
                         CONFIRMED_COLLECTION
                     } else {
@@ -5392,12 +5512,15 @@ fn confirmed_resourcetype(xml: &str) -> Option<(&'static str, String)> {
     let (first, rest) = confirmations.split_first()?;
     // A blank href names no resource the server gave: resolved against the
     // answer's URL it would read as that URL itself, so it confirms
-    // nothing (review on #1712).
+    // nothing (review on #1712). A nonblank one goes to the resolver as the
+    // server wrote it: a space around it can be part of the name (`/dav/dav `
+    // is another resource than `/dav/dav`), so it is never trimmed away
+    // (review on #1712, M10).
     (responses == 1
         && hrefs == 1
         && !href.trim().is_empty()
         && rest.iter().all(|other| other == first))
-    .then(|| (*first, href.trim().to_string()))
+    .then_some((*first, href))
 }
 
 /// Whether `stack` is inside the `DAV:status` that is a direct child of a
@@ -6267,7 +6390,20 @@ impl StorageProvider for WebDavProvider {
         // <file>` is the canonical case). PROPFIND on the URL verbatim; if the
         // server answers 207 with a non-collection resource, switch to
         // single-file mode and skip the root discovery below.
-        if let Some(entry) = self.probe_single_file().await {
+        let entry = match self.single_file_probe().await {
+            SingleFileProbe::File(entry) => Some(*entry),
+            SingleFileProbe::NotAFile => None,
+            // Every answer at the exact URL was over the cap: a folder whose
+            // collection form answers goes on with the standard flow; else
+            // the limit is the reason, not that form's 404.
+            SingleFileProbe::TooLarge if self.collection_form_answers().await => None,
+            SingleFileProbe::TooLarge => {
+                return Err(ProviderError::ServerError(format!(
+                    "{DISCOVERY_BODY_TOO_LARGE}: the server URL could not be identified as a file or a folder"
+                )));
+            }
+        };
+        if let Some(entry) = entry {
             tracing::info!(
                 "[WebDAV] Detected single-file resource at {} ({}, {} bytes); enabling single-file mode",
                 crate::local_bridge::url_origin(&self.config.url),
@@ -12822,6 +12958,18 @@ exit 1
             ("200 OK", None),
             ("HTTP/1.1 2000 OK", None),
             ("HTTP/one 200 OK", None),
+            // Exactly one direct status confirms (review on #1712, M11): two
+            // statuses, in either order, are a contradiction, not a 2xx.
+            (
+                "HTTP/1.1 200 OK</d:status><d:status>HTTP/1.1 403 Forbidden",
+                None,
+            ),
+            (
+                "HTTP/1.1 403 Forbidden</d:status><d:status>HTTP/1.1 200 OK",
+                None,
+            ),
+            ("HTTP/1.1 200 OK</d:status><d:status>HTTP/1.1 200 OK", None),
+            ("HTTP/1.1 200 OK</d:status><d:status/><d:status>", None),
         ] {
             let body = doc(&format!(
                 r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>{status}</d:status></d:propstat>"#
@@ -13010,6 +13158,80 @@ exit 1
             None,
             "a streamed body over the cap must read unknown, not be buffered whole"
         );
+    }
+
+    /// M09 (review on #1712), through `connect`: a file whose full Depth 0
+    /// answer at its exact URL is over the cap, and whose collection form
+    /// answers 404, is asked again for its type alone and opens in
+    /// single-file mode. When every answer at the exact URL stays over the
+    /// cap, the connect reports the size limit, not the 404; a real folder
+    /// whose collection form answers still connects.
+    #[tokio::test]
+    async fn an_oversized_single_file_answer_is_asked_again_for_its_type() {
+        use axum::response::IntoResponse;
+        const FILE: &str = "/77YnXboS/sample.png";
+        fn doc(props: &str, pad: usize) -> String {
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><!--{}--><d:response><d:href>{FILE}</d:href><d:propstat><d:prop>{props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+                "x".repeat(pad)
+            )
+        }
+        fn streamed(body: String) -> axum::response::Response {
+            let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = body
+                .into_bytes()
+                .chunks(64 * 1024)
+                .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+                .collect();
+            (
+                axum::http::StatusCode::MULTI_STATUS,
+                axum::body::Body::from_stream(futures_util::stream::iter(chunks)),
+            )
+                .into_response()
+        }
+        // `type_only_fits`: the type-only answer is under the cap;
+        // `folder`: the collection form answers as a folder.
+        async fn connect_to(
+            type_only_fits: bool,
+            folder: bool,
+        ) -> (Result<(), ProviderError>, bool) {
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |uri: axum::http::Uri, body: axum::body::Bytes| async move {
+                    let full = String::from_utf8_lossy(&body).contains("getcontentlength");
+                    match uri.path() {
+                        FILE if full || !type_only_fits => {
+                            streamed(doc("<d:resourcetype/><d:getcontentlength>60630</d:getcontentlength>", DISCOVERY_PROPFIND_BODY_CAP + 1))
+                        }
+                        FILE => streamed(doc("<d:resourcetype/>", 0)),
+                        path if folder => streamed(format!(
+                            r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                        )),
+                        _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let mut provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}{FILE}"))).unwrap();
+            let connected = provider.connect().await;
+            server.abort();
+            (connected, provider.single_file_mode.is_some())
+        }
+        let (connected, single) = connect_to(true, false).await;
+        assert!(connected.is_ok(), "{connected:?}");
+        assert!(single, "the file opens in single-file mode");
+        let (connected, _) = connect_to(false, false).await;
+        let error = connected
+            .expect_err("nothing identified the resource")
+            .to_string();
+        assert!(error.contains("discovery size limit"), "{error}");
+        assert!(!error.contains("404"), "{error}");
+        let (connected, single) = connect_to(false, true).await;
+        assert!(connected.is_ok(), "{connected:?}");
+        assert!(!single, "a folder is no single file");
     }
 
     /// The connect-time single-file check reads its body with the same
@@ -13220,6 +13442,29 @@ exit 1
         assert_eq!(probe_with("").await, None);
         assert_eq!(probe_with("   ").await, None);
         assert_eq!(probe_with("/dav").await, Some(true));
+        // M10 (review on #1712): a space around a nonblank href is part of
+        // the name it gives. `/dav ` is another resource than the `/dav` the
+        // probe asked for, so its type is never read as the answer.
+        assert_eq!(probe_with("/dav ").await, None);
+        assert_eq!(probe_with(" /dav").await, None);
+        assert_eq!(probe_with("/d&#97;v").await, Some(true));
+    }
+
+    /// M10 (review on #1712): the href a confirmation carries is the one the
+    /// server wrote, only a blank one rejected: no space is trimmed away
+    /// before the resolver reads it.
+    #[test]
+    fn a_confirmed_href_keeps_its_spaces() {
+        let dir_ok = r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#;
+        for href in ["/dav/dav", "/dav/dav ", " /dav/dav", "/dav/dav\n"] {
+            let written = href.replace('\n', "&#10;");
+            let body = format!(
+                r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{written}</d:href>{dir_ok}</d:response></d:multistatus>"#
+            );
+            let (confirmed, read) = confirmed_resourcetype(&body).expect("a confirmed type");
+            assert_eq!(confirmed, CONFIRMED_COLLECTION);
+            assert_eq!(read, href, "{href:?}");
+        }
     }
 
     /// The redirect rule is the probe's alone: `stat` and `exists`, which

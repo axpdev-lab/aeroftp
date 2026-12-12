@@ -5,6 +5,7 @@
 import { USERNAME_TEMPLATE_UNRESOLVED } from '../utils/usernameTemplate';
 import { ConnectEarlierNotStoppedError, isConnectEarlierNotStoppedError } from '../utils/connectCancel';
 import { transformWithOxc } from 'vite';
+import { tabScanCapture } from '../utils/legacyStartFolder';
 import APP from '../App.tsx?raw';
 import React, { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -1561,6 +1562,10 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
             t: (key: string) => key,
             remoteFiles: [],
             localFiles: [],
+            // The tab's scan capture (review on #1712, M12): the real helper
+            // on an empty capture map.
+            liveScanRootsRef: { current: new Map() },
+            tabScanCapture,
         };
         for (const setter of new Set(code.match(/\bset[A-Z]\w+/g))) ctx[setter] = vi.fn();
         const createSession = new Function(...Object.keys(ctx), `${code}; return createSession;`)(...Object.values(ctx));

@@ -788,7 +788,45 @@ pub fn overwrite_profile(
             }
         }
     }
+    keep_current_dav_answer(existing, imported, &mut merged);
     merged
+}
+
+/// The Jianguoyun `dav` answer an overwrite stores (review on #1712, I4365
+/// and M08). A backup's answer has no proven place in time against the one
+/// stored now: while the merged profile still names the probe target and
+/// authentication mode the stored answer was recorded for
+/// (`jianguoyun_dav_folder::same_target`), the stored answer and its counter
+/// stay, whatever the file says. Once the merge moved the target or the mode
+/// (an `options.anonymous` edit, say), the stored answer describes another
+/// connection: the file's own answer is kept, and with none the stored one is
+/// dropped. A profile with no stored answer takes the file's.
+fn keep_current_dav_answer(
+    existing: &serde_json::Value,
+    imported: &serde_json::Value,
+    merged: &mut serde_json::Value,
+) {
+    use crate::jianguoyun_dav_folder::{same_target, FIELD, GENERATION};
+    let Some(current) = existing.get(FIELD).filter(|v| !v.is_null()).cloned() else {
+        return;
+    };
+    let same = same_target(existing, merged);
+    let Some(fields) = merged.as_object_mut() else {
+        return;
+    };
+    if same {
+        fields.insert(FIELD.to_string(), current);
+        match existing.get(GENERATION) {
+            Some(generation) => {
+                fields.insert(GENERATION.to_string(), generation.clone());
+            }
+            None => {
+                fields.remove(GENERATION);
+            }
+        }
+    } else if imported.get(FIELD).is_none_or(serde_json::Value::is_null) {
+        fields.remove(FIELD);
+    }
 }
 
 /// User-side profile preferences preserved when replacing a profile slot onto a
@@ -1212,8 +1250,10 @@ mod tests {
     }
 
     /// The Jianguoyun `dav` probe answer is a fact the export omits when the
-    /// server was never asked: a null in the file keeps the stored answer, a
-    /// real value in the file replaces it.
+    /// server was never asked: a null in the file keeps the stored answer.
+    /// A backup's own answer does not replace the stored one either while the
+    /// target and mode are the same (review on #1712, I4365); a profile with
+    /// no stored answer takes the file's.
     #[test]
     fn overwrite_keeps_the_stored_jianguoyun_dav_answer_when_the_file_is_silent() {
         let existing = json!({"id": "srv_a", "jianguoyunDavFolder": "present"});
@@ -1225,8 +1265,67 @@ mod tests {
         let absent = json!({"id": "srv_a", "jianguoyunDavFolder": "absent"});
         assert_eq!(
             overwrite_profile(&existing, &absent)["jianguoyunDavFolder"],
+            "present"
+        );
+        let unanswered = json!({"id": "srv_a"});
+        assert_eq!(
+            overwrite_profile(&unanswered, &absent)["jianguoyunDavFolder"],
             "absent"
         );
+    }
+
+    /// I4365 and M08 (review on #1712), on a probe-eligible Jianguoyun
+    /// profile: an old backup's "absent" never replaces the stored
+    /// "present" (nor its counter) on the same target and mode, also the
+    /// other way round; an overwrite that changes only `options.anonymous`
+    /// with a null answer drops the stored one, and one that changes the
+    /// server keeps the file's own answer and drops a carried one.
+    #[test]
+    fn overwrite_keeps_the_current_dav_answer_only_for_its_target_and_mode() {
+        let field = crate::jianguoyun_dav_folder::FIELD;
+        let generation = crate::jianguoyun_dav_folder::GENERATION;
+        let base = json!({
+            "id": "srv_jg", "name": "jg", "providerId": "jianguoyun", "protocol": "webdav",
+            "host": "https://dav.jianguoyun.com/dav", "username": "a@b.c", "initialPath": "/dav/",
+        });
+        let with = |answer: serde_json::Value, extra: serde_json::Value| {
+            let mut p = base.clone();
+            p[field] = answer;
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        };
+        let mut current = with(json!("present"), json!({}));
+        current[generation] = json!(3);
+        let merged = overwrite_profile(&current, &with(json!("absent"), json!({})));
+        assert_eq!(merged[field], "present");
+        assert_eq!(merged[generation], 3);
+        let merged = overwrite_profile(
+            &with(json!("absent"), json!({})),
+            &with(json!("present"), json!({})),
+        );
+        assert_eq!(merged[field], "absent");
+        // Only the authentication mode changes, the file says nothing.
+        let anonymous = with(json!(null), json!({"options": {"anonymous": true}}));
+        let merged = overwrite_profile(&current, &anonymous);
+        assert!(merged.get(field).is_none(), "{merged}");
+        // The mode unchanged keeps it.
+        let same_mode = with(json!(null), json!({"options": {"anonymous": false}}));
+        assert_eq!(overwrite_profile(&current, &same_mode)[field], "present");
+        // Another server: the file's answer, or none.
+        let moved = with(
+            json!("absent"),
+            json!({"host": "https://other.example.test/dav"}),
+        );
+        assert_eq!(overwrite_profile(&current, &moved)[field], "absent");
+        let moved_silent = with(
+            json!(null),
+            json!({"host": "https://other.example.test/dav"}),
+        );
+        assert!(overwrite_profile(&current, &moved_silent)
+            .get(field)
+            .is_none());
     }
 
     /// An S3 overwrite that replaces credentials must not keep the old

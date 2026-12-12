@@ -246,12 +246,18 @@ const withoutDefaultPort = (authority: string, scheme: string): string => {
 export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     if (endpoint.host === null) return null;
     const host = endpoint.host.trim();
+    // The path loses its trailing slashes, as the WebDAV builder trims them
+    // (`/dav` and `/dav/` open one collection); a query or fragment stays.
     const split = (rest: string): [string, string] => {
         const found = rest.search(/[/?#]/);
         const end = found < 0 ? rest.length : found;
         const authority = rest.slice(0, end);
         const nameStart = authority.lastIndexOf('@') + 1;
-        return [authority.slice(0, nameStart) + authority.slice(nameStart).toLowerCase(), rest.slice(end)];
+        const path = rest.slice(end);
+        const tailAt = path.search(/[?#]/);
+        const tail = tailAt < 0 ? path.length : tailAt;
+        const trimmed = path.slice(0, tail).replace(/\/+$/, '') + path.slice(tail);
+        return [authority.slice(0, nameStart) + authority.slice(nameStart).toLowerCase(), trimmed];
     };
     const schemeAt = host.indexOf('://');
     if (schemeAt >= 0) {
@@ -390,3 +396,32 @@ export const liveProfileScanRoot = (
     profile.host,
     profileKeepsWrittenStartAt(profile, connectEndpoint(live)),
 );
+
+/** The start folder a saved-profile connection opened and its endpoint. */
+export interface ScanCapture {
+    endpoint: ConnectEndpoint;
+    root: string;
+}
+
+/**
+ * The capture a new tab keeps: the one its connect just made for its saved
+ * profile (`live`, by profile id), or none for a tab of no saved profile.
+ */
+export const tabScanCapture = (
+    live: Map<string, ScanCapture>,
+    savedServerId: string | null | undefined,
+): ScanCapture | null => (savedServerId ? live.get(savedServerId) ?? null : null);
+
+/**
+ * Activating a tab puts its own capture back as the live one for its profile
+ * (none when it kept none): two tabs of one profile can open different
+ * folders, and the used-storage scan must read the active tab's.
+ */
+export const restoreTabScanCapture = (
+    live: Map<string, ScanCapture>,
+    tab: { savedServerId?: string | null; scanCapture?: ScanCapture | null },
+): void => {
+    if (!tab.savedServerId) return;
+    if (tab.scanCapture) live.set(tab.savedServerId, tab.scanCapture);
+    else live.delete(tab.savedServerId);
+};

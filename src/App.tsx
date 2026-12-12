@@ -588,7 +588,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, sameEndpoint, startAndScope, type ConnectEndpoint } from './utils/legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, restoreTabScanCapture, sameEndpoint, startAndScope, tabScanCapture, type ConnectEndpoint } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
 
@@ -924,11 +924,14 @@ const App: React.FC = () => {
   // tab) moves it on, so an open still awaiting stops (`handleCloudTabClick`).
   const quotaConnectionRef = useRef(0);
   const scanInFlightRef = useRef(false); // Synchronous re-entry latch for scanUsedStorage
-  // The start folder each saved-profile connect opened, by profile id and
-  // the endpoint it connected to: the used-storage scan reads it instead of
-  // recomputing the Jianguoyun `dav` answer from the saved profile, which
+  // The start folder the live saved-profile connection opened, by profile id
+  // and the endpoint it connected to: the used-storage scan reads it instead
+  // of recomputing the Jianguoyun `dav` answer from the saved profile, which
   // another writer may have changed since the connect (review on #1712). A
-  // reconnect recaptures it; a disconnect clears it.
+  // connect captures it and its tab keeps a copy (`FtpSession.scanCapture`);
+  // activating a tab puts that tab's copy back, so two tabs of one profile
+  // that opened different folders never lend each other theirs. A
+  // disconnect clears it.
   const liveScanRootsRef = useRef(new Map<string, { endpoint: ConnectEndpoint; root: string }>());
   const [remoteSearchQuery, setRemoteSearchQuery] = useState('');
   const [remoteSearchResults, setRemoteSearchResults] = useState<RemoteFile[] | null>(null);
@@ -10014,6 +10017,8 @@ const App: React.FC = () => {
       isSyncNavigation: false,
       syncBasePaths: null,
       aeroVaultOverlaySession: null,
+      // The folder this connect opened, as the connect captured it.
+      scanCapture: tabScanCapture(liveScanRootsRef.current, paramsCopy.savedServerId),
     };
     // Reset global sync state for the new session, when it becomes the live
     // one: a stale tab leaves the live connection's settings alone.
@@ -10527,6 +10532,10 @@ const App: React.FC = () => {
           : s
       ));
 
+      // The used-storage scan of this tab reads the folder this tab's own
+      // connect opened, not the one another tab of the same profile opened
+      // since (review on #1712, M12).
+      restoreTabScanCapture(liveScanRootsRef.current, targetSession);
       // Fetch storage quota after successful reconnection
       fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true });
       // Refresh provider capabilities for the newly active session (e.g. switching between AWS S3 and Fastly S3 where isConnected and protocol stay unchanged)
@@ -10672,7 +10681,11 @@ const App: React.FC = () => {
     if (sessionId === activeSessionId) {
       const remaining = sessions.filter(s => s.id !== sessionId);
       if (remaining.length > 0) {
-        await switchSession(remaining[0].id);
+        // A switch that ends on another tab puts that tab's capture back; one
+        // that does not leaves no live connection of the closed tab's, so its
+        // capture goes with it.
+        const switched = await switchSession(remaining[0].id);
+        if (!switched && session.savedServerId) liveScanRootsRef.current.delete(session.savedServerId);
       } else {
         await disconnectFromFtp('tab-close');
       }

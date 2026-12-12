@@ -6,7 +6,7 @@ import app from '../App.tsx?raw';
 import { describe, expect, it, vi } from 'vitest';
 import { shouldPersistUsedScan } from './usedScanPersist';
 import { usedScanRoot } from './protonPaths';
-import { connectEndpoint, liveProfileScanRoot, sameEndpoint } from './legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, restoreTabScanCapture, sameEndpoint, tabScanCapture } from './legacyStartFolder';
 
 // Execute the actual App closures without mounting Monaco/Tauri. Only their
 // surrounding component is omitted; no lifecycle implementation is copied here.
@@ -249,6 +249,38 @@ describe('App used-storage scan lifecycle', () => {
     f.scanRoots.set('A', { endpoint: connectEndpoint(f.params), root: '/dav/' });
     await f.runtime.scan();
     expect(f.scanArgs[2]).toEqual({ path: '/dav/' });
+  });
+
+  it('scans the folder the active tab opened when two tabs share one profile (review on #1712, M12)', async () => {
+    for (const davFolder of ['present', 'absent'] as const) {
+      const f = fixture('usable quota', {
+        holdFirstProfileRead: false, protocol: 'webdav', providerId: 'jianguoyun', username: 'u',
+        host: 'https://dav.jianguoyun.com', livePort: 443, initialPath: '/dav/', davFolder,
+      });
+      const endpoint = connectEndpoint(f.params);
+      // Tab 1 connects profile A at /reports and keeps its capture; tab 2,
+      // a Quick Connect of the same profile, opens /other afterwards.
+      f.scanRoots.set('A', { endpoint, root: '/reports' });
+      const tab1 = { savedServerId: 'A', scanCapture: tabScanCapture(f.scanRoots, 'A') };
+      f.scanRoots.set('A', { endpoint, root: '/other' });
+      const tab2 = { savedServerId: 'A', scanCapture: tabScanCapture(f.scanRoots, 'A') };
+      await f.runtime.scan();
+      expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/other' });
+      // A switch to tab 1 that the backend refused (busy) restores nothing:
+      // the live connection is still tab 2's.
+      await f.runtime.scan();
+      expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/other' });
+      // Back on tab 1: its own folder, whatever the saved answer says now.
+      restoreTabScanCapture(f.scanRoots, tab1);
+      await f.runtime.scan();
+      expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/reports' });
+      restoreTabScanCapture(f.scanRoots, tab2);
+      await f.runtime.scan();
+      expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/other' });
+      // A tab with no capture of its own leaves none behind for the profile.
+      restoreTabScanCapture(f.scanRoots, { savedServerId: 'A', scanCapture: null });
+      expect(f.scanRoots.has('A')).toBe(false);
+    }
   });
 
   it.each(['switch', 'disconnect'] as const)('discards a scan that finishes after a %s', async kind => {

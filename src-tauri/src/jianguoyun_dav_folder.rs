@@ -38,6 +38,28 @@ pub const RECORD_WAIT: Duration = if cfg!(test) {
 /// old-preset fallback) decides the start folder.
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(10);
 
+/// The wait [`settle_on`] gives the answer's write: [`RECORD_WAIT`]. A unit
+/// test that queues the write behind a held profile list sets
+/// [`QUEUED_WRITE_IN_TEST`] in its own child process and gets that short wait;
+/// every other unit test waits as long as a write can take on a loaded
+/// runner, so a slow machine never reads as a held lock (a write that took
+/// over 100 ms failed `settle_records_only_certain_answers` and
+/// `a_same_key_unlock_during_the_probe_refuses_the_deferred_write` under load).
+fn record_wait() -> Duration {
+    #[cfg(test)]
+    if !QUEUED_WRITE_IN_TEST.load(std::sync::atomic::Ordering::SeqCst) {
+        return Duration::from_secs(30);
+    }
+    RECORD_WAIT
+}
+
+/// Set by a unit test that holds the profile list while the write is
+/// queued ([`record_wait`]). Only ever set inside an isolated child process,
+/// so it never shortens the wait of another test.
+#[cfg(test)]
+pub(crate) static QUEUED_WRITE_IN_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// How long the [`RECORD_WAIT`] timeout path may spend reading the stored
 /// profile for a winning answer ([`winning_answer`]): the write it races is
 /// already late, so the check stays short and a miss is the safe answer.
@@ -99,13 +121,29 @@ pub async fn probe(provider: &mut dyn StorageProvider) -> Option<bool> {
 pub fn endpoint_of(profile: &Value) -> (Option<String>, Option<&str>) {
     let mut options = std::collections::HashMap::new();
     crate::profile_loader::apply_profile_options(&mut options, profile);
+    let username = profile.get("username").and_then(Value::as_str);
     (
         endpoint_url(
-            profile.get("host").and_then(Value::as_str),
+            filled_host(profile.get("host").and_then(Value::as_str), username).as_deref(),
             profile.get("port").and_then(Value::as_u64),
             options.get("tls_mode").map(String::as_str),
         ),
-        profile.get("username").and_then(Value::as_str),
+        username,
+    )
+}
+
+/// A server URL with its `{username}` template filled the way the client
+/// fills it before it connects (`connection_manifest::expand_username_in_url`,
+/// as the CLI and `WebDavConfig` do), so a saved template and the address it
+/// expands to compare as one endpoint (review on #1712, M04). A URL without
+/// the template is returned as written; one the user name cannot fill stays
+/// as written too, so it never equals a filled address (that connect is
+/// refused before it opens anything).
+pub fn filled_host(host: Option<&str>, username: Option<&str>) -> Option<String> {
+    let host = host?;
+    Some(
+        crate::connection_manifest::expand_username_in_url(host, username.unwrap_or(""))
+            .unwrap_or_else(|_| host.to_string()),
     )
 }
 
@@ -167,17 +205,23 @@ pub fn endpoint_url(host: Option<&str>, port: Option<u64>, scheme: Option<&str>)
     let host = host?.trim();
     // `[scheme://]authority[/path...]`, the authority folded only in its
     // host name (after any `user@`).
+    // The path keeps its case but not its trailing slashes: the WebDAV
+    // builder (`WebDavProvider::build_url`) trims them before it appends a
+    // request path, so `/dav` and `/dav/` open one collection (review on
+    // #1712, M03). A query or fragment after it stays as written.
     let split = |rest: &str| -> (String, String) {
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let authority = &rest[..end];
         let name_start = authority.rfind('@').map_or(0, |at| at + 1);
+        let path = &rest[end..];
+        let tail = path.find(['?', '#']).unwrap_or(path.len());
         (
             format!(
                 "{}{}",
                 &authority[..name_start],
                 authority[name_start..].to_ascii_lowercase()
             ),
-            rest[end..].to_string(),
+            format!("{}{}", path[..tail].trim_end_matches('/'), &path[tail..]),
         )
     };
     if let Some((written, rest)) = host.split_once("://") {
@@ -229,7 +273,7 @@ pub fn forget_moved_answers(previous: &[Value], profiles: &mut [Value]) {
         else {
             continue;
         };
-        if endpoint_of(before) == endpoint_of(profile) {
+        if endpoint_of(before) == endpoint_of(profile) && anonymous(before) == anonymous(profile) {
             continue;
         }
         let carried = profile
@@ -333,10 +377,21 @@ pub fn apply(profile: &mut Value, present: bool) {
 /// saved profile still names the target it was probed for.
 pub fn same_target(a: &Value, b: &Value) -> bool {
     endpoint_of(a) == endpoint_of(b)
+        && anonymous(a) == anonymous(b)
         && needs_probe(a) == needs_probe(b)
         && ["providerId", "initialPath"]
             .iter()
             .all(|key| a.get(key).and_then(|v| v.as_str()) == b.get(key).and_then(|v| v.as_str()))
+}
+
+/// Whether `profile` connects anonymously (its effective `anonymous` option,
+/// as the connect reads it from the options). An answer is about the
+/// authentication mode it was recorded in: an anonymous session can see
+/// another tree than the account's (review on #1712, M08).
+pub fn anonymous(profile: &Value) -> bool {
+    let mut options = std::collections::HashMap::new();
+    crate::profile_loader::apply_profile_options(&mut options, profile);
+    options.get("anonymous").is_some_and(|v| v == "true")
 }
 
 /// Whether two readings of a saved profile build one connection: the same
@@ -541,10 +596,19 @@ pub struct Settled {
 /// option, as [`endpoint_of`] reads it from a saved profile).
 fn endpoint_url_of_config(config: &ProviderConfig) -> Option<String> {
     endpoint_url(
-        Some(config.host.as_str()),
+        filled_host(Some(config.host.as_str()), config.username.as_deref()).as_deref(),
         config.port.map(u64::from),
         config.extra.get("tls_mode").map(String::as_str),
     )
+}
+
+/// Whether `config` opens the endpoint `profile` names, as [`endpoint_of`]
+/// and the connect's own fields ([`endpoint_url_of_config`]) spell it: a
+/// stored answer is about that endpoint only, so a connection whose
+/// overrides open another one must not read it (review on #1712, I4341).
+pub fn answers_for_config(profile: &Value, config: &ProviderConfig) -> bool {
+    let named = endpoint_of(profile).0;
+    named.is_some() && named == endpoint_url_of_config(config)
 }
 
 /// Ask the server, on a short-lived connection at the account root, whether
@@ -572,22 +636,8 @@ pub async fn settle_before_connect(
     if !needs_probe(profile) {
         return Settled::default();
     }
-    if !probes_the_profiles_user(config, profile)
-        || endpoint_of(profile).0 != endpoint_url_of_config(config)
-    {
-        // The saved answer describes a different service or login. Ignore
-        // it in this connection's copy only. In particular, skipping the
-        // probe must not leave the provider rooted at another user's /dav.
-        let ignored_foreign_answer = stored_answer(profile) == Some(true);
-        if ignored_foreign_answer {
-            if let Some(fields) = profile.as_object_mut() {
-                fields.remove(FIELD);
-            }
-        }
-        return Settled {
-            ignored_foreign_answer,
-            ..Settled::default()
-        };
+    if let Some(foreign) = forget_foreign_answer(config, profile) {
+        return foreign;
     }
     let mut probe_config = config.clone();
     probe_config.initial_path = Some("/".to_string());
@@ -598,6 +648,34 @@ pub async fn settle_before_connect(
         };
     };
     settle_on(provider.as_mut(), store, user_id, profile).await
+}
+
+/// For a connection `config` that does not open the endpoint `profile`
+/// names, or not as its user: the saved answer describes a different service
+/// or login, so it is dropped from this connection's copy (the saved profile
+/// keeps it), and the [`Settled`] that says so is returned; `None` when the
+/// connection is the profile's own. A caller that never probes (a list whose
+/// account is unknown) still needs this check: skipping the probe must not
+/// leave the provider rooted at another endpoint's or user's `/dav` (review
+/// on #1712, M13).
+pub fn forget_foreign_answer(config: &ProviderConfig, profile: &mut Value) -> Option<Settled> {
+    let config_anonymous = config.extra.get("anonymous").is_some_and(|v| v == "true");
+    if probes_the_profiles_user(config, profile)
+        && endpoint_of(profile).0 == endpoint_url_of_config(config)
+        && anonymous(profile) == config_anonymous
+    {
+        return None;
+    }
+    let ignored_foreign_answer = stored_answer(profile) == Some(true);
+    if ignored_foreign_answer {
+        if let Some(fields) = profile.as_object_mut() {
+            fields.remove(FIELD);
+        }
+    }
+    Some(Settled {
+        ignored_foreign_answer,
+        ..Settled::default()
+    })
 }
 
 /// Whether `config` connects as the user `profile` names. A stored
@@ -650,7 +728,7 @@ pub(crate) async fn settle_on(
     let read_with = probed.clone();
     let write = tokio::task::spawn_blocking(move || record(&write_store, user_id, &probed, answer));
     settled.answer = Some(answer);
-    match tokio::time::timeout(RECORD_WAIT, write).await {
+    match tokio::time::timeout(record_wait(), write).await {
         Ok(Ok(Ok(Recorded::Written))) => {}
         // A later answer won: it is the one this connect opens with.
         Ok(Ok(Ok(Recorded::Superseded(winner)))) => settled.answer = winner,
@@ -907,6 +985,84 @@ mod tests {
             }
         }
         profile
+    }
+
+    /// M03 (review on #1712): a trailing slash on the collection path is
+    /// one endpoint with the bare path, as the WebDAV builder trims it, in
+    /// both directions and for both a fresh answer (the settle's
+    /// `SettleEndpoint`) and a stored one ([`endpoint_of`]). Another path,
+    /// a non-default port and another login stay distinct; a query stays.
+    #[test]
+    fn a_trailing_slash_does_not_make_another_endpoint() {
+        let url = |host: &str, port: Option<u64>| endpoint_url(Some(host), port, None).unwrap();
+        assert_eq!(
+            url("https://dav.example.test/dav/", None),
+            url("https://dav.example.test/dav", None)
+        );
+        assert_eq!(
+            url("https://dav.example.test/dav//", None),
+            "https://dav.example.test/dav"
+        );
+        assert_eq!(
+            url("dav.example.test/dav/", Some(443)),
+            url("https://dav.example.test/dav", None)
+        );
+        assert_eq!(
+            url("https://dav.example.test/", None),
+            url("https://dav.example.test", None)
+        );
+        assert_eq!(
+            url("https://dav.example.test/dav/?x=1", None),
+            "https://dav.example.test/dav?x=1"
+        );
+        assert_ne!(
+            url("https://dav.example.test/dav/", None),
+            url("https://dav.example.test/dav2", None)
+        );
+        assert_ne!(
+            url("https://dav.example.test/dav/", None),
+            url("https://dav.example.test/", None)
+        );
+        assert_ne!(
+            url("https://dav.example.test:8443/dav/", None),
+            url("https://dav.example.test/dav", None)
+        );
+        for (saved, connect) in [
+            (
+                "https://dav.example.test/dav",
+                "https://dav.example.test/dav/",
+            ),
+            (
+                "https://dav.example.test/dav/",
+                "https://dav.example.test/dav",
+            ),
+        ] {
+            let profile = candidate(serde_json::json!({ "host": saved, FIELD: "present" }));
+            let endpoint = |host: &str, username: &str| users::SettleEndpoint {
+                host: Some(host.to_string()),
+                port: None,
+                scheme: None,
+                username: Some(username.to_string()),
+            };
+            assert!(
+                endpoint(connect, "a@b.c").describes(&profile),
+                "{saved} {connect}"
+            );
+            assert!(
+                !endpoint(connect, "b@c.d").describes(&profile),
+                "{saved} {connect}"
+            );
+            assert!(
+                !endpoint("https://dav.example.test/other/", "a@b.c").describes(&profile),
+                "{saved}"
+            );
+            let edited = candidate(serde_json::json!({ "host": connect, FIELD: "present" }));
+            assert_eq!(
+                endpoint_of(&edited),
+                endpoint_of(&profile),
+                "{saved} {connect}"
+            );
+        }
     }
 
     /// The default port of the resolved scheme is not spelled out: the
@@ -1185,6 +1341,7 @@ mod tests {
         ) {
             return;
         }
+        QUEUED_WRITE_IN_TEST.store(true, std::sync::atomic::Ordering::SeqCst);
         let _guard = users::test_lock();
         CredentialStore::clear_cache();
         CredentialStore::bootstrap_master_password("synthetic dav lock fixture").unwrap();
@@ -1489,6 +1646,7 @@ mod tests {
         ) {
             return;
         }
+        QUEUED_WRITE_IN_TEST.store(true, std::sync::atomic::Ordering::SeqCst);
         let _guard = users::test_lock();
         CredentialStore::clear_cache();
         CredentialStore::bootstrap_master_password("synthetic dav wait fixture").unwrap();
@@ -1555,6 +1713,7 @@ mod tests {
         ) {
             return;
         }
+        QUEUED_WRITE_IN_TEST.store(true, std::sync::atomic::Ordering::SeqCst);
         let _guard = users::test_lock();
         CredentialStore::clear_cache();
         CredentialStore::bootstrap_master_password("synthetic dav generation fixture").unwrap();
@@ -1683,6 +1842,7 @@ mod tests {
         ) {
             return;
         }
+        QUEUED_WRITE_IN_TEST.store(true, std::sync::atomic::Ordering::SeqCst);
         let _guard = users::test_lock();
         CredentialStore::clear_cache();
         CredentialStore::bootstrap_master_password("synthetic dav late fixture").unwrap();
@@ -1878,6 +2038,67 @@ mod tests {
         CredentialStore::clear_cache();
     }
 
+    /// I4365 (review on #1712): an old backup's "absent" imported over a
+    /// profile that holds "present" keeps "present", so a probe that gives
+    /// no answer after the import still opens the real `dav` folder.
+    #[tokio::test]
+    async fn an_inconclusive_probe_after_an_import_opens_the_current_answer() {
+        let current = candidate(serde_json::json!({ FIELD: "present", GENERATION: 2 }));
+        let backup = candidate(serde_json::json!({ FIELD: "absent" }));
+        let mut merged = crate::profile_import_plan::overwrite_profile(&current, &backup);
+        assert_eq!(merged[FIELD], "present");
+        let store =
+            CredentialStore::from_verified_key(std::path::Path::new("/nonexistent"), &[7; 32]);
+        let mut provider = ProbeProvider::scripted(StatScript::ServerFails);
+        let settled = settle_on(&mut provider, &store, None, &mut merged).await;
+        assert!(settled.probed && settled.answer.is_none(), "{settled:?}");
+        assert_eq!(merged[FIELD], "present");
+        assert!(keeps_written_start(&merged));
+    }
+
+    /// M08 (review on #1712): an answer belongs to the authentication mode
+    /// it was recorded in. A write that changes only `options.anonymous`
+    /// drops the carried answer, a write that keeps the mode keeps it, and
+    /// a connection in the other mode does not read it.
+    #[test]
+    fn an_answer_is_bound_to_its_authentication_mode() {
+        let before =
+            candidate(serde_json::json!({ FIELD: "present", "options": { "anonymous": false } }));
+        let mut anonymous_edit = vec![candidate(
+            serde_json::json!({ FIELD: "present", "options": { "anonymous": true } }),
+        )];
+        forget_moved_answers(std::slice::from_ref(&before), &mut anonymous_edit);
+        assert!(
+            anonymous_edit[0].get(FIELD).is_none(),
+            "{}",
+            anonymous_edit[0]
+        );
+        let mut same_mode = vec![candidate(serde_json::json!({
+            FIELD: "present", "name": "renamed", "options": { "anonymous": false }
+        }))];
+        forget_moved_answers(std::slice::from_ref(&before), &mut same_mode);
+        assert_eq!(same_mode[0][FIELD], "present");
+        assert!(!same_target(&before, &anonymous_edit[0]));
+        let config = |anonymous: bool| ProviderConfig {
+            name: "dav".into(),
+            provider_type: crate::providers::ProviderType::WebDav,
+            host: "https://dav.jianguoyun.com/dav".into(),
+            port: None,
+            username: Some("a@b.c".into()),
+            password: None,
+            initial_path: Some("/".into()),
+            extra: [("anonymous".to_string(), anonymous.to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let mut read = before.clone();
+        assert_eq!(forget_foreign_answer(&config(false), &mut read), None);
+        assert_eq!(read[FIELD], "present");
+        let foreign = forget_foreign_answer(&config(true), &mut read).expect("another mode");
+        assert!(foreign.ignored_foreign_answer);
+        assert!(read.get(FIELD).is_none());
+    }
+
     /// M14 (review on #1712): the deferred write is bound to the vault
     /// session the connect's store came from, not to the one open when the
     /// discovery ends. A lock and an unlock with the same key during the
@@ -1960,6 +2181,7 @@ mod tests {
         ) {
             return;
         }
+        QUEUED_WRITE_IN_TEST.store(true, std::sync::atomic::Ordering::SeqCst);
         let _env = crate::test_env::lock();
         let _guard = users::test_lock();
         const MASTER: &str = "synthetic dav account lock fixture";

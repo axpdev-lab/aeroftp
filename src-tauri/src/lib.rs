@@ -32605,10 +32605,12 @@ mod per_profile_vault_keys_tests {
             let preview = super::redact_imported_server(&server, &restored);
             assert!(preview.get("jianguoyunDavFolder").is_none(), "{value:?}");
             assert!(!preview.to_string().contains(secret));
-            let mut stored = vec![serde_json::json!({
-                "id": "srv_dav",
-                "jianguoyunDavFolder": "present",
-            })];
+            // The stored profile is the same connection the backup names, so
+            // the overwrite keeps its answer as a missing one would (an
+            // overwrite that moves the target drops it: review on #1712, I4365).
+            let mut current = preview.clone();
+            current["jianguoyunDavFolder"] = serde_json::json!("present");
+            let mut stored = vec![current];
             let mut overwritten = preview.clone();
             overwritten["importOutcome"] = serde_json::json!("overwritten");
             crate::profile_import_plan::lay_import_over(

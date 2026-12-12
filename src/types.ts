@@ -989,6 +989,12 @@ export interface FtpSession {
   // and a locked tab would render the in-scope toggle in every folder instead
   // of the 'Overlays Path' button. Cleared only on disconnect / switch-away.
   cryptOverlayScope?: string | null;
+  // The start folder this tab's saved-profile connect opened and the endpoint
+  // it opened it on, captured when the tab was made: the used-storage scan of
+  // this profile reads it while the tab is active. Two tabs of one profile
+  // can open different folders, so the capture belongs to the tab, not to the
+  // profile; a later change of the saved `dav` answer does not move it.
+  scanCapture?: import('./utils/legacyStartFolder').ScanCapture | null;
 }
 
 // State for managing multiple tabs

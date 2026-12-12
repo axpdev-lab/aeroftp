@@ -873,6 +873,25 @@ fn profile_with_answer_for_login(
     adjusted
 }
 
+/// The saved profile as a connection to `config`'s endpoint may read it: a
+/// stored Jianguoyun `dav` answer is kept only when `config` opens the
+/// endpoint the profile names (`jianguoyun_dav_folder::answers_for_config`,
+/// after every override of the connection), else it is dropped like the
+/// answer of another login ([`profile_with_answer_for_login`]).
+fn profile_with_answer_for_endpoint(
+    mut profile: serde_json::Value,
+    config: &ProviderConfig,
+) -> serde_json::Value {
+    if profile.get(crate::jianguoyun_dav_folder::FIELD).is_some()
+        && !crate::jianguoyun_dav_folder::answers_for_config(&profile, config)
+    {
+        if let Some(fields) = profile.as_object_mut() {
+            fields.remove(crate::jianguoyun_dav_folder::FIELD);
+        }
+    }
+    profile
+}
+
 /// The Jianguoyun folder binding of a GUI provider connection, captured once
 /// when the connection is installed and kept with it (review on #1712). The
 /// history a GUI run reads and publishes belongs to the folder the connection
@@ -1361,24 +1380,31 @@ fn direct_provider_config(
         .and_then(|p| p.parse::<u16>().ok())
         .or(embedded_port);
 
-    let provider_config = ProviderConfig {
+    let mut provider_config = ProviderConfig {
         name: config.cloud_name.clone(),
         provider_type,
         host: host.clone(),
         port,
         username: Some(creds.username.clone()),
         password: Some(creds.password.clone()),
-        // A legacy config without a saved profile keeps starting in its
-        // remote folder, as it always has.
-        initial_path: Some(
-            profile
-                .as_ref()
-                .map(profile_root)
-                .transpose()?
-                .unwrap_or_else(|| config.remote_folder.clone()),
-        ),
+        initial_path: None,
         extra,
     };
+    // The saved Jianguoyun `dav` answer is about the endpoint the profile
+    // names: a job whose overrides (port, scheme, server) open another one
+    // reads the profile as if no answer had been stored, for placement,
+    // identity and history alike (review on #1712, I4341).
+    let profile =
+        profile.map(|profile| profile_with_answer_for_endpoint(profile, &provider_config));
+    // A legacy config without a saved profile keeps starting in its
+    // remote folder, as it always has.
+    provider_config.initial_path = Some(
+        profile
+            .as_ref()
+            .map(profile_root)
+            .transpose()?
+            .unwrap_or_else(|| config.remote_folder.clone()),
+    );
     Ok((profile, provider_config))
 }
 
