@@ -5259,6 +5259,44 @@ mod vault_lock_tests {
         assert_eq!(migrated(), 0, "a bound store left the account pending");
         assert_eq!(&*store.get_secret(TOKEN_KEY).unwrap(), "legacy-token");
 
+        // A bound store changes no schema either (review on #1712): an older
+        // database (a copy put back between the queueing and the write) is
+        // refused and stays at its version, and a missing database is refused
+        // and stays missing, where an upgrade or a first initialization
+        // would have written it after the vault could have locked.
+        let path = users::cli_db_path().unwrap();
+        let schema = |path: &std::path::Path| {
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT value FROM global_state WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        let current = schema(&path);
+        let set_schema = |version: &str| {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "UPDATE global_state SET value = ?1 WHERE key = 'schema_version'",
+                    rusqlite::params![version],
+                )
+                .unwrap();
+        };
+        set_schema("4");
+        let refused = deferred_write(&live).expect_err("a bound store upgraded an older schema");
+        assert!(refused.contains("schema"), "{refused}");
+        assert_eq!(schema(&path), "4", "the older database was not upgraded");
+        set_schema(&current);
+        let aside = path.with_extension("aside");
+        std::fs::rename(&path, &aside).unwrap();
+        let refused = deferred_write(&live).expect_err("a bound store created the database");
+        assert!(refused.contains("without creating it"), "{refused}");
+        assert!(!path.exists(), "the missing database stays missing");
+        std::fs::rename(&aside, &path).unwrap();
+
         // Control: the next open of an unbound store runs the eager pass,
         // copies the row and lets the vault go of the legacy secret.
         let unbound = CredentialStore::from_cache().unwrap();

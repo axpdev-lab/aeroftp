@@ -2499,9 +2499,18 @@ impl WebDavProvider {
         }
         // A redirect can carry the HEAD to another resource: its headers
         // then describe the URL that finally answered, not the configured
-        // one, so they are no metadata for it. The check is the PROPFIND
-        // href's: same origin, same decoded segments (review on #1712).
-        if !Self::href_names_url(response.url().as_str(), &self.config.url, &self.config.url) {
+        // one, so they are no metadata for it. Only the URL the HEAD was
+        // sent to qualifies, as written: a query (another version) or the
+        // collection form of the same path is another resource too, so the
+        // PROPFIND href's looser segment match does not apply here (review on
+        // #1712).
+        let mut answered = response.url().clone();
+        answered.set_fragment(None);
+        let Ok(mut asked) = url::Url::parse(&self.config.url) else {
+            return None;
+        };
+        asked.set_fragment(None);
+        if answered != asked {
             return None;
         }
         let header = |name: reqwest::header::HeaderName| {
@@ -13324,6 +13333,12 @@ exit 1
             Missing,
             /// A 302 to [`HEAD_TARGET`], which answers 200 with a length.
             Redirected,
+            /// A 302 to the same path with a query (another version of the
+            /// file), which answers 200 with another length.
+            RedirectedQuery,
+            /// A 302 to the collection form of the same path (`FILE/`),
+            /// which answers 200 with another length.
+            RedirectedSlash,
         }
         #[derive(Clone, Copy, Debug)]
         enum Folder {
@@ -13374,7 +13389,10 @@ exit 1
                     async move {
                         let full = String::from_utf8_lossy(&body).contains("getcontentlength");
                         let path = uri.path().to_string();
-                        if method == axum::http::Method::HEAD && path == HEAD_TARGET {
+                        let elsewhere = path == HEAD_TARGET
+                            || uri.query().is_some()
+                            || path == format!("{FILE}/");
+                        if method == axum::http::Method::HEAD && elsewhere {
                             return ([(axum::http::header::CONTENT_LENGTH, "1")], "x".to_string())
                                 .into_response();
                         }
@@ -13397,7 +13415,20 @@ exit 1
                                     }
                                     Head::Redirected => (
                                         axum::http::StatusCode::FOUND,
-                                        [(axum::http::header::LOCATION, HEAD_TARGET)],
+                                        [(axum::http::header::LOCATION, HEAD_TARGET.to_string())],
+                                    )
+                                        .into_response(),
+                                    Head::RedirectedQuery => (
+                                        axum::http::StatusCode::FOUND,
+                                        [(
+                                            axum::http::header::LOCATION,
+                                            format!("{FILE}?version=2"),
+                                        )],
+                                    )
+                                        .into_response(),
+                                    Head::RedirectedSlash => (
+                                        axum::http::StatusCode::FOUND,
+                                        [(axum::http::header::LOCATION, format!("{FILE}/"))],
                                     )
                                         .into_response(),
                                 };
@@ -13655,14 +13686,20 @@ exit 1
         // URL, not the configured one: its `Content-Length` is no metadata
         // for the file, so the connect ends on the size limit, as for a
         // HEAD without a length (review on #1712).
-        let (connected, single, asked) =
-            connect_to(TypeOnly::File, Head::Redirected, Folder::Missing).await;
-        assert!(single.is_none(), "HEAD redirected: {single:?}");
-        assert_size_limit(connected, "HEAD redirected");
-        assert_eq!(
-            asked, 0,
-            "HEAD redirected: no request to the collection form"
-        );
+        // The same holds for a redirect that keeps the path but adds a
+        // query (another version of the file) or takes the collection form:
+        // only the exact configured URL describes the file.
+        for head in [
+            Head::Redirected,
+            Head::RedirectedQuery,
+            Head::RedirectedSlash,
+        ] {
+            let (connected, single, asked) =
+                connect_to(TypeOnly::File, head, Folder::Missing).await;
+            assert!(single.is_none(), "HEAD {head:?}: {single:?}");
+            assert_size_limit(connected, &format!("HEAD {head:?}"));
+            assert_eq!(asked, 0, "HEAD {head:?}: no request to the collection form");
+        }
         // The collection form opens a folder only when it confirms one for
         // itself, when the type at the exact URL stays unknown.
         let (connected, single, _) =

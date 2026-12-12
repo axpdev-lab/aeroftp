@@ -351,6 +351,41 @@ pub fn open_or_init_cli() -> Result<Connection, String> {
     open_or_init_path(cli_db_path()?)
 }
 
+/// The CLI partition database for `store`. An unbound store opens it as
+/// [`open_or_init_cli`] does, creating and upgrading it. A store bound to a
+/// vault session (reopened for a deferred write) opens only an existing
+/// database already at this build's schema, without any DDL: a missing file
+/// stays missing and an older schema stays as it is, refused here, since
+/// the vault may have locked since the write was queued (review on #1712).
+pub(crate) fn open_cli_for(store: &CredentialStore) -> Result<Connection, String> {
+    if !store.is_bound_to_session() {
+        return open_or_init_cli();
+    }
+    open_current_schema_only(&cli_db_path()?)
+}
+
+/// [`open_cli_for`] for a bound store: the existing database at `path`,
+/// read and written without creating it or changing its schema.
+fn open_current_schema_only(path: &std::path::Path) -> Result<Connection, String> {
+    use rusqlite::OpenFlags;
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("Open user partitions DB without creating it: {e}"))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|e| format!("Prepare user partitions DB: {e}"))?;
+    match current_schema_version(&conn)?.as_deref() {
+        Some(SCHEMA_VERSION) => Ok(conn),
+        _ => Err(
+            "the profile database is not at this build's schema; a deferred write does not upgrade it"
+                .to_string(),
+        ),
+    }
+}
+
 pub fn init_empty_db(app: &AppHandle) -> Result<(), String> {
     let _conn = open_or_init(app)?;
     Ok(())
@@ -3844,7 +3879,7 @@ pub(crate) fn profile_moved_away(
     profile_id: &str,
 ) -> Result<bool, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let key = moved_away_key(user, profile_id);
     let marked = conn
         .query_row(
@@ -4981,7 +5016,7 @@ pub(crate) fn delete_user_credential_where(
     still_holds: &dyn Fn(&str) -> bool,
 ) -> Result<bool, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     if !partition_row_exists(&conn, user_id, credential_id)? {
         return Ok(false);
     }
@@ -5018,7 +5053,7 @@ pub(crate) fn refresh_user_credential(
     replacement: &str,
 ) -> Result<RefreshOutcome, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     if !partition_row_exists(&conn, user_id, credential_id)? {
         return Ok(RefreshOutcome::Changed);
     }
@@ -5100,7 +5135,7 @@ pub(crate) fn replace_owner_aware_if_unchanged(
             return vault();
         }
         init_or_migrate_cli(store)?;
-        let conn = open_or_init_cli()?;
+        let conn = open_cli_for(store)?;
         let tx =
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| format!("Begin conditional credential write: {e}"))?;
@@ -5123,7 +5158,7 @@ pub(crate) fn replace_owner_aware_if_unchanged(
                     return Err("refused (test)".to_string());
                 }
                 init_or_migrate_cli(store)?;
-                let conn = open_or_init_cli()?;
+                let conn = open_cli_for(store)?;
                 let Some(owner) = nonprofile_secret_owner(&conn)? else {
                     return Ok(());
                 };
@@ -5157,7 +5192,7 @@ pub(crate) fn replace_owner_aware_if_unchanged(
         return Ok(written);
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let Some(user_id) = (match user {
         Some(user) => Some(user),
         // No active account: the vault, as the active reader reads it then
@@ -5645,7 +5680,7 @@ pub(crate) fn set_chain_deletions_raw(
     value: &str,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     upsert_global_state(
@@ -5669,7 +5704,7 @@ pub(crate) fn chain_deletions(
         return Err("Read chain deletions: refused (test)".to_string());
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let key = chain_deletion_key(store, owner, account)?;
     let record = DeletionRecord::read(&conn, &key)?;
     let now = now_ms();
@@ -5695,7 +5730,7 @@ pub(crate) fn begin_chain_deletion(
         return Err("Begin chain deletion: refused (test)".to_string());
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let key = chain_deletion_key(store, owner, account)?;
     let this = this_process();
     let deletion = ChainDeletion {
@@ -5736,7 +5771,7 @@ pub(crate) fn end_chain_deletion(
             return Err("End chain deletion: refused (test)".to_string());
         }
         init_or_migrate_cli(store)?;
-        let conn = open_or_init_cli()?;
+        let conn = open_cli_for(store)?;
         let key = chain_deletion_key(store, owner, account)?;
         update_chain_deletions(&conn, &key, |record| {
             let before = record.running.len();
@@ -5820,7 +5855,7 @@ fn running_chain_deletions(
     account: &str,
 ) -> Result<Vec<String>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let record = DeletionRecord::read(&conn, &chain_deletion_key(store, owner, account)?)?;
     Ok(record
         .running
@@ -8298,7 +8333,7 @@ pub fn resolve_active_credential(
     credential_id: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     match active_user_id(&conn)? {
         None => {
             let publish = CredentialPublishLock::acquire_shared(&conn)?;
@@ -8325,7 +8360,7 @@ pub fn resolve_credential_for_user(
         return read_legacy_only_credential(store, credential_id);
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     read_credential_for_user(&conn, store, user_id, credential_id)
 }
 
@@ -8382,7 +8417,7 @@ fn read_legacy_only_credential(
             LegacyOnlyCopies::OwnersRow(owner) => owner,
         };
         init_or_migrate_cli(store)?;
-        let conn = open_or_init_cli()?;
+        let conn = open_cli_for(store)?;
         let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
         match read_checked_row_with(&conn, &root_key, owner, credential_id, &read_secret)? {
             CheckedRow::Value(value) => Ok(Some(value)),
@@ -8424,7 +8459,7 @@ pub fn resolve_active_credential_owner_aware(
     credential_id: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let publish = CredentialPublishLock::acquire_shared(&conn)?;
     let read_secret = |key: &str| get_optional_secret(store, key);
     let value = match active_user_id(&conn)? {
@@ -8448,7 +8483,7 @@ pub fn resolve_credential_for_user_owner_aware(
         return read_legacy_only_credential(store, credential_id);
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     read_credential_for_user_owner_aware(&conn, store, user_id, credential_id)
 }
 
@@ -8470,7 +8505,7 @@ pub(crate) fn resolve_owner_aware_checked(
         return read_legacy_only_credential(store, credential_id).map(checked);
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let user_id = match user {
         Some(user_id) => user_id,
         None => match active_user_id(&conn)? {
@@ -8549,7 +8584,7 @@ pub(crate) fn another_account_may_hold_session(
     uid: &str,
 ) -> Result<bool, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let rows = conn
         .prepare(&format!(
             "SELECT user_id, credential_id FROM user_credentials
@@ -8697,7 +8732,7 @@ pub(crate) fn index_proton_session(
     credential_id: &str,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
     let root_secret = user_crypto::secret_key_from_bytes(&root_key);
     with_user_dek(&conn, &root_secret, user_id, |id, dek| {
@@ -8805,7 +8840,7 @@ pub(crate) fn other_accounts_holding_session(
     uid: &str,
 ) -> Result<OtherAccounts, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
     other_accounts_holding_session_in(&conn, &root_key, user, uid)
 }
@@ -9509,7 +9544,7 @@ fn store_credential_for_user_as(
     signed_in: bool,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
     let write = if signed_in {
         set_signed_in_credential_for
@@ -10011,7 +10046,7 @@ pub fn user_credentials_of_type(
     credential_type: &str,
 ) -> Result<Vec<(String, Zeroizing<String>)>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let ids = user_credential_ids_of_type(&conn, user_id, credential_type)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let mut rows = Vec::with_capacity(ids.len());
@@ -11842,25 +11877,21 @@ fn run_eager_credential_migration_cli(conn: &Connection, store: &CredentialStore
 /// would plan again; on a database with a schema it writes no profile row, and
 /// neither do the schema upgrades.
 pub fn init_or_migrate_cli(store: &CredentialStore) -> Result<MigrationReport, String> {
+    // A store bound to a vault session (a deferred write) migrates and
+    // initializes nothing: [`open_cli_for`] opens only a database already at
+    // this build's schema, so no step of a schema upgrade, a first
+    // initialization or a migration pass runs after the vault may have
+    // locked (review on #1712).
+    if store.is_bound_to_session() {
+        open_cli_for(store)?;
+        return Ok(already_migrated_report());
+    }
     let mut conn = open_or_init_cli()?;
     // Same cascade as the GUI path (`init_or_migrate`): bring an existing
     // database forward (v2 -> v3 -> v4) before falling through to the
     // legacy-payload migration that a v1/fresh database needs.
-    // A store reopened for a deferred write (a Jianguoyun answer) is bound to
-    // the vault session it was made in, which can end between any two steps
-    // of a migration pass: it runs neither pass, so nothing it does after
-    // the vault locks writes a partition row or deletes a legacy secret
-    // (review on #1712). The eager pass is best effort and runs at the next
-    // open of an unbound store; a database still waiting for its legacy
-    // migration is refused, since only an unbound store may run that.
-    let bound = store.is_bound_to_session();
     let report = if apply_pending_upgrades(&mut conn)? {
         already_migrated_report()
-    } else if bound {
-        return Err(
-            "the profile database is not migrated yet; a deferred write does not migrate it"
-                .to_string(),
-        );
     } else {
         let profiles = store.get("config_server_profiles").ok();
         let settings = store
@@ -11878,21 +11909,19 @@ pub fn init_or_migrate_cli(store: &CredentialStore) -> Result<MigrationReport, S
         result?
     };
     // MUV-2: eager credential copy for device-wrapped users (no-op once done).
-    if !bound {
-        run_eager_credential_migration_cli(&conn, store);
-    }
+    run_eager_credential_migration_cli(&conn, store);
     Ok(report)
 }
 
 pub fn cli_list_users(store: &CredentialStore) -> Result<Vec<UserMetadata>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     list_users(&conn)
 }
 
 pub fn cli_get_active_user(store: &CredentialStore) -> Result<Option<UserMetadata>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     get_active_user(&conn)
 }
 
@@ -11904,7 +11933,7 @@ pub fn cli_create_user(
     passphrase: Option<&str>,
 ) -> Result<UserMetadata, String> {
     init_or_migrate_cli(store)?;
-    let mut conn = open_or_init_cli()?;
+    let mut conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = create_user(
         &mut conn,
@@ -11924,7 +11953,7 @@ pub fn cli_unlock_user(
     passphrase: Option<&str>,
 ) -> Result<UserUnlockStatus, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = unlock_user(&conn, &root_key, user_id, passphrase);
     // MUV-2 lazy: a passphrase account's DEK is now primed, so migrate its
@@ -11944,7 +11973,7 @@ pub fn cli_unlock_user_transient(
     passphrase: Option<&str>,
 ) -> Result<UserUnlockStatus, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = unlock_user_transient(&conn, &root_key, user_id, passphrase);
     if result.is_ok() {
@@ -11960,7 +11989,7 @@ pub fn cli_verify_user_passphrase(
     passphrase: Option<&str>,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = verify_user_passphrase(&conn, &root_key, user_id, passphrase);
     root_key.zeroize();
@@ -11974,7 +12003,7 @@ pub fn cli_change_user_passphrase(
     new_passphrase: Option<&str>,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = change_user_passphrase(&conn, &root_key, user_id, old_passphrase, new_passphrase);
     root_key.zeroize();
@@ -11983,25 +12012,25 @@ pub fn cli_change_user_passphrase(
 
 pub fn cli_set_active_user(store: &CredentialStore, user_id: i64) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     set_active_user(&conn, user_id)
 }
 
 pub fn cli_rename_user(store: &CredentialStore, user_id: i64, name: &str) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     rename_user(&conn, user_id, name)
 }
 
 pub fn cli_reorder_users(store: &CredentialStore, user_ids: &[i64]) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let mut conn = open_or_init_cli()?;
+    let mut conn = open_cli_for(store)?;
     reorder_users(&mut conn, user_ids)
 }
 
 pub fn cli_delete_user(store: &CredentialStore, user_id: i64) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let mut conn = open_or_init_cli()?;
+    let mut conn = open_cli_for(store)?;
     delete_user(&mut conn, user_id)
 }
 
@@ -12014,13 +12043,13 @@ pub fn cli_set_default_user(
     make_default: bool,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let mut conn = open_or_init_cli()?;
+    let mut conn = open_cli_for(store)?;
     set_default_user(&mut conn, user_id, make_default)
 }
 
 pub fn cli_storage_stats(store: &CredentialStore) -> Result<Vec<UserStorageStats>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     user_storage_stats(&conn)
 }
 
@@ -12035,7 +12064,7 @@ pub fn cli_lock_session() {
 /// user exists (uncommon, migration always creates `default`).
 pub fn cli_list_active_server_profiles(store: &CredentialStore) -> Result<Vec<Value>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = list_active_server_profiles(&conn, &root_key);
     root_key.zeroize();
@@ -12138,7 +12167,7 @@ pub fn cli_list_server_profiles_for_user(
     user_id: i64,
 ) -> Result<Vec<Value>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = list_server_profiles_for(&conn, &root_key, user_id);
     root_key.zeroize();
@@ -12162,7 +12191,7 @@ pub fn cli_replace_server_profiles_for_user(
 ) -> Result<Vec<Value>, String> {
     let unavailable = |e: String| format!("{PARTITION_UNAVAILABLE}: {e}");
     init_or_migrate_cli(store).map_err(unavailable)?;
-    let mut conn = open_or_init_cli().map_err(unavailable)?;
+    let mut conn = open_cli_for(store).map_err(unavailable)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = replace_server_profiles_for(&mut conn, &root_key, user_id, profiles);
     root_key.zeroize();
@@ -12177,7 +12206,7 @@ pub fn cli_update_server_profiles_for_user(
 ) -> Result<(Vec<Value>, bool), String> {
     let unavailable = |e: String| format!("{PARTITION_UNAVAILABLE}: {e}");
     init_or_migrate_cli(store).map_err(unavailable)?;
-    let mut conn = open_or_init_cli().map_err(unavailable)?;
+    let mut conn = open_cli_for(store).map_err(unavailable)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     // A store reopened for a deferred write (a Jianguoyun answer) commits
     // only while the vault session it was bound to is still open (review
@@ -12285,7 +12314,7 @@ pub fn cli_get_active_setting(
         return Err("USER_SETTING_RESERVED_SCOPE".to_string());
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = get_active_user_setting(&conn, &root_key, scope);
     root_key.zeroize();
@@ -12303,7 +12332,7 @@ pub fn cli_set_active_setting(
         return Err("USER_SETTING_RESERVED_SCOPE".to_string());
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = set_active_user_setting(&conn, &root_key, scope, value);
     root_key.zeroize();
@@ -12325,7 +12354,7 @@ pub fn cli_get_user_setting(
         return Err("USER_SETTING_RESERVED_SCOPE".to_string());
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = get_user_setting_for(&conn, &root_key, user_id, scope);
     root_key.zeroize();
@@ -12345,7 +12374,7 @@ pub fn cli_set_user_setting(
         return Err("USER_SETTING_RESERVED_SCOPE".to_string());
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = set_user_setting_for(&conn, &root_key, user_id, scope, value);
     root_key.zeroize();
@@ -12420,7 +12449,7 @@ pub fn mcp_list_server_profiles(
         other => other,
     };
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let active = match user {
         Some(id) => list_users(&conn)?
             .into_iter()
@@ -12582,7 +12611,7 @@ pub(crate) async fn settle_saved_under(
     // settled start folder; only its probe answer is needed here, and the
     // unconnected provider is dropped.
     settle_detached(cancel_registry, connect_token, SETTLE_WAIT, async move {
-        let (_provider, _, _, _, settled_profile, _, settled) =
+        let (_provider, _, _, _, settled_profile, _, settled, _) =
             crate::mcp::pool::create_provider_from_vault_for_account(&saved_server_id, account)
                 .await?;
         Ok(expected_endpoint.answer(&settled_profile, settled))
@@ -12631,7 +12660,7 @@ pub fn cli_read_credential_with_fallback(
     credential_id: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = read_credential_with_fallback(&conn, store, &root_key, user_id, credential_id);
     root_key.zeroize();
@@ -12654,7 +12683,7 @@ pub fn cli_relocate_server_profile(
     remove_from_source: bool,
 ) -> Result<ProfileRelocation, String> {
     init_or_migrate_cli(store)?;
-    let mut conn = open_or_init_cli()?;
+    let mut conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = relocate_server_profile_and_credentials(
         &mut conn,
@@ -12675,7 +12704,7 @@ pub fn cli_relocate_server_profile(
 /// or `Err("USER_NOT_FOUND: <name>")` if the canonical lookup fails.
 pub fn cli_find_user_by_name(store: &CredentialStore, name: &str) -> Result<UserMetadata, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let (_, canonical) = normalize_name(name)?;
     let users = list_users(&conn)?;
     users
@@ -12706,7 +12735,7 @@ pub fn cli_peer_identity_store(
     force: bool,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     if !force && crate::peer_identity::identity_public_id(&conn, user_id)?.is_some() {
         return Err("PEER_IDENTITY_EXISTS".to_string());
     }
@@ -12725,7 +12754,7 @@ pub fn cli_peer_identity_show(
     user_id: i64,
 ) -> Result<Option<String>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     crate::peer_identity::identity_public_id(&conn, user_id)
 }
 
@@ -12735,7 +12764,7 @@ pub fn cli_peer_identity_load(
     user_id: i64,
 ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let root_secret = user_crypto::secret_key_from_bytes(&root_key);
     let result = with_user_dek(&conn, &root_secret, user_id, |_uid, dek| {
@@ -12753,7 +12782,7 @@ pub fn cli_peer_contact_add(
     alias: &str,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     crate::peer_identity::add_contact(&conn, user_id, contact_id, alias)
 }
 
@@ -12763,7 +12792,7 @@ pub fn cli_peer_contact_list(
     user_id: i64,
 ) -> Result<Vec<(String, String)>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     crate::peer_identity::list_contacts(&conn, user_id)
 }
 
@@ -12774,7 +12803,7 @@ pub fn cli_peer_contact_remove(
     contact_id: &str,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     crate::peer_identity::remove_contact(&conn, user_id, contact_id)
 }
 
@@ -12788,7 +12817,7 @@ pub fn cli_peer_drive_store(
     content_key: &[u8],
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let root_secret = user_crypto::secret_key_from_bytes(&root_key);
     let result = with_user_dek(&conn, &root_secret, user_id, |_uid, dek| {
@@ -12805,7 +12834,7 @@ pub fn cli_peer_drive_load(
     namespace_id: &str,
 ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let root_secret = user_crypto::secret_key_from_bytes(&root_key);
     let result = with_user_dek(&conn, &root_secret, user_id, |_uid, dek| {
@@ -13135,7 +13164,7 @@ pub fn cli_peer_drive_list(
     user_id: i64,
 ) -> Result<Vec<(String, String)>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     crate::peer_identity::list_drives(&conn, user_id)
 }
 
@@ -13146,7 +13175,7 @@ pub fn cli_peer_drive_forget(
     namespace_id: &str,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     crate::peer_identity::delete_drive(&conn, user_id, namespace_id)
 }
 
