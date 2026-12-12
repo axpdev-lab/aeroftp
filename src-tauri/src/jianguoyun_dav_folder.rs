@@ -1349,13 +1349,13 @@ mod tests {
         // Through the write: a real port override drops the answer, the same
         // port in both spellings keeps it.
         let mut kept = vec![profile.clone()];
-        forget_moved_answers(&[profile.clone()], &mut kept);
+        forget_moved_answers(std::slice::from_ref(&profile), &mut kept);
         assert_eq!(kept[0][FIELD], "present");
         let mut moved = vec![candidate(serde_json::json!({
             "host": "dav.jianguoyun.com:9443/dav", "port": 9443,
             "options": { "webdavScheme": "https" }, FIELD: "present",
         }))];
-        forget_moved_answers(&[profile.clone()], &mut moved);
+        forget_moved_answers(std::slice::from_ref(&profile), &mut moved);
         assert!(moved[0].get(FIELD).is_none(), "{}", moved[0]);
     }
 
