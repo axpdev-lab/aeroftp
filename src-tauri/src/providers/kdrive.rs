@@ -3122,12 +3122,14 @@ impl KDriveProvider {
             Err(_) => String::new(),
         };
         if status.is_success() {
-            let parsed = serde_json::from_str::<serde_json::Value>(&text).ok();
-            let result_error = parsed
-                .as_ref()
-                .and_then(|value| value.get("result"))
-                .and_then(|result| result.as_str())
-                == Some("error");
+            // A gateway page is readable and is not the documented answer.
+            // Parsing it as absent is not a confirmed cancel: the session
+            // may still be open.
+            let Some(parsed) = serde_json::from_str::<serde_json::Value>(&text).ok() else {
+                return Err(session_failure("Upload session cancel failed", status, ""));
+            };
+            let result_error =
+                parsed.get("result").and_then(|result| result.as_str()) == Some("error");
             if result_error {
                 return Err(session_failure(
                     "Upload session cancel failed",
@@ -5617,6 +5619,8 @@ mod tests {
         omit_finish_result: bool,
         /// The cancel answers 200 with `result: error`.
         cancel_http_ok_but_error: bool,
+        /// The cancel answers 200 with a page that is not JSON.
+        cancel_http_ok_but_garbage: bool,
         /// The first cancel is accepted and then held, so a drop can land
         /// while that request is still unanswered.
         stall_first_cancel: bool,
@@ -5799,6 +5803,15 @@ mod tests {
                         }
                         ("GET", "/2/drive/987654/files/77/hash") if double.lookup_mismatch => {
                             ok(serde_json::json!({ "hash": "N:xxh3:aaaaaaaaaaaaaaaa" }))
+                        }
+                        ("DELETE", "/2/drive/987654/upload/session/tok")
+                            if double.cancel_http_ok_but_garbage =>
+                        {
+                            (
+                                axum::http::StatusCode::OK,
+                                "<html>gateway</html>",
+                            )
+                                .into_response()
                         }
                         ("DELETE", "/2/drive/987654/upload/session/tok")
                             if double.cancel_http_ok_but_error =>
@@ -6502,6 +6515,31 @@ mod tests {
             !text.contains(super::super::MULTIPART_RESTART_UPLOAD_HINT),
             "{text}"
         );
+        assert!(!super::super::was_applied(&err), "{err:?}");
+        assert!(cancelled(&log));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_answered_200_with_a_page_is_not_confirmed() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
+            finish_status: Some(400),
+            cancel_http_ok_but_garbage: true,
+            ..Default::default()
+        })
+        .await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let err = provider
+            .upload(file.path().to_str().unwrap(), "/big.bin", None)
+            .await
+            .expect_err("a refused finish");
+        let text = format!("{err}");
+        assert!(text.contains("left open"), "{text}");
+        assert!(!text.contains("was cancelled"), "{text}");
+        assert!(
+            !text.contains(super::super::MULTIPART_RESTART_UPLOAD_HINT),
+            "{text}"
+        );
+        assert!(!text.contains("gateway"), "{text}");
         assert!(!super::super::was_applied(&err), "{err:?}");
         assert!(cancelled(&log));
     }
