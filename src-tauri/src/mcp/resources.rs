@@ -79,13 +79,32 @@ pub fn resource_templates() -> Vec<Value> {
 /// 4893376634).
 pub struct ProfileView {
     last_good: std::sync::Mutex<Option<Vec<Value>>>,
+    /// Where the live profiles come from: the vault for the server, an
+    /// injected list for a test that must not depend on whichever vault
+    /// another test left open (review on #1712).
+    loader: ProfileLoader,
 }
+
+type ProfileLoader = Box<dyn Fn() -> Result<Vec<Value>, String> + Send + Sync>;
 
 impl ProfileView {
     pub fn new() -> Self {
+        Self::with_loader(super::load_safe_profiles)
+    }
+
+    /// A view whose live read is `loader`.
+    pub fn with_loader(
+        loader: impl Fn() -> Result<Vec<Value>, String> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             last_good: std::sync::Mutex::new(None),
+            loader: Box::new(loader),
         }
+    }
+
+    /// The live read of this view.
+    pub fn load(&self) -> Result<Vec<Value>, String> {
+        (self.loader)()
     }
 
     /// The saved profiles read now, or the last good ones when they cannot
@@ -152,7 +171,7 @@ pub async fn read_resource(
     _vault_error: &Option<String>,
     pool: &ConnectionPool,
 ) -> Option<(String, String)> {
-    read_resource_with_loader(uri, view, profiles, pool, &super::load_safe_profiles).await
+    read_resource_with_loader(uri, view, profiles, pool, &|| view.load()).await
 }
 
 /// [`read_resource`] with the profile loader injected, for tests that need

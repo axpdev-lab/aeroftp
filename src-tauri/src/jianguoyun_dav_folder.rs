@@ -308,6 +308,23 @@ pub fn same_target(a: &Value, b: &Value) -> bool {
             .all(|key| a.get(key).and_then(|v| v.as_str()) == b.get(key).and_then(|v| v.as_str()))
 }
 
+/// Whether two readings of a saved profile build one connection: the same
+/// probe target ([`same_target`]), protocol and connection options as the
+/// connect applies them (`profile_loader::apply_profile_options`), so a
+/// certificate check turned on during a probe is another connection (review
+/// on #1712). The probe's own settlement ([`FIELD`], [`GENERATION`]) is not
+/// part of it: it may change in between.
+pub fn same_connection(a: &Value, b: &Value) -> bool {
+    let options = |profile: &Value| {
+        let mut options = std::collections::HashMap::new();
+        crate::profile_loader::apply_profile_options(&mut options, profile);
+        options
+    };
+    same_target(a, b)
+        && a.get("protocol").and_then(Value::as_str) == b.get("protocol").and_then(Value::as_str)
+        && options(a) == options(b)
+}
+
 /// What [`record`] did with an answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Recorded {
@@ -325,7 +342,7 @@ pub enum Recorded {
 
 /// The answer a profile's [`FIELD`] names: `present` or `absent`; anything
 /// else, or no field, is no answer.
-fn stored_answer(profile: &Value) -> Option<bool> {
+pub fn stored_answer(profile: &Value) -> Option<bool> {
     match profile.get(FIELD).and_then(Value::as_str) {
         Some("present") => Some(true),
         Some("absent") => Some(false),
@@ -349,7 +366,10 @@ pub fn record(
 ) -> Result<Recorded, String> {
     let profile_id = probed.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let read_with = probed.get(GENERATION).and_then(Value::as_u64);
-    let same_endpoint = |profile: &Value| same_target(profile, probed);
+    // The connection the probe ran with, not only its target (review on
+    // #1712): an answer read with a check the profile has turned on since
+    // is not recorded for it.
+    let same_endpoint = |profile: &Value| same_connection(profile, probed);
     let mut outcome = Recorded::Moved;
     let mut write = |profiles: &mut Vec<Value>| {
         let Some(profile) = profiles

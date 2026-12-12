@@ -578,7 +578,7 @@ async fn process_request(
             // is listed or dropped here without a restart. On a failed live
             // read the last good view is listed, never the startup snapshot
             // presented as current.
-            let (live_profiles, stale) = profile_view.current(&profiles, super::load_safe_profiles);
+            let (live_profiles, stale) = profile_view.current(&profiles, || profile_view.load());
             let listed = resources::resource_list(&live_profiles, &vault_error);
             let mut result = json!({ "resources": listed });
             if stale {
@@ -699,10 +699,15 @@ mod tests {
         req: serde_json::Value,
         profiles: Vec<serde_json::Value>,
     ) -> serde_json::Value {
+        // The transcript reads the profiles it is given, never the vault a
+        // parallel test left open (review on #1712).
+        let live = profiles.clone();
         process_request(
             req,
             Arc::new(profiles),
-            Arc::new(crate::mcp::resources::ProfileView::new()),
+            Arc::new(crate::mcp::resources::ProfileView::with_loader(move || {
+                Ok(live.clone())
+            })),
             None,
             Arc::new(ConnectionPool::new(10, Duration::from_secs(300))),
             Arc::new(RateLimiter::new()),
@@ -882,6 +887,78 @@ mod tests {
         assert!(deploy_text.contains("aeroftp_list_servers"));
         assert!(deploy_text.contains("aeroftp_upload_file"));
         assert!(deploy_text.contains("/var/www"));
+    }
+
+    /// Review on #1712 (M17): the transcript reads the profiles it is
+    /// given. With an unrelated synthetic vault open (whose own live read
+    /// lists another profile) and with the vault closed, it lists the same
+    /// five resources and resolves `srv_123`.
+    #[tokio::test]
+    async fn the_transcript_does_not_depend_on_an_open_vault() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::server::tests::the_transcript_does_not_depend_on_an_open_vault",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        let _guard = crate::user_partitions::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic transcript fixture").unwrap();
+        CredentialStore::unlock_with_master("synthetic transcript fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let user = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        crate::user_partitions::cli_replace_server_profiles_for_user(
+            &store,
+            user,
+            &[json!({
+                "id": "srv_other", "name": "Other", "protocol": "sftp",
+                "host": "other.example.com", "port": 22, "username": "u",
+            })],
+        )
+        .unwrap();
+        // The vault is open and lists another profile: what the server's own
+        // live view would read.
+        let live = crate::mcp::resources::ProfileView::new().load().unwrap();
+        assert_eq!(live.len(), 1, "{live:?}");
+        assert_eq!(live[0]["id"], json!("srv_other"));
+        let profiles = vec![json!({
+            "id": "srv_123", "name": "Production", "protocol": "sftp",
+            "host": "prod.example.com", "port": 22, "username": "deploy",
+            "initialPath": "/var/www"
+        })];
+        for vault_open in [true, false] {
+            if !vault_open {
+                CredentialStore::clear_cache();
+            }
+            let listed = dispatch(
+                json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }),
+                profiles.clone(),
+            )
+            .await;
+            let listed = listed["result"]["resources"].as_array().unwrap().clone();
+            assert_eq!(listed.len(), 5, "vault open: {vault_open}");
+            assert!(listed
+                .iter()
+                .any(|r| r["uri"] == json!("aeroftp://profiles/srv_123")));
+            let read = dispatch(
+                json!({
+                    "jsonrpc": "2.0", "id": 4, "method": "resources/read",
+                    "params": { "uri": "aeroftp://profiles/srv_123" }
+                }),
+                profiles.clone(),
+            )
+            .await;
+            assert!(
+                read["result"]["contents"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Production")),
+                "vault open: {vault_open}: {read}"
+            );
+        }
     }
 
     /// `resources/list` enumerates the live profile view, the same one

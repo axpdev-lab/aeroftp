@@ -202,13 +202,17 @@ impl ConnectionPool {
                 // Tier 1 keyfile second factor: the digest comes resolved
                 // (fail-closed) from resolve_overlay_secrets, so a keyfile
                 // vault is never unlocked password-only.
+                // Under the account the secrets were read from (review on
+                // #1712): the overlay's metadata reads and backfill writes
+                // never follow an account activated since.
                 let mut wrapped =
-                    crate::crypt_overlay_provider::wrap_provider_with_overlay_if_bound(
+                    crate::crypt_overlay_provider::wrap_provider_with_overlay_for_account(
                         connected,
                         Some(&params),
                         &password,
                         &salt,
                         keyfile_digest.as_ref(),
+                        saved_user,
                     )
                     .await
                     .map_err(|e| {
@@ -593,7 +597,20 @@ fn resolve_overlay_secrets_in(
             if crate::user_partitions::cli_get_active_user(store)?.is_some() {
                 return Err(crate::user_partitions::ACCOUNT_CHANGED.to_string());
             }
-            crate::user_partitions::mcp_list_server_profiles(store, None)?
+            #[cfg(test)]
+            tests::after_the_legacy_account_check();
+            // The legacy list itself (review on #1712): a list read for "no
+            // account" follows an account activated since the check above,
+            // whose profile of the same id may carry no overlay and hand out
+            // the raw provider. The check is repeated after the read, before
+            // any answer, so an activation in between refuses the call.
+            let profiles = crate::user_partitions::read_legacy_server_profiles_blob(store)?;
+            #[cfg(test)]
+            tests::after_the_legacy_list_read();
+            if crate::user_partitions::cli_get_active_user(store)?.is_some() {
+                return Err(crate::user_partitions::ACCOUNT_CHANGED.to_string());
+            }
+            profiles
         }
     };
     let read_secret = |key: &str| match account {
@@ -1016,6 +1033,7 @@ async fn create_provider_from_vault_with_reader(
     // the settled start folder, so its `server_root` opens where the files
     // are; a `cd` after connect could never move that root (T1/T8).
     let mut settled_profile = matched.clone();
+    let mut reconciled = false;
     let settled = crate::jianguoyun_dav_folder::settle_before_connect(
         &config,
         &store,
@@ -1033,8 +1051,11 @@ async fn create_provider_from_vault_with_reader(
         let fresh = current
             .iter()
             .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id));
+        // The provider is built from `matched`: its connection settings,
+        // not only its target, must still be the saved ones (review on
+        // #1712: a certificate check turned on during the probe).
         let still_there =
-            fresh.is_some_and(|p| crate::jianguoyun_dav_folder::same_target(p, matched));
+            fresh.is_some_and(|p| crate::jianguoyun_dav_folder::same_connection(p, matched));
         if settled.moved || !still_there {
             return Err(format!(
                 "The saved profile '{profile_name}' changed while connecting; nothing was done. Run the call again."
@@ -1047,6 +1068,9 @@ async fn create_provider_from_vault_with_reader(
         // for the old folder is refused instead of opening the account
         // root the saved profile no longer names. With no newer answer
         // (generation not greater) the settled clone stands as it was.
+        // The answer handed back follows the same winning decision as the
+        // folder (review on #1712): the GUI gives it precedence over the
+        // saved field.
         if let Some(fresh_profile) = fresh {
             let fresh_generation = fresh_profile
                 .get(crate::jianguoyun_dav_folder::GENERATION)
@@ -1056,6 +1080,7 @@ async fn create_provider_from_vault_with_reader(
                 .and_then(serde_json::Value::as_u64);
             if fresh_generation.is_some_and(|fresh_gen| fresh_gen > settled_generation.unwrap_or(0))
             {
+                reconciled = true;
                 if let Some(object) = settled_profile.as_object_mut() {
                     match fresh_profile.get(crate::jianguoyun_dav_folder::FIELD) {
                         Some(answer) => {
@@ -1110,6 +1135,8 @@ async fn create_provider_from_vault_with_reader(
 
     let provider = ProviderFactory::create(&config)
         .map_err(|e| format!("Failed to create provider for '{}': {}", profile_name, e))?;
+    let reconciled_answer =
+        reconciled.then(|| crate::jianguoyun_dav_folder::stored_answer(&settled_profile));
 
     Ok((
         provider,
@@ -1123,6 +1150,8 @@ async fn create_provider_from_vault_with_reader(
         // without ever writing an "absent" observation to the profile.
         if settled.ignored_foreign_answer {
             Some(false)
+        } else if let Some(answer) = reconciled_answer {
+            answer
         } else {
             settled.answer
         },
@@ -3834,5 +3863,276 @@ mod tests {
         let entries = provider.list("/").await.unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["inside.txt"], "{names:?}");
+    }
+
+    thread_local! {
+        static AFTER_LEGACY_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+        static AFTER_LEGACY_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The barrier between the legacy list read of a legacy overlay read
+    /// and the account check repeated after it.
+    pub(super) fn after_the_legacy_list_read() {
+        if let Some(hook) = AFTER_LEGACY_READ.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// The barrier between the no-account check of a legacy overlay read
+    /// and its profile list read (`resolve_overlay_secrets_in`).
+    pub(super) fn after_the_legacy_account_check() {
+        if let Some(hook) = AFTER_LEGACY_CHECK.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// Review on #1712 (I4356): a connection that began with no account
+    /// reads its overlay from the legacy list, never from an account
+    /// activated between its no-account check and the list read. The
+    /// legacy profile is crypt-bound and the account's same-id profile is
+    /// not: read from the account, the overlay step would answer "no
+    /// overlay" and the pool would hand out the raw provider. Reversed, the
+    /// unbound legacy profile still refuses once an account is active.
+    #[test]
+    fn a_legacy_overlay_read_never_follows_an_account_activated_meanwhile() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_legacy_overlay_read_never_follows_an_account_activated_meanwhile",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        std::env::remove_var("AEROFTP_CRYPT_OVERLAY_PASSWORD");
+        std::env::remove_var("AEROFTP_CRYPT_OVERLAY_KEYFILE");
+        std::env::remove_var("AEROFTP_CRYPT_OVERLAY_SALT");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic legacy overlay master").unwrap();
+        CredentialStore::unlock_with_master("synthetic legacy overlay master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let account = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let plain = serde_json::json!({"id": "srv", "name": "srv", "protocol": "webdav",
+            "host": "https://a.example/dav", "username": "a"});
+        let mut bound = plain.clone();
+        bound["aeroCryptOverlay"] = serde_json::json!({"enabled": true, "kind": "aerocrypt"});
+        let deactivate = || {
+            let conn = crate::user_partitions::open_or_init_cli().unwrap();
+            conn.execute("DELETE FROM global_state WHERE key = 'active_user_id'", [])
+                .unwrap();
+        };
+        let activate_on_the_barrier = move || {
+            AFTER_LEGACY_CHECK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let conn = crate::user_partitions::open_or_init_cli().unwrap();
+                    conn.execute(
+                        &format!(
+                            "INSERT OR REPLACE INTO global_state(key, value, updated_at) \
+                             VALUES('active_user_id', '{account}', 1)"
+                        ),
+                        [],
+                    )
+                    .unwrap();
+                }));
+            });
+        };
+        for (legacy, in_account) in [(&bound, &plain), (&plain, &bound)] {
+            crate::user_partitions::cli_replace_server_profiles_for_user(
+                &store,
+                account,
+                std::slice::from_ref(in_account),
+            )
+            .unwrap();
+            store
+                .store(
+                    "config_server_profiles",
+                    &serde_json::to_string(&vec![legacy.clone()]).unwrap(),
+                )
+                .unwrap();
+            // Control: no activation, the legacy list answers.
+            deactivate();
+            let control = overlay_secrets_under("srv", None);
+            if legacy == &bound {
+                let error = control.err().expect("the legacy binding is read");
+                assert!(error.contains("no stored password"), "{error}");
+            } else {
+                assert!(matches!(control, Ok(None)));
+            }
+            // The account activates between the check and the list read.
+            deactivate();
+            activate_on_the_barrier();
+            let refused = overlay_secrets_under("srv", None);
+            assert_eq!(
+                refused.err().as_deref(),
+                Some(crate::user_partitions::ACCOUNT_CHANGED),
+                "legacy bound: {}",
+                legacy == &bound
+            );
+            // The account is active only while the list is read: the check
+            // after the read sees no account, so the answer is the one of
+            // the list read, which must be the legacy one.
+            deactivate();
+            activate_on_the_barrier();
+            AFTER_LEGACY_READ.with(|hook| *hook.borrow_mut() = Some(Box::new(deactivate)));
+            let answered = overlay_secrets_under("srv", None);
+            if legacy == &bound {
+                let error = answered.err().expect("the legacy binding is read");
+                assert!(error.contains("no stored password"), "{error}");
+            } else {
+                assert!(matches!(answered, Ok(None)), "{:?}", answered.err());
+            }
+        }
+        CredentialStore::clear_cache();
+    }
+
+    /// A connect of a profile saved with the certificate check off, whose
+    /// probe answers `status` for `/dav`; with `turned_on`, the profile read
+    /// again after the probe has the check on.
+    async fn connect_with_the_certificate_check(
+        status: u16,
+        turned_on: bool,
+    ) -> Result<(), String> {
+        let mut relaxed = jgyun_dav_profile(None);
+        relaxed["options"] = serde_json::json!({ "verifyCert": false });
+        let mut script = dav_connect_answers();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            let body = if status == 207 {
+                dav_collection_doc(path)
+            } else {
+                String::new()
+            };
+            script.insert((path.to_string(), "0".to_string()), (status, body));
+        }
+        let later_reads: Option<fn(&serde_json::Value) -> Vec<serde_json::Value>> = if turned_on {
+            Some(|profile| {
+                let mut checked = profile.clone();
+                checked["options"] = serde_json::json!({ "verifyCert": true });
+                vec![checked]
+            })
+        } else {
+            None
+        };
+        let (result, _stored, _dir) = connect_jgyun_dav_case(
+            relaxed,
+            script,
+            DavCase {
+                later_reads,
+                ..DavCase::default()
+            },
+        )
+        .await;
+        result.map(|_| ())
+    }
+
+    /// Review on #1712 (I4359): the factory builds the provider from the
+    /// profile it read before the probe, so a profile whose connection
+    /// settings changed during the probe (the certificate check turned on)
+    /// refuses the handoff, here after a certain answer.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_certificate_check_turned_on_during_a_certain_probe_refuses_the_handoff() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_certificate_check_turned_on_during_a_certain_probe_refuses_the_handoff",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let refused = connect_with_the_certificate_check(207, true)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("changed while connecting"), "{refused}");
+    }
+
+    /// [`a_certificate_check_turned_on_during_a_certain_probe_refuses_the_handoff`]
+    /// after a probe with no answer.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_certificate_check_turned_on_during_an_unanswered_probe_refuses_the_handoff() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_certificate_check_turned_on_during_an_unanswered_probe_refuses_the_handoff",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let refused = connect_with_the_certificate_check(500, true)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("changed while connecting"), "{refused}");
+    }
+
+    /// Control: the same settings read again build the provider.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn unchanged_certificate_settings_build_after_the_probe() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::unchanged_certificate_settings_build_after_the_probe",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        connect_with_the_certificate_check(207, false)
+            .await
+            .unwrap();
+    }
+
+    /// Review on #1712 (I4361): this call's probe records `absent`, and a
+    /// second connection records `present` (a later generation) before
+    /// this call reads the profile again. The folder follows the winning
+    /// answer, and so does the answer handed back, which the GUI gives
+    /// precedence over the saved field: never `Some(false)` with `/dav/`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_answer_handed_back_follows_the_reconciled_folder() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::the_answer_handed_back_follows_the_reconciled_folder",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let mut absent = dav_connect_answers();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            absent.insert((path.to_string(), "0".to_string()), (404, String::new()));
+        }
+        let (result, stored, _dir) = connect_jgyun_dav_case(
+            jgyun_dav_profile(None),
+            absent,
+            DavCase {
+                later_reads: Some(|profile| {
+                    let mut saved = profile.clone();
+                    saved[crate::jianguoyun_dav_folder::FIELD] = serde_json::json!("present");
+                    saved[crate::jianguoyun_dav_folder::GENERATION] = serde_json::json!(2);
+                    vec![saved]
+                }),
+                ..DavCase::default()
+            },
+        )
+        .await;
+        assert_eq!(stored.as_deref(), Some("absent"), "this call's own record");
+        let (_provider, _name, _proto, _deadline, settled_profile, _user, settled) =
+            result.expect("the reconciled folder builds");
+        assert_eq!(profile_initial_path(&settled_profile), "/dav/");
+        assert_eq!(settled, Some(true));
+        // What the GUI command returns for the endpoint it connects.
+        let endpoint: crate::user_partitions::SettleEndpoint =
+            serde_json::from_value(serde_json::json!({
+                "host": settled_profile["host"],
+                "port": settled_profile["port"],
+                "username": settled_profile["username"],
+            }))
+            .unwrap();
+        assert_eq!(endpoint.answer(&settled_profile, settled), Some(true));
+        // Control (`a_dav_answer_that_keeps_the_approved_start_folder_builds`):
+        // with no newer answer saved, this call's `Some(false)` stands.
     }
 }

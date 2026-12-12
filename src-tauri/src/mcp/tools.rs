@@ -1697,6 +1697,10 @@ pub async fn execute_tool(
             // preceded it. See APPENDIX-08 §Gap 7 for the repro.
             let _ = pool.invalidate(&server).await;
 
+            // The local folder as it resolves before the scan (review on
+            // #1712): the preview is published under this key only, and only
+            // when it still resolves there once the scan ended.
+            let local_key = preview_local_key(&local_dir);
             let opened = match pool.get_provider_opened(&server, None).await {
                 Ok((arc, opened)) => {
                     match sync_runs_where_previewed(
@@ -1734,7 +1738,7 @@ pub async fn execute_tool(
                     // to the last completed preview, never to a folder no
                     // completed preview showed.
                     if dry_run && report.errors.is_empty() && report.unseen_paths.is_empty() {
-                        record_sync_preview(&local_dir, &remote_dir, &opened);
+                        record_sync_preview(&local_key, &local_dir, &remote_dir, &opened);
                     }
                     // Uniform error envelope: `errors: [{message, path?, operation?}]`.
                     // Also expose a lightweight `error` scalar for back-compat with
@@ -2429,11 +2433,24 @@ fn sync_runs_where_previewed(
 /// [`sync_runs_where_previewed`] reads for the apply. Called by the sync
 /// handler only after `sync_tree_core` returned a usable report (no errors,
 /// nothing unseen): a timed-out or failed dry run publishes nothing and the
-/// previous record stands.
-fn record_sync_preview(local_dir: &str, remote_dir: &str, opened: &crate::mcp::pool::OpenedAt) {
+/// previous record stands. `scanned` is the local key resolved before the
+/// scan (review on #1712): an ancestor link retargeted meanwhile would move
+/// the record onto another folder's sync, whose apply would then pass its
+/// folder check with a folder its own preview never showed. Such a preview
+/// publishes nothing.
+fn record_sync_preview(
+    scanned: &str,
+    local_dir: &str,
+    remote_dir: &str,
+    opened: &crate::mcp::pool::OpenedAt,
+) {
+    if preview_local_key(local_dir) != scanned {
+        tracing::info!("sync preview not recorded: its local folder moved during the scan");
+        return;
+    }
     let key = (
         opened.profile_id.clone(),
-        preview_local_key(local_dir),
+        scanned.to_string(),
         preview_remote_key(remote_dir),
     );
     SYNC_PREVIEW_STARTS
@@ -2513,6 +2530,62 @@ mod tests {
         );
     }
 
+    /// Review on #1712 (I4363): a preview publishes under the local folder
+    /// it resolved before its scan. B/child holds a preview made at `/`. A
+    /// preview of L/child, which resolved to A/child at `/dav/`, sees the
+    /// link L retargeted to B before it publishes: it records nothing, so
+    /// an apply of B/child at `/dav/` is still refused by B/child's own
+    /// record, and A/child gets no record its scan did not end in.
+    #[cfg(unix)]
+    #[test]
+    fn a_preview_whose_local_folder_moved_during_the_scan_publishes_nothing() {
+        use crate::mcp::pool::OpenedAt;
+        let root = tempfile::tempdir().unwrap();
+        for side in ["A/child", "B/child"] {
+            std::fs::create_dir_all(root.path().join(side)).unwrap();
+        }
+        let link = root.path().join("L");
+        std::os::unix::fs::symlink(root.path().join("A"), &link).unwrap();
+        let through_link = link.join("child").to_string_lossy().into_owned();
+        let b_child = root.path().join("B/child").to_string_lossy().into_owned();
+        let at = |folder: &str| OpenedAt {
+            profile_id: "srv_link".to_string(),
+            start_folder: folder.to_string(),
+            moved_by_this_connect: false,
+        };
+        super::record_sync_preview(&super::preview_local_key(&b_child), &b_child, "/", &at("/"));
+
+        // The preview of L/child resolved before its scan: A/child.
+        let scanned = super::preview_local_key(&through_link);
+        assert!(scanned.ends_with("A/child"), "{scanned}");
+        // L is retargeted to B during the final notification.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(root.path().join("B"), &link).unwrap();
+        super::record_sync_preview(&scanned, &through_link, "/", &at("/dav/"));
+
+        let refused =
+            super::sync_runs_where_previewed("srv_link", &b_child, "/", false, &at("/dav/"))
+                .unwrap_err();
+        assert!(refused.contains("preview again"), "{refused}");
+        let a_child = root.path().join("A/child").to_string_lossy().into_owned();
+        assert!(super::SYNC_PREVIEW_STARTS
+            .lock()
+            .unwrap()
+            .get(&(
+                "srv_link".to_string(),
+                super::preview_local_key(&a_child),
+                "/".to_string()
+            ))
+            .is_none());
+        // Control: a link left alone publishes under the folder it scanned.
+        let scanned = super::preview_local_key(&through_link);
+        super::record_sync_preview(&scanned, &through_link, "/", &at("/dav/"));
+        assert_eq!(
+            super::sync_runs_where_previewed("srv_link", &b_child, "/", false, &at("/dav/")),
+            Ok(())
+        );
+    }
+
     /// A preview and an apply of one sync share their record however the
     /// call spelled it: the server by name or by id (one resolved profile),
     /// the local folder with a trailing separator, the remote folder with
@@ -2542,7 +2615,12 @@ mod tests {
         // The completed preview publishes its record (comment 4893376656):
         // the handler calls `record_sync_preview` only after a usable dry
         // run, never the dry-run check above.
-        super::record_sync_preview(&local_dir, "/docs/", &at("srv_spelled", "/"));
+        super::record_sync_preview(
+            &super::preview_local_key(&local_dir),
+            &local_dir,
+            "/docs/",
+            &at("srv_spelled", "/"),
+        );
         let refused = super::sync_runs_where_previewed(
             "srv_spelled",
             &format!("{local_dir}/"),
