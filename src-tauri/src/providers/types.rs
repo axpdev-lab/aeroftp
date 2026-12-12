@@ -713,6 +713,27 @@ impl WebDavConfig {
 mod webdav_config_tests {
     use super::*;
 
+    /// The plain HTTP host rule is shared with the GUI's endpoint spelling
+    /// (`isLocalOrFilenHost` in src/utils/legacyStartFolder.ts): both read
+    /// one case table, so a stored Jianguoyun answer means the same endpoint
+    /// on both sides (review on #1712).
+    #[test]
+    fn the_local_host_rule_matches_the_shared_case_table() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../../src/shared/local-host-cases.json"))
+                .unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(cases.len() > 20);
+        for case in cases {
+            let host = case["host"].as_str().unwrap();
+            assert_eq!(
+                WebDavConfig::is_local_or_filen_host(host),
+                case["local"].as_bool().unwrap(),
+                "{host:?}"
+            );
+        }
+    }
+
     fn build(host: &str, port: Option<u16>, tls_mode: Option<&str>) -> WebDavConfig {
         let mut extra = std::collections::HashMap::new();
         if let Some(m) = tls_mode {

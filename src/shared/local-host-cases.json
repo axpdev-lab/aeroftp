@@ -1,0 +1,30 @@
+{
+  "comment": "Hosts the WebDAV provider reaches over plain HTTP on a non-default port when no scheme is set. Read by providers::types webdav_config_tests (Rust) and legacyStartFolder.test.ts (TypeScript), so the two rules cannot drift.",
+  "cases": [
+    { "host": "localhost:1900", "local": true },
+    { "host": "nas.localhost", "local": true },
+    { "host": "box.local:5005/dav", "local": true },
+    { "host": "local.webdav.filen.io:1900", "local": true },
+    { "host": "local.s3.filen.io", "local": true },
+    { "host": "127.0.0.1:8080", "local": true },
+    { "host": "10.0.0.5:1900", "local": true },
+    { "host": "172.16.4.2", "local": true },
+    { "host": "172.31.255.255", "local": true },
+    { "host": "192.168.1.20:5006/dav", "local": true },
+    { "host": "169.254.10.1", "local": true },
+    { "host": "[::1]:1800", "local": true },
+    { "host": "http://LOCALHOST:8080/dav", "local": true },
+    { "host": "172.32.0.1", "local": false },
+    { "host": "172.15.0.1", "local": false },
+    { "host": "8.8.8.8", "local": false },
+    { "host": "dav.jianguoyun.com/dav", "local": false },
+    { "host": "dav.example.org:8443/dav", "local": false },
+    { "host": "10.example.com", "local": false },
+    { "host": "192.168.1.1.attacker.com:8080", "local": false },
+    { "host": "evil.com?.local", "local": false },
+    { "host": "evil.com#.local", "local": false },
+    { "host": "http://user:pw@evil.com/x.local", "local": false },
+    { "host": "[fd00::1]", "local": false },
+    { "host": "", "local": false }
+  ]
+}

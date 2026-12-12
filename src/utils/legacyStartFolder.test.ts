@@ -2,8 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { transformWithOxc } from 'vite';
 import appSource from '../App.tsx?raw';
 import cases from '../shared/start-and-scope-cases.json';
+import localHostCases from '../shared/local-host-cases.json';
 import type { ServerProfile } from '../types';
-import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, releaseTabScanCapture, restoreTabScanCapture, scanCaptureAfterReconnect, sameEndpoint, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, releaseTabScanCapture, restoreTabScanCapture, scanCaptureAfterReconnect, sameEndpoint, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
 import { usedScanRoot } from './protonPaths';
 import { SCAN_INCOMPLETE_MARKER, compareOutcome, describeScanIncompleteError, isScanIncompleteError } from './scanCompleteness';
 import PROVIDER_COMMANDS_RS from '../../src-tauri/src/provider_commands.rs?raw';
@@ -254,7 +255,7 @@ describe('resolveSavedKeepWritten', () => {
         await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bare] }, schemeAt('http'))).resolves.toBe(false);
         await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bare] }, schemeAt('https'))).resolves.toBe(true);
         // A port change with the scheme unchanged is another endpoint too:
-        // two non-default ports both read as `auto`, and an explicit https
+        // two non-default ports both resolve to https, and an explicit https
         // on 8443 is not the https default on 443.
         const bareOn = (port: number) => ({ ...bare, port } as ServerProfile);
         await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bareOn(8443)] }, bareAt(8444))).resolves.toBe(false);
@@ -645,5 +646,26 @@ describe('tab scan capture (review on #1712, M12)', () => {
         expect(restore).toBeGreaterThan(recapture);
         expect(quota).toBeGreaterThan(restore);
         expect(sw).toContain('scanCapture,');
+    });
+});
+
+describe('endpointUrl scheme resolution', () => {
+    // The WebDAV provider's rule for a schemeless host on another port, read
+    // from the table the Rust test reads too (review on #1712, 4899225691).
+    it('reads local hosts as the Rust rule does', () => {
+        expect(localHostCases.cases.length).toBeGreaterThan(20);
+        for (const { host, local } of localHostCases.cases) {
+            expect(isLocalOrFilenHost(host), host).toBe(local);
+        }
+    });
+
+    it('spells an inferred https endpoint as the explicit https one, and keeps a real scheme change apart', () => {
+        const at = (server: string, port: number, webdavScheme?: 'http' | 'https') =>
+            endpointUrl(connectEndpoint({ server, port, username: 'a@b.c', options: webdavScheme ? { webdavScheme } : {} }));
+        expect(at('dav.example.org/dav', 8443)).toBe('https://dav.example.org:8443/dav');
+        expect(at('dav.example.org/dav', 8443)).toBe(at('dav.example.org/dav', 8443, 'https'));
+        expect(at('dav.example.org/dav', 8443)).not.toBe(at('dav.example.org/dav', 8443, 'http'));
+        expect(at('192.168.1.20/dav', 5006)).toBe('http://192.168.1.20:5006/dav');
+        expect(at('192.168.1.20/dav', 5006)).toBe(at('192.168.1.20/dav', 5006, 'http'));
     });
 });

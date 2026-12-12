@@ -250,14 +250,51 @@ const withoutDefaultPort = (authority: string, scheme: string): string => {
  * URL with a scheme names its own scheme (`webdav`/`dav` read as `http`,
  * `webdavs`/`davs` as `https`) and port, and the separate fields are
  * ignored; one without takes the scheme field (`http` or `https`, else the
- * default for the port: `https` for 443, `http` for 80, `auto` for any
- * other) and the port field, missing or zero being 443. The scheme and the
+ * scheme the WebDAV provider resolves: `https` for 443, `http` for 80, and
+ * for any other port `http` on a local or Filen host, `https` otherwise,
+ * [`isLocalOrFilenHost`]) and the port field, missing or zero being 443. The scheme and the
  * host name are folded to lower case; a user name, path or query around them
  * stays as written. A port equal to the resolved scheme's default is not
  * spelled out, so `https://host/dav`, `https://host:443/dav` and a bare
  * `host/dav` on port 443 with `https` are one endpoint; `:8443` stays
  * distinct.
  */
+/** Whether the private IPv4 or loopback address `ip` (dotted, as WHATWG `URL` prints it) is local: loopback, RFC 1918 or link-local, as Rust `Ipv4Addr` reads it. */
+const isPrivateIpv4 = (ip: string): boolean => {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
+    const [a, b] = parts;
+    return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+};
+
+/**
+ * The WebDAV provider's choice of plain HTTP for a schemeless host on a
+ * non-default port (`WebDavConfig::is_local_or_filen_host` with
+ * `util::endpoint::endpoint_host` and `host_is_private_ip` in Rust): the
+ * host the request reaches, parsed by the WHATWG URL parser as the `url`
+ * crate does, is `localhost`, under `.localhost` or `.local`, a Filen local
+ * bridge, a loopback, private or link-local IPv4 address, or the IPv6
+ * loopback. A host that only looks local in its text (`10.example.com`,
+ * `evil.com?.local`) is not.
+ */
+export const isLocalOrFilenHost = (host: string): boolean => {
+    const trimmed = host.trim();
+    if (!trimmed) return false;
+    let name: string;
+    try {
+        name = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`).hostname.toLowerCase();
+    } catch {
+        return false;
+    }
+    if (name === '[::1]') return true;
+    return name === 'localhost'
+        || name.endsWith('.localhost')
+        || name.endsWith('.local')
+        || name === 'local.webdav.filen.io'
+        || name === 'local.s3.filen.io'
+        || isPrivateIpv4(name);
+};
+
 export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     if (endpoint.host === null) return null;
     const host = endpoint.host.trim();
@@ -291,7 +328,7 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     const chosen = endpoint.scheme?.toLowerCase();
     const scheme = chosen === 'http' || chosen === 'https'
         ? chosen
-        : port === 443 ? 'https' : port === 80 ? 'http' : 'auto';
+        : port === 443 ? 'https' : port === 80 ? 'http' : isLocalOrFilenHost(host) ? 'http' : 'https';
     const [authority, path] = split(host);
     const bare = withoutDefaultPort(authority, scheme);
     const portSuffix = (scheme === 'https' && port === 443) || (scheme === 'http' && port === 80)
