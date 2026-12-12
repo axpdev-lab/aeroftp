@@ -847,6 +847,73 @@ fn dav_folder_target(profile: &serde_json::Value) -> Option<crate::sync::DavFold
     })
 }
 
+/// The saved profile as the login a connection actually authenticates with
+/// may read it (review on #1712): the stored Jianguoyun `dav` answer belongs
+/// to the account the profile names, so when the effective login (the
+/// username of the structured credential, `profile_creds`) differs from the
+/// profile's `username`, the answer is dropped and every placement,
+/// identity and history rule reads the profile as if no answer had been
+/// stored (the account root a plain legacy profile opened before the probe
+/// existed). A matching login keeps the answer untouched.
+fn profile_with_answer_for_login(
+    profile: &serde_json::Value,
+    effective_login: &str,
+) -> serde_json::Value {
+    let saved = profile
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if saved == effective_login {
+        return profile.clone();
+    }
+    let mut adjusted = profile.clone();
+    if let Some(fields) = adjusted.as_object_mut() {
+        fields.remove(crate::jianguoyun_dav_folder::FIELD);
+    }
+    adjusted
+}
+
+/// The `dav_folder` binding a GUI sync save records for the connection on
+/// screen (review on #1712): the folder the live GUI provider opened for
+/// the connected saved profile, derived in the backend from that profile
+/// (read for the login the live config authenticates with), never from a
+/// value a page sent. `None` for every connection that is not an old-preset
+/// Jianguoyun WebDAV one.
+pub(crate) fn gui_dav_folder_binding(
+    config: Option<&ProviderConfig>,
+    profile_id: Option<&str>,
+) -> Option<String> {
+    let config = config?;
+    if config.provider_type != ProviderType::WebDav {
+        return None;
+    }
+    let id = profile_id.map(str::trim).filter(|id| !id.is_empty())?;
+    let store = credential_store::CredentialStore::from_cache()?;
+    let profiles = crate::user_partitions::mcp_list_server_profiles(&store, None).ok()?;
+    let profile = profiles
+        .iter()
+        .find(|candidate| candidate.get("id").and_then(|v| v.as_str()) == Some(id))?;
+    let login = config.username.as_deref().unwrap_or("");
+    let adjusted = profile_with_answer_for_login(profile, login);
+    let target = dav_folder_target(&adjusted)?;
+    Some(live_dav_folder(target, config.initial_path.as_deref()))
+}
+
+/// The folder a live GUI connection opened, as a [`crate::sync::DavFolderTarget`]
+/// names it: the start folder its provider was built on (`live`, the
+/// config's `initial_path`), not a recomputation from the saved answer, which
+/// another connection can record after this one connected (the same rule the
+/// used-storage scan follows, review on #1712). A live folder that matches
+/// neither form, or no live folder, keeps the folder the saved answer names.
+fn live_dav_folder(target: crate::sync::DavFolderTarget, live: Option<&str>) -> String {
+    let canonical = |folder: &str| folder.trim().trim_end_matches('/').to_string();
+    match live.map(canonical) {
+        Some(live) if live == canonical(&target.before_probe) => target.before_probe,
+        Some(live) if live == canonical(&target.opened) => target.opened,
+        _ => target.opened,
+    }
+}
+
 /// Appended to the identity root of a profile the Jianguoyun `dav` probe
 /// applies to ([`identity_root`]). Never a path: the identity root only
 /// feeds the AeroCloud identity digest.
@@ -1196,6 +1263,11 @@ fn direct_provider_config(
             &mut creds.password,
         );
     }
+    // One login's saved Jianguoyun `dav` answer never places another login:
+    // every later read of this profile (root, identity, folder binding)
+    // sees the answer only when the credential actually logs in as the
+    // profile's user (review on #1712).
+    let profile = profile.map(|profile| profile_with_answer_for_login(&profile, &creds.username));
 
     // Parse host and embedded port from server field
     // CloudPanel may save "host:port" or "host/path:port" concatenated
@@ -1716,6 +1788,23 @@ async fn create_fourshared(
 
 #[cfg(test)]
 mod tests {
+
+    /// A GUI index save binds the folder the live connection opened: once
+    /// another connection records `present` after this one opened the
+    /// account root, the binding stays the root until a reconnect (review on
+    /// #1712).
+    #[test]
+    fn a_gui_binding_follows_the_folder_the_live_connection_opened() {
+        let target = || crate::sync::DavFolderTarget {
+            opened: "/dav/".to_string(),
+            before_probe: "/".to_string(),
+        };
+        assert_eq!(super::live_dav_folder(target(), Some("/")), "/");
+        assert_eq!(super::live_dav_folder(target(), Some("/dav/")), "/dav/");
+        assert_eq!(super::live_dav_folder(target(), Some("/dav")), "/dav/");
+        assert_eq!(super::live_dav_folder(target(), None), "/dav/");
+        assert_eq!(super::live_dav_folder(target(), Some("/other/")), "/dav/");
+    }
     use super::*;
     use crate::providers::{ProviderError, RemoteEntry};
 

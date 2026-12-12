@@ -15663,6 +15663,75 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// Review on #1712: a saved Jianguoyun `dav` answer belongs to the
+    /// profile's login. When the structured credential authenticates as
+    /// another user, AeroCloud ignores the saved "present" and opens the
+    /// account root, as the plain legacy profile did before the probe; a
+    /// credential for the profile's own user keeps the `dav` folder.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_aerocloud_connection_ignores_the_saved_dav_answer_of_another_login() {
+        with_scratch_index(async {
+            let app = axum::Router::new().fallback(axum::routing::any(
+                |method: axum::http::Method, uri: axum::http::Uri| async move {
+                    use axum::response::IntoResponse;
+                    if method.as_str() != "PROPFIND" {
+                        return axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response();
+                    }
+                    let path = uri.path();
+                    (
+                        axum::http::StatusCode::MULTI_STATUS,
+                        format!(
+                            r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                        ),
+                    )
+                        .into_response()
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let (_vault_dir, store, _guard) = open_test_vault();
+            let local = tempfile::tempdir().unwrap();
+            let target = |opened: &str| crate::sync::DavFolderTarget {
+                opened: opened.to_string(),
+                before_probe: "/".to_string(),
+            };
+            for (login, expected) in [
+                ("other@b.c", Some(target("/"))),
+                ("a@b.c", Some(target("/dav/"))),
+            ] {
+                let mut profile = serde_json::json!({
+                    "id": "srv_jg", "name": "jg", "providerId": "jianguoyun",
+                    "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                    "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                });
+                profile[crate::jianguoyun_dav_folder::FIELD] = serde_json::json!("present");
+                store
+                    .store(
+                        "config_server_profiles",
+                        &serde_json::json!([profile]).to_string(),
+                    )
+                    .unwrap();
+                store
+                    .store(
+                        "server_srv_jg",
+                        &serde_json::json!({ "username": login, "password": "pw" }).to_string(),
+                    )
+                    .unwrap();
+                let mut config = aerocloud_config(local.path(), "/", "srv_jg");
+                config.server_profile = "jg".to_string();
+                config.protocol_type = "webdav".to_string();
+                let opened = cloud_provider_factory::create_cloud_connection(&config)
+                    .await
+                    .unwrap_or_else(|e| panic!("{login}: {e}"));
+                assert_eq!(opened.dav_folder, expected, "{login}");
+            }
+        });
+    }
+
     /// The background incremental cycle reads the `dav` folder its own
     /// connection opened (review on #1712): an old-preset Jianguoyun profile
     /// whose stored answer opens the real `dav` folder refuses a watcher plan
@@ -15877,8 +15946,10 @@ pub(crate) mod baseline_tests {
             let in_dav = service(Some(target("/dav/")));
             in_dav.init(config.clone()).await;
             assert!(
-                in_dav.load_index(&config).is_none(),
-                "no account-root baseline"
+                in_dav
+                    .load_index(&config)
+                    .is_some_and(|index| index.files.is_empty()),
+                "no account-root baseline entries (the read point survives)"
             );
             let moved = in_dav
                 .perform_full_sync_with_provider(&mut provider)
@@ -15902,8 +15973,12 @@ pub(crate) mod baseline_tests {
                 .expect("the dav folder's history");
             assert_eq!(published.dav_folder.as_deref(), Some("/dav/"));
             assert!(service(Some(target("/dav/"))).load_index(&config).is_some());
-            assert!(service(Some(target("/"))).load_index(&config).is_none());
-            assert!(service(None).load_index(&config).is_none());
+            assert!(service(Some(target("/")))
+                .load_index(&config)
+                .is_some_and(|index| index.files.is_empty()));
+            assert!(service(None)
+                .load_index(&config)
+                .is_some_and(|index| index.files.is_empty()));
         });
     }
 

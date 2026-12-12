@@ -20650,6 +20650,17 @@ async fn save_sync_index_cmd(
         }
         None => provider_commands::LOCAL_PAIR_TARGET_IDENTITY.to_string(),
     };
+    // The Jianguoyun folder binding of this save, derived here from the
+    // native GUI connection under the same pin (review on #1712): the
+    // folder the live provider opened for the connected saved profile,
+    // never a value the page sent. Only a provider connection has one.
+    let dav_folder = if is_provider.unwrap_or(false) && expected_gui_target.is_some() {
+        let connected = provider_state.connected_profile_id();
+        let config = provider_state.config.lock().await;
+        cloud_provider_factory::gui_dav_folder_binding(config.as_ref(), connected.as_deref())
+    } else {
+        None
+    };
     tokio::task::spawn_blocking(move || {
         // Held by the blocking work itself: it counts until that work ends.
         let _native_work = native_work;
@@ -20660,6 +20671,7 @@ async fn save_sync_index_cmd(
             &intent_tokens.unwrap_or_default(),
             &retire_fence_tokens.unwrap_or_default(),
             &target,
+            dav_folder.as_deref(),
         )
     })
     .await

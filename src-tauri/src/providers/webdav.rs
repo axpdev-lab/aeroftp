@@ -728,6 +728,42 @@ async fn bounded_refusal_body(mut response: reqwest::Response) -> Option<String>
         .flatten()
 }
 
+/// Largest Depth 0 PROPFIND body read on the discovery path: the
+/// Jianguoyun `dav` probe (`stat_reporting` in probe mode) and the
+/// connect-time single-file check (`probe_single_file`). A Depth 0 answer
+/// names one resource and is normally a few hundred bytes, so 1 MiB is
+/// generous headroom; a longer body is not read to its end, so a hostile
+/// or runaway reply cannot buffer unbounded memory inside the probe
+/// deadline (review on #1712).
+const DISCOVERY_PROPFIND_BODY_CAP: usize = 1024 * 1024;
+
+/// Read a discovery PROPFIND body, refusing it once it grows past
+/// [`DISCOVERY_PROPFIND_BODY_CAP`]: the Content-Length shortcut first,
+/// then the cap inside the chunk loop, so a streamed reply with no
+/// Content-Length is bounded too. An oversized body is a `ServerError`
+/// (unknown to the probe), never a truncated parse: the caller decides
+/// what "unknown" means, and a cut document must not read as an answer.
+async fn read_discovery_body(mut response: reqwest::Response) -> Result<String, ProviderError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > DISCOVERY_PROPFIND_BODY_CAP as u64)
+    {
+        return Err(ProviderError::ServerError(
+            "PROPFIND response exceeded the discovery size limit".to_string(),
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(body_read_error)? {
+        if body.len() + chunk.len() > DISCOVERY_PROPFIND_BODY_CAP {
+            return Err(ProviderError::ServerError(
+                "PROPFIND response exceeded the discovery size limit".to_string(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 /// The server's message from a refusal body read through
 /// `bounded_refusal_body`, or a fixed phrase when the body was not read
 /// (longer than the cap, slower than the deadline, or unreadable).
@@ -2209,8 +2245,13 @@ impl WebDavProvider {
     /// separates segments) as it does in `http` and `https`. None for an
     /// href of another origin, of another scheme (a `blob:` URL takes the
     /// origin of the URL inside it) or one that does not parse. Its path,
-    /// read from the same parse, is the resource the href names.
+    /// read from the same parse, is the resource the href names. A blank
+    /// href names nothing the server gave: rejected before resolution,
+    /// where it would resolve to `base` itself (review on #1712).
     fn href_of_our_origin(href: &str, base: &str, own: &str) -> Option<url::Url> {
+        if href.trim().is_empty() {
+            return None;
+        }
         let own = url::Url::parse(own).ok()?;
         let base = url::Url::parse(base).ok()?;
         // The parser drops a leading or trailing space and every tab or
@@ -2340,7 +2381,9 @@ impl WebDavProvider {
             return None;
         }
 
-        let xml = response.text().await.ok()?;
+        // Bounded like the probe body: an oversized reply reads as no
+        // answer (the standard flow decides), never buffered whole.
+        let xml = read_discovery_body(response).await.ok()?;
         Self::extract_single_file_entry(&xml, url_path)
     }
 
@@ -5347,8 +5390,14 @@ fn confirmed_resourcetype(xml: &str) -> Option<(&'static str, String)> {
         }
     }
     let (first, rest) = confirmations.split_first()?;
-    (responses == 1 && hrefs == 1 && rest.iter().all(|other| other == first))
-        .then(|| (*first, href.trim().to_string()))
+    // A blank href names no resource the server gave: resolved against the
+    // answer's URL it would read as that URL itself, so it confirms
+    // nothing (review on #1712).
+    (responses == 1
+        && hrefs == 1
+        && !href.trim().is_empty()
+        && rest.iter().all(|other| other == first))
+    .then(|| (*first, href.trim().to_string()))
 }
 
 /// Whether `stack` is inside the `DAV:status` that is a direct child of a
@@ -5817,7 +5866,11 @@ impl WebDavProvider {
         let mut refused_redirect = None;
         // A 404 that answered another URL than the one asked (the request
         // was redirected) does not show the requested resource missing.
-        let mut redirected_not_found: Option<String> = None;
+        // Only the fact and the status are kept: the destination URL can
+        // carry a signed query or a token in its path, and it must never
+        // reach an error message.
+        let mut redirected_not_found = false;
+        let mut redirected_status = StatusCode::NOT_FOUND;
         let attempt_count = attempts.len();
         for (index, attempt) in attempts.into_iter().enumerate() {
             let sent = self
@@ -5860,9 +5913,29 @@ impl WebDavProvider {
                     // A relative href is relative to where the answer came
                     // from: after a redirect, the server redirected to.
                     let answered_from = response.url().to_string();
-                    let xml = response.text().await.map_http_err(body_read_error)?;
+                    // On the discovery (probe) path the body is read with
+                    // a byte cap, streamed: an oversized reply is unknown,
+                    // never buffered whole inside the probe deadline.
+                    let xml = if redirected_not_found_is_unknown {
+                        read_discovery_body(response).await?
+                    } else {
+                        response.text().await.map_http_err(body_read_error)?
+                    };
 
-                    let props = self.extract_xml_properties(&xml, path)?;
+                    // Probe mode only: a NotFound read out of a DAV error
+                    // document inside this successful response is not a
+                    // certain absence of the requested resource (the error
+                    // document may name another URL), so it is unknown here.
+                    // Ordinary `stat` keeps the body-derived NotFound.
+                    let props = match self.extract_xml_properties(&xml, path) {
+                        Ok(props) => props,
+                        Err(ProviderError::NotFound(_)) if redirected_not_found_is_unknown => {
+                            return Err(ProviderError::ServerError(format!(
+                                "PROPFIND for {path} answered a DAV error document in a successful response: the requested resource was not shown missing"
+                            )));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let is_dir = props.contains_key("_is_collection");
                     let mut metadata = HashMap::new();
                     // The confirmed type is about the resource the one row
@@ -5909,7 +5982,8 @@ impl WebDavProvider {
                     if response.status() == StatusCode::NOT_FOUND
                         && !answered_the_url_asked(&self.build_url(attempt), response.url())
                     {
-                        redirected_not_found = Some(response.url().to_string());
+                        redirected_not_found = true;
+                        redirected_status = response.status();
                     }
                     last_status = response.status();
                     continue;
@@ -5929,11 +6003,9 @@ impl WebDavProvider {
             )))
         } else if let Some(error) = refused_redirect {
             Err(error)
-        } else if let Some(answered) =
-            redirected_not_found.filter(|_| redirected_not_found_is_unknown)
-        {
+        } else if redirected_not_found && redirected_not_found_is_unknown {
             Err(ProviderError::ServerError(format!(
-                "PROPFIND for {path} was redirected to {answered}, which answered 404: the requested resource was not shown missing"
+                "PROPFIND for {path} was redirected (HTTP {redirected_status}): the requested resource was not shown missing"
             )))
         } else if last_status == StatusCode::NOT_FOUND {
             Err(ProviderError::NotFound(path.to_string()))
@@ -12833,6 +12905,164 @@ exit 1
         );
     }
 
+    /// A DAV error document inside a successful HTTP response is not a
+    /// certain absence for the probe: the error may name another URL, so
+    /// the answer stays unknown and a stored "present" is kept. A direct
+    /// HTTP 404 of the requested resource still reads as certain absence.
+    /// Ordinary `stat` keeps the body-derived NotFound.
+    #[tokio::test]
+    async fn a_body_derived_not_found_is_unknown_to_the_probe() {
+        use axum::response::IntoResponse;
+        const DAV_NOT_FOUND: &str = r#"<?xml version="1.0"?><d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns"><s:exception>Sabre\DAV\Exception\NotFound</s:exception><s:message>No such file: /elsewhere</s:message><d:href>/elsewhere</d:href></d:error>"#;
+        async fn serve(status: axum::http::StatusCode) -> (String, tokio::task::JoinHandle<()>) {
+            let app = axum::Router::new().fallback(axum::routing::any(move || async move {
+                (status, DAV_NOT_FOUND).into_response()
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            (format!("http://{addr}/"), server)
+        }
+        for status in [
+            axum::http::StatusCode::OK,
+            axum::http::StatusCode::MULTI_STATUS,
+        ] {
+            let (base, server) = serve(status).await;
+            let mut provider = WebDavProvider::new(test_config(&base)).unwrap();
+            provider.connected = true;
+            assert_eq!(
+                crate::jianguoyun_dav_folder::probe(&mut provider).await,
+                None,
+                "HTTP {status} with a DAV not-found body must stay unknown to the probe"
+            );
+            // Ordinary stat on the same answer keeps the body-derived
+            // NotFound, as `exists` reads it.
+            let stat = provider.stat("/dav").await;
+            assert!(
+                matches!(stat, Err(ProviderError::NotFound(_))),
+                "HTTP {status}: plain stat must keep NotFound, got {stat:?}"
+            );
+            server.abort();
+        }
+        // The control: a direct HTTP 404 of the requested resource is a
+        // certain "no folder".
+        let app = axum::Router::new().fallback(axum::routing::any(|| async {
+            axum::http::StatusCode::NOT_FOUND
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let mut provider = WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+        provider.connected = true;
+        assert_eq!(
+            crate::jianguoyun_dav_folder::probe(&mut provider).await,
+            Some(false),
+            "a direct HTTP 404 stays a certain absence"
+        );
+        server.abort();
+    }
+
+    /// A streamed (chunked, no Content-Length) PROPFIND body larger than
+    /// the discovery cap is read only to the cap and answers unknown to
+    /// the probe, never a certain presence from the whole buffered body.
+    /// The control, the same document under the cap, still parses.
+    #[tokio::test]
+    async fn an_oversized_streamed_probe_body_reads_unknown() {
+        use axum::response::IntoResponse;
+        fn streamed(text: String) -> axum::body::Body {
+            let bytes = text.into_bytes();
+            let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = bytes
+                .chunks(64 * 1024)
+                .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
+                .collect();
+            axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+        }
+        async fn probe_serving(body: String) -> Option<bool> {
+            let app = axum::Router::new().fallback(axum::routing::any(move || {
+                let body = streamed(body.clone());
+                async move { (axum::http::StatusCode::MULTI_STATUS, body).into_response() }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let mut provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+            provider.connected = true;
+            let answer = crate::jianguoyun_dav_folder::probe(&mut provider).await;
+            server.abort();
+            answer
+        }
+        let collection = |pad: usize| {
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><!--{}--><d:response><d:href>/dav</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+                "x".repeat(pad)
+            )
+        };
+        assert_eq!(probe_serving(collection(0)).await, Some(true));
+        assert_eq!(
+            probe_serving(collection(DISCOVERY_PROPFIND_BODY_CAP + 1)).await,
+            None,
+            "a streamed body over the cap must read unknown, not be buffered whole"
+        );
+    }
+
+    /// The connect-time single-file check reads its body with the same
+    /// cap: an oversized streamed reply is inconclusive (no entry, the
+    /// standard flow decides), while the same file document under the
+    /// cap still yields its entry.
+    #[tokio::test]
+    async fn an_oversized_single_file_probe_body_is_inconclusive() {
+        use axum::response::IntoResponse;
+        fn file_doc(pad: usize) -> String {
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><!--{}--><d:response><d:href>/77YnXboS/sample.png</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>60630</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+                "x".repeat(pad)
+            )
+        }
+        async fn probe_serving(body: String) -> Option<RemoteEntry> {
+            let bytes = body.into_bytes();
+            let chunks: Vec<bytes::Bytes> = bytes
+                .chunks(64 * 1024)
+                .map(bytes::Bytes::copy_from_slice)
+                .collect();
+            let app = axum::Router::new().fallback(axum::routing::any(move || {
+                let chunks = chunks.clone();
+                async move {
+                    let items: Vec<Result<bytes::Bytes, std::io::Error>> =
+                        chunks.into_iter().map(Ok).collect();
+                    let stream_body =
+                        axum::body::Body::from_stream(futures_util::stream::iter(items));
+                    (axum::http::StatusCode::MULTI_STATUS, stream_body).into_response()
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}/77YnXboS/sample.png")))
+                    .unwrap();
+            let entry = provider.probe_single_file().await;
+            server.abort();
+            entry
+        }
+        let small = probe_serving(file_doc(0)).await.expect("the file entry");
+        assert_eq!(small.name, "sample.png");
+        assert!(
+            probe_serving(file_doc(DISCOVERY_PROPFIND_BODY_CAP + 1))
+                .await
+                .is_none(),
+            "a streamed body over the cap must be inconclusive, not buffered whole"
+        );
+    }
+
     /// A 404 is a certain "no folder" only when it answered the URL the
     /// probe asked for: when both forms of `/dav` redirect to another path
     /// that answers 404, the requested folder was not shown missing, so the
@@ -12871,6 +13101,125 @@ exit 1
             axum::http::StatusCode::NOT_FOUND
         }));
         assert_eq!(probe_on(direct).await, Some(false));
+    }
+
+    /// The probe error for a redirected 404 names the redirect and the
+    /// status, never the destination: a legitimate destination can carry a
+    /// signed query or a token-like path segment, and neither may reach
+    /// the error text.
+    #[tokio::test]
+    async fn a_redirected_not_found_error_keeps_the_destination_out_of_the_error() {
+        let app =
+            axum::Router::new().fallback(axum::routing::any(|uri: axum::http::Uri| async move {
+                use axum::response::IntoResponse;
+                if uri.path().starts_with("/dav") {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(
+                            axum::http::header::LOCATION,
+                            "/SYNTHETIC_TOKEN_PATH/moved?token=SYNTHETIC_SECRET_123",
+                        )],
+                    )
+                        .into_response()
+                } else {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let mut provider = WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+        provider.connected = true;
+        let error = match provider.stat_where_404_answered("/dav").await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a redirected 404 must not read as a certain absence"),
+        };
+        server.abort();
+        assert!(error.contains("redirected"), "{error}");
+        assert!(error.contains("404"), "{error}");
+        assert!(!error.contains("SYNTHETIC_SECRET_123"), "{error}");
+        assert!(!error.contains("SYNTHETIC_TOKEN_PATH"), "{error}");
+        assert!(!error.contains("token="), "{error}");
+    }
+
+    /// A blank `DAV:href` confirms no type and resolves to nothing: before
+    /// resolution it read as the answer's own URL, so an empty href passed
+    /// the path check for the requested collection. A nonempty href naming
+    /// the requested collection still confirms.
+    #[test]
+    fn a_blank_href_is_rejected_before_resolution() {
+        let provider = WebDavProvider::new(test_config("https://example.com"))
+            .expect("Failed to create WebDavProvider");
+        let dir_ok = r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#;
+        for blank in ["", " ", "  \t\n "] {
+            let body = format!(
+                r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{blank}</d:href>{dir_ok}</d:response></d:multistatus>"#
+            );
+            let props = provider.extract_xml_properties(&body, "/dav").unwrap();
+            assert!(
+                !props.contains_key(RESOURCETYPE_CONFIRMED),
+                "blank href {blank:?} must confirm nothing"
+            );
+            assert!(
+                WebDavProvider::href_of_our_origin(
+                    blank,
+                    "https://example.com/dav",
+                    "https://example.com/dav"
+                )
+                .is_none(),
+                "blank href {blank:?} must resolve to nothing"
+            );
+        }
+        let body = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav</d:href>{dir_ok}</d:response></d:multistatus>"#
+        );
+        let props = provider.extract_xml_properties(&body, "/dav").unwrap();
+        assert_eq!(
+            props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+            Some(CONFIRMED_COLLECTION)
+        );
+        assert_eq!(props.get(CONFIRMED_HREF).map(String::as_str), Some("/dav"));
+        assert!(WebDavProvider::href_of_our_origin(
+            "/dav",
+            "https://example.com/dav",
+            "https://example.com/dav"
+        )
+        .is_some());
+    }
+
+    /// At probe level a blank href leaves the answer unknown, so nothing is
+    /// saved from that row; the same collection named by a real href is a
+    /// certain "present".
+    #[tokio::test]
+    async fn a_blank_href_leaves_the_probe_answer_unknown() {
+        use axum::response::IntoResponse;
+        async fn probe_with(href: &'static str) -> Option<bool> {
+            let app = axum::Router::new().fallback(axum::routing::any(move || async move {
+                (
+                    axum::http::StatusCode::MULTI_STATUS,
+                    format!(
+                        r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                    ),
+                )
+                    .into_response()
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let mut provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+            provider.connected = true;
+            let answer = crate::jianguoyun_dav_folder::probe(&mut provider).await;
+            server.abort();
+            answer
+        }
+        assert_eq!(probe_with("").await, None);
+        assert_eq!(probe_with("   ").await, None);
+        assert_eq!(probe_with("/dav").await, Some(true));
     }
 
     /// The redirect rule is the probe's alone: `stat` and `exists`, which
