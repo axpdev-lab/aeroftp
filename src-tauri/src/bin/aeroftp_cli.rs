@@ -33499,14 +33499,6 @@ async fn connect_with_base_path(
         {
             let store = settle_account.and_then(|_| open_vault(cli).ok());
             let settled = cli_settle(&config, settle_account.zip(store.as_ref()), profile).await;
-            #[cfg(test)]
-            if let Some(meanwhile) = tests::WHILE_THE_DAV_SETTLE_WAITS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
-                meanwhile();
-            }
             // On this path `path` is always the profile's own start folder
             // (`profile_value_to_provider_config` returns it): a path the user
             // types is joined to the returned base by the caller, never read
@@ -85931,13 +85923,6 @@ mod isolated_cli;
 #[cfg(test)]
 mod tests {
     /// How many times `load_active_user_profiles` read the profile list.
-    /// What another process does while the connect waits on the Jianguoyun
-    /// `dav` settle: run once, after the profile was captured and before the
-    /// crypt overlay is chosen.
-    pub(super) type Meanwhile = Box<dyn FnOnce() + Send>;
-    pub(super) static WHILE_THE_DAV_SETTLE_WAITS: std::sync::Mutex<Option<Meanwhile>> =
-        std::sync::Mutex::new(None);
-
     pub(super) static PROFILE_LIST_READS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
@@ -90336,12 +90321,16 @@ mod tests {
         );
     }
 
-    /// The crypt overlay follows the profile the connection opened (review on
-    /// #1712): a list reordered while the connect waits on the Jianguoyun
-    /// `dav` settle moves a crypt-bound profile with no stored password into
-    /// the slot `--profile 1` named, and the listing of the unbound profile
-    /// that opened still succeeds raw instead of failing on the other
-    /// profile's missing overlay password.
+    /// The crypt overlay and the `dav` answer follow the profile the
+    /// connection opened (review on #1712). `--profile 1` captures Alice's
+    /// unbound profile, which has no saved answer yet. While the probe's
+    /// request is in flight, another process puts a crypt-bound profile with
+    /// no stored password into Alice's slot 1 and makes Bob active, whose
+    /// profile with the same id is crypt-bound too. The answer the probe
+    /// learns lands on the opened profile in Alice's list, the listing is
+    /// that profile's own raw `dav` folder (neither bound profile's overlay
+    /// is chosen, so the command does not fail on a missing password), and
+    /// nothing is written to Bob's list.
     #[test]
     fn the_overlay_follows_the_profile_opened_while_the_list_is_reordered() {
         const CHILD: &str = "AEROFTP_CLI_TEST_OVERLAY_FOLLOWS_OPENED_CHILD";
@@ -90351,69 +90340,129 @@ mod tests {
                 use ftp_client_gui_lib::user_partitions as up;
                 let cli = test_cli();
                 let store = open_vault(&cli).expect("open CLI test vault");
-                let user = up::cli_get_active_user(&store)
+                let alice = up::cli_get_active_user(&store)
                     .unwrap()
                     .expect("the migration makes an account")
                     .id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::cli_set_active_user(&store, alice).unwrap();
+                assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
                     .build()
                     .unwrap();
                 rt.block_on(async {
-                    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                    let addr = serve_dav_counting_requests(requests.clone()).await;
-                    let opened = serde_json::json!({
-                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
-                        "protocol": "webdav", "host": format!("http://{addr}/dav"),
-                        "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
-                        "jianguoyunDavFolder": "present",
-                    });
-                    let bound = serde_json::json!({
-                        "id": "srv_bound", "name": "bound", "protocol": "webdav",
-                        "host": format!("http://{addr}/dav"), "port": addr.port(),
-                        "username": "x@y.z",
-                        "aeroCryptOverlay": {
-                            "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
-                        },
-                    });
-                    up::cli_replace_server_profiles_for_user(
-                        &store,
-                        user,
-                        &[opened.clone(), bound.clone()],
-                    )
-                    .unwrap();
-                    up::store_credential_for_user(&store, user, "server_srv_dav", "server", "pw")
-                        .unwrap();
-                    assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
-
-                    // While the settle waits, another process puts the bound
-                    // profile first: slot 1 now names it.
+                    let profiles = |addr: std::net::SocketAddr| {
+                        let opened = serde_json::json!({
+                            "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                            "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                            "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        });
+                        let bound = |id: &str| {
+                            serde_json::json!({
+                                "id": id, "name": id, "providerId": "jianguoyun",
+                                "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                                "port": addr.port(), "username": "a@b.c",
+                                "initialPath": "/dav/", "jianguoyunDavFolder": "absent",
+                                "aeroCryptOverlay": {
+                                    "enabled": true, "kind": "rclone-crypt",
+                                    "remoteScope": "/enc"
+                                },
+                            })
+                        };
+                        (opened, bound("srv_bound"), bound("srv_dav"))
+                    };
+                    // While the probe's request is pending, another process
+                    // puts the bound profile first in Alice's list (slot 1
+                    // now names it) and makes Bob active.
+                    let reordered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let (addr_tx, addr_rx) = std::sync::mpsc::channel::<std::net::SocketAddr>();
                     let reorder_store = open_vault(&cli).expect("open CLI test vault");
-                    *WHILE_THE_DAV_SETTLE_WAITS.lock().unwrap() = Some(Box::new(move || {
+                    let done = reordered.clone();
+                    let while_probed: WhileProbed = Box::new(move || {
+                        let (opened, bound, _) = profiles(addr_rx.recv().unwrap());
                         up::cli_replace_server_profiles_for_user(
                             &reorder_store,
-                            user,
+                            alice,
                             &[bound, opened],
                         )
                         .unwrap();
-                    }));
+                        up::cli_set_active_user(&reorder_store, bob).unwrap();
+                        done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    });
+                    let addr =
+                        serve_dav_with_a_dav_folder_holding_the_probe("/dav", Some(while_probed))
+                            .await;
+                    addr_tx.send(addr).unwrap();
+                    let (opened, bound, bobs) = profiles(addr);
+                    assert!(ftp_client_gui_lib::jianguoyun_dav_folder::needs_probe(
+                        &opened
+                    ));
+                    up::cli_replace_server_profiles_for_user(&store, alice, &[opened, bound])
+                        .unwrap();
+                    up::store_credential_for_user(&store, alice, "server_srv_dav", "server", "pw")
+                        .unwrap();
+                    up::cli_replace_server_profiles_for_user(&store, bob, &[bobs]).unwrap();
+                    up::store_credential_for_user(&store, bob, "server_srv_dav", "server", "pw")
+                        .unwrap();
+                    let bobs_list = up::cli_list_server_profiles_for_user(&store, bob).unwrap();
+
                     let connected =
                         connect_with_base_path("", &cli, Some("1"), OutputFormat::Text, true, None)
                             .await;
                     assert!(
-                        WHILE_THE_DAV_SETTLE_WAITS.lock().unwrap().is_none(),
-                        "the list was reordered during the connect"
+                        reordered.load(std::sync::atomic::Ordering::SeqCst),
+                        "the list was reordered while the probe was pending"
                     );
                     assert_eq!(
-                        up::cli_list_server_profiles_for_user(&store, user).unwrap()[0]["id"],
-                        "srv_bound",
+                        up::cli_get_active_user(&store).unwrap().unwrap().id,
+                        bob,
+                        "Bob is active now"
+                    );
+                    let alices_list = up::cli_list_server_profiles_for_user(&store, alice).unwrap();
+                    assert_eq!(
+                        alices_list[0]["id"], "srv_bound",
                         "slot 1 names the bound profile now"
                     );
-                    let (_provider, base, _, _) = connected.unwrap_or_else(|code| {
+                    assert_eq!(alices_list[1]["id"], "srv_dav", "the opened profile");
+                    assert_eq!(
+                        alices_list[1]["jianguoyunDavFolder"], "present",
+                        "the answer lands on the opened profile, by id"
+                    );
+                    assert_eq!(
+                        alices_list[0]["jianguoyunDavFolder"], "absent",
+                        "the profile now in slot 1 keeps its own answer"
+                    );
+                    assert_eq!(
+                        up::cli_list_server_profiles_for_user(&store, bob).unwrap(),
+                        bobs_list,
+                        "nothing is written to Bob's list"
+                    );
+                    let (mut provider, base, _, _) = connected.unwrap_or_else(|code| {
                         panic!("the opened unbound profile failed with exit code {code}")
                     });
-                    assert_eq!(base, "/", "the opened profile's settled start folder");
+                    assert!(
+                        !ftp_client_gui_lib::crypt_overlay_provider::is_crypt_overlay_provider(
+                            provider.as_mut()
+                        ),
+                        "the opened profile is unbound: no overlay"
+                    );
+                    assert_eq!(base, "/dav/", "the opened profile's settled start folder");
+                    let names: Vec<String> = provider
+                        .list("/")
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|entry| entry.name)
+                        .collect();
+                    assert_eq!(
+                        names,
+                        ["dav-folder.txt"],
+                        "the opened profile's own dav folder, raw"
+                    );
                 });
             });
             return;
@@ -90905,6 +90954,21 @@ mod tests {
     /// forms, every other path answers 404. Each listing names its own child,
     /// so a test can tell which of the two folders the provider is rooted at.
     async fn serve_dav_with_a_dav_folder(base: &'static str) -> std::net::SocketAddr {
+        serve_dav_with_a_dav_folder_holding_the_probe(base, None).await
+    }
+
+    /// What another process does while the Jianguoyun probe is in flight.
+    type WhileProbed = Box<dyn FnOnce() + Send>;
+
+    /// [`serve_dav_with_a_dav_folder`] that holds the answer to the first
+    /// request for `base/dav` (the probe's stat, sent before the connection
+    /// itself exists) until `while_probed` has run on a blocking thread: what
+    /// it does happens while that request is pending.
+    async fn serve_dav_with_a_dav_folder_holding_the_probe(
+        base: &'static str,
+        while_probed: Option<WhileProbed>,
+    ) -> std::net::SocketAddr {
+        let while_probed = std::sync::Arc::new(std::sync::Mutex::new(while_probed));
         let collection = |href: &str, child: Option<&str>| {
             let mut doc = format!(
                 r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
@@ -90944,11 +91008,20 @@ mod tests {
             );
         }
         let script = std::sync::Arc::new(script);
+        let probe_path = format!("{}/dav", base.trim_end_matches('/'));
         let app = axum::Router::new().fallback(axum::routing::any(
             move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
                 let script = script.clone();
+                let while_probed = while_probed.clone();
+                let probe_path = probe_path.clone();
                 async move {
                     use axum::response::IntoResponse;
+                    if uri.path().trim_end_matches('/') == probe_path {
+                        let pending = while_probed.lock().unwrap().take();
+                        if let Some(meanwhile) = pending {
+                            tokio::task::spawn_blocking(meanwhile).await.unwrap();
+                        }
+                    }
                     let depth = headers
                         .get("depth")
                         .and_then(|v| v.to_str().ok())
