@@ -640,6 +640,7 @@ pub fn default_transfer_optimization_hints_for_provider(
             supports_range_download: true,
             ..Default::default()
         },
+        ProviderType::KDrive => crate::providers::kdrive::kdrive_transfer_hints(),
         ProviderType::ImageKit => TransferOptimizationHints {
             supports_resume_download: true,
             supports_range_download: true,
@@ -649,7 +650,6 @@ pub fn default_transfer_optimization_hints_for_provider(
         | ProviderType::FileLu
         | ProviderType::FourShared
         | ProviderType::Internxt
-        | ProviderType::KDrive
         | ProviderType::Jottacloud
         | ProviderType::ZohoWorkdrive => TransferOptimizationHints {
             supports_resume_download: true,

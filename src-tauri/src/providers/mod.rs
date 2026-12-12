@@ -1256,7 +1256,7 @@ pub(crate) fn listed_as(row: &FileVersion, version_id: &str) -> bool {
 /// its outcome could not be confirmed: the operation may already be done,
 /// so nothing may send it again on its own (an auth-shaped text inside the
 /// error, from the read that checks it, is no proof the server refused it).
-pub(crate) const APPLIED_UNCONFIRMED: &str = "Applied, not confirmed:";
+pub const APPLIED_UNCONFIRMED: &str = "Applied, not confirmed:";
 
 /// An error of an operation the server may already have applied
 /// ([`APPLIED_UNCONFIRMED`]).
@@ -1318,7 +1318,7 @@ pub(crate) fn sent_change_unconfirmed(e: ProviderError, what: &str) -> ProviderE
 }
 
 /// Whether `error` is one of [`applied_unconfirmed`]: never retried.
-pub(crate) fn was_applied(error: &ProviderError) -> bool {
+pub fn was_applied(error: &ProviderError) -> bool {
     matches!(error, ProviderError::TransferFailed(m) if m.starts_with(APPLIED_UNCONFIRMED))
 }
 
@@ -3106,9 +3106,9 @@ pub(crate) const MULTIPART_RESTART_UPLOAD_HINT: &str = "start the upload again";
 /// kept for resume.
 pub(crate) fn is_unresumable_multipart_handle_error(err: &ProviderError) -> bool {
     match err {
-        ProviderError::Other(msg) | ProviderError::PermissionDenied(msg) => {
-            msg.contains(MULTIPART_RESTART_UPLOAD_HINT)
-        }
+        ProviderError::Other(msg)
+        | ProviderError::PermissionDenied(msg)
+        | ProviderError::TransferFailed(msg) => msg.contains(MULTIPART_RESTART_UPLOAD_HINT),
         _ => false,
     }
 }

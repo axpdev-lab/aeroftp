@@ -1907,6 +1907,14 @@ where
             TransferOutcome::Success
         }
         Err(failure) => {
+            // A finish that may already have stored the file must not be
+            // cancelled: the DELETE would remove a session kDrive may have
+            // closed onto the written file.
+            if failure.kind == TransferFailureKind::SessionUnconfirmed {
+                runtime.disarm_abort_guard();
+                executor.multipart_emit_file_error(entry, &failure);
+                return TransferOutcome::Failed(failure);
+            }
             // Complete-time failure keeps the handle available for one abort.
             abort_multipart_file(executor, entry, runtime).await;
             executor.multipart_emit_file_error(entry, &failure);
@@ -2064,6 +2072,10 @@ mod tests {
         /// driving the executor's TaskPanicked engine fault on a multipart file.
         panic_part: StdMutex<Option<(String, u32)>>,
         fail_complete_for: StdMutex<HashSet<String>>,
+        /// Complete returns after counting one finish, as an unconfirmed session.
+        unconfirmed_complete_for: StdMutex<HashSet<String>>,
+        /// Complete returns a custom provider-derived failure after counting one finish.
+        complete_error_for: StdMutex<HashMap<String, TransferFailure>>,
         cancelled: AtomicBool,
         /// Scripted per-entry attempt counts for the DAG-P2-07 retry metric.
         metered_attempts: StdMutex<std::collections::HashMap<String, u32>>,
@@ -2109,6 +2121,8 @@ mod tests {
                 fail_part_typed: StdMutex::new(std::collections::HashMap::new()),
                 panic_part: StdMutex::new(None),
                 fail_complete_for: StdMutex::new(HashSet::new()),
+                unconfirmed_complete_for: StdMutex::new(HashSet::new()),
+                complete_error_for: StdMutex::new(HashMap::new()),
                 cancelled: AtomicBool::new(false),
                 metered_attempts: StdMutex::new(std::collections::HashMap::new()),
                 rendezvous: None,
@@ -2358,6 +2372,31 @@ mod tests {
                 return Err(TransferFailure::new(
                     TransferFailureKind::RemoteIo,
                     "mock complete failure",
+                    false,
+                ));
+            }
+            if let Some(failure) = self
+                .complete_error_for
+                .lock()
+                .unwrap()
+                .get(&entry.id)
+                .cloned()
+            {
+                self.complete_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                return Err(failure);
+            }
+            if self
+                .unconfirmed_complete_for
+                .lock()
+                .unwrap()
+                .contains(&entry.id)
+            {
+                self.complete_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                return Err(TransferFailure::new(
+                    TransferFailureKind::SessionUnconfirmed,
+                    crate::transfer_domain::user_facing_transfer_failure_message(
+                        &TransferFailureKind::SessionUnconfirmed,
+                    ),
                     false,
                 ));
             }
@@ -3606,6 +3645,143 @@ mod tests {
         // complete was attempted (fail before increment) — check abort
         assert_eq!(executor.abort_calls.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(executor.part_calls.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn multipart_batch_unconfirmed_complete_is_not_aborted() {
+        let chunk = 8u64;
+        let file_size = 16u64;
+        let (_dir, path) = write_temp_file(file_size as usize);
+        let exec = MockExecutor::new(4)
+            .with_capabilities(multipart_caps(4, chunk))
+            .with_multipart_wire();
+        exec.unconfirmed_complete_for
+            .lock()
+            .unwrap()
+            .insert("c".to_string());
+        let executor = Arc::new(exec);
+        let result = execute_batch_dag(
+            Arc::new(CountingSink::default()) as Arc<dyn TransferEventSink>,
+            upload_batch(
+                vec![entry_with_local("c", file_size, path.to_str().unwrap())],
+                4,
+            ),
+            Arc::clone(&executor),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        wait_for_multipart_tasks(&executor).await;
+        assert_eq!(result.failed, 1);
+        assert_eq!(executor.complete_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(executor.abort_calls.load(AtomicOrdering::SeqCst), 0);
+        let errors = executor.file_errors.lock().unwrap().clone();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, TransferFailureKind::SessionUnconfirmed);
+    }
+
+    #[tokio::test]
+    async fn multipart_batch_refusal_quoting_marker_still_aborts() {
+        let chunk = 8u64;
+        let file_size = 16u64;
+        let (_dir, path) = write_temp_file(file_size as usize);
+
+        // Case 1: a server 422 refusal whose body quotes APPLIED_UNCONFIRMED
+        // must not become SessionUnconfirmed: it must still abort the open
+        // session and preserve its retryability.
+        let refusal_provider = crate::providers::ProviderError::TransferFailed(format!(
+            "Nextcloud assemble failed: 422 {} rejected",
+            crate::providers::APPLIED_UNCONFIRMED
+        ));
+        let refusal_failure =
+            crate::transfer_multipart::transfer_failure_from_provider(&refusal_provider, None);
+        assert_ne!(
+            refusal_failure.kind,
+            TransferFailureKind::SessionUnconfirmed
+        );
+        assert!(refusal_failure.retryable);
+
+        let exec_refusal = MockExecutor::new(4)
+            .with_capabilities(multipart_caps(4, chunk))
+            .with_multipart_wire();
+        exec_refusal
+            .complete_error_for
+            .lock()
+            .unwrap()
+            .insert("r".to_string(), refusal_failure.clone());
+        let executor_refusal = Arc::new(exec_refusal);
+        let result_refusal = execute_batch_dag(
+            Arc::new(CountingSink::default()) as Arc<dyn TransferEventSink>,
+            upload_batch(
+                vec![entry_with_local("r", file_size, path.to_str().unwrap())],
+                4,
+            ),
+            Arc::clone(&executor_refusal),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        wait_for_multipart_tasks(&executor_refusal).await;
+        assert_eq!(result_refusal.failed, 1);
+        assert_eq!(
+            executor_refusal.complete_calls.load(AtomicOrdering::SeqCst),
+            1
+        );
+        assert_eq!(executor_refusal.abort_calls.load(AtomicOrdering::SeqCst), 1);
+        let refusal_errors = executor_refusal.file_errors.lock().unwrap().clone();
+        assert_eq!(refusal_errors.len(), 1);
+        assert_ne!(
+            refusal_errors[0].kind,
+            TransferFailureKind::SessionUnconfirmed
+        );
+        assert!(refusal_errors[0].retryable);
+
+        // Case 2: a genuine marker-prefixed unconfirmed finish must stay
+        // SessionUnconfirmed (non-retryable) and skip abort.
+        let genuine_provider =
+            crate::providers::applied_unconfirmed("finish timed out after sending".to_string());
+        let genuine_failure =
+            crate::transfer_multipart::transfer_failure_from_provider(&genuine_provider, None);
+        assert_eq!(
+            genuine_failure.kind,
+            TransferFailureKind::SessionUnconfirmed
+        );
+        assert!(!genuine_failure.retryable);
+
+        let exec_genuine = MockExecutor::new(4)
+            .with_capabilities(multipart_caps(4, chunk))
+            .with_multipart_wire();
+        exec_genuine
+            .complete_error_for
+            .lock()
+            .unwrap()
+            .insert("g".to_string(), genuine_failure);
+        let executor_genuine = Arc::new(exec_genuine);
+        let result_genuine = execute_batch_dag(
+            Arc::new(CountingSink::default()) as Arc<dyn TransferEventSink>,
+            upload_batch(
+                vec![entry_with_local("g", file_size, path.to_str().unwrap())],
+                4,
+            ),
+            Arc::clone(&executor_genuine),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        wait_for_multipart_tasks(&executor_genuine).await;
+        assert_eq!(result_genuine.failed, 1);
+        assert_eq!(
+            executor_genuine.complete_calls.load(AtomicOrdering::SeqCst),
+            1
+        );
+        assert_eq!(executor_genuine.abort_calls.load(AtomicOrdering::SeqCst), 0);
+        let genuine_errors = executor_genuine.file_errors.lock().unwrap().clone();
+        assert_eq!(genuine_errors.len(), 1);
+        assert_eq!(
+            genuine_errors[0].kind,
+            TransferFailureKind::SessionUnconfirmed
+        );
+        assert!(!genuine_errors[0].retryable);
     }
 
     #[tokio::test]

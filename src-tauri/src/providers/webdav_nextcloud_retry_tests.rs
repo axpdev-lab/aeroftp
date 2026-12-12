@@ -563,6 +563,7 @@ async fn persisted_v2_handle_is_rejected_once_and_restart_creates_fresh_v3_handl
             .ok()
             .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|stamp| stamp.as_nanos()),
+        file_id: crate::transfer_dag::local_file_id(&source_meta),
     };
     let dest_id = CheckpointDestinationIdentity {
         provider: format!("{:?}", ProviderType::WebDav),
@@ -691,6 +692,7 @@ async fn persisted_v3_handle_from_changed_root_is_rejected_and_restarted_while_t
             .ok()
             .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|stamp| stamp.as_nanos()),
+        file_id: crate::transfer_dag::local_file_id(&source_meta),
     };
     let dest_id = CheckpointDestinationIdentity {
         provider: format!("{:?}", ProviderType::WebDav),

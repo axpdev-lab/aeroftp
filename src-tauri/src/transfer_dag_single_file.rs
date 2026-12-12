@@ -233,10 +233,37 @@ impl DurableMultipartCheckpoint {
         let _ = self.store.mark_failed(&mut self.record);
     }
 
-    /// Drop the record once its provider session is gone, so no later run
-    /// tries to resume or scavenge it.
-    fn remove(&self) {
-        let _ = self.store.remove(&self.record.transfer_key);
+    fn finish_started(&self) -> bool {
+        self.record.finish_started
+    }
+
+    fn is_committed(&self) -> bool {
+        self.record.is_committed()
+    }
+
+    #[cfg(test)]
+    fn store_dir(&self) -> std::path::PathBuf {
+        self.store.directory().to_path_buf()
+    }
+
+    fn mark_finish_started(&mut self) -> Result<(), ProviderError> {
+        self.store
+            .mark_finish_started(&mut self.record)
+            .map_err(ProviderError::TransferFailed)
+    }
+
+    fn clear_finish_started(&mut self) -> Result<(), ProviderError> {
+        self.store
+            .clear_finish_started(&mut self.record)
+            .map_err(ProviderError::TransferFailed)
+    }
+
+    /// Drop the record once its provider session must not be resumed.
+    /// A failed delete leaves the file in place; the caller reports it.
+    fn remove(&self) -> Result<(), ProviderError> {
+        self.store
+            .remove(&self.record.transfer_key)
+            .map_err(ProviderError::TransferFailed)
     }
 }
 
@@ -268,11 +295,13 @@ fn observe_source(path: &str) -> crate::transfer_dag::ObservedSource {
                 .ok()
                 .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|stamp| stamp.as_nanos()),
+            file_id: crate::transfer_dag::local_file_id(&meta),
         },
         Err(_) => crate::transfer_dag::ObservedSource {
             exists: false,
             size: 0,
             modified_unix_nanos: None,
+            file_id: None,
         },
     }
 }
@@ -1070,6 +1099,57 @@ fn cancelled_transfer_error() -> ProviderError {
     ProviderError::TransferFailed("Transfer cancelled by user".to_string())
 }
 
+/// Finish was sent and the answer does not say whether the file is stored.
+/// A user Stop during the wait is that case: the request may already have
+/// been accepted.
+fn finish_outcome_is_unknown(error: &ProviderError) -> bool {
+    crate::providers::was_applied(error)
+        || matches!(
+            error,
+            ProviderError::Cancelled
+                | ProviderError::Timeout
+                | ProviderError::ConnectionLost(_)
+                | ProviderError::NetworkError(_)
+        )
+        || matches!(
+            error,
+            ProviderError::TransferFailed(message) if message == "Transfer cancelled by user"
+        )
+}
+
+/// The next open must not restore this session. A transport failure after
+/// finish was entered may mean the server already stored the file. A closed
+/// handle must not be restored either, including when deleting the checkpoint
+/// fails.
+fn finish_should_stay_closed(error: &ProviderError) -> bool {
+    finish_outcome_is_unknown(error)
+        || crate::providers::is_unresumable_multipart_handle_error(error)
+}
+
+/// Test-only gate just before finish takes the provider mutex. The hook
+/// is keyed by the checkpoint directory of this run, then the future
+/// yields, so a cancel parked inside the hook is observed before the
+/// finish marker is written. Another run's directory does not match, so
+/// it cannot consume this hook.
+#[cfg(test)]
+fn finish_lock_probe(dir: &std::path::Path) {
+    let hook = FINISH_LOCK_PROBES
+        .lock()
+        .expect("probe poisoned")
+        .remove(dir);
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+type FinishProbeHook = Box<dyn FnOnce() + Send>;
+#[cfg(test)]
+type FinishProbeMap = HashMap<std::path::PathBuf, FinishProbeHook>;
+#[cfg(test)]
+static FINISH_LOCK_PROBES: std::sync::LazyLock<std::sync::Mutex<FinishProbeMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
 async fn race_cancel<T, F>(
     cancel_token: &Option<CancellationToken>,
     fut: F,
@@ -1180,7 +1260,6 @@ pub async fn execute_single_file_dag_with(
     // out into N `UploadPart` nodes. When the transfer core is a single
     // `UploadFile` or `DownloadFile`, the context stays `None` and every
     // `UploadPart`/`CommitTemp` branch short-circuits to the legacy no-op.
-    let mut resumed_checkpoint = false;
     let (multipart_state, durable_checkpoint): (
         Option<Arc<MultipartFileState>>,
         Option<Arc<StdMutex<DurableMultipartCheckpoint>>>,
@@ -1207,6 +1286,7 @@ pub async fn execute_single_file_dag_with(
                 .ok()
                 .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|stamp| stamp.as_nanos()),
+            file_id: crate::transfer_dag::local_file_id(&source_meta),
         };
         let destination = crate::transfer_dag::CheckpointDestinationIdentity {
             provider: format!("{:?}", aimd_provider_type.expect("provider resolved")),
@@ -1283,7 +1363,6 @@ pub async fn execute_single_file_dag_with(
                     .map_err(|failure| ProviderError::TransferFailed(failure.message))?;
             }
         }
-        resumed_checkpoint = opened.resumed;
         (Some(state), Some(checkpoint))
     } else {
         (None, None)
@@ -1692,32 +1771,53 @@ pub async fn execute_single_file_dag_with(
                                     );
                                 }
                                 let parts = state.take_sorted_receipts().await;
-                                let result = {
+                                // The marker is written inside the cancel race,
+                                // after the provider mutex is held. A Stop while
+                                // that mutex is still taken drops this future
+                                // before the marker exists, so the session stays
+                                // resumable. Once the marker is durable, a Stop
+                                // or a crash during finish cannot restore the
+                                // handle and send finish again.
+                                let result = race_cancel(&cancel_token, async {
+                                    // A test parks here, cancels, and lets the
+                                    // select drop this future before the marker
+                                    // is written. Production has no hook.
+                                    #[cfg(test)]
+                                    {
+                                        let probe_dir =
+                                            durable_checkpoint.as_ref().map(|checkpoint| {
+                                                checkpoint
+                                                    .lock()
+                                                    .expect("checkpoint mutex poisoned")
+                                                    .store_dir()
+                                            });
+                                        if let Some(dir) = probe_dir.as_deref() {
+                                            finish_lock_probe(dir);
+                                        }
+                                        tokio::task::yield_now().await;
+                                    }
                                     let mut guard = provider.lock().await;
                                     let Some(p) = guard.as_mut() else {
-                                        return record_failure(
-                                            &first_error,
-                                            ProviderError::NotConnected,
-                                            FailureScope::File,
-                                        );
+                                        return Err(ProviderError::NotConnected);
                                     };
-                                    race_cancel(&cancel_token, async {
-                                        p.complete_multipart_upload(handle, parts).await
-                                    })
-                                    .await
-                                };
+                                    if let Some(checkpoint) = durable_checkpoint.as_ref() {
+                                        checkpoint
+                                            .lock()
+                                            .expect("checkpoint mutex poisoned")
+                                            .mark_finish_started()?;
+                                    }
+                                    p.complete_multipart_upload(handle, parts).await
+                                })
+                                .await;
                                 match result {
                                     Ok(()) => {
                                         // The durable Committed fact must land
                                         // before this node reports Completed, and
                                         // mark_committed is itself fail-closed on
-                                        // the Verified state. A crash after
-                                        // provider completion but before this
-                                        // write remains resumable: the reopened
-                                        // record rewinds to Transferring, so the
-                                        // resumed run re-verifies and retries the
-                                        // provider complete before it can report
-                                        // success.
+                                        // the Verified state. Finish was already
+                                        // accepted, so a failed commit is an
+                                        // unconfirmed stored file, not a resume
+                                        // that sends finish again.
                                         if let Some(checkpoint) = durable_checkpoint.as_ref() {
                                             if let Err(error) = checkpoint
                                                 .lock()
@@ -1726,7 +1826,9 @@ pub async fn execute_single_file_dag_with(
                                             {
                                                 return record_failure(
                                                     &first_error,
-                                                    error,
+                                                    crate::providers::applied_unconfirmed(format!(
+                                                        "finish was accepted, but its checkpoint could not be committed ({error}): refresh the destination and check whether the file exists before trying again"
+                                                    )),
                                                     FailureScope::File,
                                                 );
                                             }
@@ -1744,9 +1846,54 @@ pub async fn execute_single_file_dag_with(
                                         if let Some(progress) = part_progress.as_ref() {
                                             progress.committed();
                                         }
+                                        // A test cancels from that callback.
+                                        // The yield lets the graph see Stop
+                                        // before this node reports success.
+                                        #[cfg(test)]
+                                        tokio::task::yield_now().await;
                                         NodeOutcome::Completed
                                     }
-                                    Err(e) => record_failure(&first_error, e, FailureScope::File),
+                                    Err(error) => {
+                                        // Read the marker before a definite
+                                        // refusal clears it. A Stop that
+                                        // arrives before the marker exists has
+                                        // not sent finish, so it stays a plain
+                                        // cancel and the receipts remain.
+                                        let marked =
+                                            durable_checkpoint.as_ref().is_some_and(|checkpoint| {
+                                                checkpoint
+                                                    .lock()
+                                                    .expect("checkpoint mutex poisoned")
+                                                    .finish_started()
+                                            });
+                                        let unknown = finish_outcome_is_unknown(&error);
+                                        if !finish_should_stay_closed(&error) {
+                                            if let Some(checkpoint) = durable_checkpoint.as_ref() {
+                                                // A definite refusal did not
+                                                // store the file. Clearing the
+                                                // flag lets a later open resume
+                                                // the missing work. If the clear
+                                                // itself fails, the flag stays
+                                                // and the next open starts over.
+                                                let _ = checkpoint
+                                                    .lock()
+                                                    .expect("checkpoint mutex poisoned")
+                                                    .clear_finish_started();
+                                            }
+                                        }
+                                        let error = if marked
+                                            && unknown
+                                            && !crate::providers::was_applied(&error)
+                                        {
+                                            crate::providers::applied_unconfirmed(
+                                                "the finish was in flight when the transfer stopped: refresh the destination and check whether the file exists before trying again"
+                                                    .to_string(),
+                                            )
+                                        } else {
+                                            error
+                                        };
+                                        record_failure(&first_error, error, FailureScope::File)
+                                    }
                                 }
                             } else {
                                 NodeOutcome::Completed
@@ -1869,7 +2016,7 @@ pub async fn execute_single_file_dag_with(
             // missing parts. Legacy in-memory multipart state keeps the old best-effort
             // abort behavior. Expired durable records are scavenged conservatively by
             // a later connected run, which can abort the matching provider session.
-            let failure = first_error
+            let mut failure = first_error
                 .lock()
                 .expect("first-error slot poisoned")
                 .take();
@@ -1879,26 +2026,55 @@ pub async fn execute_single_file_dag_with(
                     // and drops the record only once the provider confirmed the abort:
                     // a record left behind is still found and retried by the
                     // scavenger, a record dropped too early would orphan the parts.
-                    // A resumed checkpoint whose persisted handle itself is rejected as
-                    // unbound/stale cannot ever succeed on another retry, so drop it
-                    // after preserving the rejection so restarting opens a fresh one.
-                    let unresumable_handle = resumed_checkpoint
-                        && failure
-                            .as_ref()
-                            .is_some_and(crate::providers::is_unresumable_multipart_handle_error);
-                    let aborted = on_failure == MultipartFailure::Abort
+                    // A handle the provider has already closed (the restart hint,
+                    // on the first failure as well as after a resume) cannot be
+                    // reused, so the record is dropped and the next try opens a
+                    // fresh session. An unconfirmed finish, including a Stop
+                    // while finish is in flight, is dropped the same way and is
+                    // not aborted, even when the caller asked to abort: keeping
+                    // the receipts would restore the handle and send finish
+                    // again, and a cancel could remove a file already stored.
+                    let finish_started = checkpoint
+                        .lock()
+                        .expect("checkpoint mutex poisoned")
+                        .finish_started();
+                    let aborted = !finish_started
+                        && on_failure == MultipartFailure::Abort
                         && abort_open_session(multipart_state.as_deref(), &provider).await;
                     let mut checkpoint = checkpoint.lock().expect("checkpoint mutex poisoned");
-                    if aborted || unresumable_handle {
-                        checkpoint.remove();
+                    let committed = checkpoint.is_committed();
+                    // The graph cancel drops the finish node before it can
+                    // record an error. The flag then means finish was already
+                    // sent, so an unknown outcome must not look like a plain
+                    // cancel. A definite refusal, including a closed handle,
+                    // keeps the error the provider returned.
+                    let outcome_is_unknown = failure.as_ref().is_none_or(|error| {
+                        finish_outcome_is_unknown(error) && !crate::providers::was_applied(error)
+                    });
+                    // A commit that already landed is not an unknown finish.
+                    // The marker stays; it is not cleared to change the message.
+                    if finish_started && outcome_is_unknown && !committed {
+                        failure = Some(crate::providers::applied_unconfirmed(
+                            "the finish was in flight when the transfer stopped: refresh the destination and check whether the file exists before trying again"
+                                .to_string(),
+                        ));
+                    }
+                    if finish_started || drop_multipart_checkpoint(aborted, failure.as_ref()) {
+                        if let Err(error) = checkpoint.remove() {
+                            if failure.is_none() {
+                                failure = Some(error);
+                            }
+                        }
                     } else {
                         checkpoint.mark_failed();
                     }
                 } else if let Some(state) = multipart_state.as_ref() {
-                    if let Some(handle) = state.take_for_abort().await {
-                        let mut guard = provider.lock().await;
-                        if let Some(p) = guard.as_mut() {
-                            let _ = p.abort_multipart_upload(handle).await;
+                    if !failure.as_ref().is_some_and(crate::providers::was_applied) {
+                        if let Some(handle) = state.take_for_abort().await {
+                            let mut guard = provider.lock().await;
+                            if let Some(p) = guard.as_mut() {
+                                let _ = p.abort_multipart_upload(handle).await;
+                            }
                         }
                     }
                 }
@@ -1976,6 +2152,22 @@ pub async fn execute_single_file_dag(
 ///
 /// `scope` is set only when the node context makes it certain (File for the
 /// single-stream transfer core / commit; Part for multipart part nodes).
+/// Drop the durable multipart record when this attempt must not resume it.
+///
+/// `aborted` is a confirmed provider abort. A failure that names
+/// [`crate::providers::MULTIPART_RESTART_UPLOAD_HINT`] means the handle is
+/// already unusable, including on the first attempt: keeping it would restore
+/// a session the provider has closed. An unconfirmed finish
+/// ([`crate::providers::was_applied`]) is removed too, without an abort, so
+/// the next run cannot restore the handle and send finish again, and a later
+/// scavenger cannot cancel a session that may already have stored the file.
+/// A plain part failure stays resumable.
+fn drop_multipart_checkpoint(aborted: bool, failure: Option<&ProviderError>) -> bool {
+    aborted
+        || failure.is_some_and(crate::providers::is_unresumable_multipart_handle_error)
+        || failure.is_some_and(crate::providers::was_applied)
+}
+
 fn record_failure(
     first_error: &Arc<StdMutex<Option<ProviderError>>>,
     error: ProviderError,
@@ -2229,6 +2421,587 @@ mod tests {
     // DAG-P2-06 (wire-level): the shaped single-file construction point binds
     // learned tuning to its endpoint under the ShapedFile workload key, which is
     // distinct from the whole-file and segmented-range keys.
+    #[test]
+    fn a_closed_session_drops_its_checkpoint_on_the_first_failure() {
+        use crate::providers::{applied_unconfirmed, ProviderError, MULTIPART_RESTART_UPLOAD_HINT};
+        let closed = ProviderError::TransferFailed(format!(
+            "the session was cancelled; {MULTIPART_RESTART_UPLOAD_HINT}"
+        ));
+        assert!(drop_multipart_checkpoint(false, Some(&closed)));
+        let plain = ProviderError::TransferFailed("the chunk failed".into());
+        assert!(!drop_multipart_checkpoint(false, Some(&plain)));
+        let unconfirmed = applied_unconfirmed(
+            "finish was answered 500, which does not say whether it was applied: list its versions again before trying again"
+                .into(),
+        );
+        assert!(drop_multipart_checkpoint(false, Some(&unconfirmed)));
+        let left_open = ProviderError::TransferFailed(
+            "the session could not be cancelled and was left open".into(),
+        );
+        assert!(!drop_multipart_checkpoint(false, Some(&left_open)));
+        assert!(drop_multipart_checkpoint(true, None));
+        assert!(finish_should_stay_closed(&closed));
+        assert!(finish_should_stay_closed(&ProviderError::Timeout));
+        assert!(finish_should_stay_closed(&ProviderError::ConnectionLost(
+            "reset".into()
+        )));
+        assert!(finish_should_stay_closed(&ProviderError::NetworkError(
+            "down".into()
+        )));
+        assert!(!finish_should_stay_closed(&left_open));
+        assert!(!finish_should_stay_closed(&plain));
+    }
+
+    /// A finish that may already have stored the file, and a finish the
+    /// provider has already closed, must not come back as a resumed session.
+    /// The next run opens a new one and uploads the part again. A plain part
+    /// failure still resumes; that case is
+    /// `resumed_multipart_upload_attests_only_reuploaded_parts_on_the_wire`.
+    #[tokio::test]
+    async fn an_unconfirmed_or_closed_finish_is_not_resumed() {
+        async fn run(error: ProviderError) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let local = dir.path().join("source.bin");
+            std::fs::write(&local, b"0123456789abcdefghij").expect("write source");
+            let begins = Arc::new(AtomicU64::new(0));
+            let parts = Arc::new(AtomicU64::new(0));
+            let aborted = Arc::new(StdMutex::new(false));
+            let completed = Arc::new(StdMutex::new(false));
+            let mock = SlowMockProvider::new(
+                Arc::new(StdMutex::new(false)),
+                Arc::new(StdMutex::new(false)),
+            )
+            .with_multipart_state(
+                Arc::clone(&completed),
+                Arc::clone(&aborted),
+                Arc::clone(&parts),
+            )
+            .counting_begins(Arc::clone(&begins))
+            .fail_next_complete(error);
+            let arc: SharedProvider = Arc::new(Mutex::new(Some(
+                Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+            )));
+            let caps = TransferCapabilities {
+                multipart_upload: Capability::Supported,
+                preferred_chunk_size: Some(10),
+                multipart_threshold: 0,
+                max_chunk_slots: Some(1),
+                ..TransferCapabilities::default()
+            };
+            let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20);
+            assert!(
+                built.profile.upload_parts > 1,
+                "one part never opens a session"
+            );
+            let first = execute_single_file_dag(
+                &built,
+                Arc::clone(&arc),
+                "/remote.bin".to_string(),
+                local.to_string_lossy().to_string(),
+                None,
+                None,
+                Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+                Arc::new(AtomicU64::new(20)),
+                20,
+                Some(CancellationToken::new()),
+                test_checkpoint_store(dir.path()),
+            )
+            .await;
+            assert!(first.is_err(), "the scripted finish must fail");
+            assert!(!*aborted.lock().unwrap(), "the session must not be aborted");
+            let second = execute_single_file_dag(
+                &built,
+                arc,
+                "/remote.bin".to_string(),
+                local.to_string_lossy().to_string(),
+                None,
+                None,
+                Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+                Arc::new(AtomicU64::new(20)),
+                20,
+                Some(CancellationToken::new()),
+                test_checkpoint_store(dir.path()),
+            )
+            .await;
+            assert!(
+                second.is_ok(),
+                "the next run starts a new session: {second:?}"
+            );
+            assert_eq!(
+                begins.load(Ordering::SeqCst),
+                2,
+                "the old handle was restored"
+            );
+            assert_eq!(
+                parts.load(Ordering::SeqCst),
+                built.profile.upload_parts as u64 * 2,
+                "the old receipts were reused"
+            );
+            assert!(!*aborted.lock().unwrap());
+        }
+
+        run(crate::providers::applied_unconfirmed(
+            "finish was answered 500, which does not say whether it was applied: list its versions again before trying again"
+                .into(),
+        ))
+        .await;
+        run(ProviderError::TransferFailed(format!(
+            "the session was cancelled; {}",
+            crate::providers::MULTIPART_RESTART_UPLOAD_HINT
+        )))
+        .await;
+    }
+
+    /// Abort mode still must not cancel a finish that may already be stored.
+    #[tokio::test]
+    async fn an_unconfirmed_finish_is_not_aborted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("source.bin");
+        std::fs::write(&local, b"0123456789abcdefghij").expect("write source");
+        let begins = Arc::new(AtomicU64::new(0));
+        let aborted = Arc::new(StdMutex::new(false));
+        let mock = SlowMockProvider::new(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+        )
+        .with_multipart_state(
+            Arc::new(StdMutex::new(false)),
+            Arc::clone(&aborted),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .counting_begins(Arc::clone(&begins))
+        .fail_next_complete(crate::providers::applied_unconfirmed(
+            "finish was answered 500, which does not say whether it was applied: list its versions again before trying again"
+                .into(),
+        ));
+        let arc: SharedProvider = Arc::new(Mutex::new(Some(
+            Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+        )));
+        let caps = TransferCapabilities {
+            multipart_upload: Capability::Supported,
+            preferred_chunk_size: Some(10),
+            multipart_threshold: 0,
+            max_chunk_slots: Some(1),
+            ..TransferCapabilities::default()
+        };
+        let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20);
+        let first = execute_single_file_dag_with(
+            &built,
+            Arc::clone(&arc),
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            None,
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(CancellationToken::new()),
+            test_checkpoint_store(dir.path()),
+            MultipartFailure::Abort,
+        )
+        .await;
+        assert!(first.is_err(), "the scripted finish must fail");
+        assert!(
+            crate::providers::was_applied(&first.unwrap_err()),
+            "the unconfirmed finish must keep its marker"
+        );
+        assert!(
+            !*aborted.lock().unwrap(),
+            "abort mode must not cancel an unconfirmed finish"
+        );
+        let second = execute_single_file_dag_with(
+            &built,
+            arc,
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            None,
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(CancellationToken::new()),
+            test_checkpoint_store(dir.path()),
+            MultipartFailure::Abort,
+        )
+        .await;
+        assert!(
+            second.is_ok(),
+            "the next run starts a new session: {second:?}"
+        );
+        assert_eq!(
+            begins.load(Ordering::SeqCst),
+            2,
+            "the old handle was restored"
+        );
+        assert!(!*aborted.lock().unwrap());
+    }
+
+    /// Stop after finish has started must not cancel the session and must not
+    /// send finish again on the same handle.
+    #[tokio::test]
+    async fn a_stop_during_finish_does_not_resume_or_cancel_the_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("source.bin");
+        std::fs::write(&local, b"0123456789abcdefghij").expect("write source");
+        let begins = Arc::new(AtomicU64::new(0));
+        let parts = Arc::new(AtomicU64::new(0));
+        let aborted = Arc::new(StdMutex::new(false));
+        let token = CancellationToken::new();
+        let mock = SlowMockProvider::new(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+        )
+        .with_multipart_state(
+            Arc::new(StdMutex::new(false)),
+            Arc::clone(&aborted),
+            Arc::clone(&parts),
+        )
+        .counting_begins(Arc::clone(&begins))
+        .cancelling_during_complete(token.clone());
+        let arc: SharedProvider = Arc::new(Mutex::new(Some(
+            Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+        )));
+        let caps = TransferCapabilities {
+            multipart_upload: Capability::Supported,
+            preferred_chunk_size: Some(10),
+            multipart_threshold: 0,
+            max_chunk_slots: Some(1),
+            ..TransferCapabilities::default()
+        };
+        let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20);
+        assert!(
+            built.profile.upload_parts > 1,
+            "one part never opens a session"
+        );
+        let first = execute_single_file_dag(
+            &built,
+            Arc::clone(&arc),
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            None,
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(token),
+            test_checkpoint_store(dir.path()),
+        )
+        .await;
+        let first = first.expect_err("stop during finish must fail");
+        assert!(
+            crate::providers::was_applied(&first),
+            "stop during finish is unconfirmed, not a plain cancel: {first}"
+        );
+        assert!(
+            !*aborted.lock().unwrap(),
+            "the session must not be cancelled"
+        );
+        let second = execute_single_file_dag(
+            &built,
+            arc,
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            None,
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(CancellationToken::new()),
+            test_checkpoint_store(dir.path()),
+        )
+        .await;
+        assert!(
+            second.is_ok(),
+            "the next run starts a new session: {second:?}"
+        );
+        assert_eq!(
+            begins.load(Ordering::SeqCst),
+            2,
+            "finish was sent again on the old handle"
+        );
+        assert_eq!(
+            parts.load(Ordering::SeqCst),
+            built.profile.upload_parts as u64 * 2,
+            "the old receipts were reused"
+        );
+        assert!(!*aborted.lock().unwrap());
+    }
+
+    /// Another store's finish must not run this run's hook. A global slot
+    /// let a parallel commit signal the waiter and block on its release.
+    #[test]
+    fn a_finish_probe_only_runs_for_its_store() {
+        let own = tempfile::tempdir().expect("tempdir");
+        let other = tempfile::tempdir().expect("tempdir");
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_hook = Arc::clone(&hits);
+        super::FINISH_LOCK_PROBES
+            .lock()
+            .expect("probe poisoned")
+            .insert(
+                own.path().to_path_buf(),
+                Box::new(move || {
+                    hits_hook.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+        super::finish_lock_probe(other.path());
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "another store ran the hook");
+        super::finish_lock_probe(own.path());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "this store did not run its hook"
+        );
+        assert!(super::FINISH_LOCK_PROBES
+            .lock()
+            .expect("probe poisoned")
+            .is_empty());
+    }
+
+    /// A Stop that lands after finish has reached the provider mutex, and
+    /// before that mutex is taken, has not sent finish. The receipts stay,
+    /// and the next run completes the same session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_while_finish_waits_for_the_provider_keeps_the_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("source.bin");
+        std::fs::write(&local, b"0123456789abcdefghij").expect("write source");
+        let begins = Arc::new(AtomicU64::new(0));
+        let completes = Arc::new(AtomicU64::new(0));
+        let parts = Arc::new(AtomicU64::new(0));
+        let aborted = Arc::new(StdMutex::new(false));
+        let token = CancellationToken::new();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let probe_dir = dir.path().join("checkpoints");
+        super::FINISH_LOCK_PROBES
+            .lock()
+            .expect("probe poisoned")
+            .insert(
+                probe_dir.clone(),
+                Box::new(move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                }),
+            );
+        struct ClearProbe(std::path::PathBuf);
+        impl Drop for ClearProbe {
+            fn drop(&mut self) {
+                super::FINISH_LOCK_PROBES
+                    .lock()
+                    .expect("probe poisoned")
+                    .remove(&self.0);
+            }
+        }
+        let _clear = ClearProbe(probe_dir);
+        let mock = SlowMockProvider::new(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+        )
+        .with_multipart_state(
+            Arc::new(StdMutex::new(false)),
+            Arc::clone(&aborted),
+            Arc::clone(&parts),
+        )
+        .counting_begins(Arc::clone(&begins))
+        .counting_completes(Arc::clone(&completes));
+        let arc: SharedProvider = Arc::new(Mutex::new(Some(
+            Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+        )));
+        let caps = TransferCapabilities {
+            multipart_upload: Capability::Supported,
+            preferred_chunk_size: Some(10),
+            multipart_threshold: 0,
+            max_chunk_slots: Some(1),
+            ..TransferCapabilities::default()
+        };
+        let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20);
+        assert!(
+            built.profile.upload_parts > 1,
+            "one part never opens a session"
+        );
+        let uploaded = built.profile.upload_parts as u64;
+        let local_path = local.to_string_lossy().to_string();
+        let store = test_checkpoint_store(dir.path());
+        let arc_run = Arc::clone(&arc);
+        let token_run = token.clone();
+        let run = tokio::spawn(async move {
+            execute_single_file_dag(
+                &built,
+                arc_run,
+                "/remote.bin".to_string(),
+                local_path,
+                None,
+                None,
+                Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+                Arc::new(AtomicU64::new(20)),
+                20,
+                Some(token_run),
+                store,
+            )
+            .await
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("finish must reach the provider mutex");
+        token.cancel();
+        release_tx.send(()).expect("release the probe");
+        let first = run
+            .await
+            .expect("the run task finishes")
+            .expect_err("stop before finish is sent must fail");
+        assert!(
+            !crate::providers::was_applied(&first),
+            "finish was not sent: {first}"
+        );
+        assert_eq!(completes.load(Ordering::SeqCst), 0, "finish was entered");
+        assert!(
+            !*aborted.lock().unwrap(),
+            "the session must not be cancelled"
+        );
+        let second = execute_single_file_dag(
+            &TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20),
+            arc,
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            None,
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(CancellationToken::new()),
+            test_checkpoint_store(dir.path()),
+        )
+        .await;
+        assert!(second.is_ok(), "the same session finishes: {second:?}");
+        assert_eq!(begins.load(Ordering::SeqCst), 1, "a new session was opened");
+        assert_eq!(completes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            parts.load(Ordering::SeqCst),
+            uploaded,
+            "the receipts were uploaded again"
+        );
+        assert!(!*aborted.lock().unwrap());
+    }
+
+    /// A closed session whose checkpoint cannot be deleted must not come back
+    /// on the old handle. The journal is locked inside finish, so both the
+    /// clear and the delete fail and the start marker stays set.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_session_stays_closed_when_the_checkpoint_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let checkpoints = dir.path().join("checkpoints");
+        struct RestoreMode(std::path::PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&self.0) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o755);
+                    let _ = std::fs::set_permissions(&self.0, perms);
+                }
+            }
+        }
+        let _restore = RestoreMode(checkpoints.clone());
+        let local = dir.path().join("source.bin");
+        std::fs::write(&local, b"0123456789abcdefghij").expect("write source");
+        let begins = Arc::new(AtomicU64::new(0));
+        let aborted = Arc::new(StdMutex::new(false));
+        let lock_dir = checkpoints.clone();
+        let mock = SlowMockProvider::new(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+        )
+        .with_multipart_state(
+            Arc::new(StdMutex::new(false)),
+            Arc::clone(&aborted),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .counting_begins(Arc::clone(&begins))
+        .fail_next_complete(ProviderError::TransferFailed(format!(
+            "the session was cancelled; {}",
+            crate::providers::MULTIPART_RESTART_UPLOAD_HINT
+        )))
+        .before_complete(Box::new(move || {
+            let mut perms = std::fs::metadata(&lock_dir)
+                .expect("checkpoint dir")
+                .permissions();
+            perms.set_mode(0o555);
+            std::fs::set_permissions(&lock_dir, perms).expect("lock journal");
+        }));
+        let arc: SharedProvider = Arc::new(Mutex::new(Some(
+            Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+        )));
+        let caps = TransferCapabilities {
+            multipart_upload: Capability::Supported,
+            preferred_chunk_size: Some(10),
+            multipart_threshold: 0,
+            max_chunk_slots: Some(1),
+            ..TransferCapabilities::default()
+        };
+        let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20);
+        let first = execute_single_file_dag(
+            &built,
+            Arc::clone(&arc),
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            None,
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(CancellationToken::new()),
+            test_checkpoint_store(dir.path()),
+        )
+        .await;
+        let first = first.expect_err("the closed finish must fail");
+        let first_text = first.to_string();
+        assert!(
+            first_text.contains(crate::providers::MULTIPART_RESTART_UPLOAD_HINT),
+            "a closed handle keeps its restart hint: {first_text}"
+        );
+        assert!(
+            !first_text.contains(crate::providers::APPLIED_UNCONFIRMED),
+            "a closed handle is not an unconfirmed finish: {first_text}"
+        );
+        assert!(
+            !*aborted.lock().unwrap(),
+            "the session must not be cancelled"
+        );
+        // The first finish locked the journal. The next run must be able to
+        // write its own record; only the old one was unremovable.
+        if let Ok(meta) = std::fs::metadata(&checkpoints) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&checkpoints, perms).expect("unlock journal");
+        }
+        let second = execute_single_file_dag(
+            &built,
+            arc,
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            None,
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(CancellationToken::new()),
+            test_checkpoint_store(dir.path()),
+        )
+        .await;
+        assert!(
+            second.is_ok(),
+            "the next run starts a new session: {second:?}"
+        );
+        assert_eq!(
+            begins.load(Ordering::SeqCst),
+            2,
+            "the closed handle was restored"
+        );
+    }
+
     #[test]
     fn single_file_aimd_controller_records_under_the_shaped_file_key() {
         use crate::transfer_dag::{
@@ -3505,6 +4278,18 @@ mod tests {
         /// before it returns, so "the cancel lands while a part is in flight"
         /// is a fact of the call order rather than a wall-clock race.
         cancel_during_part: Option<CancellationToken>,
+        /// How many times this provider opened a session. A resumed handle
+        /// must not increment it.
+        begin_calls: Arc<AtomicU64>,
+        /// Returned from the next `complete_multipart_upload`, once.
+        complete_error: Option<ProviderError>,
+        /// How many times finish was entered.
+        complete_calls: Arc<AtomicU64>,
+        /// Cancelled from inside the first finish, after the call has started.
+        cancel_during_complete: Option<CancellationToken>,
+        /// Runs once inside finish, before its result is returned.
+        /// A mutex keeps the provider `Sync`: the hook itself is not.
+        before_complete: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl SlowMockProvider {
@@ -3520,6 +4305,11 @@ mod tests {
                 multipart_part_started: Arc::new(AtomicU64::new(0)),
                 multipart_failing_parts: Arc::new(StdMutex::new(std::collections::HashSet::new())),
                 cancel_during_part: None,
+                begin_calls: Arc::new(AtomicU64::new(0)),
+                complete_error: None,
+                complete_calls: Arc::new(AtomicU64::new(0)),
+                cancel_during_complete: None,
+                before_complete: StdMutex::new(None),
             }
         }
 
@@ -3547,6 +4337,37 @@ mod tests {
             failing: Arc<StdMutex<std::collections::HashSet<u32>>>,
         ) -> Self {
             self.multipart_failing_parts = failing;
+            self
+        }
+
+        fn counting_begins(mut self, begin_calls: Arc<AtomicU64>) -> Self {
+            self.begin_calls = begin_calls;
+            self
+        }
+
+        fn counting_completes(mut self, complete_calls: Arc<AtomicU64>) -> Self {
+            self.complete_calls = complete_calls;
+            self
+        }
+
+        fn fail_next_complete(mut self, error: ProviderError) -> Self {
+            self.complete_error = Some(error);
+            self
+        }
+
+        /// Windows clippy builds this mock without the unix journal test, so
+        /// the setter exists only where that test calls it. The field stays:
+        /// `complete_multipart_upload` still takes the hook on every platform.
+        #[cfg(unix)]
+        fn before_complete(self, hook: Box<dyn FnOnce() + Send>) -> Self {
+            *self.before_complete.lock().unwrap() = Some(hook);
+            self
+        }
+
+        /// The first finish cancels `token` and still returns success, so the
+        /// runner's cancel race observes a finish that the server accepted.
+        fn cancelling_during_complete(mut self, token: CancellationToken) -> Self {
+            self.cancel_during_complete = Some(token);
             self
         }
     }
@@ -3627,6 +4448,7 @@ mod tests {
             _content_type: Option<&str>,
             _local_source_path: Option<&str>,
         ) -> Result<MultipartHandle, ProviderError> {
+            self.begin_calls.fetch_add(1, Ordering::SeqCst);
             Ok(MultipartHandle {
                 upload_id: "mock-upload".to_string(),
                 remote_path: remote_path.to_string(),
@@ -3663,6 +4485,22 @@ mod tests {
             _handle: MultipartHandle,
             _parts: Vec<UploadedPart>,
         ) -> Result<(), ProviderError> {
+            let call = self.complete_calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                if let Some(token) = self.cancel_during_complete.clone() {
+                    token.cancel();
+                    // Return to the runner's select before this finish
+                    // resolves, so Stop is observed while the request is
+                    // still in flight.
+                    tokio::task::yield_now().await;
+                }
+            }
+            if let Some(hook) = self.before_complete.lock().unwrap().take() {
+                hook();
+            }
+            if let Some(error) = self.complete_error.take() {
+                return Err(error);
+            }
             *self.multipart_completed.lock().unwrap() = true;
             Ok(())
         }
@@ -4134,6 +4972,128 @@ mod tests {
             "the provider session is finalized only after the durable verified fact"
         );
         assert!(!*multipart_aborted.lock().unwrap());
+    }
+
+    /// Replacing the path between parts, keeping size and modification time,
+    /// must not finish: the commit checks the file identity, not only those
+    /// two facts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replaced_path_between_parts_is_not_committed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("source.bin");
+        std::fs::write(&local, b"0123456789abcdefghij").expect("write source");
+        let mtime = std::fs::metadata(&local)
+            .expect("meta")
+            .modified()
+            .expect("mtime");
+        let replaced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&replaced);
+        let path = local.clone();
+        let multipart_completed = Arc::new(StdMutex::new(false));
+        let mock = SlowMockProvider::new(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+        )
+        .with_multipart_state(
+            Arc::clone(&multipart_completed),
+            Arc::new(StdMutex::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let arc: SharedProvider = Arc::new(Mutex::new(Some(
+            Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+        )));
+        let caps = TransferCapabilities {
+            multipart_upload: Capability::Supported,
+            preferred_chunk_size: Some(10),
+            multipart_threshold: 0,
+            max_chunk_slots: Some(1),
+            ..TransferCapabilities::default()
+        };
+        let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20);
+        let res = execute_single_file_dag(
+            &built,
+            arc,
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            Some(Box::new(move |sent, total| {
+                if sent > 0 && sent < total && !flag.swap(true, Ordering::SeqCst) {
+                    let replacement = path.with_extension("replacement");
+                    std::fs::write(&replacement, b"ABCDEFGHIJabcdefghij").expect("replace");
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&replacement)
+                        .expect("open")
+                        .set_modified(mtime)
+                        .expect("mtime");
+                    std::fs::rename(&replacement, &path).expect("rename");
+                }
+            })),
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(CancellationToken::new()),
+            test_checkpoint_store(dir.path()),
+        )
+        .await;
+        let err = res.expect_err("a replaced file is not committed");
+        assert!(err.to_string().contains("replaced"), "{err:?}");
+        assert!(replaced.load(Ordering::SeqCst));
+        assert!(!*multipart_completed.lock().unwrap());
+    }
+
+    /// Stop from the commit progress, after the durable commit, is not told
+    /// to check whether the file exists.
+    #[tokio::test]
+    async fn a_stop_on_the_commit_progress_is_not_an_unknown_finish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("source.bin");
+        std::fs::write(&local, b"0123456789abcdefghij").expect("write source");
+        let mock = SlowMockProvider::new(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+        )
+        .with_multipart_state(
+            Arc::new(StdMutex::new(false)),
+            Arc::new(StdMutex::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let arc: SharedProvider = Arc::new(Mutex::new(Some(
+            Box::new(mock) as Box<dyn crate::providers::StorageProvider>
+        )));
+        let caps = TransferCapabilities {
+            multipart_upload: Capability::Supported,
+            preferred_chunk_size: Some(10),
+            multipart_threshold: 0,
+            max_chunk_slots: Some(1),
+            ..TransferCapabilities::default()
+        };
+        let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, 20);
+        let cancel = CancellationToken::new();
+        let cancel_from_progress = cancel.clone();
+        let res = execute_single_file_dag(
+            &built,
+            arc,
+            "/remote.bin".to_string(),
+            local.to_string_lossy().to_string(),
+            None,
+            Some(Box::new(move |sent, total| {
+                if sent == total {
+                    cancel_from_progress.cancel();
+                }
+            })),
+            Arc::new(crate::transfer_dag::NoopDagObserver) as Arc<dyn DagObserver>,
+            Arc::new(AtomicU64::new(20)),
+            20,
+            Some(cancel),
+            test_checkpoint_store(dir.path()),
+        )
+        .await;
+        let err = res.expect_err("stop after the commit progress");
+        let text = err.to_string();
+        assert!(!text.contains("check whether the file exists"), "{text}");
+        assert!(!text.contains("Applied, not confirmed"), "{text}");
     }
 
     /// Run a native-multipart upload of `on_disk` bytes declared as

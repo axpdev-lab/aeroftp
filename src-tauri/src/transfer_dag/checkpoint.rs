@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const CHECKPOINT_SCHEMA_VERSION: u32 = 3;
+pub const CHECKPOINT_SCHEMA_VERSION: u32 = 4;
 pub const DEFAULT_CHECKPOINT_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Upper bound on stored checkpoint records. The TTL scavenger only prunes a
@@ -53,6 +53,11 @@ pub struct CheckpointSourceIdentity {
     pub local_path: String,
     pub size: u64,
     pub modified_unix_nanos: Option<u128>,
+    /// Device and inode, or volume and file index. Absent on a record
+    /// written before this field. A later file at the same path with the
+    /// same size and modification time still has a different id.
+    #[serde(default)]
+    pub file_id: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +114,22 @@ pub struct ObservedSource {
     pub exists: bool,
     pub size: u64,
     pub modified_unix_nanos: Option<u128>,
+    pub file_id: Option<(u64, u64)>,
+}
+
+/// Identity of the file `meta` describes: Unix device and inode when the
+/// platform exposes it stably on `Metadata`.
+pub fn local_file_id(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +145,14 @@ pub struct MultipartCheckpoint {
     pub attempts: u32,
     pub status: CheckpointStatus,
     pub updated_unix_secs: u64,
+    /// Set before finish is sent and left set when the answer is unknown.
+    /// A later open must not restore this session: the finish may already
+    /// have stored the file, so sending it again or cancelling it can both
+    /// be wrong. Schema 3 records omit the field and stay resumable. A
+    /// record that sets it is schema 4, which a schema 3 reader refuses
+    /// instead of ignoring the field and restoring the session.
+    #[serde(default)]
+    pub finish_started: bool,
 }
 
 impl MultipartCheckpoint {
@@ -144,6 +173,7 @@ impl MultipartCheckpoint {
             attempts: 0,
             status: CheckpointStatus::Prepared,
             updated_unix_secs: now_secs(),
+            finish_started: false,
         }
     }
 
@@ -241,6 +271,11 @@ impl MultipartCheckpoint {
                 return Err("source modification time changed during transfer".to_string());
             }
         }
+        if let (Some(recorded), Some(seen)) = (self.source.file_id, observed.file_id) {
+            if recorded != seen {
+                return Err("source file was replaced during transfer".to_string());
+            }
+        }
         Ok(())
     }
 
@@ -295,6 +330,13 @@ impl TransferCheckpointStore {
         })
     }
 
+    /// The directory this store reads and writes. Tests key a finish probe
+    /// by it so one run cannot consume another's hook.
+    #[cfg(test)]
+    pub(crate) fn directory(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn default_store() -> Result<Self, String> {
         let root = crate::portable::aeroftp_data_root().ok_or_else(|| {
             "cannot determine AeroFTP data root for transfer checkpoint".to_string()
@@ -342,13 +384,19 @@ impl TransferCheckpointStore {
                 resumed: false,
             });
         };
-        if !same_identity(&loaded, &fresh) || loaded.status.is_terminal() {
+        // A finish that was already sent is not a resumable session. The old
+        // record is replaced and its provider session is left alone: aborting
+        // it could remove a file the finish already stored.
+        if !same_identity(&loaded, &fresh) || loaded.status.is_terminal() || loaded.finish_started {
             self.enforce_cap(&fresh.transfer_key)?;
             self.persist(&fresh)?;
             return Ok(CheckpointOpen {
                 checkpoint: fresh,
                 resumed: false,
             });
+        }
+        if loaded.source.file_id.is_none() {
+            loaded.source.file_id = fresh.source.file_id;
         }
         loaded.attempts = loaded.attempts.saturating_add(1);
         loaded.transition(CheckpointStatus::Transferring)?;
@@ -407,6 +455,35 @@ impl TransferCheckpointStore {
     pub fn mark_failed(&self, checkpoint: &mut MultipartCheckpoint) -> Result<(), String> {
         checkpoint.transition(CheckpointStatus::Failed)?;
         self.persist(checkpoint)
+    }
+
+    /// Remember that finish has been sent, before the request is awaited.
+    /// A crash or a Stop during the wait leaves the flag set, so the next
+    /// open starts a new session instead of sending finish again.
+    /// The live record changes only after the journal write succeeds, so a
+    /// failed write does not look like a finish that was already sent.
+    pub fn mark_finish_started(&self, checkpoint: &mut MultipartCheckpoint) -> Result<(), String> {
+        let mut updated = checkpoint.clone();
+        updated.finish_started = true;
+        updated.updated_unix_secs = now_secs();
+        self.persist(&updated)?;
+        *checkpoint = updated;
+        Ok(())
+    }
+
+    /// Finish answered with a definite refusal, so the session was not stored
+    /// and a later open may resume it. The live flag changes only after the
+    /// journal write succeeds, so a failed clear leaves it set.
+    pub fn clear_finish_started(&self, checkpoint: &mut MultipartCheckpoint) -> Result<(), String> {
+        if !checkpoint.finish_started {
+            return Ok(());
+        }
+        let mut updated = checkpoint.clone();
+        updated.finish_started = false;
+        updated.updated_unix_secs = now_secs();
+        self.persist(&updated)?;
+        *checkpoint = updated;
+        Ok(())
     }
 
     /// Record the durable `Verified` fact after the caller's truthful
@@ -473,7 +550,10 @@ impl TransferCheckpointStore {
             // is all this function is asked about.
             match self.load_path(&entry.path()) {
                 Ok(Some(record)) => {
+                    // A finish already sent must not be aborted by the
+                    // scavenger: the session may have stored the file.
                     if !record.status.is_terminal()
+                        && !record.finish_started
                         && now.saturating_sub(record.updated_unix_secs) >= self.ttl.as_secs()
                     {
                         stale.push(record);
@@ -765,10 +845,27 @@ impl TransferCheckpointStore {
 }
 
 fn same_identity(a: &MultipartCheckpoint, b: &MultipartCheckpoint) -> bool {
+    let file_id_compatible = match (a.source.file_id, b.source.file_id) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
+    };
     a.transfer_key == b.transfer_key
-        && a.source == b.source
+        && a.source.local_path == b.source.local_path
+        && a.source.size == b.source.size
+        && a.source.modified_unix_nanos == b.source.modified_unix_nanos
+        && file_id_compatible
         && a.destination == b.destination
         && a.layout == b.layout
+}
+
+/// Pre-upgrade source key projection: keeps `transfer_key` stable for schema 3
+/// checkpoints written before `file_id` existed. Identity mismatches between
+/// known `file_id`s are still rejected by `same_identity` and `verify_against_source`.
+#[derive(Serialize)]
+struct KeySourceIdentity<'a> {
+    local_path: &'a str,
+    size: u64,
+    modified_unix_nanos: Option<u128>,
 }
 
 fn transfer_key(
@@ -776,7 +873,12 @@ fn transfer_key(
     destination: &CheckpointDestinationIdentity,
     layout: &CheckpointLayout,
 ) -> String {
-    let encoded = serde_json::to_vec(&(source, destination, layout))
+    let key_source = KeySourceIdentity {
+        local_path: &source.local_path,
+        size: source.size,
+        modified_unix_nanos: source.modified_unix_nanos,
+    };
+    let encoded = serde_json::to_vec(&(key_source, destination, layout))
         .expect("checkpoint identity is serializable");
     blake3::hash(&encoded).to_hex().to_string()
 }
@@ -791,6 +893,14 @@ fn now_secs() -> u64 {
 fn migrate(record: &mut MultipartCheckpoint) -> Result<(), String> {
     match record.schema_version {
         CHECKPOINT_SCHEMA_VERSION => Ok(()),
+        3 => {
+            // v3 has no finish marker. A missing field already deserialized
+            // as false, so the session stays resumable. A record that says
+            // finish was sent is schema 4: a schema 3 reader refuses that
+            // version instead of ignoring the field and sending finish again.
+            record.schema_version = CHECKPOINT_SCHEMA_VERSION;
+            Ok(())
+        }
         2 => {
             // v2 introduced PayloadComplete/Committed but had NO durable verify
             // step: provider-complete alone advanced a record to Committed. v3
@@ -863,6 +973,7 @@ mod tests {
             local_path: "/tmp/source.bin".into(),
             size: 10,
             modified_unix_nanos: Some(7),
+            file_id: None,
         }
     }
     fn destination() -> CheckpointDestinationIdentity {
@@ -1025,6 +1136,7 @@ mod tests {
             exists: true,
             size: 10,
             modified_unix_nanos: Some(7),
+            file_id: None,
         };
         assert!(record.verify_against_source(&matching).is_ok());
 
@@ -1032,20 +1144,32 @@ mod tests {
             exists: true,
             size: 11,
             modified_unix_nanos: Some(7),
+            file_id: None,
         };
         assert!(record.verify_against_source(&grew).is_err());
         let vanished = ObservedSource {
             exists: false,
             size: 10,
             modified_unix_nanos: Some(7),
+            file_id: None,
         };
         assert!(record.verify_against_source(&vanished).is_err());
         let retouched = ObservedSource {
             exists: true,
             size: 10,
             modified_unix_nanos: Some(9),
+            file_id: None,
+        };
+        let replaced = ObservedSource {
+            exists: true,
+            size: 10,
+            modified_unix_nanos: Some(7),
+            file_id: Some((1, 2)),
         };
         assert!(record.verify_against_source(&retouched).is_err());
+        let mut identified = record.clone();
+        identified.source.file_id = Some((1, 1));
+        assert!(identified.verify_against_source(&replaced).is_err());
 
         // The record is still only PayloadComplete, so commit remains blocked.
         assert_eq!(record.status, CheckpointStatus::PayloadComplete);
@@ -1159,6 +1283,73 @@ mod tests {
         );
     }
 
+    /// Schema 3 is the last reader that has no finish marker. It loads 1, 2
+    /// and 3, and refuses anything later. Schema 4 is that refusal: a
+    /// downgrade must not ignore `finish_started` and send finish again.
+    fn schema_3_reader_loads(version: u32) -> bool {
+        matches!(version, 1..=3)
+    }
+
+    #[test]
+    fn a_schema_3_record_stays_resumable_and_a_sent_finish_is_schema_4() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::new(temp.path()).unwrap();
+        // Write a genuine pre-upgrade schema 3 record: key computed without
+        // `file_id`, and no `file_id` or `finish_started` fields on disk.
+        let mut identified_source = source();
+        identified_source.file_id = Some((7, 42));
+        let mut record = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        let path = store.path_for(&record.transfer_key);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["schema_version"] = serde_json::json!(3);
+        value.as_object_mut().unwrap().remove("finish_started");
+        value["source"].as_object_mut().unwrap().remove("file_id");
+        fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+        // Reopening after upgrade with a live `file_id` must find and resume
+        // the pre-upgrade schema 3 record and backfill its `file_id`.
+        let reopened = store
+            .open_or_create(identified_source.clone(), destination(), layout())
+            .unwrap();
+        assert!(reopened.resumed, "a schema 3 session is still resumable");
+        assert!(!reopened.checkpoint.finish_started);
+        assert_eq!(reopened.checkpoint.upload_id.as_deref(), Some("session-1"));
+        assert_eq!(reopened.checkpoint.source.file_id, Some((7, 42)));
+        assert_eq!(
+            reopened.checkpoint.schema_version,
+            CHECKPOINT_SCHEMA_VERSION
+        );
+
+        // Once pinned to `(7, 42)`, a different file at the same path/size/mtime
+        // must be rejected and start a fresh checkpoint.
+        let mut replaced_source = source();
+        replaced_source.file_id = Some((7, 99));
+        let fresh_after_replace = store
+            .open_or_create(replaced_source, destination(), layout())
+            .unwrap();
+        assert!(
+            !fresh_after_replace.resumed,
+            "a mismatched file_id must start a fresh checkpoint"
+        );
+        assert!(fresh_after_replace.checkpoint.upload_id.is_none());
+
+        let mut marked = reopened.checkpoint;
+        store.mark_finish_started(&mut marked).unwrap();
+        let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["schema_version"], 4);
+        assert_eq!(on_disk["finish_started"], true);
+        assert!(
+            !schema_3_reader_loads(4),
+            "the schema 3 reader must refuse a finish that may already be stored"
+        );
+        assert!(schema_3_reader_loads(3));
+    }
+
     #[test]
     fn mismatched_identity_starts_fresh_and_never_reuses_receipts() {
         let temp = TempDir::new().unwrap();
@@ -1212,6 +1403,84 @@ mod tests {
         assert_eq!(store.stale_nonterminal().unwrap().len(), 1);
         store.remove(&record.transfer_key).unwrap();
         assert!(store.stale_nonterminal().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_finish_that_was_started_is_not_resumed() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::with_ttl(temp.path(), Duration::from_secs(1)).unwrap();
+        let mut record = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        store.mark_finish_started(&mut record).unwrap();
+        assert!(record.finish_started);
+        record.updated_unix_secs = now_secs().saturating_sub(5);
+        store.persist(&record).unwrap();
+        assert!(
+            store.stale_nonterminal().unwrap().is_empty(),
+            "a finish already sent must not be aborted as stale"
+        );
+        let reopened = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap();
+        assert!(!reopened.resumed, "the old session must not be restored");
+        assert!(reopened.checkpoint.upload_id.is_none());
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(mode);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_journal_reports_a_failed_checkpoint_delete() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::new(temp.path()).unwrap();
+        let mut record = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        store.mark_finish_started(&mut record).unwrap();
+        set_mode(temp.path(), 0o555);
+        let removed = store.remove(&record.transfer_key);
+        set_mode(temp.path(), 0o755);
+        assert!(
+            removed.is_err(),
+            "a read-only journal must report the delete: {removed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_finish_marker_leaves_the_resumable_checkpoint() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::new(temp.path()).unwrap();
+        let mut record = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        set_mode(temp.path(), 0o555);
+        let marked = store.mark_finish_started(&mut record);
+        set_mode(temp.path(), 0o755);
+        assert!(marked.is_err(), "the journal write must fail: {marked:?}");
+        assert!(
+            !record.finish_started,
+            "a failed write must not mark the live record"
+        );
+        let reopened = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap();
+        assert!(reopened.resumed, "the session must still be resumable");
+        assert_eq!(reopened.checkpoint.upload_id.as_deref(), Some("session-1"));
+        assert!(!reopened.checkpoint.finish_started);
     }
 
     fn present_keys(dir: &Path) -> std::collections::HashSet<String> {
