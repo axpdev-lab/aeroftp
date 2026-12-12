@@ -55,3 +55,12 @@ export class ConnectEarlierNotStoppedError extends Error {
 export function isConnectEarlierNotStoppedError(error: unknown): boolean {
   return error instanceof ConnectEarlierNotStoppedError;
 }
+
+/** A saved connect's held preparation attempt (`holdConnectAttempt` in App),
+ *  passed by its owner to the connect that takes it over. `keep` borrows it for
+ *  a preparation step (the MEGAcmd preflight) without ending it, so the connect
+ *  that follows still takes over the same token and cancel state. */
+export interface HeldConnectAttempt {
+  token: string;
+  keep?: boolean;
+}

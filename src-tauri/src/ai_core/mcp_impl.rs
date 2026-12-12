@@ -48,7 +48,7 @@ impl CredentialProvider for McpCredentialProvider {
         let profiles = crate::mcp::load_safe_profiles()?;
         Ok(profiles
             .into_iter()
-            .filter_map(|p| ServerProfile::from_profile_json(&p))
+            .filter_map(|p| ServerProfile::from_safe_record(&p))
             .collect())
     }
 

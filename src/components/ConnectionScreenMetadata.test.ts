@@ -1637,7 +1637,7 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
             const at = APP.indexOf(`const ${read} = ${receipt}.mark!;`);
             expect(at, read).toBeGreaterThan(-1);
             const before = APP.slice(APP.lastIndexOf('await ', at), at);
-            expect(before, read).toMatch(new RegExp(`^await connectUnderRow\\([^]*runConnect\\('(provider_connect|connect_ftp)'[^]*, ${receipt}\\)\\)?\\);\\n\\s+$`));
+            expect(before, read).toMatch(new RegExp(`^await connectUnderRow\\([^]*runConnect\\('(provider_connect|connect_ftp)'[^]*, ${receipt}(, \\w+)?\\)\\)?\\);\\n\\s+$`));
         }
         expect(APP).toContain('const oauthReplacedAt = backendMark();');
         // My Servers' sign-in hands over its own replacement's receipt.
@@ -2792,10 +2792,11 @@ describe('Reviewed ownership of a connect', () => {
         const refs = { ...freshRefs(), backendReplacementSeqRef };
         const accounting = await accountingOn(refs);
         const wrappers = await runAppSlice(
-            `${appBetween('  const cancellableConnect = useCallback(async <T,>(', '\n  }, [beginConnectAttempt, cancelActiveConnect, endConnectAttempt, notify, t]);')}\n${appBetween('  const runConnect = useCallback(<T,>(', '\n  }), [cancellableConnect, showConnectWarnings]);')}\n${appBetween('  const connectUnderRow = async (', '\n  };\n')}`,
+            `${appBetween('  const cancellableConnect = useCallback(async <T,>(', '\n  }, [beginConnectAttempt, cancelConnectAttempt, endConnectAttempt, notify, t]);')}\n${appBetween('  const runConnect = useCallback(<T,>(', '\n  }), [cancellableConnect, showConnectWarnings]);')}\n${appBetween('  const connectUnderRow = async (', '\n  };\n')}`,
             { ...refs, ...accounting, useCallback: (fn: unknown) => fn, beginConnectAttempt: () => 'token', endConnectAttempt: () => undefined,
                 invoke: vi.fn(async () => undefined), connectCancelledRef: { current: false }, extendHardTimeoutRef: { current: null },
-                isConnectHardTimeoutError: () => false, isConnectCancelledError: () => false, humanLog: { updateEntry: vi.fn() },
+                CONNECT_HARD_TIMEOUT_MS: 120000,
+                isConnectHardTimeoutError: () => false, isConnectCancelledError: () => false, attemptCancelled: () => false, humanLog: { updateEntry: vi.fn() },
                 trackedConnect: <T,>(run: (token: string) => Promise<T>, token: string) => run(token) },
             '{ runConnect, connectUnderRow }',
         );

@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import appSource from '../App.tsx?raw';
 import cases from '../shared/start-and-scope-cases.json';
 import type { ServerProfile } from '../types';
-import { profileScanRoot, profileStartAndScope, startAndScope } from './legacyStartFolder';
+import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { CONNECT_CANCELLED_MARKER } from './connectCancel';
 import { profileOverlayScope } from './cryptScope';
 import { aeroCloudBase, profileRoot } from '../components/CloudSetupWizard';
 
@@ -14,6 +15,7 @@ type Case = {
     remoteScope?: string;
     host?: string;
     bound?: boolean;
+    davFolder?: string;
     template?: boolean;
     start: string;
     scope: string;
@@ -27,11 +29,13 @@ const profileOf = (c: Case, providerId: string): ServerProfile => ({
     ...(c.remoteScope !== undefined
         ? { aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: c.remoteScope } }
         : c.bound ? { aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt' } } : {}),
+    ...(c.davFolder !== undefined ? { jianguoyunDavFolder: c.davFolder as 'present' | 'absent' } : {}),
 } as ServerProfile);
 
 // A binding that names a folder is enabled, as the profile form saves it;
-// `bound` binds one with no folder of its own.
-const boundOf = (c: Case): boolean => c.remoteScope !== undefined || !!c.bound;
+// `bound` binds one with no folder of its own; `davFolder: 'present'` is the
+// server's answer that a real `dav` folder exists: both keep the folder.
+const boundOf = (c: Case): boolean => c.remoteScope !== undefined || !!c.bound || c.davFolder === 'present';
 
 describe('startAndScope (src/shared/start-and-scope-cases.json, run by the Rust twin too)', () => {
     const table = cases.cases as Case[];
@@ -73,6 +77,229 @@ describe('startAndScope (src/shared/start-and-scope-cases.json, run by the Rust 
     });
 });
 
+describe('profileKeepsWrittenStart', () => {
+    const base = { initialPath: '/dav/', providerId: 'jianguoyun', host: 'https://dav.jianguoyun.com/dav', username: 'a@b.c' } as ServerProfile;
+
+    it('keeps the written start folder on an enabled binding or a "present" answer only', () => {
+        expect(profileKeepsWrittenStart(base)).toBe(false);
+        expect(profileKeepsWrittenStart({ ...base, jianguoyunDavFolder: 'absent' })).toBe(false);
+        expect(profileKeepsWrittenStart({ ...base, jianguoyunDavFolder: 'present' })).toBe(true);
+        expect(profileKeepsWrittenStart({
+            ...base,
+            aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt' },
+            jianguoyunDavFolder: 'absent',
+        })).toBe(true);
+    });
+
+    it('keeps /dav as written through profileStartAndScope on "present", reads root otherwise', () => {
+        expect(profileStartAndScope({ ...base, jianguoyunDavFolder: 'present' }).start).toBe('/dav/');
+        expect(profileStartAndScope(base).start).toBeNull();
+        expect(profileStartAndScope({ ...base, jianguoyunDavFolder: 'absent' }).start).toBeNull();
+    });
+});
+
+describe('keepWrittenForConnect', () => {
+    const base = { initialPath: '/dav/', providerId: 'jianguoyun', host: 'https://dav.jianguoyun.com/dav', username: 'a@b.c' } as ServerProfile;
+
+    it('uses the certain probe answer over the stored field, the stored field only when there is none', () => {
+        // A fresh "absent" beats a stale stored "present" (the record failed).
+        expect(keepWrittenForConnect(false, { ...base, jianguoyunDavFolder: 'present' })).toBe(false);
+        expect(keepWrittenForConnect(true, { ...base, jianguoyunDavFolder: 'absent' })).toBe(true);
+        expect(keepWrittenForConnect(true, base)).toBe(true);
+        expect(keepWrittenForConnect(false, base)).toBe(false);
+        // No answer: the stored field decides, as before.
+        expect(keepWrittenForConnect(null, { ...base, jianguoyunDavFolder: 'present' })).toBe(true);
+        expect(keepWrittenForConnect(null, { ...base, jianguoyunDavFolder: 'absent' })).toBe(false);
+        expect(keepWrittenForConnect(null, base)).toBe(false);
+        // An enabled binding keeps the folder whatever the answer says.
+        const bound = { ...base, aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt' } } as ServerProfile;
+        expect(keepWrittenForConnect(false, bound)).toBe(true);
+        expect(keepWrittenForConnect(null, bound)).toBe(true);
+    });
+});
+
+describe('resolveSavedKeepWritten', () => {
+    const davProfile = {
+        id: 'srv_dav', name: 'Dav', host: 'https://dav.jianguoyun.com/dav', port: 443,
+        protocol: 'webdav', providerId: 'jianguoyun', username: 'a@b.c', initialPath: '/dav/',
+    } as ServerProfile;
+    // The endpoint of davProfile, the one most connects open.
+    const SAME = { host: 'https://dav.jianguoyun.com/dav', port: null, scheme: null, username: 'a@b.c' };
+    // A connect that began in the account still active, no switch since.
+    const SAME_ACCOUNT = { before: 4, now: () => 4 };
+    const resolve = (
+        id: string | undefined,
+        deps: Omit<SavedKeepWrittenDeps, 'endpoint' | 'account'> & Partial<Pick<SavedKeepWrittenDeps, 'account'>>,
+        endpoint: SavedKeepWrittenDeps['endpoint'] = SAME,
+    ) => resolveSavedKeepWritten(id, { account: SAME_ACCOUNT, ...deps, endpoint });
+
+    it('cancels a connect whose account changed before its profile read, so no other account\'s profile is paired with it', async () => {
+        // The settle and the list are the active account's: a switch that
+        // landed while the settle ran (here, during the list read) would
+        // pair the other account's profile, answer and binding with this
+        // connect's parameters. The same id in both accounts is possible
+        // (a backup imported twice, a URL saved twice).
+        const otherAccount = { ...davProfile, jianguoyunDavFolder: 'present' as const, aeroCryptOverlay: { enabled: true } } as unknown as ServerProfile;
+        let generation = 4;
+        const switching = { before: 4, now: () => generation };
+        const loadProfiles = vi.fn(async () => { generation += 2; return [otherAccount]; });
+        await expect(resolve('srv_dav', { settle: async () => true, loadProfiles, account: switching }))
+            .rejects.toThrow(CONNECT_CANCELLED_MARKER);
+        // A switch still running when the connect began (odd generation).
+        await expect(resolve('srv_dav', { settle: async () => true, loadProfiles: async () => [davProfile], account: { before: 5, now: () => 5 } }))
+            .rejects.toThrow(CONNECT_CANCELLED_MARKER);
+        // Control: the same account throughout reads its own profile.
+        await expect(resolve('srv_dav', { settle: async () => true, loadProfiles: async () => [davProfile] })).resolves.toBe(true);
+    });
+
+    it('reads the profiles only after the settle answer lands, and a "present" answer keeps /dav', async () => {
+        let release!: (answer: boolean | null) => void;
+        const settle = vi.fn(() => new Promise<boolean | null>((resolve) => { release = resolve; }));
+        const loadProfiles = vi.fn(async () => [davProfile]);
+        const pending = resolve('srv_dav', { settle, loadProfiles });
+        await Promise.resolve();
+        expect(settle).toHaveBeenCalledWith('srv_dav');
+        expect(loadProfiles).not.toHaveBeenCalled();
+        release(true);
+        await expect(pending).resolves.toBe(true);
+        expect(loadProfiles).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps nothing for a connect with no saved profile, without calling either dependency', async () => {
+        const settle = vi.fn(async () => true);
+        const loadProfiles = vi.fn(async () => [davProfile]);
+        await expect(resolve(undefined, { settle, loadProfiles })).resolves.toBe(false);
+        expect(settle).not.toHaveBeenCalled();
+        expect(loadProfiles).not.toHaveBeenCalled();
+    });
+
+    it('reads a settle failure and an unreadable list the way the old closure did', async () => {
+        const stored = { ...davProfile, jianguoyunDavFolder: 'present' as const };
+        // A probe that fails for any reason but a cancel falls back to the stored field.
+        await expect(resolve('srv_dav', {
+            settle: async () => { throw new Error('vault locked'); },
+            loadProfiles: async () => [stored],
+        })).resolves.toBe(true);
+        // With no answer, a list that cannot be read counts as keeping the folder.
+        await expect(resolve('srv_dav', {
+            settle: async () => null,
+            loadProfiles: async () => { throw new Error('vault locked'); },
+        })).resolves.toBe(true);
+        // With no answer, a profile that is not in the list keeps nothing.
+        await expect(resolve('srv_missing', {
+            settle: async () => null,
+            loadProfiles: async () => [davProfile],
+        })).resolves.toBe(false);
+    });
+
+    it('keeps the folder when the list cannot be read, and follows a certain answer for a profile gone from it', async () => {
+        // Without the list an enabled binding cannot be ruled out (one turned
+        // on after the probe read its profile), so even "absent" keeps the
+        // folder as written.
+        const unreadable = async () => { throw new Error('vault locked'); };
+        await expect(resolve('srv_dav', { settle: async () => false, loadProfiles: unreadable }))
+            .resolves.toBe(true);
+        await expect(resolve('srv_dav', { settle: async () => true, loadProfiles: unreadable }))
+            .resolves.toBe(true);
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: unreadable }))
+            .resolves.toBe(true);
+        // A readable list without the profile: the certain answer decides.
+        await expect(resolve('srv_missing', { settle: async () => true, loadProfiles: async () => [davProfile] }))
+            .resolves.toBe(true);
+        await expect(resolve('srv_missing', { settle: async () => false, loadProfiles: async () => [davProfile] }))
+            .resolves.toBe(false);
+    });
+
+    it('reads the stored answer only for the endpoint the profile names', async () => {
+        // A stored "present" for /one/dav says nothing about a form that
+        // connects to /two/dav: with no probe answer (the backend gives none
+        // for another endpoint) the stored answer is not used there.
+        const stored = { ...davProfile, host: 'https://files.example.test/one/dav', jianguoyunDavFolder: 'present' as const };
+        const other = { host: 'https://files.example.test/two/dav', port: null, scheme: null, username: 'a@b.c' };
+        const same = { host: 'https://files.example.test/one/dav', port: null, scheme: null, username: 'a@b.c' };
+        const loadProfiles = async () => [stored];
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, other)).resolves.toBe(false);
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, { ...same, username: 'b@c.d' })).resolves.toBe(false);
+        // Without a scheme the port field chooses the service: another port
+        // is another endpoint, and a profile saved with no port is the
+        // connect's default 443.
+        const bare = { ...stored, host: 'files.example.test/one/dav', port: undefined } as unknown as ServerProfile;
+        const bareAt = (port: number) => connectEndpoint({ server: 'files.example.test/one/dav', port, username: 'a@b.c' });
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bare] }, bareAt(443))).resolves.toBe(true);
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bare] }, bareAt(8443))).resolves.toBe(false);
+        // With a scheme the URL names its own port: the field does not move it.
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [{ ...stored, port: 8443 } as ServerProfile] }, same)).resolves.toBe(true);
+        // The WebDAV scheme of a bare host chooses the service too: a form
+        // that connects over http does not read the answer saved for the
+        // https default, and an explicit https on 443 is that default.
+        const schemeAt = (webdavScheme: 'http' | 'https') =>
+            connectEndpoint({ server: 'files.example.test/one/dav', port: 443, username: 'a@b.c', options: { webdavScheme } });
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bare] }, schemeAt('http'))).resolves.toBe(false);
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bare] }, schemeAt('https'))).resolves.toBe(true);
+        // A port change with the scheme unchanged is another endpoint too:
+        // two non-default ports both read as `auto`, and an explicit https
+        // on 8443 is not the https default on 443.
+        const bareOn = (port: number) => ({ ...bare, port } as ServerProfile);
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bareOn(8443)] }, bareAt(8444))).resolves.toBe(false);
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bareOn(8443)] }, bareAt(8443))).resolves.toBe(true);
+        const httpsOn = (port: number) => connectEndpoint({ server: 'files.example.test/one/dav', port, username: 'a@b.c', options: { webdavScheme: 'https' } });
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bare] }, httpsOn(8443))).resolves.toBe(false);
+        // The case of the scheme and the host name is not another endpoint;
+        // the case of the path is.
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, { ...same, host: 'HTTPS://Files.Example.TEST/one/dav' })).resolves.toBe(true);
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, { ...same, host: 'https://files.example.test/ONE/dav' })).resolves.toBe(false);
+        // The same endpoint still reads it.
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, same)).resolves.toBe(true);
+        // An enabled binding keeps the folder whatever the endpoint.
+        const bound = { ...stored, aeroCryptOverlay: { enabled: true } } as unknown as ServerProfile;
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bound] }, other)).resolves.toBe(true);
+    });
+
+    it('reads an explicit default port as the omitted one, a non-default port as another endpoint', async () => {
+        const stored = { ...davProfile, jianguoyunDavFolder: 'present' as const };
+        const loadProfiles = async () => [stored];
+        // `https://host/dav` and `https://host:443/dav` open the same
+        // service, and so does a bare host on port 443 with https.
+        const explicit443 = { host: 'https://dav.jianguoyun.com:443/dav', port: null, scheme: null, username: 'a@b.c' };
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, explicit443)).resolves.toBe(true);
+        const bare443 = connectEndpoint({ server: 'dav.jianguoyun.com/dav', port: 443, username: 'a@b.c' });
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, bare443)).resolves.toBe(true);
+        // A non-default port is another endpoint, spelled or bare.
+        const explicit8443 = { host: 'https://dav.jianguoyun.com:8443/dav', port: null, scheme: null, username: 'a@b.c' };
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, explicit8443)).resolves.toBe(false);
+        const bare8443 = connectEndpoint({ server: 'dav.jianguoyun.com/dav', port: 8443, username: 'a@b.c' });
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, bare8443)).resolves.toBe(false);
+        // http's default is 80, not 443.
+        const http80 = { host: 'http://dav.jianguoyun.com:80/dav', port: null, scheme: null, username: 'a@b.c' };
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles }, http80)).resolves.toBe(false);
+    });
+
+    it('reads a settle that never answers as unknown at the limit, so the connect goes on', async () => {
+        vi.useFakeTimers();
+        try {
+            const stored = { ...davProfile, jianguoyunDavFolder: 'present' as const };
+            const pending = resolve('srv_dav', {
+                settle: () => new Promise<boolean | null>(() => {}),
+                loadProfiles: async () => [stored],
+            });
+            await vi.advanceTimersByTimeAsync(SETTLE_WAIT_LIMIT_MS);
+            // Unknown: the stored answer for this endpoint decides.
+            await expect(pending).resolves.toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('propagates a connect cancellation: the connect must not go on', async () => {
+        const loadProfiles = vi.fn(async () => [davProfile]);
+        await expect(resolve('srv_dav', {
+            settle: async () => { throw new Error(CONNECT_CANCELLED_MARKER); },
+            loadProfiles,
+        })).rejects.toThrow(CONNECT_CANCELLED_MARKER);
+        expect(loadProfiles).not.toHaveBeenCalled();
+    });
+});
+
 describe('profileScanRoot', () => {
     it('scans the root when the start folder is a legacy Nextcloud root, not the legacy path again', () => {
         expect(profileScanRoot('/remote.php/dav/files/alice/', 'murena', 'alice', 'https://murena.io', false)).toBe('/');
@@ -91,6 +318,33 @@ describe('profileScanRoot', () => {
         // Under a server URL without /dav, /dav is a folder of its own.
         expect(profileScanRoot('/dav/', 'jianguoyun', 'a@b.c', 'https://dav.jianguoyun.com', false)).toBe('/dav/');
         expect(profileScanRoot('', 'murena', 'alice', 'https://murena.io', false)).toBe('/');
+    });
+});
+
+describe('profileKeepsWrittenStartAt', () => {
+    // The used-storage scan of a live connection reads a saved profile's
+    // stored answer only when the profile names the endpoint that connection
+    // opened: a Quick Connect to the same bare host on another port matches
+    // the profile, but the answer is about the saved port's service.
+    const saved = {
+        host: 'files.example.test/dav', port: 8443, username: 'a@b.c',
+        jianguoyunDavFolder: 'present' as const, aeroCryptOverlay: undefined,
+    };
+    const live = (port: number) => connectEndpoint({ server: 'files.example.test/dav', port, username: 'a@b.c' });
+
+    it('scans the account root for a live connection to another port', () => {
+        expect(profileKeepsWrittenStartAt(saved, live(443))).toBe(false);
+        expect(profileScanRoot('/dav/', 'jianguoyun', 'a@b.c', saved.host, profileKeepsWrittenStartAt(saved, live(443)))).toBe('/');
+    });
+
+    it('scans the real dav folder for the endpoint the answer is about', () => {
+        expect(profileKeepsWrittenStartAt(saved, live(8443))).toBe(true);
+        expect(profileScanRoot('/dav/', 'jianguoyun', 'a@b.c', saved.host, profileKeepsWrittenStartAt(saved, live(8443)))).toBe('/dav/');
+    });
+
+    it('keeps the folder of an enabled binding whatever the endpoint', () => {
+        const bound = { ...saved, jianguoyunDavFolder: undefined, aeroCryptOverlay: { enabled: true } } as unknown as Parameters<typeof profileKeepsWrittenStartAt>[0];
+        expect(profileKeepsWrittenStartAt(bound, live(443))).toBe(true);
     });
 });
 
@@ -113,8 +367,9 @@ describe('the GUI connects', () => {
         expect(block).toMatch(new RegExp(
             `const ${start} = startAndScope\\(\\s*${template},\\s*null,\\s*${params}\\.providerId,\\s*${params}\\.username,\\s*${params}\\.server,\\s*${bound},\\s*\\)\\.start;`,
         ));
-        // The binding is read from the saved profile behind the connect.
-        expect(block).toMatch(new RegExp(`const ${bound} = await .*savedOverlayBound\\(${params}\\.savedServerId\\)`));
+        // The keep-written answer is resolved by the shared helper, which
+        // probes the saved profile's server before reading the profile list.
+        expect(block).toMatch(new RegExp(`${bound} = await .*resolveSavedKeepWritten\\(${params}\\.savedServerId`));
         expect(block).toContain(`buildProviderParams(${params}, ${start}`);
     });
 

@@ -72,19 +72,112 @@ pub fn resource_templates() -> Vec<Value> {
     })]
 }
 
+/// The saved profiles as the server last read them successfully, shared
+/// across requests so a failed live read can still report the last good
+/// view (marked stale) instead of falling back to the startup snapshot
+/// as if it were current (review on #1712, comments 4893376647 and
+/// 4893376634).
+pub struct ProfileView {
+    last_good: std::sync::Mutex<Option<Vec<Value>>>,
+}
+
+impl ProfileView {
+    pub fn new() -> Self {
+        Self {
+            last_good: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The saved profiles read now, or the last good ones when they cannot
+    /// be read (a vault closed since): the second return is `true` exactly
+    /// when the read failed and cached data is being shown, so callers can
+    /// mark it stale instead of reporting it as current. A successful read
+    /// becomes the new last-good view.
+    pub fn current(
+        &self,
+        snapshot: &[Value],
+        read: impl FnOnce() -> Result<Vec<Value>, String>,
+    ) -> (Vec<Value>, bool) {
+        match read() {
+            Ok(fresh) => {
+                *self
+                    .last_good
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fresh.clone());
+                (fresh, false)
+            }
+            Err(_) => {
+                let cached = self
+                    .last_good
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| snapshot.to_vec());
+                (cached, true)
+            }
+        }
+    }
+}
+
+impl Default for ProfileView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What a profile resource says about its own freshness: the live read
+/// outcome is the source of the status, and a failed live read is `stale`
+/// with a fixed sentence that claims only what the code can establish,
+/// never the raw vault error (which can carry paths and key names).
+fn profile_freshness(stale: bool) -> (&'static str, Value) {
+    if stale {
+        (
+            "stale",
+            json!("Profiles could not be read now; showing the last ones read."),
+        )
+    } else {
+        ("ok", Value::Null)
+    }
+}
+
 /// Read a resource by URI. Returns `Some((mime, text))` or `None` if not found.
+/// The profile resources read the saved profiles as they are now
+/// ([`ProfileView::current`]), so a value a connect changed since the server
+/// started (the start folder a Jianguoyun `dav` answer chooses) is the one
+/// reported, never the startup snapshot `profiles`.
 pub async fn read_resource(
     uri: &str,
+    view: &ProfileView,
     profiles: &[Value],
-    vault_error: &Option<String>,
+    _vault_error: &Option<String>,
     pool: &ConnectionPool,
 ) -> Option<(String, String)> {
+    read_resource_with_loader(uri, view, profiles, pool, &super::load_safe_profiles).await
+}
+
+/// [`read_resource`] with the profile loader injected, for tests that need
+/// the live read to fail and then succeed again (comment 4893376647).
+pub(crate) async fn read_resource_with_loader(
+    uri: &str,
+    view: &ProfileView,
+    profiles: &[Value],
+    pool: &ConnectionPool,
+    loader: &(dyn Fn() -> Result<Vec<Value>, String> + Sync),
+) -> Option<(String, String)> {
     let mime = "application/json".to_string();
+    let (current, stale) = if uri.starts_with("aeroftp://profiles") {
+        view.current(profiles, loader)
+    } else {
+        (profiles.to_vec(), false)
+    };
+    let profiles = current.as_slice();
+    let (status, error) = profile_freshness(stale);
 
     if uri == "aeroftp://profiles" {
         let text = serde_json::to_string_pretty(&json!({
-            "status": if vault_error.is_some() { "unavailable" } else { "ok" },
-            "error": vault_error,
+            "status": status,
+            "stale": stale,
+            "error": error,
             "profiles": profiles
                 .iter()
                 .map(profile_with_transfer_capabilities)
@@ -96,8 +189,9 @@ pub async fn read_resource(
 
     if uri == "aeroftp://profiles/status" {
         let text = serde_json::to_string_pretty(&json!({
-            "status": if vault_error.is_some() { "unavailable" } else { "ok" },
-            "error": vault_error,
+            "status": status,
+            "stale": stale,
+            "error": error,
             "count": profiles.len(),
         }))
         .unwrap_or_default();
@@ -126,10 +220,15 @@ pub async fn read_resource(
             .iter()
             .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id));
         return profile.map(|p| {
+            let mut detail = profile_with_transfer_capabilities(p);
+            if stale {
+                detail["stale"] = json!(true);
+                detail["status"] = json!(status);
+                detail["error"] = error;
+            }
             (
                 mime,
-                serde_json::to_string_pretty(&profile_with_transfer_capabilities(p))
-                    .unwrap_or_default(),
+                serde_json::to_string_pretty(&detail).unwrap_or_default(),
             )
         });
     }
@@ -260,6 +359,176 @@ fn profile_with_transfer_capabilities(profile: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A profile resource reports the start folder the saved profile opens
+    /// at now: read before a Jianguoyun `dav` answer is saved it is the
+    /// account root, read after it the real `dav` folder, though the server
+    /// started (and took its snapshot) before the answer (review on #1712).
+    #[tokio::test]
+    async fn a_profile_resource_reports_the_start_folder_saved_since_startup() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::resources::tests::a_profile_resource_reports_the_start_folder_saved_since_startup",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        let _guard = crate::user_partitions::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic mcp resource fixture").unwrap();
+        CredentialStore::unlock_with_master("synthetic mcp resource fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        let profile = json!({
+            "id": "srv_dav", "name": "dav", "protocol": "webdav", "providerId": "jianguoyun",
+            "host": "https://dav.jianguoyun.com/dav", "username": "a@b.c", "initialPath": "/dav/",
+        });
+        store
+            .store(
+                "config_server_profiles",
+                &serde_json::to_string(&vec![profile.clone()]).unwrap(),
+            )
+            .unwrap();
+        let snapshot = super::super::load_safe_profiles().unwrap();
+        let view = ProfileView::new();
+        let pool = ConnectionPool::new(1, std::time::Duration::from_secs(60));
+        let start_folder =
+            |text: String| serde_json::from_str::<Value>(&text).unwrap()["startFolder"].clone();
+        let read = || async {
+            read_resource("aeroftp://profiles/srv_dav", &view, &snapshot, &None, &pool)
+                .await
+                .unwrap()
+                .1
+        };
+        assert_eq!(start_folder(read().await), json!("/"));
+        assert_eq!(
+            crate::jianguoyun_dav_folder::record(&store, None, &profile, true),
+            Ok(crate::jianguoyun_dav_folder::Recorded::Written)
+        );
+        assert_eq!(start_folder(read().await), json!("/dav/"));
+        let list = read_resource("aeroftp://profiles", &view, &snapshot, &None, &pool)
+            .await
+            .unwrap()
+            .1;
+        assert_eq!(
+            serde_json::from_str::<Value>(&list).unwrap()["profiles"][0]["startFolder"],
+            json!("/dav/")
+        );
+        // A vault that cannot be read now leaves the last good view (the
+        // `/dav/` one just read), marked stale, not the startup snapshot.
+        let (stale_view, stale) = view.current(&snapshot, || Err("closed".to_string()));
+        assert!(stale);
+        assert_eq!(stale_view[0]["startFolder"], json!("/dav/"));
+        CredentialStore::clear_cache();
+    }
+
+    /// A failed live read after a successful refresh is reported stale, not
+    /// `status: ok` from the startup result, and leaks no raw vault error;
+    /// the next successful read is current again (review on #1712, comment
+    /// 4893376647).
+    #[tokio::test]
+    async fn a_failed_live_read_is_stale_not_ok_and_recovers() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::resources::tests::a_failed_live_read_is_stale_not_ok_and_recovers",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        let _guard = crate::user_partitions::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic mcp resource fixture").unwrap();
+        CredentialStore::unlock_with_master("synthetic mcp resource fixture", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        let profile = json!({
+            "id": "srv_dav", "name": "dav", "protocol": "webdav", "providerId": "jianguoyun",
+            "host": "https://dav.jianguoyun.com/dav", "username": "a@b.c", "initialPath": "/dav/",
+        });
+        store
+            .store(
+                "config_server_profiles",
+                &serde_json::to_string(&vec![profile.clone()]).unwrap(),
+            )
+            .unwrap();
+        let snapshot = super::super::load_safe_profiles().unwrap();
+        assert_eq!(snapshot[0]["startFolder"], json!("/"));
+        crate::jianguoyun_dav_folder::record(&store, None, &profile, true).unwrap();
+        let view = ProfileView::new();
+        let pool = ConnectionPool::new(1, std::time::Duration::from_secs(60));
+        // One loader whose answer the test switches: fresh, failing, fresh.
+        let mode = std::sync::atomic::AtomicU8::new(0);
+        macro_rules! read_with_mode {
+            ($uri:literal) => {{
+                let loader = || match mode.load(std::sync::atomic::Ordering::SeqCst) {
+                    1 => Err(
+                        "vault exploded at /home/someone/secret-vault.db key aerocrypt_overlay_pw_x"
+                            .to_string(),
+                    ),
+                    _ => super::super::load_safe_profiles(),
+                };
+                read_resource_with_loader($uri, &view, &snapshot, &pool, &loader)
+                    .await
+                    .unwrap()
+                    .1
+            }};
+        }
+
+        // Successful refresh to `/dav/`: current and ok.
+        let fresh = serde_json::from_str::<Value>(&read_with_mode!("aeroftp://profiles")).unwrap();
+        assert_eq!(fresh["status"], json!("ok"), "{fresh}");
+        assert_eq!(fresh["stale"], json!(false), "{fresh}");
+        assert_eq!(
+            fresh["profiles"][0]["startFolder"],
+            json!("/dav/"),
+            "{fresh}"
+        );
+
+        // Failed live read: stale, last good view, no raw vault error text.
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let stale_text = read_with_mode!("aeroftp://profiles");
+        let stale = serde_json::from_str::<Value>(&stale_text).unwrap();
+        assert_eq!(stale["status"], json!("stale"), "{stale}");
+        assert_eq!(stale["stale"], json!(true), "{stale}");
+        assert_eq!(
+            stale["error"],
+            json!("Profiles could not be read now; showing the last ones read."),
+            "{stale}"
+        );
+        assert_eq!(
+            stale["profiles"][0]["startFolder"],
+            json!("/dav/"),
+            "{stale}"
+        );
+        assert!(!stale_text.contains("vault exploded"), "{stale_text}");
+        assert!(!stale_text.contains("secret-vault"), "{stale_text}");
+        assert!(!stale_text.contains("aerocrypt_overlay_pw"), "{stale_text}");
+        let stale_status =
+            serde_json::from_str::<Value>(&read_with_mode!("aeroftp://profiles/status")).unwrap();
+        assert_eq!(stale_status["status"], json!("stale"), "{stale_status}");
+        assert_eq!(stale_status["stale"], json!(true), "{stale_status}");
+        assert_eq!(stale_status["count"], json!(1), "{stale_status}");
+
+        let detail =
+            serde_json::from_str::<Value>(&read_with_mode!("aeroftp://profiles/srv_dav")).unwrap();
+        assert_eq!(detail["stale"], true, "{detail}");
+        assert_eq!(detail["startFolder"], "/dav/");
+        assert!(!detail.to_string().contains("secret-vault"));
+
+        // Recovery: a successful read is ok and current again.
+        mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        let recovered =
+            serde_json::from_str::<Value>(&read_with_mode!("aeroftp://profiles")).unwrap();
+        assert_eq!(recovered["status"], json!("ok"), "{recovered}");
+        assert_eq!(recovered["stale"], json!(false), "{recovered}");
+        assert_eq!(recovered["error"], Value::Null, "{recovered}");
+        assert_eq!(
+            recovered["profiles"][0]["startFolder"],
+            json!("/dav/"),
+            "{recovered}"
+        );
+        let recovered_detail =
+            serde_json::from_str::<Value>(&read_with_mode!("aeroftp://profiles/srv_dav")).unwrap();
+        assert!(recovered_detail.get("stale").is_none());
+        assert_eq!(recovered_detail["startFolder"], "/dav/");
+        CredentialStore::clear_cache();
+    }
 
     #[test]
     fn capabilities_resource_includes_transfer_limits() {

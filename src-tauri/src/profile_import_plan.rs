@@ -525,13 +525,16 @@ const STORED_SECRET_FLAGS: [&str; 7] = [
 /// nothing about the backup. An overwrite keeps the stored value, which for
 /// `aeroCryptOverlay` is also the safe side: turning an overlay off by accident
 /// would upload plaintext into an encrypted folder.
-const OMITTED_WHEN_EMPTY: [&str; 6] = [
+const OMITTED_WHEN_EMPTY: [&str; 7] = [
     "publicUrlBase",
     "customIconUrl",
     "faviconUrl",
     "skipDeltaEligibilityPrompt",
     "aeroCryptOverlay",
     "persistModeCredentials",
+    // The Jianguoyun `dav` probe answer: a file that never asked the server
+    // carries it as null, which must not erase a stored "present"/"absent".
+    "jianguoyunDavFolder",
 ];
 
 /// Whether a stored SAS token can still open what `imported` points at. A service
@@ -1206,6 +1209,24 @@ mod tests {
             );
             assert_eq!(merged[flag], true, "{flag}");
         }
+    }
+
+    /// The Jianguoyun `dav` probe answer is a fact the export omits when the
+    /// server was never asked: a null in the file keeps the stored answer, a
+    /// real value in the file replaces it.
+    #[test]
+    fn overwrite_keeps_the_stored_jianguoyun_dav_answer_when_the_file_is_silent() {
+        let existing = json!({"id": "srv_a", "jianguoyunDavFolder": "present"});
+        let silent = json!({"id": "srv_a", "jianguoyunDavFolder": null});
+        assert_eq!(
+            overwrite_profile(&existing, &silent)["jianguoyunDavFolder"],
+            "present"
+        );
+        let absent = json!({"id": "srv_a", "jianguoyunDavFolder": "absent"});
+        assert_eq!(
+            overwrite_profile(&existing, &absent)["jianguoyunDavFolder"],
+            "absent"
+        );
     }
 
     /// An S3 overwrite that replaces credentials must not keep the old

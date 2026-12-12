@@ -2196,6 +2196,11 @@ impl ProfileListLock {
                 _file: file,
             });
         }
+        // Another writer holds the lock: this writer is about to wait.
+        #[cfg(test)]
+        if let Some(blocked) = PROFILE_LIST_LOCK_BLOCKED.lock().unwrap().take() {
+            blocked();
+        }
         let wait_for_it = || {
             let deadline = std::time::Instant::now() + wait;
             loop {
@@ -2846,7 +2851,7 @@ fn insert_profiles_with_dek(
         tracing::warn!("Profile names checked without the previous list: {e}");
         Vec::new()
     });
-    let (profiles, renamed) = crate::util::profile_name::unique_profile_names(&previous, profiles);
+    let (profiles, renamed) = settle_written_profiles(&previous, profiles);
     for r in &renamed {
         tracing::info!(
             "Profile {} saved as {:?}: {:?} is already another profile's name",
@@ -2857,6 +2862,22 @@ fn insert_profiles_with_dek(
     }
     insert_profile_rows(tx, root_secret, user_id, dek, &profiles)?;
     Ok(profiles)
+}
+
+/// What every write of a profile list stores, against the list it replaces:
+/// no two profiles of one name (the list being replaced decides who had a
+/// name first, `util::profile_name::unique_profile_names`), and no Jianguoyun
+/// `dav` answer a profile carried over from another endpoint
+/// (`jianguoyun_dav_folder::forget_moved_answers`). The partition write and
+/// the GUI's and the CLI's legacy-blob writes all store through it.
+pub fn settle_written_profiles(
+    previous: &[Value],
+    profiles: &[Value],
+) -> (Vec<Value>, Vec<crate::util::profile_name::RenamedProfile>) {
+    let (mut profiles, renamed) =
+        crate::util::profile_name::unique_profile_names(previous, profiles);
+    crate::jianguoyun_dav_folder::forget_moved_answers(previous, &mut profiles);
+    (profiles, renamed)
 }
 
 /// `user_id`'s rows replaced by `profiles`, as given. Production writes reach
@@ -9807,6 +9828,14 @@ fn clear_published_vault_record_standalone(
 #[cfg(test)]
 type DualWriteHook = RefCell<Option<Box<dyn FnOnce()>>>;
 
+/// Runs once when a writer finds [`ProfileListLock`] held by another and is
+/// about to wait for it, on whatever thread that writer runs (a runtime
+/// worker, unlike the thread-local [`DualWriteHook`]s). A test that holds
+/// the lock learns the exact moment another write blocks on it.
+#[cfg(test)]
+pub(crate) static PROFILE_LIST_LOCK_BLOCKED: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
 #[cfg(test)]
 thread_local! {
     /// Runs once on this thread in the next [`store_vault_then_mirror`],
@@ -12404,6 +12433,146 @@ pub(crate) fn read_legacy_server_profiles_blob(
     serde_json::from_str(&raw).map_err(|e| format!("Failed to parse profiles: {e}"))
 }
 
+/// The endpoint a GUI connect is about to open, sent with the settle request:
+/// the answer describes the stored profile the factory read, so it is
+/// returned only when that profile still names this endpoint.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettleEndpoint {
+    pub host: Option<String>,
+    pub port: Option<u64>,
+    /// The WebDAV scheme the connect uses (`http`, `https`, or none for the
+    /// default), as the GUI sends it in `tls_mode`.
+    #[serde(default)]
+    pub scheme: Option<String>,
+    pub username: Option<String>,
+}
+
+impl SettleEndpoint {
+    /// Whether `profile` names this endpoint: the same URL opened and user
+    /// ([`crate::jianguoyun_dav_folder::endpoint_of`]): a Quick Connect form
+    /// edited to another path, scheme or port, or a profile edited to another
+    /// server after the form was filled, does not.
+    pub fn describes(&self, profile: &Value) -> bool {
+        crate::jianguoyun_dav_folder::endpoint_of(profile)
+            == (
+                crate::jianguoyun_dav_folder::endpoint_url(
+                    self.host.as_deref(),
+                    self.port,
+                    self.scheme.as_deref(),
+                ),
+                self.username.as_deref(),
+            )
+    }
+
+    /// The settle's answer for this endpoint: the answer probed for
+    /// `settled_profile` when that profile names this endpoint, else None.
+    pub fn answer(&self, settled_profile: &Value, settled: Option<bool>) -> Option<bool> {
+        settled.filter(|_| self.describes(settled_profile))
+    }
+}
+
+/// Ask the server once whether the Jianguoyun account behind
+/// `saved_server_id` has a real top-level `dav` folder and record the answer
+/// in the profile (`jianguoyun_dav_folder`), so the start-folder readers keep
+/// a real one as written. The GUI calls it before reading the start folder
+/// of a saved connect. `Ok(None)` when the profile does not match the probe
+/// rule, so no connection is opened for it, and when the profile the probe
+/// ran for no longer names `expected_endpoint`: that answer is recorded for
+/// the profile but says nothing about the endpoint this connect opens.
+///
+/// The command captures the active account once, before its gate read, and
+/// the probe runs under that account
+/// (`mcp::pool::create_provider_from_vault_for_account`): the profile read,
+/// the credentials, the short-lived probe provider and the record all belong
+/// to it, even when another account becomes active meanwhile (T1/T9).
+#[tauri::command]
+pub async fn settle_saved_jianguoyun_dav_folder(
+    saved_server_id: String,
+    expected_endpoint: SettleEndpoint,
+    connect_token: Option<String>,
+    cancel_registry: tauri::State<'_, crate::provider_commands::ConnectionCancelRegistry>,
+) -> Result<Option<bool>, String> {
+    let store = CredentialStore::from_cache().ok_or_else(|| "STORE_NOT_READY".to_string())?;
+    let user_id = cli_get_active_user(&store)?.map(|user| user.id);
+    settle_saved_under(
+        &store,
+        user_id,
+        saved_server_id,
+        expected_endpoint,
+        cancel_registry.inner(),
+        connect_token.as_deref(),
+    )
+    .await
+}
+
+/// [`settle_saved_jianguoyun_dav_folder`] under `user_id`, the account
+/// captured before the gate read: the probe reads the profile and its
+/// credentials from that account and records the answer there, even when
+/// another account becomes active meanwhile (`None`, no account, is
+/// [`LEGACY_ONLY_ACCOUNT`]).
+pub(crate) async fn settle_saved_under(
+    store: &CredentialStore,
+    user_id: Option<i64>,
+    saved_server_id: String,
+    expected_endpoint: SettleEndpoint,
+    cancel_registry: &crate::provider_commands::ConnectionCancelRegistry,
+    connect_token: Option<&str>,
+) -> Result<Option<bool>, String> {
+    let account = user_id.unwrap_or(LEGACY_ONLY_ACCOUNT);
+    let profiles = mcp_list_server_profiles(store, Some(account))?;
+    let profile = profiles
+        .iter()
+        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(saved_server_id.as_str()))
+        .cloned()
+        .ok_or_else(|| format!("Profile '{saved_server_id}' not found"))?;
+    if !crate::jianguoyun_dav_folder::needs_probe(&profile) {
+        return Ok(None);
+    }
+    // The factory builds (but does not connect) the real provider on the
+    // settled start folder; only its probe answer is needed here, and the
+    // unconnected provider is dropped.
+    settle_detached(cancel_registry, connect_token, SETTLE_WAIT, async move {
+        let (_provider, _, _, _, settled_profile, _, settled) =
+            crate::mcp::pool::create_provider_from_vault_for_account(&saved_server_id, account)
+                .await?;
+        Ok(expected_endpoint.answer(&settled_profile, settled))
+    })
+    .await
+}
+
+/// How long the GUI connect waits for its settle: the probe's own budget
+/// (`jianguoyun_dav_folder::PROBE_DEADLINE`, connection and `stat`) plus
+/// room for the profile read and an uncontended answer write.
+pub(crate) const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Runs the settle on a task of its own and waits for it under the connect
+/// token, at most `wait`: an Escape ends the wait at once, and so does the
+/// limit (as an unknown answer, `Ok(None)`, so the current rule decides),
+/// even while the answer's write waits for the profile-list lock (up to a
+/// minute, on its own thread); the write goes on on that thread and lands
+/// if the lock frees while the app still runs, as the answer is certain;
+/// otherwise the next connect asks again. The task is spawned inside the guarded future,
+/// so a connect cancelled before it registered (an Escape that arrived
+/// first) never starts the probe at all.
+pub(crate) async fn settle_detached<F>(
+    cancel_registry: &crate::provider_commands::ConnectionCancelRegistry,
+    connect_token: Option<&str>,
+    wait: std::time::Duration,
+    settle: F,
+) -> Result<Option<bool>, String>
+where
+    F: std::future::Future<Output = Result<Option<bool>, String>> + Send + 'static,
+{
+    crate::provider_commands::run_cancellable_connect(cancel_registry, connect_token, async move {
+        match tokio::time::timeout(wait, tokio::spawn(settle)).await {
+            Ok(joined) => joined.map_err(|e| format!("Jianguoyun dav probe task failed: {e}"))?,
+            Err(_) => Ok(None),
+        }
+    })
+    .await
+}
+
 /// CLI bridge: read a credential preferring the per-user store and falling back
 /// to the legacy vault (MUV-2 rollout net). MUV-3 points the CLI's credential
 /// resolution at this.
@@ -13656,7 +13825,7 @@ fn store_legacy_server_profiles_at(
     } else {
         profiles
     };
-    let (stored, _) = crate::util::profile_name::unique_profile_names(&held, &to_store);
+    let (stored, _) = settle_written_profiles(&held, &to_store);
     // The account the read was bound to must still be the active one: an
     // active account that is not it, including one that appeared after an
     // account-free read, refuses the write before any key is touched. The
@@ -14365,6 +14534,176 @@ pub(crate) fn wait_for_the_session_without_reserving<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    /// Escape ends a settle whose answer's write waits for the profile-list
+    /// lock: the write waits as `ProfileListLock::acquire_within` does (a
+    /// blocking wait on a runtime worker, `block_in_place`), and the cancel
+    /// returns well before that wait is over (review on #1712).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn escape_ends_a_settle_whose_record_waits_for_the_profile_list_lock() {
+        let registry =
+            std::sync::Arc::new(crate::provider_commands::ConnectionCancelRegistry::default());
+        let canceller = registry.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            canceller.cancel("settle-token");
+        });
+        let started = std::time::Instant::now();
+        let outcome =
+            super::settle_detached(&registry, Some("settle-token"), super::SETTLE_WAIT, async {
+                tokio::task::block_in_place(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(4))
+                });
+                Ok(Some(true))
+            })
+            .await;
+        assert_eq!(
+            outcome,
+            Err(crate::provider_commands::CONNECT_CANCELLED.to_string())
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the cancel waited for the write: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The GUI wait ends at its limit as an unknown answer, and the settle
+    /// still finishes in the background: a certain answer whose write waits
+    /// on another writer is not lost, and the connect does not wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_settle_past_its_wait_reads_as_unknown_and_still_finishes() {
+        let registry = crate::provider_commands::ConnectionCancelRegistry::default();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let started = tokio::time::Instant::now();
+        let outcome = super::settle_detached(
+            &registry,
+            Some("slow-token"),
+            std::time::Duration::from_secs(1),
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let _ = done_tx.send(());
+                Ok(Some(true))
+            },
+        )
+        .await;
+        assert_eq!(outcome, Ok(None));
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(1));
+        done_rx
+            .await
+            .expect("the settle finished in the background");
+    }
+
+    /// An Escape that arrived before the settle registered (the registry
+    /// keeps it as an early cancel) ends the settle before it starts: the
+    /// probe never opens a connection and never writes an answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settle_cancelled_before_it_registers_never_starts() {
+        let registry = crate::provider_commands::ConnectionCancelRegistry::default();
+        registry.cancel("early-token");
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = started.clone();
+        let outcome = super::settle_detached(
+            &registry,
+            Some("early-token"),
+            super::SETTLE_WAIT,
+            async move {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Some(true))
+            },
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            Err(crate::provider_commands::CONNECT_CANCELLED.to_string())
+        );
+        // Give a task that was spawned anyway the time to run.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !started.load(std::sync::atomic::Ordering::SeqCst),
+            "the settle ran after an early cancel"
+        );
+    }
+
+    /// The settle answer is returned only for the endpoint the connect opens.
+    #[test]
+    fn a_settle_answer_describes_only_the_endpoint_it_was_probed_for() {
+        let profile = serde_json::json!({
+            "host": "https://dav.jianguoyun.com/dav",
+            "port": 443,
+            "username": "user@example.test",
+        });
+        let endpoint = |host: &str, username: &str| super::SettleEndpoint {
+            host: Some(host.to_string()),
+            port: Some(443),
+            scheme: None,
+            username: Some(username.to_string()),
+        };
+        assert!(
+            endpoint("https://dav.jianguoyun.com/dav", "user@example.test").describes(&profile)
+        );
+        assert!(
+            !endpoint("https://dav.jianguoyun.com/two/dav", "user@example.test")
+                .describes(&profile)
+        );
+        assert!(
+            !endpoint("https://dav.jianguoyun.com/dav", "other@example.test").describes(&profile)
+        );
+        assert!(!super::SettleEndpoint {
+            host: None,
+            port: None,
+            scheme: None,
+            username: None
+        }
+        .describes(&profile));
+        // The scheme and the host name are case-insensitive: a connect that
+        // spells them otherwise opens the same URL. The path is not.
+        assert!(
+            endpoint("HTTPS://DAV.Jianguoyun.com/dav", "user@example.test").describes(&profile)
+        );
+        assert!(
+            !endpoint("https://dav.jianguoyun.com/DAV", "user@example.test").describes(&profile)
+        );
+        // A URL with a scheme names its own port: the port field does not
+        // move the endpoint (the connection ignores it).
+        assert!(super::SettleEndpoint {
+            host: Some("https://dav.jianguoyun.com/dav".to_string()),
+            port: Some(8443),
+            scheme: Some("http".to_string()),
+            username: Some("user@example.test".to_string()),
+        }
+        .describes(&profile));
+        // Without a scheme it does: another port is another service, and a
+        // profile saved with no port is the connect's default 443.
+        let bare = serde_json::json!({
+            "host": "dav.jianguoyun.com/dav",
+            "username": "user@example.test",
+        });
+        let bare_endpoint = |port: u64, scheme: Option<&str>| super::SettleEndpoint {
+            host: Some("dav.jianguoyun.com/dav".to_string()),
+            port: Some(port),
+            scheme: scheme.map(str::to_string),
+            username: Some("user@example.test".to_string()),
+        };
+        assert!(bare_endpoint(443, None).describes(&bare));
+        assert!(!bare_endpoint(8443, None).describes(&bare));
+        // So does the scheme: the default on 443 is https, so an explicit
+        // https is the same URL and http is another service.
+        assert!(bare_endpoint(443, Some("https")).describes(&bare));
+        assert!(!bare_endpoint(443, Some("http")).describes(&bare));
+        let mut bare_http = bare.clone();
+        bare_http["options"] = serde_json::json!({ "webdavScheme": "http" });
+        assert!(bare_endpoint(443, Some("http")).describes(&bare_http));
+        assert!(!bare_endpoint(443, None).describes(&bare_http));
+        // The probe's answer for that profile reaches only a connect to it.
+        let same = endpoint("https://dav.jianguoyun.com/dav", "user@example.test");
+        let other = endpoint("https://dav.jianguoyun.com/two/dav", "user@example.test");
+        assert_eq!(same.answer(&profile, Some(true)), Some(true));
+        assert_eq!(same.answer(&profile, Some(false)), Some(false));
+        assert_eq!(other.answer(&profile, Some(true)), None);
+        assert_eq!(other.answer(&profile, Some(false)), None);
+        assert_eq!(same.answer(&profile, None), None);
+    }
+
     use super::*;
     use rusqlite::params;
     use serde_json::json;
@@ -14461,6 +14800,133 @@ mod tests {
         let mut permissions = std::fs::metadata(path).unwrap().permissions();
         permissions.set_readonly(false);
         std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    /// The GUI's legacy-store write settles its list as the partition does:
+    /// a profile edited to another server URL is stored without the
+    /// Jianguoyun `dav` answer about the old one (review on #1712).
+    #[test]
+    fn a_legacy_store_write_that_moves_the_endpoint_drops_the_dav_answer() {
+        let _env = crate::test_env::lock();
+        let _guard = test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _root = LegacyStoreDataRoot::new(dir.path());
+        let (db, _account_a, account_b) = readonly_active_account_db(&test_root());
+        let vault_path = dir.path().join("vault.db");
+        CredentialStore::write_test_vault(&vault_path, &test_root());
+        CredentialStore::cache_vault(vault_path.clone(), test_root());
+        let store = CredentialStore::from_verified_key(&vault_path, &test_root());
+        let profile = |host: &str| {
+            json!({"id": "srv_dav", "name": "Dav", "providerId": "jianguoyun",
+                   "host": host, "username": "a@b.c", "jianguoyunDavFolder": "present"})
+        };
+        let held = vec![profile("https://files.example.test/one/dav")];
+        store
+            .store(LEGACY_PROFILES_BLOB, &serde_json::to_string(&held).unwrap())
+            .unwrap();
+        let written = store_legacy_server_profiles_at(
+            &store,
+            &db,
+            vec![profile("https://files.example.test/two/dav")],
+            Some(held),
+            Some(account_b),
+            None,
+        );
+        let blob = store.get(LEGACY_PROFILES_BLOB).unwrap();
+        restore_write_bit(&db);
+        CredentialStore::clear_cache();
+        let written = written.unwrap();
+        assert!(
+            written[0].get("jianguoyunDavFolder").is_none(),
+            "{}",
+            written[0]
+        );
+        let stored: Vec<Value> = serde_json::from_str(&blob).unwrap();
+        assert!(
+            stored[0].get("jianguoyunDavFolder").is_none(),
+            "{}",
+            stored[0]
+        );
+    }
+
+    /// The GUI edit `https://files.example.test/one/dav` to
+    /// `files.example.test/one/dav` on port 443 opens the same WebDAV
+    /// endpoint, so the stored `dav` answer stays and an uncertain probe
+    /// still opens the real `/dav/` folder; a port that really moves the
+    /// endpoint (8443) still drops it (review on #1712).
+    #[test]
+    fn a_legacy_store_write_to_an_equal_default_port_spelling_keeps_the_dav_answer() {
+        let _env = crate::test_env::lock();
+        let _guard = test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _root = LegacyStoreDataRoot::new(dir.path());
+        let (db, _account_a, account_b) = readonly_active_account_db(&test_root());
+        let vault_path = dir.path().join("vault.db");
+        CredentialStore::write_test_vault(&vault_path, &test_root());
+        CredentialStore::cache_vault(vault_path.clone(), test_root());
+        let store = CredentialStore::from_verified_key(&vault_path, &test_root());
+        let profile = |id: &str, host: &str, port: Option<u64>| {
+            let mut p = json!({"id": id, "name": "Dav", "providerId": "jianguoyun",
+                   "protocol": "webdav", "host": host, "username": "a@b.c",
+                   "initialPath": "/dav/", "jianguoyunDavFolder": "present"});
+            if let Some(port) = port {
+                p["port"] = json!(port);
+            }
+            p
+        };
+        let held = vec![
+            profile("srv_dav", "https://files.example.test/one/dav", None),
+            profile("srv_dav2", "https://files.example.test/two/dav", None),
+        ];
+        store
+            .store(LEGACY_PROFILES_BLOB, &serde_json::to_string(&held).unwrap())
+            .unwrap();
+        // The GUI edit: the scheme URL becomes a bare host on the default
+        // port for one profile, on a real other port for the other.
+        let written = store_legacy_server_profiles_at(
+            &store,
+            &db,
+            vec![
+                profile("srv_dav", "files.example.test/one/dav", Some(443)),
+                profile("srv_dav2", "files.example.test/two/dav", Some(8443)),
+            ],
+            Some(held),
+            Some(account_b),
+            None,
+        );
+        let blob = store.get(LEGACY_PROFILES_BLOB).unwrap();
+        restore_write_bit(&db);
+        CredentialStore::clear_cache();
+        let written = written.unwrap();
+        assert_eq!(
+            written[0].get("jianguoyunDavFolder"),
+            Some(&json!("present")),
+            "{}",
+            written[0]
+        );
+        // An uncertain probe keeps the written start: the profile still
+        // opens the real `/dav/` folder.
+        assert_eq!(
+            crate::profile_loader::profile_start_and_scope(&written[0]).start,
+            "/dav/"
+        );
+        assert!(
+            written[1].get("jianguoyunDavFolder").is_none(),
+            "{}",
+            written[1]
+        );
+        let stored: Vec<Value> = serde_json::from_str(&blob).unwrap();
+        assert_eq!(
+            stored[0].get("jianguoyunDavFolder"),
+            Some(&json!("present")),
+            "{}",
+            stored[0]
+        );
+        assert!(
+            stored[1].get("jianguoyunDavFolder").is_none(),
+            "{}",
+            stored[1]
+        );
     }
 
     /// The legacy-store write is bound to the account its read captured:
@@ -16405,6 +16871,53 @@ mod tests {
         );
         assert!(deleted.borrow().is_empty());
         assert!(private_tokens_aligned(&conn, owner).unwrap());
+    }
+
+    /// A saved profile edited to another server URL is stored without the
+    /// Jianguoyun `dav` answer about the old one; a write that keeps the
+    /// endpoint keeps the answer (review on #1712).
+    #[test]
+    fn a_profile_write_that_moves_the_endpoint_drops_the_dav_answer() {
+        let _guard = test_lock();
+        let mut conn = migrated_conn(1);
+        let root = test_root();
+        let user = create_passphrase_less_user(&mut conn, &root, "Dav", None, None).unwrap();
+        clear_user_session();
+        let profile = |host: &str| {
+            json!({"id": "srv_dav", "name": "Dav", "protocol": "webdav", "providerId": "jianguoyun",
+                   "host": host, "port": 443, "username": "a@b.c", "initialPath": "/dav/",
+                   "jianguoyunDavFolder": "present"})
+        };
+        let one = "https://files.example.test/one/dav";
+        replace_server_profiles_for(&mut conn, &root, user.id, &[profile(one)]).unwrap();
+        let kept = list_server_profiles_for(&conn, &root, user.id).unwrap();
+        assert_eq!(kept[0]["jianguoyunDavFolder"], "present");
+        // An import overwrite of the same target that respells only the
+        // case of the scheme and host name (`profile_import_plan::same_target`
+        // reads it as the same server) keeps the answer through the write.
+        let respelled = crate::profile_import_plan::overwrite_profile(
+            &kept[0],
+            &profile("HTTPS://FILES.example.test/one/dav"),
+        );
+        assert!(crate::profile_import_plan::same_target(
+            &kept[0], &respelled
+        ));
+        replace_server_profiles_for(&mut conn, &root, user.id, &[respelled]).unwrap();
+        let kept = list_server_profiles_for(&conn, &root, user.id).unwrap();
+        assert_eq!(kept[0]["jianguoyunDavFolder"], "present", "{}", kept[0]);
+        replace_server_profiles_for(
+            &mut conn,
+            &root,
+            user.id,
+            &[profile("https://files.example.test/two/dav")],
+        )
+        .unwrap();
+        let moved = list_server_profiles_for(&conn, &root, user.id).unwrap();
+        assert!(
+            moved[0].get("jianguoyunDavFolder").is_none(),
+            "{}",
+            moved[0]
+        );
     }
 
     /// A private-token row the alignment inserted follows the vault chain a

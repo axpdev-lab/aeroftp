@@ -115,6 +115,10 @@ pub(crate) struct OpenedCloudProvider {
     /// before any folder was placed; `None` for the providers that log in
     /// through an app (OAuth), which have no starting folder to place.
     pub endpoint: Option<String>,
+    /// Where an old-preset Jianguoyun profile opens for this run
+    /// ([`dav_folder_target`]): a baseline made in the other folder is never
+    /// reused. `None` for every other connection.
+    pub dav_folder: Option<crate::sync::DavFolderTarget>,
 }
 
 impl OpenedCloudProvider {
@@ -746,7 +750,9 @@ pub(crate) fn resolve_scheduler_profile(
 /// and the overlay anchor with (`profile_loader::start_and_scope`): on a
 /// profile URL that already ends in that root, the root as written doubled
 /// it in every request. The identity keeps the folder as saved
-/// (`identity_root`), so no index of such a profile starts over.
+/// (`identity_root`), so no index of such a profile starts over, except
+/// where the Jianguoyun `dav` probe answer moves the data path between two
+/// folders: there the identity names the settled root.
 pub(crate) fn profile_root(profile: &serde_json::Value) -> Result<String, String> {
     // No trim: the session opens the space as part of the folder name
     // (#1523, `549820d79`; #1449), so `" /var/www "` is a different folder
@@ -754,17 +760,25 @@ pub(crate) fn profile_root(profile: &serde_json::Value) -> Result<String, String
     // (`profile_overlay_scope`). Trimming here named a folder the connect
     // never opened.
     let folder = filled_starting_folder(profile)?;
+    Ok(placed_root(&settled_start(profile, &folder), profile))
+}
+
+/// The folder `start_and_scope` gives the profile's filled start folder,
+/// with the profile's keep-written answer (`keeps_written_start`): the root
+/// the connect opens (`profile_root`) and the one the identity names where
+/// the data path follows it (`identity_root`). The Jianguoyun `dav` probe
+/// answer moves it between `/` and `/dav/`.
+fn settled_start(profile: &serde_json::Value, folder: &str) -> String {
     let text = |key: &str| profile.get(key).and_then(|v| v.as_str()).unwrap_or("");
-    let start = crate::profile_loader::start_and_scope(
-        &folder,
+    crate::profile_loader::start_and_scope(
+        folder,
         "",
         text("providerId"),
         text("username"),
         text("host"),
-        crate::profile_loader::profile_overlay_bound(profile),
+        crate::jianguoyun_dav_folder::keeps_written_start(profile),
     )
-    .start;
-    Ok(placed_root(&start, profile))
+    .start
 }
 
 /// The root an AeroCloud identity carries where the session placed no
@@ -782,14 +796,122 @@ pub(crate) fn profile_root(profile: &serde_json::Value) -> Result<String, String
 /// against the other. Pinned by `identity_root_follows_the_data_path`.
 fn identity_root(profile: &serde_json::Value, remote_folder: &str) -> Result<String, String> {
     let folder = filled_starting_folder(profile)?;
-    Ok(
-        if remote_folder_is_root_independent(remote_folder, profile) {
-            placed_root(folder.trim(), profile)
-        } else {
-            placed_root(&folder, profile)
-        },
-    )
+    // The identity keeps the folder as saved (#1628), so an index made
+    // before the start-folder rule does not start over. The one exception is
+    // an old-preset Jianguoyun profile the `dav` probe applies to
+    // (`jianguoyun_dav_folder::needs_probe`): its answer moves the data path
+    // between `/` and `/dav/`, so the identity names the settled root
+    // (`settled_start`, as `profile_root` reads it) and a baseline made for
+    // one folder is never planned against the other.
+    let probed = crate::jianguoyun_dav_folder::needs_probe(profile);
+    let start = if probed {
+        settled_start(profile, &folder)
+    } else {
+        folder
+    };
+    let root = if remote_folder_is_root_independent(remote_folder, profile) {
+        placed_root(start.trim(), profile)
+    } else {
+        placed_root(&start, profile)
+    };
+    // Before the probe such a profile opened the account root under the
+    // identity of the written `/dav/`; with a "present" answer it opens the
+    // real `dav` folder, whose plain root would be that same `/dav/`. The
+    // mark keeps every probed identity apart from those earlier ones, so a
+    // baseline made for the account root never plans the `dav` folder.
+    Ok(if probed {
+        format!("{root}{SETTLED_DAV_IDENTITY_MARK}")
+    } else {
+        root
+    })
 }
+
+/// Where a saved profile the Jianguoyun `dav` probe applies to
+/// (`jianguoyun_dav_folder::needs_probe`) opens: the folder its settled
+/// answer opens (`settled_start`, as `profile_root` reads it), and the one it
+/// opened before the probe existed, with no answer stored. `None` for any
+/// other profile, and for one whose start folder cannot be filled (its
+/// connect is refused first).
+fn dav_folder_target(profile: &serde_json::Value) -> Option<crate::sync::DavFolderTarget> {
+    if !crate::jianguoyun_dav_folder::needs_probe(profile) {
+        return None;
+    }
+    let folder = filled_starting_folder(profile).ok()?;
+    let mut unanswered = profile.clone();
+    if let Some(fields) = unanswered.as_object_mut() {
+        fields.remove(crate::jianguoyun_dav_folder::FIELD);
+    }
+    Some(crate::sync::DavFolderTarget {
+        opened: settled_start(profile, &folder),
+        before_probe: settled_start(&unanswered, &folder),
+    })
+}
+
+/// The saved profile as the login a connection actually authenticates with
+/// may read it (review on #1712): the stored Jianguoyun `dav` answer belongs
+/// to the account the profile names, so when the effective login (the
+/// username of the structured credential, `profile_creds`) differs from the
+/// profile's `username`, the answer is dropped and every placement,
+/// identity and history rule reads the profile as if no answer had been
+/// stored (the account root a plain legacy profile opened before the probe
+/// existed). A matching login keeps the answer untouched.
+fn profile_with_answer_for_login(
+    profile: &serde_json::Value,
+    effective_login: &str,
+) -> serde_json::Value {
+    let saved = profile
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if saved == effective_login {
+        return profile.clone();
+    }
+    let mut adjusted = profile.clone();
+    if let Some(fields) = adjusted.as_object_mut() {
+        fields.remove(crate::jianguoyun_dav_folder::FIELD);
+    }
+    adjusted
+}
+
+/// A GUI save uses the pinned connection's start folder. Only the profile's
+/// eligibility and written spelling matter here. A later probe can change
+/// its saved answer in either direction without moving the open connection.
+pub(crate) fn gui_dav_folder_binding(
+    config: Option<&ProviderConfig>,
+    profile_id: Option<&str>,
+) -> Option<String> {
+    let config = config?;
+    if config.provider_type != ProviderType::WebDav {
+        return None;
+    }
+    let id = profile_id.map(str::trim).filter(|id| !id.is_empty())?;
+    let store = credential_store::CredentialStore::from_cache()?;
+    let profiles = crate::user_partitions::mcp_list_server_profiles(&store, None).ok()?;
+    let profile = profiles
+        .iter()
+        .find(|candidate| candidate.get("id").and_then(|v| v.as_str()) == Some(id))?;
+    live_dav_folder(profile, config.initial_path.as_deref())
+}
+
+/// Match the spelling used by `dav_folder_target`. An unset root opens the
+/// account root. Keep an unexpected path distinct from both valid baselines.
+fn live_dav_folder(profile: &serde_json::Value, live: Option<&str>) -> Option<String> {
+    if !crate::jianguoyun_dav_folder::needs_probe(profile) {
+        return None;
+    }
+    let written = filled_starting_folder(profile).ok()?;
+    let live = live.unwrap_or("/");
+    Some(match live.trim_end_matches('/') {
+        "" => "/".to_string(),
+        path if path == written.trim_end_matches('/') => written,
+        _ => live.to_string(),
+    })
+}
+
+/// Appended to the identity root of a profile the Jianguoyun `dav` probe
+/// applies to ([`identity_root`]). Never a path: the identity root only
+/// feeds the AeroCloud identity digest.
+const SETTLED_DAV_IDENTITY_MARK: &str = "#jianguoyun-dav-settled";
 
 /// Whether `remote_folder` names a folder the root does not place, as `cd`
 /// resolves it after the root is entered: an absolute path, or on a
@@ -1135,6 +1257,11 @@ fn direct_provider_config(
             &mut creds.password,
         );
     }
+    // One login's saved Jianguoyun `dav` answer never places another login:
+    // every later read of this profile (root, identity, folder binding)
+    // sees the answer only when the credential actually logs in as the
+    // profile's user (review on #1712).
+    let profile = profile.map(|profile| profile_with_answer_for_login(&profile, &creds.username));
 
     // Parse host and embedded port from server field
     // CloudPanel may save "host:port" or "host/path:port" concatenated
@@ -1295,6 +1422,7 @@ async fn create_via_factory(
             .and_then(|v| v.as_str())
             .map(str::to_string),
         endpoint: Some(endpoint),
+        dav_folder: profile.as_ref().and_then(dav_folder_target),
     })
 }
 
@@ -1400,6 +1528,7 @@ async fn open_yandex_oauth(
         account: None,
         profile_id: Some(profile_id.to_string()).filter(|id| !id.trim().is_empty()),
         endpoint: None,
+        dav_folder: None,
     })
 }
 
@@ -1508,6 +1637,7 @@ fn opened_oauth(provider: Box<dyn StorageProvider>, app: &OAuthApp) -> OpenedClo
         account: None,
         profile_id: Some(app.profile_id.clone()).filter(|id| !id.trim().is_empty()),
         endpoint: None,
+        dav_folder: None,
     }
 }
 
@@ -1652,6 +1782,36 @@ async fn create_fourshared(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_gui_binding_follows_the_folder_the_live_connection_opened() {
+        let mut profile = serde_json::json!({
+            "protocol": "webdav", "providerId": "jianguoyun",
+            "host": "https://dav.jianguoyun.com/dav", "initialPath": "/dav/",
+        });
+        for answer in [None, Some("absent"), Some("present")] {
+            if let Some(value) = answer {
+                profile[crate::jianguoyun_dav_folder::FIELD] = value.into();
+            }
+            for (live, expected) in [
+                (Some("/"), "/"),
+                (None, "/"),
+                (Some("/dav/"), "/dav/"),
+                (Some("/dav"), "/dav/"),
+                (Some("/other/"), "/other/"),
+                (Some("/dav "), "/dav "),
+            ] {
+                assert_eq!(
+                    live_dav_folder(&profile, live).as_deref(),
+                    Some(expected),
+                    "{answer:?} {live:?}"
+                );
+            }
+        }
+        profile["initialPath"] = "/dav/projects".into();
+        assert_eq!(live_dav_folder(&profile, Some("/dav/projects")), None);
+    }
+
     use super::*;
     use crate::providers::{ProviderError, RemoteEntry};
 
@@ -3654,6 +3814,51 @@ mod tests {
         }
     }
 
+    /// The Jianguoyun `dav` probe answer moves the folder the connect opens
+    /// (`profile_root`): with no answer or "absent" an old-preset profile
+    /// opens the account root `/`, with "present" it opens `/dav/`. The
+    /// identity must move with the data path, or a sync baseline made for
+    /// one folder is planned against the other under the same identity.
+    #[test]
+    fn identity_root_follows_the_settled_dav_answer() {
+        let profile = |answer: Option<&str>| {
+            let mut profile = serde_json::json!({
+                "providerId": "jianguoyun",
+                "protocol": "webdav",
+                "host": "https://dav.jianguoyun.com/dav",
+                "username": "a@b.c",
+                "initialPath": "/dav/",
+            });
+            if let Some(answer) = answer {
+                profile["jianguoyunDavFolder"] = serde_json::json!(answer);
+            }
+            profile
+        };
+        for remote in ["backup", "/cloud/", "/"] {
+            let unknown = identity_root(&profile(None), remote).unwrap();
+            let absent = identity_root(&profile(Some("absent")), remote).unwrap();
+            let present = identity_root(&profile(Some("present")), remote).unwrap();
+            assert_eq!(unknown, absent, "{remote}: no answer reads as absent");
+            assert_ne!(unknown, present, "{remote}: the answer moves the data path");
+            // Each identity names the root `profile_root` opens for that
+            // answer, marked as settled.
+            let mark = SETTLED_DAV_IDENTITY_MARK;
+            let root = |answer| profile_root(&profile(answer)).unwrap();
+            assert_eq!(unknown, format!("{}{mark}", root(None)), "{remote}");
+            assert_eq!(
+                present,
+                format!("{}{mark}", root(Some("present"))),
+                "{remote}"
+            );
+            // Before the probe the identity was the written `/dav/` while
+            // the data path was the account root: no settled identity is
+            // that one, so an account-root baseline never plans `/dav/`.
+            for settled in [&unknown, &present] {
+                assert_ne!(settled.as_str(), "/dav/", "{remote}");
+            }
+        }
+    }
+
     /// The cases of `src/shared/username-template-cases.json`, which the
     /// frontend's `resolveUsernameTemplate` and the setup wizard pass too:
     /// both sides insert the user name into the same folder name.
@@ -4143,6 +4348,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The saved answer that the account has a real top-level `dav` folder
+    /// keeps `/dav` as the AeroCloud root too, the same reading the connect
+    /// gets; "absent" and a missing answer read the old-preset root.
+    #[test]
+    fn a_real_dav_folder_is_the_aerocloud_root() {
+        let profile = |field: Option<&str>| {
+            let mut profile = serde_json::json!({
+                "protocol": "webdav",
+                "providerId": "jianguoyun",
+                "host": "https://dav.jianguoyun.com/dav",
+                "initialPath": "/dav/",
+            });
+            if let Some(field) = field {
+                profile["jianguoyunDavFolder"] = serde_json::json!(field);
+            }
+            profile
+        };
+        assert_eq!(profile_root(&profile(None)).unwrap(), "/");
+        assert_eq!(profile_root(&profile(Some("absent"))).unwrap(), "/");
+        assert_eq!(profile_root(&profile(Some("present"))).unwrap(), "/dav/");
     }
 
     /// AeroCloud reads its root from the shared case table like every other
