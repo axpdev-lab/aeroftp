@@ -5673,6 +5673,8 @@ mod tests {
         chunks: Vec<(String, u64, String)>,
         /// Hits on the listener a redirected chunk must not reach.
         evil_hits: u64,
+        /// Notified as soon as the stalled first cancel DELETE reaches the fixture.
+        first_cancel_seen: std::sync::Arc<tokio::sync::Notify>,
         /// The stalled first cancel waits here until the test releases it.
         release_first_cancel: std::sync::Arc<tokio::sync::Barrier>,
     }
@@ -5684,6 +5686,7 @@ mod tests {
                 start: None,
                 chunks: Vec::new(),
                 evil_hits: 0,
+                first_cancel_seen: std::sync::Arc::new(tokio::sync::Notify::new()),
                 release_first_cancel: std::sync::Arc::new(tokio::sync::Barrier::new(2)),
             }
         }
@@ -5743,7 +5746,10 @@ mod tests {
                                 })
                                 .count()
                                 == 1;
-                        stall_cancel.then(|| std::sync::Arc::clone(&log.release_first_cancel))
+                        stall_cancel.then(|| {
+                            log.first_cancel_seen.notify_one();
+                            std::sync::Arc::clone(&log.release_first_cancel)
+                        })
                     };
                     if let Some(release) = stall_release {
                         // A timeout only notices a test that never releases
@@ -6198,9 +6204,17 @@ mod tests {
         {
             let _guard = ChunkSessionGuard::arm(provider.clone(), session);
         }
-        let release = std::sync::Arc::clone(&log.lock().unwrap().release_first_cancel);
+        let (cancel_seen, release) = {
+            let guard = log.lock().unwrap();
+            (
+                std::sync::Arc::clone(&guard.first_cancel_seen),
+                std::sync::Arc::clone(&guard.release_first_cancel),
+            )
+        };
         let disconnect = tokio::spawn(async move { provider.disconnect().await });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), cancel_seen.notified())
+            .await
+            .expect("cancel DELETE was received before timeout");
         assert!(
             !disconnect.is_finished(),
             "disconnect returned before the cancel reply"
@@ -6212,7 +6226,9 @@ mod tests {
             "{:?}",
             requests(&log)
         );
-        release.wait().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), release.wait())
+            .await
+            .expect("cancel reply release handshake completed");
         disconnect
             .await
             .expect("disconnect task")
@@ -6782,7 +6798,9 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let release = std::sync::Arc::clone(&log.lock().unwrap().release_first_cancel);
-        release.wait().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), release.wait())
+            .await
+            .expect("first cancel reply release handshake completed");
     }
 
     #[tokio::test]

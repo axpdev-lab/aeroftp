@@ -395,6 +395,9 @@ impl TransferCheckpointStore {
                 resumed: false,
             });
         }
+        if loaded.source.file_id.is_none() {
+            loaded.source.file_id = fresh.source.file_id;
+        }
         loaded.attempts = loaded.attempts.saturating_add(1);
         loaded.transition(CheckpointStatus::Transferring)?;
         self.persist(&loaded)?;
@@ -842,10 +845,27 @@ impl TransferCheckpointStore {
 }
 
 fn same_identity(a: &MultipartCheckpoint, b: &MultipartCheckpoint) -> bool {
+    let file_id_compatible = match (a.source.file_id, b.source.file_id) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
+    };
     a.transfer_key == b.transfer_key
-        && a.source == b.source
+        && a.source.local_path == b.source.local_path
+        && a.source.size == b.source.size
+        && a.source.modified_unix_nanos == b.source.modified_unix_nanos
+        && file_id_compatible
         && a.destination == b.destination
         && a.layout == b.layout
+}
+
+/// Pre-upgrade source key projection: keeps `transfer_key` stable for schema 3
+/// checkpoints written before `file_id` existed. Identity mismatches between
+/// known `file_id`s are still rejected by `same_identity` and `verify_against_source`.
+#[derive(Serialize)]
+struct KeySourceIdentity<'a> {
+    local_path: &'a str,
+    size: u64,
+    modified_unix_nanos: Option<u128>,
 }
 
 fn transfer_key(
@@ -853,7 +873,12 @@ fn transfer_key(
     destination: &CheckpointDestinationIdentity,
     layout: &CheckpointLayout,
 ) -> String {
-    let encoded = serde_json::to_vec(&(source, destination, layout))
+    let key_source = KeySourceIdentity {
+        local_path: &source.local_path,
+        size: source.size,
+        modified_unix_nanos: source.modified_unix_nanos,
+    };
+    let encoded = serde_json::to_vec(&(key_source, destination, layout))
         .expect("checkpoint identity is serializable");
     blake3::hash(&encoded).to_hex().to_string()
 }
@@ -1269,6 +1294,10 @@ mod tests {
     fn a_schema_3_record_stays_resumable_and_a_sent_finish_is_schema_4() {
         let temp = TempDir::new().unwrap();
         let store = TransferCheckpointStore::new(temp.path()).unwrap();
+        // Write a genuine pre-upgrade schema 3 record: key computed without
+        // `file_id`, and no `file_id` or `finish_started` fields on disk.
+        let mut identified_source = source();
+        identified_source.file_id = Some((7, 42));
         let mut record = store
             .open_or_create(source(), destination(), layout())
             .unwrap()
@@ -1279,18 +1308,35 @@ mod tests {
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         value["schema_version"] = serde_json::json!(3);
         value.as_object_mut().unwrap().remove("finish_started");
+        value["source"].as_object_mut().unwrap().remove("file_id");
         fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
 
+        // Reopening after upgrade with a live `file_id` must find and resume
+        // the pre-upgrade schema 3 record and backfill its `file_id`.
         let reopened = store
-            .open_or_create(source(), destination(), layout())
+            .open_or_create(identified_source.clone(), destination(), layout())
             .unwrap();
         assert!(reopened.resumed, "a schema 3 session is still resumable");
         assert!(!reopened.checkpoint.finish_started);
         assert_eq!(reopened.checkpoint.upload_id.as_deref(), Some("session-1"));
+        assert_eq!(reopened.checkpoint.source.file_id, Some((7, 42)));
         assert_eq!(
             reopened.checkpoint.schema_version,
             CHECKPOINT_SCHEMA_VERSION
         );
+
+        // Once pinned to `(7, 42)`, a different file at the same path/size/mtime
+        // must be rejected and start a fresh checkpoint.
+        let mut replaced_source = source();
+        replaced_source.file_id = Some((7, 99));
+        let fresh_after_replace = store
+            .open_or_create(replaced_source, destination(), layout())
+            .unwrap();
+        assert!(
+            !fresh_after_replace.resumed,
+            "a mismatched file_id must start a fresh checkpoint"
+        );
+        assert!(fresh_after_replace.checkpoint.upload_id.is_none());
 
         let mut marked = reopened.checkpoint;
         store.mark_finish_started(&mut marked).unwrap();

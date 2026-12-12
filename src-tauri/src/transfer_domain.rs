@@ -211,16 +211,17 @@ fn transfer_error_kind_from_failure_kind(kind: TransferFailureKind) -> TransferE
     }
 }
 
-/// The marker opens the message, or a clause after ": ". A path such as
-/// `/Applied, not confirmed:.txt` contains the words and does not.
+/// Only an envelope written by a provider (`APPLIED_UNCONFIRMED` at the start,
+/// or `ProviderError::TransferFailed`'s `"Transfer failed: "` prefix followed
+/// immediately by `APPLIED_UNCONFIRMED`) counts as a legacy unconfirmed finish.
+/// A server refusal that quotes the marker (such as Nextcloud 422 text) does
+/// not match.
 fn is_legacy_unconfirmed_envelope(message: &str) -> bool {
     let marker = crate::providers::APPLIED_UNCONFIRMED;
-    if message.starts_with(marker) {
-        return true;
-    }
-    message
-        .match_indices(marker)
-        .any(|(at, _)| message[..at].ends_with(": "))
+    message.starts_with(marker)
+        || message
+            .strip_prefix("Transfer failed: ")
+            .is_some_and(|rest| rest.starts_with(marker))
 }
 
 fn transfer_failure_kind_from_error_kind(kind: TransferErrorKind) -> TransferFailureKind {
@@ -548,6 +549,18 @@ mod tests {
         );
         let kept_prefixed = super::transfer_failure_from_transfer_error(&prefixed_not_found);
         assert_eq!(kept_prefixed.kind, super::TransferFailureKind::NotFound);
+
+        let quoted_refusal = crate::transfer_dag::TransferError::from_provider(
+            &crate::providers::ProviderError::TransferFailed(format!(
+                "Nextcloud assemble failed: 422 {} bogus",
+                crate::providers::APPLIED_UNCONFIRMED
+            )),
+        );
+        let kept_refusal = super::transfer_failure_from_transfer_error(&quoted_refusal);
+        assert_ne!(
+            kept_refusal.kind,
+            super::TransferFailureKind::SessionUnconfirmed
+        );
     }
 
     use super::*;
